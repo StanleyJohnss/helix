@@ -5,12 +5,19 @@ import SwiftUI
 struct HelixWindow: View {
     @ObservedObject var session: HelixSession
     @ObservedObject private var browser = HelixBrowserBroker.shared
+    @State private var preferredBrowserWidth: CGFloat?
+    @State private var dragStart: CGFloat?
 
     var body: some View {
         GeometryReader { proxy in
             let compact = proxy.size.width < 735
             let docked = !compact && session.sidebar
-            let wide = proxy.size.width - (docked ? 234 : 0) >= 840
+            let available = proxy.size.width - (docked ? 234 : 0)
+            let wide = available >= 840
+            let maxBrowser = available - 488
+            let splitBrowser = maxBrowser >= 336
+            let preferred = preferredBrowserWidth ?? min(560, max(380, (available * 0.42).rounded()))
+            let browserWidth = splitBrowser ? min(maxBrowser, max(336, preferred)) : min(560, available - (docked ? 30 : 88))
             HStack(spacing: 0) {
                 if docked { sidebar }
                 ZStack(alignment: .trailing) {
@@ -21,13 +28,22 @@ struct HelixWindow: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color.helixCanvas)
-                    .padding(.trailing, wide && session.inspector != nil ? 352 : 0)
-                    if let inspector = session.inspector {
+                    .padding(.trailing, browser.isPresented ? (splitBrowser ? browserWidth : 0)
+                             : (wide && session.inspector != nil ? 352 : 0))
+                    if browser.isPresented {
+                        if !splitBrowser { dim { browser.hideBrowser() } }
+                        HelixBrowserPanel(broker: browser)
+                            .frame(width: browserWidth)
+                            .overlay(alignment: .leading) {
+                                Color.helixLine.frame(width: 1)
+                                if splitBrowser { browserDivider(width: browserWidth, maximum: maxBrowser) }
+                            }
+                    } else if let inspector = session.inspector {
                         if !wide { dim { session.inspector = nil } }
                         HelixSidePanel(session: session, inspector: inspector)
-                            .frame(width: wide ? 352 : min(430, proxy.size.width - 40))
-                            .background(Color(nsColor: .windowBackgroundColor))
-                            .overlay(alignment: .leading) { Divider() }
+                            .frame(width: wide ? 352 : min(430, available - (docked ? 30 : 88)))
+                            .background(Color.helixSidebar)
+                            .overlay(alignment: .leading) { Color.helixLine.frame(width: 1) }
                     }
                 }
             }
@@ -43,6 +59,19 @@ struct HelixWindow: View {
             .onChange(of: session.page) {
                 if compact { session.sidebar = false }
             }
+            .onChange(of: session.inspector != nil) { _, open in
+                if open { browser.hideBrowser() }
+            }
+            .onChange(of: browser.isPresented) { _, open in
+                dragStart = nil
+                if open {
+                    session.inspector = nil
+                    if compact { session.sidebar = false }
+                }
+            }
+            .onChange(of: session.sidebar) { _, open in
+                if compact && open { browser.hideBrowser() }
+            }
         }
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
@@ -50,6 +79,25 @@ struct HelixWindow: View {
             browser.open(checked)
             return .handled
         })
+    }
+
+    private func browserDivider(width: CGFloat, maximum: CGFloat) -> some View {
+        Color.clear
+            .frame(width: 7)
+            .contentShape(Rectangle())
+            .background(HelixResizeCursor())
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    if dragStart == nil { dragStart = width }
+                    preferredBrowserWidth = min(maximum, max(336, (dragStart ?? width) - value.translation.width))
+                }
+                .onEnded { _ in dragStart = nil })
+            .accessibilityLabel("Browser width")
+            .accessibilityValue("\(Int(width)) points")
+            .accessibilityAdjustableAction { direction in
+                preferredBrowserWidth = min(maximum, max(336, width + (direction == .increment ? 32 : -32)))
+            }
+            .offset(x: -3)
     }
 
     private var sidebar: some View {
@@ -71,7 +119,7 @@ struct HelixWindow: View {
             }
             if let project = session.project, let thread = session.thread {
                 Menu {
-                    Button("New Chat") { session.newChat(in: project.recordID) }
+                    Button("New Chat in Project") { session.newChat(in: project.recordID) }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.string("path"))]) }
                 } label: {
                     let name = project.string("name")
@@ -83,6 +131,8 @@ struct HelixWindow: View {
                 .help(project.string("path"))
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .medium)).foregroundStyle(.tertiary)
+                Text(thread.string("title", "New chat")).fontWeight(.medium).lineLimit(1)
+            } else if let thread = session.thread {
                 Text(thread.string("title", "New chat")).fontWeight(.medium).lineLimit(1)
             } else {
                 switch session.page {
@@ -104,12 +154,14 @@ struct HelixWindow: View {
                 .foregroundStyle(Color.accentColor)
             }
             if session.current {
-                HelixIconButton("chart.bar", "Usage and activity") { session.inspector = .usage }
+                HelixActivityButton(session: session)
             }
-            HelixIconButton("globe", "Open Browser") { browser.showBrowser() }
             if !docked {
                 HelixIconButton("square.and.pencil", "New Chat") { session.newChat() }
                     .disabled(!session.connected)
+            }
+            if !browser.isPresented {
+                HelixIconButton("sidebar.right", "Show Browser") { browser.showBrowser() }
             }
         }
         .padding(.horizontal, 14)
@@ -182,6 +234,16 @@ struct HelixWindow: View {
     }
 }
 
+/// AppKit invalidates cursor rectangles when a pane goes away during a drag.
+private struct HelixResizeCursor: NSViewRepresentable {
+    final class Handle: NSView {
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+    func makeNSView(context: Context) -> Handle { Handle() }
+    func updateNSView(_ view: Handle, context: Context) {}
+}
+
 /// The traffic lights retain AppKit's native hit targets. Only unused toolbar
 /// space starts window dragging.
 private struct HelixDragRegion: NSViewRepresentable {
@@ -203,21 +265,18 @@ private struct HelixDragRegion: NSViewRepresentable {
         VStack(spacing: 16) {
             HelixMark(size: 76)
             Text("Welcome to Helix").font(.system(size: 27, weight: .semibold))
-            Text("Start a project to keep its chats, files and schedules together.")
+            Text("Start a conversation. You can choose a project later.")
                 .foregroundStyle(.secondary)
                 .font(.system(size: 14))
                 .multilineTextAlignment(.center)
             HStack(spacing: 10) {
+                Button("New Chat") { session.newChat() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!session.connected || session.working.contains("newChat"))
                 if !session.canStart {
                     Button(session.provider.flag("connected") ? "Review ChatGPT Plan" : "Sign in with ChatGPT…") {
                         session.openSettings("chatgpt")
                     }
-                    .buttonStyle(.borderedProminent)
-                }
-                if session.projects.isEmpty {
-                    Button("New Project…") { session.dialog = .newProject }
-                } else {
-                    Button("New Chat") { session.newChat() }
                 }
             }
             .controlSize(.large)
@@ -262,7 +321,11 @@ private struct HelixDragRegion: NSViewRepresentable {
                     .padding(.horizontal, 6).padding(.bottom, 9)
             }
             VStack(spacing: 2) {
-                HelixNavRow("New Chat", "square.and.pencil", hint: "⌘N") { session.newChat() }
+                HelixNavRow("New Chat", "square.and.pencil", hint: "⌘N") {
+                    filter = ""
+                    searching = false
+                    session.newChat()
+                }
                 HelixNavRow("Scheduled Tasks", "calendar", selected: session.page == .scheduled) {
                     session.show(.scheduled)
                 }
@@ -274,30 +337,11 @@ private struct HelixDragRegion: NSViewRepresentable {
                 }
             }
             .disabled(!session.connected)
-            HStack {
-                Text("Projects").font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                HelixIconButton("folder.badge.plus", "New Project…") { session.dialog = .newProject }
-                    .disabled(!session.connected)
+            HelixSidebarList(session: session, filter: filter) { project in
+                filter = ""
+                searching = false
+                session.newChat(in: project)
             }
-            .padding(.leading, 10).padding(.top, 20).padding(.bottom, 4)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    if session.projects.isEmpty && !session.starting {
-                        Button("Add a project") { session.dialog = .newProject }
-                            .buttonStyle(.link)
-                            .disabled(!session.connected)
-                            .padding(.leading, 10)
-                    }
-                    ForEach(session.projects, id: \.recordID) { project in
-                        HelixProject(session: session, project: project, filter: filter)
-                    }
-                }
-            }
-            .scrollIndicators(.automatic)
-            .disabled(session.stopped)
             if !session.stopped { HelixUpdateButton(session: session) }
             Divider().padding(.vertical, 8)
             HelixNavRow(
@@ -312,82 +356,15 @@ private struct HelixDragRegion: NSViewRepresentable {
     }
 }
 
-@MainActor private struct HelixProject: View {
-    @ObservedObject var session: HelixSession
-    let project: HelixObject
-    let filter: String
-    @State private var collapsed = false
-    @State private var hover = false
-
-    var body: some View {
-        let matches = filter.isEmpty || project.string("name").localizedCaseInsensitiveContains(filter)
-        let threads = session.threads.filter {
-            $0.string("project") == project.recordID && (matches || $0.string("title").localizedCaseInsensitiveContains(filter))
-        }
-        if matches || !threads.isEmpty {
-            VStack(spacing: 1) {
-                HStack(spacing: 2) {
-                    Button {
-                        collapsed.toggle()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: hover ? (collapsed ? "chevron.right" : "chevron.down") : "folder")
-                                .frame(width: 17)
-                                .foregroundStyle(.secondary)
-                            Text(project.string("name")).fontWeight(.medium).lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.leading, 9)
-                        .frame(height: 29)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(project.string("path"))
-                    HelixIconButton("plus", "New Chat in " + project.string("name"), size: 25) {
-                        session.newChat(in: project.recordID)
-                    }
-                    .foregroundStyle(.secondary)
-                }
-                .onHover { hover = $0 }
-                .contextMenu {
-                    Button("New Chat") { session.newChat(in: project.recordID) }
-                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.string("path"))]) }
-                    Divider()
-                    Button("Delete Project…", role: .destructive) { session.dialog = .deleteProject(project) }
-                }
-                if !collapsed || !filter.isEmpty {
-                    ForEach(threads, id: \.recordID) { thread in
-                        let pending = session.preferredQuestion(in: thread.recordID)
-                        HelixNavRow(thread.string("title", "New chat"), nil, selected: thread.recordID == session.threadID,
-                                    hint: pending != nil ? "?" : thread.isActive ? "●" : "") {
-                            if let pending { session.showQuestion(pending) }
-                            else { session.show(.chat(thread.recordID)) }
-                        }
-                        .contextMenu {
-                            Button("Open Chat") { session.show(.chat(thread.recordID)) }
-                            Divider()
-                            Button("Delete Chat…", role: .destructive) { session.dialog = .deleteThread(thread) }
-                                .disabled(thread.isActive)
-                        }
-                    }
-                }
-            }
-            .onChange(of: session.threadID) { _, id in
-                if threads.contains(where: { $0.recordID == id }) { collapsed = false }
-            }
-        }
-    }
-}
-
 private struct HelixNavRow: View {
     let title: String
-    let icon: String?
+    let icon: String
     let selected: Bool
     let hint: String
     let action: () -> Void
     @State private var hovering = false
 
-    init(_ title: String, _ icon: String?, selected: Bool = false, hint: String = "", action: @escaping () -> Void) {
+    init(_ title: String, _ icon: String, selected: Bool = false, hint: String = "", action: @escaping () -> Void) {
         self.title = title
         self.icon = icon
         self.selected = selected
@@ -398,25 +375,25 @@ private struct HelixNavRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                if let icon { Image(systemName: icon).frame(width: 17) }
+                Image(systemName: icon).frame(width: 17)
                 Text(title).lineLimit(1)
                 Spacer(minLength: 2)
                 if !hint.isEmpty {
                     Text(hint)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(icon == nil ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .padding(.leading, icon == nil ? 34 : 9)
+            .padding(.leading, 9)
             .padding(.trailing, 10)
-            .frame(height: icon == nil ? 29 : 33)
+            .frame(height: 33)
             .background(selected ? Color.primary.opacity(0.092) : hovering ? .helixTint : Color.clear,
                         in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
-        .accessibilityValue(hint == "?" ? "Question pending" : hint == "●" ? "Active" : hint)
+        .accessibilityValue(hint)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hovering = $0 }
     }

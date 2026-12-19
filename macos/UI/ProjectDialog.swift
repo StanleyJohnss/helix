@@ -10,7 +10,7 @@ import SwiftUI
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             switch dialog {
-            case .newProject:
+            case .newProject, .linkProject:
                 create
             case .update:
                 HelixUpdateDetails(session: session)
@@ -27,10 +27,20 @@ import SwiftUI
         .frame(width: 430)
     }
 
+    private var linking: String? {
+        if case .linkProject(let thread) = dialog { return thread }
+        return nil
+    }
+
     private var create: some View {
         Group {
             Label("New Project", systemImage: "folder.badge.plus")
                 .font(.title2.weight(.semibold))
+            if linking != nil {
+                Text("This chat will join the new project. Your draft and attachments will stay here.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             TextField("Project name", text: $name)
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.large)
@@ -64,9 +74,12 @@ import SwiftUI
                 Spacer()
                 cancel
                 let validName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                Button("Create Project") { session.newProject(name: validName, path: directory?.path) }
+                Button(linking == nil ? "Create Project" : "Create and Link") {
+                    session.newProject(name: validName, path: directory?.path, forChat: linking)
+                }
                     .keyboardShortcut(.defaultAction)
                     .disabled(validName.isEmpty || !session.connected || session.working.contains("newProject"))
+                    .disabled(linking != nil && (session.threadID != linking || !session.canAssignProject))
             }
         }
     }
@@ -75,12 +88,16 @@ import SwiftUI
         let label = isProject ? "Project" : "Chat"
         let title = item.string(isProject ? "name" : "title")
         let type = isProject ? "project" : "thread"
+        let message = isProject
+            ? "Helix will permanently delete this project’s schedules, chats and saved records. Files in the project folder will stay on this Mac."
+            : "Helix will permanently delete this chat and its saved records. Workspace files will stay on this Mac."
         return Group {
             Text("Delete “\(title)”?").font(.title3.weight(.semibold)).lineLimit(3)
-            Text(isProject
-                 ? "Helix will permanently delete this project’s schedules, chats and saved records. Files in the project folder will stay on this Mac."
-                 : "Helix will permanently delete this chat and its saved records. Files in the project folder will stay on this Mac.")
+            Text(message)
                 .fixedSize(horizontal: false, vertical: true)
+            if !isProject, let folder = HelixLocalFolder.chat(item) {
+                Button("Show Chat Files") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+            }
             HStack {
                 Spacer()
                 cancel.keyboardShortcut(.defaultAction)

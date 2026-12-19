@@ -11,7 +11,7 @@ mod scrub;
 use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
-pub use archive::{collect, delete_project, delete_thread};
+pub use archive::{collect, delete_project, delete_thread, reassign_thread};
 pub use context::Checkout;
 use rusqlite::Connection;
 pub use scrub::redact;

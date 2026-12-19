@@ -1,7 +1,7 @@
 //! Launch isolated macOS tools. Credentials, run authorization and job persistence
 //! belong to the service. No command parser or content heuristic grants access.
 mod sandbox;
-pub use sandbox::{project_root, sandbox_command, sandbox_read_only_command};
+pub use sandbox::{check_install_path, project_root, sandbox_command, sandbox_read_only_command};
 
 mod capture;
 mod process;

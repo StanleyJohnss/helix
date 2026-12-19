@@ -1,5 +1,22 @@
 import AppKit
 import WebKit
+import SwiftUI
+
+@MainActor
+private struct PanelFixture: View {
+    @ObservedObject var broker: HelixBrowserBroker
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Color.helixCanvas
+            if broker.isPresented {
+                Divider()
+                HelixBrowserPanel(broker: broker).frame(width: 380)
+            }
+        }
+    }
+}
+
 @MainActor
 private final class PickerProbe: NSObject, WKUIDelegate {
     var requested = false
@@ -169,6 +186,27 @@ struct BrowserChecks {
     @MainActor
     static func windowSmoke(_ root: String, script: String) async throws {
         let broker = HelixBrowserBroker(store: .nonPersistent(), script: script)
+        let window = NSWindow(contentRect: NSRect(x: 28, y: 28, width: 680, height: 520),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.title = "Helix Browser Fixture"
+        window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
+        window.contentView = NSHostingView(rootView: PanelFixture(broker: broker))
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil); window.contentView = nil }
+        func attached(_ tab: HelixWebTab?) async -> Bool {
+            for _ in 0..<60 {
+                if let web = tab?.web, web.window === window, web.bounds.width > 0, web.bounds.width <= 380.5 { return true }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            return false
+        }
+        broker.toggle()
+        try require(await attached(broker.current) && broker.current?.web.url == nil,
+                    "An empty browser must open in the existing window without navigating")
+        broker.toggle()
+        try require(!broker.isPresented && !broker.paused, "Closing an idle panel must not pause controls")
+        if let tab = broker.current { broker.close(tab) }
         func run(_ action: String, _ extra: [String: Any] = [:], caller: String = "fixture") async -> [String: Any] {
             var data: [String: Any] = ["surface": "browser", "owner": caller, "action": action]
             data.merge(extra) { first, _ in first }
@@ -177,7 +215,8 @@ struct BrowserChecks {
         let unapproved = await run("open", ["url": root + "/login", "origin": "https://unrelated.invalid"])
         try require(unapproved["ok"] as? Bool == false && broker.tabs.isEmpty, "Mismatched approved origin was accepted")
         let first = await run("open", ["url": root + "/login", "origin": root])
-        try require(first["ok"] as? Bool == true, "The browser did not open the first tab")
+        try require(first["ok"] as? Bool == true, first["error"] as? String ?? "The browser did not open the first tab")
+        try require(await attached(broker.current), "The browser escaped the main window")
         let target = ["origin": root, "tab": first["tab"] as! String]
         let visible = await run("read", target)
         try require(visible["ok"] as? Bool == true, "The visible tab did not load")
@@ -209,12 +248,39 @@ struct BrowserChecks {
         }
         try require(result["ok"] as? Bool == true && probe.requested, "WebKit did not request a user file picker")
         tab.web.uiDelegate = tab
-        broker.handoff()
+        broker.hideBrowser()
+        try require(!broker.isPresented && broker.paused && broker.owner == nil,
+                    "Hiding the panel must return control to the user")
+        try require(await run("select", target)["ok"] as? Bool == false, "A hidden task reopened the browser during handoff")
+        broker.resume()
+        try require(await run("read", target)["ok"] as? Bool == false, "A hidden browser accepted input")
+        broker.showBrowser()
+        try require(await attached(tab) && broker.current === tab && broker.tabs.count == 2,
+                    "Reopening the panel lost the selected tab")
+        try require(await run("read", target)["ok"] as? Bool == true, "Visible tab did not resume")
+        // Send events only inside this fixture process and its disposable window.
+        func click(_ point: NSPoint) throws {
+            for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else {
+                    throw HelixBrowserError("Could not create a local fixture event")
+                }
+                NSApp.sendEvent(event)
+            }
+        }
+        try click(NSPoint(x: 15, y: 30))
+        try require(!broker.paused, "A click outside the browser interrupted control")
+        try click(tab.web.convert(NSPoint(x: 80, y: 160), to: nil))
+        try require(broker.paused && broker.owner == nil, "Clicking in the web view did not return manual control")
         try require(await run("select", target)["ok"] as? Bool == false, "Manual takeover did not stop tab changes")
         broker.resume()
+        window.orderOut(nil)
+        let hidden = await run("open", ["url": root + "/hidden", "origin": root])
+        try require(hidden["ok"] as? Bool == false && broker.current?.web.url == nil, "Hidden client started navigation")
         await broker.clearProfile()
-        try require(broker.tabs.isEmpty && broker.current == nil, "Tabs remained after clearing website data")
-        print("Verified live — browser window, two tabs, caller isolation and manual control")
+        try require(broker.tabs.isEmpty && broker.current == nil && !broker.isPresented, "Clearing left browser tabs behind")
+        print("Verified live — right browser panel, two tabs, caller isolation, hiding and manual control")
     }
 
     @MainActor

@@ -18,8 +18,10 @@ struct ScheduledTasksView: View {
     @State private var changing = false
     @State private var error: String?
     @State private var historyVersion = 0
-    @State private var agentStatus = "Checking…"
-    @State private var wakeStatus = "Checking…"
+    @State private var agentStatus = HelixServices.Registration.checking
+    @State private var wakeStatus = HelixServices.Registration.checking
+    @State private var running: Bool?
+    @State private var check = 0
 
     init(transport: Transport, snapshot: [String: Any], onChange: @escaping () -> Void,
          onRun: @escaping (String) -> Void, onSettings: @escaping (String) -> Void,
@@ -35,7 +37,7 @@ struct ScheduledTasksView: View {
     }
 
     private var wakeAvailable: Bool {
-        (wakeStatus == "On" || context.fixture) && context.wake["ok"] as? Bool == true
+        (wakeStatus == .enabled || context.fixture) && context.wake["ok"] as? Bool == true
     }
 
     var body: some View {
@@ -54,12 +56,17 @@ struct ScheduledTasksView: View {
             serviceStatus
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear(perform: refreshServices)
+        .task(id: check) {
+            agentStatus = HelixServices.agentRegistration
+            wakeStatus = HelixServices.wakeRegistration
+            let connected = await transport.serviceRunning()
+            if !Task.isCancelled { running = connected }
+        }
         .onChange(of: threadCount) { previous, current in
             if current < previous { historyVersion += 1 }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            refreshServices()
+            check += 1
         }
         .sheet(item: $editor) { draft in
             ScheduleEditor(draft: draft, context: context, wakeAvailable: wakeAvailable, transport: transport) { id in
@@ -84,20 +91,33 @@ struct ScheduledTasksView: View {
         }
     }
 
-    private func refreshServices() {
-        agentStatus = context.fixture ? "Test mode" : HelixServices.agentStatus
-        wakeStatus = context.fixture ? "Test mode" : HelixServices.wakeStatus
+    private var serviceSummary: String {
+        if context.fixture { return "Test mode · System changes disabled" }
+        guard let running else { return "Checking Helix service…" }
+        guard running else { return "Can’t reach Helix service" }
+        if agentStatus == .enabled { return "Helix service running" }
+        return "Service running. Open Helix after each Mac login."
+    }
+
+    @ViewBuilder private var registrationLabels: some View {
+        let wake = wakeStatus == .enabled && !wakeAvailable ? .unconfirmed : wakeStatus
+        Text("Start at macOS login · \(agentStatus.rawValue)")
+        Text("Wake this Mac · \(wake.rawValue)")
     }
 
     private var serviceStatus: some View {
         HStack(alignment: .center, spacing: 10) {
-            Image(systemName: "clock.badge.checkmark")
+            Image(systemName: running == true ? "clock.badge.checkmark" : "clock")
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text("Start at login · \(agentStatus)    Wake · \(wakeStatus)")
-                if !context.fixture && agentStatus != "On" {
-                    Text("Background runs are unavailable at login.").foregroundStyle(.secondary)
+                Text(serviceSummary)
+                if !context.fixture {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 16) { registrationLabels }
+                        VStack(alignment: .leading, spacing: 3) { registrationLabels }
+                    }
+                    .foregroundStyle(.secondary)
                 }
                 if let message = context.wake["error"] as? String,
                    context.wake["status"] as? String == "error" {

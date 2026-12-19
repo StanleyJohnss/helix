@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// A one-use checkpoint for an approved in-place update. It never contains
+/// A one-use checkpoint for a user-requested restart. It never contains
 /// tool grants, approval choices, account credentials or executable actions.
 struct HelixRestartState: Codable {
     struct Draft: Codable {

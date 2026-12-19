@@ -35,6 +35,7 @@ pub(super) struct Revision {
     pub number: i64,
     parent: i64,
     pub state: State,
+    pub unavailable: Vec<Excerpt>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,21 +78,50 @@ impl Memory<'_> {
         let row = self
             .db
             .query_row(
-                "SELECT revision,parent,state FROM memory_revisions
-             WHERE project=?1 AND thread=?2 AND (?3 IS NULL OR revision=?3)
-             ORDER BY revision DESC LIMIT 1",
+                "SELECT revision,parent,state,coalesce(through_revision,0)
+                 FROM memory_revisions LEFT JOIN memory_scope_limits USING(project,thread)
+                 WHERE project=?1 AND thread=?2 AND (?3 IS NULL OR revision=?3)
+                 ORDER BY revision DESC LIMIT 1",
                 params![self.project, self.thread, revision],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((number, parent, state)) = row else {
+        let Some((number, parent, state, boundary)) = row else {
             ensure!(revision.is_none(), "Unknown revision.");
             return Ok(Revision::default());
         };
+        let mut state: State = serde_json::from_str(&state)?;
+        let mut unavailable = vec![];
+        if !state.evidence.is_empty() {
+            // Keep historical pointers visible without auto-selecting a source
+            // after ownership changes. Fresh edits still validate every link.
+            let mut allowed = self.db.prepare(
+                "SELECT EXISTS(SELECT 1 FROM memory_blocks
+                 WHERE id=? AND project=? AND (thread=? OR (shared=1 AND ?)))",
+            )?;
+            for item in std::mem::take(&mut state.evidence) {
+                if allowed.query_row(
+                    params![item.id, self.project, self.thread, number > boundary],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    state.evidence.push(item);
+                } else {
+                    unavailable.push(item);
+                }
+            }
+        }
         Ok(Revision {
             number,
             parent,
-            state: serde_json::from_str(&state)?,
+            state,
+            unavailable,
         })
     }
 
@@ -122,10 +152,22 @@ impl Memory<'_> {
     pub fn input(&self) -> Result<Vec<Value>> {
         let rev = self.current()?;
         let mut items = self.replay(&rev.state.hidden)?;
-        if !rev.state.note.is_empty() || !rev.state.evidence.is_empty() {
-            items.push(evidence("Working memory", &json!({
-                "revision":rev.number,"note":rev.state.note,"sources":self.material(&rev.state,false)?
-            }))?);
+        if !rev.state.note.is_empty()
+            || !rev.state.evidence.is_empty()
+            || !rev.unavailable.is_empty()
+        {
+            let mut sources = self.material(&rev.state, false)?;
+            sources.extend(
+                rev.unavailable
+                    .iter()
+                    .map(|item| json!({"id":item.id,"unavailable":true})),
+            );
+            items.push(evidence(
+                "Working memory",
+                &json!({
+                    "revision":rev.number,"note":rev.state.note,"sources":sources
+                }),
+            )?);
         }
         Ok(items)
     }
@@ -156,6 +198,7 @@ impl Memory<'_> {
         );
         let mut parent = current.number;
         let mut source = None;
+        let mut unavailable = current.unavailable.clone();
         let mut state = current.state.clone();
         match operation {
             "edit" | "compact" => {
@@ -202,6 +245,7 @@ impl Memory<'_> {
                         .context("Specify a revision to restore.")?
                 };
                 let restored = self.version(Some(number))?;
+                unavailable = restored.unavailable;
                 if operation == "undo" {
                     parent = restored.parent;
                 }
@@ -210,7 +254,11 @@ impl Memory<'_> {
             }
             _ => bail!("Unknown edit."),
         }
-        self.commit(&current, operation, parent, source, state)
+        let mut result = self.commit(&current, operation, parent, source, state)?;
+        if !unavailable.is_empty() {
+            result["unavailable"] = json!(unavailable);
+        }
+        Ok(result)
     }
 
     fn commit(
@@ -257,7 +305,7 @@ impl Memory<'_> {
     pub(super) fn history(&self, args: &Value) -> Result<Value> {
         if let Some(revision) = args.get("revision") {
             let r = self.version(Some(revision.as_i64().context("Invalid revision.")?))?;
-            return Ok(json!({"revision":r.number,"state":r.state}));
+            return Ok(json!({"revision":r.number,"state":r.state,"unavailable":r.unavailable}));
         }
         let before = args["before"].as_i64().unwrap_or(i64::MAX);
         let mut statement = self.db.prepare(
@@ -414,8 +462,9 @@ impl Memory<'_> {
         if state == checkout.original.state {
             return Ok(json!({"changed":false}));
         }
+        let current = self.current()?;
         ensure!(
-            self.current()?.number == selection.base,
+            current.number == selection.base && current.state == checkout.original.state,
             "Memory changed. Reopen before applying edits."
         );
         self.commit(&checkout.original, "files", selection.base, None, state)

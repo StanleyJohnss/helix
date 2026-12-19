@@ -8,7 +8,13 @@ struct BrowserAccessView: View {
 @MainActor
 final class Transport {
     var sent: [String] = []
+    var serviceChecks = 0
     var login: CheckedContinuation<Void, Error>?
+
+    func serviceRunning() async -> Bool {
+        serviceChecks += 1
+        return true
+    }
 
     func send(_ cmd: String, _ args: [String: Any] = [:]) async throws -> Any {
         sent.append(cmd)
@@ -55,6 +61,10 @@ struct ConnectionTests {
         window.close()
         host.rootView = settings("gmail")
         until { transport.sent.contains("gmail.status") }
+        // Opening Background can only inspect the connection. The normal send
+        // path could start a stopped service or interact with an account.
+        host.rootView = settings("background")
+        until { transport.serviceChecks > 0 }
         precondition(transport.sent == ["provider.status", "gmail.status"])
     }
 

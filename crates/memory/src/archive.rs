@@ -438,7 +438,7 @@ impl Memory<'_> {
             .collect();
         Ok(
             json!({"blocks":index,"next":next,"revision":memory.number,"note":memory.state.note,
-                  "evidence":memory.state.evidence}),
+                  "evidence":memory.state.evidence,"unavailable":memory.unavailable}),
         )
     }
 
@@ -734,6 +734,55 @@ fn unlink(root: &Path, id: &str) -> Result<()> {
     }
 }
 
+/// Move one completed thread inside the service's ownership transaction.
+/// Children use their own thread keys. The service moves each child separately.
+pub fn reassign_thread(db: &Connection, from: &str, to: &str, thread: &str) -> Result<()> {
+    ensure!(
+        !thread.is_empty() && !from.is_empty() && !to.is_empty(),
+        "Missing chat or scope."
+    );
+    if from == to {
+        return Ok(());
+    }
+    db.execute_batch("SAVEPOINT memory_move")?;
+    let result = (|| -> Result<()> {
+        let occupied: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_blocks WHERE project=?1 AND thread=?2
+             UNION ALL SELECT 1 FROM memory_revisions WHERE project=?1 AND thread=?2)",
+            [to, thread],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            !occupied,
+            "The destination already contains this chat's memory."
+        );
+        db.execute(
+            "UPDATE memory_blocks SET project=?, shared=0 WHERE project=? AND thread=?",
+            [to, from, thread],
+        )?;
+        db.execute(
+            "UPDATE memory_revisions SET project=? WHERE project=? AND thread=?",
+            [to, from, thread],
+        )?;
+        db.execute(
+            "DELETE FROM memory_scope_limits WHERE project=? AND thread=?",
+            [from, thread],
+        )?;
+        db.execute(
+            "INSERT INTO memory_scope_limits(project,thread,through_revision)
+             SELECT project,thread,max(revision) FROM memory_revisions
+             WHERE project=? AND thread=? GROUP BY project,thread",
+            [to, thread],
+        )?;
+        Ok(())
+    })();
+    if result.is_err() {
+        db.execute_batch("ROLLBACK TO memory_move")?;
+    }
+    db.execute_batch("RELEASE memory_move")?;
+    result
+}
+
 pub fn delete_thread(db: &Connection, root: &Path, project: &str, thread: &str) -> Result<()> {
     revoke(db, root, project, Some(thread))
 }
@@ -745,6 +794,10 @@ pub fn delete_project(db: &Connection, root: &Path, project: &str) -> Result<()>
 fn revoke(db: &Connection, root: &Path, project: &str, thread: Option<&str>) -> Result<()> {
     db.execute_batch("SAVEPOINT memory_delete")?;
     let result = (|| -> Result<()> {
+        db.execute(
+            "DELETE FROM memory_scope_limits WHERE project=?1 AND (?2 IS NULL OR thread=?2)",
+            params![project, thread],
+        )?;
         db.execute(
             "DELETE FROM memory_revisions WHERE project=?1 AND (?2 IS NULL OR thread=?2)",
             params![project, thread],

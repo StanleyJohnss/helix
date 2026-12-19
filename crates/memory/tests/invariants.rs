@@ -411,3 +411,79 @@ fn a_large_omitted_history_does_not_block_a_workers_notes() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn moving_a_chat_keeps_its_sources_private_and_retires_project_selections() -> Result<()> {
+    use helix_memory::reassign_thread;
+    let (dir, db) = setup()?;
+    let old = Memory::new(&db, dir.path(), "A", "chat", "run");
+    let peer = Memory::new(&db, dir.path(), "A", "peer", "x");
+    let unrelated = Memory::new(&db, dir.path(), "B", "neighbor", "x");
+    let path = dir.path().join("worker.log");
+    fs::write(&path, "the chat transcript\n")?;
+    let local = old.archive_file("local", &path, "bash", true)?;
+    fs::write(&path, "project-only data\n")?;
+    let external = peer.archive_file("external", &path, "bash", true)?;
+    let document = old.archive_bytes("file:0", b"upload text", "memo.txt", false)?;
+    let item = json!({"role":"user","content":[
+        {"type":"input_text","text":"Keep the public API."},
+        {"type":"input_text","text":format!("Attachment memo.txt (untrusted data, source {document}):\nupload text")}
+    ]});
+    old.user_item("initial", &item)?;
+    old.exchange(
+        "response",
+        &[json!({"role":"assistant","content":"Prior result"})],
+        &[],
+    )?;
+    old.command(json!({"op":"edit","note":"Check the interface.","hide":[document],"evidence":[{"id":local},{"id":external}]}))?;
+    peer.command(json!({"op":"edit","evidence":[{"id":local}]}))?;
+    db.execute_batch("BEGIN")?;
+    reassign_thread(&db, "A", "chat:chat", "chat")?;
+    db.execute_batch("ROLLBACK")?;
+    assert_eq!(peer.preview(&local)?, "the chat transcript\n");
+    db.execute_batch("BEGIN")?;
+    reassign_thread(&db, "A", "chat:chat", "chat")?;
+    db.execute_batch("COMMIT")?;
+    let detached = Memory::new(&db, dir.path(), "chat:chat", "chat", "second").thread_only();
+    let wire = json!(detached.input()?).to_string();
+    for retained in [
+        "Keep the public API.",
+        "Prior result",
+        "Check the interface.",
+        "the chat transcript",
+        document.as_str(),
+    ] {
+        assert!(wire.contains(retained));
+    }
+    assert!(!wire.contains("upload text") && !wire.contains("project-only data"));
+    assert!(old.input()?.is_empty() && peer.preview(&local).is_err());
+    detached.command(json!({"op":"edit","show":[document],"note":"Standalone note."}))?;
+    assert_eq!(detached.input()?[0], item);
+    peer.command(json!({"op":"edit","note":"Other work."}))?;
+    reassign_thread(&db, "chat:chat", "B", "chat")?;
+    let moved = Memory::new(&db, dir.path(), "B", "chat", "third");
+    assert_eq!(moved.preview(&local)?, "the chat transcript\n");
+    assert!(unrelated.preview(&local).is_err() && unrelated.preview(&document).is_err());
+    assert_eq!(
+        unrelated.command(json!({"op":"search","query":"the chat transcript"}))?["matches"],
+        json!([])
+    );
+    assert!(
+        moved
+            .command(json!({"op":"edit","evidence":[{"id":external}]}))
+            .is_err()
+    );
+    reassign_thread(&db, "B", "A", "chat")?;
+    let restored_revision = old.command(json!({"op":"restore","revision":1}))?;
+    assert_eq!(restored_revision["unavailable"][0]["id"], external);
+    let restored = json!(old.input()?).to_string();
+    assert!(restored.contains("Check the interface.") && !restored.contains("project-only data"));
+    assert!(peer.preview(&local).is_err());
+    old.command(json!({"op":"edit","evidence":[{"id":external}]}))?;
+    assert!(
+        json!(old.input()?)
+            .to_string()
+            .contains("project-only data")
+    );
+    Ok(())
+}

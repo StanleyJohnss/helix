@@ -4,6 +4,9 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 
 pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> {
+    if cmd == "service.status" {
+        return Ok(json!({"running": !app.shutdown.is_cancelled()}));
+    }
     if let Some(op) = cmd.strip_prefix("update.") {
         ensure!(
             matches!(op, "check" | "install" | "cancel"),
@@ -100,7 +103,9 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         ensure!(find(db, "SELECT id FROM receipts WHERE id=?", [id])?.is_none(), "Command was already used for another action.");
         let result = match cmd {
             "project.create" => new_project(app, db, a)?,
-            "thread.create" => new_thread(db, required(a, "project")?, a["title"].as_str().unwrap_or("New chat"))?,
+            "thread.create" => chats::create(db, &a["project"], a["title"].as_str().unwrap_or("New chat"))?,
+            "thread.assign" => chats::assign(app, db, a)?,
+            "thread.pin" => chats::pin(db, a)?,
             "project.delete" | "thread.delete" => remove(app, db, a, cmd == "project.delete")?,
             "send" => new_run(app, db, a, false)?,
             "answer" => {
@@ -142,7 +147,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         };
         if !matches!(cmd, "schedule.list" | "schedule.get" | "schedule.history" | "artifact_state") {
             // Keep idempotency receipts free of prompts, account metadata and removed data.
-            let receipt = if cmd.starts_with("schedule.") || cmd == "project.create" || cmd == "thread.create" { json!({"id":result["id"]}) } else { result.clone() };
+            let receipt = if cmd.starts_with("schedule.") || matches!(cmd,"project.create" | "thread.create" | "thread.assign" | "thread.pin") { json!({"id":result["id"]}) } else { result.clone() };
             db.execute("INSERT INTO receipts VALUES(?,?,?)", params![id, key, receipt.to_string()])?;
         }
         Ok(result)
@@ -296,10 +301,7 @@ fn new_project(app: &Service, db: &Connection, a: &Value) -> Result<Value> {
             .canonicalize()
             .context("Cannot open this project folder")?;
         ensure!(
-            path.is_dir()
-                && !app.root.starts_with(&path)
-                && !path.starts_with(&app.root)
-                && !std::env::current_exe()?.starts_with(&path),
+            path.is_dir() && !app.root.starts_with(&path) && !path.starts_with(&app.root),
             "Select a separate project folder"
         );
         if let Some(home) = std::env::home_dir() {
@@ -315,7 +317,9 @@ fn new_project(app: &Service, db: &Connection, a: &Value) -> Result<Value> {
                 "Test projects must be temporary"
             );
         }
-        path
+        // A local build can live below its source tree. The worker protects
+        // the bundle, update staging and signing material within that tree.
+        helix_worker::project_root(&path, &app.root)?
     } else {
         let path = app.root.join("projects").join(&id).join("workspace");
         fs::create_dir_all(&path)?;
@@ -338,14 +342,7 @@ fn new_project(app: &Service, db: &Connection, a: &Value) -> Result<Value> {
 }
 
 pub fn new_thread(db: &Connection, project: &str, title: &str) -> Result<Value> {
-    let id = uuid();
-    let title = clip(title, 200);
-    let at = now();
-    db.execute(
-        "INSERT INTO threads VALUES(?,?,?,?)",
-        params![id, project, title, at],
-    )?;
-    Ok(json!({"id":id,"project":project,"title":title,"updated":at,"status":"idle"}))
+    chats::create(db, &json!(project), title)
 }
 
 fn remove(app: &Service, db: &Connection, a: &Value, project: bool) -> Result<Value> {
@@ -373,8 +370,14 @@ fn remove(app: &Service, db: &Connection, a: &Value, project: bool) -> Result<Va
         helix_memory::delete_project(db, &app.root, id)?;
         db.execute("DELETE FROM projects WHERE id=?", [id])?;
     } else {
-        let project = find(db, "SELECT project FROM threads WHERE id=?", [id])?
-            .context("Chat no longer exists")?;
+        let project = chats::scope(
+            id,
+            &one(
+                db,
+                "SELECT json_quote(project) FROM threads WHERE id=?",
+                [id],
+            )?,
+        );
         for r in &owned {
             helix_calendar::delete_run(db, s(&r[0]))?;
             if !r[3].is_null() {
@@ -388,6 +391,7 @@ fn remove(app: &Service, db: &Connection, a: &Value, project: bool) -> Result<Va
 }
 
 pub fn read_local(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    helix_worker::check_install_path(path)?;
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
@@ -427,8 +431,8 @@ fn user_input(r: &Run, db: &Connection, root: &Path, text: &str, files: &[Value]
         );
         ensure!(
             !path.components().any(|c| matches!(
-                c.as_os_str().to_str(),
-                Some(".ssh" | ".aws" | ".codex" | ".helix-local" | "Keychains")
+                c.as_os_str().to_ascii_lowercase().to_str(),
+                Some(".ssh" | ".aws" | ".codex" | ".helix-local" | "keychains" | "archive")
             )),
             "Select a file outside private storage"
         );
@@ -487,7 +491,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     let account = validate_accounts(&app.profiles.lock(), a)?;
     let scope = one(
         db,
-        "SELECT json_array(t.project,p.path,t.title) FROM threads t JOIN projects p ON p.id=t.project WHERE t.id=?",
+        "SELECT json_array(t.project,p.path,t.title) FROM threads t LEFT JOIN projects p ON p.id=t.project WHERE t.id=?",
         [thread],
     )?;
     let grants: Vec<String> =
@@ -509,15 +513,30 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     } else {
         None
     };
-    let path = Path::new(s(&scope[1]));
+    ensure!(
+        a.get("project").is_none_or(|project| project == &scope[0]),
+        "The selected project changed. Review access and send again."
+    );
+    let needs_folder = grants.iter().any(|g| g == "workspace" || g == "extensions");
+    let standalone = scope[0].is_null();
+    let path = if standalone {
+        ensure!(
+            !scheduled && !grants.iter().any(|g| g == "extensions"),
+            "Choose a project for extensions or scheduled work."
+        );
+        chats::workspace(&app.root, thread, needs_folder)?
+    } else {
+        PathBuf::from(scope[1].as_str().context("Project folder is unavailable")?)
+    };
     let mut instructions = String::new();
-    if grants.iter().any(|g| g == "workspace" || g == "extensions") {
+    if needs_folder {
         ensure!(
             path.canonicalize()? == path && path.is_dir(),
             "Project folder has moved"
         );
+        helix_worker::project_root(&path, &app.root)?;
         let file = path.join("AGENTS.md");
-        if file.exists() {
+        if !standalone && file.exists() {
             instructions =
                 helix_memory::redact(std::str::from_utf8(&read_local(&file, 128 * 1024)?)?);
         }
@@ -546,7 +565,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     db.execute(
         "INSERT INTO runs(id,thread,root_run,cwd,account,gmail,mode,grants,status,started,budget,instructions,scheduled)
         VALUES(?,?,?,?,?,?,?,?,'ready',?,2048,?,?)",
-        params![id, thread, id, s(&scope[1]), account, gmail, mode, serde_json::to_string(&grants)?, at, instructions, scheduled],
+        params![id, thread, id, path.to_str().context("Choose a UTF-8 path")?, account, gmail, mode, serde_json::to_string(&grants)?, at, instructions, scheduled],
     )?;
     let title = if prior.is_empty() && scope[2] == "New chat" {
         clip(text.lines().next().unwrap_or(text), 85)
@@ -706,13 +725,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
         "SELECT json_object('id',id,'name',name,'path',path,'created',created) FROM projects ORDER BY created,rowid",
         [],
     )?;
-    let threads = rows(
-        &db,
-        "SELECT json_object('id',id,'project',project,'title',title,'updated',updated,'status',
-        coalesce((SELECT status FROM runs r WHERE r.thread=t.id AND r.parent IS NULL ORDER BY r.rowid DESC LIMIT 1),'idle'))
-        FROM threads t ORDER BY updated DESC,rowid DESC",
-        [],
-    )?;
+    let threads = chats::list(&db, None)?;
     let thread = threads
         .iter()
         .find(|t| t["id"] == a["thread"])
@@ -745,6 +758,8 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
         *n > 0 && thread == a["thread"].as_str() && (app.instance..cursor).contains(&previous)
     });
     let page = history::snapshot(&db, thread, &mut after, previous, a["windowed"] == true)?;
+    let subagents = activity::subagents(&db, thread)?;
+    let background_commands = activity::commands(&db, thread)?;
     let questions = rows(
         &db,
         "SELECT json_object('id',q.id,'run',q.run,'thread',r.thread,'status',q.status,'items',json(items),
@@ -768,6 +783,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     Ok(
         json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,"has_earlier":after.is_none().then_some(page.earlier),
         "projects":projects,"threads":threads,"thread":thread,"runs":runs,"events":page.events,
+        "subagents":subagents,"background_commands":background_commands,
         "questions":questions,"artifacts":page.artifacts,"schedules":schedules,"wake":app.wake.lock().clone(),
         "provider":profiles["provider"],"gmail":profiles["gmail"],"bytes":bytes,"fixture":app.fixture}),
     )

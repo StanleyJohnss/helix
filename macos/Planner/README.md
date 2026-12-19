@@ -2,6 +2,8 @@
 
 Open **Scheduled Tasks** with ⌘2. Create a project and connect a ChatGPT profile with access to Astra before scheduling work.
 
+**Service running** means Helix can work in your current Mac session after you quit the interface. **Start at macOS login** controls automatic startup after signing in to your Mac. If startup is off or unconfirmed, open Helix after each Mac login. **Wake this Mac** controls the separate, optional wake helper. Use **Manage…** to check [Background settings](../System/README.md).
+
 ## Set up a task
 
 1. Choose **New task**. Enter a title and instructions, check the project and ChatGPT profile, and set the date, time and zone. A new task defaults to one run tomorrow at 09:00 in the current zone. The zone stays fixed when you travel. Repeat options include daily, weekdays and weekly on the start date’s weekday.

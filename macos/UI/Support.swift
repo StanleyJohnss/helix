@@ -92,6 +92,7 @@ extension Color {
     }
 
     static let helixComposer = adaptive(.textBackgroundColor, 0x182D3E)
+    static let helixProjectStrip = adaptive(NSColor(white: 0.95, alpha: 1), 0x0F2232)
     static let helixComposerLine = adaptive(.separatorColor, 0x263848, highContrast: 0x718392)
     static let helixPlaceholder = adaptive(.secondaryLabelColor, 0x465666, highContrast: 0xB4C2D2)
     static let helixPersistent = adaptive(NSColor(srgbRed: 0.54, green: 0.24, blue: 0.60, alpha: 1), 0xE4C8F4)

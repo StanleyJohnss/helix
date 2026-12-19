@@ -41,12 +41,14 @@
 
 ; Commands cannot detach from their supervising process group.
 (deny syscall-unix (syscall-number SYS_setsid SYS_setpgid))
-(deny file-write-unlink file-write-create
+; Protect the installation even when it lives inside the granted project.
+; Pin ancestor directories as well as the app, including permission changes.
+(deny file-write*
     (literal (param "ROOT"))
     (literal (param "NOTES"))
     (path-ancestors (param "PROGRAM"))
-    (path-ancestors (param "HOST")))
-(deny file-write* (literal (param "PROGRAM"))
+    (path-ancestors (param "HOST"))
+    (literal (param "PROGRAM"))
     (subpath (param "BUNDLE"))
     (subpath (param "HOST")))
 (deny process-exec file-map-executable (subpath (param "HOST")))
@@ -56,6 +58,10 @@
 ; Restrict common credential files and keep the retired source tree cold.
 ; SBPL regex does not support case-insensitive flags.
 (deny file-read* file-write* process-exec file-map-executable
+    (subpath (param "FEED"))
+    (prefix (param "UPDATE_STAGE"))
+    (prefix (param "BUILD_STAGE"))
+    (regex #"/[Cc][Oo][Nn][Tt][Rr][Oo][Ll][.][Ss][Oo][Cc][Kk]$")
     (regex #"/[Aa][Rr][Cc][Hh][Ii][Vv][Ee](/|$)")
     (regex #"/[.][Ee][Nn][Vv]([.][^/]*)?(/|$)")
     (regex #"/[.]([Gg][Ii][Tt]|[Ss][Ss][Hh]|[Aa][Ww][Ss]|[Gg][Nn][Uu][Pp][Gg]|[Kk][Uu][Bb][Ee]|[Cc][Oo][Dd][Ee][Xx]|[Hh][Ee][Ll][Ii][Xx]-[Ll][Oo][Cc][Aa][Ll])(/|$)")

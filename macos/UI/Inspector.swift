@@ -11,6 +11,7 @@ import SwiftUI
                 switch inspector {
                 case .usage: Text("Usage and activity").font(.headline)
                 case .step: Text("Activity details").font(.headline)
+                case .activity(let item): Text(item.kind.singular).font(.headline)
                 }
                 Spacer()
                 HelixIconButton("xmark", "Close Details") { session.inspector = nil }
@@ -24,12 +25,65 @@ import SwiftUI
                     case .usage: usage
                     case .step(let event):
                         HelixStep(session: session, event: event).id(event.number("id"))
+                    case .activity(let selected):
+                        if let item = selected.latest(in: session) {
+                            activity(item).id(item.id)
+                        } else {
+                            Text("This item is no longer in the recent list. Check the chat history for its result.")
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .padding(18)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+
+    @ViewBuilder private func activity(_ item: HelixActivityItem) -> some View {
+        let state = item.state
+        HStack {
+            Image(systemName: state.symbol).foregroundStyle(state.color)
+            Text(state.text).fontWeight(.medium)
+            Spacer(minLength: 4)
+            Text(HelixFormat.date(item.record.number("started"))).font(.callout).foregroundStyle(.secondary)
+        }
+        switch item.kind {
+        case .subagent:
+            let assignment = item.event.string("text", item.title)
+            let clipped = assignment.unicodeScalars.count > 2048
+            Text(clipped ? "Assignment preview" : "Assignment").font(.headline)
+            Text(verbatim: clipped ? String(assignment.unicodeScalars.prefix(2048)) + "…" : assignment)
+                .textSelection(.enabled)
+            let summary = item.record.string("summary")
+            if !summary.isEmpty {
+                let partial = summary.unicodeScalars.count > 1024
+                Text(item.active ? "Latest update" : partial ? "Result preview" : "Result").font(.headline)
+                if partial || item.active {
+                    Text(verbatim: partial ? String(summary.unicodeScalars.prefix(1024)) + "…" : summary)
+                        .textSelection(.enabled)
+                } else {
+                    HelixMarkdown(text: summary, citations: [])
+                }
+            }
+            if let run = session.runs.first(where: { $0.recordID == item.run && !$0.string("parent").isEmpty }) {
+                agentFiles(run)
+            }
+        case .command:
+            HelixStep(session: session, event: item.event, activity: item)
+        }
+    }
+
+    private func agentFiles(_ run: HelixObject) -> some View {
+        Button("Show Agent Files") {
+            guard session.runs.contains(where: { $0.recordID == run.recordID }),
+                  let folder = HelixLocalFolder.agent(run) else {
+                session.failure = "This agent’s folder is unavailable."
+                return
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([folder])
+        }
+        .help("Reveal this agent’s isolated working folder in Finder")
     }
 
     @ViewBuilder private var usage: some View {
@@ -68,7 +122,7 @@ import SwiftUI
         LabeledContent("Local history", value: ByteCountFormatter.string(
             fromByteCount: session.snapshot.number("bytes"), countStyle: .file
         ))
-        Text("Across all projects. To delete saved records, open a chat or project’s shortcut menu.")
+        Text("Across all chats and projects. To delete saved records, open a chat or project’s shortcut menu.")
             .font(.callout).foregroundStyle(.secondary)
         Divider()
         ForEach(runs.reversed(), id: \.recordID) { run in
@@ -87,15 +141,7 @@ import SwiftUI
                         .foregroundStyle(.secondary)
                 }
                 if !run.string("parent").isEmpty {
-                    Button("Show Agent Files") {
-                        guard session.runs.contains(where: { $0.recordID == run.recordID }),
-                              let folder = HelixAgentFolder.url(root: Transport.root, run: run) else {
-                            session.failure = "This agent’s folder is unavailable."
-                            return
-                        }
-                        NSWorkspace.shared.activateFileViewerSelecting([folder])
-                    }
-                    .help("Reveal this agent’s isolated working folder in Finder")
+                    agentFiles(run)
                 }
                 let counters = run.object("usage")
                 if let last = counters["last_input"] as? NSNumber {
@@ -113,18 +159,29 @@ import SwiftUI
 @MainActor private struct HelixStep: View {
     @ObservedObject var session: HelixSession
     let event: HelixObject
+    var activity: HelixActivityItem?
     @State private var source: HelixObject = [:]
     @State private var loading = false
     @State private var input = ""
+    @State private var fullCommand: String?
 
     private var data: HelixObject { event.object("data") }
     private var run: String { event.string("run") }
     private var job: String { data.string("job") }
+    private var liveJob: HelixObject? {
+        guard session.current, session.connected, !job.isEmpty,
+              session.runs.contains(where: { $0.recordID == run && $0.isActive }) else { return nil }
+        return session.snapshot.rows("background_commands").first {
+            $0.recordID == job && $0.string("run") == run && $0.string("status") == "running" && $0.flag("controllable")
+        }
+    }
 
     var body: some View {
-        Label(event.string("text"), systemImage: HelixFormat.icon(event))
-            .font(.headline).textSelection(.enabled)
-        Text(HelixFormat.date(event.number("at"))).foregroundStyle(.secondary)
+        if activity == nil {
+            Label(event.string("text"), systemImage: HelixFormat.icon(event))
+                .font(.headline).textSelection(.enabled)
+            Text(HelixFormat.date(event.number("at"))).foregroundStyle(.secondary)
+        }
         if let duration = data["duration_ms"] as? NSNumber {
             LabeledContent("Duration", value: "\(duration.intValue) ms")
         }
@@ -135,13 +192,39 @@ import SwiftUI
             Link(data.string("title", url.absoluteString), destination: url)
                 .textSelection(.enabled).help(url.absoluteString)
         }
-        if let command = data["command"] as? String { HelixCodeBlock(language: "Command", source: command) }
-        if let output = data["output"] as? String, !output.isEmpty { HelixCodeBlock(language: "Output", source: output) }
-        if let error = data["error"] as? String { Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled) }
-        if !job.isEmpty && session.runs.first(where: { $0.recordID == run })?.isActive == true {
-            process
+        if let command = fullCommand ?? data["command"] as? String, !command.isEmpty {
+            if activity != nil && fullCommand == nil && !data.string("command_source").isEmpty {
+                commandPreview(command)
+            } else {
+                HelixCodeBlock(language: "Command", source: command)
+            }
+        } else if let activity {
+            Text(verbatim: activity.title).textSelection(.enabled)
         }
+        if let output = data["output"] as? String, !output.isEmpty {
+            HelixCodeBlock(language: activity == nil ? "Output" : "Output preview", source: output)
+        }
+        if let error = data["error"] as? String { Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled) }
+        if let liveJob { process(interactive: liveJob.flag("interactive")) }
         if !data.string("source_id").isEmpty { archive }
+    }
+
+    // A truncated shell command must never be offered as a copyable command.
+    private func commandPreview(_ command: String) -> some View {
+        let key = "command-" + job
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Command preview").font(.callout.weight(.medium)).foregroundStyle(.secondary)
+            Text(verbatim: command).font(.body.monospaced()).lineLimit(4)
+            Button("Show Full Command") {
+                session.request("command.full", ["run": run, "source_id": data.string("command_source")], key: key) { result in
+                    fullCommand = (result as? HelixObject)?["text"] as? String
+                }
+            }
+            .disabled(session.working.contains(key) || !session.connected)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 12))
     }
 
     @ViewBuilder private var archive: some View {
@@ -174,21 +257,28 @@ import SwiftUI
         }
     }
 
-    @ViewBuilder private var process: some View {
+    @ViewBuilder private func process(interactive: Bool) -> some View {
         Divider()
-        Text("Background process").font(.headline)
-        Text(job).textSelection(.enabled).font(.caption.monospaced())
-        TextField("Standard input", text: $input, axis: .vertical).lineLimit(1...5)
+        Text("Process controls").font(.headline)
+        if interactive { TextField("Standard input", text: $input, axis: .vertical).lineLimit(1...5) }
         HStack {
-            Button("Send") {
-                session.request("job.control", ["run": run, "job": job, "stdin": input + "\n"]) { _ in input = "" }
-            }
-            Button("Close Input") {
-                session.request("job.control", ["run": run, "job": job, "stdin": "", "eof": true])
+            if interactive {
+                Button("Send") {
+                    guard liveJob?.flag("interactive") == true else { return }
+                    let sent = input
+                    session.request("job.control", ["run": run, "job": job, "stdin": sent + "\n"]) { _ in
+                        if input == sent { input = "" }
+                    }
+                }
+                Button("Close Input") {
+                    guard liveJob?.flag("interactive") == true else { return }
+                    session.request("job.control", ["run": run, "job": job, "stdin": "", "eof": true])
+                }
             }
             Menu("Signal") {
                 ForEach(["INT", "TERM", "KILL"], id: \.self) { signal in
                     Button("SIG" + signal) {
+                        guard liveJob != nil else { return }
                         session.request("job.control", ["run": run, "job": job, "signal": signal])
                     }
                 }
@@ -199,27 +289,38 @@ import SwiftUI
 }
 
 
-enum HelixAgentFolder {
-    /// Resolve only the service-owned child ID. Neither a model-provided path
-    /// nor a symlink inside the private data directory can choose the target.
-    static func url(root: URL, run: HelixObject) -> URL? {
-        let id = run.recordID
-        guard root.isFileURL, !run.string("parent").isEmpty,
-              let uuid = UUID(uuidString: id), uuid.uuidString.lowercased() == id else { return nil }
+@MainActor enum HelixLocalFolder {
+    static func agent(_ run: HelixObject) -> URL? {
+        guard !run.string("parent").isEmpty else { return nil }
+        return folder(id: run.recordID, chat: false)
+    }
+
+    static func chat(_ thread: HelixObject) -> URL? {
+        folder(id: thread.recordID, chat: true)
+    }
+
+    /// Neither a model-provided path nor a symlink inside the private data
+    /// directory can choose the Finder target. Never create a workspace here.
+    private static func folder(id: String, chat: Bool) -> URL? {
+        guard let uuid = UUID(uuidString: id), uuid.uuidString.lowercased() == id else { return nil }
+        var location = Transport.root
         let flags = O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC
-        let base = open(root.path, flags)
-        guard base >= 0 else { return nil }
-        defer { close(base) }
-        let children = openat(base, "children", flags)
-        guard children >= 0 else { return nil }
-        defer { close(children) }
-        let child = openat(children, id, flags)
-        guard child >= 0 else { return nil }
-        defer { close(child) }
-        for fd in [base, children, child] {
+        var fd = open(location.path, flags)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        func owned() -> Bool {
             var info = stat()
-            guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFDIR else { return nil }
+            return fstat(fd, &info) == 0 && info.st_uid == geteuid() && info.st_mode & S_IFMT == S_IFDIR
         }
-        return root.appendingPathComponent("children", isDirectory: true).appendingPathComponent(id, isDirectory: true)
+        guard owned() else { return nil }
+        for component in chat ? ["chats", id, "workspace"] : ["children", id] {
+            let child = openat(fd, component, flags)
+            guard child >= 0 else { return nil }
+            close(fd)
+            fd = child
+            guard owned() else { return nil }
+            location.appendPathComponent(component, isDirectory: true)
+        }
+        return location
     }
 }

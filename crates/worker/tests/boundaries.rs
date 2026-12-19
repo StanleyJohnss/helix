@@ -215,3 +215,145 @@ async fn read_only_job_can_edit_notes_but_not_the_project() -> Result<()> {
     assert_eq!(fs::read_to_string(f.root.join("existing"))?, "original");
     Ok(())
 }
+
+#[tokio::test]
+async fn standalone_chat_gets_only_its_own_workspace() -> Result<()> {
+    let f = Fixture::new()?;
+    let data = f.dir.path().canonicalize()?;
+    let chats = data.join("chats");
+    let owner = chats.join("f880601a-b527-4211-a971-8a1caa3aeb3a");
+    let cwd = owner.join("workspace");
+    let other = chats.join("d8e079bf-bc3a-4b61-b5f3-ee3e0aab65e7/workspace");
+    fs::create_dir_all(&cwd)?;
+    fs::create_dir_all(&other)?;
+    fs::create_dir_all(chats.join("invalid/workspace"))?;
+    fs::write(other.join("message"), "other")?;
+    fs::write(owner.join("metadata"), "private")?;
+    symlink(&other, cwd.join("another-chat"))?;
+    for path in [
+        &chats,
+        &owner,
+        &chats.join("invalid/workspace"),
+        &cwd.join("another-chat"),
+    ] {
+        assert!(helix_worker::project_root(path, &data).is_err());
+    }
+    let result = f.worker.execute(
+        "standalone", &cwd, &data.join("log"),
+        json!({"op":"bash","command":r#"
+            printf local > message
+            cat message
+            for file in ../metadata another-chat/message ../../d8e079bf-bc3a-4b61-b5f3-ee3e0aab65e7/workspace/message; do
+                if cat "$file" 2>/dev/null; then exit 21; fi
+                if (printf changed > "$file") 2>/dev/null; then exit 22; fi
+            done
+        "#}), CancellationToken::new(),
+    ).await?;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["preview"], "local");
+    assert_eq!(fs::read_to_string(other.join("message"))?, "other");
+    Ok(())
+}
+
+// Run this one test in a temporary copy of the test executable so current_exe()
+// has the same layout as the packaged service. No path override in production.
+#[tokio::test]
+async fn project_containing_helix_protects_its_installation() -> Result<()> {
+    let running = std::env::current_exe()?.canonicalize()?;
+    if running
+        .file_name()
+        .is_some_and(|n| n == "worker-fixture-host")
+    {
+        let project = std::env::current_dir()?.canonicalize()?;
+        let data = project.parent().unwrap().join("private");
+        assert!(project.starts_with("/private/tmp"));
+        assert_eq!(
+            running,
+            project.join("dist/Helix.app/Contents/MacOS/worker-fixture-host")
+        );
+        let worker = Worker::with_private_root(&data)?;
+        let result = worker.execute(
+            "check", &project, &data.join("log"),
+            json!({"op":"bash","command":r#"
+                printf worked > source.txt
+                printf allowed > dist/project.log
+                printf replacement > replacement
+                for file in dist/Helix.app/Contents/MacOS/helix-update dist/Helix.app/Contents/Info.plist dist/Updates/latest.json dist/.helix-update-next/manifest.json dist/.build.next/candidate .helix-local/update/channel.key; do
+                    if (printf changed > "$file") 2>/dev/null; then echo "Changed $file"; exit 21; fi
+                    if mv "$file" moved 2>/dev/null; then echo "Moved $file"; exit 22; fi
+                    if mv -f replacement "$file" 2>/dev/null; then echo "Replaced $file"; exit 27; fi
+                done
+                for dir in dist/Helix.app dist/Updates dist/.helix-update-next dist/.build.next .helix-local dist; do
+                    if mv "$dir" moved 2>/dev/null; then echo "Moved $dir"; exit 23; fi
+                    if chmod +t "$dir" 2>/dev/null; then echo "Changed mode $dir"; exit 28; fi
+                done
+                if cat .helix-local/update/channel.key 2>/dev/null; then exit 24; fi
+                if mkdir dist/.helix-update-new 2>/dev/null; then exit 25; fi
+                if mkdir dist/.build.new 2>/dev/null; then exit 26; fi
+                if test -d dist/helix.app; then
+                    if mkdir dist/.HELIX-UPDATE-new 2>/dev/null; then exit 29; fi
+                    if (printf changed > dist/updates/latest.json) 2>/dev/null; then exit 30; fi
+                fi
+                if (printf changed > linked-updater) 2>/dev/null; then exit 31; fi
+                cat source.txt
+            "#}), CancellationToken::new(),
+        ).await?;
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["preview"], "worked");
+        for blocked in [
+            "dist/Helix.app",
+            "dist/Updates",
+            "dist/.helix-update-next",
+            "dist/.build.next",
+            ".helix-local/update",
+        ] {
+            assert!(
+                helix_worker::project_root(&project.join(blocked), &data).is_err(),
+                "{blocked}"
+            );
+        }
+        return Ok(());
+    }
+
+    let temp = tempfile::tempdir_in("/private/tmp")?;
+    let project = temp.path().join("Project Folder");
+    let bin = project.join("dist/Helix.app/Contents/MacOS");
+    fs::create_dir_all(&bin)?;
+    fs::create_dir(temp.path().join("private"))?;
+    let fixture = bin.join("worker-fixture-host");
+    fs::copy(running, &fixture)?;
+    fs::copy(env!("CARGO_BIN_EXE_helix-worker"), bin.join("helix-worker"))?;
+    let protected = [
+        "dist/Helix.app/Contents/MacOS/helix-update",
+        "dist/Helix.app/Contents/Info.plist",
+        "dist/Updates/latest.json",
+        "dist/.helix-update-next/manifest.json",
+        "dist/.build.next/candidate",
+        ".helix-local/update/channel.key",
+    ];
+    for name in protected {
+        let target = project.join(name);
+        fs::create_dir_all(target.parent().unwrap())?;
+        fs::write(target, "fixture")?;
+    }
+    symlink(bin.join("helix-update"), project.join("linked-updater"))?;
+    let child = tokio::process::Command::new(fixture)
+        .args([
+            "--exact",
+            "project_containing_helix_protects_its_installation",
+        ])
+        .current_dir(&project)
+        .output()
+        .await?;
+    assert!(
+        child.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(fs::read_to_string(project.join("source.txt"))?, "worked");
+    for name in protected {
+        assert_eq!(fs::read_to_string(project.join(name))?, "fixture");
+    }
+    Ok(())
+}

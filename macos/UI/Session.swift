@@ -7,14 +7,16 @@ enum HelixPage: Equatable {
 
 enum HelixInspector {
     case step(HelixObject)
+    case activity(HelixActivityItem)
     case usage
 }
 
 enum HelixDialog: Identifiable {
-    case newProject, update, deleteProject(HelixObject), deleteThread(HelixObject)
+    case newProject, linkProject(String), update, deleteProject(HelixObject), deleteThread(HelixObject)
     var id: String {
         switch self {
         case .newProject: return "new"
+        case .linkProject(let id): return "link-" + id
         case .update: return "update"
         case .deleteProject(let record), .deleteThread(let record): return record.recordID
         }
@@ -34,6 +36,11 @@ enum HelixDialog: Identifiable {
     var expanded: [String: Bool] = [:]
     var visibleRow: String?
     var pinned = true
+
+    func resetWorkspace() {
+        grants.removeAll()
+        topic = ""
+    }
 
     func attach(_ urls: [URL]) {
         for url in urls where url.isFileURL && !files.contains(url.path) {
@@ -104,6 +111,11 @@ enum HelixDialog: Identifiable {
     }
     var thread: HelixObject? { threads.first { $0.recordID == threadID } }
     var project: HelixObject? { projects.first { $0.recordID == thread?.string("project") } }
+    var standalone: Bool { thread?.flag("standalone") == true }
+    var assigningProject: Bool { threadID.map { working.contains("assign-" + $0) } ?? false }
+    var canAssignProject: Bool {
+        current && connected && !assigningProject && active == nil && thread?.flag("can_assign") == true
+    }
     var current: Bool { threadID != nil && snapshot.string("thread") == threadID }
     var hasEarlier: Bool { current && snapshot.flag("has_earlier") }
     var runs: [HelixObject] { current ? snapshot.rows("runs") : [] }
@@ -313,6 +325,12 @@ enum HelixDialog: Identifiable {
     private func apply(_ new: HelixObject) {
         let previousAccount = provider.string("account")
         let previousGmail = gmail.string("account")
+        if !drafts.isEmpty {
+            let projects = Dictionary(uniqueKeysWithValues: threads.map { ($0.recordID, $0.string("project")) })
+            for item in new.rows("threads") where projects[item.recordID] != nil {
+                if projects[item.recordID] != item.string("project") { drafts[item.recordID]?.resetWorkspace() }
+            }
+        }
         snapshot = new
         HelixUsageWindow.shared.update(provider: provider)
         if fetched {
@@ -407,25 +425,45 @@ enum HelixDialog: Identifiable {
 
     func newChat(in project: String? = nil) {
         guard connected else { openWindow(); return }
-        guard let id = project ?? self.project?.recordID ?? projects.first?.recordID else {
-            dialog = .newProject
-            openWindow()
-            return
-        }
-        request("thread.create", ["project": id], key: "newChat") { result in
+        let args: HelixObject = project.map { ["project": $0] } ?? [:]
+        request("thread.create", args, key: "newChat") { result in
             if let id = (result as? HelixObject)?["id"] as? String {
                 self.show(.chat(id))
             }
         }
     }
 
-    func newProject(name: String, path: String?) {
+    func assignProject(_ id: String?, to threadID: String) {
+        guard self.threadID == threadID, canAssignProject, !draft(threadID).sending, let thread else { return }
+        let old = thread["project"] as? String
+        guard old != id else { return }
+        let args: HelixObject = [
+            "thread": threadID, "project": id as Any? ?? NSNull(), "from_project": old as Any? ?? NSNull()
+        ]
+        request("thread.assign", args, key: "assign-" + threadID) { result in
+            // Keep text, explicit attachments and the editor's selection in
+            // place. Access granted to one folder cannot carry to another.
+            self.drafts[threadID]?.resetWorkspace()
+            if let updated = result as? HelixObject, updated["project"] != nil,
+               updated.recordID == threadID, let index = self.threads.firstIndex(where: { $0.recordID == threadID }) {
+                var threads = self.threads
+                threads[index].merge(updated) { _, fresh in fresh }
+                self.snapshot["threads"] = threads
+            }
+        }
+    }
+
+    func newProject(name: String, path: String?, forChat thread: String? = nil) {
         var args: HelixObject = ["name": name]
         if let path { args["path"] = path }
         request("project.create", args, key: "newProject") { value in
             if let id = (value as? HelixObject)?["id"] as? String {
                 self.dialog = nil
-                self.newChat(in: id)
+                if let thread {
+                    self.assignProject(id, to: thread)
+                } else {
+                    self.newChat(in: id)
+                }
             }
         }
     }
@@ -437,7 +475,7 @@ enum HelixDialog: Identifiable {
     func submit(_ id: String) async throws {
         let draft = draft(id)
         let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !draft.sending, !text.isEmpty, current, threadID == id, connected else { return }
+        guard !draft.sending, !assigningProject, !text.isEmpty, current, threadID == id, connected else { return }
         draft.sending = true
         defer { draft.sending = false }
         if let active {
@@ -445,8 +483,9 @@ enum HelixDialog: Identifiable {
             _ = try await transport.send("steer", ["run": active.recordID, "text": text])
         } else {
             guard canStart else { openSettings("chatgpt"); return }
+            guard let thread else { return }
             var args: HelixObject = [
-                "thread": id, "text": text, "mode": draft.mode,
+                "thread": id, "project": thread["project"] ?? NSNull(), "text": text, "mode": draft.mode,
                 "grants": draft.grants.sorted(), "files": draft.files
             ]
             let topic = draft.topic.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -515,10 +554,10 @@ enum HelixDialog: Identifiable {
             transport.suspend()
             do {
                 if !fixture {
-                    if HelixServices.wakeEnabled || HelixServices.wakeStatus == "Needs approval" {
+                    if HelixServices.wakeRegistration.registered {
                         try await HelixServices.setWake(false)
                     }
-                    if HelixServices.agentEnabled || HelixServices.agentStatus == "Needs approval" {
+                    if HelixServices.agentRegistration.registered {
                         try await HelixServices.setAgent(false)
                     }
                 }
@@ -593,16 +632,43 @@ extension HelixSession {
         do {
             // Deferred installs may be much later than the original click.
             // The editor and the approval state must still be independent.
-            NSApp.mainWindow?.makeFirstResponder(nil)
-            try checkpoint(preflight: false)
-            restarting = true
-            generation += 1
-            poller?.cancel()
-            transport.suspend()
+            try prepareRestart(forUpdate: true)
             exitForUpdate()
         } catch {
             failure = "Helix couldn’t save your drafts for the update. The window will stay open. Check free space and folder permissions."
         }
+    }
+
+    func prepareRestart(forUpdate: Bool) throws {
+        if !forUpdate {
+            guard connected, !restarting, working.isEmpty, savingStates.isEmpty,
+                  !drafts.values.contains(where: { $0.sending }), transport.canRelaunch,
+                  !["deferred", "installing"].contains(update.string("status")) else {
+                throw HelixRestartError.busy
+            }
+        }
+        NSApp.mainWindow?.makeFirstResponder(nil)
+        try checkpoint(preflight: false)
+        if forUpdate {
+            transport.suspend()
+        } else {
+            do { try transport.yieldInterface() }
+            catch {
+                try? HelixRestartState.clear(Transport.root)
+                throw error
+            }
+        }
+        restarting = true
+        generation += 1
+        poller?.cancel()
+    }
+
+    func resumeAfterFailedRestart() -> Bool {
+        guard transport.recoverInterface() else { return false }
+        try? HelixRestartState.clear(Transport.root)
+        restarting = false
+        start()
+        return true
     }
 
     func checkpoint(preflight: Bool) throws {
@@ -644,7 +710,7 @@ extension HelixSession {
             sidebar = state.sidebar
             restoredCheckpoint = true
         } catch {
-            failure = "Helix couldn’t finish restoring drafts after the update. The restart file has been kept in Application Support."
+            failure = "Helix couldn’t finish restoring drafts. The restart file has been kept in Application Support."
         }
     }
 }

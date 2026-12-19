@@ -16,6 +16,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private var picker: NSSavePanel?
     private var activeDownload: WKDownload?
     @Published private(set) var transfer = ""
+    var isSelected: () -> Bool = { false }
     var newPage: ((WKWebViewConfiguration) -> WKWebView?)?
     var closePopup: (() -> Void)?
     @Published private(set) var title = "New Tab"
@@ -55,8 +56,10 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         web.load(URLRequest(url: url, timeoutInterval: 30))
     }
 
+    func dismissPicker() { picker?.cancel(nil) }
+
     func stop() {
-        picker?.cancel(nil)
+        dismissPicker()
         if let download = activeDownload {
             activeDownload = nil
             transfer = "Download cancelled"
@@ -129,7 +132,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
                   completionHandler: @escaping (URL?) -> Void) {
-        guard let window = web.window, window.isVisible, HelixBrowserSafety.unlocked(),
+        guard isSelected(), let window = web.window, window.isVisible, !window.isMiniaturized, HelixBrowserSafety.unlocked(),
               let site = HelixBrowserSafety.origin(response.url), activeDownload == nil, picker == nil
             else { completionHandler(nil); return }
         let panel = NSSavePanel()
@@ -144,7 +147,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         transfer = "Choose where to save"
         panel.beginSheetModal(for: window) { [weak self] result in
             defer { self?.picker = nil }
-            guard let self, result == .OK, self.navigation == before, self.web.window === window,
+            guard let self, result == .OK, self.isSelected(), self.navigation == before, self.web.window === window,
                   window.isVisible, HelixBrowserSafety.unlocked(), let url = panel.url,
                   !FileManager.default.fileExists(atPath: url.path) else {
                 self?.transfer = result == .OK ? "Choose a new filename" : "Download cancelled"
@@ -203,7 +206,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     // choice only if the same page remains visible at the end of the sheet.
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
-        guard frame.isMainFrame, let site = origin, let window = webView.window, window.isVisible,
+        guard isSelected(), frame.isMainFrame, let site = origin, let window = webView.window, window.isVisible, !window.isMiniaturized,
               picker == nil, HelixBrowserSafety.unlocked() else { completionHandler(nil); return }
         let panel = NSOpenPanel()
         picker = panel
@@ -215,7 +218,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
         panel.beginSheetModal(for: window) { [weak self] response in
             defer { self?.picker = nil }
-            guard let self, response == .OK, self.navigation == before, self.origin == site,
+            guard let self, response == .OK, self.isSelected(), self.navigation == before, self.origin == site,
                   self.web.window === window, window.isVisible, HelixBrowserSafety.unlocked()
             else { self?.transfer = "Selection cancelled"; completionHandler(nil); return }
             self.transfer = "File selected"

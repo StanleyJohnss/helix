@@ -3,28 +3,7 @@ import SwiftUI
 import WebKit
 
 @MainActor
-private final class HelixWebWindow: NSWindow {
-    weak var broker: HelixBrowserBroker?
-
-    // Only events in the embedded web view trigger a takeover. Agent-generated
-    // DOM events never pass through the AppKit event queue.
-    override func sendEvent(_ event: NSEvent) {
-        if let broker, broker.owner != nil, let web = broker.current?.web {
-            switch event.type {
-            case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-                if web.bounds.contains(web.convert(event.locationInWindow, from: nil)) { broker.handoff() }
-            case .keyDown:
-                if let responder = firstResponder as? NSView,
-                   responder === web || responder.isDescendant(of: web) { broker.handoff() }
-            default: break
-            }
-        }
-        super.sendEvent(event)
-    }
-}
-
-@MainActor
-final class HelixBrowserBroker: NSObject, ObservableObject, NSWindowDelegate {
+final class HelixBrowserBroker: NSObject, ObservableObject {
     static let shared = HelixBrowserBroker()
     static var help: [String: Any] {
         guard let url = Bundle.main.url(forResource: "HelixBrowserHelp", withExtension: "json"),
@@ -34,10 +13,10 @@ final class HelixBrowserBroker: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     let personal = HelixPersonalTab()
-    private let mac = HelixMacControl()
+    private var mac: HelixMacControl?
     private let store: WKWebsiteDataStore
     private let script: String?
-    private var window: NSWindow?
+    @Published private(set) var isPresented = false
     private var generation = UUID()
     private var executing: String?
     private let pausePreference = "HelixManualControl"
@@ -78,34 +57,43 @@ final class HelixBrowserBroker: NSObject, ObservableObject, NSWindowDelegate {
         if owner != nil || personal.site != nil { handoff() }
     }
 
+    func toggle() {
+        if isPresented { hideBrowser() } else { showBrowser() }
+    }
+
     func showBrowser() {
         guard !clearing else { return }
-        if window == nil {
-            let frame = NSRect(x: 0, y: 0, width: 1060, height: 730)
-            let window = HelixWebWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                                  backing: .buffered, defer: false)
-            window.title = "Helix Browser"
-            window.broker = self
-            window.delegate = self
-            window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: HelixBrowserWindow(broker: self))
-            window.minSize = NSSize(width: 490, height: 320)
-            window.setContentSize(frame.size)
-            window.center()
-            self.window = window
+        if current == nil { add(nil, owner: nil) }
+        isPresented = true
+        NotificationCenter.default.post(name: Notification.Name("HelixRevealBrowserPanel"), object: self)
+    }
+
+    func hideBrowser() {
+        guard isPresented else { return }
+        isPresented = false
+        current?.dismissPicker()
+        if owner != nil || executing != nil { handoff() }
+    }
+
+    // A mounted WebKit view can outlive a closing sidebar or a minimized
+    // window. Check both the requested presentation and the actual surface.
+    private func visible(_ tab: HelixWebTab) -> Bool {
+        guard isPresented, current === tab, let window = tab.web.window,
+              window.isVisible, !window.isMiniaturized, !NSApp.isHidden,
+              window.occlusionState.contains(.visible), window.attachedSheet == nil,
+              !tab.web.isHiddenOrHasHiddenAncestor, !tab.web.visibleRect.isEmpty else { return false }
+        return true
+    }
+
+    private func reveal(_ tab: HelixWebTab, active: () -> Bool) async throws {
+        showBrowser()
+        // SwiftUI attaches the selected web view on a later layout pass.
+        for _ in 0..<60 {
+            guard active(), isPresented, current === tab else { throw HelixBrowserError("Opening the browser was cancelled.") }
+            if visible(tab) { return }
+            try await Task.sleep(for: .milliseconds(25))
         }
-        if current == nil { _ = add(nil, owner: nil) }
-        window?.deminiaturize(nil)
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        if owner != nil { handoff() }
-    }
-
-    func windowWillMiniaturize(_ notification: Notification) {
-        if owner != nil { handoff() }
+        throw HelixBrowserError("Show the browser in the Helix window to continue.")
     }
 
     func open(_ url: URL) {
@@ -119,8 +107,12 @@ final class HelixBrowserBroker: NSObject, ObservableObject, NSWindowDelegate {
     func add(_ url: URL?, owner: String?, popup: WKWebViewConfiguration? = nil) -> HelixWebTab {
         let tab = HelixWebTab(store: store, owner: owner, script: script, popup: popup)
         if owner != nil { tab.authorizedOrigin = HelixBrowserSafety.origin(url) }
+        tab.isSelected = { [weak self, weak tab] in
+            guard let self, let tab else { return false }
+            return self.isPresented && self.current === tab
+        }
         tab.newPage = { [weak self, weak tab] config in
-            guard let self, let tab, self.current === tab, !self.clearing else { return nil }
+            guard let self, let tab, self.visible(tab), !self.clearing else { return nil }
             let child = self.add(nil, owner: tab.owner == self.owner ? self.owner : nil, popup: config)
             child.authorizedOrigin = tab.authorizedOrigin
             return child.web
@@ -142,7 +134,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject, NSWindowDelegate {
         tabs.removeAll { $0 === tab }
         if current === tab { current = tabs.last }
         if tabs.isEmpty {
-            if owner != nil { add(nil, owner: nil) } else { window?.close() }
+            if owner != nil { add(nil, owner: nil) } else { hideBrowser() }
         }
     }
 
@@ -157,7 +149,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject, NSWindowDelegate {
         for tab in tabs { tab.stop() }
         current = nil
         tabs.removeAll()
-        window?.close()
+        hideBrowser()
         await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
     }
 
@@ -187,7 +179,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject, NSWindowDelegate {
     private func release() {
         generation = UUID()
         executing = nil
-        mac.reset()
+        mac?.reset()
         personal.disconnect()
         if let owner {
             for tab in tabs where tab.owner == owner { tab.authorizedOrigin = nil; tab.stop() }
@@ -233,7 +225,9 @@ final class HelixBrowserBroker: NSObject, ObservableObject, NSWindowDelegate {
             let result: [String: Any]
             switch surface {
             case "mac":
-                result = try await mac.run(action, request: request, active: active)
+                let controller = mac ?? HelixMacControl()
+                mac = controller
+                result = try await controller.run(action, request: request, active: active)
             case "personal":
                 result = try await personal.run(action, request: request)
             default:
@@ -266,13 +260,20 @@ final class HelixBrowserBroker: NSObject, ObservableObject, NSWindowDelegate {
             if request["origin"] as? String != origin {
                 throw HelixBrowserError("The requested address does not match the approved origin.")
             }
-            let tab = add(url, owner: caller)
+            let tab = add(nil, owner: caller)
+            tab.authorizedOrigin = origin
             owner = caller
             state = "Opening a page"
-            showBrowser()
+            do {
+                try await reveal(tab, active: active)
+            } catch {
+                if active(), current === tab { handoff() }
+                throw error
+            }
+            tab.load(url)
             for _ in 0..<240 {
                 try await Task.sleep(for: .milliseconds(50))
-                guard active(), current === tab else { throw HelixBrowserError("Opening the tab was cancelled.") }
+                guard active(), current === tab, isPresented else { throw HelixBrowserError("Opening the tab was cancelled.") }
                 if !tab.loading && (tab.origin != nil || tab.failure != nil || tab.blockedOrigin != nil) { break }
             }
             var result: [String: Any] = ["tab": tab.id, "origin": tab.origin ?? origin, "loading": tab.loading, "ok": true]
@@ -292,22 +293,24 @@ final class HelixBrowserBroker: NSObject, ObservableObject, NSWindowDelegate {
         let origin = try HelixBrowserSafety.requireOrigin(request)
         guard let id = request["tab"] as? String, let tab = tabs.first(where: { $0.id == id }),
               tab.owner == caller, tab.origin == origin else { throw HelixBrowserError("Check the task, tab ID and current site.") }
-        if action == "select" { select(tab); showBrowser(); return ["ok": true] }
+        if action == "select" {
+            select(tab)
+            try await reveal(tab, active: active)
+            return ["ok": true]
+        }
         if action == "close" { close(tab); return ["ok": true] }
         if action == "status" {
-            return ["ok": true, "loading": tab.loading, "selected": current === tab,
+            return ["ok": true, "loading": tab.loading, "selected": current === tab, "visible": visible(tab),
                     "file_status": tab.transfer, "blocked_origin": tab.blockedOrigin ?? ""]
         }
         guard ["read", "type", "click", "snapshot", "scroll", "upload"].contains(action)
             else { throw HelixBrowserError("Unsupported browser action.") }
-        let visible = { [weak self, weak tab] in
-            self?.current === tab && self?.window?.isVisible == true && self?.window?.isMiniaturized == false &&
-                tab?.web.window != nil && tab?.origin == origin
+        guard visible(tab) else { throw HelixBrowserError("Select the intended tab in the Helix browser panel first.") }
+        var result = try await tab.interact(request, lease: generation.uuidString) {
+            active() && visible(tab) && tab.origin == origin
         }
-        guard visible() else { throw HelixBrowserError("Select the intended tab in Helix Browser first.") }
-        var result = try await tab.interact(request, lease: generation.uuidString) { active() && visible() }
         if result["ok"] as? Bool == true, action == "read" || action == "snapshot" {
-            guard visible() else { throw HelixBrowserError("The page changed.") }
+            guard visible(tab), tab.origin == origin else { throw HelixBrowserError("The page changed.") }
             result["origin"] = origin
             result["tab"] = tab.id
         }

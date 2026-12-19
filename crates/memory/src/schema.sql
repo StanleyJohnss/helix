@@ -58,3 +58,12 @@ CREATE TRIGGER IF NOT EXISTS memory_remove_view AFTER DELETE ON memory_blocks
 BEGIN
     DELETE FROM memory_views WHERE owner=old.id;
 END;
+
+-- Earlier revisions keep their original source IDs for provenance. A return
+-- to a previous project must never reactivate an earlier external selection.
+CREATE TABLE IF NOT EXISTS memory_scope_limits (
+    project TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    through_revision INTEGER NOT NULL,
+    PRIMARY KEY(project, thread)
+);

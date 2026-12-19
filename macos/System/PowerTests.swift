@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import IOKit.pwr_mgt
+import ServiceManagement
 
 // Compile into a separate, unprivileged process. The tests never use the system queue.
 private final class Fixture: PowerQueue {
@@ -150,6 +151,10 @@ private enum PowerTests {
     }
 
     @MainActor private static func verifyTestSettings() async throws {
+        // macOS 27 can return notFound for a correctly bundled, unregistered agent.
+        let agent = HelixServices.Registration.resolve(.notFound, embedded: true)
+        precondition(agent.canEnable && !agent.registered, "The user must be able to request startup without claiming success")
+        precondition(!HelixServices.Registration.resolve(.notFound, embedded: false).canEnable)
         precondition(!HelixServices.agentEnabled && !HelixServices.wakeEnabled)
         try await HelixServices.setAgent(false)
         try await HelixServices.setWake(false)

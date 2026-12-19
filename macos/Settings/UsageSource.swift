@@ -26,24 +26,21 @@ struct WebAllowance {
     let limits: [UsageLimit]
     let observed: Date
     let validUntil: Date
+    let resets: [UsageLimit.Period: Date]
+    var limiting: UsageLimit? { limits.min { $0.remaining < $1.remaining } }
 
-    init(account: String, limits: [UsageLimit], observed: Date) {
+    init(account: String, limits: [UsageLimit], observed: Date, timeZone: TimeZone = .current) {
         self.account = account
         self.limits = limits
         self.observed = observed
-        var lifetime: TimeInterval = 300
+        var deadlines: [UsageLimit.Period: Date] = [:]
         for limit in limits {
-            guard let reset = limit.reset?.lowercased() else { continue }
-            let duration = reset.drop(while: { !$0.isNumber })
-            let digits = duration.prefix(while: \.isNumber)
-            let units = duration.dropFirst(digits.count).drop(while: \.isWhitespace)
-            guard let number = Double(digits) else { continue }
-            if units == "s" || units.hasPrefix("sec") || units.hasPrefix("сек") { lifetime = min(lifetime, number) }
-            if units == "m" || units.hasPrefix("min") || units.hasPrefix("мин") || units == "м" {
-                lifetime = min(lifetime, number * 60)
-            }
+            guard let label = limit.reset else { continue }
+            deadlines[limit.period] = UsageReset.parse(label, at: observed, in: timeZone, period: limit.period)
         }
-        validUntil = observed.addingTimeInterval(lifetime)
+        resets = deadlines
+        let expiry = observed.addingTimeInterval(300)
+        validUntil = min(expiry, deadlines.values.min() ?? expiry)
     }
 
     func current(for account: String?, now: Date) -> Bool {
@@ -51,6 +48,128 @@ struct WebAllowance {
     }
 }
 
+/// Resolve the visible label once, at observation. Redrawing the control
+/// must not restart a relative countdown or extend the document's lifetime.
+enum UsageReset {
+    static func countdown(until date: Date, now: Date) -> String? {
+        let interval = date.timeIntervalSince(now)
+        guard interval > 0 else { return nil }
+        let seconds = Int(interval)
+        if seconds >= 86400 { return "\(seconds / 86400)d \((seconds / 3600) % 24)h" }
+        if seconds >= 3600 {
+            return String(format: "%dh %02dm", seconds / 3600, (seconds / 60) % 60)
+        }
+        return seconds < 60 ? "<1m" : "\(seconds / 60)m"
+    }
+
+    static func parse(_ raw: String, at start: Date, in zone: TimeZone, period: UsageLimit.Period) -> Date? {
+        let text = raw.lowercased().replacing(#/[\s,·]+/#, with: " ").trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty, text.count <= 60 else { return nil }
+        let horizon: TimeInterval = switch period {
+        case .fiveHours: 5 * 3600 + 60
+        case .weekly: 8 * 86400
+        case .monthly: 32 * 86400
+        }
+        if let duration = duration(text) {
+            return duration <= horizon ? start.addingTimeInterval(duration) : nil
+        }
+
+        // A time without a date denotes the next occurrence. Never turn a
+        // stale clock into a multi-day estimate outside this period.
+        guard let clock = text.wholeMatch(of: #/(?:(.+?) )?([0-9]{1,2}):([0-5][0-9])(?: *([ap]m))?(?: *(utc|gmt)(?:([+-])([0-9]{1,2})(?::?([0-5][0-9]))?)?)?/#),
+              var hour = Int(clock.2), let minute = Int(clock.3), hour < 24 else { return nil }
+        if let meridiem = clock.4 {
+            guard (1...12).contains(hour) else { return nil }
+            hour = hour % 12 + (meridiem == "pm" ? 12 : 0)
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        if clock.5 != nil {
+            let hours = Int(clock.7 ?? "0") ?? 0
+            let minutes = Int(clock.8 ?? "0") ?? 0
+            let offset = (hours * 3600 + minutes * 60) * (clock.6 == "-" ? -1 : 1)
+            guard abs(offset) <= 14 * 3600, let explicit = TimeZone(secondsFromGMT: offset) else { return nil }
+            calendar.timeZone = explicit
+        }
+        let words = (clock.1 ?? "").split(separator: " ").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+            .filter { !["on", "at", "в", "г"].contains($0) }
+        let day = calendar.startOfDay(for: start)
+        let target: Date?
+        if words.isEmpty || words == ["today"] || words == ["сегодня"] || words == ["tomorrow"] || words == ["завтра"] {
+            let tomorrow = words == ["tomorrow"] || words == ["завтра"]
+            let current = 60 * calendar.component(.hour, from: start) + calendar.component(.minute, from: start)
+            let next = tomorrow || (words.isEmpty && hour * 60 + minute < current)
+            guard let date = calendar.date(byAdding: .day, value: next ? 1 : 0, to: day) else { return nil }
+            target = time(hour, minute, on: date, calendar: calendar)
+        } else {
+            target = dated(words, hour: hour, minute: minute, start: start, calendar: calendar)
+        }
+        guard let target, target.timeIntervalSince(start) <= horizon else { return nil }
+        return target
+    }
+
+    private static func duration(_ text: String) -> TimeInterval? {
+        var rest = text.replacing(#/^(?:in|через) /#, with: "")[...]
+        var total = 0
+        var previous = Int.max
+        while !rest.isEmpty {
+            guard let part = rest.prefixMatch(of: #/([0-9]{1,4}) *(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s|день|дня|дней|дн|д|часов|часа?|ч|минут[ауы]?|мин|м|секунд[ауы]?|сек|с)/#),
+                  let number = Int(part.1) else { return nil }
+            let multiplier = switch part.2.first {
+            case "d", "д": 86400
+            case "h", "ч": 3600
+            case "m", "м": 60
+            default: 1
+            }
+            guard multiplier < previous else { return nil }
+            previous = multiplier
+            total += multiplier * number
+            rest = rest[part.range.upperBound...].drop(while: \.isWhitespace)
+            if let join = rest.prefixMatch(of: #/(?:and|и) /#) { rest = rest[join.range.upperBound...] }
+        }
+        return TimeInterval(total)
+    }
+
+    private static func time(_ hour: Int, _ minute: Int, on day: Date, calendar: Calendar) -> Date? {
+        guard let date = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day, matchingPolicy: .strict),
+              calendar.isDate(day, inSameDayAs: date) else { return nil }
+        return date
+    }
+
+    private static func dated(_ fields: [String], hour: Int, minute: Int, start: Date, calendar: Calendar) -> Date? {
+        let weekdays = ["sun", "mon", "tue", "wed", "thu", "fri", "sat", "вс", "пн", "вт", "ср", "чт", "пт", "сб"]
+        let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+                      "янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
+        var words = fields
+        let weekday = weekdays.firstIndex(of: String(words[0].prefix(3))).map { $0 % 7 + 1 }
+        if let weekday {
+            words.removeFirst()
+            if words.isEmpty {
+                return calendar.nextDate(after: start, matching: DateComponents(hour: hour, minute: minute, weekday: weekday),
+                                         matchingPolicy: .strict)
+            }
+        }
+        if words.count == 1, let iso = words[0].wholeMatch(of: #/([0-9]{4})-([0-9]{2})-([0-9]{2})/#),
+           let year = Int(iso.1), let month = Int(iso.2), let day = Int(iso.3) {
+            let date = DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, weekday: weekday)
+            guard let value = calendar.date(from: date), calendar.date(value, matchesComponents: date) else { return nil }
+            return value
+        }
+        guard words.count == 2 || words.count == 3 else { return nil }
+        if Int(words[0]) != nil { words.swapAt(0, 1) }
+        guard let month = months.firstIndex(of: String(words[0].prefix(3))).map({ $0 % 12 + 1 }),
+              let day = Int(words[1]), (1...31).contains(day) else { return nil }
+        let year = calendar.component(.year, from: start)
+        let years = words.count == 3 ? [Int(words[2]) ?? 0] : [year, year + 1]
+        for y in years where (2000...9999).contains(y) {
+            let components = DateComponents(year: y, month: month, day: day, hour: hour, minute: minute)
+            if let date = calendar.date(from: components), calendar.date(date, matchesComponents: components),
+               weekday == nil || weekday == calendar.component(.weekday, from: date),
+               years.count == 1 || date >= start || calendar.isDate(date, inSameDayAs: start) { return date }
+        }
+        return nil
+    }
+}
 // Network refreshes are independent of usage extraction and of model requests.
 // Keep the gate across window closures so reopening cannot skip a Retry-After.
 struct UsageRefreshGate {
@@ -178,7 +297,7 @@ enum UsageSource {
         const value = line.replace(after," ").replace(before," ").trim().match(reset)?.[1];
         if (!value || !/\d/.test(value) || /[^0-9a-zа-яё\s,.·:+/-]/i.test(value)) return null;
         const words = value.match(/\d+|[a-zа-яё]+/gi);
-        const word = /^(?:\d{1,4}|am|pm|at|on|in|tomorrow|today|seconds?|minutes?|hours?|days?|secs?|mins?|hrs?|[hms]|utc|gmt|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|через|в|завтра|сегодня|дн(?:я|ей)?|мин(?:ут[уы]?)?|ч(?:ас(?:а|ов)?)?|сек(?:унд[уы]?)?|[дмг]|пн|вт|ср|чт|пт|сб|вс|янв(?:аря)?|фев(?:раля)?|мар(?:та)?|апр(?:еля)?|мая|июн(?:я)?|июл(?:я)?|авг(?:уста)?|сен(?:тября)?|окт(?:ября)?|ноя(?:бря)?|дек(?:абря)?)$/i;
+        const word = /^(?:\d{1,4}|am|pm|at|on|in|tomorrow|today|seconds?|minutes?|hours?|days?|secs?|mins?|hrs?|[dhms]|and|utc|gmt|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|через|в|и|завтра|сегодня|день|дн(?:я|ей)?|мин(?:ут[ауы]?)?|ч(?:ас(?:а|ов)?)?|сек(?:унд[ауы]?)?|[дмсг]|пн|вт|ср|чт|пт|сб|вс|янв(?:аря)?|фев(?:раля)?|мар(?:та)?|апр(?:еля)?|мая|июн(?:я)?|июл(?:я)?|авг(?:уста)?|сен(?:тября)?|окт(?:ября)?|ноя(?:бря)?|дек(?:абря)?)$/i;
         return words && words.every(t => word.test(t)) ? value.replace(/[·\s]+$/,"") : null;
     }
     const rows = new Map();

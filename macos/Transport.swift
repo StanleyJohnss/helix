@@ -96,6 +96,35 @@ final class Transport {
         stopBroker()
     }
 
+    // The replacement is launched by macOS with a fresh process identity. Stop
+    // consuming browser requests before allowing it to take the interface lock.
+    var canRelaunch: Bool {
+        !stopped && pending.isEmpty && HelixBrowserBroker.shared.owner == nil
+    }
+
+    func yieldInterface() throws {
+        guard canRelaunch, case let .success(fd) = lease, fd >= 0 else { throw LinkError.storage }
+        suspend()
+        guard flock(fd, LOCK_UN) == 0 else {
+            start()
+            throw LinkError.storage
+        }
+    }
+
+    func recoverInterface() -> Bool {
+        guard case let .success(fd) = lease, flock(fd, LOCK_EX | LOCK_NB) == 0 else { return false }
+        start()
+        return true
+    }
+
+    /// Reporting the current login session must never start or register a service.
+    func serviceRunning() async -> Bool {
+        guard !stopped, case .success = lease else { return false }
+        let session = generation
+        let reply = try? await exchange("service.status", [:]) as? [String: Any]
+        return session == generation && !stopped && reply?["running"] as? Bool == true
+    }
+
     func send(_ cmd: String, _ args: [String: Any] = [:]) async throws -> Any {
         #if HELIX_UI_TESTING
         guard Self.validFixture else {
@@ -295,6 +324,7 @@ private final class LocalWire: @unchecked Sendable {
         // A catalog refresh can include token renewal and retries. Give the connector
         // time to report its decision, especially for probes that use the plan.
         let seconds: Int = switch cmd {
+        case "service.status": 2
         case "provider.login", "gmail.login", "provider.probe": 600
         case "provider.models", "provider.select", "provider.logout", "gmail.logout": 150
         case "broker.next": 10

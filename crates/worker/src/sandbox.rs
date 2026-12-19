@@ -72,9 +72,64 @@ pub fn project_root(cwd: &Path, private_root: &Path) -> Result<PathBuf> {
     workspace(cwd, Some(&private))
 }
 
+fn app_bundle(executable: &Path) -> Option<&Path> {
+    executable.ancestors().find(|path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    })
+}
+
+// The service owns the actual chat assignment. Here we accept only the
+// dedicated directory layout and never grant the containing chat folder.
+fn chat_id(name: &str) -> bool {
+    name.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && name.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit())
+}
+
+/// All service-side paths must be canonical before this check. The same
+/// boundaries apply to copied inputs, which are read outside the worker.
+pub fn check_install_path(resolved: &Path) -> Result<()> {
+    let host = env::current_exe()?.canonicalize()?;
+    if let Some(app) = app_bundle(&host) {
+        let install = app.parent().context("Missing Helix installation folder")?;
+        let neighbor = resolved
+            .strip_prefix(install)
+            .ok()
+            .and_then(|path| path.iter().next());
+        ensure!(
+            !resolved.starts_with(app)
+                && !neighbor.is_some_and(|n| {
+                    let name = n.to_string_lossy().to_ascii_lowercase();
+                    name == "updates"
+                        || name.starts_with(".helix-update-")
+                        || name.starts_with(".build.")
+                }),
+            "Choose a location outside the app and its update folders"
+        );
+    }
+    Ok(())
+}
+
 // Authorization belongs to the service. Refuse broad grants even on a caller
 // error and avoid following a project root that was replaced with a symlink.
 pub(super) fn workspace(cwd: &Path, private_root: Option<&Path>) -> Result<PathBuf> {
+    ensure!(
+        !cwd.iter().any(|part| matches!(
+            part.to_ascii_lowercase().to_str(),
+            Some(
+                "archive"
+                    | ".helix-local"
+                    | ".git"
+                    | ".ssh"
+                    | ".aws"
+                    | ".gnupg"
+                    | ".kube"
+                    | ".codex"
+                    | ".env"
+            )
+        )),
+        "Choose a project outside protected data"
+    );
     let resolved = cwd
         .canonicalize()
         .context("Project folder is unavailable")?;
@@ -94,6 +149,7 @@ pub(super) fn workspace(cwd: &Path, private_root: Option<&Path>) -> Result<PathB
         resolved.components().count() >= 4,
         "Choose a dedicated project folder"
     );
+    check_install_path(&resolved)?;
     if let Some(private) = private_root {
         ensure!(
             !private.starts_with(&resolved),
@@ -105,7 +161,7 @@ pub(super) fn workspace(cwd: &Path, private_root: Option<&Path>) -> Result<PathB
                 matches!(
                     parts.as_slice(),
                     ["projects", _, "workspace"] | ["children", _]
-                ),
+                ) || matches!(parts.as_slice(), ["chats", id, "workspace"] if chat_id(id)),
                 "Only dedicated work folders are accessible in Helix storage"
             );
         }
@@ -157,19 +213,15 @@ pub(super) fn command(
         fs::metadata(program).is_ok_and(|m| m.is_file()),
         "Missing worker executable"
     );
-    let bundle = program
-        .ancestors()
-        .find(|p| p.extension().is_some_and(|e| e == "app"))
-        .unwrap_or(program);
+    let bundle = app_bundle(program).unwrap_or(program);
     let host = env::current_exe()?.canonicalize()?;
-    let protect = host
-        .ancestors()
-        .find(|p| p.extension().is_some_and(|e| e == "app"))
-        .unwrap_or(host.parent().context("Missing service executable")?);
+    let app = app_bundle(&host);
+    let protect = app.unwrap_or(host.parent().context("Missing service executable")?);
+    let install = app.and_then(Path::parent).unwrap_or(protect);
     // Only the bundled, standalone ripgrep is available. Never inherit the
     // service launcher's PATH or search another application's resources.
     let rg = program.with_file_name("rg");
-    let packaged = protect.extension().is_some_and(|ext| ext == "app")
+    let packaged = app.is_some()
         && program == host.with_file_name("helix-worker")
         && rg.is_file()
         && rg.canonicalize()? == rg;
@@ -183,6 +235,9 @@ pub(super) fn command(
         ("BUNDLE", bundle),
         ("NOTES", context.unwrap_or(root)),
         ("HOST", protect),
+        ("FEED", &install.join("Updates")),
+        ("UPDATE_STAGE", &install.join(".helix-update-")),
+        ("BUILD_STAGE", &install.join(".build.")),
         ("SEARCH", if packaged { &rg } else { program }),
     ] {
         cmd.arg("-D").arg(format!(

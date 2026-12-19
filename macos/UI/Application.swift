@@ -2,6 +2,17 @@ import AppKit
 import SwiftUI
 import UserNotifications
 
+enum HelixRestartError: LocalizedError {
+    case busy, launch
+
+    var errorDescription: String? {
+        switch self {
+        case .busy: "Wait for pending changes or an update to finish. If Helix is controlling an app, choose Take Control first."
+        case .launch: "Helix couldn’t reopen this copy of the app. Try again from its original location."
+        }
+    }
+}
+
 @_cdecl("helix_main")
 @MainActor public func helix_main() -> Int32 {
     #if HELIX_UI_TESTING
@@ -37,6 +48,10 @@ import UserNotifications
     var exitCode: Int32 = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NotificationCenter.default.addObserver(self, selector: #selector(restartForScreenRecording(_:)),
+            name: Notification.Name("HelixRestartForScreenRecording"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(revealBrowser(_:)),
+            name: Notification.Name("HelixRevealBrowserPanel"), object: nil)
         session.openWindow = { [weak self] in self?.showMain() }
         session.openSettings = { [weak self] in self?.showSettings($0) }
         session.refreshMenu = { [weak self] in
@@ -87,6 +102,58 @@ import UserNotifications
         }
         session.start()
         showMain()
+        if CommandLine.arguments.contains("--reopen-mac-controls") { showSettings("browser") }
+    }
+
+    @objc private func restartForScreenRecording(_ note: Notification) {
+        guard !session.restarting else { return }
+        Task {
+            do {
+                try await relaunchInterface()
+                NSApp.terminate(nil)
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "Helix couldn’t restart"
+                alert.informativeText = error.localizedDescription
+                _ = await alert.beginSheetModal(for: settings ?? main)
+            }
+        }
+    }
+
+    func relaunchInterface() async throws {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        configuration.arguments = ["--reopen-mac-controls"]
+        #if HELIX_UI_TESTING
+        var path = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard Transport.validFixture, session.fixture,
+              Bundle.main.bundleIdentifier == "org.helix.desktop.fixture",
+              realpath(Bundle.main.bundlePath, &path) != nil,
+              String(cString: path).hasPrefix("/private/tmp/") else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        configuration.activates = false
+        configuration.environment = [
+            "HELIX_FIXTURE": "1", "HELIX_HOME": Transport.root.path,
+            "HELIX_UI_SMOKE": Transport.root.appendingPathComponent("smoke.json").path
+        ]
+        #endif
+        try session.prepareRestart(forUpdate: false)
+        main.orderOut(nil)
+        settings?.orderOut(nil)
+        do {
+            let replacement = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL,
+                                                                           configuration: configuration)
+            guard replacement.processIdentifier != getpid(), !replacement.isTerminated else {
+                throw HelixRestartError.launch
+            }
+        } catch {
+            // A concurrently opened copy may already own the interface and its checkpoint.
+            guard session.resumeAfterFailedRestart() else { return }
+            showMain()
+            showSettings("browser")
+            throw error
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -104,11 +171,27 @@ import UserNotifications
 
     func windowWillClose(_ notification: Notification) {
         if let window = notification.object as? NSWindow, window === main {
+            HelixBrowserBroker.shared.hideBrowser()
             if HelixBrowserBroker.shared.owner != nil { HelixBrowserBroker.shared.handoff() }
         }
     }
 
+    func windowWillMiniaturize(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === main {
+            HelixBrowserBroker.shared.hideBrowser()
+        }
+    }
+
+    @objc private func revealBrowser(_ note: Notification) {
+        session.inspector = nil
+        #if HELIX_UI_TESTING
+        if ProcessInfo.processInfo.environment["HELIX_UI_SMOKE"] != nil { return }
+        #endif
+        showMain()
+    }
+
     @objc private func showMain() {
+        if main.isMiniaturized { main.deminiaturize(nil) }
         main.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
@@ -194,7 +277,9 @@ import UserNotifications
             .keyEquivalentModifierMask = [.command, .control]
         view.addItem(withTitle: "Scheduled Tasks", action: #selector(scheduled), keyEquivalent: "2")
         view.addItem(withTitle: "Questions", action: #selector(showQuestions), keyEquivalent: "3")
-        view.addItem(withTitle: "Open Browser", action: #selector(browser), keyEquivalent: "b")
+        view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
+            .keyEquivalentModifierMask = [.command, .shift]
+        view.addItem(withTitle: "Usage and Activity", action: #selector(showUsage), keyEquivalent: "u")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Take Control", action: #selector(takeControl), keyEquivalent: ".")
         let window = submenu("Window")
@@ -303,7 +388,12 @@ import UserNotifications
     @objc private func newProject() { showMain(); if session.connected { session.dialog = .newProject } }
     @objc private func scheduled() { session.show(.scheduled) }
     @objc private func showQuestions() { session.show(.questions) }
-    @objc private func browser() { HelixBrowserBroker.shared.showBrowser() }
+    @objc private func browser() { HelixBrowserBroker.shared.toggle() }
+    @objc private func showUsage() {
+        guard session.current else { return }
+        showMain()
+        session.inspector = .usage
+    }
     @objc private func takeControl() { HelixBrowserBroker.shared.handoff() }
     @objc private func toggleSidebar() { showMain(); session.sidebar.toggle() }
     @objc private func manageService() {

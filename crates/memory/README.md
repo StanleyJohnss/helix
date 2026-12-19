@@ -29,6 +29,12 @@ The private app data directory holds file-backed evidence, SQLite replay data an
 
 A database-specific staging ticket covers writes inside a larger service transaction. Rollback immediately removes discoverability. The next collection removes incomplete writes and settles committed deletions. A missing or changed source cannot become a new selected excerpt. Previously selected unavailable sources are marked as such during replay. Explicit thread or project deletion revokes access before file removal. Existing quotations in separate conversations are independent records.
 
+## Moving a conversation
+
+The service calls `reassign_thread` for the completed chat and each child in one transaction. Standalone conversations use `chat:<thread_uuid>` as the group's scope. A move preserves the chat's messages, notes, attachments, saved views and original source IDs. Every previously shared output becomes private to its source thread. Moving back leaves those files private. An existing chat at the destination with the same thread key blocks the move.
+
+A revision boundary records which selections predate the move. The original revisions keep the IDs of external sources for provenance. The memory index and revision details list retired links under `unavailable`. Restoring an earlier revision recovers its notes, hidden payloads and local excerpts. It cannot restore the old project's access or reactivate external selections, even after a return to that project. Use a new edit to select a source that the current workspace permits. Other chats that referenced a moved file can still revise their own notes. Existing quotations in actual messages or notes stay with the chat that recorded them.
+
 ## Reproduce the local checks
 
 ```sh

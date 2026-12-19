@@ -112,6 +112,9 @@ def scenario(home):
         assert len(result["runs"]) == 3 and all(r["status"] == "completed" for r in result["runs"])
         assert all(r["usage"]["input"] == 200 for r in result["runs"][1:])
         assert len([e for e in result["events"] if e["data"].get("child")]) == 2
+        assert {c["title"] for c in result["subagents"]} == {"Inspect one", "Inspect two"}
+        assert all(c["status"] == "completed" and c["summary"] for c in result["subagents"])
+        assert not call(home, "snapshot", thread=a)["subagents"]
         assert len(list((home / "children").iterdir())) == 2
         print("Two child agents used independent workspaces and returned two results")
         check, _ = scripted(home, project["id"], [

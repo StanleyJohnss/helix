@@ -27,6 +27,9 @@ struct HelixMacSelection<Element: Equatable> {
 @MainActor
 final class HelixMacControl {
     private typealias Target = HelixMacFocus<AXUIElement>
+    private let access: HelixMacAccess
+    init(access: HelixMacAccess? = nil) { self.access = access ?? .shared }
+
     private var selections: [String: HelixMacSelection<AXUIElement>] = [:]
     private let focusError = HelixBrowserError("The app, window or field changed. Read the foreground window again.")
 
@@ -132,9 +135,7 @@ final class HelixMacControl {
     }
 
     func run(_ action: String, request: [String: Any], active: () -> Bool) async throws -> [String: Any] {
-        if action == "status" {
-            return ["ok": true, "accessibility": AXIsProcessTrusted(), "screen_capture": CGPreflightScreenCaptureAccess()]
-        }
+        if action == "status" { return access.status() }
         guard let bundle = request["bundle"] as? String, !bundle.isEmpty else { throw HelixBrowserError("Specify the app bundle identifier.") }
         let focus = try target(bundle)
         let selected = (request["element"] as? String).flatMap { selections[$0] }
@@ -188,9 +189,11 @@ final class HelixMacControl {
     }
 
     private func snapshot(_ focus: Target, request: [String: Any], active: () -> Bool) async throws -> [String: Any] {
-        guard CGPreflightScreenCaptureAccess() else { throw HelixBrowserError("Allow Screen Recording for Helix to capture an app window.") }
+        try access.requireCapture()
         guard try await scan(focus, active: active).safe else { throw HelixBrowserError("This window may contain protected fields.") }
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let content = try await access.withCaptureAccess {
+            try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        }
         guard active(), try target(focus.bundle) == focus else { throw focusError }
         let frame = try frame(of: focus.window)
         let windows = content.windows.filter { $0.owningApplication?.processID == focus.pid && $0.frame == frame }
@@ -204,7 +207,9 @@ final class HelixMacControl {
         config.showsCursor = false
         let filter = SCContentFilter(desktopIndependentWindow: window)
         guard try await scan(focus, active: active).safe else { throw HelixBrowserError("This window may contain protected fields.") }
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        let image = try await access.withCaptureAccess {
+            try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        }
         guard active(), try self.frame(of: focus.window) == frame,
               try await scan(focus, active: active).safe else { throw focusError }
         return try HelixBrowserSafety.png(image)

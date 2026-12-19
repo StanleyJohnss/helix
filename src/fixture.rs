@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 pub fn profiles() -> Value {
     let account = json!({"id":"fixture","label":"Local test account","connected":true,"plan_enabled":true,"usage_limited":false});
     json!({"provider":{"account":"fixture","label":"Local test account","connected":true,"plan_enabled":true,
-        "fixture_usage":[{"period":"fiveHours","remaining":73,"reset":"4:52 PM"},{"period":"weekly","remaining":84,"reset":"Dec 22, 8:00 AM"}],
+        "fixture_usage":[{"period":"fiveHours","remaining":73,"reset":"in 3h 9m"},{"period":"weekly","remaining":84,"reset":"in 2d 5h"}],
         "usage_limited":false,"accounts":[account],"model":"gpt-6.3-astra","models":[{"slug":"gpt-6.3-astra","display_name":"Astra fixture"}],
         "capabilities":{"chat":"Not tested","web_search":"Not tested","persistent":"Not tested"}},
         "gmail":{"configured":true,"connected":true,"account":"test@example.invalid","access":"modify"}})

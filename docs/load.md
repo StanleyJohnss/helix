@@ -25,12 +25,12 @@ Each pass prints JSON. Run without concurrent builds. The fixture workload launc
 
 ## Measured on 19 December 2026
 
-Three consecutive runs of the command above used the optimized fixture with a native window on arm64 macOS 27.0.1, 12 logical cores. No update was pending. All nine trials recorded normal memory pressure (1), zero active builds, zero live models and zero surviving observed processes. This table reports the median of each measurement across the three trials at each concurrency level.
+Three runs of the command above used the optimized fixture with the updated sidebar, activity lists and native window on arm64 macOS 27.0.1, 12 logical cores. No update was pending. All nine trials recorded normal memory pressure (1), zero active builds, zero live models and zero surviving observed processes. This table reports the median of each measurement across the three trials at each concurrency level.
 
 | Tasks | Elapsed (s) | CPU (s) | CPU (% of one core) | Peak footprint (MiB) | Peak RSS (MiB) | Peak processes | Frame median (ms) | Frame p95 (ms) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.685 | 0.169 | 24.0 | 43.8 | 129.4 | 5 | 11.75 | 25.96 |
-| 5 | 0.883 | 0.435 | 48.9 | 63.4 | 155.4 | 17 | 16.11 | 40.54 |
-| 20 | 2.083 | 1.296 | 61.4 | 78.6 | 175.4 | 26 | 13.64 | 35.65 |
+| 1 | 0.688 | 0.166 | 24.5 | 45.4 | 131.8 | 5 | 11.21 | 28.24 |
+| 5 | 0.877 | 0.451 | 50.2 | 65.0 | 158.0 | 17 | 18.51 | 43.68 |
+| 20 | 2.123 | 1.318 | 62.1 | 79.8 | 177.6 | 26 | 17.67 | 50.47 |
 
-Only 7–21 frames were sampled per trial. At five tasks the per-trial p95 ranged from 34.79 to 72.36 ms. Treat these short runs as a check for regressions and leaked processes. Sustained use with a large real conversation, network requests, browser pages or large attachments can have different costs.
+Only 7–21 frames were sampled per trial. At 20 tasks the per-trial p95 ranged from 49.78 to 57.37 ms. Treat these short runs as a check for regressions and leaked processes. Sustained use with a large real conversation, network requests, browser pages or large attachments can have different costs.

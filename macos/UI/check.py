@@ -27,6 +27,77 @@ def interface(home, steps):
     return report
 
 
+def standalone(home):
+    # The top-level New Chat must never inherit a project or its permissions.
+    # Exercise the actual menu action's session path even on an empty account.
+    draft = "Keep this draft when I change folders."
+    prepare = {"cmd": "compose", "text": draft, "draft": True, "attach": True,
+               "topic": "Example", "grants": ["workspace", "search"]}
+    (home / "sample.txt").write_text("Local fixture attachment.")
+    rows = interface(home, [
+        {"cmd": "inspect"},
+        {"cmd": "newChat"},
+        {"cmd": "inspect"},
+        prepare,
+        {"cmd": "linkNewProject", "args": {"name": "Linked project"}},
+        {"cmd": "editor", "expect": draft},
+        {"cmd": "inspect"},
+        {"cmd": "newChat"},
+        {"cmd": "editor", "expect": ""},
+        {"cmd": "inspect"},
+        {"cmd": "editor", "text": "Try the local workspace.", "submit": True, "grants": ["workspace"]},
+        {"cmd": "wait", "status": "completed"},
+        {"cmd": "inspect"},
+    ])
+    welcome, empty, linked, other, finished = [row for row in rows if "standalone" in row]
+    assert welcome["projects"] == welcome["chats"] == 0
+    assert empty["editor"] and empty["standalone"] and not empty["private_folder"] and empty["projects"] == 0
+    assert linked["thread"] == empty["thread"] and linked["project"] and linked["chats"] == 1
+    assert not linked["standalone"] and linked["attachments"] == 1 and not linked["grants"] and not linked["has_topic"]
+    assert other["standalone"] and other["thread"] != linked["thread"] and other["attachments"] == 0
+    assert not other["grants"] and not other["private_folder"]
+    assert finished["standalone"] and finished["private_folder"] and finished["thread"] == other["thread"]
+    workspace = home / "chats" / finished["thread"] / "workspace"
+    assert workspace.is_dir() and not workspace.is_symlink()
+    project = {"project": linked["project"]}
+    changed = interface(home, [
+        {"cmd": "show", "thread": linked["thread"]},
+        prepare,
+        {"cmd": "assignProject"},
+        {"cmd": "editor", "expect": draft},
+        {"cmd": "inspect"},
+        {"cmd": "assignProject", "args": project},
+        {"cmd": "editor", "expect": draft},
+        {"cmd": "inspect"},
+        {"cmd": "newChat", "args": project},
+        {"cmd": "inspect"},
+    ])
+    detached, attached, scoped = [row for row in changed if "standalone" in row]
+    assert detached["standalone"] and detached["thread"] == linked["thread"]
+    assert detached["attachments"] == 1 and not detached["grants"] and not detached["has_topic"]
+    assert attached["thread"] == linked["thread"] and attached["project"] == linked["project"]
+    assert scoped["project"] == linked["project"] and scoped["thread"] != linked["thread"]
+    print("Passed standalone chat creation, private workspace, project changes and access reset")
+    # The pin should survive UI relaunch without copying or moving the chat.
+    pin = {"cmd": "thread.pin", "args": {"thread": linked["thread"], "pinned": True}}
+    fold = {"cmd": "toggleSection", "section": "projects"}
+    interface(home, [pin, fold])
+    view = {"cmd": "inspect"}
+    browser = {"cmd": "toggleBrowser"}
+    reopened = interface(home, [
+        view, fold, {"cmd": "show", "thread": linked["thread"]},
+        {"cmd": "editor", "text": draft}, browser, view, browser, view,
+        {"cmd": "editor", "expect": draft}, {"cmd": "thread.pin", "args": {"pinned": False}}, view,
+    ])
+    old, opened, closed, unpinned = [v for v in reopened if "sidebar_pins" in v]
+    assert old["folded"] == ["projects"] and old["sidebar_pins"] == [linked["thread"]]
+    assert linked["thread"] not in old["sidebar_nested"] and other["thread"] in old["sidebar_chats"]
+    assert opened["browser"] and opened["browser_attached"] and opened["editor"] and not opened["folded"]
+    assert closed["tabs"] == 1 and not closed["browser"] and not closed["browser_attached"]
+    assert not unpinned["sidebar_pins"] and linked["thread"] in unpinned["sidebar_nested"]
+    print("Passed pinned project chat, saved section and right browser panel with draft retention")
+
+
 def scenario(home):
     # The single native editor must not share marked input between unrelated chats.
     message = "Привет 世界 👋\nOnly for this chat."
@@ -117,6 +188,9 @@ def job_history(home, project):
     operation = {"cmd": "history", "level": "command", "index": 1}
     pending = interface(home, [show, {"cmd": "wait", "status": "waiting"}, group, operation])
     assert pending[-2]["status"] == "running"
+    [live] = call(home, "snapshot", thread=thread)["background_commands"]
+    assert live["controllable"] and live["event"]["data"]["job"] == live["id"]
+    assert live["title"].startswith("while test") and not live["interactive"]
     (Path(project["path"]) / "finish").touch()
     done = interface(home, [show, {"cmd": "wait", "status": "completed"},
                            {"cmd": "history", "level": "turn"}, group, operation,
@@ -124,6 +198,9 @@ def job_history(home, project):
     assert done[-4]["summary"] == "Ran 2 commands"
     assert done[-3]["id"] == pending[-2]["id"] and done[-3]["status"] == "success"
     assert done[-3]["source"] and done[-2]["status"] == "failed" and done[-2]["exit"] == 23
+    [finished] = call(home, "snapshot", thread=thread)["background_commands"]
+    assert finished["status"] == "completed" and not finished["controllable"]
+    assert finished["event"]["data"]["source_id"] == done[-3]["source"]
     print("Passed paired command history across a queued job and a failed command")
 
 
@@ -138,6 +215,7 @@ def main():
             wait_for(lambda: (home / "control.sock").exists(), "Service did not start")
             if call(home, "snapshot").get("fixture") is not True:
                 raise RuntimeError("Missing isolated test provider.")
+            standalone(home)
             scenario(home)
             call(home, "stop")
             assert service.wait(timeout=15) == 0

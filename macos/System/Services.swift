@@ -5,11 +5,39 @@ import IOKit.pwr_mgt
 /// Called from explicit user actions in Settings. Merely reading status never registers anything.
 @MainActor
 enum HelixServices {
+    enum Registration: String {
+        case checking = "Checking…"
+        case enabled = "On"
+        case off = "Off"
+        case approval = "Needs approval"
+        case unconfirmed = "Unconfirmed"
+        case incomplete = "Incomplete app"
+        case developerID = "Off in this build"
+        case unavailable = "Unavailable"
+        case fixture = "Test mode"
+
+        var canEnable: Bool { self == .off || self == .unconfirmed }
+        var registered: Bool { self == .enabled || self == .approval }
+
+        static func resolve(_ status: SMAppService.Status, embedded: @autoclosure () -> Bool) -> Self {
+            switch status {
+            case .enabled: .enabled
+            case .requiresApproval: .approval
+            case .notRegistered: embedded() ? .off : .incomplete
+            // On macOS 27, a fresh ad hoc app can get notFound even with a
+            // complete helper. Only an explicit registration can settle this.
+            case .notFound: embedded() ? .unconfirmed : .incomplete
+            @unknown default: .unavailable
+            }
+        }
+    }
+
+    static var agentEnabled: Bool { agentRegistration == .enabled }
+    static var wakeEnabled: Bool { wakeRegistration == .enabled }
+
     #if HELIX_UI_TESTING
-    static let agentEnabled = false
-    static let wakeEnabled = false
-    static let agentStatus = "Unavailable"
-    static let wakeStatus = "Unavailable"
+    static let agentRegistration = Registration.fixture
+    static let wakeRegistration = Registration.fixture
 
     static func openSettings() {}
 
@@ -21,28 +49,35 @@ enum HelixServices {
         if enabled { throw CocoaError(.featureUnsupported) }
     }
     #else
-    private static let agent = SMAppService.agent(plistName: HelixIdentity.service + ".plist")
-    private static let wake = SMAppService.daemon(plistName: HelixIdentity.daemon + ".plist")
+    private static var agent: SMAppService { .agent(plistName: HelixIdentity.service + ".plist") }
+    private static var wake: SMAppService { .daemon(plistName: HelixIdentity.daemon + ".plist") }
     private static let team = HelixIdentity.team(for: HelixIdentity.app)
 
-    static var agentEnabled: Bool { agent.status == .enabled }
-    static var wakeEnabled: Bool { team != nil && wake.status == .enabled }
-    static var agentStatus: String { label(agent.status) }
-    static var wakeStatus: String { team == nil ? "Requires signing" : label(wake.status) }
+    static var agentRegistration: Registration {
+        .resolve(agent.status, embedded: embedded("LaunchAgents", HelixIdentity.service, "helix-service"))
+    }
+
+    static var wakeRegistration: Registration {
+        guard team != nil else { return .developerID }
+        return .resolve(wake.status, embedded: embedded("LaunchDaemons", HelixIdentity.daemon, "helix-waked"))
+    }
 
     private struct Failure: LocalizedError {
         let errorDescription: String?
         init(_ message: String) { errorDescription = message }
     }
 
-    private static func label(_ status: SMAppService.Status) -> String {
-        switch status {
-        case .enabled: "On"
-        case .notRegistered: "Off"
-        case .requiresApproval: "Needs approval"
-        case .notFound: "Unavailable"
-        @unknown default: "Unavailable"
-        }
+    private static func embedded(_ folder: String, _ label: String, _ executable: String) -> Bool {
+        let bundle = Bundle.main.bundleURL
+        let plist = bundle.appending(path: "Contents/Library/\(folder)/\(label).plist")
+        let path = "Contents/MacOS/" + executable
+        let binary = bundle.appending(path: path)
+        guard let data = try? Data(contentsOf: plist),
+              let definition = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              definition["Label"] as? String == label, definition["BundleProgram"] as? String == path,
+              let file = try? binary.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              file.isRegularFile == true, file.isSymbolicLink != true else { return false }
+        return FileManager.default.isExecutableFile(atPath: binary.path)
     }
 
     static func openSettings() {
@@ -50,7 +85,7 @@ enum HelixServices {
     }
 
     static func setAgent(_ enabled: Bool) async throws {
-        try await change(agent, enabled)
+        try await change(agent, enabled) { agentRegistration }
     }
 
     static func setWake(_ enabled: Bool) async throws {
@@ -76,19 +111,28 @@ enum HelixServices {
                 }
             }
         }
-        try await change(wake, enabled)
+        try await change(wake, enabled) { wakeRegistration }
     }
 
-    private static func change(_ service: SMAppService, _ enabled: Bool) async throws {
+    private static func change(_ service: SMAppService, _ enabled: Bool, check: () -> Registration) async throws {
         if enabled {
-            switch service.status {
-            case .enabled: return
-            case .requiresApproval:
-                throw Failure("Allow Helix in Login Items in System Settings.")
-            default:
-                try service.register()
+            let state = check()
+            guard !state.registered else { return }
+            guard state.canEnable else { throw Failure("Check that you have a complete copy of Helix.") }
+            do { try service.register() }
+            catch {
+                guard !check().registered else { return }
+                throw Failure("macOS couldn’t enable this service. \(error.localizedDescription)")
             }
-        } else if service.status == .enabled || service.status == .requiresApproval {
+            // Read back authorization after a single request. Never retry the mutation.
+            for milliseconds in [150, 500] {
+                if check().registered { return }
+                try await Task.sleep(for: .milliseconds(milliseconds))
+            }
+            guard check().registered else {
+                throw Failure("macOS hasn’t confirmed setup. Check Helix in Login Items before trying again.")
+            }
+        } else if check().registered {
             try await service.unregister()
         }
     }

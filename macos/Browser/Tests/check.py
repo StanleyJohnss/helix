@@ -44,9 +44,23 @@ class Fixture(BaseHTTPRequestHandler):
 
 with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
     runner = Path(scratch) / "BrowserChecks"
+    if "--access" in sys.argv:
+        sources = ["BrowserSupport.swift", "MacAccess.swift", "MacControl.swift",
+                   "MacControlsPanel.swift", "Tests/MacAccessChecks.swift"]
+        subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "HELIX_UI_TESTING", "-warnings-as-errors",
+                        "-target", platform.machine() + "-apple-macosx14.4",
+                        *(browser / name for name in sources), "-o", runner], check=True)
+        options = []
+        if "--preview" in sys.argv:
+            output = browser.parents[1] / "dist/Previews/Mac-Controls.png"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            options.append(output)
+        subprocess.run([runner, *options], check=True, timeout=20)
+        sys.exit(0)
     subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "HELIX_UI_TESTING",
                     "-target", platform.machine() + "-apple-macosx14.4",
-                    *sorted(browser.glob("*.swift")), browser / "Tests/Fixture.swift", "-o", runner], check=True)
+                    *sorted(browser.glob("*.swift")), browser.parent / "UI/Support.swift",
+                    browser / "Tests/Fixture.swift", "-o", runner], check=True)
     subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "org.helix.fixture.web", runner], check=True)
     if "--mac" in sys.argv:
         app = Path(scratch) / "Form.app"

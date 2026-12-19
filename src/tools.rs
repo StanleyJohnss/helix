@@ -34,7 +34,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     if r.parent.is_none() {
         list.push(tool("agent", "Delegate a parallel scoped subtask to Astra. {task,files?:[relative paths],budget?:integer}. Isolated workspace."));
     }
-    if r.parent.is_none() && !r.scheduled {
+    if r.parent.is_none() && !r.scheduled && !r.standalone() {
         list.push(tool("schedule", "Propose a scheduled task only on request. See help. After approval submit {approval:question_id}."));
     }
     if r.has("search") {

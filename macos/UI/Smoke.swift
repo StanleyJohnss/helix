@@ -29,7 +29,7 @@ import SwiftUI
             guard let steps = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [HelixObject] else {
                 throw Failure("Expected a command array.")
             }
-            if steps.contains(where: { $0.string("cmd") == "installUpdate" }) {
+            if steps.contains(where: { ["installUpdate", "restartInterface"].contains($0.string("cmd")) }) {
                 output = root.appendingPathComponent("smoke-before.json")
             }
             session.exitForUpdate = {}
@@ -61,9 +61,14 @@ import SwiftUI
                     if let show = step["sidebar"] as? Bool { session.sidebar = show }
                     try await Task.sleep(for: .milliseconds(350))
                     let output = root.appendingPathComponent(name + ".png")
-                    if step.string("surface") == "usage" {
-                        let view = HelixUsageControl(transport: session.transport, provider: session.provider)
-                            .details.background(Color(nsColor: .windowBackgroundColor))
+                    if ["usage", "activity"].contains(step.string("surface")) {
+                        let view = Group {
+                            if step.string("surface") == "activity" {
+                                HelixActivityPopover(session: session)
+                            } else {
+                                HelixUsageControl(transport: session.transport, provider: session.provider).details
+                            }
+                        }.background(Color(nsColor: .windowBackgroundColor))
                         let host = NSHostingView(rootView: view)
                         let panel = NSPanel(contentRect: NSRect(origin: .zero, size: host.fittingSize),
                                             styleMask: .borderless, backing: .buffered, defer: false)
@@ -78,6 +83,16 @@ import SwiftUI
                 case "checkpoint":
                     try session.checkpoint(preflight: true)
                     try session.checkpoint(preflight: false)
+                case "restartInterface":
+                    guard let delegate = NSApp.delegate as? HelixDelegate, !restored,
+                          let next = step["after"] as? [HelixObject] else {
+                        throw Failure("Expected an isolated restart and a second script.")
+                    }
+                    try JSONSerialization.data(withJSONObject: next).write(to: file, options: .atomic)
+                    try await delegate.relaunchInterface()
+                    report.append(outcome)
+                    try save()
+                    return 0
                 case "update.check", "update.cancel":
                     let info = try await session.updateRequest(command)
                     session.receiveUpdate(info)
@@ -118,6 +133,12 @@ import SwiftUI
                     outcome = delegate.inspectMenuBar()
                 case "inspect":
                     outcome = try await inspect(session, window)
+                case "toggleSection":
+                    guard HelixSidebarPreferences.shared.toggle(step.string("section")) else {
+                        throw Failure("Could not save sidebar layout.")
+                    }
+                case "toggleBrowser":
+                    HelixBrowserBroker.shared.toggle()
                 case "editor":
                     outcome = try await editor(session, window, step)
                 case "measure":
@@ -127,11 +148,31 @@ import SwiftUI
                 case "earlier":
                     guard session.hasEarlier else { throw Failure("Expected an earlier page.") }
                     await session.prependActivity()
+                case "newChat", "linkNewProject", "assignProject":
+                    if command == "newChat" {
+                        session.newChat(in: args["project"] as? String)
+                    } else if let id = session.threadID {
+                        if command == "linkNewProject" {
+                            session.newProject(name: args.string("name"), path: nil, forChat: id)
+                        } else {
+                            session.assignProject(args["project"] as? String, to: id)
+                        }
+                    } else { throw Failure("Select a chat to change projects.") }
+                    let limit = ContinuousClock.now.advanced(by: .seconds(5))
+                    while !session.working.isEmpty && ContinuousClock.now < limit {
+                        try await Task.sleep(for: .milliseconds(25))
+                    }
                 case "show":
                     switch step.string("page") {
                     case "questions": session.show(.questions)
                     case "scheduled": session.show(.scheduled)
                     case "usage": session.inspector = .usage
+                    case "subagent", "command":
+                        let kind: HelixActivityItem.Kind = step.string("page") == "subagent" ? .subagent : .command
+                        guard let item = HelixActivityItem.items(kind, in: session).first else {
+                            throw Failure("The requested activity was missing.")
+                        }
+                        session.inspector = .activity(item)
                     case "question":
                         let index = Int(step.number("index"))
                         let pending = session.pendingQuestions
@@ -152,6 +193,9 @@ import SwiftUI
                     draft.topic = step.string("topic")
                     draft.grants = Set(step.strings("grants"))
                     draft.mode = step.string("mode", "local")
+                    if step.flag("draft"), step.flag("attach") {
+                        draft.attach([root.appendingPathComponent("sample.txt")])
+                    }
                     if !step.flag("draft") { try await session.submit(id) }
                 case "answerFirst":
                     guard let question = session.questions.first(where: { $0.string("thread") == session.threadID && !$0.flag("approval") })
@@ -184,8 +228,9 @@ import SwiftUI
                         if args["revision"] == nil { args["revision"] = task["revision"] }
                     }
                     outcome = try await session.transport.send(command, args)
-                case "snapshot", "project.create", "thread.create", "pause", "resume", "cancel", "artifact_state", "stop":
+                case "snapshot", "project.create", "thread.create", "thread.pin", "pause", "resume", "cancel", "artifact_state", "stop":
                     if command == "thread.create" && args["project"] == nil { args["project"] = session.projects.first?.recordID }
+                    if command == "thread.pin" && args["thread"] == nil { args["thread"] = session.threadID }
                     if ["pause", "resume", "cancel"].contains(command) && args["run"] == nil { args["run"] = session.active?.recordID }
                     outcome = try await session.transport.send(command, args)
                     if command == "thread.create", let object = outcome as? HelixObject {
@@ -267,18 +312,35 @@ import SwiftUI
         let rows = HelixRow.make(session, expanded: draft?.expanded ?? [:])
         let events = session.snapshot.rows("events")
         let ids = events.map { $0.number("id") }
+        let sidebar = HelixSidebarContent(projects: session.projects, threads: session.threads, filter: "")
+        let broker = HelixBrowserBroker.shared
         var report: HelixObject = [
             "pending": session.pendingQuestions.count, "question": session.selectedQuestion?.recordID ?? "",
             "open_rows": rows.filter { $0.id.hasPrefix("question-") && $0.record.string("status") == "open" }.count,
             "events": ids.count, "unique": Set(ids).count, "earlier": session.hasEarlier,
             "artifacts": session.snapshot.rows("artifacts").count,
+            "projects": session.projects.count, "chats": session.threads.count, "standalone": session.standalone,
+            "project": session.project?.recordID ?? "", "can_assign": session.canAssignProject,
+            "has_topic": draft?.topic.isEmpty == false, "attachments": draft?.files.count ?? 0,
+            "private_folder": session.thread.flatMap(HelixLocalFolder.chat) != nil,
             "thread": session.threadID ?? "", "title": session.thread?.string("title") ?? "",
             "sidebar": session.sidebar, "grants": draft?.grants.sorted() ?? [],
             "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
             "healthy": session.updateHealthy, "update": session.update,
+            "mac_controls": CommandLine.arguments.contains("--reopen-mac-controls"),
+            "interface_pid": getpid(),
             "healthy_ms": session.healthyAt, "observed_ms": Int64(Date.now.timeIntervalSince1970 * 1000),
             "labels": labels, "menus": menus, "editor": editor != nil,
                                    "row": draft?.visibleRow ?? "", "pinned": draft?.pinned ?? false]
+        report["sidebar_pins"] = sidebar.pinned.map(\.recordID)
+        report["sidebar_chats"] = sidebar.chats.map(\.recordID)
+        report["sidebar_nested"] = sidebar.projects.flatMap(\.threads).map(\.recordID)
+        report["folded"] = ["pinned", "projects", "chats"].filter(HelixSidebarPreferences.shared.isCollapsed)
+        report["subagents"] = HelixActivityItem.items(.subagent, in: session).map(\.id)
+        report["background"] = HelixActivityItem.items(.command, in: session).map(\.id)
+        report["browser"] = broker.isPresented
+        report["browser_attached"] = broker.current?.web.window === window
+        report["tabs"] = broker.tabs.count
         report["scrolls"] = views(view).compactMap { $0 as? NSScrollView }
             .filter { $0.frame.height > 80 }.map { [$0.frame.width, $0.frame.height, $0.documentVisibleRect.origin.y] }
         if let label = editor?.accessibilityLabel() { report["editor_label"] = label }

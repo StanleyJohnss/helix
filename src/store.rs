@@ -27,7 +27,7 @@ impl Startup {
 pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(version <= 3, "This database needs a newer Helix version");
+    ensure!(version <= 4, "This database needs a newer Helix version");
     let mut tx = db.transaction()?;
     if version == 0 {
         tx.execute_batch(include_str!("schema.sql"))?;
@@ -37,6 +37,9 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     }
     if version < 3 {
         tx.execute_batch(include_str!("migration_003.sql"))?;
+    }
+    if version < 4 {
+        tx.execute_batch(include_str!("migration_004.sql"))?;
     }
     helix_memory::init(&tx)?;
     helix_calendar::init(&tx)?;
@@ -201,7 +204,7 @@ impl Run {
     pub fn get(db: &Connection, id: &str) -> Result<Self> {
         Ok(serde_json::from_value(one(
             db,
-            "SELECT json_object('id',r.id,'thread',r.thread,'project',t.project,'root_run',r.root_run,
+            "SELECT json_object('id',r.id,'thread',r.thread,'project',coalesce(t.project,'chat:'||t.id),'root_run',r.root_run,
         'parent',r.parent,'cwd',r.cwd,'account',r.account,'gmail',r.gmail,'grants',json(r.grants),'mode',r.mode,'status',r.status,
         'revision',r.revision,'deadline',r.deadline,'instructions',r.instructions,'turns',r.turns,'budget',r.budget,'scheduled',json(if(r.scheduled,'true','false')))
          FROM runs r JOIN threads t ON r.thread=t.id WHERE r.id=?",
@@ -210,6 +213,9 @@ impl Run {
     }
     pub fn has(&self, grant: &str) -> bool {
         self.grants.iter().any(|g| g == grant)
+    }
+    pub fn standalone(&self) -> bool {
+        self.project.starts_with("chat:")
     }
     pub fn check(&self, db: &Connection) -> Result<()> {
         ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM runs r JOIN runs owner ON r.root_run=owner.id WHERE r.id=? AND r.revision=? AND r.status='running' AND owner.status IN ('running','ready','waiting'))", params![self.id, self.revision], |r| r.get::<_, bool>(0))?, "Task is no longer current");

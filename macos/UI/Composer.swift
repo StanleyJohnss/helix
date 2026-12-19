@@ -18,7 +18,7 @@ struct HelixComposer: View {
         active != nil && draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private var canSend: Bool {
-        !draft.sending && session.connected && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !draft.sending && !session.assigningProject && session.connected && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (active != nil ? draft.files.isEmpty : session.canStart)
     }
     private var accountStatus: String {
@@ -33,7 +33,7 @@ struct HelixComposer: View {
 
     var body: some View {
         let question = session.selectedQuestion
-        let editorLimit = question == nil ? 160 : max(40, availableHeight - 470)
+        let editorLimit = question == nil ? 160 : max(40, availableHeight - 510)
         let editor = min(editorHeight, editorLimit)
         let extra = (session.otherAccount ? 30.0 : 0) + (draft.files.isEmpty ? 0 : 31.0)
         VStack(spacing: 8) {
@@ -49,9 +49,13 @@ struct HelixComposer: View {
             if let question {
                 let child = session.runs.first { $0.recordID == question.string("run") }?.string("parent") ?? ""
                 HelixQuestion(session: session, question: question, child: !child.isEmpty,
-                              answerHeight: max(58, min(320, availableHeight - 285 - editor - extra)))
+                              answerHeight: max(58, min(320, availableHeight - 325 - editor - extra)))
                     .id(question.recordID)
             }
+            HelixProjectBar(session: session, draft: draft, threadID: threadID)
+                .padding(.horizontal, 13)
+                .padding(.bottom, -8)
+                .zIndex(1)
             VStack(alignment: .leading, spacing: 6) {
                 if !draft.files.isEmpty { fileBar }
                 if active == nil && draft.grants.contains("search") {
@@ -131,6 +135,8 @@ struct HelixComposer: View {
 
             Button("Custom") { showAccess = true }
                 .buttonStyle(.plain)
+                .fixedSize()
+                .disabled(session.assigningProject)
                 .foregroundStyle(Color.helixControl)
                 .padding(.leading, 9)
                 .help("Custom access · " + selectedAccess)
@@ -143,8 +149,7 @@ struct HelixComposer: View {
 
             if !session.otherAccount {
                 HelixUsageControl(transport: session.transport, provider: session.provider)
-                    .frame(width: 24, height: 24)
-                    .padding(.trailing, 8)
+                    .padding(.trailing, 12)
             }
 
             Button { showModel = true } label: {
@@ -268,8 +273,12 @@ struct HelixComposer: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Divider()
-            option("workspace", "Workspace", "Run commands and edit project files.")
-            option("extensions", "Extensions", "Read project files with local skills and approved MCP tools.")
+            if session.standalone {
+                option("workspace", "Workspace", "Run commands and edit files in this chat’s private folder. Project files stay separate.")
+            } else {
+                option("workspace", "Workspace", "Run commands and edit project files.")
+                option("extensions", "Extensions", "Read project files with local skills and approved MCP tools.")
+            }
             option("search", "Web search", "Research a public topic separately.")
             if session.gmail.flag("connected") {
                 option("gmail", "Gmail · " + session.gmail.string("account"), "Read messages. Changes need your approval.")

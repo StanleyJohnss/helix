@@ -3,7 +3,7 @@ import SwiftUI
 import WebKit
 
 @MainActor
-struct HelixBrowserWindow: View {
+struct HelixBrowserPanel: View {
     @ObservedObject var broker: HelixBrowserBroker
     @State private var address = ""
     @State private var invalid = false
@@ -12,50 +12,71 @@ struct HelixBrowserWindow: View {
     var body: some View {
         VStack(spacing: 0) {
             if let tab = broker.current {
-                HStack(spacing: 10) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(broker.tabs) { item in
-                                BrowserTabLabel(tab: item, selected: item === tab) {
-                                    broker.manual()
-                                    broker.select(item)
-                                } close: {
-                                    broker.manual()
-                                    broker.close(item)
-                                }
-                            }
-                        }
-                    }
-                    Button {
+                HStack(spacing: 4) {
+                    tabStrip
+                    HelixIconButton("plus", "New Tab") {
                         broker.manual()
                         broker.add(nil, owner: nil)
                         addressFocused = true
-                    } label: { Image(systemName: "plus") }
-                        .accessibilityLabel("New tab")
-                        .help("New tab")
-                        .keyboardShortcut("t", modifiers: .command)
-                        .buttonStyle(.plain)
-                    Divider().frame(height: 18)
-                    if broker.paused {
-                        Button("Resume Control") { broker.resume() }
-                    } else if broker.owner != nil {
-                        Button("Take Control") { broker.handoff() }.keyboardShortcut(.cancelAction)
-                    } else {
-                        Label("Helix", systemImage: "globe").font(.caption).foregroundStyle(.secondary)
                     }
+                    .keyboardShortcut("t", modifiers: .command)
+                    HelixIconButton("sidebar.right", "Hide Browser", action: broker.hideBrowser)
                 }
-                .padding(.horizontal, 14).padding(.top, 8)
+                .padding(.horizontal, 10)
+                .frame(height: 52)
                 BrowserAddressBar(tab: tab, address: $address, focused: $addressFocused, invalid: $invalid, broker: broker)
                     .id(tab.id)
+                if broker.paused || broker.owner != nil {
+                    HStack {
+                        Label(broker.paused ? "Control paused" : "Helix is in control",
+                              systemImage: broker.paused ? "pause.circle" : "cursorarrow")
+                            .font(.callout).lineLimit(1)
+                        Spacer(minLength: 4)
+                        if broker.paused {
+                            Button("Resume Control", action: broker.resume)
+                        } else {
+                            Button("Take Control", action: broker.handoff)
+                                .keyboardShortcut(.cancelAction)
+                        }
+                    }
+                    .controlSize(.small)
+                    .padding(.horizontal, 14).padding(.bottom, 10)
+                }
                 Divider()
                 ZStack {
-                    BrowserWebContainer(web: tab.web).id(tab.id)
+                    BrowserWebContainer(tab: tab, broker: broker).id(tab.id)
                     BrowserPageState(tab: tab, focus: { addressFocused = true })
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                .clipped()
             }
         }
-        .frame(minWidth: 470, minHeight: 280)
-        .background(.background)
+        .frame(minWidth: 280, maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
+        .background(Color.helixSidebar)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Browser")
+    }
+
+    private var tabStrip: some View {
+        ScrollViewReader { reader in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(broker.tabs) { item in
+                        BrowserTabLabel(tab: item, selected: item === broker.current) {
+                            broker.manual()
+                            broker.select(item)
+                        } close: {
+                            broker.manual()
+                            broker.close(item)
+                        }
+                        .id(item.id)
+                    }
+                }
+            }
+            .onChange(of: broker.current?.id, initial: true) { _, id in
+                if let id { reader.scrollTo(id) }
+            }
+        }
     }
 }
 
@@ -78,45 +99,53 @@ private struct BrowserAddressBar: View {
     }
 
     var body: some View {
-        HStack(spacing: 14) {
-            Button { broker.manual(); tab.web.goBack() } label: { Image(systemName: "chevron.left") }
-                .disabled(!tab.back).accessibilityLabel("Back").keyboardShortcut("[", modifiers: .command)
-            Button { broker.manual(); tab.web.goForward() } label: { Image(systemName: "chevron.right") }
-                .disabled(!tab.forward).accessibilityLabel("Forward").keyboardShortcut("]", modifiers: .command)
-            Button {
-                broker.manual()
-                if tab.loading { tab.stop() } else { tab.web.reload() }
-            } label: { Image(systemName: tab.loading ? "xmark" : "arrow.clockwise") }
-                .disabled(tab.address.isEmpty).accessibilityLabel(tab.loading ? "Stop loading" : "Reload")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 2) {
+                HelixIconButton("chevron.left", "Back", size: 25) { broker.manual(); tab.web.goBack() }
+                    .disabled(!tab.back).keyboardShortcut("[", modifiers: .command)
+                HelixIconButton("chevron.right", "Forward", size: 25) { broker.manual(); tab.web.goForward() }
+                    .disabled(!tab.forward).keyboardShortcut("]", modifiers: .command)
+                HelixIconButton(tab.loading ? "xmark" : "arrow.clockwise",
+                                tab.loading ? "Stop loading" : "Reload", size: 25) {
+                    broker.manual()
+                    if tab.loading { tab.stop() } else { tab.web.reload() }
+                }
+                .disabled(tab.address.isEmpty && !tab.loading)
                 .keyboardShortcut("r", modifiers: .command)
-            HStack(spacing: 8) {
-                Button { focused = true } label: {
-                    Image(systemName: tab.address.hasPrefix("https://") ? "lock" : "globe").foregroundStyle(.secondary)
-                }
-                .accessibilityLabel("Focus address").keyboardShortcut("l", modifiers: .command)
-                TextField("Enter a web address", text: $address)
-                    .textFieldStyle(.plain).focused($focused).onSubmit(navigate)
-                    .onAppear { address = tab.address; invalid = false }
-                    .onChange(of: tab.address) { _, value in
-                        if !focused { address = value; invalid = false }
+                HStack(spacing: 7) {
+                    Button { focused = true } label: {
+                        Image(systemName: tab.address.hasPrefix("https://") ? "lock" : "globe")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
                     }
-                    .onChange(of: focused) { _, isEditing in
-                        if !isEditing { address = tab.address; invalid = false }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Focus address").keyboardShortcut("l", modifiers: .command)
+                    TextField("Enter a web address", text: $address)
+                        .textFieldStyle(.plain).focused($focused).onSubmit(navigate)
+                        .lineLimit(1)
+                        .onAppear { address = tab.address; invalid = false }
+                        .onChange(of: tab.address) { _, value in
+                            if !focused { address = value; invalid = false }
+                        }
+                        .onChange(of: focused) { _, isEditing in
+                            if isEditing { broker.manual() } else { address = tab.address; invalid = false }
+                        }
+                    if invalid {
+                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                            .help("Enter an HTTP or HTTPS address.").accessibilityLabel("Invalid address")
                     }
-                if invalid {
-                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
-                        .help("Enter an HTTP or HTTPS address.").accessibilityLabel("Invalid address")
+                    if tab.loading { ProgressView().controlSize(.small) }
                 }
-                if tab.loading { ProgressView().controlSize(.small) }
-                if !tab.transfer.isEmpty {
-                    Text(tab.transfer).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(focused ? Color.accentColor : Color.helixLine))
+                .padding(.leading, 5)
             }
-            .padding(.vertical, 6).padding(.horizontal, 10)
-            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+            if !tab.transfer.isEmpty {
+                Text(tab.transfer).font(.caption).foregroundStyle(.secondary).lineLimit(1).padding(.leading, 6)
+            }
         }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 14).padding(.vertical, 9)
+        .padding(.horizontal, 10).padding(.bottom, 10)
     }
 }
 
@@ -129,24 +158,57 @@ private struct BrowserTabLabel: View {
     var body: some View {
         HStack(spacing: 6) {
             Button(action: choose) {
-                Text(tab.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                HStack(spacing: 7) {
+                    Image(systemName: "globe").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text(tab.title).lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.help(tab.address)
-            Button(action: close) { Image(systemName: "xmark").font(.caption2) }
-                .accessibilityLabel("Close tab")
+            HelixIconButton("xmark", "Close Tab", size: 20, action: close)
         }
         .font(.callout).buttonStyle(.plain)
-        .padding(.vertical, 6).padding(.horizontal, 10).frame(width: 166)
+        .padding(.leading, 10).padding(.trailing, 5).frame(width: 148, height: 30)
         .foregroundStyle(selected ? .primary : .secondary)
-        .background(selected ? Color.secondary.opacity(0.15) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        .background(selected ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 8))
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 }
 
 @MainActor
 private struct BrowserWebContainer: NSViewRepresentable {
-    let web: WKWebView
-    func makeNSView(context: Context) -> WKWebView { web }
+    let tab: HelixWebTab
+    let broker: HelixBrowserBroker
+
+    @MainActor final class Coordinator {
+        private var monitor: Any?
+
+        // Observe only local events aimed at this visible web view. Typing in
+        // the composer or navigating the chat must not interrupt automation.
+        init(tab: HelixWebTab, broker: HelixBrowserBroker) {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) {
+                [weak tab, weak broker] event in
+                guard let broker, let tab, broker.isPresented, broker.current === tab, broker.owner != nil,
+                      let window = tab.web.window, event.window === window else { return event }
+                if event.type == .keyDown {
+                    if let responder = window.firstResponder as? NSView,
+                       responder === tab.web || responder.isDescendant(of: tab.web) { broker.handoff() }
+                } else if tab.web.visibleRect.contains(tab.web.convert(event.locationInWindow, from: nil)) {
+                    broker.handoff()
+                }
+                return event
+            }
+        }
+
+        func detach() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(tab: tab, broker: broker) }
+    func makeNSView(context: Context) -> WKWebView { tab.web }
     func updateNSView(_ nsView: WKWebView, context: Context) {}
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) { coordinator.detach() }
 }
 
 @MainActor
@@ -157,19 +219,23 @@ private struct BrowserPageState: View {
         if let site = tab.blockedOrigin, tab.address.isEmpty {
             ContentUnavailableView("Navigation stopped", systemImage: "hand.raised",
                                    description: Text("This page tried to open " + site + "."))
-                .background(.background)
+                .background(Color.helixSidebar)
         } else if let message = tab.failure {
             ContentUnavailableView("Page unavailable", systemImage: "network.slash", description: Text(message))
-                .background(.background)
+                .background(Color.helixSidebar)
         } else if tab.address.isEmpty && !tab.loading {
-            ContentUnavailableView {
-                Label("Helix Browser", systemImage: "globe")
-            } description: {
-                Text("Sign-ins stay in Helix. Your other browser profiles stay separate.")
-            } actions: {
-                Button("Enter Address", action: focus)
+            VStack(spacing: 10) {
+                Image(systemName: "globe").font(.system(size: 30, weight: .light)).foregroundStyle(.secondary)
+                Text("Helix Browser").font(.title3.weight(.semibold))
+                Text("Enter an address or open a link from chat. Your sign-ins stay in Helix.")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: 240)
+                Button("Enter Address", action: focus).padding(.top, 4)
             }
-            .background(.background)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.helixSidebar)
         }
     }
 }
@@ -178,8 +244,6 @@ private struct BrowserPageState: View {
 struct BrowserAccessView: View {
     @ObservedObject private var broker = HelixBrowserBroker.shared
     @ObservedObject private var personal = HelixBrowserBroker.shared.personal
-    @State private var accessibility = AXIsProcessTrusted()
-    @State private var capture = CGPreflightScreenCaptureAccess()
     @State private var confirm = false
     @State private var confirmClear = false
 
@@ -235,38 +299,12 @@ struct BrowserAccessView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
             } label: { Label("Personal tab", systemImage: "rectangle.on.rectangle") }
 
-            GroupBox {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Helix checks the active window before acting. Enter passwords and verification codes yourself.")
-                        .foregroundStyle(.secondary)
-                    permission("Accessibility", enabled: accessibility, destination: "Privacy_Accessibility")
-                    permission("Screen Recording", enabled: capture, destination: "Privacy_ScreenCapture")
-                    Text("Screen Recording is only needed for snapshots of another app.").font(.caption).foregroundStyle(.secondary)
-                    Button("Check Access") { refresh() }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
-            } label: { Label("Mac controls", systemImage: "macwindow") }
+            HelixMacControlsPanel(access: .shared)
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
     }
 
     @ViewBuilder private var chromeActions: some View {
         Button("Show Extension Folder") { personal.reveal() }
         Button("Remove Chrome Helper") { personal.register(false) }
     }
-
-    private func permission(_ name: String, enabled: Bool, destination: String) -> some View {
-        HStack {
-            Image(systemName: enabled ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(enabled ? Color.green : Color.secondary)
-            Text(name)
-            Spacer()
-            Button(enabled ? "Allowed" : "Open Settings") {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(destination)") {
-                    NSWorkspace.shared.open(url)
-                }
-            }.help("Manage \(name) in System Settings")
-        }
-    }
-
-    private func refresh() { accessibility = AXIsProcessTrusted(); capture = CGPreflightScreenCaptureAccess() }
 }

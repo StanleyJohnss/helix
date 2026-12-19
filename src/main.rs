@@ -17,10 +17,12 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+mod activity;
 #[path = "../macos/Artifacts/validate.rs"]
 mod artifact;
 mod broker;
 mod calendar;
+mod chats;
 mod commands;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;

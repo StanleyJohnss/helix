@@ -398,7 +398,7 @@ fn failed_update_before_window_health_does_not_commit_a_new_schema() -> Result<(
     let _startup = store::init(&mut db, tmp.path())?;
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        3
+        4
     );
     drop(db);
     let restored = Connection::open(file)?;
@@ -507,5 +507,86 @@ async fn revised_web_task_can_request_a_new_public_topic_without_disclosing_old_
     let result = research::search(&app, &revised, &token, "overview").await?;
     assert_eq!(result["topic"], "New public topic");
     assert_eq!(result["cited_search"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_chat_survives_detach_and_project_deletion_without_folder_access() -> Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let app = Service::open(root.clone(), true).await?;
+    let t = commands::handle(&app, "thread.create", &json!({}), &uuid()).await?;
+    let id = required(&t, "id")?;
+    assert!(t["project"].is_null() && t["standalone"] == true && t["can_assign"] == true);
+    assert_eq!(t["pinned"], false);
+    let pin = json!({"thread":id, "pinned":true});
+    let saved = commands::handle(&app, "thread.pin", &pin, &uuid()).await?;
+    assert!(saved["pinned_at"].as_i64().is_some_and(|stamp| stamp > 0));
+    let workspace = root.join("chats").join(id).join("workspace");
+    let view = commands::handle(&app, "snapshot", &json!({"thread":id}), &uuid()).await?;
+    assert_eq!(view["projects"], json!([]));
+    let prompt = json!({"thread":id,"text":"Private notes","project":null});
+    let run = commands::handle(&app, "send", &prompt, &uuid()).await?;
+    assert!(!workspace.exists());
+    let p = commands::handle(&app, "project.create", &json!({"name":"Work"}), &uuid()).await?;
+    let set = json!({"thread":id,"project":p["id"],"from_project":null});
+    assert!(
+        commands::handle(&app, "thread.assign", &set, &uuid())
+            .await
+            .is_err()
+    );
+    app.transaction(|db| finish(db, s(&run["run"]), "completed", None))?;
+    let linked = commands::handle(&app, "thread.assign", &set, &uuid()).await?;
+    assert_eq!(linked["project"], p["id"]);
+    // A send prepared for the standalone workspace must not race reassignment.
+    assert!(
+        commands::handle(&app, "send", &prompt, &uuid())
+            .await
+            .is_err()
+    );
+    let detach = json!({"thread":id,"project":null,"from_project":p["id"]});
+    commands::handle(&app, "thread.assign", &detach, &uuid()).await?;
+    commands::handle(&app, "project.delete", &json!({"project":p["id"]}), &uuid()).await?;
+    drop(app);
+    let app = Service::open(root.clone(), true).await?;
+    let prior = commands::handle(&app, "snapshot", &json!({"thread":id}), &uuid()).await?;
+    assert_eq!(prior["threads"][0]["id"], id);
+    assert_eq!(prior["events"][0]["text"], "Private notes");
+    assert_eq!(prior["threads"][0]["standalone"], true);
+    assert_eq!(prior["threads"][0]["pinned_at"], saved["pinned_at"]);
+    let unpin = json!({"thread":id,"pinned":false});
+    let unpinned = commands::handle(&app, "thread.pin", &unpin, &uuid()).await?;
+    assert_eq!(unpinned["pinned"], false);
+    assert!(unpinned["pinned_at"].is_null());
+    let follow = commands::handle(
+        &app,
+        "send",
+        &json!({"thread":id,"text":"Save it","grants":["workspace"]}),
+        &uuid(),
+    )
+    .await?;
+    app.transaction(|db| {
+        let r = Run::get(db, required(&follow, "run")?)?;
+        assert_eq!(r.cwd, workspace);
+        assert!(workspace.is_dir());
+        assert_eq!(r.history(db, &root).input()?[0]["content"], "Private notes");
+        assert!(
+            !tools::definitions(&r)
+                .iter()
+                .any(|t| t["name"] == "schedule")
+        );
+        finish(db, &r.id, "completed", None)
+    })?;
+    commands::handle(&app, "thread.delete", &json!({"thread":id}), &uuid()).await?;
+    assert!(
+        find(
+            &app.db.lock(),
+            "SELECT id FROM memory_blocks WHERE thread=?",
+            [id]
+        )?
+        .is_none()
+    );
+    assert!(workspace.is_dir());
     Ok(())
 }

@@ -9,6 +9,7 @@ import WebKit
 final class HelixUsageWindow: NSObject, ObservableObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     static let shared = HelixUsageWindow()
     @Published private(set) var reading: WebAllowance?
+    @Published private(set) var expired = false
     @Published fileprivate var automatic = false
     @Published fileprivate var busy = false
     @Published fileprivate var message: String?
@@ -51,6 +52,7 @@ final class HelixUsageWindow: NSObject, ObservableObject, NSWindowDelegate, WKNa
         if let window {
             window.makeKeyAndOrderFront(nil)
             if window.isMiniaturized { window.deminiaturize(nil) }
+            if expired { Task { [weak self] in self?.refresh() } }
             return
         }
 
@@ -129,6 +131,7 @@ final class HelixUsageWindow: NSObject, ObservableObject, NSWindowDelegate, WKNa
         readingTask?.cancel()
         expiry?.cancel()
         reading = nil
+        expired = false
     }
 
     private var visible: Bool {
@@ -329,20 +332,27 @@ final class HelixUsageWindow: NSObject, ObservableObject, NSWindowDelegate, WKNa
                 if !limits.isEmpty {
                     self.message = nil
                     let snapshot = WebAllowance(account: account, limits: limits, observed: documentDate)
-                    guard snapshot.current(for: account, now: Date()) else { return }
+                    guard snapshot.current(for: account, now: Date()) else {
+                        self.invalidateReading()
+                        self.expired = true
+                        self.message = "Refresh Usage for current limits."
+                        return
+                    }
                     self.measuredThisSession = true
+                    self.expired = false
                     self.reading = snapshot
                     self.expiry?.cancel()
                     self.expiry = Task { [weak self] in
                         do { try await Task.sleep(for: .seconds(max(0, snapshot.validUntil.timeIntervalSinceNow))) } catch { return }
                         self?.reading = nil
+                        self?.expired = true
                         if self?.window != nil { self?.message = "Refresh Usage for current limits." }
                     }
                     return
                 }
             }
             self?.measuredThisSession = false
-            self?.reading = nil
+            self?.invalidateReading()
             self?.message = "No labeled limits in view. Check the page or scroll to your plan limits."
         }
     }
@@ -354,62 +364,114 @@ struct HelixUsageControl: View {
     let provider: [String: Any]
     @ObservedObject private var source = HelixUsageWindow.shared
     @State private var presented = false
+    @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    #if HELIX_UI_TESTING
+    private static let fixtureStart = Date()
+    #endif
 
     init(transport: Transport, provider: [String: Any]) {
         self.transport = transport
         self.provider = provider
     }
 
+    private var connected: Bool { provider["connected"] as? Bool == true }
+    private var paused: Bool { provider["usage_limited"] as? Bool == true }
     private var reading: WebAllowance? {
-        guard provider["connected"] as? Bool == true, let account = provider["account"] as? String else { return nil }
+        guard connected, let account = provider["account"] as? String else { return nil }
         #if HELIX_UI_TESTING
-        guard let sample = provider["fixture_usage"] as? [[String: Any]],
-              let data = try? JSONSerialization.data(withJSONObject: sample),
-              let limits = try? JSONDecoder().decode([UsageLimit].self, from: data) else { return nil }
-        return WebAllowance(account: account, limits: limits, observed: Date())
+        guard let limits = try? UsageSource.decode(provider["fixture_usage"]), !limits.isEmpty else { return nil }
+        let measured = WebAllowance(account: account, limits: limits, observed: Self.fixtureStart)
         #else
-        guard let measured = source.reading, measured.current(for: account, now: Date()) else { return nil }
-        return measured
+        guard let measured = source.reading else { return nil }
         #endif
+        return measured.current(for: account, now: Date()) ? measured : nil
     }
 
-    private var paused: Bool { provider["usage_limited"] as? Bool == true }
-    private var hint: String {
-        let lines = reading?.limits.map { limit in
-            limit.period.label + " · " + limit.percent + " left" + (limit.reset.map { " · Resets " + $0 } ?? "")
-        } ?? []
-        #if HELIX_UI_TESTING
-        return (["Isolated test usage"] + lines).joined(separator: "\n")
-        #else
-        if lines.isEmpty { return paused ? "Helix requests paused · Check ChatGPT limits" : "Check ChatGPT usage limits" }
-        return (["ChatGPT web usage · Separate sign-in"] + lines).joined(separator: "\n")
-        #endif
+    private func hint(_ sample: WebAllowance?, now: Date) -> String {
+        var lines: [String] = []
+        if paused { lines.append("Helix requests are paused.") }
+        if let sample {
+            #if HELIX_UI_TESTING
+            lines.append("Isolated test usage")
+            #else
+            lines.append("ChatGPT web usage · Separate sign-in")
+            #endif
+            for limit in sample.limits {
+                var label = limit.period.label + " · " + limit.percent + " left"
+                if let date = sample.resets[limit.period], let time = UsageReset.countdown(until: date, now: now) {
+                    label += " · Resets in " + time
+                } else if let reset = limit.reset {
+                    label += " · Resets " + reset
+                }
+                lines.append(label)
+            }
+        } else {
+            lines.append(source.expired ? "Refresh Usage for current limits" : "Check ChatGPT usage limits")
+        }
+        return lines.joined(separator: "\n")
     }
 
     var body: some View {
-        let available = reading?.limits.map(\.remaining).min()
-        let tint = scheme == .dark ? Color(red: 0.475, green: 0.537, blue: 0.592) : .secondary
-        Button { presented = true } label: {
-            ZStack {
-                Circle().stroke(tint.opacity(available == nil ? 0.56 : 0.24), lineWidth: 2)
-                if let available, available > 0 {
-                    Circle().trim(from: 0, to: min(1, available / 100))
-                        .stroke(tint, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
+        TimelineView(.everyMinute) { tick in
+            let sample = reading
+            let label = hint(sample, now: tick.date)
+            Button { presented = true } label: {
+                ViewThatFits(in: .horizontal) {
+                    indicator(sample, now: tick.date, compact: false)
+                    indicator(sample, now: tick.date, compact: true)
                 }
-                if paused || available == 0 { Circle().fill(.orange).frame(width: 4, height: 4) }
+                .frame(height: 25)
+                .background(Color.primary.opacity(hovering || presented ? 0.105 : 0.042), in: Capsule())
+                .contentShape(Capsule())
             }
-            .frame(width: 10, height: 10)
-            .frame(width: 24, height: 24)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .disabled(source.clearingAccounts.contains(provider["account"] as? String ?? ""))
+            .help(label)
+            .accessibilityLabel("ChatGPT usage")
+            .accessibilityValue(label)
+            .onHover { hovering = $0 }
         }
-        .buttonStyle(.plain)
-        .disabled(source.clearingAccounts.contains(provider["account"] as? String ?? ""))
-        .help(hint)
-        .accessibilityLabel("ChatGPT usage")
-        .accessibilityValue(hint)
         .popover(isPresented: $presented, arrowEdge: .top) { details }
+    }
+
+    private func indicator(_ sample: WebAllowance?, now: Date, compact: Bool) -> some View {
+        let limit = sample?.limiting
+        let warning = paused || (limit?.remaining ?? 100) < 10
+        let secondary = scheme == .dark ? Color(red: 0.65, green: 0.71, blue: 0.77) : Color.secondary
+        let tint = warning ? Color.orange : secondary
+        return HStack(spacing: 6) {
+            if source.expired && !paused {
+                Image(systemName: "arrow.clockwise").foregroundStyle(secondary)
+            } else {
+                ZStack {
+                    Circle().stroke(tint.opacity(limit == nil ? 0.56 : 0.26), lineWidth: 1.8)
+                    if let limit, limit.remaining > 0 {
+                        Circle().trim(from: 0, to: limit.remaining / 100)
+                            .stroke(tint, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
+                    if paused || limit?.remaining == 0 { Circle().fill(.orange).frame(width: 4, height: 4) }
+                }
+                .frame(width: 10, height: 10)
+            }
+            if let limit {
+                Text(limit.percent).fontWeight(.medium)
+                if !compact, let reset = sample?.resets[limit.period],
+                   let remaining = UsageReset.countdown(until: reset, now: now) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock.arrow.circlepath").font(.system(size: 10))
+                        Text(remaining)
+                    }
+                    .foregroundStyle(secondary)
+                }
+            } else if connected {
+                Text(paused ? "Paused" : "Limits").foregroundStyle(tint)
+            }
+        }
+        .font(.system(size: 12, design: .monospaced))
+        .padding(.horizontal, 8)
+        .fixedSize()
     }
 
     var details: some View {
@@ -424,15 +486,24 @@ struct HelixUsageControl: View {
                 UsageBars(reading: reading)
                 Text("From the separate ChatGPT web sign-in. Check the account and workspace on the page.")
                     .font(.callout).foregroundStyle(.secondary)
-            } else if provider["connected"] as? Bool == true {
-                Text("Open Usage and sign in to the same account. The ring shows the lowest remaining allowance visible on that page.")
-                    .foregroundStyle(.secondary)
+            } else if connected {
+                if source.expired {
+                    Text("The last reading expired. Refresh Usage to see the current balance and reset time.")
+                        .foregroundStyle(.secondary)
+                } else if source.busy {
+                    ProgressView("Checking usage…").controlSize(.small)
+                } else if let message = source.message {
+                    SettingsWarning(message: message)
+                } else {
+                    Text("Open Usage and sign in to the same account. The indicator shows the lowest remaining allowance visible on that page.")
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 Text("Connect ChatGPT in Settings to view your limits here.").foregroundStyle(.secondary)
             }
             HStack {
-                if provider["connected"] as? Bool == true {
-                    Button(paused ? "Manage usage" : "Open Usage") {
+                if connected {
+                    Button(source.expired ? "Refresh Usage" : paused ? "Manage usage" : "Open Usage") {
                         presented = false
                         source.show(transport: transport, provider: provider)
                     }
@@ -462,7 +533,16 @@ private struct UsageBars: View {
                     .tint(limit.remaining < 10 ? .orange : .accentColor)
                     .accessibilityLabel(limit.period.label)
                     .accessibilityValue("\(limit.percent) remaining")
-                if let reset = limit.reset {
+                if let date = reading.resets[limit.period] {
+                    TimelineView(.everyMinute) { tick in
+                        if let countdown = UsageReset.countdown(until: date, now: tick.date) {
+                            let stamp = date.formatted(date: .abbreviated, time: .shortened)
+                            Text("Resets in \(countdown) · \(stamp)")
+                                .foregroundStyle(.secondary).font(.callout).monospacedDigit()
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                } else if let reset = limit.reset {
                     Text("Resets \(reset)").foregroundStyle(.secondary).font(.callout)
                 }
             }
