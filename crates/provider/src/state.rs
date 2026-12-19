@@ -1,0 +1,517 @@
+//! Only registration metadata goes on disk. Keychain items are bound to an
+//! installation, an issued client and a verified subject, never an email.
+use anyhow::{Context, Result, anyhow, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::ErrorKind,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use zeroize::ZeroizeOnDrop;
+
+pub(crate) const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
+pub(crate) const PERMISSION: &str = "chatgpt.tokens.use.direct";
+pub(crate) const LIMIT: &str = "ChatGPT usage limit reached. Manage usage at https://chatgpt.com/settings/usage and resume when ready.";
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Usage {
+    requests: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    missing_usage: u64,
+    missing_input_tokens: u64,
+    missing_output_tokens: u64,
+    missing_cached_tokens: u64,
+}
+
+impl Usage {
+    // An interrupted or cancelled request may still consume the user's plan.
+    // Start with missing metrics and settle only those the server returns.
+    fn begin(&mut self) {
+        self.requests += 1;
+        self.missing_usage += 1;
+        self.missing_input_tokens += 1;
+        self.missing_output_tokens += 1;
+        self.missing_cached_tokens += 1;
+    }
+
+    /// Returns true when all three counters were reported, including zeroes.
+    pub fn settle(&mut self, usage: &Value) -> bool {
+        let input = usage["input_tokens"].as_u64();
+        let output = usage["output_tokens"].as_u64();
+        let cached = usage["input_tokens_details"]["cached_tokens"].as_u64();
+        self.input_tokens = self.input_tokens.saturating_add(input.unwrap_or_default());
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(output.unwrap_or_default());
+        self.cached_tokens = self
+            .cached_tokens
+            .saturating_add(cached.unwrap_or_default());
+        self.missing_usage -= u64::from(input.is_some() && output.is_some());
+        self.missing_input_tokens -= u64::from(input.is_some());
+        self.missing_output_tokens -= u64::from(output.is_some());
+        self.missing_cached_tokens -= u64::from(cached.is_some());
+        input.is_some() && output.is_some() && cached.is_some()
+    }
+
+    fn display(&self) -> Value {
+        let mut value = json!(self);
+        if self.input_tokens > 0 && self.missing_cached_tokens < self.requests {
+            value["cache_ratio"] = json!(self.cached_tokens as f64 / self.input_tokens as f64);
+        } else {
+            value["cache_ratio"] = Value::Null;
+        }
+        value
+    }
+}
+
+/// Share clones within a run. Distinct handles keep simultaneous conversations
+/// independent even when they use the same ChatGPT registration.
+#[derive(Default, Clone)]
+pub struct Attempts(Arc<Mutex<RunUsage>>);
+
+#[derive(Default, Serialize)]
+struct RunUsage {
+    #[serde(flatten)]
+    counts: Usage,
+    incomplete: u64,
+}
+
+impl Attempts {
+    /// Counts every dispatched inference attempt. A pending or interrupted
+    /// attempt counts as incomplete until a terminal event supplies metrics.
+    pub fn snapshot(&self) -> Value {
+        json!(&*self.0.lock().expect("run usage"))
+    }
+
+    pub(crate) fn begin(&self) {
+        let mut run = self.0.lock().expect("run usage");
+        run.counts.begin();
+        run.incomplete += 1;
+    }
+
+    pub(crate) fn settle(&self, usage: &Value) {
+        let mut run = self.0.lock().expect("run usage");
+        if run.counts.settle(usage) {
+            run.incomplete -= 1;
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum Availability {
+    #[default]
+    #[serde(rename = "Not tested")]
+    NotTested,
+    Verified,
+    Unavailable,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub(crate) struct Capabilities {
+    pub chat: Availability,
+    pub web_search: Availability,
+    pub persistent: Availability,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Model {
+    pub slug: String,
+    pub display_name: String,
+}
+
+impl Model {
+    fn is_astra(&self) -> bool {
+        self.slug == "gpt-6.3-astra" || self.display_name.eq_ignore_ascii_case("GPT-6.3 Astra")
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Session {
+    pub end: CancellationToken,
+    pub renew: tokio::sync::Mutex<()>,
+    pub catalog: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Account {
+    pub id: String,
+    pub client_id: String,
+    pub subject: String,
+    pub email: Option<String>,
+    pub connected: bool,
+    pub plan_enabled: bool,
+    pub usage_limited: bool,
+    pub pending_removal: bool,
+    pub models: Vec<Model>,
+    pub capabilities: Capabilities,
+    pub usage: Usage,
+    pub notice: Option<String>,
+    #[serde(skip)]
+    pub session: Arc<Session>,
+}
+
+impl Account {
+    pub fn register(client_id: String, subject: String, email: Option<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            client_id,
+            subject,
+            email,
+            connected: false,
+            plan_enabled: false,
+            usage_limited: false,
+            pending_removal: false,
+            models: vec![],
+            capabilities: Capabilities::default(),
+            usage: Usage::default(),
+            notice: None,
+            session: Arc::default(),
+        }
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.models
+            .iter()
+            .find(|m| m.is_astra())
+            .map(|m| m.slug.as_str())
+    }
+
+    pub fn check_plan(&self) -> Result<()> {
+        ensure!(
+            self.connected && !self.session.end.is_cancelled(),
+            "Sign in with ChatGPT to continue."
+        );
+        ensure!(
+            self.plan_enabled,
+            "ChatGPT plan usage is disabled. Sign in again to enable it."
+        );
+        Ok(())
+    }
+
+    pub fn check_inference(&self) -> Result<()> {
+        self.check_plan()?;
+        ensure!(!self.usage_limited, LIMIT);
+        Ok(())
+    }
+
+    fn public(&self) -> Value {
+        let name = self.email.as_deref().unwrap_or("ChatGPT");
+        json!({
+            "id":self.id,
+            "label":format!("{name} · {}", self.id.get(..8).unwrap_or(&self.id)),
+            "connected": self.connected && !self.session.end.is_cancelled(),
+            "plan_enabled":self.plan_enabled,
+            "usage_limited":self.usage_limited,
+            "pending_removal":self.pending_removal,
+        })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Registry {
+    host_id: String,
+    accounts: Vec<Account>,
+    active: Option<String>,
+    acknowledged: bool,
+}
+
+impl Registry {
+    fn account(&self, id: &str) -> Result<&Account> {
+        self.accounts
+            .iter()
+            .find(|p| p.id == id)
+            .context("Select a saved ChatGPT account.")
+    }
+
+    fn same_session(&mut self, account: &Account) -> Result<&mut Account> {
+        let current = self
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account.id)
+            .context("Unknown ChatGPT account.")?;
+        ensure!(
+            Arc::ptr_eq(&current.session, &account.session),
+            "ChatGPT session has changed."
+        );
+        Ok(current)
+    }
+}
+
+/// A held lock also excludes a second service process from rotating a token.
+pub(crate) struct State {
+    _lease: File,
+    path: PathBuf,
+    pub host: String,
+    registry: Mutex<Registry>,
+}
+
+impl State {
+    pub fn open(root: &Path) -> Result<Self> {
+        let dir = root.join("chatgpt");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        let lease = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join("session.lock"))?;
+        lease
+            .try_lock()
+            .context("Another Helix service owns this ChatGPT session.")?;
+        let path = dir.join("registrations.json");
+        let registry: Registry = match File::open(&path) {
+            Ok(file) => {
+                serde_json::from_reader(file).context("Cannot read saved ChatGPT registrations.")?
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let fresh = Registry {
+                    host_id: Uuid::new_v4().urn().to_string(),
+                    accounts: vec![],
+                    active: None,
+                    acknowledged: false,
+                };
+                Self::persist(&path, &fresh)?;
+                fresh
+            }
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            registry.host_id.starts_with("urn:uuid:")
+                && Uuid::parse_str(&registry.host_id)?.get_version_num() == 4,
+            "Invalid ChatGPT host registration."
+        );
+        Ok(Self {
+            _lease: lease,
+            path,
+            host: registry.host_id.clone(),
+            registry: Mutex::new(registry),
+        })
+    }
+
+    fn persist(path: &Path, registry: &Registry) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        serde_json::to_writer(&mut file, registry)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    }
+
+    fn transaction(&self, change: impl FnOnce(&mut Registry) -> Result<()>) -> Result<()> {
+        let mut registry = self.registry.lock().expect("ChatGPT state");
+        let mut next = registry.clone();
+        change(&mut next)?;
+        Self::persist(&self.path, &next)?;
+        *registry = next;
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Result<Account> {
+        self.registry
+            .lock()
+            .expect("ChatGPT state")
+            .account(id)
+            .cloned()
+    }
+
+    pub fn selected(&self, args: &Value) -> Result<Account> {
+        let registry = self.registry.lock().expect("ChatGPT state");
+        let id = match args.get("account") {
+            None | Some(Value::Null) => registry.active.as_deref(),
+            Some(id) => id.as_str(),
+        }
+        .context("Select a ChatGPT account first.")?;
+        registry.account(id).cloned()
+    }
+
+    pub fn select(&self, account: &Account) -> Result<()> {
+        self.transaction(|r| {
+            r.active = Some(account.id.clone());
+            Ok(())
+        })
+    }
+
+    pub fn acknowledge(&self) -> Result<()> {
+        self.transaction(|r| {
+            let id = r.active.as_deref().context("Sign in with ChatGPT first.")?;
+            r.account(id)?.check_plan()?;
+            r.acknowledged = true;
+            Ok(())
+        })
+    }
+
+    pub fn update(&self, account: &Account, change: impl FnOnce(&mut Account)) -> Result<()> {
+        self.transaction(|r| {
+            change(r.same_session(account)?);
+            Ok(())
+        })
+    }
+
+    pub fn start_attempt(&self, account: &Account, slug: &str) -> Result<()> {
+        self.transaction(|r| {
+            let a = r.same_session(account)?;
+            a.check_inference()?;
+            ensure!(
+                a.model() == Some(slug),
+                "ChatGPT model availability has changed."
+            );
+            a.usage.begin();
+            Ok(())
+        })
+    }
+
+    pub fn connect(&self, account: Account) -> Result<()> {
+        self.transaction(|r| {
+            r.active = Some(account.id.clone());
+            if let Some(a) = r.accounts.iter_mut().find(|a| a.id == account.id) {
+                *a = account;
+            } else {
+                ensure!(
+                    !r.accounts.iter().any(|a| a.client_id == account.client_id),
+                    "This ChatGPT registration already exists. Sign in to its saved account."
+                );
+                r.accounts.push(account);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn all(&self) -> Vec<Account> {
+        self.registry
+            .lock()
+            .expect("ChatGPT state")
+            .accounts
+            .clone()
+    }
+
+    pub fn key(&self, a: &Account) -> String {
+        let data = serde_json::to_vec(&(&self.host, &a.client_id, &a.subject)).expect("Strings");
+        format!("{:x}", Sha256::digest(data))
+    }
+
+    pub fn status(&self) -> Value {
+        let registry = self.registry.lock().expect("ChatGPT state");
+        let current = registry
+            .active
+            .as_deref()
+            .and_then(|id| registry.account(id).ok());
+        let mut value = current.map_or_else(
+            || {
+                json!({
+                    "connected":false, "plan_enabled":false, "usage_limited":false, "pending_removal":false, "label":null
+                })
+            },
+            Account::public,
+        );
+        value["account"] = json!(registry.active);
+        value["accounts"] = json!(
+            registry
+                .accounts
+                .iter()
+                .map(Account::public)
+                .collect::<Vec<_>>()
+        );
+        value["usage_url"] = json!(USAGE_URL);
+        value["welcome"] =
+            json!(!registry.acknowledged && current.is_some_and(|a| a.check_plan().is_ok()));
+        value["models"] = current.map_or_else(|| json!([]), |a| json!(a.models));
+        value["model"] = json!(current.and_then(Account::model));
+        value["capabilities"] = json!(
+            current
+                .map(|a| &a.capabilities)
+                .unwrap_or(&Capabilities::default())
+        );
+        value["notice"] = json!(current.and_then(|a| a.notice.as_deref()));
+        value["usage"] = current
+            .map(|a| &a.usage)
+            .unwrap_or(&Usage::default())
+            .display();
+        value
+    }
+}
+
+#[derive(Serialize, Deserialize, ZeroizeOnDrop)]
+pub(crate) struct Credentials {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub id_token: String,
+    pub scope: String,
+    pub expires_at: i64,
+    pub earliest_refresh_at: i64,
+}
+
+impl Credentials {
+    pub fn can_infer(&self) -> bool {
+        self.scope.split_ascii_whitespace().any(|s| s == PERMISSION)
+    }
+}
+
+pub(crate) trait Vault: Send + Sync {
+    fn read(&self, key: &str) -> Result<Option<Credentials>>;
+    fn replace(&self, key: &str, credentials: &Credentials) -> Result<()>;
+    fn remove(&self, key: &str) -> Result<()>;
+}
+
+pub(crate) struct Keychain;
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+    use security_framework::passwords::{
+        delete_generic_password, get_generic_password, set_generic_password,
+    };
+    use zeroize::Zeroizing;
+
+    const SERVICE: &str = "Helix ChatGPT";
+    const NOT_FOUND: i32 = -25300;
+
+    impl Vault for Keychain {
+        fn read(&self, key: &str) -> Result<Option<Credentials>> {
+            match get_generic_password(SERVICE, key) {
+                Ok(bytes) => serde_json::from_slice(&Zeroizing::new(bytes))
+                    .map(Some)
+                    .map_err(|_| anyhow!("Invalid ChatGPT Keychain item. Sign in again.")),
+                Err(e) if e.code() == NOT_FOUND => Ok(None),
+                Err(e) => Err(e).context("Keychain access failed. Unlock your login keychain."),
+            }
+        }
+        fn replace(&self, key: &str, credentials: &Credentials) -> Result<()> {
+            let bytes = Zeroizing::new(serde_json::to_vec(credentials)?);
+            set_generic_password(SERVICE, key, &bytes)
+                .context("Cannot save the ChatGPT session to Keychain.")
+        }
+        fn remove(&self, key: &str) -> Result<()> {
+            match delete_generic_password(SERVICE, key) {
+                Ok(()) => Ok(()),
+                Err(e) if e.code() == NOT_FOUND => Ok(()),
+                Err(e) => {
+                    Err(e).context("Sign-out incomplete. Unlock Keychain and sign out again.")
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Vault for Keychain {
+    fn read(&self, _: &str) -> Result<Option<Credentials>> {
+        Err(anyhow!("macOS Keychain is required."))
+    }
+    fn replace(&self, _: &str, _: &Credentials) -> Result<()> {
+        Err(anyhow!("macOS Keychain is required."))
+    }
+    fn remove(&self, _: &str) -> Result<()> {
+        Err(anyhow!("macOS Keychain is required."))
+    }
+}

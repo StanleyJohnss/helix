@@ -1,0 +1,358 @@
+import AppKit
+import SwiftUI
+import UserNotifications
+
+@_cdecl("helix_main")
+@MainActor public func helix_main() -> Int32 {
+    #if HELIX_UI_TESTING
+    guard Transport.validFixture else { return 2 }
+    #endif
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    let delegate = HelixDelegate()
+    if delegate.session.transport.otherInterface {
+        let current = NSRunningApplication.current
+        if let bundle = current.bundleIdentifier {
+            NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first {
+                $0 != current && $0.executableURL == current.executableURL
+            }?.activate(options: [.activateAllWindows])
+        }
+        return 0
+    }
+    app.delegate = delegate
+    withExtendedLifetime(delegate) { app.run() }
+    return delegate.exitCode
+}
+
+@MainActor final class HelixDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
+    let session = HelixSession()
+    private var main: NSWindow!
+    private var settings: NSWindow?
+    private var item: NSStatusItem?
+    private var serviceAction: NSMenuItem?
+    private var notificationAction: NSMenuItem?
+    private var notifyEnabled = false
+    private var showedPlanNotice = false
+    private var statusSignature: [String] = []
+    var exitCode: Int32 = 0
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        session.openWindow = { [weak self] in self?.showMain() }
+        session.openSettings = { [weak self] in self?.showSettings($0) }
+        session.refreshMenu = { [weak self] in
+            self?.updateStatus()
+            self?.planNotice()
+        }
+        session.notify = { [weak self] question in self?.notify(question) }
+
+        NSApp.mainMenu = mainMenu()
+        main = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
+            styleMask: [.titled, .fullSizeContentView, .closable, .resizable, .miniaturizable],
+            backing: .buffered, defer: false
+        )
+        main.title = "Helix"
+        main.titleVisibility = .hidden
+        main.titlebarAppearsTransparent = true
+        main.titlebarSeparatorStyle = .none
+        main.minSize = NSSize(width: 540, height: 460)
+        main.isReleasedWhenClosed = false
+        main.delegate = self
+        let host = NSHostingView(rootView: HelixWindow(session: session))
+        host.safeAreaRegions = []
+        host.sizingOptions = []
+        main.contentView = host
+        main.center()
+        #if HELIX_UI_TESTING
+        if ProcessInfo.processInfo.environment["HELIX_UI_SMOKE"] != nil {
+            Task {
+                exitCode = await HelixSmoke.run(session, window: main)
+                NSApp.stop(nil)
+                // Wake the AppKit event loop so the Rust launcher receives the exit code.
+                if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
+                                                  timestamp: 0, windowNumber: 0, context: nil, subtype: 0,
+                                                  data1: 0, data2: 0) {
+                    NSApp.postEvent(event, atStart: true)
+                }
+            }
+            return
+        }
+        #endif
+        main.setFrameAutosaveName("HelixWindow")
+        setUpStatusItem()
+        if Bundle.main.bundleIdentifier != nil {
+            let center = UNUserNotificationCenter.current()
+            center.delegate = self
+            Task { updateNotificationState(await center.notificationSettings()) }
+        }
+        session.start()
+        showMain()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMain()
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        HelixUsageWindow.shared.stop()
+        if HelixBrowserBroker.shared.owner != nil { HelixBrowserBroker.shared.handoff() }
+        if let item { NSStatusBar.system.removeStatusItem(item) }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === main {
+            if HelixBrowserBroker.shared.owner != nil { HelixBrowserBroker.shared.handoff() }
+        }
+    }
+
+    @objc private func showMain() {
+        main.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    @objc private func checkForUpdates() { showMain(); session.checkUpdates() }
+
+    @objc private func settingsAction() { showSettings("chatgpt") }
+
+    private func showSettings(_ pane: String) {
+        guard !session.stopped else { showMain(); return }
+        if settings == nil {
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 770, height: 570),
+                styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.title = "Helix Settings"
+            window.minSize = NSSize(width: 680, height: 510)
+            window.center()
+            settings = window
+        }
+        let view = HelixSettings(
+            transport: session.transport, initialPane: pane,
+            onChange: { [weak self] in self?.session.reload() },
+            onStop: { [weak self] in
+                self?.settings?.close()
+                self?.showMain()
+                self?.session.confirmStop()
+            }
+        )
+        if let host = settings?.contentView as? NSHostingView<HelixSettings> {
+            host.rootView = view
+        } else {
+            settings?.contentView = NSHostingView(rootView: view)
+        }
+        settings?.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    private func mainMenu() -> NSMenu {
+        let menu = NSMenu()
+        func submenu(_ title: String) -> NSMenu {
+            let sub = NSMenu(title: title)
+            let item = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            item.submenu = sub
+            return sub
+        }
+        let app = submenu("Helix")
+        app.addItem(withTitle: "About Helix", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Settings…", action: #selector(settingsAction), keyEquivalent: ",")
+        notificationAction = app.addItem(withTitle: "Enable Question Notifications…", action: #selector(enableNotifications), keyEquivalent: "")
+        serviceAction = app.addItem(withTitle: "Stop Helix Service…", action: #selector(manageService), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Hide Helix", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+            .keyEquivalentModifierMask = [.option, .command]
+        app.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Quit Interface", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let file = submenu("File")
+        file.addItem(withTitle: "New Chat", action: #selector(newChat), keyEquivalent: "n")
+        file.addItem(withTitle: "New Project…", action: #selector(newProject), keyEquivalent: "n")
+            .keyEquivalentModifierMask = [.command, .shift]
+        file.addItem(.separator())
+        file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let edit = submenu("Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+            .keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        for (title, action, key) in [
+            ("Cut", #selector(NSText.cut(_:)), "x"),
+            ("Copy", #selector(NSText.copy(_:)), "c"),
+            ("Paste", #selector(NSText.paste(_:)), "v"),
+            ("Select All", #selector(NSText.selectAll(_:)), "a")
+        ] {
+            edit.addItem(withTitle: title, action: action, keyEquivalent: key)
+        }
+        let view = submenu("View")
+        view.addItem(withTitle: "Toggle Sidebar", action: #selector(toggleSidebar), keyEquivalent: "s")
+            .keyEquivalentModifierMask = [.command, .control]
+        view.addItem(withTitle: "Scheduled Tasks", action: #selector(scheduled), keyEquivalent: "2")
+        view.addItem(withTitle: "Questions", action: #selector(showQuestions), keyEquivalent: "3")
+        view.addItem(withTitle: "Open Browser", action: #selector(browser), keyEquivalent: "b")
+            .keyEquivalentModifierMask = [.command, .shift]
+        view.addItem(withTitle: "Take Control", action: #selector(takeControl), keyEquivalent: ".")
+        let window = submenu("Window")
+        window.addItem(withTitle: "Show Helix", action: #selector(showMain), keyEquivalent: "1")
+        window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        window.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        NSApp.windowsMenu = window
+        return menu
+    }
+
+    private func setUpStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let url = Bundle.main.url(forResource: "helixTemplate", withExtension: "png"),
+           let icon = NSImage(contentsOf: url) {
+            if let large = Bundle.main.url(forResource: "helixTemplate@2x", withExtension: "png"),
+               let rep = NSImageRep(contentsOf: large) {
+                rep.size = NSSize(width: 18, height: 18)
+                icon.addRepresentation(rep)
+            }
+            icon.size = NSSize(width: 18, height: 18)
+            icon.isTemplate = true
+            item.button?.image = icon
+        } else {
+            item.button?.title = "Helix"
+        }
+        item.button?.setAccessibilityLabel("Helix")
+        self.item = item
+        updateStatus()
+    }
+
+    #if HELIX_UI_TESTING
+    func inspectMenuBar() -> HelixObject {
+        setUpStatusItem()
+        guard let status = item else { return [:] }
+        defer {
+            NSStatusBar.system.removeStatusItem(status)
+            item = nil
+            statusSignature = []
+        }
+        let icon = status.button?.image
+        return [
+            "visible": status.isVisible,
+            "template": icon?.isTemplate ?? false,
+            "pixels": icon?.representations.map(\.pixelsWide) ?? [],
+            "label": status.button?.accessibilityLabel() ?? "",
+            "titles": status.menu?.items.map(\.title) ?? []
+        ]
+    }
+    #endif
+
+    private func planNotice() {
+        guard !session.fixture, !showedPlanNotice, session.provider.flag("welcome"),
+              let target = (settings?.isVisible == true ? settings : main) else { return }
+        showedPlanNotice = true
+        let alert = NSAlert()
+        alert.messageText = "You’re using your ChatGPT plan"
+        alert.informativeText = "Eligible requests in Helix use your ChatGPT plan or credits. You can review your usage and limits in ChatGPT settings."
+        alert.addButton(withTitle: "Got it")
+        alert.addButton(withTitle: "Manage usage")
+        alert.beginSheetModal(for: target) { [weak self] response in
+            self?.session.request("provider.acknowledge")
+            if response == .alertSecondButtonReturn { HelixFormat.manageUsage() }
+        }
+    }
+
+    private func updateStatus() {
+        guard let item else { return }
+        let active = session.threads.filter(\.isActive)
+        let signature = [String(session.stopped)] + active.map(\.recordID) + session.questions.map(\.recordID)
+            + session.threads.map { $0.string("title") }
+        guard signature != statusSignature else { return }
+        statusSignature = signature
+        let menu = NSMenu()
+        let serviceTitle = session.stopped ? "Start Helix Service" : "Stop Helix Service…"
+        serviceAction?.title = serviceTitle
+        menu.addItem(withTitle: "Show Helix", action: #selector(showMain), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Scheduled Tasks", action: #selector(scheduled), keyEquivalent: "").target = self
+        item.button?.toolTip = "Helix · \(active.count) active · \(session.questions.count) questions"
+        if !session.stopped {
+            for (title, rows) in [("Questions", session.questions), ("Active chats", active)] where !rows.isEmpty {
+                menu.addItem(.separator())
+                menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+                for row in rows.prefix(12) {
+                    let threadID = row.string("thread", row.recordID)
+                    let thread = session.threads.first { $0.recordID == threadID }
+                    let name = thread?.string("title") ?? "Open chat"
+                    let action = menu.addItem(withTitle: String(name.prefix(55)), action: #selector(openStatusItem(_:)), keyEquivalent: "")
+                    action.representedObject = row
+                    action.target = self
+                }
+            }
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: serviceTitle, action: #selector(manageService), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Quit Interface", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        item.menu = menu
+    }
+
+    @objc private func openStatusItem(_ sender: NSMenuItem) {
+        guard let row = sender.representedObject as? HelixObject else { return }
+        if row["items"] != nil { session.showQuestion(row) }
+        else { session.show(.chat(row.recordID)) }
+    }
+
+    @objc private func newChat() { showMain(); session.newChat() }
+    @objc private func newProject() { showMain(); if session.connected { session.dialog = .newProject } }
+    @objc private func scheduled() { session.show(.scheduled) }
+    @objc private func showQuestions() { session.show(.questions) }
+    @objc private func browser() { HelixBrowserBroker.shared.showBrowser() }
+    @objc private func takeControl() { HelixBrowserBroker.shared.handoff() }
+    @objc private func toggleSidebar() { showMain(); session.sidebar.toggle() }
+    @objc private func manageService() {
+        showMain()
+        if session.stopped { session.start() }
+        else { session.confirmStop() }
+    }
+
+    private func updateNotificationState(_ settings: UNNotificationSettings) {
+        notifyEnabled = settings.authorizationStatus == .authorized
+        notificationAction?.title = settings.authorizationStatus == .notDetermined
+            ? "Enable Question Notifications…" : "Notification Settings…"
+    }
+
+    @objc private func enableNotifications() {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let status = await center.notificationSettings()
+            if status.authorizationStatus == .notDetermined {
+                do {
+                    _ = try await center.requestAuthorization(options: [.alert])
+                    updateNotificationState(await center.notificationSettings())
+                } catch { session.failure = error.localizedDescription }
+            } else if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    private func notify(_ question: HelixObject) {
+        guard notifyEnabled, !main.isKeyWindow || session.threadID != question.string("thread") else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Helix has a question"
+        content.body = "Open the chat to review it."
+        content.userInfo = ["thread": question.string("thread"), "question": question.recordID]
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: question.recordID, content: content, trigger: nil)
+        )
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let info = response.notification.request.content.userInfo
+        if let thread = info["thread"] as? String, let question = info["question"] as? String {
+            Task { @MainActor in self.session.showQuestion(question, in: thread) }
+        }
+        completionHandler()
+    }
+}

@@ -1,0 +1,431 @@
+use std::{
+    collections::BTreeSet,
+    fs::OpenOptions,
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::{
+    Memory,
+    archive::{Excerpt, directory, regular_file},
+    evidence, redact,
+};
+
+const NOTE_BYTES: usize = 64 * 1024;
+const SELECTION_BYTES: usize = 256 * 1024;
+const MATERIAL_BYTES: usize = 128 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct State {
+    pub note: String,
+    pub hidden: BTreeSet<String>,
+    pub evidence: Vec<Excerpt>,
+}
+
+#[derive(Default)]
+pub(super) struct Revision {
+    pub number: i64,
+    parent: i64,
+    pub state: State,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    base: i64,
+    hidden: Value,
+    evidence: Vec<Excerpt>,
+}
+
+fn summary(count: usize) -> Value {
+    json!({"count":count,"edit_with":"memory"})
+}
+
+/// Dedicated, disposable work area. Neither the database nor archive is mounted.
+pub struct Checkout {
+    temp: TempDir,
+    project: String,
+    thread: String,
+    run: String,
+    original: Revision,
+    abbreviated: bool,
+}
+
+impl Checkout {
+    pub fn path(&self) -> &Path {
+        self.temp.path()
+    }
+}
+
+impl Memory<'_> {
+    pub(super) fn current(&self) -> Result<Revision> {
+        self.version(None)
+    }
+
+    fn version(&self, revision: Option<i64>) -> Result<Revision> {
+        if revision == Some(0) {
+            return Ok(Revision::default());
+        }
+        let row = self
+            .db
+            .query_row(
+                "SELECT revision,parent,state FROM memory_revisions
+             WHERE project=?1 AND thread=?2 AND (?3 IS NULL OR revision=?3)
+             ORDER BY revision DESC LIMIT 1",
+                params![self.project, self.thread, revision],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+            )
+            .optional()?;
+        let Some((number, parent, state)) = row else {
+            ensure!(revision.is_none(), "Unknown revision.");
+            return Ok(Revision::default());
+        };
+        Ok(Revision {
+            number,
+            parent,
+            state: serde_json::from_str(&state)?,
+        })
+    }
+
+    /// Changing a version always requires live, valid references. If a previously
+    /// selected source was later deleted, replay marks that excerpt unavailable.
+    fn material(&self, state: &State, editing: bool) -> Result<Vec<Value>> {
+        let mut selected = Vec::new();
+        let mut total = 0;
+        ensure!(state.evidence.len() <= 64, "Select up to 64 excerpts.");
+        for excerpt in &state.evidence {
+            let value = match self.read_excerpt(excerpt) {
+                Ok(value) => value,
+                Err(error) if editing => return Err(error),
+                Err(_) => json!({"id":excerpt.id,"unavailable":true}),
+            };
+            total += serde_json::to_vec(&value)?.len();
+            ensure!(
+                total <= MATERIAL_BYTES,
+                "Selected material exceeds 128 KiB."
+            );
+            selected.push(value);
+        }
+        Ok(selected)
+    }
+
+    /// Return the Responses input, preserving protocol ordering and opaque items.
+    /// Editing a block changes the next input. No policy silently drops old work.
+    pub fn input(&self) -> Result<Vec<Value>> {
+        let rev = self.current()?;
+        let mut items = self.replay(&rev.state.hidden)?;
+        if !rev.state.note.is_empty() || !rev.state.evidence.is_empty() {
+            items.push(evidence("Working memory", &json!({
+                "revision":rev.number,"note":rev.state.note,"sources":self.material(&rev.state,false)?
+            }))?);
+        }
+        Ok(items)
+    }
+
+    pub(super) fn change(&self, args: &Value) -> Result<Value> {
+        let current = self.current()?;
+        if let Some(base) = args.get("base") {
+            ensure!(
+                base.as_i64() == Some(current.number),
+                "Memory changed. Reopen the index first."
+            );
+        }
+        let operation = args["op"].as_str().context("Choose a memory operation.")?;
+        let keys: &[&str] = match operation {
+            "edit" => &["note", "hide", "show", "evidence"],
+            "compact" => &["note", "keep", "evidence"],
+            "restore" => &["revision"],
+            "undo" => &[],
+            _ => bail!("Unknown edit."),
+        };
+        ensure!(
+            args.as_object()
+                .is_some_and(|object| object
+                    .keys()
+                    .all(|name| matches!(name.as_str(), "op" | "base")
+                        || keys.contains(&name.as_str()))),
+            "Unexpected field in memory edit. Check the tool's help."
+        );
+        let mut parent = current.number;
+        let mut source = None;
+        let mut state = current.state.clone();
+        match operation {
+            "edit" | "compact" => {
+                if operation == "compact" {
+                    state.hidden = self.hideable()?.into_keys().collect();
+                    for id in ids(args, "keep")? {
+                        ensure!(
+                            state.hidden.remove(&id),
+                            "Choose an eligible ID from the memory index."
+                        );
+                    }
+                } else {
+                    let hide = ids(args, "hide")?;
+                    let show = ids(args, "show")?;
+                    ensure!(hide.is_disjoint(&show), "Choose one action per block.");
+                    if !show.is_empty() {
+                        let eligible = self.hideable()?;
+                        ensure!(
+                            show.iter().all(|id| eligible.contains_key(id)),
+                            "Unknown payload."
+                        );
+                    }
+                    state.evidence.retain(|x| !hide.contains(&x.id));
+                    state.hidden.extend(hide);
+                    state.hidden.retain(|id| !show.contains(id));
+                }
+                if let Some(note) = args.get("note") {
+                    state.note = note
+                        .as_str()
+                        .context("Write the note as text.")?
+                        .to_string();
+                }
+                if let Some(selected) = args.get("evidence") {
+                    state.evidence = serde_json::from_value(selected.clone())?;
+                }
+            }
+            "undo" | "restore" => {
+                let number = if operation == "undo" {
+                    ensure!(current.number > 0, "There is no earlier revision.");
+                    current.parent
+                } else {
+                    args["revision"]
+                        .as_i64()
+                        .context("Specify a revision to restore.")?
+                };
+                let restored = self.version(Some(number))?;
+                if operation == "undo" {
+                    parent = restored.parent;
+                }
+                source = Some(restored.number);
+                state = restored.state;
+            }
+            _ => bail!("Unknown edit."),
+        }
+        self.commit(&current, operation, parent, source, state)
+    }
+
+    fn commit(
+        &self,
+        base: &Revision,
+        operation: &str,
+        parent: i64,
+        restored_from: Option<i64>,
+        mut state: State,
+    ) -> Result<Value> {
+        ensure!(state.note.len() <= NOTE_BYTES, "Notes must fit in 64 KiB.");
+        state.note = redact(&state.note);
+        let eligible = self.hideable()?;
+        ensure!(
+            state.hidden.iter().all(|id| eligible.contains_key(id)),
+            "Only exchanges, job output and upload bodies in this thread can be hidden."
+        );
+        self.material(&state, true)?;
+        let number = base.number + 1;
+        self.db
+            .execute(
+                "INSERT INTO memory_revisions
+             (project,thread,revision,run,operation,parent,restored_from,state)
+             VALUES (?,?,?,?,?,?,?,?)",
+                params![
+                    self.project,
+                    self.thread,
+                    number,
+                    self.run,
+                    operation,
+                    parent,
+                    restored_from,
+                    serde_json::to_string(&state)?
+                ],
+            )
+            .context("Could not save this revision. Refresh the memory index.")?;
+        Ok(json!({
+            "changed":true,"revision":number,"previous":base.number,"restored_from":restored_from,
+            "hidden_count":state.hidden.len(),"excerpt_count":state.evidence.len(),
+            "prefix_changed":state.hidden!=base.state.hidden
+        }))
+    }
+
+    pub(super) fn history(&self, args: &Value) -> Result<Value> {
+        if let Some(revision) = args.get("revision") {
+            let r = self.version(Some(revision.as_i64().context("Invalid revision.")?))?;
+            return Ok(json!({"revision":r.number,"state":r.state}));
+        }
+        let before = args["before"].as_i64().unwrap_or(i64::MAX);
+        let mut statement = self.db.prepare(
+            "SELECT revision,run,changed,operation,parent,restored_from,
+                    json_array_length(state,'$.hidden'),json_array_length(state,'$.evidence')
+             FROM memory_revisions WHERE project=? AND thread=? AND revision<?
+             ORDER BY revision DESC LIMIT 32",
+        )?;
+        let revisions = statement
+            .query_map(params![self.project, self.thread, before], |r| {
+                Ok(json!({
+                    "revision":r.get::<_,i64>(0)?,"run":r.get::<_,String>(1)?,
+                    "changed":r.get::<_,i64>(2)?,"operation":r.get::<_,String>(3)?,
+                    "parent":r.get::<_,i64>(4)?,"restored_from":r.get::<_,Option<i64>>(5)?,
+                    "hidden_count":r.get::<_,u64>(6)?,"excerpt_count":r.get::<_,u64>(7)?
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = revisions
+            .last()
+            .and_then(|r| r["revision"].as_i64())
+            .filter(|n| *n > 1);
+        Ok(json!({"revisions":revisions,"next":next}))
+    }
+
+    /// Counts stored payload bytes, not a token estimate or provider quota.
+    pub fn stats(&self) -> Result<Value> {
+        let rev = self.current()?;
+        let mut result = self.db.query_row(
+            "SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(redacted),0)
+             FROM memory_blocks WHERE project=? AND (thread=? OR (? AND shared=1))",
+            params![self.project, self.thread, self.project_access],
+            |r| {
+                Ok(json!({
+                    "blocks":r.get::<_,u64>(0)?,"archive_bytes":r.get::<_,u64>(1)?,
+                    "redacted_blocks":r.get::<_,u64>(2)?,"hidden_count":rev.state.hidden.len(),
+                    "revision":rev.number,"note_bytes":rev.state.note.len()
+                }))
+            },
+        )?;
+        let bytes: u64 = self.db.query_row(
+            "WITH hidden AS MATERIALIZED (SELECT value FROM json_each(?3))
+             SELECT coalesce(sum(coalesce(v.original_bytes,length(cast(b.items AS blob)))
+              - coalesce((SELECT sum(json_extract(value,'$.saved')) FROM json_each(v.slots)
+                          WHERE key IN hidden),0)),0)
+             FROM memory_blocks b LEFT JOIN memory_views v ON b.id=v.owner
+             WHERE b.project=?1 AND b.thread=?2 AND b.kind<>'file'
+               AND (b.kind<>'exchange' OR b.id NOT IN hidden)",
+            params![
+                self.project,
+                self.thread,
+                serde_json::to_string(&rev.state.hidden)?
+            ],
+            |r| r.get(0),
+        )?;
+        result["history_bytes"] = json!(bytes);
+        Ok(result)
+    }
+
+    pub fn budget(
+        &self,
+        context_window: u64,
+        last_input_tokens: u64,
+        reserve: u64,
+    ) -> Result<Value> {
+        let mut state = self.stats()?;
+        let remaining = context_window.saturating_sub(last_input_tokens);
+        state["last_request"] = json!({
+            "input_tokens":last_input_tokens,"context_window":context_window,
+            "remaining":remaining,"reserve":reserve,
+            "near_limit":remaining<=reserve
+        });
+        Ok(state)
+    }
+
+    pub fn checkout(&self) -> Result<Checkout> {
+        let original = self.current()?;
+        let mut selection = Selection {
+            base: original.number,
+            hidden: json!(original.state.hidden),
+            evidence: original.state.evidence.clone(),
+        };
+        let mut encoded = serde_json::to_vec_pretty(&selection)?;
+        let abbreviated = encoded.len() > SELECTION_BYTES;
+        if abbreviated {
+            // A long hide list must never prevent commands from starting.
+            selection.hidden = summary(original.state.hidden.len());
+            encoded = serde_json::to_vec_pretty(&selection)?;
+        }
+        let temp = TempDir::new_in(directory(self.root, "working-memory")?)?;
+        for (name, bytes) in [
+            ("memory.md", original.state.note.as_bytes()),
+            ("context.json", encoded.as_slice()),
+        ] {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(temp.path().join(name))?
+                .write_all(bytes)?;
+        }
+        Ok(Checkout {
+            temp,
+            project: self.project.into(),
+            thread: self.thread.into(),
+            run: self.run.into(),
+            original,
+            abbreviated,
+        })
+    }
+
+    /// The service invokes this only once a foreground command has completed.
+    pub fn apply(&self, checkout: &Checkout) -> Result<Value> {
+        ensure!(
+            checkout.project == self.project
+                && checkout.thread == self.thread
+                && checkout.run == self.run,
+            "This checkout belongs to a different run."
+        );
+        ensure!(
+            checkout.path().symlink_metadata()?.is_dir(),
+            "Invalid checkout directory."
+        );
+        let read = |name: &str, max: usize| -> Result<String> {
+            let mut value = String::new();
+            regular_file(&checkout.path().join(name))?
+                .take(max as u64 + 1)
+                .read_to_string(&mut value)?;
+            ensure!(
+                value.len() <= max,
+                "Edited memory file exceeds its size limit."
+            );
+            Ok(value)
+        };
+        let selection: Selection = serde_json::from_str(&read("context.json", SELECTION_BYTES)?)?;
+        ensure!(
+            selection.base == checkout.original.number,
+            "Do not change the revision number."
+        );
+        let hidden = if checkout.abbreviated {
+            ensure!(
+                selection.hidden == summary(checkout.original.state.hidden.len()),
+                "Use the memory tool to edit the full list of hidden IDs."
+            );
+            checkout.original.state.hidden.clone()
+        } else {
+            serde_json::from_value(selection.hidden).context("Expected a list of hidden IDs.")?
+        };
+        let state = State {
+            note: read("memory.md", NOTE_BYTES)?,
+            hidden,
+            evidence: selection.evidence,
+        };
+        if state == checkout.original.state {
+            return Ok(json!({"changed":false}));
+        }
+        ensure!(
+            self.current()?.number == selection.base,
+            "Memory changed. Reopen before applying edits."
+        );
+        self.commit(&checkout.original, "files", selection.base, None, state)
+    }
+}
+
+fn ids(args: &Value, name: &str) -> Result<BTreeSet<String>> {
+    args.get(name)
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .context("Expected a list of eligible IDs.")
+}

@@ -1,0 +1,60 @@
+-- A new or restored store must never collect another database's staging files.
+CREATE TABLE IF NOT EXISTS memory_store (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    nonce TEXT NOT NULL
+);
+INSERT OR IGNORE INTO memory_store VALUES(1,lower(hex(randomblob(16))));
+
+CREATE TABLE IF NOT EXISTS memory_blocks (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    project TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    run TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('user','signal','exchange','file')),
+    observed INTEGER NOT NULL DEFAULT (unixepoch()),
+    label TEXT NOT NULL,
+    shared INTEGER NOT NULL CHECK(shared=0 OR (shared=1 AND kind='file')),
+    items TEXT,
+    bytes INTEGER NOT NULL,
+    digest TEXT NOT NULL,
+    binary INTEGER NOT NULL,
+    redacted INTEGER NOT NULL,
+    UNIQUE (project, thread, run, event_key)
+);
+CREATE INDEX IF NOT EXISTS memory_chronology ON memory_blocks(project, thread, seq);
+CREATE INDEX IF NOT EXISTS memory_public ON memory_blocks(project, seq) WHERE shared=1;
+
+CREATE TABLE IF NOT EXISTS memory_revisions (
+    project TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    run TEXT NOT NULL,
+    changed INTEGER NOT NULL DEFAULT (unixepoch()),
+    operation TEXT NOT NULL,
+    parent INTEGER NOT NULL,
+    restored_from INTEGER,
+    state TEXT NOT NULL,
+    PRIMARY KEY(project, thread, revision)
+);
+
+-- The transaction revokes access first. Disk cleanup is restartable.
+CREATE TABLE IF NOT EXISTS memory_unlink (id TEXT PRIMARY KEY NOT NULL);
+CREATE TRIGGER IF NOT EXISTS memory_tombstone AFTER DELETE ON memory_blocks
+BEGIN
+    INSERT OR IGNORE INTO memory_unlink(id) VALUES (old.id);
+END;
+
+-- Immutable, service-derived alternatives for delivery. A user role can never
+-- disappear when an attachment is omitted. Older stores are indexed on open.
+CREATE TABLE IF NOT EXISTS memory_views (
+    owner TEXT PRIMARY KEY REFERENCES memory_blocks(id) ON DELETE CASCADE,
+    original_bytes INTEGER NOT NULL,
+    compact TEXT,
+    slots TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS memory_remove_view AFTER DELETE ON memory_blocks
+BEGIN
+    DELETE FROM memory_views WHERE owner=old.id;
+END;

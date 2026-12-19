@@ -1,0 +1,402 @@
+use crate::*;
+use helix_calendar as calendar;
+
+pub fn retire(db: &Connection, cancel: &mut Vec<String>) -> Result<()> {
+    retire_at(db, cancel, now())
+}
+
+fn retire_at(db: &Connection, cancel: &mut Vec<String>, at: i64) -> Result<()> {
+    for row in rows(
+        db,
+        "SELECT json_array(id,status) FROM runs WHERE scheduled AND parent IS NULL
+         AND status IN ('paused','running','waiting','ready')",
+        [],
+    )? {
+        let id = s(&row[0]);
+        if !calendar::assigned(db, id)?
+            || (matches!(s(&row[1]), "waiting" | "paused") && !calendar::current(db, id, at)?)
+        {
+            event(
+                db,
+                id,
+                "status",
+                "This scheduled run was superseded.",
+                json!({}),
+            )?;
+            commands::cancel_tree(db, id, cancel)?;
+        }
+    }
+    Ok(())
+}
+
+fn tick(app: &App) -> Result<()> {
+    let at = now();
+    // Avoid probing routing or DNS when only local timers need attention.
+    let due: bool = app.db.lock().query_row(
+        "SELECT EXISTS(SELECT 1 FROM calendar_tasks
+         WHERE status='active' AND (next_due<=? OR pending IS NOT NULL))",
+        [at],
+        |row| row.get(0),
+    )?;
+    let available = app.fixture || (due && reachable());
+    tick_at(app, at, available)
+}
+
+fn tick_at(app: &App, at: i64, available: bool) -> Result<()> {
+    let mut cancel = vec![];
+    let launched = app.transaction(|db| {
+        retire_at(db, &mut cancel, at)?;
+        for row in rows(
+            db,
+            "SELECT json_array(id,wake_at) FROM runs WHERE status='waiting' AND wake_at<=?",
+            [at],
+        )? {
+            let run = s(&row[0]);
+            notify(
+                db,
+                run,
+                &format!("timer:{}", row[1]),
+                "timer",
+                &json!({"deadline":row[1],"now":at}),
+            )?;
+            db.execute(
+                "UPDATE runs SET status='ready',wake_at=NULL WHERE id=?",
+                [run],
+            )?;
+        }
+        calendar::reconcile(
+            db,
+            at,
+            |db, id| {
+                Ok(find(db, "SELECT status FROM runs WHERE id=?", [id])?
+                    .unwrap_or_else(|| "cancelled".into()))
+            },
+            |db, task| enqueue(app, db, task, available),
+        )
+    })?;
+    for id in cancel {
+        app.cancel_tasks(&id);
+    }
+    if !launched.is_empty() {
+        app.changed();
+    }
+    app.dispatch.notify_one();
+    Ok(())
+}
+
+fn enqueue(app: &App, db: &Connection, task: &Value, available: bool) -> Result<Option<String>> {
+    if !available {
+        bail!(calendar::Blocked("Waiting for a network connection."));
+    }
+    {
+        let profiles = app.profiles.lock();
+        if let Err(err) = commands::validate_accounts(&profiles, task) {
+            let reason = if task["gmail"].is_string()
+                && (profiles["gmail"]["connected"] != true
+                    || profiles["gmail"]["account"] != task["gmail"])
+            {
+                "Reconnect this task’s Gmail account in Settings."
+            } else {
+                "Check this task’s ChatGPT profile, plan usage and model availability."
+            };
+            return Err(err.context(calendar::Blocked(reason)));
+        }
+    }
+    let project = required(task, "project")?;
+    let thread = commands::new_thread(db, project, required(task, "title")?)?;
+    let mut args = task.clone();
+    args["thread"] = thread["id"].clone();
+    args["text"] = task["prompt"].clone();
+    let run = match commands::new_run(app, db, &args, true) {
+        Ok(run) => run,
+        Err(err) => {
+            // Recheck only after failure. The original check lives in new_run and
+            // applies to interactive as well as scheduled workspace access.
+            let path = find(db, "SELECT path FROM projects WHERE id=?", [project])?;
+            if let Some(path) = path.as_deref().map(Path::new)
+                && (!path.is_dir() || path.canonicalize().ok().as_deref() != Some(path))
+            {
+                return Err(err.context(calendar::Blocked(
+                    "Restore access to the original project folder. Helix will retry.",
+                )));
+            }
+            return Err(err);
+        }
+    };
+    let id = required(&run, "run")?;
+    let meta = json!({
+        "schedule": task["id"], "revision": task["revision"], "first_due": task["first_due"],
+        "latest_due": task["latest_due"], "actual": task["actual"], "late_by": task["late_by"],
+        "count": task["count"], "zone": task["zone"]
+    });
+    Run::get(db, id)?
+        .history(db, &app.root)
+        .signal("schedule", &meta)?;
+    event(
+        db,
+        id,
+        "status",
+        &format!(
+            "Scheduled run · {} occurrence(s) · {}s late",
+            task["count"], task["late_by"]
+        ),
+        meta,
+    )?;
+    Ok(Some(id.to_owned()))
+}
+
+// System route availability only. HTTPS, account state and quota are checked by the provider.
+#[link(name = "SystemConfiguration", kind = "framework")]
+unsafe extern "C" {
+    fn SCNetworkReachabilityCreateWithName(
+        alloc: *const libc::c_void,
+        host: *const libc::c_char,
+    ) -> *const libc::c_void;
+    fn SCNetworkReachabilityGetFlags(target: *const libc::c_void, flags: *mut u32) -> u8;
+}
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(object: *const libc::c_void);
+}
+fn reachable() -> bool {
+    unsafe {
+        let target =
+            SCNetworkReachabilityCreateWithName(std::ptr::null(), c"api.openai.com".as_ptr());
+        if target.is_null() {
+            return false;
+        }
+        let mut flags = 0u32;
+        let known = SCNetworkReachabilityGetFlags(target, &mut flags) != 0;
+        CFRelease(target);
+        known && flags & 2 != 0
+    }
+}
+
+pub async fn refresh(app: &App) -> Result<Value> {
+    let _guard = app.power_lock.lock().await;
+    let plan = calendar::wake_plan(&app.db.lock(), now())?;
+    app.power.hold(0);
+    let status = match plan {
+        Some(plan) => {
+            if (0..=60).contains(&(plan.due - now())) {
+                app.power.hold((plan.due - now() + 8).clamp(1, 70) as u32);
+            }
+            app.power.reconcile(&plan.id, plan.at).await
+        }
+        None => {
+            if app.wake.lock()["status"] == "scheduled" {
+                app.power.cancel().await
+            } else {
+                let observed = app.power.status().await;
+                if observed["status"] == "scheduled" {
+                    app.power.cancel().await
+                } else {
+                    observed
+                }
+            }
+        }
+    };
+    let mut last = app.wake.lock();
+    if *last != status {
+        *last = status.clone();
+        app.changed();
+    }
+    Ok(status)
+}
+
+fn delay(app: &App, at: i64) -> Result<Duration> {
+    let db = app.db.lock();
+    let scheduled = calendar::next_due(&db)?;
+    let timer: Option<i64> = db.query_row(
+        "SELECT min(wake_at) FROM runs WHERE status='waiting'",
+        [],
+        |r| r.get(0),
+    )?;
+    let prep = calendar::wake_plan(&db, at)?.map(|v| v.at);
+    let due = scheduled
+        .into_iter()
+        .chain(timer)
+        .chain(prep)
+        .min()
+        .unwrap_or(i64::MAX);
+    Ok(Duration::from_secs(
+        due.saturating_sub(at).clamp(1, 60) as u64
+    ))
+}
+
+pub async fn run(app: App) {
+    if !app.updates.wait_for_window(&app.shutdown).await {
+        return;
+    }
+    let mut watch = app.power.subscribe();
+    let mut last_plan = None;
+    let mut last_sync = None;
+    loop {
+        if app.shutdown.is_cancelled() {
+            break;
+        }
+        if let Err(e) = tick(&app) {
+            app.wake.lock()["error"] = json!(e.to_string());
+            app.changed();
+        }
+        let plan = calendar::wake_plan(&app.db.lock(), now()).ok().flatten();
+        if last_sync.is_none_or(|t: i64| now().abs_diff(t) >= 300) || last_plan != plan {
+            let _ = refresh(&app).await;
+            last_sync = Some(now());
+            last_plan = plan;
+        }
+        tokio::select! {
+            _ = app.shutdown.cancelled() => break,
+            _ = app.schedule.notified() => {},
+            changed = watch.changed() => {
+                if changed.is_err() { break; }
+                last_sync = None;
+            }
+            _ = tokio::time::sleep(delay(&app, now()).unwrap_or(Duration::from_secs(15))) => {},
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schedule(project: &Value) -> Value {
+        json!({
+            "project": project["id"], "account": "fixture", "title": "Briefing",
+            "prompt": "Prepare a summary.", "date": "2026-12-21", "time": "09:00",
+            "zone": "UTC", "repeat": "once", "grants": ["workspace"]
+        })
+    }
+
+    #[tokio::test]
+    async fn moved_project_keeps_its_period_without_orphans_or_delaying_others() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        let a =
+            commands::handle(&app, "project.create", &json!({"name":"Movable"}), &uuid()).await?;
+        let b = commands::handle(
+            &app,
+            "project.create",
+            &json!({"name":"Available"}),
+            &uuid(),
+        )
+        .await?;
+        let path = Path::new(required(&a, "path")?);
+        let moved = path.with_file_name("moved");
+        let due = chrono::DateTime::parse_from_rfc3339("2026-12-21T09:00:00Z")?.timestamp();
+        let (delayed, timer) = app.transaction(|db| {
+            let mut task = schedule(&a);
+            task["repeat"] = json!("daily");
+            let delayed = calendar::command(db, "create", task, due)?;
+            let mut other = schedule(&b);
+            other["time"] = json!("09:01");
+            calendar::command(db, "create", other, due)?;
+            let thread = commands::new_thread(db, required(&b, "id")?, "Local timer")?;
+            let timer = commands::new_run(
+                &app,
+                db,
+                &json!({"thread":thread["id"],"text":"Wait"}),
+                false,
+            )?;
+            let id = required(&timer, "run")?;
+            db.execute(
+                "UPDATE runs SET status='waiting', wait_for='timer', wake_at=? WHERE id=?",
+                params![due + 55, id],
+            )?;
+            Ok((delayed, id.to_owned()))
+        })?;
+        std::fs::rename(path, &moved)?;
+        tick_at(&app, due, false)?;
+        assert_eq!(delay(&app, due + 45)?, Duration::from_secs(10));
+        tick_at(&app, due + 60, true)?;
+        let waiting = app.transaction(|db| {
+            assert_eq!(Run::get(db, &timer)?.status, "ready");
+            assert!(pending(db, &timer)?);
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT json_quote(id) FROM threads WHERE project=?",
+                    [s(&a["id"])]
+                )?
+                .len(),
+                0
+            );
+            assert_eq!(
+                rows(db, "SELECT json_quote(id) FROM runs WHERE scheduled", [])?.len(),
+                1
+            );
+            calendar::command(db, "get", delayed.clone(), due + 60)
+        })?;
+        assert_eq!(waiting["pending"]["count"], 1);
+        assert!(
+            s(&waiting["blocked"]).contains("project folder"),
+            "{}",
+            waiting["blocked"]
+        );
+
+        std::fs::rename(&moved, path)?;
+        let late = due + 2 * 86_400 + 17 * 60;
+        tick_at(&app, late, true)?;
+        tick_at(&app, late, true)?;
+        let db = app.db.lock();
+        let history = calendar::command(&db, "history", delayed, late)?;
+        assert_eq!(history.as_array().unwrap().len(), 1);
+        assert_eq!(history[0]["count"], 3);
+        assert_eq!(history[0]["late_by"], 17 * 60);
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT json_quote(id) FROM threads WHERE project=?",
+                [s(&a["id"])]
+            )?
+            .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_mail_waits_for_the_bound_account_without_spinning() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        let project =
+            commands::handle(&app, "project.create", &json!({"name":"Mail"}), &uuid()).await?;
+        let due = chrono::DateTime::parse_from_rfc3339("2026-12-21T09:00:00Z")?.timestamp();
+        let mut task = schedule(&project);
+        task["grants"] = json!(["gmail"]);
+        task["gmail"] = json!("test@example.invalid");
+        let task = calendar::command(&app.db.lock(), "create", task, due)?;
+        tick_at(&app, due, false)?;
+        assert_eq!(delay(&app, due)?, Duration::from_secs(60));
+        let offline = calendar::command(&app.db.lock(), "get", task.clone(), due)?;
+        assert!(s(&offline["blocked"]).contains("network"));
+        app.profiles.lock()["gmail"]["account"] = json!("other@example.invalid");
+        tick_at(&app, due + 60, true)?;
+        assert_eq!(delay(&app, due + 60)?, Duration::from_secs(60));
+        assert!(rows(&app.db.lock(), "SELECT json_quote(id) FROM threads", [])?.is_empty());
+        let blocked = calendar::command(&app.db.lock(), "get", task.clone(), due + 60)?;
+        assert!(s(&blocked["blocked"]).contains("Gmail"));
+        {
+            let mut profiles = app.profiles.lock();
+            profiles["gmail"]["account"] = task["gmail"].clone();
+            profiles["provider"]["account"] = json!("other");
+            profiles["provider"]["accounts"][0]["id"] = json!("other");
+        }
+        tick_at(&app, due + 120, true)?;
+        let blocked = calendar::command(&app.db.lock(), "get", task.clone(), due + 120)?;
+        assert!(s(&blocked["blocked"]).contains("ChatGPT"));
+        assert!(blocked["last"].is_null());
+        *app.profiles.lock() = fixture::profiles();
+        tick_at(&app, due + 180, true)?;
+        let db = app.db.lock();
+        let after = calendar::command(&db, "get", task, due + 180)?;
+        assert_eq!(after["last"]["late_by"], 180);
+        assert!(after["blocked"].is_null());
+        assert_eq!(
+            find(&db, "SELECT gmail FROM runs", [])?.as_deref(),
+            Some("test@example.invalid")
+        );
+        Ok(())
+    }
+}

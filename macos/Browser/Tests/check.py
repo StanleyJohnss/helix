@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Use a fresh WebKit profile and a loopback-only synthetic account."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import platform
+import plistlib
+import sys
+import subprocess
+import tempfile
+import threading
+import uuid
+
+browser = Path(__file__).resolve().parents[1]
+
+
+class Fixture(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        if self.path == "/login":
+            self.send_header("Set-Cookie", "fixture=visible; HttpOnly; Path=/; Max-Age=1800; SameSite=Lax")
+        self.end_headers()
+        signed_in = self.headers.get("Cookie") == "fixture=visible"
+        body = """<!DOCTYPE html><title>Helix local fixture</title>
+            <label>Name<input id="name"></label><label>City<input id="city" value="Harbor"></label>
+            <input type="password" id="protected" value="sensitive-fixture">
+            <input type="file" aria-label="Attachment">
+            <button id="check">Check</button><p id="output"></p>
+            <a href="http://127.0.0.1:1/forbidden">Other site</a>
+            <a href="/dialog" target="_blank">Popup</a>
+            <script>
+            document.querySelector('#check').onclick = () => {
+                if (document.querySelector('#name').value === 'Ada' && document.querySelector('#city').value === 'Harbor')
+                    document.querySelector('#output').textContent = 'Correct field';
+                document.querySelector('#protected').remove();
+            };
+            </script>"""
+        self.wfile.write((body + ("<p>Fixture signed in</p>" if signed_in else "")).encode())
+
+    def log_message(self, *args):
+        pass
+
+
+with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
+    runner = Path(scratch) / "BrowserChecks"
+    subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "HELIX_UI_TESTING",
+                    "-target", platform.machine() + "-apple-macosx14.4",
+                    *sorted(browser.glob("*.swift")), browser / "Tests/Fixture.swift", "-o", runner], check=True)
+    subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "org.helix.fixture.web", runner], check=True)
+    if "--mac" in sys.argv:
+        app = Path(scratch) / "Form.app"
+        executable = app / "Contents/MacOS/Form"
+        executable.parent.mkdir(parents=True)
+        bundle = "org.helix.fixture.form." + str(uuid.uuid4())
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": bundle, "CFBundleExecutable": "Form", "CFBundlePackageType": "APPL",
+            "CFBundleName": "Helix Test Form", "CFBundleVersion": "1",
+        }))
+        subprocess.run(["xcrun", "swiftc", "-parse-as-library", browser / "Tests/Form.swift", "-o", executable], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
+        form = subprocess.Popen([executable, scratch])
+        try:
+            options = ["--capture-fixture"] if "--capture-fixture" in sys.argv else []
+            result = subprocess.run([runner, "mac", bundle, scratch, str(form.pid), *options], timeout=15)
+            if result.returncode != 77:
+                result.check_returncode()
+                if form.wait(timeout=5) != 0:
+                    raise RuntimeError("Unexpected final state of the AX fixture")
+                print("Verified live — Accessibility on the isolated form, secure field, window change and handoff")
+        finally:
+            if form.poll() is None:
+                form.terminate()
+                form.wait(timeout=5)
+        sys.exit(0)
+
+    profile = str(uuid.uuid4())
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as http:
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        url = "http://127.0.0.1:" + str(http.server_port)
+
+        def check(stage):
+            subprocess.run([runner, stage, profile, url, browser / "Extension/page.js"], check=True, timeout=35)
+
+        if "--window" in sys.argv:
+            try:
+                check("window")
+            finally:
+                http.shutdown()
+            sys.exit(0)
+        try:
+            check("login")
+            check("restart")
+        finally:
+            http.shutdown()
+            check("cleanup")

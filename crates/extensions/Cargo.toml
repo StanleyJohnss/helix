@@ -1,0 +1,19 @@
+[package]
+name = "helix-extensions"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+helix-worker = { path = "../worker" }
+jsonschema = { version = "0.66", default-features = false }
+libc = "0.2"
+serde.workspace = true
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
+serde_json.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

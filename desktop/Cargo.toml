@@ -1,0 +1,14 @@
+[package]
+name = "helix-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "Helix"
+path = "src/main.rs"
+
+[features]
+fixture = []
+
+[build-dependencies]
+serde_json.workspace = true

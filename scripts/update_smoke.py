@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Install a staged update into a disposable copy and verify real app relaunch and drafts."""
+import argparse
+import json
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import tempfile
+
+from load import BUNDLE, call, wait_for
+
+
+def info(app):
+    with (app / "Contents/Info.plist").open("rb") as stream:
+        data = plistlib.load(stream)
+    assert data.get("HelixFixture") is True and data["CFBundleIdentifier"] == "org.helix.desktop.fixture"
+    return data
+
+
+def inspect(home, filename, predicate):
+    try:
+        items = json.loads((home / filename).read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return False
+    for item in items:
+        if "error" in item:
+            raise RuntimeError(item["error"])
+    return predicate(items)
+
+
+def scenario(folder, busy):
+    old = info(BUNDLE)["HelixBuild"]
+    feed = BUNDLE.parent / "Updates"
+    manifest = json.loads((feed / "latest.json").read_text())
+    release = manifest["release"]
+    assert release["id"] == "org.helix.desktop.fixture" and release["build"] > old
+    assert Path(release["file"]).name == release["file"]
+    app = folder / "Helix.app"
+    shutil.copytree(BUNDLE, app, symlinks=True)
+    home = folder / "Data"
+    home.mkdir(mode=0o700)
+    channel = folder / "Updates"
+    channel.mkdir(mode=0o700)
+    shutil.copy2(feed / "latest.json", channel / "latest.json")
+    shutil.copy2(feed / release["file"], channel / release["file"])
+    draft = "К утру · 明日 · 42"
+    before = [
+        {"cmd": "project.create", "args": {"name": "Update test"}},
+        {"cmd": "thread.create", "args": {"title": "Restart target"}},
+        {"cmd": "compose", "draft": True, "text": "", "grants": ["workspace"]},
+        {"cmd": "editor", "text": draft},
+        {"cmd": "inspect"},
+        {"cmd": "update.check"},
+        {"cmd": "installUpdate"},
+    ]
+    if busy:
+        # A deliberate dependency holds the installer until we observe a deferred state.
+        job = {"name": "workspace", "args": {"op": "bash", "background": True,
+               "command": "until test -f resume; do sleep 0.1; done; echo finished >> calls"}}
+        wait = {"name": "wait", "args": {"for": "job"}}
+        before[1:1] = [{"cmd": "thread.create", "args": {"title": "Running"}},
+                       {"cmd": "compose", "grants": ["workspace"],
+                        "text": "fixture:" + json.dumps([[job, wait], ["Complete"]])},
+                       {"cmd": "wait", "status": "waiting"}]
+    after = [{"cmd": "editor", "expect": draft}, {"cmd": "inspect"}, {"cmd": "quit"}]
+    for name, steps in [("smoke.json", before), ("after.json", after)]:
+        (home / name).write_text(json.dumps(steps))
+    env = dict(HOME=str(home), HELIX_FIXTURE="1", HELIX_HOME=str(home),
+               HELIX_UI_SMOKE=str(home / "smoke.json"), HELIX_UPDATE_SMOKE=str(home / "after.json"),
+               LANG="en_US.UTF-8", PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+    ui = subprocess.Popen([app / "Contents/MacOS/Helix"], env=env, cwd=home)
+    try:
+        if busy:
+            first_report = "smoke-before.json"
+            wait_for(lambda: inspect(home, first_report, lambda items: len(items) == len(before) - 1),
+                     "The old app did not reach the update action")
+            wait_for(lambda: call(home, "snapshot")["update"]["status"] == "deferred",
+                     "Installation did not wait for the running command")
+            first = json.loads((home / first_report).read_text())
+            workspace = Path(first[0]["path"])
+            assert workspace.is_relative_to(home) and info(app)["HelixBuild"] == old
+            (workspace / "resume").touch()
+        code = ui.wait(timeout=90)
+        assert inspect(home, "smoke-before.json", lambda items: len(items) == len(before))
+        assert code == 0
+        wait_for(lambda: inspect(home, "smoke-results.json", lambda items: len(items) == len(after)),
+                 "Replacement did not pass the health check", timeout=60)
+        initial = json.loads((home / "smoke-before.json").read_text())
+        final = json.loads((home / "smoke-results.json").read_text())
+        start, end = initial[-3], final[1]
+        assert start["build"] == str(old) and int(end["build"]) == release["build"]
+        assert start["thread"] == end["thread"] and end["title"] == "Restart target"
+        assert start["grants"] == ["workspace"] and end["grants"] == []
+        assert start["healthy"] and end["healthy"]
+        assert not (home / "ui-restart.json").exists()
+        state = call(home, "snapshot", thread=end["thread"])
+        assert state["fixture"] and state["runs"] == [] and state["thread"] == end["thread"]
+        if busy:
+            original = initial[1]["id"]
+            wait_for(lambda: call(home, "snapshot", thread=original)["runs"][0]["status"] == "completed",
+                     "The pending result was not consumed after relaunch")
+            assert (workspace / "calls").read_text().splitlines() == ["finished"]
+            print("Active command finished once before the swap, and the new service consumed the result.")
+        assert state["update"]["build"] == release["build"]
+        assert info(app)["HelixBuild"] == release["build"]
+        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
+        print(f"Updated {old} → {release['build']} and restored the editor without restoring grants.")
+        clicked = initial[-1]["install_started_ms"]
+        assert clicked <= initial[-1]["exiting_ms"] <= end["healthy_ms"] <= end["observed_ms"]
+        assert json.loads((home / "last-update.json").read_text())["previous"] == old
+        print("Click to healthy app", end["healthy_ms"] - clicked, "ms. Editor checked at",
+              end["observed_ms"] - clicked, "ms.")
+    finally:
+        if ui.poll() is None:
+            ui.terminate()
+            ui.wait(timeout=8)
+        if (home / "control.sock").exists():
+            try:
+                if call(home, "snapshot").get("fixture"):
+                    call(home, "stop")
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+            wait_for(lambda: not (home / "control.sock").exists(), "Fixture still running", 15)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--busy", action="store_true", help="exercise restart while a real command is active")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="helix-swap-", dir="/private/tmp") as folder:
+        scenario(Path(folder).resolve(), args.busy)

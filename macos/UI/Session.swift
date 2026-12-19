@@ -1,0 +1,650 @@
+import AppKit
+import SwiftUI
+
+enum HelixPage: Equatable {
+    case home, scheduled, questions, chat(String)
+}
+
+enum HelixInspector {
+    case step(HelixObject)
+    case usage
+}
+
+enum HelixDialog: Identifiable {
+    case newProject, update, deleteProject(HelixObject), deleteThread(HelixObject)
+    var id: String {
+        switch self {
+        case .newProject: return "new"
+        case .update: return "update"
+        case .deleteProject(let record), .deleteThread(let record): return record.recordID
+        }
+    }
+}
+
+@MainActor final class HelixDraft: ObservableObject {
+    @Published var text = ""
+    @Published var topic = ""
+    @Published var files: [String] = []
+    @Published var grants: Set<String> = []
+    @Published var mode = "local"
+    @Published var sending = false
+    @Published var focus = 0
+    @Published var questionID: String?
+    @Published var questionFocus: UUID?
+    var expanded: [String: Bool] = [:]
+    var visibleRow: String?
+    var pinned = true
+
+    func attach(_ urls: [URL]) {
+        for url in urls where url.isFileURL && !files.contains(url.path) {
+            files.append(url.path)
+        }
+    }
+}
+
+/// The service remains authoritative for all run state. Only navigation,
+/// drafts and view preferences are local to the interface.
+@MainActor final class HelixSession: ObservableObject {
+    let transport = Transport()
+    @Published private(set) var snapshot: HelixObject = [:]
+    @Published private(set) var page: HelixPage = .home
+    @Published private(set) var lastThread: String?
+    @Published private(set) var offline: String?
+    @Published private(set) var stopped = false
+    @Published private(set) var loadingEarlier = false
+    @Published var failure: String?
+    @Published var inspector: HelixInspector?
+    @Published var dialog: HelixDialog?
+    @Published var sidebar = true
+    @Published var locating: String?
+    @Published var working = Set<String>()
+
+    @Published private(set) var update: HelixObject = [:]
+    private(set) var updateHealthy = false
+    #if HELIX_UI_TESTING
+    private(set) var healthyAt: Int64 = 0
+    #endif
+    private(set) var restarting = false
+    private var restoredCheckpoint = false
+    var exitForUpdate: () -> Void = { NSApp.terminate(nil) }
+    var hasActiveWork: Bool { threads.contains(where: \.isActive) }
+
+    var openSettings: (String) -> Void = { _ in }
+    var openWindow: () -> Void = {}
+    var refreshMenu: () -> Void = {}
+    var notify: (_ question: HelixObject) -> Void = { _ in }
+    var answerDrafts: [String: [String: String]] = [:]
+    private var drafts: [String: HelixDraft] = [:]
+    private var pendingStates: [String: HelixObject] = [:]
+    private var savingStates = Set<String>()
+    private var poller: Task<Void, Never>?
+    private var generation = 0
+    private var fetched = false
+    private var pollInFlight = false
+    private var needsReload = false
+    private var knownQuestions: Set<String> = []
+    private var cursor: Int64?
+    private var selectionFile: URL { Transport.root.appendingPathComponent("selected-thread") }
+
+    var provider: HelixObject { snapshot.object("provider") }
+    var gmail: HelixObject { snapshot.object("gmail") }
+    var fixture: Bool { snapshot.flag("fixture") }
+    var projects: [HelixObject] { snapshot.rows("projects") }
+    var threads: [HelixObject] { snapshot.rows("threads") }
+    var questions: [HelixObject] { snapshot.rows("questions").filter { $0.string("status") == "open" } }
+    var pendingQuestions: [HelixObject] { questions.filter { $0.string("thread") == threadID } }
+    var selectedQuestion: HelixObject? { threadID.flatMap(preferredQuestion) }
+    func preferredQuestion(in id: String) -> HelixObject? {
+        let pending = questions.filter { $0.string("thread") == id }
+        return pending.first { $0.recordID == drafts[id]?.questionID } ?? pending.first
+    }
+    var threadID: String? {
+        if case .chat(let id) = page { return id }
+        return nil
+    }
+    var thread: HelixObject? { threads.first { $0.recordID == threadID } }
+    var project: HelixObject? { projects.first { $0.recordID == thread?.string("project") } }
+    var current: Bool { threadID != nil && snapshot.string("thread") == threadID }
+    var hasEarlier: Bool { current && snapshot.flag("has_earlier") }
+    var runs: [HelixObject] { current ? snapshot.rows("runs") : [] }
+    var active: HelixObject? { runs.last { $0.isActive && $0.string("parent").isEmpty } }
+    var connected: Bool { !snapshot.isEmpty && !stopped && offline == nil }
+    var hasModel: Bool { fixture || (provider.flag("connected") && !provider.string("model").isEmpty) }
+    var boundAccount: String? {
+        runs.first { $0.string("parent").isEmpty }?["account"] as? String
+    }
+    var otherAccount: Bool { boundAccount.map { $0 != provider.string("account") } ?? false }
+    var accountLabel: String {
+        if let boundAccount {
+            return provider.rows("accounts").first { $0.recordID == boundAccount }?.string("label") ?? "Original account"
+        }
+        return provider.string("label")
+    }
+    var canStart: Bool {
+        fixture || (!otherAccount && hasModel && provider.flag("plan_enabled") && !provider.flag("usage_limited"))
+    }
+    var starting: Bool { snapshot.isEmpty && offline == nil && !stopped }
+
+    func draft(_ id: String) -> HelixDraft {
+        if let saved = drafts[id] { return saved }
+        let draft = HelixDraft()
+        drafts[id] = draft
+        return draft
+    }
+
+    func start() {
+        cursor = nil
+        updateHealthy = false
+        stopped = false
+        offline = nil
+        transport.start()
+        poller?.cancel()
+        poller = Task { [weak self] in
+            while let self, !Task.isCancelled && !self.stopped {
+                await self.refresh()
+                let updating = ["checking", "downloading", "deferred"].contains(self.update.string("status"))
+                let ms = (self.hasActiveWork || updating) && self.offline == nil ? 300 : 2_000
+                try? await Task.sleep(for: .milliseconds(ms))
+            }
+        }
+    }
+
+    func reload() {
+        cursor = nil
+        generation += 1
+        Task { await refresh() }
+    }
+
+    /// Never apply a reply to a thread selected after the request was sent.
+    func refresh(force: Bool = false) async {
+        guard !stopped && !restarting else { return }
+        guard !pollInFlight else { needsReload = true; return }
+        pollInFlight = true
+        defer {
+            pollInFlight = false
+            if needsReload {
+                needsReload = false
+                Task { await refresh() }
+            }
+        }
+        let requestGeneration = generation
+        var args: HelixObject = ["windowed": true]
+        if let id = threadID { args["thread"] = id }
+        if !force, let cursor {
+            args["cursor"] = cursor
+            if current, let last = snapshot.rows("events").last { args["after_event"] = last.number("id") }
+        }
+        do {
+            let value = try await transport.send("snapshot", args)
+            guard requestGeneration == generation, !stopped, var next = value as? HelixObject else { return }
+            if offline != nil { offline = nil }
+            cursor = next.number("cursor")
+            if next.flag("unchanged") { return }
+            guard next["projects"] is [HelixObject], next["threads"] is [HelixObject],
+                  next["runs"] is [HelixObject], next["events"] is [HelixObject] else {
+                cursor = nil
+                throw CocoaError(.coderReadCorrupt)
+            }
+            if let boundary = (next["events_after"] as? NSNumber)?.int64Value {
+                guard current, threadID == next.string("thread"), !force,
+                      let merged = merge(next.rows("events"), after: boundary) else {
+                    reload()
+                    return
+                }
+                next["events"] = merged
+                next["has_earlier"] = hasEarlier
+                if next.rows("artifacts").isEmpty {
+                    next["artifacts"] = snapshot.rows("artifacts")
+                } else {
+                    let visible = Set(merged.lazy.filter { $0.string("kind") == "artifact" }
+                        .map { $0.object("data").string("artifact_id") })
+                    next["artifacts"] = artifacts(snapshot, adding: next)
+                        .filter { visible.contains($0.string("artifact_id")) }
+                }
+            } else if current, threadID == next.string("thread"), next.flag("has_earlier"),
+                      let first = next.rows("events").first?.number("id") {
+                // Only retain a prefix if the pages have a known shared event.
+                // A connection gap larger than a page must not hide a hole.
+                let previous = snapshot.rows("events")
+                if let overlap = previous.firstIndex(where: { $0.number("id") == first }) {
+                    next["events"] = Array(previous.prefix(overlap)) + next.rows("events")
+                    next["artifacts"] = artifacts(snapshot, adding: next)
+                    next["has_earlier"] = hasEarlier
+                }
+            }
+            apply(next)
+            if !updateHealthy, next["update"] != nil {
+                _ = try await transport.send("update.healthy")
+                updateHealthy = true
+                #if HELIX_UI_TESTING
+                healthyAt = Int64(Date.now.timeIntervalSince1970 * 1000)
+                #endif
+            }
+            if restoredCheckpoint && (updateHealthy || next["update"] == nil) {
+                do {
+                    try HelixRestartState.clear(Transport.root)
+                    restoredCheckpoint = false
+                } catch {
+                    failure = "Helix restored the drafts but couldn’t remove its temporary restart file."
+                }
+            }
+            if let info = next["update"] as? HelixObject { receiveUpdate(info) }
+        } catch {
+            guard requestGeneration == generation, !stopped, !Task.isCancelled else { return }
+            cursor = nil
+            offline = error.localizedDescription
+            refreshMenu()
+        }
+    }
+
+    /// Streams can revise earlier events as well as append events. A delta
+    /// with the wrong boundary must never be applied to a different history.
+    private func merge(_ delta: [HelixObject], after boundary: Int64) -> [HelixObject]? {
+        var events = snapshot.rows("events")
+        guard events.last?.number("id") == boundary else { return nil }
+        for event in delta {
+            let id = event.number("id")
+            // An edit to an unloaded event will arrive in its own page.
+            if hasEarlier, let first = events.first, id < first.number("id") { continue }
+            if id > boundary {
+                guard id > (events.last?.number("id") ?? 0) else { return nil }
+                events.append(event)
+            } else {
+                guard let index = events.lastIndex(where: { $0.number("id") == id }) else { return nil }
+                events[index] = event
+            }
+        }
+        return events
+    }
+
+    private func artifacts(_ old: HelixObject, adding fresh: HelixObject) -> [HelixObject] {
+        let updates = fresh.rows("artifacts")
+        let replaced = Set(updates.map { $0.string("artifact_id") })
+        return old.rows("artifacts").filter { !replaced.contains($0.string("artifact_id")) } + updates
+    }
+
+    func prependActivity() async {
+        guard let id = threadID else { return }
+        let draft = draft(id)
+        draft.pinned = false
+        guard await loadEarlier(), !draft.pinned, threadID == id else { return }
+        // A command group may absorb its neighbor at the page boundary.
+        // Avoid trying to page back to a row that no longer exists.
+        if let anchor = draft.visibleRow {
+            let rows = HelixRow.make(self, expanded: draft.expanded)
+            locating = rows.contains(where: { $0.id == anchor }) ? anchor : rows.first?.id
+        }
+    }
+
+    /// A normal poll may have advanced the tail while this page was loading.
+    /// Always join against the current head, never a saved snapshot.
+    @discardableResult
+    func loadEarlier() async -> Bool {
+        guard let id = threadID, connected, hasEarlier, !loadingEarlier, !restarting,
+              let before = snapshot.rows("events").first?.number("id") else { return false }
+        loadingEarlier = true
+        defer { loadingEarlier = false }
+        do {
+            let response = try await transport.send("history.before", ["thread": id, "before": before])
+            guard !Task.isCancelled, current, threadID == id, !stopped, !restarting,
+                  snapshot.rows("events").first?.number("id") == before else { return false }
+            guard let page = response as? HelixObject, page.string("thread") == id,
+                  let events = page["events"] as? [HelixObject], page["artifacts"] is [HelixObject],
+                  let earlier = page["has_earlier"] as? Bool, !earlier || !events.isEmpty
+            else { throw CocoaError(.coderReadCorrupt) }
+            var last: Int64 = 0
+            for event in events {
+                let number = event.number("id")
+                guard number > last, number < before else { throw CocoaError(.coderReadCorrupt) }
+                last = number
+            }
+            var next = snapshot
+            next["events"] = events + snapshot.rows("events")
+            next["artifacts"] = artifacts(page, adding: snapshot)
+            next["has_earlier"] = earlier
+            snapshot = next
+            return true
+        } catch {
+            if !Task.isCancelled, threadID == id, !stopped, !restarting { failure = error.localizedDescription }
+            return false
+        }
+    }
+
+    private func apply(_ new: HelixObject) {
+        let previousAccount = provider.string("account")
+        let previousGmail = gmail.string("account")
+        snapshot = new
+        HelixUsageWindow.shared.update(provider: provider)
+        if fetched {
+            if provider.string("account") != previousAccount || !provider.flag("connected") && !fixture {
+                for draft in drafts.values where !draft.grants.isEmpty { draft.grants.removeAll() }
+            } else if gmail.string("account") != previousGmail {
+                for draft in drafts.values { draft.grants.remove("gmail") }
+            }
+        }
+        let valid = Set(threads.map(\.recordID))
+        drafts = drafts.filter { valid.contains($0.key) }
+        let pending = Set(questions.map(\.recordID))
+        answerDrafts = answerDrafts.filter { pending.contains($0.key) }
+        if fetched {
+            for question in questions where !knownQuestions.contains(question.recordID) { notify(question) }
+        }
+        knownQuestions = pending
+        if !fetched {
+            fetched = true
+            restoreAfterUpdate()
+            let saved = try? String(contentsOf: selectionFile, encoding: .utf8)
+            if lastThread == nil, let saved, valid.contains(saved) { lastThread = saved }
+        }
+        if let lastThread, !valid.contains(lastThread) { self.lastThread = nil }
+        if page == .home || threadID.map({ !valid.contains($0) }) == true {
+            let nextID = lastThread ?? new["thread"] as? String ?? threads.first?.recordID
+            if let nextID, valid.contains(nextID) {
+                page = .chat(nextID)
+                lastThread = nextID
+                if new.string("thread") != nextID { reload() }
+            } else {
+                page = .home
+            }
+        }
+        refreshMenu()
+    }
+
+    func show(_ target: HelixPage, row: String? = nil) {
+        inspector = nil
+        locating = row
+        if case .chat(let id) = target {
+            if let draft = drafts[id], target != page, row == nil, !draft.pinned {
+                locating = draft.visibleRow
+            }
+            lastThread = id
+            if UUID(uuidString: id) != nil {
+                try? id.write(to: selectionFile, atomically: true, encoding: .utf8)
+            }
+        }
+        if target != page {
+            page = target
+            reload()
+        }
+        openWindow()
+    }
+
+    func showRun(_ id: String) {
+        request("run.thread", ["run": id]) { result in
+            if let thread = (result as? HelixObject)?["thread"] as? String {
+                self.show(.chat(thread), row: "run-" + id)
+            }
+        }
+    }
+
+    func showQuestion(_ question: HelixObject) {
+        showQuestion(question.recordID, in: question.string("thread"))
+    }
+
+    func showQuestion(_ id: String, in thread: String) {
+        let draft = draft(thread)
+        draft.questionID = id
+        draft.questionFocus = UUID()
+        show(.chat(thread))
+    }
+
+    func request(
+        _ command: String, _ args: HelixObject = [:], key: String? = nil,
+        then: @escaping (Any) -> Void = { _ in }
+    ) {
+        if let key, !working.insert(key).inserted { return }
+        Task {
+            defer { if let key { working.remove(key) } }
+            do {
+                let result = try await transport.send(command, args)
+                then(result)
+                reload()
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+    }
+
+    func newChat(in project: String? = nil) {
+        guard connected else { openWindow(); return }
+        guard let id = project ?? self.project?.recordID ?? projects.first?.recordID else {
+            dialog = .newProject
+            openWindow()
+            return
+        }
+        request("thread.create", ["project": id], key: "newChat") { result in
+            if let id = (result as? HelixObject)?["id"] as? String {
+                self.show(.chat(id))
+            }
+        }
+    }
+
+    func newProject(name: String, path: String?) {
+        var args: HelixObject = ["name": name]
+        if let path { args["path"] = path }
+        request("project.create", args, key: "newProject") { value in
+            if let id = (value as? HelixObject)?["id"] as? String {
+                self.dialog = nil
+                self.newChat(in: id)
+            }
+        }
+    }
+
+    func runAction(_ command: String, id: String) {
+        request(command, ["run": id], key: "control-" + id)
+    }
+
+    func submit(_ id: String) async throws {
+        let draft = draft(id)
+        let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draft.sending, !text.isEmpty, current, threadID == id, connected else { return }
+        draft.sending = true
+        defer { draft.sending = false }
+        if let active {
+            guard draft.files.isEmpty else { return }
+            _ = try await transport.send("steer", ["run": active.recordID, "text": text])
+        } else {
+            guard canStart else { openSettings("chatgpt"); return }
+            var args: HelixObject = [
+                "thread": id, "text": text, "mode": draft.mode,
+                "grants": draft.grants.sorted(), "files": draft.files
+            ]
+            let topic = draft.topic.trimmingCharacters(in: .whitespacesAndNewlines)
+            if draft.grants.contains("search"), !topic.isEmpty { args["topic"] = topic }
+            if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
+            if draft.grants.contains("gmail") {
+                guard gmail.flag("connected") else { openSettings("gmail"); return }
+                args["gmail"] = gmail.string("account")
+            }
+            _ = try await transport.send("send", args)
+        }
+        draft.text = ""
+        draft.topic = ""
+        draft.files.removeAll()
+        draft.focus += 1
+        draft.pinned = true
+        reload()
+    }
+
+    func answer(_ question: HelixObject, _ values: [String: String]) {
+        request("answer", ["question": question.recordID, "answers": values], key: question.recordID) { _ in
+            self.answerDrafts.removeValue(forKey: question.recordID)
+        }
+    }
+
+    /// Slider interactions can outpace the socket. Keep one writer per revision,
+    /// merging successive view-only updates before they reach the service.
+    func saveArtifact(_ record: HelixObject, state: HelixObject) {
+        let id = record.string("artifact_id")
+        let revision = record.number("revision")
+        let key = "\(id)-\(revision)"
+        pendingStates[key] = state
+        guard savingStates.insert(key).inserted else { return }
+        Task {
+            defer { savingStates.remove(key) }
+            while let next = pendingStates.removeValue(forKey: key) {
+                do {
+                    _ = try await transport.send("artifact_state", [
+                        "artifact_id": id, "revision": revision, "state": next
+                    ])
+                } catch {
+                    failure = error.localizedDescription
+                    break
+                }
+            }
+            await refresh()
+        }
+    }
+
+    func confirmStop() {
+        guard !stopped, !working.contains("stop") else { return }
+        let alert = NSAlert()
+        alert.messageText = "Stop Helix Service?"
+        alert.informativeText = """
+        Active work will be interrupted. Scheduled tasks won’t run until you restart the service. This also turns off Helix’s background and wake services. Your chats and schedules stay on this Mac.
+        """
+        alert.addButton(withTitle: "Stop Service").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        working.insert("stop")
+        HelixUsageWindow.shared.stop()
+        Task {
+            defer { working.remove("stop"); refreshMenu() }
+            poller?.cancel()
+            generation += 1
+            transport.suspend()
+            do {
+                if !fixture {
+                    if HelixServices.wakeEnabled || HelixServices.wakeStatus == "Needs approval" {
+                        try await HelixServices.setWake(false)
+                    }
+                    if HelixServices.agentEnabled || HelixServices.agentStatus == "Needs approval" {
+                        try await HelixServices.setAgent(false)
+                    }
+                }
+                stopped = true
+                inspector = nil
+                _ = try await transport.send("stop")
+            } catch {
+                failure = error.localizedDescription
+                if !stopped { start() }
+                openWindow()
+            }
+        }
+    }
+}
+
+extension HelixSession {
+    func checkUpdates(retry: Bool = false) {
+        guard connected else {
+            failure = "Start Helix Service to check for updates."
+            return
+        }
+        dialog = .update
+        if !retry && ["checking", "downloading", "ready", "deferred", "installing", "error"].contains(update.string("status")) {
+            return
+        }
+        update = ["status": "checking"]
+        changeUpdate("update.check")
+    }
+
+    func startUpdate() {
+        guard update.string("status") == "ready" else { return }
+        changeUpdate("update.install")
+    }
+
+    func cancelUpdate() {
+        guard update.string("status") == "deferred" else { return }
+        changeUpdate("update.cancel")
+    }
+
+    private func changeUpdate(_ operation: String) {
+        guard working.insert("update").inserted else { return }
+        Task {
+            defer { working.remove("update") }
+            do {
+                let result = try await updateRequest(operation)
+                receiveUpdate(result)
+                if !restarting { reload() }
+            } catch {
+                guard !restarting else { return }
+                update = ["status": "error", "message": error.localizedDescription]
+                dialog = .update
+            }
+        }
+    }
+
+    func updateRequest(_ operation: String) async throws -> HelixObject {
+        if operation == "update.install" {
+            // Check the full write path before asking the service to prepare a restart.
+            try checkpoint(preflight: true)
+        }
+        let response = try await transport.send(operation)
+        guard let result = response as? HelixObject, result["status"] is String else {
+            throw CocoaError(.coderValueNotFound)
+        }
+        return result
+    }
+
+    func receiveUpdate(_ info: HelixObject) {
+        guard !restarting else { return }
+        update = info
+        guard info.string("status") == "installing" else { return }
+        do {
+            // Deferred installs may be much later than the original click.
+            // The editor and the approval state must still be independent.
+            NSApp.mainWindow?.makeFirstResponder(nil)
+            try checkpoint(preflight: false)
+            restarting = true
+            generation += 1
+            poller?.cancel()
+            transport.suspend()
+            exitForUpdate()
+        } catch {
+            failure = "Helix couldn’t save your drafts for the update. The window will stay open. Check free space and folder permissions."
+        }
+    }
+
+    func checkpoint(preflight: Bool) throws {
+        let saved = drafts.mapValues { draft in
+            HelixRestartState.Draft(
+                text: draft.text, topic: draft.topic, files: draft.files, mode: draft.mode,
+                row: draft.pinned ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID
+            )
+        }
+        let pending = Set(questions.filter { !$0.flag("approval") }.map(\.recordID))
+        let state = HelixRestartState(
+            page: page == .scheduled ? "scheduled" : page == .questions ? "questions" : "chat",
+            thread: threadID ?? lastThread, sidebar: sidebar, drafts: saved,
+            answers: answerDrafts.filter { pending.contains($0.key) }
+        )
+        try state.save(Transport.root, preflight: preflight)
+    }
+
+    private func restoreAfterUpdate() {
+        do {
+            guard let state = try HelixRestartState.load(Transport.root) else { return }
+            let valid = Set(threads.map(\.recordID))
+            for (id, item) in state.drafts where valid.contains(id) {
+                let draft = draft(id)
+                draft.text = item.text
+                draft.files = item.files
+                draft.topic = item.topic
+                draft.mode = item.mode
+                draft.expanded = item.expanded
+                draft.questionID = item.question
+                draft.visibleRow = item.row
+                draft.pinned = item.row == nil
+            }
+            let pending = Set(questions.filter { !$0.flag("approval") }.map(\.recordID))
+            answerDrafts = state.answers.filter { pending.contains($0.key) }
+            if let id = state.thread, valid.contains(id) { lastThread = id }
+            if state.page == "scheduled" { page = .scheduled }
+            if state.page == "questions" { page = .questions }
+            sidebar = state.sidebar
+            restoredCheckpoint = true
+        } catch {
+            failure = "Helix couldn’t finish restoring drafts after the update. The restart file has been kept in Application Support."
+        }
+    }
+}

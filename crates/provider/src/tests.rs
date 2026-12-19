@@ -1,0 +1,769 @@
+//! Risk checks use a private Unix socket for HTTP and an in-memory vault.
+//! No browser, external account, Keychain item or paid request is involved.
+use super::*;
+use crate::state::PERMISSION;
+use openidconnect::{
+    AccessToken, Audience, EmptyAdditionalClaims, EndUserEmail, IssuerUrl, JsonWebKeyId, Nonce,
+    PrivateSigningKey, StandardClaims, SubjectIdentifier,
+    core::{
+        CoreIdToken, CoreIdTokenClaims, CoreJsonWebKeySet, CoreJwsSigningAlgorithm,
+        CoreRsaPrivateSigningKey,
+    },
+};
+use rand::SeedableRng;
+use reqwest::Url;
+use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+use serde_json::json;
+use std::{
+    collections::{HashMap, VecDeque},
+    os::unix::fs::PermissionsExt,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpStream, UnixListener},
+    task::JoinHandle,
+};
+
+#[derive(Default)]
+struct Memory {
+    data: Mutex<HashMap<String, Vec<u8>>>,
+    reject_write: AtomicBool,
+}
+impl Vault for Memory {
+    fn read(&self, key: &str) -> Result<Option<Credentials>> {
+        Ok(self
+            .data
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|v| serde_json::from_slice(v).unwrap()))
+    }
+    fn replace(&self, key: &str, credentials: &Credentials) -> Result<()> {
+        ensure!(
+            !self.reject_write.load(Ordering::SeqCst),
+            "Keychain is locked."
+        );
+        self.data
+            .lock()
+            .unwrap()
+            .insert(key.into(), serde_json::to_vec(credentials)?);
+        Ok(())
+    }
+    fn remove(&self, key: &str) -> Result<()> {
+        self.data.lock().unwrap().remove(key);
+        Ok(())
+    }
+}
+
+struct Request {
+    path: String,
+    auth: String,
+    body: String,
+}
+
+impl Request {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap()
+    }
+    fn fields(&self) -> HashMap<String, String> {
+        Url::parse(&format!("http://127.0.0.1/?{}", self.body))
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+}
+
+struct Server {
+    root: tempfile::TempDir,
+    url: String,
+    calls: Arc<Mutex<Vec<Request>>>,
+    replies: Arc<Mutex<VecDeque<(u16, String)>>>,
+    listener: JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+impl Server {
+    async fn start() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let socket = UnixListener::bind(root.path().join("http")).unwrap();
+        let url = String::from("http://fixture.invalid");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let replies = Arc::new(Mutex::new(VecDeque::new()));
+        let requests = calls.clone();
+        let responses = replies.clone();
+        let listener = tokio::spawn(async move {
+            while let Ok((socket, _)) = socket.accept().await {
+                let mut stream = BufReader::new(socket);
+                let mut header = String::new();
+                if stream.read_line(&mut header).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = header.split_ascii_whitespace().nth(1).unwrap().to_owned();
+                let mut size = 0;
+                let mut auth = String::new();
+                loop {
+                    header.clear();
+                    if stream.read_line(&mut header).await.unwrap_or(0) <= 2 {
+                        break;
+                    }
+                    let (name, value) = header.split_once(':').unwrap();
+                    match name.to_ascii_lowercase().as_str() {
+                        "authorization" => auth = value.trim().to_owned(),
+                        "content-length" => size = value.trim().parse().unwrap(),
+                        _ => {}
+                    }
+                }
+                let mut data = vec![0; size];
+                stream.read_exact(&mut data).await.unwrap();
+                requests.lock().unwrap().push(Request {
+                    path,
+                    auth,
+                    body: String::from_utf8(data).unwrap(),
+                });
+                let (status, body) = responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or((400, String::new()));
+                let reply = format!(
+                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nX-Request-ID: req_fixture\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.get_mut().write_all(reply.as_bytes()).await;
+            }
+        });
+        Self {
+            root,
+            url,
+            calls,
+            replies,
+            listener,
+        }
+    }
+    fn http(&self) -> Http {
+        Http {
+            client: reqwest::Client::builder()
+                .unix_socket(self.root.path().join("http"))
+                .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            issuer: self.url.clone(),
+            resource: format!("{}/v1", self.url),
+        }
+    }
+    fn push(&self, status: u16, body: impl ToString) {
+        self.replies
+            .lock()
+            .unwrap()
+            .push_back((status, body.to_string()));
+    }
+    fn discovery(&self) {
+        self.push(200,json!({"issuer":self.url,"jwks_uri":format!("{}/keys",self.url),"revocation_endpoint":format!("{}/revoke",self.url)}));
+    }
+    fn models(&self) {
+        self.push(
+            200,
+            json!({"models":[
+                {"visibility":"hide","slug":"gpt-6.3-astra","display_name":"Hidden"},
+                {"visibility":"list","slug":"other","display_name":"Other"},
+                {"visibility":"list","slug":"server-astra","display_name":"GPT-6.3 Astra"}
+            ]}),
+        );
+    }
+    fn events(&self, events: &[Value]) {
+        self.push(
+            200,
+            events
+                .iter()
+                .map(|e| {
+                    format!(
+                        "event: {}\r\ndata: {e}\r\n\r\n",
+                        e["type"].as_str().unwrap()
+                    )
+                })
+                .collect::<String>(),
+        );
+    }
+    fn complete(&self, output: Value, usage: Value) {
+        self.events(&[json!({"type":"response.completed","response":{"status":"completed","output":output,"usage":usage}})]);
+    }
+}
+
+fn credentials() -> Credentials {
+    Credentials {
+        access_token: "test-access".into(),
+        refresh_token: "test-refresh".into(),
+        id_token: "test-identity".into(),
+        scope: PERMISSION.into(),
+        expires_at: Utc::now().timestamp() + 3600,
+        earliest_refresh_at: 0,
+    }
+}
+fn registration() -> Account {
+    Account::register(
+        "client".into(),
+        "subject".into(),
+        Some("user@example.test".into()),
+    )
+}
+async fn fixture() -> Result<(tempfile::TempDir, Server, Provider, Account)> {
+    let server = Server::start().await;
+    let root = tempfile::tempdir()?;
+    let provider = Provider::open(root.path(), server.http(), Arc::new(Memory::default()))?;
+    let account = provider.connect(registration(), credentials()).await?;
+    Ok((root, server, provider, account))
+}
+
+#[tokio::test]
+async fn rejected_callbacks_cannot_replace_a_session() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    let attempt = Attempt::begin(
+        &provider.0.state.host,
+        Some(&account.client_id),
+        None,
+        false,
+    )
+    .await?;
+    let state = attempt.state.secret();
+    let before = provider.status();
+    for (query, reason) in [
+        (
+            "state=wrong&error=access_denied".to_owned(),
+            "state mismatch",
+        ),
+        (
+            format!("state={state}&error=access_denied&code=not-usable"),
+            "declined",
+        ),
+        (
+            format!("state={state}&code=a&client_id=other"),
+            "registration mismatch",
+        ),
+        (format!("state={state}&state={state}&code=a"), "Duplicate"),
+    ] {
+        let path = format!("/auth/callback?{query}");
+        let err = attempt.validate(&path).err().unwrap();
+        assert!(err.to_string().contains(reason));
+    }
+    let path = format!("/auth/callback?state={state}&code=a");
+    let new = Attempt::begin(&provider.0.state.host, None, None, false).await?;
+    assert!(
+        new.validate(&format!(
+            "/auth/callback?state={}&code=a",
+            new.state.secret()
+        ))
+        .is_err()
+    );
+    assert!(attempt.validate(&path)?.client == account.client_id);
+    assert!(
+        attempt
+            .url
+            .query_pairs()
+            .all(|(k, _)| k != "agent_name_hint")
+    );
+    assert!(server.calls.lock().unwrap().is_empty());
+    assert_eq!(before, provider.status());
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_identity_without_plan_permission_cannot_infer() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let server = Server::start().await;
+    let provider = Provider::open(root.path(), server.http(), Arc::new(Memory::default()))?;
+    let attempt = Attempt::begin(&provider.0.state.host, None, None, false).await?;
+    let params: HashMap<_, _> = attempt.url.query_pairs().into_owned().collect();
+    assert!(params["client_id"] == "dynamic_agent_client" && params["agent_name_hint"] == "Helix");
+    let addr = attempt.listener.local_addr()?;
+    let mut callback = TcpStream::connect(addr).await?;
+    callback.write_all(format!("GET /auth/callback?code=ok&state={}&client_id=client HTTP/1.1\r\nHost: {addr}\r\n\r\n",attempt.state.secret()).as_bytes()).await?;
+    let grant = tokio::time::timeout(Duration::from_secs(5), attempt.callback()).await??;
+    let mut reply = String::new();
+    callback.read_to_string(&mut reply).await?;
+    assert!(reply.starts_with("HTTP/1.1 200"));
+    // A deterministic, short-lived issuer exists only inside this fixture.
+    let key = rsa::RsaPrivateKey::new(&mut rand::rngs::StdRng::seed_from_u64(19), 2048)?;
+    let signing = CoreRsaPrivateSigningKey::from_pem(
+        &key.to_pkcs1_pem(LineEnding::LF)?,
+        Some(JsonWebKeyId::new("fixture".into())),
+    )
+    .unwrap();
+    let keys = CoreJsonWebKeySet::new(vec![signing.as_verification_key()]);
+    let claims = CoreIdTokenClaims::new(
+        IssuerUrl::new(net::ISSUER.into())?,
+        vec![Audience::new("client".into())],
+        Utc::now() + chrono::Duration::minutes(5),
+        Utc::now(),
+        StandardClaims::new(SubjectIdentifier::new("subject".into()))
+            .set_email(Some(EndUserEmail::new("user@example.test".into()))),
+        EmptyAdditionalClaims {},
+    )
+    .set_nonce(Some(attempt.nonce.clone()));
+    let id = CoreIdToken::new(
+        claims,
+        &signing,
+        CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+        Some(&AccessToken::new("test-access".into())),
+        None,
+    )?;
+    server.push(200,json!({"access_token":"test-access","refresh_token":"test-refresh","id_token":id.to_string(),"token_type":"Bearer","expires_in":3600,"scope":"openid offline_access"}));
+    let http = &provider.0.http;
+    let credentials = attempt.exchange(http, &grant).await?;
+    let fields = server.calls.lock().unwrap()[0].fields();
+    assert!(
+        fields["client_id"] == "client"
+            && fields["redirect_uri"] == attempt.redirect
+            && !fields.contains_key("client_secret")
+    );
+    let challenge = openidconnect::PkceCodeChallenge::from_code_verifier_sha256(
+        &openidconnect::PkceCodeVerifier::new(fields["code_verifier"].clone()),
+    );
+    assert!(challenge.as_str() == params["code_challenge"]);
+    for _ in 0..4 {
+        server.discovery();
+        server.push(200, json!(keys));
+    }
+    let mut other = registration();
+    other.subject = "another".into();
+    assert!(
+        http.validate_identity(&credentials, "client", &attempt.nonce, Some(&other))
+            .await
+            .is_err()
+    );
+    assert!(
+        http.validate_identity(&credentials, "client", &Nonce::new_random(), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        http.validate_identity(&credentials, "another-client", &attempt.nonce, None)
+            .await
+            .is_err()
+    );
+    let (subject, email) = http
+        .validate_identity(&credentials, "client", &attempt.nonce, None)
+        .await?;
+    let next = provider
+        .connect(Account::register(grant.client, subject, email), credentials)
+        .await?;
+    assert!(next.connected && !next.plan_enabled);
+    assert!(
+        provider
+            .command("probe", json!({"kind":"chat"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        !server
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path.starts_with("/v1/"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn simultaneous_agents_renew_once_and_restore_the_same_registration() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let server = Server::start().await;
+    let vault = Arc::new(Memory::default());
+    let provider = Provider::open(root.path(), server.http(), vault.clone())?;
+    let host = provider.0.state.host.clone();
+    let mut old = credentials();
+    old.expires_at = 0;
+    let account = provider.connect(registration(), old).await?;
+    assert!(Provider::open(root.path(), server.http(), vault.clone()).is_err());
+    server.push(200,json!({"access_token":"new-access","refresh_token":"new-refresh","token_type":"Bearer","expires_in":3600}));
+    let (a, b) = tokio::join!(
+        provider.credentials(&account),
+        provider.credentials(&account)
+    );
+    assert!(a?.access_token == "new-access" && b?.refresh_token == "new-refresh");
+    assert_eq!(server.calls.lock().unwrap().len(), 1);
+    let fields = server.calls.lock().unwrap()[0].fields();
+    assert!(fields["refresh_token"] == "test-refresh" && !fields.contains_key("scope"));
+    drop(provider);
+    let registry = root.path().join("chatgpt/registrations.json");
+    assert_eq!(
+        std::fs::metadata(&registry)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let metadata = std::fs::read_to_string(registry)?;
+    assert!(
+        !["new-access", "new-refresh", "test-identity"]
+            .iter()
+            .any(|s| metadata.contains(s))
+    );
+    let reopened = Provider::open(root.path(), server.http(), vault)?;
+    assert!(reopened.0.state.host == host && reopened.status()["account"] == account.id);
+    let fresh = reopened.0.state.get(&account.id)?;
+    assert!(reopened.credentials(&fresh).await?.refresh_token == "new-refresh");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_nonrenewable_session_expires_instead_of_looping_on_failed_refresh() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    let mut short = credentials();
+    short.refresh_token.clear();
+    short.expires_at = 0;
+    provider.store(&account, short).await?;
+    assert!(provider.credentials(&account).await.is_err());
+    assert_eq!(provider.status()["connected"], false);
+    assert!(server.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_keychain_replacement_never_replays_the_used_refresh_token() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let server = Server::start().await;
+    let vault = Arc::new(Memory::default());
+    let provider = Provider::open(root.path(), server.http(), vault.clone())?;
+    let mut old = credentials();
+    old.expires_at = 0;
+    let account = provider.connect(registration(), old).await?;
+    vault.reject_write.store(true, Ordering::SeqCst);
+    server.push(200,json!({"access_token":"new-access","refresh_token":"new-refresh","token_type":"Bearer","expires_in":3600}));
+    let (a, b) = tokio::join!(
+        provider.credentials(&account),
+        provider.credentials(&account)
+    );
+    assert!(a.is_err() && b.is_err());
+    assert_eq!(server.calls.lock().unwrap().len(), 1);
+    drop(provider);
+    let reopened = Provider::open(root.path(), server.http(), vault)?;
+    assert_eq!(reopened.status()["connected"], false);
+    assert!(
+        reopened.status()["notice"]
+            .as_str()
+            .unwrap()
+            .contains("Sign in again")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn limit_during_a_stream_pauses_the_account_across_restart() -> Result<()> {
+    let (root, server, provider, account) = fixture().await?;
+    server.models();
+    server.events(&[
+        json!({"type":"response.output_text.delta","delta":"Привет"}),
+        json!({"type":"response.failed","response":{
+            "error":{"code":"subscription_sharing_usage_limit_exceeded","message":"private-input"},
+            "usage":{"input_tokens":17,"output_tokens":3,"input_tokens_details":{"cached_tokens":0}}
+        }}),
+    ]);
+    let (tx, mut rx) = mpsc::channel(4);
+    let attempts = Attempts::default();
+    let err = provider
+        .respond_tracked(
+            &account.id,
+            json!({"input":[]}),
+            tx,
+            CancellationToken::new(),
+            attempts.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(state::USAGE_URL) && !err.to_string().contains("private-input")
+    );
+    assert_eq!(rx.recv().await.unwrap()["delta"], "Привет");
+    assert_eq!(rx.recv().await.unwrap()["type"], "response.failed");
+    assert_eq!(
+        attempts.snapshot(),
+        json!({
+            "requests":1,"input_tokens":17,"output_tokens":3,"cached_tokens":0,
+            "missing_input_tokens":0,"missing_output_tokens":0,"missing_cached_tokens":0,
+            "missing_usage":0,"incomplete":0
+        })
+    );
+    let vault = provider.0.vault.clone();
+    drop(provider);
+    let reopened = Provider::open(root.path(), server.http(), vault)?;
+    assert_eq!(reopened.status()["usage_limited"], true);
+    assert!(
+        reopened
+            .command("probe", json!({"kind":"chat"}))
+            .await
+            .is_err()
+    );
+    assert_eq!(server.calls.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_plan_check_stops_after_bounded_retries() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    for _ in 0..3 {
+        server.push(
+            503,
+            json!({"error":{"code":"subscription_sharing_usage_unavailable"}}),
+        );
+    }
+    let attempts = Attempts::default();
+    let (tx, _rx) = mpsc::channel(1);
+    let error = provider
+        .respond_tracked(
+            &account.id,
+            json!({"input":[]}),
+            tx,
+            CancellationToken::new(),
+            attempts.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("subscription_sharing_usage_unavailable")
+    );
+    assert_eq!(server.calls.lock().unwrap().len(), 4);
+    assert_eq!(provider.status()["usage"]["requests"], 3);
+    assert_eq!(attempts.snapshot()["requests"], 3);
+    assert_eq!(attempts.snapshot()["incomplete"], 3);
+    assert_eq!(provider.status()["connected"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sign_out_cancels_streams_and_keeps_registrations_separate() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    let other = provider
+        .connect(
+            Account::register("alternate".into(), "subject".into(), account.email.clone()),
+            credentials(),
+        )
+        .await?;
+    server.models();
+    server.events(&vec![
+        json!({"type":"response.output_text.delta","delta":"x"});
+        8
+    ]);
+    server.discovery();
+    server.push(400, json!({"error":"unknown"}));
+    let (tx, mut rx) = mpsc::channel(1);
+    let runner = provider.clone();
+    let id = account.id.clone();
+    let attempts = Attempts::default();
+    let tracked = attempts.clone();
+    let task = tokio::spawn(async move {
+        runner
+            .respond_tracked(
+                &id,
+                json!({"input":[]}),
+                tx,
+                CancellationToken::new(),
+                tracked,
+            )
+            .await
+    });
+    assert!(rx.recv().await.is_some());
+    let pending = attempts.snapshot();
+    assert_eq!(pending["requests"], 1);
+    assert_eq!(pending["incomplete"], 1);
+    provider
+        .command("logout", json!({"account":account.id}))
+        .await?;
+    assert!(task.await?.is_err());
+    assert_eq!(attempts.snapshot(), pending);
+    assert!(provider.read(&account).await?.is_none());
+    assert!(provider.read(&other).await?.is_some());
+    assert_eq!(provider.status()["account"], other.id);
+    let disconnected = provider.0.state.get(&account.id)?;
+    assert!(!disconnected.connected && disconnected.notice.unwrap().contains("not confirmed"));
+    assert_eq!(json!(disconnected.usage)["requests"], 1);
+    assert_eq!(json!(disconnected.usage)["missing_usage"], 1);
+    assert!(
+        server.calls.lock().unwrap().last().unwrap().fields()["token_type_hint"] == "refresh_token"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_runs_keep_partial_token_counts_and_distinct_cache_gaps() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    server.events(&[json!({"type":"response.incomplete","response":{
+        "incomplete_details":{"reason":"content_filter"},
+        "usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":4}}
+    }})]);
+    for _ in 0..3 {
+        server.complete(json!([]), json!({"input_tokens":5,"output_tokens":0}));
+    }
+    let a = Attempts::default();
+    let b = Attempts::default();
+    let (tx, _rx) = mpsc::channel(4);
+    let call = |attempts| {
+        provider.respond_tracked(
+            &account.id,
+            json!({"input":[]}),
+            tx.clone(),
+            CancellationToken::new(),
+            attempts,
+        )
+    };
+    assert!(call(a.clone()).await.is_err());
+    let (one, two, three) = tokio::join!(call(a.clone()), call(a.clone()), call(b.clone()));
+    one?;
+    two?;
+    three?;
+    assert_eq!(
+        a.snapshot(),
+        json!({
+            "requests":3,"input_tokens":20,"output_tokens":0,"cached_tokens":4,
+            "missing_input_tokens":0,"missing_output_tokens":1,"missing_cached_tokens":2,
+            "missing_usage":1,"incomplete":3
+        })
+    );
+    assert_eq!(
+        b.snapshot(),
+        json!({
+            "requests":1,"input_tokens":5,"output_tokens":0,"cached_tokens":0,
+            "missing_input_tokens":0,"missing_output_tokens":0,"missing_cached_tokens":1,
+            "missing_usage":0,"incomplete":1
+        })
+    );
+    assert_eq!(provider.status()["usage"]["requests"], 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_or_wrong_chat_answers_never_verify_the_plan_probe() -> Result<()> {
+    let (_root, server, provider, _account) = fixture().await?;
+    server.models();
+    server.events(&[json!({"type":"response.output_text.delta","delta":"OK"})]);
+    server.events(&[json!({"type":"response.incomplete","response":{
+        "incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":10}}})]);
+    server.complete(
+        json!([{"type":"message","content":[{"type":"output_text","text":"Unexpected"}]}]),
+        Value::Null,
+    );
+    for expected in ["interrupted", "response.incomplete", "expected OK"] {
+        let err = provider
+            .command("probe", json!({"kind":"chat"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(expected));
+        assert_eq!(provider.status()["capabilities"]["chat"], "Not tested");
+    }
+    assert_eq!(provider.status()["usage"]["missing_output_tokens"], 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_visible_astra_skips_all_generation() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.push(
+        200,
+        json!({"models":[
+            {"visibility":"hide","slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra"},
+            {"visibility":"list","slug":"other","display_name":"Other"}
+        ]}),
+    );
+    let attempts = Attempts::default();
+    let (tx, _rx) = mpsc::channel(1);
+    let err = provider
+        .respond_tracked(
+            &account.id,
+            json!({"input":[]}),
+            tx,
+            CancellationToken::new(),
+            attempts.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unavailable"));
+    assert!(provider.status()["model"].is_null());
+    assert_eq!(attempts.snapshot()["requests"], 0);
+    assert_eq!(server.calls.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_search_needs_a_safe_public_citation_to_count_as_verified() -> Result<()> {
+    let (_root, server, provider, _account) = fixture().await?;
+    server.models();
+    for url in [
+        "file:///private/fixture",
+        "https://www.iana.org/help/example-domains",
+    ] {
+        server.complete(json!([
+            {"type":"web_search_call","status":"completed","action":{"type":"search","query":"IANA example domains"}},
+            {"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"Источник IANA.",
+                "annotations":[{"type":"url_citation","url":url,"title":"IANA","start_index":9,"end_index":13}]}]}
+        ]),Value::Null);
+    }
+    let args = json!({"kind":"web_search"});
+    assert!(provider.command("probe", args.clone()).await.is_err());
+    assert_eq!(
+        provider.status()["capabilities"]["web_search"],
+        "Not tested"
+    );
+    let result = provider.command("probe", args).await?;
+    assert_eq!(result["capabilities"]["web_search"], "Verified");
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls[1].json()["tools"], json!([{"type":"web_search"}]));
+    assert_eq!(calls[1].json()["input"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_completed_preserved_deadline_roundtrip_proves_persistent() -> Result<()> {
+    let (_root, server, provider, _account) = fixture().await?;
+    server.models();
+    let first = json!([
+        {"type":"reasoning_deadline","deadline":(Utc::now()+chrono::Duration::hours(24)).to_rfc3339()},
+        {"type":"reasoning","encrypted_content":"fixture"},
+        {"type":"message","phase":"commentary","content":[{"type":"output_text","text":"Checking."}]},
+        {"type":"function_call","call_id":"local","name":"confirm_probe","namespace":"helix","arguments":"{}"}
+    ]);
+    server.complete(
+        first.clone(),
+        json!({"input_tokens":50,"output_tokens":4,"input_tokens_details":{"cached_tokens":25}}),
+    );
+    server.complete(json!([{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"OK"}]}]),
+        json!({"input_tokens":200,"output_tokens":5,"input_tokens_details":{"cached_tokens":150}}));
+    let status = provider
+        .command("probe", json!({"kind":"persistent"}))
+        .await?;
+    assert_eq!(status["capabilities"]["persistent"], "Verified");
+    assert_eq!(status["usage"]["cache_ratio"], 0.7);
+    assert_eq!(status["models"][0]["slug"], "other");
+    assert_eq!(status["model"], "server-astra");
+    let calls = server.calls.lock().unwrap();
+    assert!(calls.iter().all(|r| r.auth == "Bearer test-access"));
+    let body = calls[2].json();
+    assert_eq!(body["model"], "server-astra");
+    assert!(
+        body["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("GPT-6.3 Astra (model ID server-astra)")
+    );
+    assert_eq!(body["instructions"], calls[1].json()["instructions"]);
+    assert_eq!(body["tools"], calls[1].json()["tools"]);
+    assert_eq!(body["tools"][0]["type"], "namespace");
+    assert_eq!(body["tools"][1]["type"], "clock");
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    assert!(body["store"] == false && body["stream"] == true && body.get("background").is_none());
+    assert_eq!(
+        &body["input"].as_array().unwrap()[1..5],
+        first.as_array().unwrap()
+    );
+    assert_eq!(body["input"][5]["call_id"], "local");
+    Ok(())
+}

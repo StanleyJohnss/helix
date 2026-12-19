@@ -1,0 +1,410 @@
+use crate::*;
+use rusqlite::{OptionalExtension, Params, params};
+
+/// During a swap, only the replacement window may inspect this uncommitted
+/// view. Closing the connection before activation rolls the entire upgrade back.
+#[must_use]
+pub struct Startup {
+    archived: Vec<PathBuf>,
+}
+
+impl Startup {
+    pub fn commit(&self, db: &Connection, root: &Path) -> Result<()> {
+        db.execute_batch("COMMIT")?;
+        // Keep raw transcripts until every archive reference is durable.
+        for path in &self.archived {
+            let _ = std::fs::remove_file(path);
+        }
+        if helix_memory::collect(db, root).is_err() {
+            eprintln!(
+                "Some retired evidence files could not be removed. Helix will retry cleanup."
+            );
+        }
+        Ok(())
+    }
+}
+
+pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure!(version <= 3, "This database needs a newer Helix version");
+    let mut tx = db.transaction()?;
+    if version == 0 {
+        tx.execute_batch(include_str!("schema.sql"))?;
+    }
+    if version < 2 {
+        tx.execute_batch(include_str!("migration_002.sql"))?;
+    }
+    if version < 3 {
+        tx.execute_batch(include_str!("migration_003.sql"))?;
+    }
+    helix_memory::init(&tx)?;
+    helix_calendar::init(&tx)?;
+    let archived = recover(&tx, root)?;
+    // Defer posting the change until the independently launched UI has read
+    // its first snapshot. Ordinary launches commit immediately in Updates::new.
+    tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
+    Ok(Startup { archived })
+}
+
+fn recover(tx: &Connection, root: &Path) -> Result<Vec<PathBuf>> {
+    let mut archived = vec![];
+    tx.execute_batch(
+        "UPDATE runs SET status='ready' WHERE status='running';
+        UPDATE runs SET missing=missing+1 WHERE id IN (SELECT run FROM requests WHERE status='pending');
+        UPDATE requests SET status='interrupted' WHERE status='pending';
+        UPDATE events SET kind='commentary',data=json_object('interrupted',1)
+          WHERE kind IN ('commentary','assistant') AND json_extract(data,'$.streaming')=1;
+        UPDATE effects SET status='unknown' WHERE status='executing';
+        UPDATE calls SET status='unknown',result=json_object('operation_id',id,'error','Outcome unknown after interruption. Inspect the saved result before continuing. Do not repeat the operation.') WHERE status='executing';",
+    )?;
+    for row in rows(
+        tx,
+        "SELECT json_array(run,id) FROM effects WHERE status='unknown'",
+        [],
+    )? {
+        let (run, id) = (s(&row[0]), s(&row[1]));
+        event_once(
+            tx,
+            run,
+            "error",
+            "Outcome unknown. Check the external result before retrying.",
+            json!({"operation_id":id}),
+            Some(&format!("unknown:{id}")),
+        )?;
+    }
+    for row in rows(
+        tx,
+        "SELECT json_array(run,id,'job',json_extract(args,'$.op')) FROM jobs WHERE status IN ('running','queued')
+         UNION ALL SELECT json_array(run,id,'call',json_extract(args,'$.op')) FROM calls
+         WHERE name='workspace' AND status='unknown' AND result IS NOT NULL AND json_valid(args)
+         AND NOT EXISTS(SELECT 1 FROM jobs WHERE jobs.id=calls.id)
+         AND NOT EXISTS(SELECT 1 FROM events WHERE events.run=calls.run AND source='partial:'||calls.id)",
+        [],
+    )? {
+        let (run, id) = (s(&row[0]), s(&row[1]));
+        let mut data = json!({"operation_id":id,"status":"failed","incomplete":true,"error":"Interrupted by service restart. Check the workspace before retrying."});
+        // A spool may have been fsynced without a committed row, or the archive
+        // may be complete even though the tool acknowledgement never committed.
+        if let Ok(parsed) = uuid::Uuid::parse_str(id) {
+            let path = root.join("spool").join(parsed.to_string());
+            let previous = find(tx, "SELECT id FROM memory_blocks WHERE run=? AND event_key=?", params![run, id])?;
+            if previous.is_some() || path.is_file() {
+                let owner = Run::get(tx, run)?;
+                let memory = owner.history(tx, root);
+                let source = if let Some(previous) = previous {
+                    Ok(previous)
+                } else if row[3] == "image" {
+                    memory.attachment(id, &path, "Incomplete image")
+                } else {
+                    memory.archive_file(id, &path, "Interrupted output", false)
+                };
+                match source {
+                    Ok(source) => {
+                        data["source_id"] = json!(source);
+                        data["output"] = json!(memory.preview(&source).ok());
+                        archived.push(path);
+                    }
+                    Err(_) => data["error"] = json!("Interrupted output is incomplete. Check disk space and the private spool."),
+                }
+            }
+        }
+        if row[2] == "call" {
+            tx.execute("UPDATE calls SET result=? WHERE id=?", params![data.to_string(), id])?;
+            event_once(tx, run, "result", "Command interrupted", data, Some(&format!("partial:{id}")))?;
+            continue;
+        }
+        data["job"] = json!(id);
+        tx.execute("UPDATE jobs SET status='interrupted',result=? WHERE id=?", params![data.to_string(), id])?;
+        event(tx, run, "job", "Background job interrupted", data.clone())?;
+        notify(tx, run, &format!("job:{id}"), "job", &data)?;
+    }
+    Ok(archived)
+}
+
+pub fn rows(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(sql)?;
+    let mut cursor = stmt.query(args)?;
+    let mut out = Vec::new();
+    while let Some(row) = cursor.next()? {
+        out.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+    }
+    Ok(out)
+}
+pub fn one(db: &Connection, sql: &str, args: impl Params) -> Result<Value> {
+    rows(db, sql, args)?
+        .into_iter()
+        .next()
+        .context("Record no longer available")
+}
+pub fn find(db: &Connection, sql: &str, args: impl Params) -> Result<Option<String>> {
+    Ok(db.query_row(sql, args, |r| r.get(0)).optional()?)
+}
+
+pub fn event(db: &Connection, run: &str, kind: &str, text: &str, data: Value) -> Result<()> {
+    event_once(db, run, kind, text, data, None)
+}
+pub fn event_once(
+    db: &Connection,
+    run: &str,
+    kind: &str,
+    text: &str,
+    data: Value,
+    source: Option<&str>,
+) -> Result<()> {
+    db.execute("INSERT INTO events(run,kind,at,revision,text,data,source) SELECT id,?,?,revision,?,?,? FROM runs WHERE id=? ON CONFLICT(run,source) DO NOTHING", params![kind, now(), text, data.to_string(), source, run])?;
+    Ok(())
+}
+
+pub fn notify(db: &Connection, run: &str, source: &str, kind: &str, payload: &Value) -> Result<()> {
+    if db.execute(
+        "INSERT OR IGNORE INTO inbox(run,source,kind,payload) VALUES(?,?,?,?)",
+        params![run, source, kind, payload.to_string()],
+    )? == 1
+    {
+        db.execute("UPDATE runs SET status='ready' WHERE id=? AND status='waiting' AND (wait_for IS NULL OR wait_for='any' OR wait_for=? OR wait_for=? OR ? IN ('answer','steer','approval'))", params![run, source, kind, kind])?;
+    }
+    Ok(())
+}
+
+pub fn pending(db: &Connection, run: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inbox i JOIN runs r ON i.run=r.id WHERE i.run=? AND consumed=0
+        AND (r.wait_for IS NULL OR r.wait_for='any' OR r.wait_for=i.source OR r.wait_for=i.kind OR i.kind IN ('answer','steer','approval')))",
+        [run],
+        |r| r.get(0),
+    )?)
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub thread: String,
+    pub project: String,
+    pub root_run: String,
+    pub parent: Option<String>,
+    pub cwd: PathBuf,
+    pub account: String,
+    pub gmail: Option<String>,
+    pub grants: Vec<String>,
+    pub mode: String,
+    pub status: String,
+    pub revision: i64,
+    pub deadline: Option<i64>,
+    pub instructions: String,
+    pub turns: i64,
+    pub budget: i64,
+    pub scheduled: bool,
+}
+
+impl Run {
+    pub fn get(db: &Connection, id: &str) -> Result<Self> {
+        Ok(serde_json::from_value(one(
+            db,
+            "SELECT json_object('id',r.id,'thread',r.thread,'project',t.project,'root_run',r.root_run,
+        'parent',r.parent,'cwd',r.cwd,'account',r.account,'gmail',r.gmail,'grants',json(r.grants),'mode',r.mode,'status',r.status,
+        'revision',r.revision,'deadline',r.deadline,'instructions',r.instructions,'turns',r.turns,'budget',r.budget,'scheduled',json(if(r.scheduled,'true','false')))
+         FROM runs r JOIN threads t ON r.thread=t.id WHERE r.id=?",
+            [id],
+        )?)?)
+    }
+    pub fn has(&self, grant: &str) -> bool {
+        self.grants.iter().any(|g| g == grant)
+    }
+    pub fn check(&self, db: &Connection) -> Result<()> {
+        ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM runs r JOIN runs owner ON r.root_run=owner.id WHERE r.id=? AND r.revision=? AND r.status='running' AND owner.status IN ('running','ready','waiting'))", params![self.id, self.revision], |r| r.get::<_, bool>(0))?, "Task is no longer current");
+        ensure!(
+            !self.scheduled || helix_calendar::assigned(db, &self.root_run)?,
+            "Schedule changed"
+        );
+        Ok(())
+    }
+    pub fn check_effect(&self, db: &Connection) -> Result<()> {
+        self.check(db)?;
+        ensure!(
+            !self.scheduled || helix_calendar::current(db, &self.root_run, now())?,
+            "This scheduled task has been superseded"
+        );
+        Ok(())
+    }
+    pub fn history<'a>(&'a self, db: &'a Connection, root: &'a Path) -> helix_memory::Memory<'a> {
+        // A child's working context is private even when the UI presents it in the parent conversation.
+        let memory = helix_memory::Memory::new(
+            db,
+            root,
+            &self.project,
+            if self.parent.is_some() {
+                &self.id
+            } else {
+                &self.thread
+            },
+            &self.id,
+        );
+        if self.has("workspace") {
+            memory
+        } else {
+            memory.thread_only()
+        }
+    }
+}
+
+pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> Result<()> {
+    let changed = db.execute("UPDATE runs SET status=?,ended=?,error=?,wait_for=NULL,wake_at=NULL WHERE id=? AND status IN ('running','waiting','paused','ready')", params![state, now(), error, run])?;
+    if changed == 0 {
+        return Ok(());
+    }
+    db.execute(
+        "UPDATE questions SET status='obsolete' WHERE run=? AND status='open'",
+        [run],
+    )?;
+    db.execute(
+        "UPDATE threads SET updated=? WHERE id=(SELECT thread FROM runs WHERE id=?)",
+        params![now(), run],
+    )?;
+    if let Some(e) = error {
+        event(db, run, "error", e, json!({}))?;
+    }
+    if let Some(parent) = find(
+        db,
+        "SELECT parent FROM runs WHERE id=? AND parent IS NOT NULL",
+        [run],
+    )? {
+        let summary = find(
+            db,
+            "SELECT text FROM events WHERE run=? AND kind='assistant' ORDER BY id DESC LIMIT 1",
+            [run],
+        )?;
+        let result = json!({"child":run,"status":state,"error":error,"summary":summary.map(|t|clip(&t,8192))});
+        event(db, &parent, "job", "Agent finished", result.clone())?;
+        notify(db, &parent, &format!("child:{run}"), "child", &result)?;
+    }
+    Ok(())
+}
+
+pub fn invalidate(db: &Connection, run: &str) -> Result<()> {
+    db.execute("UPDATE runs SET revision=revision+1 WHERE id=?", [run])?;
+    db.execute(
+        "UPDATE questions SET status='obsolete' WHERE run=? AND status='open'",
+        [run],
+    )?;
+    db.execute("DELETE FROM grants WHERE run=?", [run])?;
+    db.execute("DELETE FROM interface_waits WHERE run=?", [run])?;
+    Ok(())
+}
+
+pub fn ask(db: &Connection, r: &Run, items: &Value, approval: Option<&Value>) -> Result<String> {
+    r.check(db)?;
+    let questions = items.as_array().context("Supply a questions array")?;
+    ensure!(
+        (1..=12).contains(&questions.len()) && items.to_string().len() <= 32768,
+        "Invalid question count or size"
+    );
+    let mut ids = std::collections::HashSet::new();
+    for q in questions {
+        ensure!(ids.insert(required(q, "id")?), "Duplicate question id");
+        required(q, "title")?;
+        if let Some(options) = q.get("options") {
+            ensure!(
+                options
+                    .as_array()
+                    .is_some_and(|o| o.len() <= 16 && o.iter().all(|x| !s(x).is_empty())),
+                "Invalid question options"
+            );
+        }
+    }
+    let id = uuid();
+    db.execute(
+        "INSERT INTO questions(id,run,revision,items,status,approval) VALUES(?,?,?,?,'open',?)",
+        params![
+            id,
+            r.id,
+            r.revision,
+            items.to_string(),
+            approval.map(Value::to_string)
+        ],
+    )?;
+    event(
+        db,
+        &r.id,
+        "ask",
+        s(&items[0]["title"]),
+        json!({"question":id}),
+    )?;
+    Ok(id)
+}
+
+pub fn answer(db: &Connection, a: &Value) -> Result<()> {
+    let id = required(a, "question")?;
+    let q = one(
+        db,
+        "SELECT json_object('run',q.run,'items',json(items),'approval',json(approval),'revision',q.revision)
+        FROM questions q JOIN runs r ON r.id=q.run WHERE q.id=? AND r.status IN ('running','ready','waiting','paused')
+        AND q.status='open' AND r.revision=q.revision",
+        [id],
+    )
+    .context("No longer needed")?;
+    let run = s(&q["run"]);
+    let r = Run::get(db, run)?;
+    ensure!(
+        !r.scheduled || helix_calendar::current(db, &r.root_run, now())?,
+        "No longer needed"
+    );
+    let answers = a["answers"].as_object().context("Answers required")?;
+    let items = q["items"].as_array().context("Missing question")?;
+    ensure!(
+        answers.len() == items.len()
+            && items.iter().all(|item| answers
+                .get(s(&item["id"]))
+                .is_some_and(|v| !s(v).trim().is_empty()))
+            && a["answers"].to_string().len() <= 65536,
+        "Please answer every question"
+    );
+    db.execute(
+        "UPDATE questions SET status='answered',answers=? WHERE id=?",
+        params![a["answers"].to_string(), id],
+    )?;
+    let approval = &q["approval"];
+    // Prompt text came from the model. Never replay it with a user role.
+    let mut info = json!({"question":id,"answers":answers});
+    if approval.is_null() {
+        // A clarification can change content. Invalidate pending irreversible decisions.
+        db.execute(
+            "UPDATE questions SET status='obsolete' WHERE run=? AND status='open' AND
+            (json_extract(approval,'$.target') LIKE 'gmail:%' OR json_extract(approval,'$.target') LIKE 'schedule:%')",
+            [run],
+        )?;
+        db.execute("DELETE FROM grants WHERE run=? AND (target LIKE 'gmail:%' OR target LIKE 'schedule:%')", [run])?;
+    } else {
+        let approved = a["answers"]["decision"] == "Approve";
+        if approved {
+            db.execute(
+                "INSERT OR REPLACE INTO grants VALUES(?,?,?,?)",
+                params![run, r.revision, required(approval, "target")?, id],
+            )?;
+        }
+        info["approved"] = json!(approved);
+    }
+    event(
+        db,
+        run,
+        "answer",
+        &items
+            .iter()
+            .map(|i| s(&a["answers"][s(&i["id"])]))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        info.clone(),
+    )?;
+    notify(
+        db,
+        run,
+        &format!("question:{id}"),
+        if approval.is_null() {
+            "answer"
+        } else {
+            "approval"
+        },
+        &info,
+    )?;
+    Ok(())
+}

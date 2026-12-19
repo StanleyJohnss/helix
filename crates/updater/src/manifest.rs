@@ -1,0 +1,224 @@
+//! A signed description binds each archive to its channel, platform and exact bytes.
+use crate::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ring::digest;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use zeroize::Zeroizing;
+
+pub(crate) const LIMIT: u64 = 320 * 1024 * 1024;
+pub(crate) const MANIFEST_LIMIT: u64 = 16384;
+
+pub(crate) fn file(path: &Path, max: u64) -> Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = f.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= max,
+        "Unexpected file type or size."
+    );
+    Ok(f)
+}
+
+pub(crate) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file(path, max)?.take(max + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= max, "File grew during verification.");
+    Ok(bytes)
+}
+
+pub(crate) fn bounded_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(path.parent().context("Missing parent directory.")?)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(crate) fn private(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    ensure!(
+        meta.is_dir() && meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::geteuid() },
+        "The Helix signing or update folder must belong to this user with mode 0700."
+    );
+    Ok(())
+}
+
+fn key(dir: &Path, init: bool) -> Result<SigningKey> {
+    if init {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    private(dir)?;
+    let canonical = dir.canonicalize()?;
+    let dir = canonical.as_path();
+    let path = dir.join("channel.key");
+    if init && !path.try_exists()? {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut())
+            .map_err(|_| anyhow::anyhow!("Cannot initialize the local update key."))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(seed.as_ref())?;
+        tmp.as_file().sync_all()?;
+        if let Err(e) = tmp.persist_noclobber(&path)
+            && e.error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e.error.into());
+        }
+    }
+    let mut credentials =
+        file(&path, 32).context("The local update signing key is unavailable.")?;
+    let meta = credentials.metadata()?;
+    ensure!(
+        meta.len() == 32
+            && meta.mode() & 0o077 == 0
+            && meta.nlink() == 1
+            && meta.uid() == unsafe { libc::geteuid() },
+        "The update key must be a user-owned private file with mode 0600."
+    );
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    credentials.read_exact(bytes.as_mut())?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
+
+pub fn public_key(dir: &Path) -> Result<String> {
+    Ok(STANDARD.encode(key(dir, true)?.verifying_key().as_bytes()))
+}
+
+pub(crate) fn parse_key(encoded: &str) -> Result<VerifyingKey> {
+    let bytes: [u8; 32] = STANDARD
+        .decode(encoded)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid public update key."))?;
+    Ok(VerifyingKey::from_bytes(&bytes)?)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Release {
+    pub schema: u8,
+    pub id: String,
+    pub arch: String,
+    pub build: u64,
+    pub version: String,
+    pub minimum: String,
+    pub file: String,
+    pub size: u64,
+    pub archive_sha256: String,
+    pub bundle_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Manifest {
+    pub release: Release,
+    signature: String,
+}
+
+impl Manifest {
+    pub fn sign(dir: &Path, info: &bundle::Info, release: Release) -> Result<Self> {
+        let signing = key(dir, false)?;
+        ensure!(
+            signing.verifying_key() == parse_key(&info.public_key)?,
+            "The app belongs to a different update channel."
+        );
+        let signature: Signature = signing.sign(&serde_json::to_vec(&release)?);
+        Ok(Self {
+            release,
+            signature: STANDARD.encode(signature.to_bytes()),
+        })
+    }
+    pub fn verify(data: &[u8], info: &bundle::Info) -> Result<Self> {
+        let manifest: Self = serde_json::from_slice(data).context("Invalid update manifest.")?;
+        let r = &manifest.release;
+        let signature = Signature::from_slice(&STANDARD.decode(&manifest.signature)?)?;
+        parse_key(&info.public_key)?
+            .verify_strict(&serde_json::to_vec(r)?, &signature)
+            .context("This update failed signature verification.")?;
+        ensure!(
+            r.schema == 1 && r.id == info.id && r.arch == std::env::consts::ARCH,
+            "Update is for another application or architecture."
+        );
+        ensure!(
+            r.file == filename(r.build)
+                && (1..=LIMIT).contains(&r.size)
+                && r.archive_sha256.len() == 64
+                && r.bundle_sha256.len() == 64,
+            "Invalid update file metadata."
+        );
+        Ok(manifest)
+    }
+}
+
+pub(crate) fn filename(build: u64) -> String {
+    format!("Helix-{build}-{}.zip", std::env::consts::ARCH)
+}
+
+pub(crate) fn hash(reader: impl Read) -> Result<String> {
+    let mut context = digest::Context::new(&digest::SHA256);
+    hash_input(&mut context, reader)?;
+    Ok(finish(context))
+}
+
+pub(crate) fn hash_input(ctx: &mut digest::Context, reader: impl Read) -> Result<()> {
+    let mut chunk = [0u8; 64 * 1024];
+    let mut input = reader.take(LIMIT + 1);
+    loop {
+        let n = input.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&chunk[..n]);
+    }
+    ensure!(input.limit() > 0, "File grew beyond the update size limit.");
+    Ok(())
+}
+
+pub(crate) fn finish(ctx: digest::Context) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in ctx.finish().as_ref() {
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_modified_or_foreign_release_never_verifies() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let private = tmp.path().join("signing");
+        let mut info = bundle::Info::sample(public_key(&private)?, 1);
+        let release = Release {
+            schema: 1,
+            id: info.id.clone(),
+            arch: std::env::consts::ARCH.into(),
+            build: 2,
+            version: "1".into(),
+            minimum: "14.4".into(),
+            file: filename(2),
+            size: 1,
+            archive_sha256: "0".repeat(64),
+            bundle_sha256: "1".repeat(64),
+        };
+        let mut m = Manifest::sign(&private, &info, release)?;
+        let bytes = serde_json::to_vec(&m)?;
+        Manifest::verify(&bytes, &info)?;
+        m.release.build = 3;
+        m.release.file = filename(3);
+        assert!(Manifest::verify(&serde_json::to_vec(&m)?, &info).is_err());
+        info.public_key = public_key(&tmp.path().join("other"))?;
+        assert!(Manifest::verify(&bytes, &info).is_err());
+        Ok(())
+    }
+}

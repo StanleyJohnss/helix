@@ -1,0 +1,306 @@
+import AppKit
+import WebKit
+@MainActor
+private final class PickerProbe: NSObject, WKUIDelegate {
+    var requested = false
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        requested = frame.isMainFrame
+        completionHandler(nil)
+    }
+}
+
+@main
+struct BrowserChecks {
+    static func require(_ condition: Bool, _ message: String) throws {
+        if !condition { throw HelixBrowserError(message) }
+    }
+
+    static func checkSelection() throws {
+        let focus = HelixMacFocus(bundle: "fixture", pid: 123, window: "A", focused: "name")
+        let other = HelixMacFocus(bundle: "fixture", pid: 123, window: "B", focused: "name")
+        let field = HelixMacSelection(focus: focus, element: "name", signature: ["first"], created: 1)
+        var form = ["name": "", "city": "Harbor"]
+        if field.permits("type", in: focus, window: "A", signature: ["first"], now: 2) {
+            form[field.element] = "Ada"
+        }
+        if field.permits("type", in: other, window: "A", signature: ["first"], now: 3) {
+            form[field.element] = "wrong"
+        }
+        try require(form == ["name": "Ada", "city": "Harbor"] &&
+                    !field.permits("type", in: focus, window: "A", signature: ["stale"], now: 4),
+                    "AX selection outlived the original field or window")
+        print("Verified locally — simulated AX form and focus change")
+    }
+
+    @MainActor
+    static func checkHostIdentity() async throws {
+        let listener = try HelixTabWire.socket()
+        let sender = try HelixTabWire.socket()
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        defer { Darwin.close(listener); Darwin.close(sender); unlink(path) }
+        try require(try HelixTabWire.address(path, {bind(listener, $0, $1)}) == 0 && listen(listener, 1) == 0,
+                    "Cannot bind the test socket")
+        try require(try HelixTabWire.address(path, {connect(sender, $0, $1)}) == 0, "Cannot connect the test socket")
+        let peer = accept(listener, nil, nil)
+        guard peer >= 0, let own = Bundle.main.executableURL else { throw HelixBrowserError("Cannot verify peer") }
+        try HelixTabWire.verify(peer, peer: own)
+        try HelixTabWire.verify(sender, peer: own)
+        do {
+            try HelixTabWire.verify(peer, peer: URL(fileURLWithPath: "/usr/bin/true"))
+            throw HelixBrowserError("Unexpected code identity was accepted")
+        } catch HelixTabWire.Failure.identity {}
+        print("Verified locally — peer credentials and both code identities")
+        let personal = HelixPersonalTab()
+        try personal.attachFixture(peer)
+        defer { personal.disconnect() }
+        let site = "https://example.invalid"
+        let lease = UUID().uuidString
+        let wire = FileHandle(fileDescriptor: sender, closeOnDealloc: false)
+        let hello = try HelixTabWire.frame(["kind": "attach", "tab": "17", "origin": site,
+            "extension": HelixTabWire.extensionID, "lease": lease])
+        // Native messaging is a byte stream. Split one header across reads.
+        try wire.write(contentsOf: hello.prefix(2))
+        try await Task.sleep(for: .milliseconds(10))
+        try wire.write(contentsOf: hello.dropFirst(2))
+        for _ in 0..<50 {
+            if personal.site == site { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let status = try await personal.run("status", request: ["origin": site])
+        let target = ["origin": site, "tab": "17:" + lease]
+        try require(status["tab"] as? String == target["tab"], "Unexpected tab binding")
+        let request = Task { try await personal.run("read", request: target) }
+        let incoming = try await Task.detached {
+            let header = try wire.read(upToCount: 4) ?? Data()
+            let body = try wire.read(upToCount: HelixTabWire.decodeLength(header)) ?? Data()
+            let message = try JSONSerialization.jsonObject(with: body) as! [String: Any]
+            return message["id"] as! String
+        }.value
+        let response: [String: Any] = ["kind": "result", "tab": "17", "lease": lease, "origin": site,
+                                       "id": incoming, "result": ["ok": true, "text": "Selected"]]
+        try wire.write(contentsOf: HelixTabWire.frame(response))
+        try require(try await request.value["text"] as? String == "Selected", "No response for selected tab")
+        try wire.write(contentsOf: HelixTabWire.frame(response))
+        for _ in 0..<50 {
+            if personal.site == nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(personal.site == nil, "Stale result did not revoke the connection")
+        print("Verified locally — framed tab attachment, reply binding and stale message rejection")
+    }
+
+    @MainActor
+    static func exercise(_ mode: String, profile: UUID) async throws {
+        if mode == "cleanup" {
+            // Initialize the WebKit run loop before calling the class-level remove API.
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
+            let web = WKWebView(frame: .zero, configuration: config)
+            defer { withExtendedLifetime(web) {} }
+            try await WKWebsiteDataStore.remove(forIdentifier: profile)
+            print("Fixture browser store removed")
+            return
+        }
+        let script = try String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)
+        let root = CommandLine.arguments[3]
+        let store = WKWebsiteDataStore(forIdentifier: profile)
+        let tab = HelixWebTab(store: store, owner: "fixture", script: script)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 540), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.contentView = tab.web
+        tab.load(URL(string: root + "/" + mode)!)
+        for _ in 0..<240 {
+            try await Task.sleep(for: .milliseconds(50))
+            if !tab.loading && tab.web.url != nil { break }
+        }
+        try require(!tab.loading && tab.failure == nil && tab.origin == root, "Fixture did not load")
+        func action(_ name: String, extra: [String: Any] = [:]) async throws -> [String: Any] {
+            let request = ["action": name, "origin": root] as [String: Any]
+            return try await tab.interact(request.merging(extra) { a, _ in a }, lease: "fixture") { true }
+        }
+        func handle(_ title: String) async throws -> String {
+            let data = try await action("read")
+            guard let elements = data["elements"] as? [[String: Any]],
+                  let id = elements.first(where: { $0["label"] as? String == title })?["id"] as? String
+                else { throw HelixBrowserError("No control for \(title)") }
+            return id
+        }
+        let initial = try await action("read")
+        let text = initial["text"] as? String ?? ""
+        if mode == "restart" {
+            try require(text.contains("Fixture signed in"), "The isolated test login was not restored")
+            print("Verified live — local WK profile survived process restart")
+            return
+        }
+        try require(!String(describing: initial).contains("sensitive-fixture"), "A protected value escaped")
+        let denied = try await action("snapshot")
+        try require(denied["ok"] as? Bool == false, "Snapshot included a protected field")
+        let external = try await handle("Other site")
+        let stopped = try await action("click", extra: ["element": external])
+        try require(stopped["ok"] as? Bool == false, "Direct navigation to an unapproved origin")
+        let name = try await handle("Name")
+        let changed = try await action("type", extra: ["element": name, "text": "Ada"])
+        try require(changed["matches"] as? Bool == true, "The selected field was not updated")
+        let replay = try await action("type", extra: ["element": name, "text": "wrong"])
+        try require(replay["ok"] as? Bool == false, "A stale control was accepted")
+        let submit = try await handle("Check")
+        _ = try await action("click", extra: ["element": submit])
+        let checked = try await action("read")
+        try require((checked["text"] as? String)?.contains("Correct field") == true, "The form did not confirm its values")
+        let shot = try await action("snapshot", extra: ["rect": ["x": 0, "y": 0, "width": 150, "height": 100]])
+        try require(shot["image_base64"] is String, "No image from the controlled area")
+        print("Verified live — WebKit form, stale control rejection, protected field, area snapshot")
+        let broker = HelixBrowserBroker(store: store, script: script)
+        let status = await broker.execute(["surface": "mac", "action": "status", "owner": "fixture"])
+        try require(status["ok"] as? Bool == true, "The Mac must be unlocked for this check")
+        if status["accessibility"] as? Bool == false {
+            let denied = await broker.execute(["surface": "mac", "action": "read", "owner": "fixture", "bundle": "org.helix.fixture.form.denied"])
+            try require((denied["error"] as? String)?.contains("Accessibility") == true, "Access denial not reported")
+            print("Verified live — macOS denied Accessibility, no permission request")
+        }
+        broker.handoff()
+        let paused = await broker.execute(["surface": "browser", "action": "tabs", "owner": "fixture"])
+        try require(paused["ok"] as? Bool == false, "Handoff still allowed control")
+        print("Verified locally — manual handoff blocks another action")
+        try await Task.sleep(for: .milliseconds(750))
+    }
+
+    @MainActor
+    static func windowSmoke(_ root: String, script: String) async throws {
+        let broker = HelixBrowserBroker(store: .nonPersistent(), script: script)
+        func run(_ action: String, _ extra: [String: Any] = [:], caller: String = "fixture") async -> [String: Any] {
+            var data: [String: Any] = ["surface": "browser", "owner": caller, "action": action]
+            data.merge(extra) { first, _ in first }
+            return await broker.execute(data)
+        }
+        let unapproved = await run("open", ["url": root + "/login", "origin": "https://unrelated.invalid"])
+        try require(unapproved["ok"] as? Bool == false && broker.tabs.isEmpty, "Mismatched approved origin was accepted")
+        let first = await run("open", ["url": root + "/login", "origin": root])
+        try require(first["ok"] as? Bool == true, "The browser did not open the first tab")
+        let target = ["origin": root, "tab": first["tab"] as! String]
+        let visible = await run("read", target)
+        try require(visible["ok"] as? Bool == true, "The visible tab did not load")
+        guard let controls = visible["elements"] as? [[String: Any]],
+              let popup = controls.first(where: { $0["label"] as? String == "Popup" })?["id"] as? String
+            else { throw HelixBrowserError("Fixture popup control missing") }
+        let second = await run("click", target.merging(["element": popup]) { first, _ in first })
+        for _ in 0..<100 {
+            if broker.tabs.count == 2 && broker.current?.address.hasSuffix("/dialog") == true { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try require(second["ok"] as? Bool == true && broker.tabs.count == 2 &&
+                    broker.current?.address.hasSuffix("/dialog") == true, "The linked popup did not open in a new tab")
+        try require(await run("read", target)["ok"] as? Bool == false, "Cross-tab input accepted")
+        try require(await run("select", target, caller: "unrelated")["ok"] as? Bool == false, "Other task selected a tab")
+        try require(await run("select", target)["ok"] as? Bool == true, "Tab selection failed")
+        try await Task.sleep(for: .milliseconds(250))
+        try require(await run("read", target)["ok"] as? Bool == true, "Selection did not restore the page")
+        let probe = PickerProbe()
+        let last = await run("read", target)
+        guard let tab = broker.current, let rows = last["elements"] as? [[String: Any]],
+              let control = rows.first(where: { $0["label"] as? String == "Attachment" })?["id"] as? String
+        else { throw HelixBrowserError("Fixture attachment control missing") }
+        tab.web.uiDelegate = probe
+        let result = await run("upload", target.merging(["element":control]) { original, _ in original })
+        for _ in 0..<50 {
+            if probe.requested { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try require(result["ok"] as? Bool == true && probe.requested, "WebKit did not request a user file picker")
+        tab.web.uiDelegate = tab
+        broker.handoff()
+        try require(await run("select", target)["ok"] as? Bool == false, "Manual takeover did not stop tab changes")
+        broker.resume()
+        await broker.clearProfile()
+        try require(broker.tabs.isEmpty && broker.current == nil, "Tabs remained after clearing website data")
+        print("Verified live — browser window, two tabs, caller isolation and manual control")
+    }
+
+    @MainActor
+    static func realMac() async throws {
+        guard AXIsProcessTrusted() else {
+            print("Blocked — Accessibility is unavailable. No prompt requested.")
+            exit(77)
+        }
+        let bundle = CommandLine.arguments[2]
+        let scratch = URL(fileURLWithPath: CommandLine.arguments[3])
+        let pid = pid_t(CommandLine.arguments[4])!
+        for _ in 0..<100 {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard bundle.hasPrefix("org.helix.fixture.form."), let fixture = NSRunningApplication(processIdentifier: pid),
+              fixture.bundleIdentifier == bundle,
+              fixture.bundleURL?.resolvingSymlinksInPath() == scratch.appendingPathComponent("Form.app").resolvingSymlinksInPath()
+        else { throw HelixBrowserError("Unexpected fixture identity") }
+        let broker = HelixBrowserBroker.shared
+        func run(_ action: String, _ extra: [String: Any] = [:]) async throws -> [String: Any] {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, !fixture.isTerminated
+                else { throw HelixBrowserError("Dedicated test window is not active") }
+            var request: [String: Any] = ["owner": "fixture", "surface": "mac", "bundle": bundle, "action": action]
+            request.merge(extra) { original, _ in original }
+            return await broker.execute(request)
+        }
+        func field(_ value: String) async throws -> String {
+            let read = try await run("read")
+            guard read["ok"] as? Bool == true, let rows = read["elements"] as? [[String: Any]],
+                  !String(describing: rows).contains("fixture-hidden-value"),
+                  rows.contains(where: { $0["role"] as? String == "protected" }),
+                  let name = rows.first(where: { $0["value"] as? String == value && $0["focused"] as? Bool == true }),
+                  let id = name["id"] as? String else {
+                throw HelixBrowserError((read["error"] as? String) ?? "Focused or protected field not matched")
+            }
+            return id
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        let capture = CommandLine.arguments.contains("--capture-fixture") && CGPreflightScreenCaptureAccess()
+        if capture {
+            let protected = try await run("snapshot")
+            try require(protected["ok"] as? Bool == false &&
+                (protected["error"] as? String)?.contains("protected") == true, "Protected window screenshot was not rejected")
+        }
+        let id = try await field("Original")
+        let changed = try await run("type", ["element": id, "text": "Ada"])
+        try require(changed["matches"] as? Bool == true, "Actual AX change not confirmed")
+        let stale = try await field("Ada")
+        try Data().write(to: scratch.appendingPathComponent("switch"))
+        try await Task.sleep(for: .milliseconds(400))
+        let wrong = try await run("type", ["element": stale, "text": "Wrong field"])
+        try require(wrong["ok"] as? Bool == false, "Focus change accepted a stale field")
+        if capture {
+            let screenshot = try await run("snapshot", ["rect": ["x": 12, "y": 24, "width": 200, "height": 60]])
+            try require(screenshot["image_base64"] is String && screenshot["width"] as? Int == 200 &&
+                        screenshot["height"] as? Int == 60,
+                        (screenshot["error"] as? String) ?? "Unexpected screenshot dimensions")
+            print("Verified live — ScreenCaptureKit protected form refusal and 200 × 60 crop of the isolated second window")
+        }
+        broker.handoff()
+        let paused = try await run("read")
+        try require(paused["requires_user"] as? Bool == true, "Control not paused")
+        try Data().write(to: scratch.appendingPathComponent("done"))
+    }
+
+    @MainActor
+    static func main() {
+        NSApplication.shared.setActivationPolicy(CommandLine.arguments[1] == "window" ? .accessory : .prohibited)
+        Task { @MainActor in
+            do {
+                let mode = CommandLine.arguments[1]
+                if mode == "window" {
+                    let script = try String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)
+                    try await windowSmoke(CommandLine.arguments[3], script: script)
+                    exit(0)
+                }
+                if mode == "mac" { try await realMac(); exit(0) }
+                if mode == "login" { try checkSelection(); try await checkHostIdentity() }
+                try await exercise(mode, profile: UUID(uuidString: CommandLine.arguments[2])!)
+                exit(0)
+            } catch {
+                print("Browser check failed — \(error)")
+                exit(1)
+            }
+        }
+        NSApplication.shared.run()
+    }
+}

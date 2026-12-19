@@ -1,0 +1,299 @@
+use crate::{
+    bundle::Info,
+    manifest::{MANIFEST_LIMIT, Manifest},
+    *,
+};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+use url::Url;
+
+struct Prepared {
+    dir: TempDir,
+    manifest: Manifest,
+}
+
+struct Cache {
+    checked: Option<Instant>,
+    fingerprint: Option<String>,
+    staged: Option<Prepared>,
+}
+
+enum Channel {
+    Local(PathBuf),
+    Secure(Url, reqwest::Client),
+}
+
+/// One updater per service. The background checker cannot trigger installation.
+pub struct Updater {
+    app: PathBuf,
+    info: Info,
+    root: PathBuf,
+    service: Channel,
+    cache: tokio::sync::Mutex<Cache>,
+    status: Arc<Mutex<Value>>,
+}
+
+impl Updater {
+    pub fn new(root: &Path) -> Result<Self> {
+        let app = bundle::current()?;
+        let info = Info::load(&app)?;
+        let root = root.canonicalize()?;
+        manifest::private(&root)?;
+        let service = if let Some(endpoint) = &info.feed {
+            let http = reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(180))
+                .build()?;
+            Channel::Secure(Url::parse(endpoint)?, http)
+        } else {
+            Channel::Local(
+                app.parent()
+                    .context("Application folder not found.")?
+                    .join("Updates"),
+            )
+        };
+        let status =
+            json!({"state":"idle","build":info.build,"version":info.version,"progress":0.0});
+        Ok(Self {
+            app,
+            info,
+            root,
+            service,
+            cache: tokio::sync::Mutex::new(Cache {
+                checked: None,
+                fingerprint: None,
+                staged: None,
+            }),
+            status: Arc::new(Mutex::new(status)),
+        })
+    }
+
+    pub fn status(&self) -> Value {
+        self.status.lock().clone()
+    }
+
+    pub async fn poll(&self) -> Result<Value> {
+        self.check(false).await
+    }
+
+    pub async fn refresh(&self) -> Result<Value> {
+        self.check(true).await
+    }
+
+    fn state(&self, name: &str) -> Value {
+        json!({"state":name,"build":self.info.build,"version":self.info.version,"progress":0.0,
+            "source":match &self.service{Channel::Local(_)=>"local",Channel::Secure(_,_)=>"https"}})
+    }
+
+    fn failure(&self, err: &anyhow::Error) {
+        let mut status = self.state("error");
+        status["error"] = json!(err.to_string());
+        *self.status.lock() = status;
+    }
+
+    async fn check(&self, force: bool) -> Result<Value> {
+        let mut cache = self.cache.lock().await;
+        if self.status.lock()["state"] == "restarting" {
+            return Ok(self.status());
+        }
+        if !force && let Some(last) = cache.checked {
+            let after = match self.service {
+                Channel::Secure(_, _) => Duration::from_secs(3600),
+                _ => Duration::from_secs(3),
+            };
+            if last.elapsed() < after {
+                return Ok(self.status());
+            }
+        }
+        cache.checked = Some(Instant::now());
+        let result = self.check_channel(&mut cache, force).await;
+        if let Err(e) = &result {
+            cache.staged = None;
+            cache.fingerprint = None;
+            self.failure(e);
+        }
+        result.map(|_| self.status())
+    }
+
+    async fn check_channel(&self, cache: &mut Cache, force: bool) -> Result<()> {
+        let started = Instant::now();
+        let manifest = match &self.service {
+            Channel::Local(dir) => {
+                let path = dir.join("latest.json");
+                if !path.try_exists().context("Update folder unavailable.")? {
+                    cache.staged = None;
+                    cache.fingerprint = None;
+                    *self.status.lock() = self.state("current");
+                    return Ok(());
+                }
+                manifest::read(&path, MANIFEST_LIMIT)
+                    .context("Could not open the local update manifest.")?
+            }
+            Channel::Secure(url, http) => {
+                *self.status.lock() = self.state("checking");
+                let mut response = http
+                    .get(url.clone())
+                    .send()
+                    .await
+                    .context("Unable to check for updates.")?;
+                ensure!(
+                    response.status().is_success(),
+                    "The update feed could not be loaded."
+                );
+                let mut data = Vec::new();
+                while let Some(chunk) =
+                    response.chunk().await.context("Update feed interrupted.")?
+                {
+                    ensure!(
+                        data.len() + chunk.len() <= MANIFEST_LIMIT as usize,
+                        "Invalid update feed size."
+                    );
+                    data.extend_from_slice(&chunk);
+                }
+                data
+            }
+        };
+        let fingerprint = manifest::hash(&manifest[..])?;
+        if !force
+            && cache.fingerprint.as_ref() == Some(&fingerprint)
+            && matches!(self.service, Channel::Local(_))
+        {
+            return Ok(());
+        }
+        *self.status.lock() = self.state("checking");
+        let signed = Manifest::verify(&manifest, &self.info)?;
+        cache.fingerprint = Some(fingerprint);
+        let release = &signed.release;
+        if release.build <= self.info.build {
+            cache.staged = None;
+            *self.status.lock() = self.state("current");
+            return Ok(());
+        }
+        let marker = install::failure_marker(&self.root, release.build);
+        if marker.try_exists()? && !force {
+            bail!(
+                "The previous update did not start. Helix restored your app. Check again to retry."
+            )
+        }
+        let mut state = self.state("preparing");
+        state["available"] = json!(release.build);
+        state["version"] = json!(release.version);
+        *self.status.lock() = state.clone();
+        if cache.staged.as_ref().is_none_or(|s| {
+            s.manifest.release != *release || !s.dir.path().join("Helix.app").exists()
+        }) {
+            let dir=tempfile::Builder::new().prefix(".helix-update-").tempdir_in(self.app.parent().unwrap())
+                .context("Helix needs a writable app folder. Move it to your Applications folder and reopen it.")?;
+            std::fs::set_permissions(
+                dir.path(),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )?;
+            let mut file = tempfile::tempfile_in(dir.path())?;
+            match &self.service {
+                Channel::Local(source) => {
+                    let path = source.join(&release.file);
+                    let length = release.size;
+                    let status = self.status.clone();
+                    file = tokio::task::spawn_blocking(move || -> Result<File> {
+                        let mut input = manifest::file(&path, length)
+                            .context("The local update archive is missing or incomplete.")?;
+                        let mut buffer = vec![0; 256 * 1024];
+                        let mut n = 0;
+                        loop {
+                            let used = input.read(&mut buffer)?;
+                            if used == 0 {
+                                break;
+                            }
+                            n += used as u64;
+                            ensure!(n <= length, "Update larger than expected.");
+                            file.write_all(&buffer[..used])?;
+                            status.lock()["progress"] = json!(0.60 * n as f64 / length as f64);
+                        }
+                        Ok(file)
+                    })
+                    .await??;
+                }
+                Channel::Secure(url, http) => {
+                    let mut response = http
+                        .get(url.join(&release.file)?)
+                        .send()
+                        .await
+                        .context("Could not download this update.")?;
+                    ensure!(
+                        response.status().is_success()
+                            && response.content_length().is_none_or(|n| n == release.size),
+                        "Unexpected update response."
+                    );
+                    let mut n = 0;
+                    let mut remote = tokio::fs::File::from_std(file);
+                    while let Some(bytes) = response
+                        .chunk()
+                        .await
+                        .context("The update download was interrupted.")?
+                    {
+                        use tokio::io::AsyncWriteExt;
+                        n += bytes.len() as u64;
+                        ensure!(n <= release.size, "Update larger than expected.");
+                        remote.write_all(&bytes).await?;
+                        self.status.lock()["progress"] =
+                            json!(0.60 * n as f64 / release.size as f64);
+                    }
+                    file = remote.into_std().await;
+                }
+            }
+            let (app, info, status) = (self.app.clone(), self.info.clone(), self.status.clone());
+            cache.staged = Some(
+                tokio::task::spawn_blocking(move || -> Result<Prepared> {
+                    let next = bundle::unpack(file, dir.path(), &signed.release)?;
+                    status.lock()["progress"] = json!(0.85);
+                    bundle::verify(&app, &info, &next, &signed.release)?;
+                    manifest::bounded_write(&dir.path().join("latest.json"), &manifest)?;
+                    Ok(Prepared {
+                        dir,
+                        manifest: signed,
+                    })
+                })
+                .await??,
+            );
+        }
+        state["progress"] = json!(1.0);
+        state["elapsed_ms"] = json!(started.elapsed().as_millis());
+        state["state"] = json!("ready");
+        *self.status.lock() = state;
+        Ok(())
+    }
+
+    pub async fn install(&self) -> Result<Value> {
+        let mut cache = self.cache.lock().await;
+        let mut state = self.status();
+        ensure!(state["state"] == "ready", "No verified update is ready.");
+        let staged = cache
+            .staged
+            .take()
+            .context("The verified update is no longer available.")?;
+        let (app, root) = (self.app.clone(), self.root.clone());
+        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+            install::handoff(&app, &root, staged.dir.path())?;
+            let _ = staged.dir.keep();
+            Ok(())
+        })
+        .await?;
+        if let Err(e) = result {
+            cache.fingerprint = None;
+            self.failure(&e);
+            return Err(e);
+        }
+        state["state"] = json!("restarting");
+        *self.status.lock() = state.clone();
+        Ok(state)
+    }
+}

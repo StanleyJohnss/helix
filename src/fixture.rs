@@ -1,0 +1,259 @@
+//! Compiled only for tests. Responses enter exactly the same coordinator as server SSE.
+use crate::*;
+use tokio::sync::mpsc;
+
+pub fn profiles() -> Value {
+    let account = json!({"id":"fixture","label":"Local test account","connected":true,"plan_enabled":true,"usage_limited":false});
+    json!({"provider":{"account":"fixture","label":"Local test account","connected":true,"plan_enabled":true,
+        "fixture_usage":[{"period":"fiveHours","remaining":73,"reset":"4:52 PM"},{"period":"weekly","remaining":84,"reset":"Dec 22, 8:00 AM"}],
+        "usage_limited":false,"accounts":[account],"model":"gpt-6.3-astra","models":[{"slug":"gpt-6.3-astra","display_name":"Astra fixture"}],
+        "capabilities":{"chat":"Not tested","web_search":"Not tested","persistent":"Not tested"}},
+        "gmail":{"configured":true,"connected":true,"account":"test@example.invalid","access":"modify"}})
+}
+
+pub fn mail(_app: &Service, account: &str, id: &str, request: &Value) -> Result<Value> {
+    ensure!(
+        account == "test@example.invalid",
+        "Test mailbox unavailable"
+    );
+    match s(&request["action"]) {
+        "search" => Ok(
+            json!({"messages":[{"id":"message-1","subject":"Morning count","snippet":"17 new items"}]}),
+        ),
+        "send" => bail!("Fixture lost the reply after accepting {id}"),
+        "reconcile" => Ok(json!({"state":"sent","retry_allowed":false})),
+        _ => bail!("Unsupported fixture action"),
+    }
+}
+
+fn call(tool: &str, args: Value) -> Value {
+    json!({"type":"function_call","namespace":"helix","call_id":uuid(),"name":tool,"arguments":args.to_string()})
+}
+
+fn message(text: &str, phase: &str) -> Value {
+    json!({"type":"message","role":"assistant","phase":phase,"content":[{"type":"output_text","text":text,"annotations":[]}]})
+}
+
+fn objects() -> Vec<Value> {
+    let help = artifact::help();
+    ["chart", "diagram", "simulation", "mockup"]
+        .iter()
+        .zip(["Distance by day", "Source map", "Growth over time", "Trip preview"])
+        .map(|(kind, title)| call("artifact", json!({"type":kind,"title":title,"description":format!("Interactive {kind} with sample data."),"data":help[*kind]})))
+        .collect()
+}
+
+pub async fn response(
+    app: &App,
+    r: &Run,
+    sender: mpsc::Sender<Value>,
+    public: bool,
+    request: &Value,
+) -> Result<Value> {
+    let prompt = find(
+        &app.db.lock(),
+        "SELECT text FROM events WHERE run=? AND kind='user' ORDER BY id LIMIT 1",
+        [&r.id],
+    )?
+    .unwrap_or_default();
+    let mut output = vec![];
+    if public {
+        let topic = required(&request["input"][0], "content")?;
+        ensure!(
+            request["input"] == json!([{"role":"user","content":topic}]),
+            "Unexpected private context in web search"
+        );
+        let mut source = message(
+            "The public fixture uses a separate query. Example source",
+            "commentary",
+        );
+        source["content"][0]["annotations"] = json!([{"type":"url_citation","url":"https://example.org/","title":"Example source","start_index":42,"end_index":56}]);
+        if prompt == "Web history" {
+            let links = [
+                (
+                    "https://doc.rust-lang.org/book/",
+                    "The Rust Programming Language",
+                ),
+                ("https://doc.rust-lang.org/cargo/", "The Cargo Book"),
+                ("https://doc.rust-lang.org/std/", "Standard Library"),
+                ("https://docs.rs/tokio/", "Tokio runtime"),
+                ("https://docs.rs/rusqlite/", "SQLite in Rust"),
+                (
+                    "https://developer.apple.com/documentation/appkit",
+                    "AppKit reference",
+                ),
+                (
+                    "https://developer.apple.com/documentation/swiftui",
+                    "SwiftUI overview",
+                ),
+                (
+                    "https://developer.apple.com/documentation/webkit",
+                    "WebKit documentation",
+                ),
+                (
+                    "https://developer.apple.com/documentation/security",
+                    "Keychain Services",
+                ),
+                ("https://doc.rust-lang.org/rustc/", "The rustc book"),
+                ("https://docs.rs/serde/", "Serde guide"),
+                ("https://tokio.rs/tokio/tutorial/spawning", "Spawning tasks"),
+                (
+                    "https://developer.apple.com/documentation/xcode",
+                    "Build settings",
+                ),
+                (
+                    "https://developer.apple.com/documentation/servicemanagement",
+                    "Login items",
+                ),
+            ]
+            .map(|(url, title)| json!({"url":url,"title":title,"type":"url"}));
+            output.push(json!({"type":"web_search_call","status":"completed","action":{"type":"search","query":format!("{topic} native desktop frameworks, build tools and project dependencies"),"sources":links}}));
+            output.push(json!({"type":"web_search_call","status":"completed","action":{"type":"search","query":"AppKit, SwiftUI and WebKit integration on macOS","sources":&links[5..8]}}));
+            source = message(
+                "The sample references include AppKit, SwiftUI and WebKit.",
+                "commentary",
+            );
+            source["content"][0]["annotations"] = json!([{"type":"url_citation","url":links[5]["url"],"title":links[5]["title"],"start_index":30,"end_index":36}]);
+        } else {
+            output.push(json!({"type":"web_search_call","status":"completed","action":{"type":"search","query":topic,"sources":[{"type":"url","url":"https://example.org/"}]}}));
+        }
+        output.push(source);
+    } else if prompt == "Web history" && r.turns == 0 {
+        output.push(message(
+            "I’ll check the local toolchain and collect the relevant references.",
+            "commentary",
+        ));
+        for command in [
+            "uname -m",
+            "sw_vers -productVersion",
+            "printf 'Rust service and native macOS interface'",
+        ] {
+            output.push(call("workspace", json!({"op":"bash","command":command})));
+        }
+        output.push(call("research", json!({})));
+    } else if prompt == "Web history" {
+        output.push(message("The sample references cover the Rust service and the [AppKit interface](https://developer.apple.com/documentation/appkit).", "final_answer"));
+    } else if prompt == "Command history" && r.has("workspace") {
+        let commands: &[&str] = match r.turns {
+            0 => {
+                output.push(message("I’ll collect the timings from the last five runs and check the sample before calculating the median.", "commentary"));
+                &[
+                    "printf '%s\\n' 'trial,elapsed_ms' '1,638' '2,662' '3,644' '4,691' '5,659' | tee timings.csv",
+                    "awk -F, 'NR > 1 {print $2}' timings.csv | sort -n > elapsed.txt",
+                    "test \"$(wc -l < elapsed.txt)\" -eq 5",
+                    "awk 'NR == 3 {print $1 \" ms\"}' elapsed.txt",
+                    "awk 'NR == 1 {print \"Fastest: \" $1 \" ms\"} END {print \"Slowest: \" $1 \" ms\"}' elapsed.txt",
+                ]
+            }
+            1 => {
+                output.push(message("All five runs finished in less than a second. I’ll check the source rows against the sorted file.", "commentary"));
+                &[
+                    "cat timings.csv",
+                    "rg '659' timings.csv",
+                    "rg '659' elapsed.txt",
+                    "wc -l timings.csv",
+                    "sort -nc elapsed.txt",
+                ]
+            }
+            _ => {
+                output.push(message("The median in this sample is **659 ms**. The five measurements range from 638 to 691 ms.", "final_answer"));
+                &[]
+            }
+        };
+        for command in commands {
+            output.push(call("workspace", json!({"op":"bash","command":command})));
+        }
+    } else if let Some(script) = prompt.strip_prefix("fixture:") {
+        let sequence: Value = serde_json::from_str(script)?;
+        for item in sequence[r.turns as usize].as_array().into_iter().flatten() {
+            if let Some(text) = item.as_str() {
+                output.push(message(text, "final_answer"));
+            } else {
+                output.push(call(required(item, "name")?, item["args"].clone()));
+            }
+        }
+        if output.is_empty() {
+            output.push(message("Fixture complete.", "final_answer"));
+        }
+    } else if r.turns == 0 && matches!(prompt.as_str(), "Load test" | "Cancel test") {
+        let command = if prompt == "Load test" {
+            "sleep 0.4; /usr/bin/awk 'BEGIN { for(i=1;i<=5000;i++) print \"Archived diagnostic line\",i }'"
+        } else {
+            "sleep 60"
+        };
+        output.push(call(
+            "workspace",
+            json!({"op":"bash","command":command,"background":true}),
+        ));
+        output.push(call("wait", json!({"for":"job"})));
+    } else if r.turns == 0 && prompt == "Morning briefing" {
+        output.push(message(
+            "I’ll check the independent sources while you choose a period.",
+            "commentary",
+        ));
+        output.push(call("ask", json!({"questions":[{"id":"range","title":"Which period should I compare?","options":["Last 7 days","Last 30 days"]},{"id":"focus","title":"Anything to highlight?"}]})));
+        if r.has("workspace") {
+            output.push(call("workspace", json!({"op":"bash","command":"printf 'Source 1: 17\\nSource 2: 11\\n' > observations.txt; cat observations.txt"})));
+        }
+        if r.has("gmail") {
+            output.push(call(
+                "gmail",
+                json!({"action":"search","q":"subject:Morning"}),
+            ));
+        }
+        if r.has("search") {
+            output.push(call("research", json!({})));
+        }
+        output.extend(objects());
+        output.push(call("wait", json!({"for":"answer"})));
+    } else if prompt == "Morning briefing"
+        && find(
+            &app.db.lock(),
+            "SELECT id FROM questions WHERE run=? AND status='open' LIMIT 1",
+            [&r.id],
+        )?
+        .is_some()
+    {
+        output.push(call("wait", json!({"for":"answer"})));
+    } else if r.turns == 0 && r.has("workspace") {
+        output.push(message(
+            "I’ll run a short check in this project.",
+            "commentary",
+        ));
+        output.push(call(
+            "workspace",
+            json!({"op":"bash","command":"printf 'Hello from Helix\\n'"}),
+        ));
+    } else {
+        let text = if prompt == "Morning briefing" {
+            let answer = find(&app.db.lock(), "SELECT text FROM events WHERE run=? AND kind='answer' AND json_extract(data,'$.answers.range') IS NOT NULL ORDER BY id DESC LIMIT 1", [&r.id])?.unwrap_or_default();
+            format!(
+                "**Morning briefing**\n\n{answer}\n\nThe two sample sources report 17 and 11 items, a difference of 6. No email was sent."
+            )
+        } else {
+            "The local check is complete.\n\n```bash\nprintf 'Hello from Helix\\n'\n```".to_owned()
+        };
+        output.push(message(&text, "final_answer"));
+    }
+    if r.mode == "persistent" && r.deadline.is_none() && !public {
+        output.push(json!({"type":"reasoning_deadline","deadline":(chrono::Utc::now()+chrono::Duration::hours(24)).to_rfc3339()}));
+    }
+    for (i, item) in output.iter().enumerate() {
+        sender
+            .send(json!({"type":"response.output_item.added","output_index":i,"item":item}))
+            .await?;
+        if let Some(text) = item["content"][0]["text"].as_str() {
+            for word in text.split_inclusive(' ') {
+                sender
+                    .send(
+                        json!({"type":"response.output_text.delta","output_index":i,"delta":word}),
+                    )
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+    }
+    Ok(
+        json!({"output":output,"usage":{"input_tokens":100,"output_tokens":22,"input_tokens_details":{"cached_tokens":40}}}),
+    )
+}

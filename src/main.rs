@@ -1,0 +1,255 @@
+//! Per-user Helix service. The UI never opens the database or account stores.
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use parking_lot::Mutex;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+#[path = "../macos/Artifacts/validate.rs"]
+mod artifact;
+mod broker;
+mod calendar;
+mod commands;
+#[cfg(any(feature = "fixture", test))]
+mod fixture;
+mod history;
+mod inference;
+mod ipc;
+#[path = "../macos/System/power.rs"]
+mod power;
+mod research;
+mod runtime;
+mod store;
+mod tools;
+mod updates;
+
+use store::*;
+type App = Arc<Service>;
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+fn uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v[key]
+        .as_str()
+        .filter(|x| !x.trim().is_empty())
+        .with_context(|| format!("Missing {key}"))
+}
+fn clip(text: &str, bytes: usize) -> String {
+    if text.len() <= bytes {
+        return text.to_owned();
+    }
+    format!("{}…", &text[..text.floor_char_boundary(bytes)])
+}
+fn digest(bytes: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+struct Service {
+    root: PathBuf,
+    db: Mutex<Connection>,
+    cursor: AtomicI64,
+    instance: i64,
+    updates: updates::Updates,
+    shutdown: CancellationToken,
+    provider: Option<helix_provider::Provider>,
+    gmail: Option<helix_gmail::Gmail>,
+    profiles: Mutex<Value>,
+    login: Mutex<HashMap<String, CancellationToken>>,
+    worker: helix_worker::Worker,
+    power: power::Power,
+    wake: Mutex<Value>,
+    broker: broker::Broker,
+    active: Mutex<HashMap<String, CancellationToken>>,
+    jobs: Mutex<HashMap<String, CancellationToken>>,
+    schedule: Notify,
+    dispatch: Notify,
+    models: Semaphore,
+    processes: Semaphore,
+    cpu: Semaphore,
+    power_lock: tokio::sync::Mutex<()>,
+    fixture: bool,
+}
+
+impl Service {
+    async fn open(root: PathBuf, fixture: bool) -> Result<App> {
+        let mut db = Connection::open(root.join("history.sqlite3"))?;
+        let startup = store::init(&mut db, &root)?;
+        let updates = updates::Updates::new(&root, &db, startup)?;
+        let shutdown = CancellationToken::new();
+        let (provider, gmail, power, profiles) = if !fixture {
+            let p = helix_provider::Provider::new(&root)?;
+            let g = helix_gmail::Gmail::new(&root)?;
+            let ps = p.status();
+            let gs = json!({"loading":true,"connected":false});
+            (
+                Some(p),
+                Some(g),
+                power::Power::new(shutdown.clone()),
+                json!({"provider":ps,"gmail":gs}),
+            )
+        } else {
+            #[cfg(any(feature = "fixture", test))]
+            {
+                (
+                    None,
+                    None,
+                    power::Power::fixture(shutdown.clone()),
+                    fixture::profiles(),
+                )
+            }
+            #[cfg(not(any(feature = "fixture", test)))]
+            bail!("This build does not contain a test provider")
+        };
+        let worker = helix_worker::Worker::with_private_root(&root)?;
+        let instance = chrono::Utc::now().timestamp_micros();
+        let app = Arc::new(Self {
+            root,
+            db: Mutex::new(db),
+            cursor: AtomicI64::new(instance),
+            instance,
+            updates,
+            shutdown,
+            provider,
+            gmail,
+            profiles: Mutex::new(profiles),
+            login: Mutex::default(),
+            worker,
+            power,
+            wake: Mutex::new(json!({"ok":false,"status":"unavailable"})),
+            broker: broker::Broker::default(),
+            active: Mutex::default(),
+            jobs: Mutex::default(),
+            schedule: Notify::new(),
+            dispatch: Notify::new(),
+            models: Semaphore::new(5),
+            processes: Semaphore::new(8),
+            cpu: Semaphore::new(3),
+            power_lock: tokio::sync::Mutex::default(),
+            fixture,
+        });
+        if !fixture {
+            // A Keychain prompt must not block startup or an update health handshake.
+            let service = app.clone();
+            tokio::spawn(async move {
+                if !service.updates.wait_for_window(&service.shutdown).await {
+                    return;
+                }
+                if let Some(gmail) = &service.gmail {
+                    let status = gmail
+                        .command("status", json!({}))
+                        .await
+                        .unwrap_or_else(|err| json!({"connected":false,"notice":err.to_string()}));
+                    let mut profiles = service.profiles.lock();
+                    if profiles["gmail"]["loading"] == true {
+                        profiles["gmail"] = status;
+                        service.changed();
+                        service.schedule.notify_one();
+                    }
+                }
+            });
+        }
+        Ok(app)
+    }
+    fn changed(&self) {
+        self.cursor.fetch_add(1, Ordering::Release);
+    }
+    fn transaction<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut db = self.db.lock();
+        let before = db.total_changes();
+        let tx = db.transaction()?;
+        let result = f(&tx)?;
+        if before != tx.total_changes() {
+            tx.execute(
+                "UPDATE event_edits SET cursor=? WHERE cursor=-1",
+                [self.cursor.load(Ordering::Relaxed) + 1],
+            )?;
+        }
+        tx.commit()?;
+        if before != db.total_changes() {
+            self.changed();
+        }
+        Ok(result)
+    }
+    fn cancel_tasks(&self, run: &str) {
+        if let Some(token) = self.active.lock().get(run) {
+            token.cancel();
+        }
+        self.broker.release(run);
+        let jobs = self.jobs.lock();
+        for (key, token) in jobs.iter() {
+            if key.starts_with(&format!("{run}:")) {
+                token.cancel();
+            }
+        }
+    }
+}
+
+#[tokio::main(worker_threads = 4)]
+async fn main() -> Result<()> {
+    // Service children must not inherit a controlling terminal or world-readable defaults.
+    unsafe {
+        libc::umask(0o077);
+        libc::setsid();
+    }
+    let (root, fixture) = ipc::storage()?;
+    let Some((listener, _lease)) = ipc::listen(&root)? else {
+        return Ok(());
+    };
+    let app = Service::open(root, fixture).await?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let calendar = tokio::spawn(calendar::run(app.clone()));
+    tokio::spawn(updates::monitor(app.clone()));
+    let runtime = tokio::spawn(runtime::dispatch(app.clone()));
+    let slots = Arc::new(Semaphore::new(64));
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => break,
+            _ = terminate.recv() => break,
+            _ = interrupt.recv() => break,
+            next = listener.accept() => {
+                let (stream, _) = next?;
+                if !ipc::authorized(&stream, app.fixture) {
+                    continue;
+                }
+                let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = ipc::serve(app, stream).await;
+                });
+            }
+        }
+    }
+    app.shutdown.cancel();
+    drop(listener);
+    let _ = tokio::time::timeout(Duration::from_secs(7), async {
+        let _ = tokio::join!(calendar, runtime);
+        while !app.active.lock().is_empty() || !app.jobs.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    Ok(())
+}
+#[cfg(test)]
+mod tests;

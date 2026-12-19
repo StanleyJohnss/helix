@@ -1,0 +1,49 @@
+#!/bin/bash
+# Build and sign a local bundle. This does not launch or register anything.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$PWD"
+export MACOSX_DEPLOYMENT_TARGET=14.4
+export HELIX_SIGN_IDENTITY="${HELIX_SIGN_IDENTITY:--}"
+arch=$(uname -m)
+target=${CARGO_TARGET_DIR:-"$root/target"}
+profile=debug
+update=false
+fixture=false
+cargo_args=(--locked -p helix -p helix-worker -p helix-desktop -p helix-updater --bins)
+for arg in "$@"; do
+    case "$arg" in
+        --release)
+            profile=release
+            cargo_args+=(--release)
+            ;;
+        --fixture)
+            fixture=true
+            cargo_args+=(--features "helix/fixture helix-desktop/fixture")
+            ;;
+        --update)
+            update=true
+            ;;
+        *)
+            echo 'Usage: scripts/build.sh [--release] [--fixture] [--update]' >&2
+            exit 2
+            ;;
+    esac
+done
+build_target="$target"
+if $fixture; then
+    # A fixture must never become a trusted client of the real wake helper.
+    export HELIX_SIGN_IDENTITY=-
+    build_target="$target/fixture"
+fi
+
+# Keep a standalone rg. Some Homebrew builds link PCRE2 from a path on the build host.
+tools="$target/helix-tools/$arch-$MACOSX_DEPLOYMENT_TARGET"
+if ! [[ -x "$tools/bin/rg" && -e "$tools/ripgrep-15.2.0.txt" ]]; then
+    cargo install --locked ripgrep --version 15.2.0 --root "$tools" --target-dir "$target/helix-tools/build"
+    licenses=("${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/ripgrep-15.2.0/LICENSE-MIT)
+    install -m 644 "${licenses[0]}" "$tools/ripgrep-15.2.0.txt"
+fi
+cargo build "${cargo_args[@]}" --target-dir "$build_target"
+
+exec /usr/bin/python3 -I -B desktop/package.py "$build_target/$profile" "$tools" "$fixture" "$update"

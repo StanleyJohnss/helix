@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Helix for one tab",
+  "description": "Click to share this tab with Helix. Click again to disconnect.",
+  "version": "1.0.0",
+  "minimum_chrome_version": "106",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuq+zCEizoGaUcxq1pUZDdLl1XoG1o80u5geGCP/aI0tCq/4BPwt9xRdqWE1MkfwZMB3mvg0Lgh7p1y707phsADZ3CkzU9Q2vjsUcBH8N7nV1YS8mhtc0sg1lwP4mIHFMbGjTrQJb3+FtiDPZVlNF/FAmlh2wy6wHyDg0WBdSp46K0JPHeWeDomSu6lsPYVTZjxWitJK5kyqefOMZB/n/4Oy/c6d+AhlPSzz1jPS6ci7dK+SknF9wyFwoh11AMyWueNcvy3+rvYyLFq/gUtOMQekCrZJmyn2wXSNHYTX1o5vwiykjIWLlQ3pipPCPhj0ImfZ1CZ+/pVsQqPnXDwdP7wIDAQAB",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "nativeMessaging"
+  ],
+  "action": {
+    "default_title": "Share this tab with Helix"
+  },
+  "background": {
+    "service_worker": "worker.js"
+  }
+}

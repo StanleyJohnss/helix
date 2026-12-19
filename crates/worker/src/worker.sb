@@ -1,0 +1,64 @@
+(version 1)
+(deny default file-link)
+
+; Use only the loader rules. system.sb would also grant IPC to system agents.
+(import "dyld-support.sb")
+(allow file-read* file-map-executable process-exec
+    (subpath "/bin")
+    (subpath "/usr/bin")
+    (subpath "/usr/lib")
+    (subpath "/System/Library")
+    (literal (param "PROGRAM")))
+(allow file-read*
+    (subpath "/usr/share")
+    (literal "/dev/urandom")
+    (literal "/dev/random")
+    (literal "/private/var/select/sh")
+    (literal "/private/etc/localtime")
+    (subpath "/private/var/db/timezone"))
+(allow file-read* file-write-data
+    (literal "/dev/null") (literal "/dev/zero") (subpath "/dev/fd"))
+(allow file-read-metadata
+    (literal "/tmp") (literal "/var") (literal "/etc")
+    (path-ancestors (param "ROOT"))
+    (path-ancestors (param "PROGRAM")))
+(allow sysctl-read
+    (sysctl-name "hw.pagesize" "hw.pagesize_compat" "hw.ncpu" "hw.cachelinesize"
+                 "hw.machine" "hw.memsize" "hw.logicalcpu" "hw.physicalcpu"
+                 "hw.availcpu" "hw.optional.arm64" "kern.osrelease" "kern.osversion"
+                 "kern.version" "kern.argmax" "kern.osproductversion" "kern.ostype"
+                 "kern.maxfilesperproc" "security.mac.lockdown_mode_state"))
+
+(allow file-read* (subpath (param "ROOT")))
+(unless (string=? (param "ACCESS") "read")
+    (allow process-fork)
+    (allow signal (target same-sandbox))
+    (when (string=? (param "ACCESS") "work")
+        (allow file-write* file-map-executable process-exec (subpath (param "ROOT"))))
+    (when (string=? (param "CONTEXT") "yes")
+        (allow file-read-metadata (path-ancestors (param "NOTES")))
+        (allow file-read* file-write* (subpath (param "NOTES")))))
+
+; Commands cannot detach from their supervising process group.
+(deny syscall-unix (syscall-number SYS_setsid SYS_setpgid))
+(deny file-write-unlink file-write-create
+    (literal (param "ROOT"))
+    (literal (param "NOTES"))
+    (path-ancestors (param "PROGRAM"))
+    (path-ancestors (param "HOST")))
+(deny file-write* (literal (param "PROGRAM"))
+    (subpath (param "BUNDLE"))
+    (subpath (param "HOST")))
+(deny process-exec file-map-executable (subpath (param "HOST")))
+(allow file-read* file-map-executable process-exec
+    (literal (param "PROGRAM")) (literal (param "SEARCH")))
+
+; Restrict common credential files and keep the retired source tree cold.
+; SBPL regex does not support case-insensitive flags.
+(deny file-read* file-write* process-exec file-map-executable
+    (regex #"/[Aa][Rr][Cc][Hh][Ii][Vv][Ee](/|$)")
+    (regex #"/[.][Ee][Nn][Vv]([.][^/]*)?(/|$)")
+    (regex #"/[.]([Gg][Ii][Tt]|[Ss][Ss][Hh]|[Aa][Ww][Ss]|[Gg][Nn][Uu][Pp][Gg]|[Kk][Uu][Bb][Ee]|[Cc][Oo][Dd][Ee][Xx]|[Hh][Ee][Ll][Ii][Xx]-[Ll][Oo][Cc][Aa][Ll])(/|$)")
+    (regex #"/[.]([Nn][Ee][Tt][Rr][Cc]|[Nn][Pp][Mm][Rr][Cc]|[Pp][Yy][Pp][Ii][Rr][Cc]|[Gg][Ii][Tt]-[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll][Ss])$")
+    (regex #"/[Ii][Dd]_([Rr][Ss][Aa]|[Ee][Dd]25519|[Ee][Cc][Dd][Ss][Aa]|[Dd][Ss][Aa])$")
+    (regex #"[.]([Pp][Ee][Mm]|[Pp]12|[Pp][Ff][Xx]|[Kk][Ee][Yy]|[Kk][Ee][Yy][Cc][Hh][Aa][Ii][Nn](-[Dd][Bb])?)$"))

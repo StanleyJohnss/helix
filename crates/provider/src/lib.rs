@@ -1,0 +1,401 @@
+//! ChatGPT-plan-only provider. All operations except interactive account
+//! selection are pinned to a local registration and its current session.
+mod chat;
+mod net;
+mod oauth;
+mod state;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use chrono::Utc;
+use net::Http;
+use oauth::{Attempt, OAuthError};
+use serde_json::Value;
+pub use state::Attempts;
+use state::{Account, Credentials, Keychain, State, Vault};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone)]
+pub struct Provider(Arc<Inner>);
+
+struct Inner {
+    state: State,
+    http: Http,
+    vault: Arc<dyn Vault>,
+    account_change: AsyncMutex<()>,
+    pending: Mutex<Option<CancellationToken>>,
+}
+
+const REVOCATION_UNKNOWN: &str = "Signed out locally. Remote revocation was not confirmed. Disconnect Helix in ChatGPT settings.";
+
+impl Provider {
+    pub fn new(root: &Path) -> Result<Self> {
+        Self::open(root, Http::production()?, Arc::new(Keychain))
+    }
+
+    fn open(root: &Path, http: Http, vault: Arc<dyn Vault>) -> Result<Self> {
+        let state = State::open(root)?;
+        for account in state.all().iter().filter(|a| a.pending_removal) {
+            // If the service stopped mid sign-out, never resume the old session.
+            if vault.remove(&state.key(account)).is_ok() {
+                state.update(account, |a| {
+                    a.pending_removal = false;
+                    a.notice = Some(REVOCATION_UNKNOWN.into());
+                })?;
+            }
+        }
+        Ok(Self(Arc::new(Inner {
+            state,
+            http,
+            vault,
+            account_change: AsyncMutex::default(),
+            pending: Mutex::default(),
+        })))
+    }
+
+    /// Cached and credential-free. Does not contact a provider, use a model or
+    /// trigger a Keychain prompt.
+    pub fn status(&self) -> Value {
+        self.0.state.status()
+    }
+
+    pub async fn command(&self, cmd: &str, args: Value) -> Result<Value> {
+        let state = &self.0.state;
+        match cmd {
+            "status" => (),
+            "login" => {
+                let _guard = self
+                    .0
+                    .account_change
+                    .try_lock()
+                    .context("Another account change is in progress.")?;
+                let selected = match args.get("account") {
+                    None | Some(Value::Null) => None,
+                    Some(id) => Some(state.get(id.as_str().context("Invalid ChatGPT account.")?)?),
+                };
+                let cancel = CancellationToken::new();
+                *self.0.pending.lock().expect("sign-in") = Some(cancel.clone());
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(anyhow!("ChatGPT sign-in cancelled.")),
+                    result = tokio::time::timeout(Duration::from_secs(420),self.authorize(selected.as_ref())) => {
+                        result.context("ChatGPT sign-in timed out. Try again.").and_then(|r|r)
+                    },
+                };
+                self.0.pending.lock().expect("sign-in").take();
+                let (account, credentials) = result?;
+                let account = self.connect(account, credentials).await?;
+                drop(_guard);
+                self.refresh_models(&account).await?;
+            }
+            "cancel_login" => self.cancel_login(),
+            "select" => {
+                let account = state.selected(&args)?;
+                let _guard = self
+                    .0
+                    .account_change
+                    .try_lock()
+                    .context("Another account change is in progress.")?;
+                state.select(&account)?;
+                drop(_guard);
+                self.refresh_models(&account).await?;
+            }
+            "models" => self.catalog(&state.selected(&args)?, true).await?,
+            "probe" => {
+                let account = state.selected(&args)?;
+                let kind = args["kind"]
+                    .as_str()
+                    .context("Choose a ChatGPT capability to check.")?;
+                tokio::time::timeout(Duration::from_secs(480), self.probe(&account, kind))
+                    .await
+                    .context("ChatGPT capability check timed out. Usage may be incomplete.")??;
+            }
+            "acknowledge" => state.acknowledge()?,
+            "resume" => {
+                let account = state.selected(&args)?;
+                account.check_plan()?;
+                state.update(&account, |a| {
+                    a.usage_limited = false;
+                    if a.notice.as_deref() == Some(state::LIMIT) {
+                        a.notice = None;
+                    }
+                })?;
+            }
+            "logout" => {
+                let account = state.selected(&args)?;
+                self.cancel_login();
+                let provider = self.clone();
+                // Finish deletion even if the UI closes during revocation.
+                tokio::spawn(async move { provider.logout(&account).await }).await??;
+            }
+            _ => bail!("Unknown ChatGPT command."),
+        }
+        Ok(self.status())
+    }
+
+    /// Forward SSE JSON events unchanged. The caller must drain the receiver
+    /// concurrently and keep internal reasoning items out of user-facing logs.
+    pub async fn respond(
+        &self,
+        account: &str,
+        request: Value,
+        events: mpsc::Sender<Value>,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        self.respond_tracked(account, request, events, cancel, Attempts::default())
+            .await
+    }
+
+    /// Pass a clone to retain the attempt counts after failure or cancellation.
+    pub async fn respond_tracked(
+        &self,
+        account: &str,
+        request: Value,
+        events: mpsc::Sender<Value>,
+        cancel: CancellationToken,
+        attempts: Attempts,
+    ) -> Result<Value> {
+        let selected = self.0.state.get(account)?;
+        self.stream(&selected, request, Some(events), cancel, attempts)
+            .await
+    }
+
+    fn cancel_login(&self) {
+        if let Some(token) = self.0.pending.lock().expect("sign-in").as_ref() {
+            token.cancel();
+        }
+    }
+
+    async fn read(&self, account: &Account) -> Result<Option<Credentials>> {
+        let key = self.0.state.key(account);
+        let vault = self.0.vault.clone();
+        tokio::task::spawn_blocking(move || vault.read(&key)).await?
+    }
+
+    async fn store(&self, account: &Account, credentials: Credentials) -> Result<Credentials> {
+        let key = self.0.state.key(account);
+        let vault = self.0.vault.clone();
+        tokio::task::spawn_blocking(move || {
+            vault.replace(&key, &credentials)?;
+            Ok(credentials)
+        })
+        .await?
+    }
+
+    async fn authorize(&self, selected: Option<&Account>) -> Result<(Account, Credentials)> {
+        let state = &self.0.state;
+        let current = match selected {
+            Some(a) if a.connected => self.read(a).await?,
+            Some(a) if a.pending_removal => bail!("Finish signing out of this account first."),
+            _ => None,
+        };
+        let mut client = selected.map(|a| a.client_id.clone());
+        let mut retried = false;
+        let (attempt, grant, credentials) = loop {
+            let attempt = Attempt::begin(
+                &state.host,
+                client.as_deref(),
+                current.as_ref().map(|c| c.id_token.as_str()),
+                selected.is_some_and(|a| a.connected && !a.plan_enabled),
+            )
+            .await?;
+            attempt.launch()?;
+            let grant = attempt.callback().await?;
+            if selected.is_none() {
+                ensure!(
+                    !state.all().iter().any(|a| a.client_id == grant.client),
+                    "This ChatGPT registration already exists. Sign in to its saved account."
+                );
+            }
+            match attempt.exchange(&self.0.http, &grant).await {
+                Ok(credentials) => break (attempt, grant, credentials),
+                Err(e)
+                    if !retried
+                        && e.downcast_ref::<OAuthError>()
+                            .is_some_and(|e| e.code == "invalid_grant") =>
+                {
+                    // A code is single-use. Reauthorize once with the issued
+                    // registration and fresh state, nonce and PKCE values.
+                    client = Some(grant.client);
+                    retried = true;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let (subject, email) = self
+            .0
+            .http
+            .validate_identity(&credentials, &grant.client, &attempt.nonce, selected)
+            .await?;
+        let account = if let Some(existing) = selected {
+            let mut account = existing.clone();
+            account.email = email;
+            account
+        } else {
+            Account::register(grant.client, subject, email)
+        };
+        Ok((account, credentials))
+    }
+
+    async fn connect(&self, mut account: Account, credentials: Credentials) -> Result<Account> {
+        let old = account.session.clone();
+        let _guard = old.renew.lock().await;
+        let enabled = credentials.can_infer();
+        self.store(&account, credentials).await?;
+        old.end.cancel();
+        if let Ok(latest) = self.0.state.get(&account.id) {
+            account.usage = latest.usage;
+        }
+        account.connected = true;
+        account.plan_enabled = enabled;
+        if !enabled {
+            account.models.clear();
+            account.capabilities = state::Capabilities::default();
+        }
+        account.usage_limited = false;
+        account.pending_removal = false;
+        account.session = Arc::default();
+        account.notice = (!enabled)
+            .then(|| "ChatGPT plan usage is disabled. Sign in again to grant access.".into());
+        self.0.state.connect(account.clone())?;
+        Ok(account)
+    }
+
+    async fn refresh_models(&self, account: &Account) -> Result<()> {
+        if account.connected
+            && account.plan_enabled
+            && let Err(err) = self.catalog(account, true).await
+        {
+            // A temporary catalog outage does not invalidate an OAuth grant.
+            self.0
+                .state
+                .update(account, |a| a.notice = Some(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn disable(&self, account: &Account) -> Result<()> {
+        account.session.end.cancel();
+        self.0.state.update(account, |a| {
+            a.connected = false;
+            a.plan_enabled = false;
+            a.pending_removal = true;
+            a.usage_limited = false;
+            a.models.clear();
+            a.capabilities = state::Capabilities::default();
+            a.notice = Some("Sign-out incomplete. Unlock Keychain and sign out again.".into());
+        })
+    }
+
+    async fn remove(&self, account: &Account, notice: Option<String>) -> Result<()> {
+        let key = self.0.state.key(account);
+        let vault = self.0.vault.clone();
+        tokio::task::spawn_blocking(move || vault.remove(&key)).await??;
+        self.0.state.update(account, |a| {
+            a.pending_removal = false;
+            a.notice = notice;
+        })
+    }
+
+    async fn logout(&self, account: &Account) -> Result<()> {
+        let _guard = self.0.account_change.lock().await;
+        self.disable(account)?;
+        let _session = account.session.renew.lock().await;
+        let confirmed = match self.read(account).await {
+            Ok(Some(credentials)) => self.0.http.revoke(account, &credentials).await,
+            _ => false,
+        };
+        self.remove(account, (!confirmed).then(|| REVOCATION_UNKNOWN.into()))
+            .await
+    }
+
+    fn current(&self, account: &Account) -> Result<Account> {
+        let latest = self.0.state.get(&account.id)?;
+        ensure!(
+            Arc::ptr_eq(&latest.session, &account.session),
+            "ChatGPT session has changed."
+        );
+        latest.check_plan()?;
+        Ok(latest)
+    }
+
+    async fn credentials(&self, account: &Account) -> Result<Credentials> {
+        let provider = self.clone();
+        let account = account.clone();
+        // Never interrupt an in-flight rotation between grant consumption and
+        // storage of the replacement, even when a caller cancels its run.
+        tokio::spawn(async move {
+            let _guard = account.session.renew.lock().await;
+            provider.current(&account)?;
+            let Some(old) = provider.read(&account).await? else {
+                provider.disable(&account)?;
+                provider
+                    .remove(
+                        &account,
+                        Some("ChatGPT session missing. Sign in again.".into()),
+                    )
+                    .await?;
+                bail!("ChatGPT session missing. Sign in again.");
+            };
+            ensure!(
+                old.can_infer(),
+                "ChatGPT plan usage requires permission. Sign in again."
+            );
+            let now = Utc::now().timestamp();
+            let renew_early = now + 60 >= old.expires_at
+                && now >= old.earliest_refresh_at
+                && !old.refresh_token.is_empty();
+            if now < old.expires_at && !renew_early {
+                return Ok(old);
+            }
+            let new = match provider.0.http.refresh(&account, &old).await {
+                Ok(new) => new,
+                Err(e)
+                    if old.refresh_token.is_empty()
+                        || e.downcast_ref::<OAuthError>()
+                            .is_some_and(OAuthError::expired) =>
+                {
+                    provider.disable(&account)?;
+                    provider
+                        .remove(
+                            &account,
+                            Some("ChatGPT session expired. Sign in again.".into()),
+                        )
+                        .await?;
+                    return Err(e.context("ChatGPT session expired. Sign in again."));
+                }
+                Err(e) => return Err(e),
+            };
+            let replacement = match provider.store(&account, new).await {
+                Ok(credentials) => credentials,
+                Err(e) => {
+                    // The issuer has consumed the old refresh token. Disable it
+                    // before another waiter acquires this registration's lock.
+                    let notice =
+                        "Keychain could not save the renewed ChatGPT session. Sign in again.";
+                    provider.disable(&account)?;
+                    provider.remove(&account, Some(notice.into())).await?;
+                    return Err(e.context(notice));
+                }
+            };
+            if !replacement.can_infer() {
+                provider.0.state.update(&account, |a| {
+                    a.plan_enabled = false;
+                    a.notice =
+                        Some("ChatGPT plan usage requires permission. Sign in again.".into());
+                })?;
+                bail!("ChatGPT plan usage requires permission. Sign in again.");
+            }
+            Ok(replacement)
+        })
+        .await?
+    }
+}
+
+#[cfg(test)]
+mod tests;

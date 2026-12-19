@@ -1,0 +1,41 @@
+# Helix updates
+
+The service prepares a signed replacement in the background. The interface requests installation when the user chooses **Update & Restart**. Compilation never runs inside the app. A busy run can reach its next safe boundary before the service exits.
+
+## Local channel
+
+```sh
+scripts/build.sh --release
+# After making changes, stage the next build without replacing the running app.
+scripts/build.sh --release --update
+```
+
+The default source is `Updates/latest.json` next to the running application, typically `dist/Updates/latest.json`. The build writes a versioned ZIP before atomically replacing the manifest. If you moved the app, put those two files in an adjacent `Updates` directory. Run from a writable, stable location. The updater never asks for administrator access. It needs space for the compressed download, a prepared app and the copy retained for recovery.
+
+When an HTTPS channel is configured at build time, `HELIX_UPDATE_FEED` identifies the manifest instead. The service checks it about hourly and on request. The archive name is a fixed relative filename for this build and architecture. Credentials in URLs and redirects are refused. Local checks run about every seven seconds. No hosting, upload or background registration is part of the build. Fixture bundles are local only and use their own channel.
+
+The build stores the private signing seed at `.helix-local/update/channel.key` with mode 0600 under a private directory. The test channel uses `.helix-local/update-fixture`. Keep these directories out of Git and back up the production seed privately before removing the checkout. New builds need the original key. Loss of the key requires a manual installation of a newly trusted build. Only a public key is embedded in Helix.
+
+## Activation and recovery
+
+- The service checks the Ed25519 signature, SHA-256 digest, app identity, native architecture, minimum macOS version and strictly increasing build. A second digest binds the prepared tree to the signed manifest. Only regular files are accepted. The current ZIP and expanded tree limits are each 320 MiB, with at most 2,048 files.
+- The helper verifies the prepared bundle again before accepting the handoff. macOS checks the nested signatures. For a Developer ID build, the [signing requirement](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) requires the same team. Local ad hoc builds must keep the original Ed25519 channel as well. Don't mix ad hoc and Developer ID builds in one channel.
+- The helper waits for both old process locks to clear. It atomically exchanges the application with its prepared sibling using `RENAME_SWAP`. It launches the new service and UI directly. A successful connection produces a health receipt bound to those two child processes.
+- The replacement service keeps SQLite migration and interrupted-work recovery in one uncommitted transaction while the new interface reads its first snapshot. If the interface fails before acknowledgment, closing the service rolls back this transaction. Solving a later compatibility problem still requires a matching data backup. Keep the previous data directory before a manual downgrade.
+- If startup fails, the helper can stop only its own replacement processes. It reacquires both locks, swaps the old bundle back and reopens it. A failed build is held for explicit retry. If a lock remains occupied, close the other app copy before retrying. The helper never opens, deletes or restores the service database.
+- `last-update.json` under the app data directory records the previous app path. Previous copies remain in private `.helix-update-*` siblings. Avoid launching them alongside the current app. Once a replacement is healthy and data has been backed up, review the backup path and remove unwanted app copies or old channel ZIPs manually. For a manual downgrade or schema change follow the [backup and recovery guide](../../desktop/README.md).
+
+## Isolated verification
+
+```sh
+cargo test --locked -p helix-updater
+scripts/build.sh --fixture
+scripts/build.sh --fixture --update
+/usr/bin/python3 -B scripts/update_smoke.py
+/usr/bin/python3 -B scripts/update_smoke.py --busy
+/usr/bin/python3 -B crates/updater/tests/rollback.py
+```
+
+The smoke test uses private copies of the actual fixture bundles and verifies an editor draft after relaunch. The rollback test uses a separate temporary key and application directory. It alters the ZIP, tries a downgrade, and then signs a candidate whose interface exits immediately. It checks the restored build and original test project. These checks require no signing identity, registration, administrator access, publishing or device settings. Live HTTPS distribution, a Developer ID team and notarization require separate validation.
+
+On 19 December 2026 the final two optimized test builds on this Apple silicon Mac reached the new window's service acknowledgment 691 and 710 ms after the install action. The native editor then showed the same draft in checks at 1.22 and 1.25 seconds. The deferred case, including the test gate on an active command, took 837 and 843 ms. That command finished once. In a separate cancellation check, a queued task and an already running command both completed without a swap. Recovery from the deliberately broken window took 1.02 and 1.17 seconds. These local timings exclude compiling, transferring and unpacking the already prepared replacement. An actual deferred restart also depends on how long live work needs to finish.

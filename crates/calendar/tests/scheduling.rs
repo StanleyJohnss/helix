@@ -1,0 +1,338 @@
+use anyhow::Result;
+use helix_calendar::{
+    Wake, command, current, delete_project, init, next_due, reconcile, wake_plan,
+};
+use jiff::Timestamp;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+const DAY: i64 = 86_400;
+
+fn at(utc: &str) -> i64 {
+    utc.parse::<Timestamp>().unwrap().as_second()
+}
+
+fn database() -> Result<Connection> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE queue(id TEXT PRIMARY KEY);")?;
+    init(&db)?;
+    Ok(db)
+}
+
+fn daily() -> Value {
+    json!({
+        "project":"field", "account":"one", "title":"Morning brief", "prompt":"Prepare a brief.",
+        "zone":"UTC", "date":"2026-12-21", "time":"09:00", "repeat":"daily", "wake":true
+    })
+}
+
+fn insert(db: &Connection, id: &str) -> Result<Option<String>> {
+    db.execute("INSERT INTO queue VALUES(?1)", [id])?;
+    Ok(Some(id.into()))
+}
+
+#[test]
+fn queue_and_three_missed_occurrences_commit_together_even_after_a_crash() -> Result<()> {
+    let mut db = database()?;
+    let first = at("2026-12-21T09:00:00Z");
+    let task = command(&db, "create", daily(), first - 500)?;
+    let now = first + 2 * DAY + 17 * 60;
+    {
+        let tx = db.transaction()?;
+        reconcile(
+            &tx,
+            now,
+            |_, _| unreachable!(),
+            |db, _| insert(db, "morning"),
+        )?;
+        // Simulate the service dying after enqueue and before commit.
+    }
+    init(&db)?;
+    assert_eq!(next_due(&db)?, Some(first));
+    let runs = reconcile(
+        &db,
+        now,
+        |_, _| unreachable!(),
+        |db, job| {
+            assert_eq!(job["count"], 3);
+            assert_eq!(job["first_due"], first);
+            assert_eq!(job["latest_due"], first + 2 * DAY);
+            assert_eq!(job["late_by"], 17 * 60);
+            insert(db, "morning")
+        },
+    )?;
+    assert_eq!(runs, ["morning"]);
+    assert_eq!(next_due(&db)?, Some(first + 3 * DAY));
+    // The wake event races the timer and sees the same committed run.
+    assert!(reconcile(&db, now, |_, _| Ok("running".into()), |_, _| unreachable!())?.is_empty());
+    let history = command(&db, "history", task, now)?;
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history[0]["actual"], now);
+    assert_eq!(history[0]["status"], "running");
+    Ok(())
+}
+
+#[test]
+fn an_overdue_ask_cannot_authorize_an_old_report_or_overlap_the_next_one() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let task = command(&db, "create", daily(), due)?;
+    reconcile(&db, due, |_, _| unreachable!(), |db, _| insert(db, "a"))?;
+    assert!(current(&db, "a", due)?);
+    // Authority expires at the next deadline, before delivery of the timer.
+    assert!(!current(&db, "a", due + DAY)?);
+    assert!(helix_calendar::assigned(&db, "a")?);
+    reconcile(
+        &db,
+        due + DAY,
+        |_, _| Ok("waiting".into()),
+        |_, _| unreachable!(),
+    )?;
+    reconcile(
+        &db,
+        due + 2 * DAY,
+        |_, _| Ok("outcome_unknown".into()),
+        |_, _| unreachable!(),
+    )?;
+    let pending = command(&db, "get", task.clone(), due + 2 * DAY)?;
+    assert_eq!(pending["pending"]["count"], 2);
+    assert!(helix_calendar::assigned(&db, "a")?);
+    assert!(pending["blocked"].is_string());
+    let now = due + 2 * DAY + 300;
+    reconcile(
+        &db,
+        now,
+        |_, _| Ok("cancelled".into()),
+        |db, job| {
+            assert_eq!(job["count"], 2);
+            assert_eq!(job["late_by"], 300);
+            insert(db, "b")
+        },
+    )?;
+    assert!(!current(&db, "a", now)?);
+    assert!(current(&db, "b", now)?);
+    delete_project(&db, "field")?;
+    assert!(!current(&db, "b", now)?);
+    assert!(command(&db, "get", task, now).is_err());
+    Ok(())
+}
+
+#[test]
+fn disconnected_mail_account_defers_only_its_own_task() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let mut private = daily();
+    private["gmail"] = json!("test@example.invalid");
+    private["grants"] = json!(["gmail", "search"]);
+    private["topic"] = json!("Public weather forecast");
+    private["repeat"] = json!("once");
+    let task = command(&db, "create", private, due)?;
+    let mut public = daily();
+    public["account"] = json!("two");
+    command(&db, "create", public, due)?;
+    let runs = reconcile(
+        &db,
+        due,
+        |_, _| unreachable!(),
+        |db, job| {
+            if job["account"] == "one" {
+                insert(db, "private")?;
+                return Ok(None);
+            }
+            insert(db, "public")
+        },
+    )?;
+    assert_eq!(runs, ["public"]);
+    init(&db)?;
+    let mut edit = task.clone();
+    edit["account"] = json!("two");
+    assert!(command(&db, "update", edit, due).is_err());
+    let late = due + 900;
+    let runs = reconcile(
+        &db,
+        late,
+        |_, _| Ok("completed".into()),
+        |db, job| {
+            assert_eq!(job["account"], "one");
+            assert_eq!(job["gmail"], "test@example.invalid");
+            assert_eq!(job["topic"], "Public weather forecast");
+            assert_eq!(job["late_by"], 900);
+            insert(db, "private")
+        },
+    )?;
+    assert_eq!(runs, ["private"]);
+    reconcile(
+        &db,
+        late,
+        |_, _| Ok("completed".into()),
+        |_, _| unreachable!(),
+    )?;
+    assert_eq!(command(&db, "get", task, late)?["status"], "finished");
+    Ok(())
+}
+
+#[test]
+fn editing_and_cancelling_revoke_the_old_run_and_wake_request() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let task = command(&db, "create", daily(), due - 180)?;
+    let id = task["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        wake_plan(&db, due - 180)?,
+        Some(Wake {
+            id: id.clone(),
+            at: due - 60,
+            due
+        })
+    );
+    assert_eq!(wake_plan(&db, due - 15)?.unwrap().at, due);
+    reconcile(&db, due, |_, _| unreachable!(), |db, _| insert(db, "old"))?;
+    let changed = command(
+        &db,
+        "update",
+        json!({"id":id,"revision":1,"zone":"Europe/Berlin"}),
+        due,
+    )?;
+    assert!(!current(&db, "old", due)?);
+    assert!(!helix_calendar::assigned(&db, "old")?);
+    assert_eq!(changed["next_due"], due + DAY - 3600);
+    assert_eq!(changed["last"]["zone"], "UTC");
+    assert!(command(&db, "pause", task, due).is_err());
+    let paused = command(&db, "pause", changed, due)?;
+    assert!(wake_plan(&db, due)?.is_none());
+    let now = due + 3 * DAY;
+    let resumed = command(&db, "resume", paused, now)?;
+    assert_eq!(resumed["next_due"], due + 4 * DAY - 3600);
+    command(&db, "cancel", resumed, now)?;
+    assert!(wake_plan(&db, now)?.is_none());
+    // A stale system wake is only a signal. The cancelled schedule stays closed.
+    reconcile(
+        &db,
+        now + DAY,
+        |_, _| Ok("cancelled".into()),
+        |_, _| unreachable!(),
+    )?;
+    assert_eq!(next_due(&db)?, None);
+    Ok(())
+}
+
+#[test]
+fn local_time_skips_a_dst_gap_and_never_replays_a_fold() -> Result<()> {
+    let db = database()?;
+    let mut task = daily();
+    task["zone"] = json!("America/New_York");
+    task["date"] = json!("2026-03-08");
+    task["time"] = json!("02:37");
+    let start = at("2026-03-08T06:00:00Z");
+    let gap = command(&db, "create", task, start)?;
+    assert_eq!(gap["next_due"], at("2026-03-08T07:00:00Z"));
+    let first = at("2026-11-01T05:37:00Z");
+    let fold = command(
+        &db,
+        "update",
+        json!({"id":gap["id"],"revision":1,
+        "date":"2026-11-01","time":"01:37"}),
+        first - 3600,
+    )?;
+    assert_eq!(fold["next_due"], first);
+    reconcile(
+        &db,
+        first,
+        |_, _| unreachable!(),
+        |db, _| insert(db, "first"),
+    )?;
+    assert_eq!(next_due(&db)?, Some(first + DAY + 3600));
+    reconcile(
+        &db,
+        first + 3600,
+        |_, _| Ok("completed".into()),
+        |_, _| unreachable!(),
+    )?;
+    Ok(())
+}
+
+// Host rules in Vancouver changed after the 2025b tzdb bundled by chrono-tz.
+// Compare the chosen instant with the user's local calendar, even on older Macs.
+#[cfg(target_os = "macos")]
+#[test]
+fn runtime_uses_the_same_timezone_rules_as_macos() -> Result<()> {
+    let db = database()?;
+    let mut job = daily();
+    job["zone"] = json!("America/Vancouver");
+    job["date"] = json!("2027-01-12");
+    let task = command(&db, "create", job, at("2027-01-10T00:00:00Z"))?;
+    let output = std::process::Command::new("/bin/date")
+        .env_clear()
+        .env("TZ", "America/Vancouver")
+        .args(["-r", &task["next_due"].to_string(), "+%Y-%m-%d %H:%M"])
+        .output()?;
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout)?.trim(), "2027-01-12 09:00");
+    Ok(())
+}
+
+#[test]
+fn an_invalid_scope_must_never_expand_to_every_project() -> Result<()> {
+    let db = database()?;
+    let now = at("2026-12-21T08:00:00Z");
+    command(&db, "create", daily(), now)?;
+    assert!(command(&db, "list", json!({"project":null}), now).is_err());
+    assert_eq!(
+        command(&db, "list", json!({"account":"two"}), now)?,
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn deleting_a_chat_erases_its_link_without_reopening_its_period() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let task = command(&db, "create", daily(), due)?;
+    reconcile(
+        &db,
+        due,
+        |_, _| unreachable!(),
+        |db, _| insert(db, "finished"),
+    )?;
+    // The service deletes a completed chat before the next status refresh.
+    helix_calendar::delete_run(&db, "finished")?;
+    let view = command(&db, "get", task, due)?;
+    assert!(view["last"].is_null() && view["active_run"].is_null());
+    let paused = command(&db, "pause", view, due)?;
+    let resumed = command(&db, "resume", paused, due - 60)?;
+    assert_eq!(resumed["next_due"], due + DAY);
+    Ok(())
+}
+
+#[test]
+fn a_history_failure_rolls_back_only_the_affected_enqueue() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let task = command(&db, "create", daily(), due)?;
+    let mut other = daily();
+    other["account"] = json!("two");
+    other["time"] = json!("09:01");
+    command(&db, "create", other, due)?;
+    db.execute_batch(
+        "CREATE TEMP TRIGGER reject_history BEFORE INSERT ON calendar_history
+         WHEN NEW.run_id = 'one' BEGIN SELECT RAISE(ABORT,'fixture failure'); END;",
+    )?;
+    let launched = reconcile(
+        &db,
+        due + 60,
+        |_, _| unreachable!(),
+        |db, job| insert(db, job["account"].as_str().unwrap()),
+    )?;
+    assert_eq!(launched, ["two"]);
+    assert_eq!(command(&db, "get", task, due + 60)?["pending"]["count"], 1);
+    db.execute_batch("DROP TRIGGER reject_history")?;
+    let recovered = reconcile(
+        &db,
+        due + 120,
+        |_, _| Ok("running".into()),
+        |db, _| insert(db, "one"),
+    )?;
+    assert_eq!(recovered, ["one"]);
+    Ok(())
+}

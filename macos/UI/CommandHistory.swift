@@ -1,0 +1,362 @@
+import AppKit
+import SwiftUI
+
+/// Classifications come from the service. The UI never reparses command
+/// syntax to decide whether a tool was granted access.
+struct HelixOperation: Identifiable {
+    let event: HelixObject
+    let data: HelixObject
+    let id: String
+    let activity: String
+    let status: String
+
+    init?(_ event: HelixObject, runStatus: String) {
+        let data = event.object("data")
+        let search = event.string("kind") == "activity" && data.string("tool") == "web_search"
+        guard search || (event.string("kind") == "tool" && data.string("tool") == "workspace") else { return nil }
+        self.event = event
+        self.data = data
+        id = "operation-" + String(event.number("id"))
+        activity = data.string("activity", search ? "web" : "command")
+        let state = data.string("status")
+        if state == "failed" || state == "cancelled" || state == "success" {
+            status = state
+        } else if let exit = data["exit_code"] as? NSNumber {
+            status = exit.intValue == 0 ? "success" : "failed"
+        } else if !data.string("error").isEmpty || runStatus == "failed" {
+            status = "failed"
+        } else if runStatus == "cancelled" || runStatus == "completed" {
+            status = runStatus == "cancelled" ? "cancelled" : "unknown"
+        } else {
+            status = "running"
+        }
+    }
+
+    var isWeb: Bool { data.string("tool") == "web_search" }
+
+    var icon: String {
+        switch activity {
+        case "web", "find_in_page": return "magnifyingglass"
+        case "open_page": return "globe"
+        case "read": return "book"
+        case "search": return "magnifyingglass"
+        case "edit": return "doc.text"
+        case "image": return "photo"
+        case "wait": return "clock"
+        default: return "terminal"
+        }
+    }
+
+    var title: String {
+        switch data.string("op") {
+        case "code": return "Code Mode"
+        case "patch": return "Patch"
+        case "image": return "Image"
+        case "wait_file": return "File watch"
+        default: return "Shell"
+        }
+    }
+
+    var label: String {
+        if isWeb {
+            let action = data.object("action")
+            let query = data.string("query", action.string("query", action.string("pattern")))
+            let running = status == "running"
+            if activity == "open_page" {
+                let target = data.rows("sources").first?.string("title") ?? data.string("url", "a source")
+                return (running ? "Opening " : "Opened ") + target
+            }
+            let scope = activity == "find_in_page" ? "a page" : "the web"
+            return (running ? "Searching " : "Searched ") + scope + (query.isEmpty ? "" : " for " + query)
+        }
+        if title == "Shell", !data.string("command").isEmpty {
+            let start = data.string("command").prefix(300)
+            let summary = start.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            return (status == "running" ? "Running " : "Ran ") + summary
+        }
+        if status == "running" { return event.string("text") }
+        switch title {
+        case "Code Mode": return "Ran Code Mode"
+        case "Patch": return status == "success" ? "Applied a patch" : "Patch"
+        case "Image": return status == "success" ? "Viewed an image" : "Image"
+        case "File watch": return "Waited for a file"
+        default: return "Command"
+        }
+    }
+}
+
+struct HelixOperationGroup {
+    let id: String
+    let icon: String
+    let title: String
+    let failed: Bool
+    let open: Bool
+
+    init(first: HelixOperation, operations: [HelixOperation], choices: [String: Bool]) {
+        id = "group-" + first.id
+        icon = first.icon
+        failed = operations.contains { $0.status == "failed" }
+        open = choices[id] ?? operations.contains { choices[$0.id] == true }
+        var order: [String] = [], counts: [String: Int] = [:]
+        for operation in operations {
+            if counts[operation.activity] == nil { order.append(operation.activity) }
+            counts[operation.activity, default: 0] += 1
+        }
+        let running = operations.contains { !$0.isWeb && $0.status == "running" }
+        let summary = order.map { kind -> String in
+            let count = counts[kind] ?? 1
+            switch kind {
+            case "web":
+                let verb = operations.contains { $0.isWeb && $0.status == "running" } ? "searching" : "searched"
+                return verb + " the web" + (count == 1 ? "" : " \(count) times")
+            case "open_page": return count == 1 ? "opened a page" : "opened \(count) pages"
+            case "find_in_page": return count == 1 ? "searched a page" : "searched pages \(count) times"
+            case "read": return count == 1 ? "read a file" : "read \(count) files"
+            case "search": return count == 1 ? "searched files" : "searched files \(count) times"
+            case "edit": return count == 1 ? "applied a patch" : "applied \(count) patches"
+            case "image": return count == 1 ? "viewed an image" : "viewed \(count) images"
+            case "wait": return count == 1 ? "watched a file" : "watched \(count) files"
+            default:
+                let verb = running ? "running" : "ran"
+                return count == 1 ? "\(verb) a command" : "\(verb) \(count) commands"
+            }
+        }.joined(separator: ", ")
+        title = summary.prefix(1).uppercased() + summary.dropFirst()
+    }
+}
+
+private struct HelixTerminalGlyph: View {
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 2.3).strokeBorder(lineWidth: 1)
+            Path { path in
+                path.move(to: CGPoint(x: 3.0, y: 4.3))
+                path.addLine(to: CGPoint(x: 4.55, y: 5.85))
+                path.addLine(to: CGPoint(x: 3.0, y: 7.4))
+                path.move(to: CGPoint(x: 6.2, y: 7.4))
+                path.addLine(to: CGPoint(x: 8.5, y: 7.4))
+            }
+            .stroke(style: StrokeStyle(lineWidth: 0.95, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 12, height: 12)
+    }
+}
+
+/// The disclosure button is separate from selectable command text so that
+/// a drag to copy output never folds the history.
+struct HelixLogButton: View {
+    let icon: String
+    let title: String
+    let open: Bool
+    let failed: Bool
+    let toggle: () -> Void
+    @State private var hover = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 0) {
+                Group {
+                    if icon == "terminal" { HelixTerminalGlyph() }
+                    else { Image(systemName: icon).font(.system(size: 12, weight: .regular)) }
+                }
+                .frame(width: 16)
+                .accessibilityHidden(true)
+                Text(verbatim: title)
+                    .font(.system(size: 14, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 8)
+                if failed {
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(.orange).padding(.leading, 5)
+                }
+                Image(systemName: open ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .medium))
+                    .padding(.leading, 5)
+                    .opacity(hover || open || focused ? 1 : 0)
+                Spacer(minLength: 2)
+            }
+            .frame(height: 20)
+            .foregroundStyle(hover || focused ? Color.helixConversation : .helixMuted)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($focused)
+        .onHover { hover = $0 }
+        .accessibilityLabel(title)
+        .accessibilityValue((open ? "Expanded" : "Collapsed") + (failed ? ", failed" : ""))
+        .accessibilityHint(open ? "Collapse details" : "Expand details")
+    }
+}
+
+@MainActor struct HelixCommandRow: View {
+    @ObservedObject var session: HelixSession
+    let operation: HelixOperation
+    let open: Bool
+    let nested: Bool
+    let last: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: operation.isWeb ? 1 : 12) {
+            HelixLogButton(icon: operation.icon, title: operation.label, open: open,
+                           failed: operation.status == "failed", toggle: toggle)
+            if open {
+                if operation.isWeb {
+                    HelixSourceGrid(operation: operation)
+                } else {
+                    HelixShell(session: session, operation: operation)
+                }
+            }
+        }
+        .padding(.leading, nested ? 24 : 0)
+        .overlay(alignment: .leading) {
+            if nested {
+                Rectangle().fill(Color.helixGuide)
+                    .frame(width: 1)
+                    .padding(.leading, 7.5)
+                    .padding(.bottom, last ? 0 : -13)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+@MainActor private struct HelixShell: View {
+    @ObservedObject var session: HelixSession
+    let operation: HelixOperation
+    @State private var completeCommand: String?
+    @State private var loadIssue: String?
+    @State private var hovering = false
+    @FocusState private var focusedAction: String?
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    private var showActions: Bool { hovering || focusedAction != nil || voiceOver }
+
+    private var data: HelixObject { operation.data }
+    private var command: String { completeCommand ?? data.string("command") }
+    private var full: Bool { data.string("command_source").isEmpty || completeCommand != nil }
+    private var output: String {
+        for key in ["output", "preview", "error"] where !data.string(key).isEmpty { return data.string(key) }
+        return ""
+    }
+    private var elapsed: String {
+        let ms = data.number("duration_ms")
+        return ms < 1000 ? "\(ms) ms" : HelixFormat.elapsed(ms / 1000)
+    }
+
+    private func inspect() {
+        var record = operation.event
+        var content = data
+        if full { content["command"] = command }
+        record["data"] = content
+        record["text"] = operation.title
+        session.inspector = .step(record)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                Text(operation.title)
+                Spacer(minLength: 4)
+                Group {
+                    if !command.isEmpty {
+                        HelixIconButton("doc.on.doc", "Copy command", size: 22) { HelixFormat.copy(command) }
+                            .disabled(!full)
+                            .focused($focusedAction, equals: "copy")
+                    }
+                    if !output.isEmpty {
+                        HelixIconButton("doc.text", "Copy visible output", size: 22) { HelixFormat.copy(output) }
+                            .focused($focusedAction, equals: "output")
+                    }
+                    HelixIconButton("sidebar.right", "Activity details and saved output", size: 22, action: inspect)
+                        .focused($focusedAction, equals: "details")
+                }
+                .opacity(showActions ? 1 : 0)
+            }
+            .frame(height: 18)
+            .padding(.bottom, 12)
+            if !command.isEmpty {
+                HelixLogText(text: command, prompt: operation.title == "Shell", limit: 104)
+            }
+            if let loadIssue {
+                Text(loadIssue).font(.callout).foregroundStyle(.orange)
+            } else if !full {
+                Text("Loading the full command…").font(.callout)
+            }
+            if !output.isEmpty {
+                HelixLogText(text: output, prompt: false, limit: 145)
+                    .padding(.top, command.isEmpty ? 0 : 3)
+            }
+            HStack(spacing: 6) {
+                if showActions, data["duration_ms"] is NSNumber {
+                    Text(elapsed).font(.system(size: 12, design: .monospaced))
+                }
+                Spacer()
+                status
+            }
+            .font(.system(size: 14, design: .monospaced))
+            .foregroundStyle(Color.helixMuted)
+            .padding(.top, 13)
+        }
+        .font(.system(size: 13, design: .monospaced))
+        .foregroundStyle(Color.helixOutput)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.helixPanelLine))
+        .onHover { hovering = $0 }
+        .contextMenu {
+            if !command.isEmpty { Button("Copy Command") { HelixFormat.copy(command) }.disabled(!full) }
+            if !output.isEmpty { Button("Copy Visible Output") { HelixFormat.copy(output) } }
+            Button("Activity Details", action: inspect)
+        }
+        .task(id: data.string("command_source")) {
+            guard !full else { return }
+            do {
+                let result = try await session.transport.send("command.full", [
+                    "run": operation.event.string("run"), "source_id": data.string("command_source")
+                ])
+                guard let text = (result as? HelixObject)?["text"] as? String else {
+                    throw CocoaError(.coderReadCorrupt)
+                }
+                loadIssue = nil
+                completeCommand = text
+            } catch {
+                if !Task.isCancelled { loadIssue = "Full command unavailable. Showing the saved preview." }
+            }
+        }
+    }
+
+    @ViewBuilder private var status: some View {
+        switch operation.status {
+        case "success": Text("✓ Success")
+        case "failed":
+            if let code = data["exit_code"] as? NSNumber {
+                Text("✕ Exit " + code.stringValue).foregroundStyle(.red)
+            } else { Text("✕ Failed").foregroundStyle(.red) }
+        case "running": Text("Running")
+        case "cancelled": Text("Cancelled")
+        default: Text("Outcome unknown")
+        }
+    }
+}
+
+private struct HelixLogText: View {
+    let text: String
+    let prompt: Bool
+    let limit: CGFloat
+    @State private var contentHeight: CGFloat?
+
+    var body: some View {
+        ScrollView(.vertical) {
+            Text(verbatim: (prompt ? "$ " : "") + text)
+                .lineSpacing(3.5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: { contentHeight = $0 })
+        }
+        .frame(height: min(contentHeight ?? limit, limit))
+        .scrollDisabled((contentHeight ?? limit) < limit)
+    }
+}

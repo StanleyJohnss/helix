@@ -1,0 +1,399 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+/// One connection per command, so OAuth, browser waits and a large response cannot block Stop.
+@MainActor
+final class Transport {
+    #if HELIX_UI_TESTING
+    private static let fixtureRoot: URL? = {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["HELIX_FIXTURE"] == "1",
+              let path = environment["HELIX_HOME"], path.hasPrefix("/") else { return nil }
+        let candidate = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+        let bases = [FileManager.default.temporaryDirectory, URL(fileURLWithPath: "/tmp", isDirectory: true)]
+        let inTemporaryDirectory = bases.contains {
+            candidate.path.hasPrefix($0.standardizedFileURL.resolvingSymlinksInPath().path + "/")
+        }
+        var attributes = stat()
+        guard inTemporaryDirectory, stat(candidate.path, &attributes) == 0, attributes.st_uid == geteuid(),
+              attributes.st_mode & S_IFMT == S_IFDIR, attributes.st_mode & 0o077 == 0 else { return nil }
+        return candidate
+    }()
+    // Never allow a misconfigured fixture to touch real account data.
+    static let validFixture = fixtureRoot != nil
+    static let root = fixtureRoot ?? URL(fileURLWithPath: "/dev/null")
+    #else
+    static let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("org.helix.desktop", isDirectory: true)
+    #endif
+
+    private let service = Bundle.main.bundleURL
+        .appendingPathComponent("Contents/MacOS/helix-service")
+    private let lease: Result<Int32, LinkError>
+    private var stopped = false
+    private var generation = 0
+    private var launched: ContinuousClock.Instant?
+    private var broker: Task<Void, Never>?
+    private var pending: [String: (owner: String, task: Task<Void, Never>)] = [:]
+    private var owners = Set<String>()
+
+    var otherInterface: Bool {
+        if case .failure(.anotherInterface) = lease { return true }
+        return false
+    }
+
+    init() {
+        #if HELIX_UI_TESTING
+        if !Self.validFixture || ProcessInfo.processInfo.environment["HELIX_UI_SMOKE"] == nil {
+            lease = .success(-1)
+            return
+        }
+        #endif
+        lease = Self.acquireLease()
+    }
+
+    /// Only one UI may consume browser commands. Otherwise a second process could
+    /// receive a cancellation intended for the window performing the action.
+    private static func acquireLease() -> Result<Int32, LinkError> {
+        guard mkdir(root.path, 0o700) == 0 || errno == EEXIST else { return .failure(.storage) }
+        let directory = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { return .failure(.storage) }
+        defer { close(directory) }
+        var info = stat()
+        guard fstat(directory, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else {
+            return .failure(.storage)
+        }
+        let flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+        let fd = openat(directory, "interface.lock", flags, 0o600)
+        guard fd >= 0 else { return .failure(.storage) }
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFREG,
+              info.st_mode & 0o077 == 0, info.st_nlink == 1 else {
+            close(fd)
+            return .failure(.storage)
+        }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let busy = errno == EWOULDBLOCK
+            close(fd)
+            return .failure(busy ? .anotherInterface : .storage)
+        }
+        return .success(fd)
+    }
+
+    func start() {
+        guard stopped else { return }
+        stopped = false
+        launched = nil
+        generation += 1
+    }
+
+    /// Gate requests while the user is unregistering the agent. In-flight startup retries
+    /// must not launch a replacement on the first missing socket.
+    func suspend() {
+        guard !stopped else { return }
+        stopped = true
+        generation += 1
+        stopBroker()
+    }
+
+    func send(_ cmd: String, _ args: [String: Any] = [:]) async throws -> Any {
+        #if HELIX_UI_TESTING
+        guard Self.validFixture else {
+            throw LinkError.service("This test build needs HELIX_FIXTURE=1 and HELIX_HOME set to a private temporary directory.")
+        }
+        #endif
+        if case let .failure(error) = lease { throw error }
+        let stopping = cmd == "stop"
+        guard !stopped || stopping else { throw LinkError.stopped }
+        if stopping { suspend() }
+        let session = generation
+        let id = UUID().uuidString.lowercased()
+        let retryUntil = ContinuousClock.now.advanced(by: .seconds(6))
+        var delay = 40
+        while true {
+            try Task.checkCancellation()
+            guard session == generation else { throw LinkError.stopped }
+            do {
+                let data = try await exchange(cmd, args, id: id)
+                guard session == generation else { throw LinkError.stopped }
+                if !stopping { startBroker() }
+                return data
+            } catch LinkError.absent {
+                // connect() failed. No command has reached a service. Never resend after writing.
+                if stopping { return [String: Any]() }
+                try Task.checkCancellation()
+                guard !stopped, session == generation else { throw LinkError.stopped }
+                guard ContinuousClock.now < retryUntil else { throw LinkError.absent }
+                if launched.map({ $0.duration(to: .now) > .seconds(6) }) ?? true {
+                    try launch()
+                }
+                try await Task.sleep(for: .milliseconds(delay))
+                delay = min(400, delay * 2)
+            }
+        }
+    }
+
+    private func launch() throws {
+        let process = Process()
+        guard let file = try? service.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              file.isRegularFile == true, file.isSymbolicLink != true else { throw LinkError.launch }
+        process.executableURL = service
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        let names = ["USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "SHELL",
+                     "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"]
+        var env = ProcessInfo.processInfo.environment.filter { names.contains($0.key.uppercased()) }
+        env["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+        #if HELIX_UI_TESTING
+        env["HELIX_FIXTURE"] = "1"
+        env["HELIX_HOME"] = Self.root.path
+        env["HELIX_UPDATE_SMOKE"] = ProcessInfo.processInfo.environment["HELIX_UPDATE_SMOKE"]
+        #endif
+        process.environment = env
+        do { try process.run() } catch { throw LinkError.launch }
+        launched = .now
+    }
+
+    private func exchange(_ cmd: String, _ args: [String: Any], id: String = UUID().uuidString.lowercased()) async throws -> Any {
+        let wire = LocalWire(root: Self.root, executable: service)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(with: Result { try wire.request(cmd, args, id: id) })
+                }
+            }
+        } onCancel: {
+            wire.cancel()
+        }
+    }
+
+    private func startBroker() {
+        guard broker == nil else { return }
+        broker = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                do {
+                    let value = try await self.exchange("broker.next", [:])
+                    try Task.checkCancellation()
+                    if let message = value as? [String: Any], !message.isEmpty {
+                        self.receive(message)
+                    } else {
+                        try await Task.sleep(for: .milliseconds(250))
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    self.releaseOwners()
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+        }
+    }
+
+    private func receive(_ message: [String: Any]) {
+        if let owner = message["cancel"] as? String {
+            release(owner)
+            return
+        }
+        guard let id = message["id"] as? String, pending[id] == nil,
+              let request = message["request"] as? [String: Any],
+              let owner = request["owner"] as? String else { return }
+        owners.insert(owner)
+        // Keep polling for revocations during asynchronous navigation and file selection.
+        let task = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            let result = await HelixBrowserBroker.shared.execute(request)
+            guard !Task.isCancelled else { return }
+            defer { self.pending[id] = nil }
+            _ = try? await self.exchange("broker.reply", ["id": id, "result": result])
+        }
+        pending[id] = (owner, task)
+    }
+
+    private func release(_ owner: String) {
+        for (id, work) in pending where work.owner == owner {
+            work.task.cancel()
+            pending[id] = nil
+        }
+        if owners.remove(owner) != nil { HelixBrowserBroker.shared.cancel(owner: owner) }
+    }
+
+    private func releaseOwners() {
+        for owner in owners { release(owner) }
+    }
+
+    private func stopBroker() {
+        broker?.cancel()
+        broker = nil
+        releaseOwners()
+    }
+
+    deinit {
+        broker?.cancel()
+        if case let .success(fd) = lease, fd >= 0 { close(fd) }
+    }
+}
+
+private enum LinkError: LocalizedError {
+    case stopped, absent, launch, peer, size, invalid, disconnected, service(String), anotherInterface, storage
+    var errorDescription: String? {
+        switch self {
+        case .stopped: return "Helix Service is stopped. Start it to continue."
+        case .storage: return "Helix needs a private, writable folder under Application Support owned by your account."
+        case .anotherInterface: return "Another Helix window is already connected."
+        case .absent: return "Helix Service did not start. Check the app installation and try again."
+        case .launch: return "Couldn’t start Helix Service. Check the app installation."
+        case .peer: return "Couldn’t verify Helix Service. Check for another copy of Helix running on this Mac."
+        case .size: return "This request or response is too large."
+        case .invalid: return "Helix couldn’t read the local service message."
+        case .disconnected: return "Lost contact with Helix Service. Check the outcome before trying again."
+        case let .service(message): return message
+        }
+    }
+}
+
+/// Blocking socket I/O stays off the main actor. Only the worker closes the descriptor.
+/// Cancellation interrupts an in-flight read without risking shutdown of a reused descriptor.
+private final class LocalWire: @unchecked Sendable {
+    let root: URL
+    let executable: URL
+    private let lock = NSLock()
+    private var current: Int32 = -1
+    private var cancelled = false
+
+    init(root: URL, executable: URL) {
+        self.root = root
+        self.executable = executable
+    }
+
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            if current >= 0 { _ = shutdown(current, SHUT_RDWR) }
+        }
+    }
+
+    func request(_ cmd: String, _ args: [String: Any], id: String) throws -> Any {
+        let packet: [String: Any] = ["cmd": cmd, "args": args, "id": id]
+        guard JSONSerialization.isValidJSONObject(packet) else { throw LinkError.invalid }
+        var data = try JSONSerialization.data(withJSONObject: packet, options: [.withoutEscapingSlashes])
+        data.append(10)
+        guard data.count <= 16 * 1024 * 1024 else { throw LinkError.size }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw LinkError.disconnected }
+        defer {
+            lock.withLock { current = -1 }
+            close(fd)
+        }
+        try lock.withLock {
+            if cancelled { throw CancellationError() }
+            current = fd
+        }
+        var one: Int32 = 1
+        // A catalog refresh can include token renewal and retries. Give the connector
+        // time to report its decision, especially for probes that use the plan.
+        let seconds: Int = switch cmd {
+        case "provider.login", "gmail.login", "provider.probe": 600
+        case "provider.models", "provider.select", "provider.logout", "gmail.logout": 150
+        case "broker.next": 10
+        default: 45
+        }
+        var timeout = timeval(tv_sec: seconds, tv_usec: 0)
+        let length = socklen_t(MemoryLayout<timeval>.size)
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, length) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, length) == 0 else {
+            throw LinkError.disconnected
+        }
+        try connectService(fd)
+        try verify(fd)
+        if lock.withLock({ cancelled }) { throw CancellationError() }
+        try data.withUnsafeBytes { bytes in
+            var sent = 0
+            while sent < bytes.count {
+                let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: sent), bytes.count - sent)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { throw LinkError.disconnected }
+                sent += n
+            }
+        }
+        let response = try readReply(fd)
+        guard let body = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
+              let ok = body["ok"] as? Bool else { throw LinkError.invalid }
+        if !ok { throw LinkError.service(body["error"] as? String ?? "The service declined this request.") }
+        guard let result = body["data"] else { throw LinkError.invalid }
+        return result
+    }
+
+    private func connectService(_ fd: Int32) throws {
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let path = socketPath()
+        let capacity = MemoryLayout.size(ofValue: address.sun_path)
+        guard path.utf8.count < capacity else { throw LinkError.invalid }
+        withUnsafeMutableBytes(of: &address.sun_path) { dst in
+            dst.copyBytes(from: path.utf8)
+        }
+        let size = socklen_t(address.sun_len)
+        let code = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, size)
+            }
+        }
+        if code < 0 {
+            if errno == ENOENT || errno == ECONNREFUSED { throw LinkError.absent }
+            throw LinkError.disconnected
+        }
+    }
+
+    // URL.resolvingSymlinksInPath() may return /tmp for /private/tmp. Use the same
+    // kernel spelling as proc_pidpath and the service's canonical path hash.
+    private func canonicalPath(_ url: URL) -> String? {
+        var bytes = [CChar](repeating: 0, count: Int(PATH_MAX))
+        return realpath(url.path, &bytes) == nil ? nil : String(cString: bytes)
+    }
+
+    private func socketPath() -> String {
+        let home = canonicalPath(root) ?? root.path
+        let path = home + "/control.sock"
+        if path.utf8.count <= 103 { return path }
+        let key = SHA256.hash(data: Data(home.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "/private/tmp/helix-\(getuid())-\(key)/control.sock"
+    }
+
+    private func verify(_ fd: Int32) throws {
+        var uid = uid_t(), gid = gid_t()
+        var token = audit_token_t()
+        var length = socklen_t(MemoryLayout<audit_token_t>.size)
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard getpeereid(fd, &uid, &gid) == 0, uid == geteuid(),
+              getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
+              length == MemoryLayout<audit_token_t>.size,
+              proc_pidpath_audittoken(&token, &path, UInt32(path.count)) > 0,
+              let directory = canonicalPath(executable.deletingLastPathComponent()),
+              String(cString: path) == directory + "/helix-service" else {
+            throw LinkError.peer
+        }
+    }
+
+    private func readReply(_ fd: Int32) throws -> Data {
+        var result = Data()
+        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { throw LinkError.disconnected }
+            let end = chunk.withUnsafeBytes { bytes -> Int in
+                guard let start = bytes.baseAddress, let separator = memchr(start, 10, n) else { return n }
+                return start.distance(to: UnsafeRawPointer(separator))
+            }
+            guard result.count + end <= 64 * 1024 * 1024 else { throw LinkError.size }
+            result.append(contentsOf: chunk.prefix(end))
+            if end < n { return result }
+        }
+    }
+}

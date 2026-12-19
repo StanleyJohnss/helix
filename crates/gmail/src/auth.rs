@@ -1,0 +1,434 @@
+//! Google Desktop OAuth. Credentials never cross the model/tool boundary.
+use crate::{Api, mailbox};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use reqwest::{Client, Url};
+use security_framework::passwords;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    path::Path,
+    process::Stdio,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    process::Command,
+    time::timeout,
+};
+
+const READ: &str = "https://www.googleapis.com/auth/gmail.readonly";
+const COMPOSE: &str = "https://www.googleapis.com/auth/gmail.compose";
+const MODIFY: &str = "https://www.googleapis.com/auth/gmail.modify";
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const SERVICE: &str = "Helix Gmail";
+const ITEM_NOT_FOUND: i32 = -25300;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Access {
+    Readonly,
+    Compose,
+    Modify,
+}
+
+impl Access {
+    fn scopes(self) -> &'static [&'static str] {
+        match self {
+            Self::Readonly => &[READ],
+            Self::Compose => &[READ, COMPOSE],
+            Self::Modify => &[MODIFY],
+        }
+    }
+
+    fn verify(self, granted: &str) -> Result<()> {
+        ensure!(
+            self.scopes()
+                .iter()
+                .all(|s| granted.split_ascii_whitespace().any(|g| *s == g)),
+            "Google did not grant the selected Gmail permissions. Reconnect and choose an access level."
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Desktop {
+    client_id: String,
+    client_secret: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Session {
+    pub account: String,
+    pub access: Access,
+    pub token: String,
+    refresh: String,
+    expires: u64,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Credentials {
+    pub desktop: Option<Desktop>,
+    pub session: Option<Session>,
+}
+
+impl Credentials {
+    pub fn status(&self) -> Value {
+        json!({
+            "configured": self.desktop.is_some(),
+            "connected": self.session.is_some(),
+            "account": self.session.as_ref().map(|s| &s.account),
+            "access": self.session.as_ref().map(|s| s.access),
+        })
+    }
+}
+
+/// One atomic item for a single active Google identity. A different data directory
+/// must not automatically pick up the user's regular connector session.
+pub(crate) struct Vault {
+    key: String,
+}
+
+impl Vault {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            key: format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes())),
+        }
+    }
+
+    pub fn load(&self) -> Result<Credentials> {
+        match passwords::get_generic_password(SERVICE, &self.key) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|_| anyhow!("Gmail credentials in Keychain are unreadable.")),
+            Err(e) if e.code() == ITEM_NOT_FOUND => Ok(Credentials::default()),
+            Err(_) => bail!("Could not access Helix Gmail in Keychain."),
+        }
+    }
+
+    pub fn save(&self, credentials: &Credentials) -> Result<()> {
+        if credentials.desktop.is_none() {
+            match passwords::delete_generic_password(SERVICE, &self.key) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.code() == ITEM_NOT_FOUND => return Ok(()),
+                Err(_) => bail!("Could not remove Helix Gmail from Keychain."),
+            }
+        }
+        passwords::set_generic_password(SERVICE, &self.key, &serde_json::to_vec(credentials)?)
+            .map_err(|_| anyhow!("Could not save Helix Gmail in Keychain."))
+    }
+}
+
+pub(crate) async fn import(path: &Path) -> Result<Desktop> {
+    const MAX: u64 = 64 * 1024;
+    ensure!(
+        path.is_absolute(),
+        "Choose a Google Desktop OAuth JSON file."
+    );
+    let metadata = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|_| anyhow!("The selected OAuth client file is unavailable."))?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= MAX,
+        "Choose a regular Google Desktop JSON file under 64 KB."
+    );
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(MAX + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    ensure!(
+        bytes.len() <= MAX as usize,
+        "The OAuth client file is too large."
+    );
+    #[derive(Deserialize)]
+    struct File {
+        installed: Desktop,
+    }
+    let File { installed } = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow!("Choose the original JSON for a Google Desktop app OAuth client."))?;
+    ensure!(
+        installed.client_id.ends_with(".apps.googleusercontent.com")
+            && installed
+                .client_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            && !installed.client_secret.is_empty(),
+        "Invalid Google Desktop OAuth client."
+    );
+    // Ignore any endpoints in the user-provided file.
+    Ok(installed)
+}
+
+fn random() -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow!("Could not start a secure Gmail sign-in."))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn callback_code(request: &str, host: &str, state: &str) -> Result<String> {
+    let invalid = || anyhow!("Invalid Google sign-in callback.");
+    let mut lines = request.split("\r\n");
+    let target = lines
+        .next()
+        .and_then(|l| l.strip_prefix("GET "))
+        .and_then(|v| v.strip_suffix(" HTTP/1.1"))
+        .ok_or_else(invalid)?;
+    ensure!(target.starts_with("/?"), invalid());
+    let mut hosts = lines
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.eq_ignore_ascii_case("host"));
+    ensure!(
+        hosts.next().map(|(_, v)| v.trim()) == Some(host) && hosts.next().is_none(),
+        invalid()
+    );
+    let url = Url::parse(&format!("http://{host}{target}")).map_err(|_| invalid())?;
+    let unique = |name: &str| -> Result<Option<String>> {
+        let mut values = url.query_pairs().filter(|(key, _)| key == name);
+        let first = values.next().map(|(_, v)| v.into_owned());
+        ensure!(values.next().is_none(), invalid());
+        Ok(first)
+    };
+    ensure!(
+        unique("state")?.as_deref() == Some(state),
+        "Google sign-in state mismatch."
+    );
+    ensure!(unique("error")?.is_none(), "Google sign-in declined.");
+    unique("code")?
+        .filter(|code| !code.is_empty())
+        .ok_or_else(invalid)
+}
+
+async fn receive(mut socket: TcpStream, host: &str, state: &str) -> Result<String> {
+    let mut request = Vec::new();
+    let mut buf = [0; 1024];
+    loop {
+        let n = socket.read(&mut buf).await?;
+        ensure!(
+            n != 0 && request.len() + n <= 16384,
+            "Invalid Google sign-in callback."
+        );
+        request.extend_from_slice(&buf[..n]);
+        if request.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let code = callback_code(std::str::from_utf8(&request)?, host, state);
+    let (status, message) = if code.is_ok() {
+        ("200 OK", "Return to Helix to finish connecting Gmail.")
+    } else {
+        (
+            "400 Bad Request",
+            "Sign-in did not complete. Return to Helix.",
+        )
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
+        message.len()
+    );
+    let _ = socket.write_all(response.as_bytes()).await;
+    code
+}
+
+pub(crate) async fn login(
+    desktop: &Desktop,
+    http: &Client,
+    access: Access,
+    expected: Option<&str>,
+) -> Result<Session> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let host = listener.local_addr()?.to_string();
+    let redirect = format!("http://{host}/");
+    let verifier = random()?;
+    let state = random()?;
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let mut url = Url::parse("https://accounts.google.com/o/oauth2/v2/auth")?;
+    url.query_pairs_mut()
+        .append_pair("client_id", &desktop.client_id)
+        .append_pair("redirect_uri", &redirect)
+        .append_pair("response_type", "code")
+        .append_pair("scope", &access.scopes().join(" "))
+        .append_pair("access_type", "offline")
+        .append_pair("prompt", "consent select_account")
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("code_challenge", &challenge)
+        .append_pair("state", &state);
+    if let Some(account) = expected {
+        url.query_pairs_mut()
+            .append_pair("login_hint", mailbox(account)?);
+    }
+    let opened = Command::new("/usr/bin/open")
+        .arg(url.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await?;
+    ensure!(
+        opened.success(),
+        "Could not open Google sign-in in your browser."
+    );
+    let (socket, _) = timeout(Duration::from_secs(180), listener.accept())
+        .await
+        .context("Google sign-in timed out. Try again.")??;
+    drop(listener);
+    let code = timeout(Duration::from_secs(5), receive(socket, &host, &state))
+        .await
+        .context("Google sign-in callback timed out.")??;
+    exchange(
+        desktop,
+        http,
+        access,
+        expected,
+        None,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("code_verifier", &verifier),
+            ("redirect_uri", &redirect),
+        ],
+    )
+    .await
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl Session {
+    pub fn expires_soon(&self) -> bool {
+        self.expires <= now() + 90
+    }
+
+    pub async fn refresh(&self, desktop: &Desktop, http: &Client) -> Result<Session> {
+        exchange(
+            desktop,
+            http,
+            self.access,
+            Some(&self.account),
+            Some(&self.refresh),
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &self.refresh),
+            ],
+        )
+        .await
+    }
+
+    pub async fn revoke(&self, http: &Client) -> bool {
+        http.post("https://oauth2.googleapis.com/revoke")
+            .form(&[("token", &self.refresh)])
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+    }
+}
+
+async fn exchange(
+    desktop: &Desktop,
+    http: &Client,
+    access: Access,
+    expected: Option<&str>,
+    previous: Option<&str>,
+    fields: &[(&str, &str)],
+) -> Result<Session> {
+    let mut parameters = fields.to_vec();
+    parameters.push(("client_id", &desktop.client_id));
+    parameters.push(("client_secret", &desktop.client_secret));
+    let response = http
+        .post(TOKEN_URL)
+        .form(&parameters)
+        .send()
+        .await
+        .map_err(|_| anyhow!("Could not reach Google sign-in."))?;
+    ensure!(
+        response.status().is_success(),
+        "Google rejected the credentials. Reconnect Gmail."
+    );
+    #[derive(Deserialize)]
+    struct Tokens {
+        access_token: String,
+        token_type: String,
+        expires_in: u64,
+        refresh_token: Option<String>,
+        scope: Option<String>,
+    }
+    let tokens: Tokens = response
+        .json()
+        .await
+        .map_err(|_| anyhow!("Google returned incomplete credentials."))?;
+    ensure!(
+        tokens.token_type.eq_ignore_ascii_case("Bearer") && !tokens.access_token.is_empty(),
+        "Google did not return a bearer token."
+    );
+    match tokens.scope {
+        Some(scopes) => access.verify(&scopes)?,
+        None => ensure!(
+            previous.is_some(),
+            "Google did not confirm the Gmail permissions."
+        ),
+    }
+    let refresh = tokens
+        .refresh_token
+        .or_else(|| previous.map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .context("Google did not grant offline Gmail access.")?;
+    let api = Api::new(http, &tokens.access_token);
+    let profile = api.get("profile").await?;
+    let account = mailbox(
+        profile["emailAddress"]
+            .as_str()
+            .context("Google did not confirm the account.")?,
+    )?
+    .to_ascii_lowercase();
+    ensure!(
+        expected.is_none_or(|v| v.eq_ignore_ascii_case(&account)),
+        "The selected Google account does not match this Gmail connection."
+    );
+    Ok(Session {
+        account,
+        access,
+        token: tokens.access_token,
+        refresh,
+        expires: now().saturating_add(tokens.expires_in),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_is_bound_to_the_pending_attempt_even_on_denial() {
+        let host = "127.0.0.1:32123";
+        let parse = |q: &str| {
+            callback_code(
+                &format!("GET /?{q} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+                host,
+                "expected",
+            )
+        };
+        assert_eq!(parse("state=expected&code=accepted").unwrap(), "accepted");
+        assert!(parse("state=wrong&code=invalid").is_err());
+        assert!(parse("state=expected&state=wrong&code=invalid").is_err());
+        assert!(parse("state=expected&error=access_denied&code=invalid").is_err());
+        assert!(
+            parse("state=wrong&error=access_denied")
+                .unwrap_err()
+                .to_string()
+                .contains("mismatch")
+        );
+    }
+
+    #[test]
+    fn partial_consent_does_not_enable_sending() {
+        assert!(Access::Compose.verify(READ).is_err());
+        assert!(Access::Compose.verify(&format!("{READ} {COMPOSE}")).is_ok());
+    }
+}
