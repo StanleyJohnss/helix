@@ -1,5 +1,6 @@
 use crate::{
     Attempts, Provider,
+    limits::PlanLimits,
     net::{SHORT, backoff, decode, identifier},
     state::{Account, Availability, Capabilities, LIMIT, Model},
 };
@@ -25,7 +26,32 @@ fn models(body: &Value) -> Result<Vec<Model>> {
         .iter()
         .filter(|m| m["visibility"] == "list")
         .map(|m| {
+            // Catalogs may expose the fixed levels as strings or presets.
+            // Only retain mode metadata, never provider-supplied instructions.
+            let mut advertises_persistent = m["default_reasoning_level"] == "persistent";
+            let effort_levels = m["supported_reasoning_levels"].as_array().map(|levels| {
+                let mut allowed = Vec::new();
+                for item in levels {
+                    let Some(level) = item.as_str().or_else(|| item["effort"].as_str()) else {
+                        continue;
+                    };
+                    if level == "persistent" {
+                        advertises_persistent = true;
+                    }
+                    if Model::EFFORTS.contains(&level) && !allowed.iter().any(|s| s == level) {
+                        allowed.push(level.to_owned());
+                    }
+                }
+                allowed
+            });
+            let default_effort = m["default_reasoning_level"]
+                .as_str()
+                .filter(|level| Model::EFFORTS.contains(level))
+                .map(str::to_owned);
             Ok(Model {
+                effort_levels,
+                default_effort,
+                advertises_persistent,
                 slug: m["slug"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -82,22 +108,12 @@ fn prepare(mut body: Value, slug: &str) -> Result<Value> {
                 && body.pointer("/reasoning/effort").is_none(),
             "Native Persistent requires a 24h deadline and no effort setting."
         );
-        if let Some(deadline) = input
-            .iter()
-            .rev()
-            .find(|i| i["type"] == "reasoning_deadline")
-        {
-            ensure!(
-                cutoff(deadline)? > Utc::now(),
-                "The native Persistent deadline has expired. Choose local continuation or start a new run."
-            );
-        }
     }
     // Use the same catalog choice for routing and self-identification, on every request.
     let model = identifier(Some(slug)).context("Unexpected Astra catalog identifier.")?;
-    let role = body["instructions"].as_str().unwrap_or(
-        "You are running an isolated capability check. Follow its test instruction exactly.",
-    );
+    let role = body["instructions"]
+        .as_str()
+        .unwrap_or("Follow the user's instructions.");
     body["instructions"] = json!(format!(
         "You are OpenAI GPT-6.3 Astra (model ID {model}), running in Helix, an independent macOS app connected through the user's ChatGPT plan. {role}"
     ));
@@ -165,6 +181,64 @@ fn output(response: &Value) -> &[Value] {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy)]
+enum ModeError {
+    Unavailable(&'static str),
+    InvalidReply(&'static str),
+}
+
+// The first reply must establish a valid deadline. A missing timing item on
+// continuation keeps the existing cutoff. A protocol error in a single run
+// should not disable the mode for every other run on the account.
+fn check_mode(
+    request: &Value,
+    terminal: &Terminal,
+    prior: Option<DateTime<Utc>>,
+) -> Option<ModeError> {
+    use ModeError::{InvalidReply, Unavailable};
+    let persistent = request
+        .pointer("/reasoning/experimental/persistent")
+        .is_some();
+    if let Some(error) = &terminal.failure {
+        return (persistent && error.native_refusal(request)).then_some(Unavailable(
+            "ChatGPT rejected native Persistent. Choose a fixed effort or select Check again in Settings."
+        ));
+    }
+    let response = &terminal.event["response"];
+    if !persistent {
+        let requested = request["reasoning"]["effort"].as_str()?;
+        let actual = response["reasoning"]["effort"].as_str()?;
+        return (requested!=actual).then_some(InvalidReply(
+            "ChatGPT reported a different reasoning effort. Helix stopped before running local tools."
+        ));
+    }
+    let mut expected = prior;
+    for item in output(response)
+        .iter()
+        .filter(|i| i["type"] == "reasoning_deadline")
+    {
+        let Ok(end) = cutoff(item) else {
+            return Some(InvalidReply(
+                "ChatGPT returned an invalid Persistent deadline.",
+            ));
+        };
+        if expected.is_some_and(|deadline| deadline != end) {
+            return Some(InvalidReply(
+                "ChatGPT changed the native Persistent deadline. Helix stopped before running local tools.",
+            ));
+        }
+        if end <= Utc::now() {
+            return Some(InvalidReply(
+                "ChatGPT returned an expired Persistent deadline. Start a new run.",
+            ));
+        }
+        expected = Some(end);
+    }
+    expected.is_none().then_some(Unavailable(
+        "ChatGPT did not confirm a native Persistent deadline. Choose a fixed effort or select Check again in Settings."
+    ))
+}
+
 fn text(response: &Value) -> String {
     output(response)
         .iter()
@@ -207,6 +281,7 @@ struct Failure {
     param: Option<String>,
     status: u16,
     shape: &'static str,
+    rejects_native: bool,
     request_id: Option<String>,
 }
 
@@ -227,13 +302,72 @@ impl Failure {
         )
         .unwrap_or(default)
         .to_owned();
+        // A direct-route rejection may arrive as a detail string. Retain
+        // only the capability classification, never untrusted error prose.
+        let detail = error["message"]
+            .as_str()
+            .or_else(|| error["detail"].as_str())
+            .or_else(|| error.as_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let rejects_native = (detail.contains("clock") || detail.contains("persistent"))
+            && (code == UNSUPPORTED
+                || [
+                    "not supported",
+                    "unsupported",
+                    "not available",
+                    "unavailable",
+                    "not allowed",
+                    "not enabled",
+                    "not permitted",
+                    "unknown parameter",
+                ]
+                .iter()
+                .any(|s| detail.contains(s)));
         Self {
             code,
+            rejects_native,
             param: identifier(error["param"].as_str()).map(String::from),
             status,
             shape,
             request_id,
         }
+    }
+
+    fn native_refusal(&self, body: &Value) -> bool {
+        if self.code == EXCEEDED || self.temporary() {
+            return false;
+        }
+        if self.rejects_native {
+            return true;
+        }
+        let Some(param) = self.param.as_deref() else {
+            return false;
+        };
+        if self.code != UNSUPPORTED
+            && !matches!(
+                self.code.as_str(),
+                "unsupported_value" | "unsupported_parameter" | "unsupported_tool"
+            )
+        {
+            return false;
+        }
+        if param.starts_with("reasoning.experimental.persistent")
+            || matches!(param, "reasoning" | "reasoning.experimental" | "clock")
+        {
+            return true;
+        }
+        // A rejection of an unrelated local tool does not rule out the clock.
+        let idx = param
+            .strip_prefix("tools[")
+            .and_then(|s| s.split_once(']').map(|x| x.0))
+            .or_else(|| {
+                param
+                    .strip_prefix("tools.")
+                    .and_then(|s| s.split('.').next())
+            });
+        idx.and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|i| body["tools"][i]["type"] == "clock")
     }
 
     fn temporary(&self) -> bool {
@@ -315,16 +449,19 @@ struct Terminal {
     emitted: bool,
 }
 
-async fn send(events: Option<&Sender<Value>>, event: Value) -> Result<()> {
-    if let Some(tx) = events {
-        tx.send(event)
-            .await
-            .map_err(|_| anyhow!("ChatGPT event consumer closed."))?;
-    }
-    Ok(())
+async fn send(events: &Sender<Value>, event: Value) -> Result<()> {
+    events
+        .send(event)
+        .await
+        .map_err(|_| anyhow!("ChatGPT event consumer closed."))
 }
 
-async fn consume(response: Response, events: Option<&Sender<Value>>) -> Result<Terminal> {
+async fn consume(
+    response: Response,
+    events: &Sender<Value>,
+    limits: &PlanLimits,
+) -> Result<Terminal> {
+    limits.headers(response.headers());
     let id = request_id(&response);
     let status = response.status().as_u16();
     if !response.status().is_success() {
@@ -348,6 +485,7 @@ async fn consume(response: Response, events: Option<&Sender<Value>>) -> Result<T
         let kind = event["type"]
             .as_str()
             .context("ChatGPT event type missing.")?;
+        limits.event(&event);
         let failure = match kind {
             "response.completed" => {
                 ensure!(
@@ -375,7 +513,11 @@ async fn consume(response: Response, events: Option<&Sender<Value>>) -> Result<T
             _ => {
                 if !matches!(
                     kind,
-                    "response.created" | "response.in_progress" | "response.queued"
+                    "response.created"
+                        | "response.in_progress"
+                        | "response.queued"
+                        | "codex.rate_limits"
+                        | "rate_limits"
                 ) {
                     emitted = true;
                 }
@@ -412,6 +554,7 @@ impl Provider {
                 .send()
                 .await
                 .map_err(|_| anyhow!("ChatGPT model catalog is unreachable."))?;
+            account.session.limits.headers(response.headers());
             if !response.status().is_success() {
                 let error = admission(response).await;
                 if error.temporary() && attempt < 2 {
@@ -433,6 +576,12 @@ impl Provider {
                 a.models = visible;
                 if a.model() != previous.as_deref() {
                     a.capabilities = Capabilities::default();
+                    a.persistent_reason = None;
+                } else if force && matches!(a.capabilities.persistent, Availability::Unavailable) {
+                    // After a plan or workspace change an explicit catalog
+                    // refresh permits a fresh attempt on the next real task.
+                    a.capabilities.persistent = Availability::NotTested;
+                    a.persistent_reason = None;
                 }
                 if a.model().is_none() {
                     a.capabilities.chat = Availability::Unavailable;
@@ -451,7 +600,7 @@ impl Provider {
         &self,
         account: &Account,
         request: Value,
-        events: Option<Sender<Value>>,
+        events: Sender<Value>,
         cancel: CancellationToken,
         attempts: Attempts,
     ) -> Result<Value> {
@@ -459,7 +608,7 @@ impl Provider {
             biased;
             _ = cancel.cancelled() => bail!("ChatGPT request cancelled."),
             _ = account.session.end.cancelled() => bail!("ChatGPT session ended."),
-            result = self.infer(account,request,events.as_ref(),&attempts) => result,
+            result = self.infer(account,request,&events,&attempts) => result,
         }
     }
 
@@ -467,7 +616,7 @@ impl Provider {
         &self,
         account: &Account,
         request: Value,
-        events: Option<&Sender<Value>>,
+        events: &Sender<Value>,
         attempts: &Attempts,
     ) -> Result<Value> {
         self.current(account)?.check_inference()?;
@@ -476,6 +625,20 @@ impl Provider {
         let slug = current.model().context(NO_ASTRA)?;
         let body = prepare(request, slug)?;
         let persistent = body.pointer("/reasoning/experimental/persistent").is_some();
+        let prior = if persistent {
+            body["input"]
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .rev()
+                        .find(|item| item["type"] == "reasoning_deadline")
+                })
+                .map(cutoff)
+                .transpose()?
+        } else {
+            None
+        };
         let web = body["tools"]
             .as_array()
             .is_some_and(|t| t.iter().any(|x| x["type"] == "web_search"));
@@ -488,37 +651,45 @@ impl Provider {
                 .bearer_auth(&credentials.access_token)
                 .json(&body)
                 .header("Accept", "text/event-stream");
-            self.0.state.start_attempt(account, slug)?;
+            // A refresh or backoff can cross the native cutoff.
+            ensure!(
+                prior.is_none_or(|end| end > Utc::now()),
+                "The native Persistent deadline has expired. Start a new run."
+            );
+            self.0
+                .state
+                .start_attempt(account, slug, &body["reasoning"])?;
             attempts.begin();
             let response = request.send().await.map_err(|_| {
                 anyhow!("ChatGPT could not start a response. Check your connection.")
             })?;
-            let mut terminal = consume(response, events).await?;
+            let mut terminal = consume(response, events, &account.session.limits).await?;
             let response = &terminal.event["response"];
             attempts.settle(&response["usage"]);
+            let mode_error = check_mode(&body, &terminal, prior);
             self.0.state.update(account, |a| {
                 a.usage.settle(&response["usage"]);
                 if !a.connected || a.model() != Some(slug) {
                     return;
                 }
-                if let Some(error) = &terminal.failure {
+                if let Some(error) = mode_error {
+                    if let ModeError::Unavailable(reason) = error {
+                        a.capabilities.persistent = Availability::Unavailable;
+                        a.persistent_reason = Some(reason.into());
+                    }
+                } else if let Some(error) = &terminal.failure {
                     if error.code == EXCEEDED {
                         a.usage_limited = true;
                         a.notice = Some(LIMIT.into());
-                    } else if error.code == UNSUPPORTED {
-                        if persistent
-                            && (!web
-                                || error.param.as_deref().is_some_and(|p| {
-                                    p.contains("reasoning") || p.contains("clock")
-                                }))
-                        {
-                            a.capabilities.persistent = Availability::Unavailable;
-                        } else if web && !persistent {
-                            a.capabilities.web_search = Availability::Unavailable;
-                        }
+                    } else if error.code == UNSUPPORTED && web && !persistent {
+                        a.capabilities.web_search = Availability::Unavailable;
                     }
                 } else {
-                    if events.is_some() && !text(response).is_empty() {
+                    if persistent {
+                        a.capabilities.persistent = Availability::Verified;
+                        a.persistent_reason = None;
+                    }
+                    if !text(response).is_empty() {
                         a.capabilities.chat = Availability::Verified;
                     }
                     if web && cited_search(response) {
@@ -526,6 +697,17 @@ impl Provider {
                     }
                 }
             })?;
+            if let Some(ModeError::Unavailable(reason) | ModeError::InvalidReply(reason)) =
+                mode_error
+            {
+                if let Some(error) = terminal.failure {
+                    if !terminal.event.is_null() {
+                        send(events, terminal.event).await?;
+                    }
+                    bail!("{reason} {error}");
+                }
+                bail!("{reason}");
+            }
             if let Some(error) = terminal.failure {
                 // Retry only an explicit temporary refusal, before any output,
                 // usage or local function can have affected the caller.
@@ -543,96 +725,9 @@ impl Provider {
                 }
                 return Err(error.into());
             }
-            if events.is_some() {
-                send(events, terminal.event.clone()).await?;
-            }
+            send(events, terminal.event.clone()).await?;
             return Ok(terminal.event["response"].take());
         }
         unreachable!()
-    }
-
-    pub(super) async fn probe(&self, account: &Account, kind: &str) -> Result<()> {
-        let ask = |body| {
-            self.stream(
-                account,
-                body,
-                None,
-                CancellationToken::new(),
-                Attempts::default(),
-            )
-        };
-        match kind {
-            "chat" => {
-                let result =
-                    ask(json!({"input":[{"role":"user","content":"Reply with exactly OK."}]}))
-                        .await?;
-                ensure!(
-                    text(&result).trim() == "OK",
-                    "Astra completed the request without the expected OK."
-                );
-                self.0
-                    .state
-                    .update(account, |a| a.capabilities.chat = Availability::Verified)?;
-            }
-            "web_search" => {
-                let result = ask(json!({
-                    "input":[{"role":"user","content":"Use web search to find the IANA page about example domains. Reply in one short sentence and cite its URL."}],
-                    "tools":[{"type":"web_search"}]
-                })).await?;
-                ensure!(
-                    cited_search(&result),
-                    "Search was not verified. A completed web search and URL citation are required."
-                );
-            }
-            "persistent" => {
-                let mut body = json!({
-                    "input":[{"role":"user","content":"Call confirm_probe exactly once, then reply with exactly OK after it returns true."}],
-                    "tools":[{"type":"function","name":"confirm_probe","description":"Local connectivity check that returns true.","strict":true,
-                        "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}],
-                    "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}
-                });
-                let first = ask(body.clone()).await?;
-                let deadline = cutoff(
-                    output(&first)
-                        .iter()
-                        .find(|i| i["type"] == "reasoning_deadline")
-                        .context("Native Persistent did not return a deadline.")?,
-                )?;
-                let mut calls = output(&first)
-                    .iter()
-                    .filter(|i| i["type"] == "function_call");
-                let call = calls
-                    .next()
-                    .context("Native Persistent did not request the local check.")?;
-                ensure!(
-                    calls.next().is_none()
-                        && call["name"] == "confirm_probe"
-                        && call["call_id"].is_string(),
-                    "Unexpected Persistent probe call."
-                );
-                let input = body["input"].as_array_mut().unwrap();
-                input.extend(output(&first).iter().cloned());
-                input.push(json!({"type":"function_call_output","call_id":call["call_id"],"output":"true"}));
-                let next = ask(body).await?;
-                if let Some(item) = output(&next)
-                    .iter()
-                    .find(|i| i["type"] == "reasoning_deadline")
-                {
-                    ensure!(
-                        cutoff(item)? == deadline,
-                        "The native Persistent cutoff changed during the probe."
-                    );
-                }
-                ensure!(
-                    text(&next).trim() == "OK",
-                    "Persistent continuation did not return the expected OK."
-                );
-                self.0.state.update(account, |a| {
-                    a.capabilities.persistent = Availability::Verified
-                })?;
-            }
-            _ => bail!("Unknown ChatGPT capability check."),
-        }
-        Ok(())
     }
 }

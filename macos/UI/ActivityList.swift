@@ -27,17 +27,24 @@ struct HelixActivityItem: Identifiable {
     }
 
     @MainActor static func items(_ kind: Kind, in session: HelixSession) -> [Self] {
-        guard session.current, let thread = session.threadID else { return [] }
+        guard session.current, !session.composingNewChat, let thread = session.threadID else { return [] }
         // The service returns active items first, then recent results.
         return session.snapshot.rows(kind.rawValue).map { Self(kind: kind, record: $0, thread: thread) }
     }
 
     @MainActor func latest(in session: HelixSession) -> Self? {
-        guard session.current, session.threadID == thread, !id.isEmpty,
-              let current = session.snapshot.rows(kind.rawValue).first(where: {
-                  $0.recordID == id && $0.string("run", id) == run
-              }) else { return nil }
-        return Self(kind: kind, record: current, thread: thread)
+        guard session.current, !session.composingNewChat, session.threadID == thread, !id.isEmpty else { return nil }
+        if let current = session.snapshot.rows(kind.rawValue).first(where: {
+            $0.recordID == id && $0.string("run", id) == run
+        }) {
+            return Self(kind: kind, record: current, thread: thread)
+        }
+        // A reader may still be looking at an agent when newer completions
+        // push it out of the recent list. Keep it only while the chat owns it.
+        guard kind == .subagent, let row = session.runs.first(where: {
+            $0.recordID == run && $0.string("thread") == thread && !$0.string("parent").isEmpty
+        }) else { return nil }
+        return Self(kind: kind, record: row, thread: thread)
     }
 
     var state: (text: String, symbol: String, color: Color) {
@@ -57,15 +64,15 @@ struct HelixActivityItem: Identifiable {
 
 @MainActor struct HelixActivityButton: View {
     @ObservedObject var session: HelixSession
-    @State private var presented = false
     @State private var hover = false
 
     var body: some View {
-        let count = [HelixActivityItem.Kind.subagent, .command].reduce(0) { total, kind in
+        let presented = session.shownPanel?.isActivity == true
+        let count = session.current && !session.composingNewChat ? [HelixActivityItem.Kind.subagent, .command].reduce(0) { total, kind in
             total + session.snapshot.rows(kind.rawValue).lazy.filter(HelixActivityItem.isActive).count
-        }
+        } : 0
         Button {
-            presented.toggle()
+            if presented { session.activityPanel = nil } else { session.showActivity() }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "list.bullet").font(.system(size: 14, weight: .medium))
@@ -85,47 +92,65 @@ struct HelixActivityItem: Identifiable {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .accessibilityLabel("Subagents and background commands")
+        .accessibilityLabel(presented ? "Hide activity" : "Show subagents and background commands")
         .accessibilityValue("\(count) active")
-        .help("Subagents and background commands")
-        .popover(isPresented: $presented, arrowEdge: .bottom) {
-            HelixActivityPopover(session: session) { presented = false }
-        }
-        .onChange(of: session.threadID) { presented = false }
+        .help(presented ? "Hide activity" : "Show subagents and background commands")
     }
 }
 
-@MainActor struct HelixActivityPopover: View {
+/// An open question and the editor stay usable even in a 540 × 460 window.
+@MainActor struct HelixActivityStrip: View {
     @ObservedObject var session: HelixSession
-    var close: () -> Void = {}
-    // Disclosure state survives the switch to a scrolling layout.
+
+    var body: some View {
+        HStack(spacing: 14) {
+            section(.subagent)
+            section(.command)
+            Spacer()
+            HelixIconButton("xmark", "Hide activity", size: 23) { session.activityPanel = nil }
+        }
+        .padding(.horizontal, 18)
+        .frame(height: 30)
+        .background(Color.helixSidebar)
+    }
+
+    private func section(_ kind: HelixActivityItem.Kind) -> some View {
+        let items = HelixActivityItem.items(kind, in: session)
+        return Menu {
+            ForEach(items) { item in
+                Button {
+                    if let current = item.latest(in: session) { session.showActivity(current) }
+                } label: {
+                    Label(item.state.text + " · " + String(item.title.prefix(48)), systemImage: item.state.symbol)
+                }
+            }
+        } label: {
+            Text(kind.title + " · " + String(items.count))
+        }
+        .disabled(items.isEmpty)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .font(.callout)
+    }
+}
+
+@MainActor struct HelixActivityList: View {
+    @ObservedObject var session: HelixSession
     @State private var agents = HelixActivitySection.Disclosure()
     @State private var commands = HelixActivitySection.Disclosure()
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            sections.fixedSize(horizontal: false, vertical: true)
-            ScrollView { sections }.frame(height: 396)
-        }
-        .frame(width: 360)
-        .frame(maxHeight: 396)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(Color.helixSurface)
-    }
-
-    private var sections: some View {
         VStack(alignment: .leading, spacing: 8) {
             section(.subagent, disclosure: $agents)
             Divider().padding(.horizontal, 8)
             section(.command, disclosure: $commands)
         }
-        .padding(9)
+        .padding(10)
     }
 
     private func section(_ kind: HelixActivityItem.Kind, disclosure: Binding<HelixActivitySection.Disclosure>) -> some View {
         HelixActivitySection(kind: kind, items: HelixActivityItem.items(kind, in: session), disclosure: disclosure) { item in
-            close()
-            if let current = item.latest(in: session) { session.inspector = .activity(current) }
+            if let current = item.latest(in: session) { session.showActivity(current) }
         }
     }
 }
@@ -140,7 +165,7 @@ private struct HelixActivitySection: View {
     let items: [HelixActivityItem]
     @Binding var disclosure: Disclosure
     let select: (HelixActivityItem) -> Void
-    private let limit = 4
+    private var limit: Int { max(5, items.prefix(while: \.active).count) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
@@ -205,7 +230,8 @@ private struct HelixActivityRow: View {
                 Text(verbatim: item.title)
                     .font(item.kind == .command ? .system(size: 12, design: .monospaced) : .body)
                     .foregroundStyle(Color.helixConversation)
-                    .lineLimit(1)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(item.kind == .command ? 1 : 2)
                 Spacer(minLength: 0)
                 Text(state.text)
                     .font(.callout)
@@ -213,13 +239,14 @@ private struct HelixActivityRow: View {
                     .fixedSize()
             }
             .padding(.horizontal, 8)
-            .frame(height: 31)
+            .padding(.vertical, 7)
+            .frame(minHeight: 33)
             .background(hover ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .help(item.title)
-        .accessibilityHint("Show details")
+        .accessibilityHint(item.kind == .subagent ? "Read this subagent’s conversation" : "Show command details")
     }
 }

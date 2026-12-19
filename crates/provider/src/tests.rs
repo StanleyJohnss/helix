@@ -76,11 +76,17 @@ impl Request {
     }
 }
 
+struct Reply {
+    status: u16,
+    headers: String,
+    body: String,
+}
+
 struct Server {
     root: tempfile::TempDir,
     url: String,
     calls: Arc<Mutex<Vec<Request>>>,
-    replies: Arc<Mutex<VecDeque<(u16, String)>>>,
+    replies: Arc<Mutex<VecDeque<Reply>>>,
     listener: JoinHandle<()>,
 }
 
@@ -128,13 +134,21 @@ impl Server {
                     auth,
                     body: String::from_utf8(data).unwrap(),
                 });
-                let (status, body) = responses
+                let Reply {
+                    status,
+                    headers,
+                    body,
+                } = responses
                     .lock()
                     .unwrap()
                     .pop_front()
-                    .unwrap_or((400, String::new()));
+                    .unwrap_or_else(|| Reply {
+                        status: 400,
+                        headers: String::new(),
+                        body: String::new(),
+                    });
                 let reply = format!(
-                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nX-Request-ID: req_fixture\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} Fixture\r\n{headers}Content-Length: {}\r\nX-Request-ID: req_fixture\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.get_mut().write_all(reply.as_bytes()).await;
@@ -161,10 +175,14 @@ impl Server {
         }
     }
     fn push(&self, status: u16, body: impl ToString) {
-        self.replies
-            .lock()
-            .unwrap()
-            .push_back((status, body.to_string()));
+        self.push_headers(status, body, String::new());
+    }
+    fn push_headers(&self, status: u16, body: impl ToString, headers: String) {
+        self.replies.lock().unwrap().push_back(Reply {
+            status,
+            headers,
+            body: body.to_string(),
+        });
     }
     fn discovery(&self) {
         self.push(200,json!({"issuer":self.url,"jwks_uri":format!("{}/keys",self.url),"revocation_endpoint":format!("{}/revoke",self.url)}));
@@ -221,6 +239,22 @@ async fn fixture() -> Result<(tempfile::TempDir, Server, Provider, Account)> {
     let provider = Provider::open(root.path(), server.http(), Arc::new(Memory::default()))?;
     let account = provider.connect(registration(), credentials()).await?;
     Ok((root, server, provider, account))
+}
+
+async fn run(provider: &Provider, account: &Account, request: Value) -> Result<Value> {
+    let (tx, _rx) = mpsc::channel(16);
+    provider
+        .respond(&account.id, request, tx, CancellationToken::new())
+        .await
+}
+
+fn persistent_request() -> Value {
+    json!({
+        "input":[{"role":"user","content":"Check the local task status."}],
+        "instructions":"Use only the local jobs tool.",
+        "tools":[{"type":"function","name":"jobs","parameters":{"type":"object","properties":{}}}],
+        "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}
+    })
 }
 
 #[tokio::test]
@@ -356,12 +390,7 @@ async fn signed_identity_without_plan_permission_cannot_infer() -> Result<()> {
         .connect(Account::register(grant.client, subject, email), credentials)
         .await?;
     assert!(next.connected && !next.plan_enabled);
-    assert!(
-        provider
-            .command("probe", json!({"kind":"chat"}))
-            .await
-            .is_err()
-    );
+    assert!(run(&provider, &next, json!({"input":[]})).await.is_err());
     assert!(
         !server
             .calls
@@ -399,14 +428,24 @@ async fn simultaneous_agents_renew_once_and_restore_the_same_registration() -> R
         std::fs::metadata(&registry)?.permissions().mode() & 0o777,
         0o600
     );
-    let metadata = std::fs::read_to_string(registry)?;
+    let metadata = std::fs::read_to_string(&registry)?;
     assert!(
         !["new-access", "new-refresh", "test-identity"]
             .iter()
             .any(|s| metadata.contains(s))
     );
+    // Registrations saved before effort selection have only these model fields.
+    let mut legacy: Value = serde_json::from_str(&metadata)?;
+    legacy["accounts"][0]["models"] =
+        json!([{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra"}]);
+    std::fs::write(&registry, serde_json::to_vec(&legacy)?)?;
     let reopened = Provider::open(root.path(), server.http(), vault)?;
     assert!(reopened.0.state.host == host && reopened.status()["account"] == account.id);
+    assert_eq!(
+        reopened.status()["effort_levels"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+    assert!(reopened.status()["persistent_available"].is_null());
     let fresh = reopened.0.state.get(&account.id)?;
     assert!(reopened.credentials(&fresh).await?.refresh_token == "new-refresh");
     Ok(())
@@ -494,12 +533,7 @@ async fn limit_during_a_stream_pauses_the_account_across_restart() -> Result<()>
     drop(provider);
     let reopened = Provider::open(root.path(), server.http(), vault)?;
     assert_eq!(reopened.status()["usage_limited"], true);
-    assert!(
-        reopened
-            .command("probe", json!({"kind":"chat"}))
-            .await
-            .is_err()
-    );
+    assert!(run(&reopened, &account, json!({"input":[]})).await.is_err());
     assert_eq!(server.calls.lock().unwrap().len(), 2);
     Ok(())
 }
@@ -642,8 +676,8 @@ async fn concurrent_runs_keep_partial_token_counts_and_distinct_cache_gaps() -> 
 }
 
 #[tokio::test]
-async fn interrupted_or_wrong_chat_answers_never_verify_the_plan_probe() -> Result<()> {
-    let (_root, server, provider, _account) = fixture().await?;
+async fn interrupted_or_incomplete_responses_never_verify_chat() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
     server.models();
     server.events(&[json!({"type":"response.output_text.delta","delta":"OK"})]);
     server.events(&[json!({"type":"response.incomplete","response":{
@@ -652,14 +686,15 @@ async fn interrupted_or_wrong_chat_answers_never_verify_the_plan_probe() -> Resu
         json!([{"type":"message","content":[{"type":"output_text","text":"Unexpected"}]}]),
         Value::Null,
     );
-    for expected in ["interrupted", "response.incomplete", "expected OK"] {
-        let err = provider
-            .command("probe", json!({"kind":"chat"}))
+    for expected in ["interrupted", "response.incomplete"] {
+        let err = run(&provider, &account, json!({"input":[]}))
             .await
             .unwrap_err();
         assert!(err.to_string().contains(expected));
         assert_eq!(provider.status()["capabilities"]["chat"], "Not tested");
     }
+    run(&provider, &account, json!({"input":[]})).await?;
+    assert_eq!(provider.status()["capabilities"]["chat"], "Verified");
     assert_eq!(provider.status()["usage"]["missing_output_tokens"], 3);
     Ok(())
 }
@@ -695,7 +730,7 @@ async fn no_visible_astra_skips_all_generation() -> Result<()> {
 
 #[tokio::test]
 async fn a_search_needs_a_safe_public_citation_to_count_as_verified() -> Result<()> {
-    let (_root, server, provider, _account) = fixture().await?;
+    let (_root, server, provider, account) = fixture().await?;
     server.models();
     for url in [
         "file:///private/fixture",
@@ -707,14 +742,14 @@ async fn a_search_needs_a_safe_public_citation_to_count_as_verified() -> Result<
                 "annotations":[{"type":"url_citation","url":url,"title":"IANA","start_index":9,"end_index":13}]}]}
         ]),Value::Null);
     }
-    let args = json!({"kind":"web_search"});
-    assert!(provider.command("probe", args.clone()).await.is_err());
+    let args = json!({"input":[{"role":"user","content":"Look up example domains."}],"tools":[{"type":"web_search"}]});
+    run(&provider, &account, args.clone()).await?;
     assert_eq!(
         provider.status()["capabilities"]["web_search"],
         "Not tested"
     );
-    let result = provider.command("probe", args).await?;
-    assert_eq!(result["capabilities"]["web_search"], "Verified");
+    run(&provider, &account, args).await?;
+    assert_eq!(provider.status()["capabilities"]["web_search"], "Verified");
     let calls = server.calls.lock().unwrap();
     assert_eq!(calls[1].json()["tools"], json!([{"type":"web_search"}]));
     assert_eq!(calls[1].json()["input"].as_array().unwrap().len(), 1);
@@ -722,14 +757,14 @@ async fn a_search_needs_a_safe_public_citation_to_count_as_verified() -> Result<
 }
 
 #[tokio::test]
-async fn only_a_completed_preserved_deadline_roundtrip_proves_persistent() -> Result<()> {
-    let (_root, server, provider, _account) = fixture().await?;
+async fn a_real_continuation_preserves_the_native_deadline_and_usage() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
     server.models();
     let first = json!([
         {"type":"reasoning_deadline","deadline":(Utc::now()+chrono::Duration::hours(24)).to_rfc3339()},
         {"type":"reasoning","encrypted_content":"fixture"},
         {"type":"message","phase":"commentary","content":[{"type":"output_text","text":"Checking."}]},
-        {"type":"function_call","call_id":"local","name":"confirm_probe","namespace":"helix","arguments":"{}"}
+        {"type":"function_call","call_id":"local","name":"jobs","namespace":"helix","arguments":"{}"}
     ]);
     server.complete(
         first.clone(),
@@ -737,9 +772,14 @@ async fn only_a_completed_preserved_deadline_roundtrip_proves_persistent() -> Re
     );
     server.complete(json!([{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"OK"}]}]),
         json!({"input_tokens":200,"output_tokens":5,"input_tokens_details":{"cached_tokens":150}}));
-    let status = provider
-        .command("probe", json!({"kind":"persistent"}))
-        .await?;
+    let mut request = persistent_request();
+    let response = run(&provider, &account, request.clone()).await?;
+    let input = request["input"].as_array_mut().unwrap();
+    input.extend(response["output"].as_array().unwrap().iter().cloned());
+    input.push(json!({"type":"function_call_output","call_id":"local","output":"[]"}));
+    run(&provider, &account, request).await?;
+    let status = provider.status();
+    assert_eq!(status["persistent_available"], true);
     assert_eq!(status["capabilities"]["persistent"], "Verified");
     assert_eq!(status["usage"]["cache_ratio"], 0.7);
     assert_eq!(status["models"][0]["slug"], "other");
@@ -765,5 +805,178 @@ async fn only_a_completed_preserved_deadline_roundtrip_proves_persistent() -> Re
         first.as_array().unwrap()
     );
     assert_eq!(body["input"][5]["call_id"], "local");
+    Ok(())
+}
+
+#[tokio::test]
+async fn billing_uses_only_the_selected_catalog_effort() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.push(200,json!({"models":[{"visibility":"list","slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra",
+        "supported_reasoning_levels":[{"effort":"low"},{"effort":"xhigh"},{"effort":"persistent"}],
+        "default_reasoning_level":"low"
+    }]}));
+    server.complete(json!([]), Value::Null);
+    let status = provider.command("models", json!({})).await?;
+    assert_eq!(status["effort_levels"], json!(["low", "xhigh"]));
+    assert_eq!(status["default_effort"], "low");
+    assert_eq!(status["persistent_available"], true);
+    assert_ne!(status["capabilities"]["persistent"], "Verified");
+    for invalid in ["max", "none", "persistent"] {
+        assert!(
+            run(
+                &provider,
+                &account,
+                json!({"input":[],"reasoning":{"effort":invalid}})
+            )
+            .await
+            .is_err()
+        );
+    }
+    let mut mixed = persistent_request();
+    mixed["reasoning"]["effort"] = json!("low");
+    assert!(run(&provider, &account, mixed).await.is_err());
+    run(
+        &provider,
+        &account,
+        json!({"input":[],"reasoning":{"effort":"xhigh"}}),
+    )
+    .await?;
+    server.events(&[json!({"type":"response.completed","response":{
+        "reasoning":{"effort":"low"},"output":[{"type":"message","content":[{"text":"Downgraded"}]}]
+    }})]);
+    assert!(
+        run(
+            &provider,
+            &account,
+            json!({"input":[],"reasoning":{"effort":"xhigh"}})
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(provider.status()["capabilities"]["chat"], "Not tested");
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1].json()["reasoning"], json!({"effort":"xhigh"}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_expired_or_replaced_deadline_does_not_authorize_further_work() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    let expired = json!({"type":"reasoning_deadline","deadline":(Utc::now()-chrono::Duration::minutes(1)).to_rfc3339()});
+    let mut request = persistent_request();
+    request["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(expired.clone());
+    assert!(run(&provider, &account, request.clone()).await.is_err());
+    assert_eq!(server.calls.lock().unwrap().len(), 1);
+    server.complete(json!([expired]), Value::Null);
+    assert!(
+        run(&provider, &account, persistent_request())
+            .await
+            .is_err()
+    );
+    assert_ne!(provider.status()["capabilities"]["persistent"], "Verified");
+    request["input"][1]["deadline"] = json!((Utc::now() + chrono::Duration::hours(1)).to_rfc3339());
+    server.complete(json!([{"type":"reasoning_deadline","deadline":(Utc::now()+chrono::Duration::hours(24)).to_rfc3339()}]),Value::Null);
+    assert!(run(&provider, &account, request).await.is_err());
+    assert_eq!(server.calls.lock().unwrap().len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn persistent_is_attempted_without_a_probe_and_never_silently_substituted() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    server.complete(
+        json!([{"type":"function_call","name":"workspace","call_id":"unconfirmed"}]),
+        json!({"input_tokens":4,"output_tokens":1}),
+    );
+    let status = provider.command("models", json!({})).await?;
+    assert!(status["persistent_available"].is_null());
+    assert_eq!(
+        status["effort_levels"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+    let error = run(&provider, &account, persistent_request())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("deadline"));
+    let status = provider.status();
+    assert_eq!(status["persistent_available"], false);
+    assert_eq!(status["capabilities"]["persistent"], "Unavailable");
+    assert_eq!(status["usage"]["input_tokens"], 4);
+    assert!(
+        run(&provider, &account, persistent_request())
+            .await
+            .is_err()
+    );
+    assert_eq!(server.calls.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_clock_refusal_is_distinct_from_an_unrelated_unsupported_tool() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    for index in [0, 1] {
+        server.push(400,json!({"error":{"code":"subscription_sharing_unsupported_capability","param":format!("tools[{index}].type")}}));
+    }
+    assert!(
+        run(&provider, &account, persistent_request())
+            .await
+            .is_err()
+    );
+    assert!(provider.status()["persistent_available"].is_null());
+    let error = run(&provider, &account, persistent_request())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Persistent"));
+    assert_eq!(provider.status()["persistent_available"], false);
+    server.models();
+    let refreshed = provider.command("models", json!({})).await?;
+    assert!(refreshed["persistent_available"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_windows_only_follow_their_own_session_and_authentic_metadata() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    let now = Utc::now().timestamp();
+    server.push_headers(200,json!({"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","visibility":"list"}]}),
+        format!("x-codex-primary-used-percent: 14.5\r\nx-codex-primary-window-minutes: 300\r\nx-codex-primary-reset-at: {}\r\nx-ratelimit-remaining-tokens: 1\r\n",now+300));
+    let status = provider.command("models", json!({})).await?;
+    assert_eq!(status["limits"]["account"], account.id);
+    assert_eq!(status["limits"]["windows"][0]["period"], "fiveHours");
+    assert_eq!(status["limits"]["windows"][0]["remaining"], 85.5);
+    server.events(&[
+        json!({"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":16,"window_minutes":300,"reset_at":now+300},
+            "secondary":{"used_percent":42,"window_minutes":10080,"reset_at":now+86400}}}),
+        json!({"type":"response.output_text.delta","delta":"fixture","rate_limits":{"primary":{"used_percent":99,"window_minutes":300}}}),
+        json!({"type":"response.completed","response":{"output":[]}})
+    ]);
+    run(&provider, &account, json!({"input":[]})).await?;
+    let windows = provider.status()["limits"]["windows"].clone();
+    assert_eq!(windows[0]["remaining"], 84.0);
+    assert_eq!(windows[1]["period"], "weekly");
+    assert_eq!(windows[1]["resets_at"], now + 86400);
+    let other = provider
+        .connect(
+            Account::register("other".into(), "subject".into(), account.email.clone()),
+            credentials(),
+        )
+        .await?;
+    assert!(provider.status()["limits"].is_null());
+    provider.0.state.select(&account)?;
+    assert_eq!(provider.status()["limits"]["windows"], windows);
+    server.discovery();
+    server.push(200, "");
+    let logged_out = provider
+        .command("logout", json!({"account":account.id}))
+        .await?;
+    assert!(logged_out["limits"].is_null());
+    assert!(provider.read(&other).await?.is_some());
     Ok(())
 }

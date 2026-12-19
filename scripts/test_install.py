@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Exercise local installation with fresh signing keys, a temporary home and release binaries."""
+
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import shutil
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+
+
+def wait_until(check):
+    end = time.monotonic() + 20
+    while time.monotonic() < end:
+        if check():
+            return
+        time.sleep(0.1)
+    raise RuntimeError("Timed out waiting for the isolated service")
+
+
+def scenario(scratch):
+    checkout, home = scratch / "source", scratch / "home"
+    build = checkout / "target/release"
+    tools = checkout / "target/helix-tools" / (platform.machine() + "-14.4")
+    support = home / "Library/Application Support"
+    support.mkdir(parents=True)
+    for pattern in (
+        "desktop/package.py", "scripts/install.sh", "scripts/build.sh", "macos/Info.plist",
+        "macos/System/build.sh", "macos/System/Wake*.swift", "macos/System/org.helix.*.plist",
+        "macos/Browser/build.sh", "macos/Browser/BridgeProtocol.swift", "macos/Browser/Host/main.swift",
+        "macos/Browser/Extension/*.js", "macos/Browser/Extension/manifest.json", "macos/Browser/help.json",
+        "assets/macos/Helix.icns", "assets/macos/helixTemplate*.png",
+        "assets/macos/Fonts/Inter*.ttf", "assets/macos/Fonts/Inter-OFL.txt",
+    ):
+        for source in ROOT.glob(pattern):
+            dest = checkout / source.relative_to(ROOT)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(source, dest)
+    build.mkdir(parents=True)
+    for name in ("Helix", "helix-service", "helix-update", "helix-worker"):
+        shutil.copy(TARGET / "release" / name, build / name)
+    (tools / "bin").mkdir(parents=True)
+    for item in ("bin/rg", "ripgrep-15.2.0.txt"):
+        shutil.copy(TARGET / "helix-tools" / tools.name / item, tools / item)
+
+    env = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(scratch) + "/",
+               HELIX_SIGN_IDENTITY="-", PATH="/usr/bin:/bin:/usr/sbin:/sbin",
+               LANG="en_US.UTF-8", MACOSX_DEPLOYMENT_TARGET="14.4")
+
+    def run(*args, rejected=False):
+        result = subprocess.run(args, cwd=checkout, env=env, capture_output=True)
+        if (result.returncode != 0) != rejected:
+            raise RuntimeError(f"Unexpected result from {args[0]} (exit {result.returncode})")
+
+    package = ["/usr/bin/python3", "-I", "-B", "desktop/package.py", build, tools, "false", "false"]
+    install = "scripts/install.sh"
+    original = checkout / "dist/Helix.app"
+    apps = home / "Applications"
+    live = apps / "Helix.app"
+    feed = apps / ".helix-update-feed.noindex"
+    private = checkout / ".helix-local/update"
+    run(*package)
+    inode = original.stat().st_ino
+    run(install, "--check")
+    assert not apps.exists() and not (private / "installation.json").exists()
+    # Reject an indirect target, an existing app, an unrelated feed and a changed signature.
+    apps.symlink_to(support)
+    run(install, rejected=True)
+    assert not (support / "Helix.app").exists()
+    apps.unlink()
+    live.mkdir(parents=True)
+    (live / "other").touch()
+    run(install, rejected=True)
+    assert (live / "other").exists() and original.stat().st_ino == inode
+    live.rename(home / "unrelated")
+    feed.mkdir(mode=0o700)
+    run(install, rejected=True)
+    feed.rmdir()
+    plist = original / "Contents/Info.plist"
+    valid = plist.read_bytes()
+    plist.write_bytes(valid + b"\n")
+    run(install, "--check", rejected=True)
+    plist.write_bytes(valid)
+    mode = plist.stat().st_mode & 0o777
+    plist.chmod(mode | 0o020)
+    run(install, "--check", rejected=True)
+    plist.chmod(mode)
+    run(install)
+    assert live.stat().st_ino == inode and not original.exists()
+    assert feed.stat().st_mode & 0o777 == 0o700
+    assert (private / "installation.json").stat().st_mode & 0o777 == 0o600
+    print("Verified the move, ownership checks, signature check and refusal to overwrite another app.")
+
+    lock = feed / ".stage.lock"
+    lock.symlink_to(home / "outside-channel")
+    run(build / "helix-update", "stage", private, live, feed, rejected=True)
+    assert not (home / "outside-channel").exists() and not (feed / "latest.json").exists()
+    lock.unlink()
+
+    # A checkout that lost its signing key must never silently adopt another one.
+    key = private / "channel.key"
+    saved = private / "test-saved.key"
+    key.rename(saved)
+    run(*package, rejected=True)
+    assert not key.exists()
+    run(build / "helix-update", "key", private)
+    run(*package, rejected=True)
+    assert not original.exists() and not (feed / "latest.json").exists()
+    saved.replace(key)
+
+    template = checkout / "macos/Info.plist"
+    info = plistlib.loads(template.read_bytes())
+    info["HelixInstallTest"] = True
+    template.write_bytes(plistlib.dumps(info))
+    run(*package)
+    manifest = json.loads((feed / "latest.json").read_bytes())
+    assert manifest["release"]["version"] == info["CFBundleShortVersionString"]
+    assert manifest["release"]["build"] > plistlib.loads(valid)["HelixBuild"]
+    assert live.stat().st_ino == inode and not original.exists()
+    assert (live / "Contents/Info.plist").read_bytes() == valid
+    print("Verified the channel binding and update staging without replacing the installed bundle.")
+
+    # No UI, account authorization, registrations or installation of the staged update.
+    service = subprocess.Popen([live / "Contents/MacOS/helix-service"], env=env, cwd=home,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    try:
+        socket = support / "org.helix.desktop/control.sock"
+        wait_until(socket.exists)
+        run(install, "--undo", rejected=True)
+
+        def prepared():
+            return any(p.parent != feed and json.loads(p.read_bytes()) == manifest
+                       for p in apps.glob(".helix-update-*.noindex/latest.json"))
+
+        wait_until(prepared)
+        assert service.poll() is None
+    finally:
+        if service.poll() is None:
+            service.terminate()
+        assert service.wait(12) == 0
+    wait_until(lambda: not socket.exists())
+    run(install, "--undo")
+    assert original.stat().st_ino == inode and not live.exists()
+    assert not (private / "installation.json").exists() and (feed / "latest.json").is_file()
+    assert (support / "org.helix.desktop/history.sqlite3").is_file()
+    run("codesign", "--verify", "--deep", "--strict", original)
+    print("The service prepared the hidden update and blocked a live move. Undo preserved data and signatures.")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(dir="/private/tmp", prefix=".hi-", suffix=".noindex") as temp:
+        scenario(Path(temp))

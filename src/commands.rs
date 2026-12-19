@@ -34,6 +34,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         "wake.refresh" => return calendar::refresh(app).await,
         "stop" => return Ok(json!({})),
         "history.before" => return history::before(&app.db.lock(), a),
+        "activity.transcript" => return activity::transcript(&app.db.lock(), a),
         "job.control" => {
             let (run, job) = (required(a, "run")?, required(a, "job")?);
             ensure!(
@@ -104,10 +105,19 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         let result = match cmd {
             "project.create" => new_project(app, db, a)?,
             "thread.create" => chats::create(db, &a["project"], a["title"].as_str().unwrap_or("New chat"))?,
+            "chat.start" => {
+                // First send and its thread are one transaction. A rejected
+                // submission leaves the original draft entirely in the UI.
+                chats::insert(db, required(a, "thread")?, &a["project"], "New chat")?;
+                new_run(app, db, a, false)?
+            }
             "thread.assign" => chats::assign(app, db, a)?,
             "thread.pin" => chats::pin(db, a)?,
+            "thread.rename" => chats::rename(db, a)?,
             "project.delete" | "thread.delete" => remove(app, db, a, cmd == "project.delete")?,
             "send" => new_run(app, db, a, false)?,
+            "followup.queue" => followups::queue(db, a, id)?,
+            "followup.retract" => followups::retract(db, a)?,
             "answer" => {
                 answer(db, a)?;
                 json!({})
@@ -274,8 +284,16 @@ pub fn validate_accounts(profiles: &Value, a: &Value) -> Result<String> {
         );
         if a["mode"] == "persistent" {
             ensure!(
-                provider["capabilities"]["persistent"] != "Unavailable",
-                "Persistent is unavailable. Select Local continuation explicitly."
+                provider["persistent_available"] != false
+                    && provider["capabilities"]["persistent"] != "Unavailable",
+                "Persistent is unavailable for this account. Choose a different reasoning effort."
+            );
+        } else if let Some(level) = a["effort"].as_str() {
+            ensure!(
+                provider["effort_levels"]
+                    .as_array()
+                    .is_some_and(|levels| levels.iter().any(|v| v == level)),
+                "This effort is no longer available. Choose another level before sending."
             );
         }
     }
@@ -504,6 +522,17 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         "Unknown tool grant"
     );
     let mode = a["mode"].as_str().unwrap_or("local");
+    let effort = match a.get("effort") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let level = value.as_str().context("Invalid reasoning effort")?;
+            ensure!(
+                mode == "local" && matches!(level, "low" | "medium" | "high" | "xhigh" | "max"),
+                "Choose one fixed effort or Persistent."
+            );
+            Some(level)
+        }
+    };
     ensure!(
         matches!(mode, "persistent" | "local"),
         "Choose Local or Persistent"
@@ -563,12 +592,12 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     let id = uuid();
     let at = now();
     db.execute(
-        "INSERT INTO runs(id,thread,root_run,cwd,account,gmail,mode,grants,status,started,budget,instructions,scheduled)
-        VALUES(?,?,?,?,?,?,?,?,'ready',?,2048,?,?)",
-        params![id, thread, id, path.to_str().context("Choose a UTF-8 path")?, account, gmail, mode, serde_json::to_string(&grants)?, at, instructions, scheduled],
+        "INSERT INTO runs(id,thread,root_run,cwd,account,gmail,mode,effort,grants,status,started,budget,instructions,scheduled)
+        VALUES(?,?,?,?,?,?,?,?,?,'ready',?,2048,?,?)",
+        params![id, thread, id, path.to_str().context("Choose a UTF-8 path")?, account, gmail, mode, effort, serde_json::to_string(&grants)?, at, instructions, scheduled],
     )?;
     let title = if prior.is_empty() && scope[2] == "New chat" {
-        clip(text.lines().next().unwrap_or(text), 85)
+        clip(text.trim().lines().next().unwrap_or(text), 85)
     } else {
         s(&scope[2]).to_owned()
     };
@@ -600,6 +629,9 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         text,
         json!({"source_id":source,"files":files.iter().filter_map(|v|Path::new(s(v)).file_name().and_then(|v|v.to_str())).collect::<Vec<_>>()}),
     )?;
+    if !scheduled && prior.is_empty() && scope[2] == "New chat" && a["auto_title"] == true {
+        titles::queue(db, &r, &title)?;
+    }
     if r.has("search") {
         let topic = a["topic"]
             .as_str()
@@ -694,6 +726,11 @@ fn control(
             }
         }
         "steer" => {
+            ensure!(
+                a.get("revision").is_none_or(|v| v == r.revision)
+                    && a.get("account").is_none_or(|v| v == &r.account),
+                "The task changed. Review it before interrupting."
+            );
             let text = required(a, "text")?;
             ensure!(text.len() <= 256 * 1024, "Message too long");
             invalidate(db, run)?;
@@ -729,22 +766,25 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     let thread = threads
         .iter()
         .find(|t| t["id"] == a["thread"])
-        .or_else(|| threads.first())
+        .or_else(|| (a["draft"] != true).then(|| threads.first()).flatten())
         .map(|t| s(&t["id"]));
     let mut runs = rows(
         &db,
-        "SELECT json_object('id',id,'thread',thread,'parent',parent,'status',status,
-        'started',started,'ended',ended,'mode',mode,'account',account,'gmail',gmail,'grants',json(grants),
+        "SELECT json_object('id',id,'thread',thread,'parent',parent,'status',status,'revision',revision,
+        'started',started,'ended',ended,'mode',mode,'effort',effort,'account',account,'gmail',gmail,'grants',json(grants),
         'error',error,'deadline',deadline,'usage',json_object('input',input,'output',output,'cached',cached,'missing',missing))
         FROM runs WHERE thread=? ORDER BY rowid",
         [thread],
     )?;
     let mut metrics = db.prepare_cached(
         "SELECT coalesce(sum(attempts),0),coalesce(sum(duration_ms),0),
-        (SELECT input FROM requests WHERE run=?1 AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1)
+        (SELECT input FROM requests WHERE run=?1 AND kind!='title' AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1)
         FROM requests WHERE run=?1",
     )?;
     for run in &mut runs {
+        if let Some(stage) = activity::stage(&db, run)? {
+            run["stage"] = json!(stage);
+        }
         let (count, duration, last): (i64, i64, Option<i64>) = metrics
             .query_row([s(&run["id"])], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -759,6 +799,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     });
     let page = history::snapshot(&db, thread, &mut after, previous, a["windowed"] == true)?;
     let subagents = activity::subagents(&db, thread)?;
+    let followups = followups::list(&db, thread)?;
     let background_commands = activity::commands(&db, thread)?;
     let questions = rows(
         &db,
@@ -783,7 +824,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     Ok(
         json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,"has_earlier":after.is_none().then_some(page.earlier),
         "projects":projects,"threads":threads,"thread":thread,"runs":runs,"events":page.events,
-        "subagents":subagents,"background_commands":background_commands,
+        "subagents":subagents,"background_commands":background_commands,"followups":followups,
         "questions":questions,"artifacts":page.artifacts,"schedules":schedules,"wake":app.wake.lock().clone(),
         "provider":profiles["provider"],"gmail":profiles["gmail"],"bytes":bytes,"fixture":app.fixture}),
     )

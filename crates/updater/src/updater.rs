@@ -55,11 +55,16 @@ impl Updater {
                 .build()?;
             Channel::Secure(Url::parse(endpoint)?, http)
         } else {
-            Channel::Local(
-                app.parent()
-                    .context("Application folder not found.")?
-                    .join("Updates"),
-            )
+            let parent = app.parent().context("Application folder not found.")?;
+            let installed = info.user_feed.is_some()
+                && std::env::home_dir()
+                    .and_then(|home| home.canonicalize().ok())
+                    .is_some_and(|home| app == home.join("Applications/Helix.app"));
+            Channel::Local(parent.join(if installed {
+                bundle::USER_FEED
+            } else {
+                "Updates"
+            }))
         };
         let status =
             json!({"state":"idle","build":info.build,"version":info.version,"progress":0.0});
@@ -191,7 +196,11 @@ impl Updater {
         if cache.staged.as_ref().is_none_or(|s| {
             s.manifest.release != *release || !s.dir.path().join("Helix.app").exists()
         }) {
-            let dir=tempfile::Builder::new().prefix(".helix-update-").tempdir_in(self.app.parent().unwrap())
+            // This sibling holds the downloaded app, then the previous bundle after a swap.
+            let dir = tempfile::Builder::new()
+                .prefix(".helix-update-")
+                .suffix(".noindex")
+                .tempdir_in(self.app.parent().unwrap())
                 .context("Helix needs a writable app folder. Move it to your Applications folder and reopen it.")?;
             std::fs::set_permissions(
                 dir.path(),

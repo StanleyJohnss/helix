@@ -114,5 +114,5 @@ def scenario(folder):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="helix-rollback-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix=".helix-rollback-", suffix=".noindex", dir="/tmp") as tmp:
         scenario(Path(tmp).resolve())

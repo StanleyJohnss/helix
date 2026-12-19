@@ -27,7 +27,7 @@ impl Startup {
 pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(version <= 4, "This database needs a newer Helix version");
+    ensure!(version <= 5, "This database needs a newer Helix version");
     let mut tx = db.transaction()?;
     if version == 0 {
         tx.execute_batch(include_str!("schema.sql"))?;
@@ -41,8 +41,13 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     if version < 4 {
         tx.execute_batch(include_str!("migration_004.sql"))?;
     }
+    if version < 5 {
+        tx.execute_batch(include_str!("migration_005.sql"))?;
+    }
     helix_memory::init(&tx)?;
     helix_calendar::init(&tx)?;
+    scratch::init(&tx)?;
+    titles::init(&tx)?;
     let archived = recover(&tx, root)?;
     // Defer posting the change until the independently launched UI has read
     // its first snapshot. Ordinary launches commit immediately in Updates::new.
@@ -54,8 +59,9 @@ fn recover(tx: &Connection, root: &Path) -> Result<Vec<PathBuf>> {
     let mut archived = vec![];
     tx.execute_batch(
         "UPDATE runs SET status='ready' WHERE status='running';
-        UPDATE runs SET missing=missing+1 WHERE id IN (SELECT run FROM requests WHERE status='pending');
-        UPDATE requests SET status='interrupted' WHERE status='pending';
+        UPDATE runs SET missing=missing+(SELECT count(*) FROM requests q WHERE q.run=runs.id AND q.status='pending')
+          WHERE id IN (SELECT run FROM requests WHERE status='pending');
+        UPDATE requests SET status='interrupted',stage=NULL WHERE status='pending';
         UPDATE events SET kind='commentary',data=json_object('interrupted',1)
           WHERE kind IN ('commentary','assistant') AND json_extract(data,'$.streaming')=1;
         UPDATE effects SET status='unknown' WHERE status='executing';
@@ -165,7 +171,7 @@ pub fn notify(db: &Connection, run: &str, source: &str, kind: &str, payload: &Va
         params![run, source, kind, payload.to_string()],
     )? == 1
     {
-        db.execute("UPDATE runs SET status='ready' WHERE id=? AND status='waiting' AND (wait_for IS NULL OR wait_for='any' OR wait_for=? OR wait_for=? OR ? IN ('answer','steer','approval'))", params![run, source, kind, kind])?;
+        db.execute("UPDATE runs SET status='ready' WHERE id=? AND status='waiting' AND (wait_for IS NULL OR wait_for='any' OR wait_for=? OR wait_for=? OR ? IN ('answer','steer','approval','followup'))", params![run, source, kind, kind])?;
     }
     Ok(())
 }
@@ -173,7 +179,7 @@ pub fn notify(db: &Connection, run: &str, source: &str, kind: &str, payload: &Va
 pub fn pending(db: &Connection, run: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM inbox i JOIN runs r ON i.run=r.id WHERE i.run=? AND consumed=0
-        AND (r.wait_for IS NULL OR r.wait_for='any' OR r.wait_for=i.source OR r.wait_for=i.kind OR i.kind IN ('answer','steer','approval')))",
+        AND (r.wait_for IS NULL OR r.wait_for='any' OR r.wait_for=i.source OR r.wait_for=i.kind OR i.kind IN ('answer','steer','approval','followup')))",
         [run],
         |r| r.get(0),
     )?)
@@ -191,6 +197,7 @@ pub struct Run {
     pub gmail: Option<String>,
     pub grants: Vec<String>,
     pub mode: String,
+    pub effort: Option<String>,
     pub status: String,
     pub revision: i64,
     pub deadline: Option<i64>,
@@ -205,7 +212,7 @@ impl Run {
         Ok(serde_json::from_value(one(
             db,
             "SELECT json_object('id',r.id,'thread',r.thread,'project',coalesce(t.project,'chat:'||t.id),'root_run',r.root_run,
-        'parent',r.parent,'cwd',r.cwd,'account',r.account,'gmail',r.gmail,'grants',json(r.grants),'mode',r.mode,'status',r.status,
+        'parent',r.parent,'cwd',r.cwd,'account',r.account,'gmail',r.gmail,'grants',json(r.grants),'mode',r.mode,'effort',r.effort,'status',r.status,
         'revision',r.revision,'deadline',r.deadline,'instructions',r.instructions,'turns',r.turns,'budget',r.budget,'scheduled',json(if(r.scheduled,'true','false')))
          FROM runs r JOIN threads t ON r.thread=t.id WHERE r.id=?",
             [id],
@@ -259,6 +266,7 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
     if changed == 0 {
         return Ok(());
     }
+    followups::close(db, run, "undelivered")?;
     db.execute(
         "UPDATE questions SET status='obsolete' WHERE run=? AND status='open'",
         [run],
@@ -288,6 +296,7 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
 }
 
 pub fn invalidate(db: &Connection, run: &str) -> Result<()> {
+    followups::close(db, run, "superseded")?;
     db.execute("UPDATE runs SET revision=revision+1 WHERE id=?", [run])?;
     db.execute(
         "UPDATE questions SET status='obsolete' WHERE run=? AND status='open'",

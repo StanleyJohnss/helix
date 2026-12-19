@@ -10,6 +10,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,8 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 IDENTITY = os.environ.get("HELIX_SIGN_IDENTITY", "-")
 ROLES = {"helix-service": "service", "helix-update": "update", "helix-worker": "worker", "rg": "rg"}
+USER_FEED = ".helix-update-feed.noindex"
+INSTALL_RECORD = "installation.json"
 
 
 def run(*args):
@@ -67,6 +70,89 @@ def active(app):
     return False
 
 
+def owned_folder(path, *, private=False):
+    meta = path.lstat()
+    if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.geteuid()
+            or meta.st_mode & (0o077 if private else 0o022) or path.resolve(strict=True) != path):
+        raise ValueError(f"Expected an unlinked directory owned by this user at {path}.")
+
+
+def record_matches(path, expected):
+    meta = path.lstat()
+    if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1
+            or meta.st_mode & 0o077 or meta.st_size > 8192 or json.loads(path.read_bytes()) != expected):
+        raise ValueError("This installation belongs to another user, location or signing key.")
+
+
+def verified_record(updater, private, app):
+    owned_folder(app)
+    team = subprocess.check_output([updater, "check-user-build", private, app]).decode().strip()
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    return {"schema": 1, "app": str(Path.home() / "Applications/Helix.app"),
+            "key": info["HelixUpdatePublicKey"], "team": team}
+
+
+def check_user_feed(feed, receipt):
+    owned_folder(feed, private=True)
+    record_matches(feed / ".channel.json", receipt)
+
+
+def user_install(updater, private, operation):
+    """Move the exact verified build. Neither a marker nor a CLI flag can select a path."""
+    if os.geteuid() == 0 or operation not in ("install", "--undo", "--check"):
+        raise ValueError("Use scripts/install.sh [--check | --undo] as the current login user.")
+    app_dir = Path.home() / "Applications"
+    dist = ROOT / "dist"
+    for parent in (Path.home(), ROOT):
+        owned_folder(parent)
+    undo = operation == "--undo"
+    src, dest = (app_dir, dist) if undo else (dist, app_dir)
+    owned_folder(src)
+    if dest.exists() or dest.is_symlink():
+        owned_folder(dest)
+    source = src / "Helix.app"
+    destination = dest / "Helix.app"
+    if destination.exists() or destination.is_symlink():
+        raise ValueError(f"Refusing to replace the existing {destination}.")
+    if active(source) or active(destination):
+        raise ValueError("Stop Helix Service and quit the interface before moving Helix.")
+    before = source.lstat()
+    receipt = verified_record(updater, private, source)
+    record = private / INSTALL_RECORD
+    feed = app_dir / USER_FEED
+    if undo or record.exists():
+        record_matches(record, receipt)
+    if undo or feed.exists() or feed.is_symlink():
+        check_user_feed(feed, receipt)
+    if before.st_dev != (dest if dest.exists() else dest.parent).stat().st_dev:
+        raise ValueError("A safe move requires both folders on the same volume.")
+    if operation == "--check":
+        print("Verified inactive signed build. Ready to move to", destination)
+        return
+
+    if not dest.exists():
+        dest.mkdir(mode=0o700)
+    owned_folder(dest)
+    if not feed.exists():
+        feed.mkdir(mode=0o700)
+        write_private(feed / ".channel.json", receipt)
+    check_user_feed(feed, receipt)
+    # Reserve the routing record before moving. An interrupted move can be retried,
+    # and a concurrent or later build cannot silently recreate a second application.
+    if not record.exists():
+        write_private(record, receipt)
+    record_matches(record, receipt)
+    if not os.path.samestat(before, source.lstat()) or active(source) or active(destination):
+        raise ValueError("Helix changed or started during installation. Close it and retry.")
+    # Darwin RENAME_EXCL | RENAME_NOFOLLOW_ANY rejects even a late conflict or link.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renamex_np(bytes(source), bytes(destination), 0x04 | 0x10):
+        raise OSError(ctypes.get_errno(), "Could not move Helix without overwriting another file")
+    if undo:
+        record.unlink()
+    print("Moved signed Helix to", destination)
+
+
 def feed_url():
     address = os.environ.get("HELIX_UPDATE_FEED")
     if address:
@@ -88,7 +174,7 @@ def compile_helpers(item):
     name, cache = item
     if not cache.exists():
         cache.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=cache.parent) as scratch:
+        with tempfile.TemporaryDirectory(prefix=".build.", suffix=".noindex", dir=cache.parent) as scratch:
             app = Path(scratch) / "Helix.app"
             (app / "Contents/MacOS").mkdir(parents=True)
             run(ROOT / "macos" / name / "build.sh", app)
@@ -156,16 +242,27 @@ def pending_inputs(private, feed, installed):
     return None
 
 
-def package(build, tools, out, private, fixture, requested):
+def package(build, tools, out, private, fixture, requested, installed_copy):
     app = out / "Helix.app"
-    feed = out / "Updates"
+    feed = out / (USER_FEED if installed_copy else "Updates")
     updater = build / "helix-update"
     info = plistlib.loads((ROOT / "macos/Info.plist").read_bytes())
     if fixture:
-        info.update(CFBundleIdentifier="org.helix.desktop.fixture", CFBundleDisplayName="Helix Fixture",
-                    HelixFixture=True)
+        info.update(CFBundleIdentifier="org.helix.desktop.fixture", CFBundleName="Helix Fixture",
+                    CFBundleDisplayName="Helix Fixture", HelixFixture=True, LSUIElement=True)
     elif address := feed_url():
+        if installed_copy:
+            raise ValueError("Unset HELIX_UPDATE_FEED to update the installed local copy.")
         info["HelixUpdateFeed"] = address
+    else:
+        info["HelixUserUpdateDirectory"] = USER_FEED
+    if installed_copy:
+        owned_folder(out)
+        if (ROOT / "dist/Helix.app").exists() or (ROOT / "dist/Helix.app").is_symlink():
+            raise ValueError("Another Helix.app exists in dist. Check both copies before updating.")
+        receipt = verified_record(updater, private, app)
+        record_matches(private / INSTALL_RECORD, receipt)
+        check_user_feed(feed, receipt)
     old = {}
     if app.is_symlink() or feed.is_symlink():
         raise ValueError("The app and its local update folder cannot be symbolic links.")
@@ -179,6 +276,8 @@ def package(build, tools, out, private, fixture, requested):
         raise ValueError("The update helper returned an invalid public key.")
     info["HelixUpdatePublicKey"] = public
     resources = [ROOT / "assets/macos" / f for f in ("Helix.icns", "helixTemplate.png", "helixTemplate@2x.png")]
+    resources.extend(ROOT / "assets/macos/Fonts" / f
+                     for f in ("InterVariable.ttf", "InterVariable-Italic.ttf", "Inter-OFL.txt"))
     resources.append(tools / "ripgrep-15.2.0.txt")
     binaries = [build / n for n in ("Helix", "helix-service", "helix-update", "helix-worker")] + [tools / "bin/rg"]
     components = helpers(build)
@@ -190,7 +289,7 @@ def package(build, tools, out, private, fixture, requested):
         run("codesign", "--verify", "--deep", "--strict", app)
         print("Up to date:", app)
         return
-    update = requested or (app.exists() and active(app))
+    update = installed_copy or requested or (app.exists() and active(app))
     if update and pending == digest:
         print("Update already staged:", feed / "latest.json")
         return
@@ -201,12 +300,18 @@ def package(build, tools, out, private, fixture, requested):
     number = max(int(time.time()), previous + 1, installed + 1)
     write_private(counter, number)
     info.update(HelixBuild=number, CFBundleVersion=str(number), HelixInputs=digest)
-    with tempfile.TemporaryDirectory(prefix=".build.", dir=out) as scratch:
+    # Keep partial bundles and the previous copy out of Spotlight during the swap.
+    scratch_parent = build if installed_copy else out
+    with tempfile.TemporaryDirectory(prefix=".build.", suffix=".noindex", dir=scratch_parent) as scratch:
         candidate = Path(scratch) / "Helix.app"
         build_bundle(candidate, info, binaries, resources, components)
         if app.is_symlink() or identity != (app.stat().st_ino if app.exists() else None):
             raise ValueError("Helix changed while building. Run the build again.")
         if update or (app.exists() and active(app)):
+            if installed_copy:
+                if verified_record(updater, private, candidate) != receipt:
+                    raise ValueError("The new build must use the installed app's signing team and channel.")
+                check_user_feed(feed, receipt)
             if old and old.get("HelixUpdatePublicKey") != public:
                 raise ValueError("The installed copy uses another update key or predates updates. "
                                  "Stop Helix Service and quit the interface before rebuilding it.")
@@ -228,21 +333,30 @@ def package(build, tools, out, private, fixture, requested):
 
 
 def main():
-    build, tools = map(Path, sys.argv[1:3])
-    fixture, requested = (arg == "true" for arg in sys.argv[3:5])
-    out = directory(ROOT / "dist")
-    if fixture:
-        out = directory(out / "Fixture")
-    local = directory(ROOT / ".helix-local")
-    private = directory(local / ("update-fixture" if fixture else "update"))
-    if private.stat().st_uid != os.geteuid() or private.stat().st_mode & 0o077:
-        raise ValueError("The update signing folder must be user-owned with mode 0700.")
-    if any((private / file).is_symlink() for file in ("channel.key", "last-build", "staged.json")):
+    installing = sys.argv[1] == "--install"
+    fixture = not installing and sys.argv[3] == "true"
+    local = ROOT / ".helix-local"
+    private = local / ("update-fixture" if fixture else "update")
+    if not installing:
+        directory(local)
+        directory(private)
+    owned_folder(local)
+    owned_folder(private, private=True)
+    if any((private / file).is_symlink() for file in ("channel.key", "last-build", "staged.json", INSTALL_RECORD)):
         raise ValueError("The update signing files cannot be symbolic links.")
-    lock = os.open(private / "build.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    lock = os.open(private / "build.lock", flags if installing else flags | os.O_CREAT, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        package(build.resolve(), tools.resolve(), out, private, fixture, requested)
+        if installing:
+            user_install(Path(sys.argv[2]), private, sys.argv[3])
+            return
+        build, tools = map(Path, sys.argv[1:3])
+        installed_copy = not fixture and (private / INSTALL_RECORD).exists()
+        out = Path.home() / "Applications" if installed_copy else directory(ROOT / "dist")
+        if fixture:
+            out = directory(out / ".fixture.noindex")
+        package(build.resolve(), tools.resolve(), out, private, fixture, sys.argv[4] == "true", installed_copy)
     finally:
         os.close(lock)
 

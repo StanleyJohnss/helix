@@ -1,6 +1,7 @@
 //! ChatGPT-plan-only provider. All operations except interactive account
 //! selection are pinned to a local registration and its current session.
 mod chat;
+mod limits;
 mod net;
 mod oauth;
 mod state;
@@ -106,15 +107,6 @@ impl Provider {
                 self.refresh_models(&account).await?;
             }
             "models" => self.catalog(&state.selected(&args)?, true).await?,
-            "probe" => {
-                let account = state.selected(&args)?;
-                let kind = args["kind"]
-                    .as_str()
-                    .context("Choose a ChatGPT capability to check.")?;
-                tokio::time::timeout(Duration::from_secs(480), self.probe(&account, kind))
-                    .await
-                    .context("ChatGPT capability check timed out. Usage may be incomplete.")??;
-            }
             "acknowledge" => state.acknowledge()?,
             "resume" => {
                 let account = state.selected(&args)?;
@@ -161,7 +153,7 @@ impl Provider {
         attempts: Attempts,
     ) -> Result<Value> {
         let selected = self.0.state.get(account)?;
-        self.stream(&selected, request, Some(events), cancel, attempts)
+        self.stream(&selected, request, events, cancel, attempts)
             .await
     }
 
@@ -256,6 +248,7 @@ impl Provider {
         if !enabled {
             account.models.clear();
             account.capabilities = state::Capabilities::default();
+            account.persistent_reason = None;
         }
         account.usage_limited = false;
         account.pending_removal = false;
@@ -288,6 +281,7 @@ impl Provider {
             a.usage_limited = false;
             a.models.clear();
             a.capabilities = state::Capabilities::default();
+            a.persistent_reason = None;
             a.notice = Some("Sign-out incomplete. Unlock Keychain and sign out again.".into());
         })
     }

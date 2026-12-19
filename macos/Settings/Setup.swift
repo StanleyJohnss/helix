@@ -1,0 +1,238 @@
+import AppKit
+import SwiftUI
+
+/// Only a complete, empty first snapshot can trigger setup. A signed-out account
+/// or an existing local chat still belongs to a returning user.
+@MainActor
+enum HelixFirstRun {
+    private static var considered = false
+
+    static func claim(snapshot: [String: Any], directory: URL) -> Bool {
+        guard snapshot["fixture"] as? Bool == false,
+              let plan = snapshot["provider"] as? [String: Any],
+              plan["connected"] as? Bool == false,
+              plan["account"] as? String == nil,
+              (plan["accounts"] as? [Any])?.isEmpty == true,
+              let mail = snapshot["gmail"] as? [String: Any],
+              mail["configured"] as? Bool == false,
+              mail["connected"] as? Bool == false,
+              ["threads", "projects", "schedules"].allSatisfy({ (snapshot[$0] as? [Any])?.isEmpty == true })
+        else { return false }
+        do {
+            try Data("1\n".utf8).write(to: directory.appendingPathComponent("setup-seen"), options: .withoutOverwriting)
+            return true
+        } catch {
+            // Never replace an existing marker. Setup is always available in Settings.
+            return false
+        }
+    }
+
+    static func presentIfNeeded(in main: NSWindow, transport: Transport, snapshot: [String: Any],
+                                onChange: @escaping () -> Void, openSettings: @escaping (String) -> Void) {
+        #if !HELIX_UI_TESTING
+        guard !considered, main.isVisible, main.attachedSheet == nil, snapshot["provider"] != nil,
+              let mailState = snapshot["gmail"] as? [String: Any], mailState["loading"] as? Bool != true,
+              !CommandLine.arguments.contains("--reopen-mac-controls") else { return }
+        considered = true
+        guard claim(snapshot: snapshot, directory: Transport.root) else { return }
+
+        let plan = SettingsSession<PlanStatus>("provider", transport, onChange, initial: snapshot["provider"])
+        let mail = SettingsSession<MailStatus>("gmail", transport, onChange, initial: snapshot["gmail"])
+        let sheet = NSWindow(contentRect: NSRect(origin: .zero, size: HelixSetupView.size),
+                             styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        sheet.title = "Set up Helix"
+        sheet.titleVisibility = .hidden
+        sheet.titlebarAppearsTransparent = true
+        sheet.isReleasedWhenClosed = false
+        var action = SetupDestination.close
+        let view = HelixSetupView(transport: transport, plan: plan, mail: mail, firstRun: true) { [weak main, weak sheet] next in
+            guard let sheet else { return }
+            action = next
+            main?.endSheet(sheet)
+        }
+        let host = NSHostingView(rootView: view)
+        host.safeAreaRegions = []
+        sheet.contentView = host
+        main.beginSheet(sheet) { _ in
+            sheet.contentView = nil
+            switch action {
+            case .settings(let pane): openSettings(pane)
+            case .restart: SetupDestination.requestRestart()
+            case .close: break
+            }
+            onChange()
+        }
+        #endif
+    }
+}
+
+enum SetupDestination {
+    case close, settings(String), restart
+
+    static func requestRestart() {
+        NotificationCenter.default.post(name: Notification.Name("HelixRestartForScreenRecording"), object: nil)
+    }
+}
+
+@MainActor
+struct HelixSetupView: View {
+    static let size = NSSize(width: 484, height: 408)
+    let transport: Transport
+    @ObservedObject var plan: SettingsSession<PlanStatus>
+    @ObservedObject var mail: SettingsSession<MailStatus>
+    let firstRun: Bool
+    let finish: (SetupDestination) -> Void
+    @State private var expanded: Option?
+    @State private var login = HelixServices.agentRegistration
+    @State private var wake = HelixServices.wakeRegistration
+    @StateObject private var access = HelixMacAccess.forSettings
+    @ObservedObject private var personal = HelixBrowserBroker.shared.personal
+
+    private enum Option { case mac, chrome, background, gmail }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 14) {
+                HelixMark(size: 48)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Set up Helix")
+                        .font(.system(size: 21, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                    Text("Astra uses your ChatGPT plan or credits.").foregroundStyle(.secondary)
+                }
+            }
+            account
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let error = plan.error { SettingsWarning(message: error).padding(.bottom, 10) }
+                        Text("Optional access").font(.headline).padding(.bottom, 8)
+                        VStack(spacing: 0) {
+                            row(.mac, "Mac control", "cursorarrow", access.accessSummary) {
+                                HelixMacControlsPanel(access: access, restart: { close(.restart) })
+                            }
+                            Divider()
+                            row(.chrome, "Chrome tabs", "rectangle.on.rectangle", personal.shareSummary) {
+                                HelixChromePanel(personal: personal)
+                            }
+                            Divider()
+                            row(.background, "Background tasks", "clock.arrow.circlepath", backgroundSummary) {
+                                BackgroundPanel(transport: transport, onChange: refreshPermissions, onStop: nil)
+                            }
+                            Divider()
+                            row(.gmail, "Gmail", "envelope", mailSummary) {
+                                ConnectorPane(session: mail) { GmailPanel(session: mail, status: $0, embedded: true) }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 12))
+                    }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: expanded) {
+                    guard let expanded else { return }
+                    if expanded == .gmail, mail.status == nil { mail.perform("status") }
+                    reader.scrollTo(expanded, anchor: .top)
+                }
+            }
+            HStack {
+                if firstRun { Text("You can change these in Settings.").font(.callout).foregroundStyle(.secondary) }
+                Spacer()
+                Button(firstRun && plan.status?.connected != true ? "Skip for now" : "Done") { close(.close) }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(24)
+        .frame(width: Self.size.width, height: Self.size.height)
+        .background(Color.helixSidebar)
+        .onAppear(perform: refreshPermissions)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPermissions()
+        }
+    }
+
+    @ViewBuilder private var account: some View {
+        if plan.pending == "login" {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text(plan.cancelling ? "Cancelling sign-in…" : "Continue in your browser.")
+                Spacer()
+                Button("Cancel") { plan.cancelLogin() }.disabled(plan.cancelling)
+            }.frame(height: 32)
+        } else if let status = plan.status, !status.connected, status.accounts.isEmpty {
+            Button {
+                plan.perform("login")
+            } label: {
+                Text("Continue with ChatGPT").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent).controlSize(.large)
+            .disabled(plan.pending != nil)
+        } else {
+            HStack {
+                Label(plan.status?.accountName ?? "ChatGPT", systemImage: "person.crop.circle")
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer()
+                if let status = plan.status {
+                    if !status.connected { Text("Signed out").foregroundStyle(.secondary) }
+                    else if status.usage_limited { Text("Paused").foregroundStyle(.secondary) }
+                    else if !status.plan_enabled { Text("Plan off").foregroundStyle(.secondary) }
+                }
+                Button("Manage…") { close(.settings("chatgpt")) }
+            }.frame(height: 32)
+        }
+    }
+
+    private var mailSummary: String {
+        if mail.pending == "login" { return "Signing in…" }
+        guard let status = mail.status else { return "Check" }
+        return status.connected ? "Connected" : "Not connected"
+    }
+
+    private var backgroundSummary: String {
+        if login == .approval || wake == .approval { return "Needs approval" }
+        if login == .enabled && wake == .enabled { return "Login and wake" }
+        if login == .enabled { return "Starts at login" }
+        if wake == .enabled { return "Wake enabled" }
+        return "This session"
+    }
+
+    private func refreshPermissions() {
+        access.refresh()
+        login = HelixServices.agentRegistration
+        wake = HelixServices.wakeRegistration
+    }
+
+    private func close(_ next: SetupDestination) {
+        if firstRun {
+            plan.cancelLogin()
+            mail.cancelLogin()
+        }
+        finish(next)
+    }
+
+    private func row<Content: View>(_ option: Option, _ title: String, _ symbol: String, _ status: String,
+                                    @ViewBuilder detail: () -> Content) -> some View {
+        let open = expanded == option
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                expanded = open ? nil : option
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: symbol).frame(width: 18)
+                    Text(title)
+                    Spacer()
+                    Text(status).font(.callout).foregroundStyle(.secondary)
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold)).frame(width: 10).foregroundStyle(.secondary)
+                }
+                .frame(height: 42).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue(status + (open ? ", expanded" : ", collapsed"))
+            if open {
+                VStack(alignment: .leading, spacing: 10, content: detail).padding(.bottom, 14)
+            }
+        }
+        .id(option)
+    }
+}

@@ -29,7 +29,7 @@ def inspect(home, filename, predicate):
     return predicate(items)
 
 
-def scenario(folder, busy):
+def scenario(folder, busy, draft_only=False):
     old = info(BUNDLE)["HelixBuild"]
     feed = BUNDLE.parent / "Updates"
     manifest = json.loads((feed / "latest.json").read_text())
@@ -47,8 +47,8 @@ def scenario(folder, busy):
     draft = "К утру · 明日 · 42"
     before = [
         {"cmd": "project.create", "args": {"name": "Update test"}},
-        {"cmd": "thread.create", "args": {"title": "Restart target"}},
-        {"cmd": "compose", "draft": True, "text": "", "grants": ["workspace"]},
+        {"cmd": "newChat"} if draft_only else {"cmd": "thread.create", "args": {"title": "Restart target"}},
+        {"cmd": "compose", "draft": True, "text": "", "grants": ["workspace"], "effort": "persistent"},
         {"cmd": "editor", "text": draft},
         {"cmd": "inspect"},
         {"cmd": "update.check"},
@@ -90,12 +90,21 @@ def scenario(folder, busy):
         final = json.loads((home / "smoke-results.json").read_text())
         start, end = initial[-3], final[1]
         assert start["build"] == str(old) and int(end["build"]) == release["build"]
-        assert start["thread"] == end["thread"] and end["title"] == "Restart target"
+        assert start["thread"] == end["thread"]
+        if draft_only:
+            assert start["unsent"] and end["unsent"] and end["effort"] == "persistent"
+            assert start["chats"] == end["chats"] and not end["events"]
+        else:
+            assert end["title"] == "Restart target"
         assert start["grants"] == ["workspace"] and end["grants"] == []
         assert start["healthy"] and end["healthy"]
         assert not (home / "ui-restart.json").exists()
-        state = call(home, "snapshot", thread=end["thread"])
-        assert state["fixture"] and state["runs"] == [] and state["thread"] == end["thread"]
+        state = call(home, "snapshot", thread=end["thread"], draft=draft_only)
+        assert state["fixture"] and state["runs"] == []
+        if draft_only:
+            assert state["thread"] is None and end["thread"] not in {item["id"] for item in state["threads"]}
+        else:
+            assert state["thread"] == end["thread"]
         if busy:
             original = initial[1]["id"]
             wait_for(lambda: call(home, "snapshot", thread=original)["runs"][0]["status"] == "completed",
@@ -127,6 +136,7 @@ def scenario(folder, busy):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--busy", action="store_true", help="exercise restart while a real command is active")
+    parser.add_argument("--draft", action="store_true", help="restart from an unsent chat without a database row")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="helix-swap-", dir="/private/tmp") as folder:
-        scenario(Path(folder).resolve(), args.busy)
+    with tempfile.TemporaryDirectory(prefix=".helix-swap-", suffix=".noindex", dir="/private/tmp") as folder:
+        scenario(Path(folder).resolve(), args.busy, args.draft)

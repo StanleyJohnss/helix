@@ -28,53 +28,54 @@ struct HelixSettings: View {
     @State private var selection: SettingsPane?
     @StateObject private var plan: SettingsSession<PlanStatus>
     @StateObject private var mail: SettingsSession<MailStatus>
+    @State private var setupVisible = false
+    @State private var setupDestination = SetupDestination.close
     private let onStop: () -> Void
     private let onChange: () -> Void
     private let transport: Transport
     private let requestedPane: SettingsPane
     private let presentation = UUID()
 
-    init(transport: Transport, initialPane: String = "chatgpt",
+    init(transport: Transport, initialPane: String = "chatgpt", snapshot: [String: Any] = [:],
          onChange: @escaping () -> Void, onStop: @escaping () -> Void) {
         self.transport = transport
         self.onStop = onStop
         self.onChange = onChange
         requestedPane = SettingsPane(rawValue: initialPane) ?? .chatgpt
         _selection = State(initialValue: requestedPane)
-        _plan = StateObject(wrappedValue: SettingsSession("provider", transport, onChange))
-        _mail = StateObject(wrappedValue: SettingsSession("gmail", transport, onChange))
+        _plan = StateObject(wrappedValue: SettingsSession("provider", transport, onChange, initial: snapshot["provider"]))
+        _mail = StateObject(wrappedValue: SettingsSession("gmail", transport, onChange, initial: snapshot["gmail"]))
     }
 
     var body: some View {
         NavigationSplitView {
-            List(SettingsPane.allCases, id: \.self, selection: $selection) { pane in
-                Label(pane.title, systemImage: pane.symbol)
-                    .foregroundStyle(Color(nsColor: .labelColor))
-                    .padding(.vertical, 4)
-                    .listRowSeparator(.hidden)
-                    .tag(pane)
+            VStack(spacing: 0) {
+                List(SettingsPane.allCases, id: \.self, selection: $selection) { pane in
+                    Label(pane.title, systemImage: pane.symbol)
+                        .foregroundStyle(Color(nsColor: .labelColor))
+                        .padding(.vertical, 4)
+                        .listRowSeparator(.hidden)
+                        .tag(pane)
+                }
+                .listStyle(.inset)
+                Button {
+                    setupDestination = .close
+                    setupVisible = true
+                } label: {
+                    Label("Set Up Helix…", systemImage: "slider.horizontal.3")
+                        .foregroundStyle(Color(nsColor: .labelColor))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                .disabled(plan.pending != nil || mail.pending != nil)
+                .padding(16)
             }
-            .listStyle(.inset)
             .navigationSplitViewColumnWidth(min: 155, ideal: 172, max: 208)
         } detail: {
             let pane = selection ?? .chatgpt
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    HStack {
-                        Text(pane.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                        Spacer()
-                        if pane == .chatgpt || pane == .gmail {
-                            Button {
-                                refresh(pane)
-                            } label: {
-                                Label("Refresh account", systemImage: "arrow.clockwise")
-                            }
-                            .buttonStyle(.borderless)
-                            .labelStyle(.iconOnly)
-                            .help("Refresh \(pane.title) status")
-                            .disabled(pane == .chatgpt ? plan.pending != nil : mail.pending != nil)
-                        }
-                    }
+                    Text(pane.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
                     switch pane {
                     case .chatgpt:
                         ConnectorPane(session: plan) { ChatGPTPanel(session: plan, status: $0) }
@@ -98,6 +99,19 @@ struct HelixSettings: View {
             if selection == requestedPane { refresh(requestedPane) }
             selection = requestedPane
         }
+        .sheet(isPresented: $setupVisible, onDismiss: {
+            switch setupDestination {
+            case .close: break
+            case .settings(let pane): selection = SettingsPane(rawValue: pane) ?? .chatgpt
+            case .restart: SetupDestination.requestRestart()
+            }
+            onChange()
+        }) {
+            HelixSetupView(transport: transport, plan: plan, mail: mail, firstRun: false) { destination in
+                setupDestination = destination
+                setupVisible = false
+            }
+        }
         .frame(minWidth: 680, idealWidth: 770, minHeight: 485, idealHeight: 570)
     }
 
@@ -119,10 +133,13 @@ final class SettingsSession<Status: Decodable>: ObservableObject {
     private let transport: Transport
     private let onChange: () -> Void
 
-    init(_ connector: String, _ transport: Transport, _ onChange: @escaping () -> Void) {
+    init(_ connector: String, _ transport: Transport, _ onChange: @escaping () -> Void, initial: Any? = nil) {
         prefix = connector + "."
         self.transport = transport
         self.onChange = onChange
+        if let initial = initial as? [String: Any], let data = try? JSONSerialization.data(withJSONObject: initial) {
+            status = try? JSONDecoder().decode(Status.self, from: data)
+        }
     }
 
     private func request(_ action: String, _ args: [String: Any] = [:]) async throws -> Status {
@@ -165,7 +182,7 @@ final class SettingsSession<Status: Decodable>: ObservableObject {
 }
 
 @MainActor
-private struct ConnectorPane<Status: Decodable, Content: View>: View {
+struct ConnectorPane<Status: Decodable, Content: View>: View {
     @ObservedObject var session: SettingsSession<Status>
     @ViewBuilder let content: (Status) -> Content
 
@@ -176,6 +193,9 @@ private struct ConnectorPane<Status: Decodable, Content: View>: View {
         #endif
         if let error = session.error {
             SettingsWarning(message: error)
+            if session.status == nil && session.pending == nil {
+                Button("Try again") { session.perform("status") }
+            }
         }
         if let action = session.pending {
             HStack {
@@ -185,7 +205,7 @@ private struct ConnectorPane<Status: Decodable, Content: View>: View {
                     Spacer()
                     Button("Cancel") { session.cancelLogin() }.disabled(session.cancelling)
                 } else {
-                    Text(action == "probe" ? "Testing with your ChatGPT plan…" : "Updating…")
+                    Text("Updating…")
                 }
             }
         }

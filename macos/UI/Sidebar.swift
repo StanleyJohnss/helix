@@ -23,6 +23,8 @@ struct HelixSidebarContent {
         var groups: [String: [HelixObject]] = [:]
         var pins: [HelixObject] = [], loose: [HelixObject] = []
         for thread in threads {
+            // Older versions persisted an empty New Chat before its first send.
+            if thread.flag("empty"), !thread.flag("pinned"), thread.string("title") == "New chat" { continue }
             let project = thread.string("project")
             guard query.isEmpty || matches.contains(project) ||
                     thread.string("title").localizedCaseInsensitiveContains(query) else { continue }
@@ -104,10 +106,9 @@ struct HelixSidebarContent {
         let content = HelixSidebarContent(projects: session.projects, threads: session.threads, filter: filter)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 1) {
-                if !searching || !content.pinned.isEmpty {
+                if !content.pinned.isEmpty {
                     header("Pinned", "pinned", count: content.pinned.count)
                     if !collapsed("pinned") {
-                        if content.pinned.isEmpty { empty("Right-click a chat to pin it.") }
                         ForEach(content.pinned, id: \.recordID) { item in
                             HelixThreadRow(session: session, thread: item, projectName: content.projectNames[item.string("project")])
                         }
@@ -191,6 +192,8 @@ struct HelixSidebarContent {
     var projectName: String?
     var nested = false
     @State private var hover = false
+    @State private var renaming = false
+    @State private var name = ""
 
     private var pinned: Bool { thread.flag("pinned") }
     private var pinLabel: String { pinned ? "Unpin Chat" : "Pin Chat" }
@@ -233,12 +236,25 @@ struct HelixSidebarContent {
             Button("Open Chat") { session.show(.chat(thread.recordID)) }
             Button(pinLabel, systemImage: pinned ? "pin.slash" : "pin", action: togglePin)
                 .disabled(!canPin)
+            Button("Rename Chat…", systemImage: "pencil") {
+                name = title
+                renaming = true
+            }
+            .disabled(!session.connected)
             if let folder = HelixLocalFolder.chat(thread) {
                 Button("Show Chat Files") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
             }
             Divider()
             Button("Delete Chat…", role: .destructive) { session.dialog = .deleteThread(thread) }
                 .disabled(thread.isActive)
+        }
+        .alert("Rename Chat", isPresented: $renaming) {
+            TextField("Chat name", text: $name)
+            Button("Cancel", role: .cancel) {}
+            Button("Rename") {
+                session.request("thread.rename", ["thread": thread.recordID, "title": name], key: "rename-" + thread.recordID)
+            }
+            .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.unicodeScalars.count > 120)
         }
     }
 }

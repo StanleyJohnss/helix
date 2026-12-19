@@ -296,8 +296,7 @@ async fn migration_preserves_saved_sources_and_reconnects_after_stream_edits() -
                 VALUES(?1,?2,?1,?3,'fixture','local','[]','completed',?4,1,'')",
         params![id, t, root.to_str(), now()],
     )?;
-    let source = Run::get(&tx, &id)?
-        .history(&tx, &root)
+    let source = helix_memory::Memory::new(&tx, &root, &p, &t, &id)
         .user("initial", "Keep my API unchanged")?;
     event(
         &tx,
@@ -398,7 +397,7 @@ fn failed_update_before_window_health_does_not_commit_a_new_schema() -> Result<(
     let _startup = store::init(&mut db, tmp.path())?;
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        4
+        5
     );
     drop(db);
     let restored = Connection::open(file)?;
@@ -588,5 +587,88 @@ async fn standalone_chat_survives_detach_and_project_deletion_without_folder_acc
         .is_none()
     );
     assert!(workspace.is_dir());
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_send_is_atomic_idempotent_and_pins_the_requested_effort() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let thread = uuid();
+    let mut args = json!({"thread":thread,"project":null,"text":"Read these notes","mode":"local",
+        "effort":"high","files":["/missing/helix-test-attachment"]});
+    assert!(
+        commands::handle(&app, "chat.start", &args, &uuid())
+            .await
+            .is_err()
+    );
+    assert!(chats::list(&app.db.lock(), None)?.is_empty());
+    args["files"] = json!([]);
+    args["mode"] = json!("persistent");
+    assert!(
+        commands::handle(&app, "chat.start", &args, &uuid())
+            .await
+            .is_err()
+    );
+    assert!(chats::list(&app.db.lock(), None)?.is_empty());
+    args["mode"] = json!("local");
+    // A restored draft can name a level which disappeared from the catalog.
+    app.profiles.lock()["provider"]["effort_levels"] = json!(["low"]);
+    assert!(
+        commands::handle(&app, "chat.start", &args, &uuid())
+            .await
+            .is_err()
+    );
+    assert!(chats::list(&app.db.lock(), None)?.is_empty());
+    app.profiles.lock()["provider"]["effort_levels"] = json!(["low", "high"]);
+    let key = uuid();
+    let first = commands::handle(&app, "chat.start", &args, &key).await?;
+    assert_eq!(
+        commands::handle(&app, "chat.start", &args, &key).await?,
+        first
+    );
+    assert!(
+        commands::handle(&app, "chat.start", &args, &uuid())
+            .await
+            .is_err()
+    );
+    let db = app.db.lock();
+    let r = Run::get(&db, required(&first, "run")?)?;
+    assert_eq!(r.thread, thread);
+    assert_eq!(
+        inference::request(&r, &db, &app)?["reasoning"],
+        json!({"effort":"high"})
+    );
+    assert_eq!(chats::list(&db, None)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_current_phase_does_not_describe_a_previous_request_as_thinking() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let thread = json!({"thread":r.thread});
+    let turn = uuid();
+    app.transaction(|db| {
+        db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,1,'model',0,'pending')", params![turn, r.id])?;
+        Ok(())
+    })?;
+    let state = commands::handle(&app, "snapshot", &thread, &uuid()).await?;
+    assert_eq!(state["runs"][0]["stage"], "model");
+    app.transaction(|db| {
+        db.execute("UPDATE requests SET stage='thinking' WHERE id=?", [&turn])?;
+        Ok(())
+    })?;
+    let state = commands::handle(&app, "snapshot", &thread, &uuid()).await?;
+    assert_eq!(state["runs"][0]["stage"], "thinking");
+    app.transaction(|db| {
+        db.execute("UPDATE requests SET status='completed' WHERE id=?", [&turn])?;
+        db.execute(
+            "UPDATE runs SET status='waiting',wait_for='child:example' WHERE id=?",
+            [&r.id],
+        )?;
+        Ok(())
+    })?;
+    let state = commands::handle(&app, "snapshot", &thread, &uuid()).await?;
+    assert_eq!(state["runs"][0]["stage"], "wait_agent");
     Ok(())
 }

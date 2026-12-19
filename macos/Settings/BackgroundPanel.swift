@@ -5,7 +5,7 @@ import SwiftUI
 struct BackgroundPanel: View {
     let transport: Transport
     let onChange: () -> Void
-    let onStop: () -> Void
+    let onStop: (() -> Void)?
     @State private var agentStatus = HelixServices.Registration.checking
     @State private var wakeStatus = HelixServices.Registration.checking
     @State private var running: Bool?
@@ -20,66 +20,47 @@ struct BackgroundPanel: View {
         var title: String { self == .agent ? "Start at macOS login" : "Wake this Mac" }
         var consequence: String {
             switch self {
-            case .agent: "Turning off automatic startup may interrupt running tasks. Open Helix after each macOS login to resume scheduling. The wake helper has a separate setting."
+            case .agent: "Turning off automatic startup may interrupt running tasks. Open Helix after each Mac login to resume scheduling. The wake helper stays separate."
             case .wake: "Helix will cancel its wake requests and remove the helper for all users on this Mac. Tasks can still run when the Mac is available."
             }
         }
     }
 
     var body: some View {
-        if let warning { SettingsWarning(message: warning) }
-        if busy { ProgressView("Updating background services…").controlSize(.small) }
-        SettingsGroup("Helix service") {
-            sessionStatus
-            Divider()
+        VStack(alignment: .leading, spacing: 14) {
+            if let warning { SettingsWarning(message: warning) }
+            if busy { ProgressView("Updating…").controlSize(.small) }
+            if let onStop {
+                sessionStatus(onStop)
+                Divider()
+            }
             serviceRow(.agent, status: agentStatus)
-            switch agentStatus {
-            case .approval:
-                SettingsWarning(message: "Allow Helix to run in the background in Login Items.")
-            case .incomplete:
-                SettingsWarning(message: "The startup helper is missing or damaged. Reinstall the complete Helix app.")
-            case .unconfirmed, .unavailable:
-                Text("Until macOS confirms startup, open Helix after each Mac login. Your ChatGPT sign-in is separate.")
-                    .foregroundStyle(.secondary)
-            case .off:
-                Text("Turn this on to resume schedules when you log in to your Mac. Your ChatGPT sign-in is separate.")
-                    .foregroundStyle(.secondary)
-            case .enabled:
-                Text("macOS starts the service when you log in to your Mac.").foregroundStyle(.secondary)
-            case .fixture, .developerID, .checking:
-                EmptyView()
+            if onStop == nil {
+                Text("Resume schedules when you log in to your Mac.").font(.callout).foregroundStyle(.secondary)
+            }
+            Divider()
+            serviceRow(.wake, status: wakeStatus)
+            if wakeStatus != .enabled {
+                Label("Run when Mac is available", systemImage: "clock").foregroundStyle(.secondary)
+            }
+            if agentStatus == .approval || wakeStatus == .approval {
+                Button("Open Login Items…") { HelixServices.openSettings() }
+            }
+            if onStop != nil {
+                DisclosureGroup("About background tasks") { guidance }
+            } else {
+                guidance
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .disabled(busy)
         .task(id: check) {
             agentStatus = HelixServices.agentRegistration
             wakeStatus = HelixServices.wakeRegistration
-            let connected = await transport.serviceRunning()
-            if !Task.isCancelled { running = connected }
-        }
-        SettingsGroup("Scheduled wake") {
-            serviceRow(.wake, status: wakeStatus)
-            switch wakeStatus {
-            case .developerID:
-                Text("This build can run tasks while your Mac is awake. Waking it requires a notarized copy of Helix signed with Developer ID.")
-            case .incomplete:
-                SettingsWarning(message: "The wake helper is missing or damaged. Reinstall the complete Helix app.")
-            case .approval:
-                SettingsWarning(message: "An administrator needs to approve the wake helper in Login Items.")
-            default:
-                Text("The wake helper needs administrator approval. Choose which tasks can wake your Mac in Scheduled Tasks. Waking doesn’t unlock the screen.")
+            if onStop != nil {
+                let connected = await transport.serviceRunning()
+                if !Task.isCancelled { running = connected }
             }
-            if wakeStatus != .enabled {
-                Label("Run when Mac is available", systemImage: "clock").foregroundStyle(.secondary)
-            }
-        }
-        .disabled(busy)
-        Group {
-            #if HELIX_UI_TESTING
-            Text("System changes are disabled in the test build.").foregroundStyle(.secondary)
-            #else
-            Button("Open Login Items…") { HelixServices.openSettings() }.disabled(busy)
-            #endif
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             check += 1
@@ -97,7 +78,31 @@ struct BackgroundPanel: View {
         }
     }
 
-    @ViewBuilder private var sessionStatus: some View {
+    private var guidance: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if onStop != nil {
+                Text("Tasks continue after you quit the interface until you log out of macOS. Start at login resumes scheduling without opening Helix.")
+            }
+            if wakeStatus == .developerID {
+                Text("Scheduled wake requires a notarized copy of Helix signed with Developer ID.")
+            } else {
+                Text("The wake helper needs administrator approval. Choose which tasks can wake your Mac in Scheduled Tasks. The screen stays locked.")
+            }
+            if agentStatus == .incomplete || wakeStatus == .incomplete {
+                SettingsWarning(message: "A helper is missing. Reinstall the complete Helix app.")
+            }
+            if agentStatus != .approval && wakeStatus != .approval {
+                #if !HELIX_UI_TESTING
+                Button("Open Login Items…") { HelixServices.openSettings() }
+                #endif
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .padding(.top, 4)
+    }
+
+    @ViewBuilder private func sessionStatus(_ stop: @escaping () -> Void) -> some View {
         if let running {
             HStack {
                 Label {
@@ -107,12 +112,8 @@ struct BackgroundPanel: View {
                         .foregroundStyle(running ? Color.green : .secondary)
                 }
                 Spacer()
-                Button("Stop Helix Service…", role: .destructive, action: onStop)
+                Button("Stop Helix Service…", role: .destructive, action: stop)
             }
-            Text(running
-                 ? "You can quit the interface. Tasks continue until you log out of macOS."
-                 : "Open the main Helix window to check the connection.")
-                .foregroundStyle(.secondary)
             if !running { Button("Check again") { check += 1 } }
         } else {
             Text("Checking the current session…").foregroundStyle(.secondary)
@@ -128,8 +129,9 @@ struct BackgroundPanel: View {
                 Button("Turn off…") { disabling = service }
                     .accessibilityLabel("Turn off \(service.title)")
             } else if status.canEnable {
-                Button("Turn on") { set(service, enabled: true) }
+                Button(service == .wake ? "Turn on…" : "Turn on") { set(service, enabled: true) }
                     .accessibilityLabel("Turn on \(service.title)")
+                    .help(service == .wake ? "Requires administrator approval." : "Start Helix when you log in to this Mac.")
             }
         }
     }

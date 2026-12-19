@@ -85,7 +85,7 @@ fn claim(app: &App) -> Result<()> {
     Ok(())
 }
 
-fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
+pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
     let history = r.history(db, &app.root);
     for row in rows(
         db,
@@ -94,6 +94,10 @@ fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
     )? {
         let key = format!("signal:{}", s(&row["source"]));
         match s(&row["kind"]) {
+            "followup" => {
+                followups::include(app, db, r, &row)?;
+                continue;
+            }
             "answer" | "approval" => {
                 history.user(&key, &format!("Answer to Ask: {}", row["data"]))?;
             }
@@ -184,6 +188,7 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
             }
             Ok(())
         })?;
+        titles::after_response(app, &r, &response);
     }
 }
 

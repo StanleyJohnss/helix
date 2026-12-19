@@ -92,6 +92,14 @@ pub fn public_key(dir: &Path) -> Result<String> {
     Ok(STANDARD.encode(key(dir, true)?.verifying_key().as_bytes()))
 }
 
+pub(crate) fn require_key(dir: &Path, encoded: &str) -> Result<()> {
+    ensure!(
+        key(dir, false)?.verifying_key() == parse_key(encoded)?,
+        "The app and checkout belong to different update channels."
+    );
+    Ok(())
+}
+
 pub(crate) fn parse_key(encoded: &str) -> Result<VerifyingKey> {
     let bytes: [u8; 32] = STANDARD
         .decode(encoded)?

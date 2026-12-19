@@ -11,10 +11,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from load import BUNDLE, call, launch, wait_for
 
 
-def interface(home, steps):
+def interface(home, steps, *, accessibility=False):
     script = home / "smoke.json"
     script.write_text(json.dumps(steps + [{"cmd": "quit"}]))
-    ui = launch(home, "Helix", HELIX_UI_SMOKE=str(script))
+    ui = launch(home, "Helix", HELIX_UI_SMOKE=str(script), HELIX_UI_CHECK_AX="1" if accessibility else "0")
     try:
         status = ui.wait(timeout=45)
     finally:
@@ -23,7 +23,8 @@ def interface(home, steps):
             ui.wait(timeout=10)
     report = json.loads((home / "smoke-results.json").read_bytes())
     if status or len(report) != len(steps) + 1:
-        raise RuntimeError(f"UI stopped at command {len(report)} with exit {status}")
+        failure = report[-1].get("error", "no details") if report and isinstance(report[-1], dict) else "no report"
+        raise RuntimeError(f"UI stopped at command {len(report)} with exit {status} ({failure})")
     return report
 
 
@@ -38,9 +39,12 @@ def standalone(home):
         {"cmd": "inspect"},
         {"cmd": "newChat"},
         {"cmd": "inspect"},
-        prepare,
+        dict(prepare, attach=False, effort="xhigh"),
         {"cmd": "linkNewProject", "args": {"name": "Linked project"}},
         {"cmd": "editor", "expect": draft},
+        {"cmd": "inspect"},
+        {"cmd": "editor", "text": "Compare the project drafts.", "submit": True},
+        {"cmd": "wait", "status": "completed"},
         {"cmd": "inspect"},
         {"cmd": "newChat"},
         {"cmd": "editor", "expect": ""},
@@ -49,13 +53,16 @@ def standalone(home):
         {"cmd": "wait", "status": "completed"},
         {"cmd": "inspect"},
     ])
-    welcome, empty, linked, other, finished = [row for row in rows if "standalone" in row]
+    welcome, empty, linked, started, other, finished = [row for row in rows if "standalone" in row]
     assert welcome["projects"] == welcome["chats"] == 0
     assert empty["editor"] and empty["standalone"] and not empty["private_folder"] and empty["projects"] == 0
-    assert linked["thread"] == empty["thread"] and linked["project"] and linked["chats"] == 1
-    assert not linked["standalone"] and linked["attachments"] == 1 and not linked["grants"] and not linked["has_topic"]
+    assert linked["thread"] == empty["thread"] and linked["project"] and linked["chats"] == empty["chats"] == 0
+    assert linked["unsent"] and not linked["standalone"] and not linked["grants"] and not linked["has_topic"]
+    assert not started["unsent"] and started["chats"] == 1 and started["thread"] == linked["thread"]
+    assert started["title"] == "Fixture chat title" and started["effort"] == "xhigh"
+    assert call(home, "snapshot", thread=started["thread"])["runs"][0]["effort"] == "xhigh"
     assert other["standalone"] and other["thread"] != linked["thread"] and other["attachments"] == 0
-    assert not other["grants"] and not other["private_folder"]
+    assert not other["grants"] and not other["private_folder"] and other["chats"] == 1
     assert finished["standalone"] and finished["private_folder"] and finished["thread"] == other["thread"]
     workspace = home / "chats" / finished["thread"] / "workspace"
     assert workspace.is_dir() and not workspace.is_symlink()
@@ -86,7 +93,7 @@ def standalone(home):
     browser = {"cmd": "toggleBrowser"}
     reopened = interface(home, [
         view, fold, {"cmd": "show", "thread": linked["thread"]},
-        {"cmd": "editor", "text": draft}, browser, view, browser, view,
+        {"cmd": "editor", "text": draft}, {"cmd": "show", "page": "activity"}, browser, view, browser, view,
         {"cmd": "editor", "expect": draft}, {"cmd": "thread.pin", "args": {"pinned": False}}, view,
     ])
     old, opened, closed, unpinned = [v for v in reopened if "sidebar_pins" in v]
@@ -94,6 +101,7 @@ def standalone(home):
     assert linked["thread"] not in old["sidebar_nested"] and other["thread"] in old["sidebar_chats"]
     assert opened["browser"] and opened["browser_attached"] and opened["editor"] and not opened["folded"]
     assert closed["tabs"] == 1 and not closed["browser"] and not closed["browser_attached"]
+    assert opened["activity"] and closed["activity"]
     assert not unpinned["sidebar_pins"] and linked["thread"] in unpinned["sidebar_nested"]
     print("Passed pinned project chat, saved section and right browser panel with draft retention")
 
@@ -123,7 +131,7 @@ def scenario(home):
         {"cmd": "inspect"},
         {"cmd": "editor", "text": draft},
         {"cmd": "checkpoint"},
-    ])
+    ], accessibility=True)
     menu = next(row for row in first if "template" in row)
     assert menu["visible"] and menu["template"] and set(menu["pixels"]) >= {18, 36}
     assert {"Questions", "Report", "Quit Interface", "Stop Helix Service…"} <= set(menu["titles"])
@@ -150,25 +158,55 @@ def scenario(home):
     second = interface(home, [
         {"cmd": "editor", "expect": draft},
         {"cmd": "inspect"},
-        {"cmd": "history", "level": "turn"},
+        {"cmd": "history", "level": "note", "index": 125},
+        {"cmd": "inspect"},
         {"cmd": "earlier"},
         {"cmd": "inspect"},
         {"cmd": "answerFirst", "answers": {"range": "Last 7 days", "focus": "Changes"}},
         {"cmd": "wait", "status": "completed"},
     ])
-    restored, older = second[1], second[4]
+    restored, reading, older = second[1], second[3], second[5]
     assert restored["healthy"] and not (home / "ui-restart.json").exists()
     assert restored["thread"] == before["thread"] and restored["question"] == before["question"]
     assert restored["earlier"] and restored["events"] == 500 and restored["artifacts"] == 0
     assert not older["earlier"] and older["events"] == older["unique"] == 501 + first[10]["events"]
     assert older["artifacts"] == 4 and older["question"] == restored["question"]
-    assert not older["open_rows"] and older["row"] == "run-" + first[10]["run"]
+    # The live clock follows the latest step. Loading a page must preserve
+    # the actual leading visible row, which can now be a commentary event.
+    assert not older["open_rows"] and older["row"] == reading["row"] == second[2]["id"], (
+        second[2]["id"], reading["row"], older["row"])
     assert not restored["sidebar"] and restored["grants"] == []
     chat = call(home, "snapshot", thread=restored["thread"])
     assert sum(e["kind"] == "answer" for e in chat["events"]) == 1
     assert len(chat["artifacts"]) == 4 and chat["questions"][0]["status"] == "answered"
     print("Passed restart state, grant reset, paging, service health and answer delivery")
     job_history(home, first[0])
+    agent_history(home, first[0])
+
+
+def agent_history(home, project):
+    thread = call(home, "thread.create", project=project["id"], title="Startup review")["id"]
+    call(home, "send", thread=thread, text="Check the five startup times with another agent.",
+         grants=["workspace"], effort="high")
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][0]["status"] == "completed",
+             "The sample did not finish")
+    snapshot = call(home, "snapshot", thread=thread)
+    [agent] = snapshot["subagents"]
+    assert agent["status"] == "completed" and "659 ms" in agent["summary"]
+    assert all(item["effort"] == "high" for item in snapshot["runs"])
+    view = {"cmd": "inspect"}
+    draft = "I’m still writing."
+    result = interface(home, [
+        {"cmd": "show", "thread": thread}, {"cmd": "editor", "text": draft, "focus": True},
+        {"cmd": "show", "page": "activity"}, view,
+        {"cmd": "show", "page": "subagent"}, view, {"cmd": "toggleBrowser"}, view,
+        {"cmd": "toggleBrowser"}, {"cmd": "editor", "expect": draft},
+        {"cmd": "newChat"}, view])
+    panel, transcript, browser, empty = [row for row in result if "activity" in row]
+    assert panel["activity"] and panel["editor_focused"] and transcript["editor_focused"]
+    assert browser["browser_attached"] and browser["activity_id"] == transcript["activity_id"] == agent["id"]
+    assert empty["activity"] and empty["unsent"] and not empty["subagents"] and "activity_id" not in empty
+    print("Passed agent, focus, simultaneous browsing and activity isolation in a new draft")
 
 
 def job_history(home, project):

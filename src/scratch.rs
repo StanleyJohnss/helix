@@ -1,0 +1,349 @@
+//! Service-owned temporary files. The filesystem name is an opaque allocation
+//! token, never a model argument, chat ID, project path or retained attachment.
+use crate::{App, Connection, Duration, Mutex, Path, Result, ensure, now, params, uuid};
+use anyhow::Context;
+use chrono::Datelike;
+use helix_worker::{Scratch, Worker};
+use rusqlite::OptionalExtension;
+use std::{ffi::CString, fs::TryLockError, io, os::fd::AsRawFd};
+
+const RETENTION: i64 = 30 * 24 * 60 * 60;
+
+pub fn init(db: &Connection) -> Result<()> {
+    // On explicit history deletion keep only the random allocation and its
+    // verified end time. An unknown owner or end time never authorizes deletion.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS scratch_spaces (
+            token TEXT PRIMARY KEY, run TEXT UNIQUE REFERENCES runs(id) ON DELETE SET NULL,
+            identity TEXT NOT NULL, created INTEGER NOT NULL, retired INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS scratch_maintenance (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), month INTEGER NOT NULL
+         );
+         CREATE TRIGGER IF NOT EXISTS scratch_retire BEFORE DELETE ON runs
+         WHEN OLD.status IN ('completed','failed','cancelled') AND OLD.ended IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM jobs WHERE run=OLD.id AND status IN ('queued','running'))
+         BEGIN
+            UPDATE scratch_spaces SET retired=OLD.ended WHERE run=OLD.id;
+         END;",
+    )?;
+    Ok(())
+}
+
+pub fn worker(app: &App, run: &str, base: &Worker) -> Result<Worker> {
+    let db = app.db.lock();
+    base.with_scratch(assign(&db, &app.root, run, now())?)
+}
+
+// The service serializes this assignment with all other run state changes.
+// Only the caller's exact run shares a directory across commands and restarts.
+fn assign(db: &Connection, root: &Path, run: &str, at: i64) -> Result<Scratch> {
+    ensure!(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs r JOIN runs owner ON owner.id=r.root_run
+         WHERE r.id=? AND r.status IN ('running','ready','waiting')
+          AND owner.status IN ('running','ready','waiting'))",
+            [run],
+            |row| row.get::<_, bool>(0)
+        )?,
+        "Task is no longer active"
+    );
+    let registration: Option<(String, String)> = db
+        .query_row(
+            "SELECT token,identity FROM scratch_spaces WHERE run=?",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((token, identity)) = registration {
+        let space = Scratch::open(root, &token).context("Scratch folder unavailable")?;
+        ensure!(space.identity() == identity, "Scratch folder changed");
+        return Ok(space);
+    }
+    let token = uuid();
+    let space = Scratch::create(root, &token).context("Cannot create scratch folder")?;
+    db.execute(
+        "INSERT INTO scratch_spaces(token,run,identity,created) VALUES(?,?,?,?)",
+        params![token, run, space.identity(), at],
+    )?;
+    Ok(space)
+}
+
+pub async fn monitor(app: App) {
+    if !app.updates.wait_for_window(&app.shutdown).await {
+        return;
+    }
+    while !app.shutdown.is_cancelled() {
+        let service = app.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+            let _activity = service.updates.activity()?;
+            if !service.updates.draining() && !service.shutdown.is_cancelled() {
+                collect(&service.db, &service.root, now(), |id| {
+                    service.active.lock().contains_key(id)
+                        || service
+                            .jobs
+                            .lock()
+                            .keys()
+                            .any(|key| key.split_once(':').is_some_and(|(run, _)| run == id))
+                })?;
+            }
+            Ok(())
+        })
+        .await;
+        if !matches!(result, Ok(Ok(()))) && !app.shutdown.is_cancelled() {
+            eprintln!("Monthly scratch cleanup could not finish.");
+        }
+        tokio::select! {
+            _ = app.shutdown.cancelled() => break,
+            // A clock check has no provider, network or power-management effects.
+            _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+        }
+    }
+}
+
+fn collect(
+    db: &Mutex<Connection>,
+    root: &Path,
+    at: i64,
+    live: impl Fn(&str) -> bool,
+) -> Result<usize> {
+    let date = chrono::DateTime::from_timestamp(at, 0).context("Invalid service time")?;
+    let month = date.year() * 12 + date.month0() as i32;
+    let cutoff = at.saturating_sub(RETENTION);
+    let tokens = {
+        let db = db.lock();
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scratch_maintenance WHERE month>=?)",
+            [month],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(0);
+        }
+        // Never enumerate the data root or adopt unknown entries by name.
+        let mut stmt = db.prepare("SELECT token FROM scratch_spaces WHERE created<?")?;
+        stmt.query_map([cutoff], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut removed = 0;
+    let mut skipped = false;
+    for token in tokens {
+        let registration: Option<(String,Option<String>)> = db.lock().query_row(
+            "SELECT s.identity,s.run FROM scratch_spaces s
+             LEFT JOIN runs r ON r.id=s.run LEFT JOIN runs owner ON owner.id=r.root_run
+             WHERE s.token=?1 AND s.created<?2 AND (
+                (s.run IS NULL AND s.retired<?2) OR
+                (r.status IN ('completed','cancelled','failed') AND r.ended<?2
+                 AND owner.status IN ('completed','cancelled','failed')
+                 AND NOT EXISTS (SELECT 1 FROM jobs WHERE run=r.id AND status IN ('queued','running')))
+             )",
+            params![token,cutoff], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()?;
+        let Some((identity, owner)) = registration else {
+            continue;
+        };
+        if owner.as_deref().is_some_and(&live) {
+            continue;
+        }
+        // Keep the SQLite writer available during the potentially large walk.
+        // Terminal runs cannot be assigned new work. An existing worker still
+        // holds a shared directory lock until its last job has released it.
+        match purge(root, &token, &identity) {
+            Ok(true) => {
+                db.lock().execute(
+                    "DELETE FROM scratch_spaces WHERE token=? AND identity=?",
+                    params![token, identity],
+                )?;
+                removed += 1;
+            }
+            Ok(false) => (),
+            Err(_) => skipped = true,
+        }
+    }
+    db.lock().execute(
+        "INSERT INTO scratch_maintenance(singleton,month) VALUES(1,?)
+         ON CONFLICT(singleton) DO UPDATE SET month=max(month,excluded.month)",
+        [month],
+    )?;
+    if skipped {
+        eprintln!("Some scratch folders were unavailable or changed and were left in place.");
+    }
+    Ok(removed)
+}
+
+fn purge(root: &Path, token: &str, identity: &str) -> Result<bool> {
+    let space = Scratch::open(root, token)?;
+    ensure!(space.identity() == identity, "Changed scratch directory");
+    match space.directory().try_lock() {
+        Err(TryLockError::WouldBlock) => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(()) => (),
+    }
+    unsafe extern "C" {
+        fn removefileat(
+            fd: libc::c_int,
+            path: *const libc::c_char,
+            state: *mut libc::c_void,
+            flags: u32,
+        ) -> libc::c_int;
+    }
+    // macOS removefile.h. Remove entries inside the already verified directory
+    // without following links or opting into crossing mount points. Retain the
+    // top directory until we have rechecked its name and filesystem identity.
+    const RECURSIVE: u32 = 1;
+    const KEEP_PARENT: u32 = 2;
+    let name = CString::new(token)?;
+    // SAFETY: the directory descriptor remains locked and open. "." is a
+    // static NUL-terminated relative path and the optional state is null.
+    if unsafe {
+        removefileat(
+            space.directory().as_raw_fd(),
+            c".".as_ptr(),
+            std::ptr::null_mut(),
+            RECURSIVE | KEEP_PARENT,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    ensure!(
+        Scratch::open(root, token)?.identity() == identity,
+        "Scratch folder moved"
+    );
+    // SAFETY: the parent descriptor is still pinned and the token was checked
+    // to be one UUID component. AT_REMOVEDIR cannot unlink a substituted link.
+    if unsafe {
+        libc::unlinkat(
+            space.parent().as_raw_fd(),
+            name.as_ptr(),
+            libc::AT_REMOVEDIR,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+        path::PathBuf,
+    };
+
+    const DAY: i64 = 86_400;
+    const CHECK: i64 = 1_797_336_000; // 2026-12-15 UTC
+    const OLD: i64 = CHECK - 31 * DAY;
+
+    fn setup() -> Result<(tempfile::TempDir, PathBuf, Mutex<Connection>)> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("PRAGMA foreign_keys=ON")?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute("INSERT INTO projects VALUES('p','test','workspace',0)", [])?;
+        init(&db)?;
+        Ok((temp, root, Mutex::new(db)))
+    }
+
+    fn start(db: &Connection, root: &Path, id: &str, parent: Option<&str>) -> Result<PathBuf> {
+        let owner = parent.unwrap_or(id);
+        db.execute(
+            "INSERT OR IGNORE INTO threads VALUES(?,'p','test',0)",
+            [owner],
+        )?;
+        db.execute("INSERT INTO runs(id,thread,parent,root_run,cwd,account,mode,grants,status,started,budget,instructions)
+            VALUES(?1,?2,?3,?2,'workspace','test','local','[\"workspace\"]','running',?4,1,'test')",
+            params![id,owner,parent,OLD])?;
+        let space = assign(db, root, id, OLD)?;
+        fs::write(space.path().join("temp"), "cache")?;
+        Ok(space.path().to_path_buf())
+    }
+
+    #[test]
+    fn once_a_month_clean_only_terminal_unleased_runs_older_than_thirty_days() -> Result<()> {
+        let (_temp, root, db) = setup()?;
+        let mut paths = std::collections::HashMap::new();
+        for id in [
+            "old", "boundary", "running", "waiting", "paused", "queued", "busy", "leased",
+            "deleted",
+        ] {
+            paths.insert(id, start(&db.lock(), &root, id, None)?);
+        }
+        let child = start(&db.lock(), &root, "child", Some("waiting"))?;
+        assert_ne!(child, paths["waiting"]);
+        let lease = Worker::with_private_root(&root)?.with_scratch(assign(
+            &db.lock(),
+            &root,
+            "leased",
+            OLD,
+        )?)?;
+        {
+            let db = db.lock();
+            assert_eq!(
+                assign(&db, &root, "running", CHECK)?.path(),
+                paths["running"]
+            );
+            db.execute(
+                "UPDATE runs SET status=CASE WHEN id IN ('running','waiting','paused') THEN id
+                ELSE 'completed' END,ended=CASE WHEN id='boundary' THEN ?1 ELSE ?2 END",
+                params![CHECK - RETENTION, OLD],
+            )?;
+            db.execute("INSERT INTO jobs(id,run,revision,args,status,started) VALUES('j','queued',1,'{}','running',?)",[OLD])?;
+            db.execute("DELETE FROM threads WHERE id='deleted'", [])?;
+        }
+        assert_eq!(collect(&db, &root, CHECK, |id| id == "busy")?, 2);
+        for (id, path) in &paths {
+            assert_eq!(path.exists(), !matches!(*id, "old" | "deleted"), "{id}");
+        }
+        assert!(child.exists());
+        drop(lease);
+        init(&db.lock())?;
+        assert_eq!(collect(&db, &root, CHECK + DAY, |_| false)?, 0);
+        assert!(paths["leased"].exists());
+        assert_eq!(collect(&db, &root, CHECK + 31 * DAY, |_| false)?, 3);
+        for id in ["busy", "leased", "boundary"] {
+            assert!(!paths[id].exists());
+        }
+        for id in ["paused", "running", "queued", "waiting"] {
+            assert!(paths[id].exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_never_adopts_substitutes_unknown_directories_or_link_targets() -> Result<()> {
+        let (_temp, root, db) = setup()?;
+        let work = root.join("projects/p/workspace");
+        fs::create_dir_all(&work)?;
+        fs::write(work.join("original"), "user")?;
+        let valid = start(&db.lock(), &root, "valid", None)?;
+        symlink(&work, valid.join("link"))?;
+        let linked = start(&db.lock(), &root, "linked", None)?;
+        fs::rename(&linked, root.join("original-linked"))?;
+        symlink(&work, &linked)?;
+        let replaced = start(&db.lock(), &root, "replaced", None)?;
+        fs::rename(&replaced, root.join("original-replaced"))?;
+        let unknown = root.join("scratch").join(uuid());
+        for path in [&replaced, &unknown] {
+            fs::create_dir(path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            fs::write(path.join("unknown"), "keep")?;
+        }
+        assert!(assign(&db.lock(), &root, "linked", CHECK).is_err());
+        assert!(assign(&db.lock(), &root, "replaced", CHECK).is_err());
+        db.lock()
+            .execute("UPDATE runs SET status='cancelled',ended=?", [OLD])?;
+        assert_eq!(collect(&db, &root, CHECK, |_| false)?, 1);
+        assert!(!valid.exists());
+        assert!(linked.is_symlink());
+        assert_eq!(fs::read_to_string(work.join("original"))?, "user");
+        for path in [&replaced, &unknown] {
+            assert_eq!(fs::read_to_string(path.join("unknown"))?, "keep");
+        }
+        Ok(())
+    }
+}

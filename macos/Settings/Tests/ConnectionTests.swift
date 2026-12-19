@@ -1,10 +1,6 @@
 import AppKit
 import SwiftUI
 
-struct BrowserAccessView: View {
-    var body: some View { EmptyView() }
-}
-
 @MainActor
 final class Transport {
     var sent: [String] = []
@@ -39,10 +35,38 @@ final class Transport {
 
 @main @MainActor
 struct ConnectionTests {
-    static func main() {
+    static func main() throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try firstRun()
         switchAccountPanes()
         cancelSignIn()
+    }
+
+    /// Opening setup is not a login, grant or service registration.
+    static func firstRun() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let provider = ["connected": false, "plan_enabled": false, "usage_limited": false,
+                        "accounts": []] as [String: Any]
+        let gmail = ["connected": false, "configured": false]
+        let fresh: [String: Any] = ["provider": provider, "gmail": gmail, "fixture": false,
+                                    "threads": [], "projects": [], "schedules": []]
+        var existing = fresh
+        existing["provider"] = ["connected": false, "accounts": [["id": "previous"]]] as [String: Any]
+        precondition(!HelixFirstRun.claim(snapshot: existing, directory: root))
+        precondition(HelixFirstRun.claim(snapshot: fresh, directory: root))
+        precondition(!HelixFirstRun.claim(snapshot: fresh, directory: root))
+
+        let transport = Transport()
+        let plan = SettingsSession<PlanStatus>("provider", transport, {}, initial: provider)
+        let mail = SettingsSession<MailStatus>("gmail", transport, {}, initial: gmail)
+        let setup = HelixSetupView(transport: transport, plan: plan, mail: mail, firstRun: true, finish: { _ in })
+        let host = NSHostingView(rootView: setup)
+        host.frame.size = HelixSetupView.size
+        host.layoutSubtreeIfNeeded()
+        precondition(transport.sent.isEmpty && transport.serviceChecks == 0)
+        precondition(plan.status?.connected == false && mail.status?.configured == false)
     }
 
     // An existing window can be reopened directly to Gmail while ChatGPT is selected.

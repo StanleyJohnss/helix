@@ -31,6 +31,7 @@ private enum MailAccess: String, CaseIterable {
 struct GmailPanel: View {
     @ObservedObject var session: SettingsSession<MailStatus>
     let status: MailStatus
+    var embedded = false
     @State private var access = MailAccess.readonly
     @State private var address = ""
     @State private var pickingFile = false
@@ -54,7 +55,7 @@ struct GmailPanel: View {
     }
 
     private func connection(_ account: String) -> some View {
-        SettingsGroup("Connected account") {
+        group("Connected account") {
             HStack {
                 Label(account, systemImage: "envelope").textSelection(.enabled)
                 Spacer()
@@ -72,13 +73,13 @@ struct GmailPanel: View {
                 Text(level.label).fontWeight(.medium)
                 Text(level.detail)
             }
-            Text("Disconnect first to change accounts or access. Scheduled tasks stay linked to the original account.")
+            Text("Disconnect to change accounts or access. Schedules stay linked to this account.")
                 .foregroundStyle(.secondary)
         }
     }
 
     private var signIn: some View {
-        SettingsGroup("Connect your account") {
+        group("Connect your account") {
             Picker("Access", selection: $access) {
                 ForEach(MailAccess.allCases, id: \.self) { permission in
                     Text(permission.label).tag(permission)
@@ -88,7 +89,7 @@ struct GmailPanel: View {
             TextField("Require a specific email address (optional)", text: $address)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
-            Text("Google opens in your browser. Helix stores credentials in Keychain for background tasks. Choose Gmail in a chat or schedule to grant it access.")
+            Text("Sign in through your browser. Choose Gmail in a chat or schedule to grant it access.")
                 .foregroundStyle(.secondary)
             Button("Connect Gmail") {
                 var args = ["access": access.rawValue]
@@ -101,7 +102,7 @@ struct GmailPanel: View {
     }
 
     private var setup: some View {
-        SettingsGroup("Google Cloud desktop client") {
+        group("Google desktop client") {
             if status.configured {
                 HStack {
                     Label("Saved in Keychain", systemImage: "key")
@@ -116,13 +117,7 @@ struct GmailPanel: View {
                         }
                 }
             } else {
-                Text("Use a separate Google Cloud project for Helix. Enable the Gmail API and configure the OAuth consent screen. If the app is in testing, add yourself as a test user.")
-                Text("Create an OAuth client for a Desktop app. Download its JSON file and select it here to save the client in Keychain.")
-                HStack {
-                    Link("Open Google Cloud", destination: URL(string: "https://console.cloud.google.com/")!)
-                    Divider().frame(height: 14)
-                    Link("Create credentials", destination: URL(string: "https://developers.google.com/workspace/guides/create-credentials")!)
-                }
+                Text("To connect Gmail, choose your Google Cloud client file. Helix saves it in Keychain.")
                 Button("Choose JSON file…") {
                     fileError = nil
                     pickingFile = true
@@ -136,7 +131,27 @@ struct GmailPanel: View {
                         fileError = failure.localizedDescription
                     }
                 }
+                DisclosureGroup("How to get the file") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Enable the Gmail API in a separate Google Cloud project. Configure the OAuth consent screen and add yourself as a test user if needed.")
+                        Text("Create an OAuth client for a Desktop app and download its JSON file.")
+                        HStack {
+                            Link("Open Google Cloud", destination: URL(string: "https://console.cloud.google.com/")!)
+                            Divider().frame(height: 14)
+                            Link("Create credentials", destination: URL(string: "https://developers.google.com/workspace/guides/create-credentials")!)
+                        }
+                    }
+                    .padding(.top, 6)
+                }
             }
+        }
+    }
+
+    @ViewBuilder private func group<Content: View>(_ title: String, @ViewBuilder content: @escaping () -> Content) -> some View {
+        if embedded {
+            VStack(alignment: .leading, spacing: 10, content: content)
+        } else {
+            SettingsGroup(title, content: content)
         }
     }
 }

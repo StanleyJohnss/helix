@@ -35,6 +35,9 @@
     (allow signal (target same-sandbox))
     (when (string=? (param "ACCESS") "work")
         (allow file-write* file-map-executable process-exec (subpath (param "ROOT"))))
+    (when (string=? (param "TEMP") "yes")
+        (allow file-read-metadata (path-ancestors (param "SCRATCH")))
+        (allow file-read* file-write* (subpath (param "SCRATCH"))))
     (when (string=? (param "CONTEXT") "yes")
         (allow file-read-metadata (path-ancestors (param "NOTES")))
         (allow file-read* file-write* (subpath (param "NOTES")))))
@@ -46,6 +49,7 @@
 (deny file-write*
     (literal (param "ROOT"))
     (literal (param "NOTES"))
+    (literal (param "SCRATCH"))
     (path-ancestors (param "PROGRAM"))
     (path-ancestors (param "HOST"))
     (literal (param "PROGRAM"))

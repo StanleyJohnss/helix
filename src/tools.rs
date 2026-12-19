@@ -242,8 +242,8 @@ fn spawn_child(app: &App, parent: &Run, id: &str, args: &Value) -> Result<Value>
             let count: i64 = db.query_row("SELECT count(*) FROM runs WHERE parent=? AND status IN ('running','ready','waiting','paused')", [&parent.id], |row| row.get(0))?;
             ensure!(count < 20, "Wait for a child agent before starting another");
             db.execute(
-                "INSERT INTO runs(id,thread,parent,root_run,cwd,account,mode,grants,status,started,budget,instructions,scheduled) VALUES(?,?,?,?,?,?,?,?,'ready',?,?,?,?)",
-                params![id, parent.thread, parent.id, parent.id, cwd.to_str(), parent.account, parent.mode, grants.to_string(), now(), budget, parent.instructions, parent.scheduled],
+                "INSERT INTO runs(id,thread,parent,root_run,cwd,account,mode,effort,grants,status,started,budget,instructions,scheduled) VALUES(?,?,?,?,?,?,?,?,?,'ready',?,?,?,?)",
+                params![id, parent.thread, parent.id, parent.id, cwd.to_str(), parent.account, parent.mode, parent.effort, grants.to_string(), now(), budget, parent.instructions, parent.scheduled],
             )?;
             let child = Run::get(db, id)?;
             let task = helix_memory::redact(task);
@@ -386,6 +386,11 @@ async fn work(
         app.worker.with_context_dir(notes.path())?
     } else {
         app.worker.clone()
+    };
+    let worker = if matches!(args["op"].as_str(), Some("bash" | "code")) {
+        scratch::worker(app, &r.id, &worker)?
+    } else {
+        worker
     };
     let spool = app.root.join("spool");
     fs::create_dir_all(&spool)?;

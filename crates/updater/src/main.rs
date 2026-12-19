@@ -10,10 +10,16 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [cmd] if cmd == "--apply" => helix_updater::apply()?,
         [cmd, dir] if cmd == "key" => println!("{}", helix_updater::public_key(Path::new(dir))?),
+        [cmd, dir, app] if cmd == "check-user-build" => {
+            println!(
+                "{}",
+                helix_updater::check_user_build(Path::new(dir), Path::new(app))?
+            )
+        }
         [cmd, dir, app, feed] if cmd == "stage" => {
             helix_updater::stage(Path::new(dir), Path::new(app), Path::new(feed))?
         }
-        _ => bail!("Expected key DIRECTORY or stage DIRECTORY Helix.app Updates."),
+        _ => bail!("Expected key, check-user-build or stage with local paths."),
     }
     Ok(())
 }

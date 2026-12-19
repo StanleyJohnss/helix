@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 mod bundle;
 mod manifest;
-pub use bundle::stage;
+pub use bundle::{check_user_build, stage};
 pub use manifest::public_key;
 
 mod install;

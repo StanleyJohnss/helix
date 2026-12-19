@@ -10,7 +10,7 @@ scripts/build.sh --release
 scripts/build.sh --release --update
 ```
 
-The default source is `Updates/latest.json` next to the running application, typically `dist/Updates/latest.json`. The build writes a versioned ZIP before atomically replacing the manifest. If you moved the app, put those two files in an adjacent `Updates` directory. Run from a writable, stable location. The updater never asks for administrator access. It needs space for the compressed download, a prepared app and the copy retained for recovery.
+The default source is `Updates/latest.json` next to the running application, typically `dist/Updates/latest.json`. A [user installation](../../desktop/README.md#install-one-copy-for-your-user) at `~/Applications/Helix.app` uses `~/Applications/.helix-update-feed.noindex/latest.json`. The service selects this fixed directory only when the signed app declares support for it and runs at that exact location. The build writes a versioned ZIP before atomically replacing the manifest. Run from a writable, stable location. The updater never asks for administrator access. It needs space for the compressed download, a prepared app and the copy retained for recovery.
 
 When an HTTPS channel is configured at build time, `HELIX_UPDATE_FEED` identifies the manifest instead. The service checks it about hourly and on request. The archive name is a fixed relative filename for this build and architecture. Credentials in URLs and redirects are refused. Local checks run about every seven seconds. No hosting, upload or background registration is part of the build. Fixture bundles are local only and use their own channel.
 
@@ -23,7 +23,7 @@ The build stores the private signing seed at `.helix-local/update/channel.key` w
 - The helper waits for both old process locks to clear. It atomically exchanges the application with its prepared sibling using `RENAME_SWAP`. It launches the new service and UI directly. A successful connection produces a health receipt bound to those two child processes.
 - The replacement service keeps SQLite migration and interrupted-work recovery in one uncommitted transaction while the new interface reads its first snapshot. If the interface fails before acknowledgment, closing the service rolls back this transaction. Solving a later compatibility problem still requires a matching data backup. Keep the previous data directory before a manual downgrade.
 - If startup fails, the helper can stop only its own replacement processes. It reacquires both locks, swaps the old bundle back and reopens it. A failed build is held for explicit retry. If a lock remains occupied, close the other app copy before retrying. The helper never opens, deletes or restores the service database.
-- `last-update.json` under the app data directory records the previous app path. Previous copies remain in private `.helix-update-*` siblings. Avoid launching them alongside the current app. Once a replacement is healthy and data has been backed up, review the backup path and remove unwanted app copies or old channel ZIPs manually. For a manual downgrade or schema change follow the [backup and recovery guide](../../desktop/README.md).
+- `last-update.json` under the app data directory records the previous app path. Staging and rollback use a private `.helix-update-*.noindex` sibling to keep both the prepared app and the backup out of Spotlight. Earlier backups keep their original paths. Avoid launching them alongside the current app. Once a replacement is healthy and data has been backed up, review the backup path and remove unwanted app copies or old channel ZIPs manually. For a manual downgrade or schema change follow the [backup and recovery guide](../../desktop/README.md).
 
 ## Isolated verification
 
@@ -33,6 +33,7 @@ scripts/build.sh --fixture
 scripts/build.sh --fixture --update
 /usr/bin/python3 -B scripts/update_smoke.py
 /usr/bin/python3 -B scripts/update_smoke.py --busy
+/usr/bin/python3 -B scripts/update_smoke.py --draft --busy
 /usr/bin/python3 -B crates/updater/tests/rollback.py
 ```
 

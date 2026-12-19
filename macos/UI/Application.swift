@@ -19,7 +19,14 @@ enum HelixRestartError: LocalizedError {
     guard Transport.validFixture else { return 2 }
     #endif
     let app = NSApplication.shared
+    #if HELIX_UI_TESTING
+    // An offscreen accessory has no SwiftUI accessibility children on macOS
+    // 27. Only the accessibility check needs the regular application policy.
+    app.setActivationPolicy(ProcessInfo.processInfo.environment["HELIX_UI_CHECK_AX"] == "1" ? .regular : .accessory)
+    #else
     app.setActivationPolicy(.regular)
+    #endif
+    HelixTypography.register(in: Bundle.main.resourceURL)
     let delegate = HelixDelegate()
     if delegate.session.transport.otherInterface {
         let current = NSRunningApplication.current
@@ -45,6 +52,7 @@ enum HelixRestartError: LocalizedError {
     private var notifyEnabled = false
     private var showedPlanNotice = false
     private var statusSignature: [String] = []
+    private var chatFonts: NSMenu?
     var exitCode: Int32 = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -55,11 +63,23 @@ enum HelixRestartError: LocalizedError {
         session.openWindow = { [weak self] in self?.showMain() }
         session.openSettings = { [weak self] in self?.showSettings($0) }
         session.refreshMenu = { [weak self] in
-            self?.updateStatus()
-            self?.planNotice()
+            guard let self else { return }
+            self.updateStatus()
+            if self.session.connected {
+                HelixFirstRun.presentIfNeeded(in: self.main, transport: self.session.transport,
+                    snapshot: self.session.snapshot, onChange: { [weak self] in self?.session.reload() },
+                    openSettings: { [weak self] in self?.showSettings($0) })
+            }
+            self.planNotice()
         }
         session.notify = { [weak self] question in self?.notify(question) }
 
+        #if !HELIX_UI_TESTING
+        let defaults = UserDefaults.standard
+        let points = defaults.integer(forKey: "ChatTextSize")
+        if HelixTypography.sizes.contains(points) { session.typography.size = CGFloat(points) }
+        session.typography.system = defaults.bool(forKey: "SystemChatFont")
+        #endif
         NSApp.mainMenu = mainMenu()
         main = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
@@ -164,7 +184,6 @@ enum HelixRestartError: LocalizedError {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
-        HelixUsageWindow.shared.stop()
         if HelixBrowserBroker.shared.owner != nil { HelixBrowserBroker.shared.handoff() }
         if let item { NSStatusBar.system.removeStatusItem(item) }
     }
@@ -214,7 +233,7 @@ enum HelixRestartError: LocalizedError {
             settings = window
         }
         let view = HelixSettings(
-            transport: session.transport, initialPane: pane,
+            transport: session.transport, initialPane: pane, snapshot: session.snapshot,
             onChange: { [weak self] in self?.session.reload() },
             onStop: { [weak self] in
                 self?.settings?.close()
@@ -282,6 +301,27 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Usage and Activity", action: #selector(showUsage), keyEquivalent: "u")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Take Control", action: #selector(takeControl), keyEquivalent: ".")
+        view.addItem(.separator())
+        let fonts = NSMenu(title: "Chat Font")
+        for title in ["Inter", "System"] {
+            let option = fonts.addItem(withTitle: title, action: #selector(changeFont(_:)), keyEquivalent: "")
+            option.target = self
+            option.tag = fonts.numberOfItems - 1
+            option.state = (option.tag == 1) == session.typography.system ? .on : .off
+            option.isEnabled = option.tag != 0 || HelixTypography.available
+        }
+        fonts.autoenablesItems = false
+        chatFonts = fonts
+        view.addItem(withTitle: fonts.title, action: nil, keyEquivalent: "").submenu = fonts
+        for (title, key, change) in [("Larger Text", "+", 1), ("Smaller Text", "-", -1), ("Actual Size", "0", 0), ("Larger Text", "=", 1)] {
+            let option = view.addItem(withTitle: title, action: #selector(changeTextSize(_:)), keyEquivalent: key)
+            option.target = self
+            option.tag = change
+            if key == "=" {
+                option.isHidden = true
+                option.allowsKeyEquivalentWhenHidden = true
+            }
+        }
         let window = submenu("Window")
         window.addItem(withTitle: "Show Helix", action: #selector(showMain), keyEquivalent: "1")
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
@@ -331,8 +371,8 @@ enum HelixRestartError: LocalizedError {
     #endif
 
     private func planNotice() {
-        guard !session.fixture, !showedPlanNotice, session.provider.flag("welcome"),
-              let target = (settings?.isVisible == true ? settings : main) else { return }
+        guard !session.fixture, main.attachedSheet == nil, !showedPlanNotice, session.provider.flag("welcome"),
+              let target = (settings?.isVisible == true ? settings : main), target.attachedSheet == nil else { return }
         showedPlanNotice = true
         let alert = NSAlert()
         alert.messageText = "You’re using your ChatGPT plan"
@@ -385,6 +425,22 @@ enum HelixRestartError: LocalizedError {
     }
 
     @objc private func newChat() { showMain(); session.newChat() }
+    @objc private func changeFont(_ sender: NSMenuItem) {
+        session.typography.system = sender.tag == 1
+        for option in chatFonts?.items ?? [] { option.state = option.tag == sender.tag ? .on : .off }
+        #if !HELIX_UI_TESTING
+        UserDefaults.standard.set(session.typography.system, forKey: "SystemChatFont")
+        #endif
+    }
+
+    @objc private func changeTextSize(_ sender: NSMenuItem) {
+        let points = sender.tag == 0 ? HelixTypography.normal : Int(session.typography.size) + sender.tag
+        guard HelixTypography.sizes.contains(points) else { return }
+        session.typography.size = CGFloat(points)
+        #if !HELIX_UI_TESTING
+        UserDefaults.standard.set(points, forKey: "ChatTextSize")
+        #endif
+    }
     @objc private func newProject() { showMain(); if session.connected { session.dialog = .newProject } }
     @objc private func scheduled() { session.show(.scheduled) }
     @objc private func showQuestions() { session.show(.questions) }

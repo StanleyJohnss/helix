@@ -5,7 +5,10 @@ use tokio::sync::mpsc;
 pub fn profiles() -> Value {
     let account = json!({"id":"fixture","label":"Local test account","connected":true,"plan_enabled":true,"usage_limited":false});
     json!({"provider":{"account":"fixture","label":"Local test account","connected":true,"plan_enabled":true,
-        "fixture_usage":[{"period":"fiveHours","remaining":73,"reset":"in 3h 9m"},{"period":"weekly","remaining":84,"reset":"in 2d 5h"}],
+        "limits":{"account":"fixture","observed_at":now(),"windows":[
+            {"period":"fiveHours","remaining":73,"used":27,"resets_at":now()+11340,"observed_at":now()},
+            {"period":"weekly","remaining":84,"used":16,"resets_at":now()+190800,"observed_at":now()}]},
+        "effort_levels":["low","medium","high","xhigh","max"],"default_effort":"high","persistent_available":true,
         "usage_limited":false,"accounts":[account],"model":"gpt-6.3-astra","models":[{"slug":"gpt-6.3-astra","display_name":"Astra fixture"}],
         "capabilities":{"chat":"Not tested","web_search":"Not tested","persistent":"Not tested"}},
         "gmail":{"configured":true,"connected":true,"account":"test@example.invalid","access":"modify"}})
@@ -50,10 +53,13 @@ pub async fn response(
     public: bool,
     request: &Value,
 ) -> Result<Value> {
+    const SAMPLE: &str = "Check the five startup times with another agent.";
+    const ASSIGNMENT: &str = "Verify the median startup time in the sample.";
     let prompt = find(
         &app.db.lock(),
-        "SELECT text FROM events WHERE run=? AND kind='user' ORDER BY id LIMIT 1",
-        [&r.id],
+        "SELECT text FROM events WHERE run=? AND (kind='user' OR
+         (kind='activity' AND text=? AND json_extract(data,'$.tool')='agent')) ORDER BY id LIMIT 1",
+        params![r.id, ASSIGNMENT],
     )?
     .unwrap_or_default();
     let mut output = vec![];
@@ -133,6 +139,32 @@ pub async fn response(
         output.push(call("research", json!({})));
     } else if prompt == "Web history" {
         output.push(message("The sample references cover the Rust service and the [AppKit interface](https://developer.apple.com/documentation/appkit).", "final_answer"));
+    } else if prompt == SAMPLE && r.has("workspace") {
+        match r.turns {
+            0 => {
+                output.push(message("I’ll save the five sample times and have a second agent check the median.", "commentary"));
+                output.push(call("workspace", json!({"op":"bash","command":"printf '%s\\n' 638 662 644 691 659 > timings.txt"})));
+            }
+            1 => {
+                output.push(call("agent", json!({"task":ASSIGNMENT,"files":["timings.txt"]})));
+                output.push(call("workspace", json!({"op":"bash","command":"wc -l timings.txt","background":true})));
+                output.push(call("wait", json!({"for":"child"})));
+            }
+            _ => output.push(message("## Startup time\n\nThe median for the five sample runs is **659 ms**.\n\n| Metric | Time |\n|:---|---:|\n| Fastest | 638 ms |\n| Median | **659 ms** |\n| Slowest | 691 ms |\n\nThe fastest and slowest runs are 53 ms apart.", "final_answer")),
+        }
+    } else if prompt == ASSIGNMENT && r.parent.is_some() && r.has("workspace") {
+        if r.turns == 0 {
+            output.push(message(
+                "I’ll sort the numbers in my copy of `timings.txt` and check the middle value.",
+                "commentary",
+            ));
+            output.push(call(
+                "workspace",
+                json!({"op":"bash","command":"sort -n timings.txt | sed -n '3p'"}),
+            ));
+        } else {
+            output.push(message("The middle value is **659 ms**.\n\nSorted values in milliseconds\n\n```text\n638  644  659  662  691\n```", "final_answer"));
+        }
     } else if prompt == "Command history" && r.has("workspace") {
         let commands: &[&str] = match r.turns {
             0 => {

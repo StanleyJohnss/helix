@@ -4,73 +4,101 @@ import SwiftUI
 @MainActor struct HelixSidePanel: View {
     @ObservedObject var session: HelixSession
     let inspector: HelixInspector
+    var compact = false
+
+    private var selected: HelixActivityItem? {
+        guard case let .activity(item) = inspector, item.thread == session.threadID else { return nil }
+        return item
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 7) {
+                if selected != nil {
+                    HelixIconButton("chevron.left", "Back to activity", size: 25) {
+                        session.showActivity()
+                    }
+                }
                 switch inspector {
                 case .usage: Text("Usage and activity").font(.headline)
                 case .step: Text("Activity details").font(.headline)
-                case .activity(let item): Text(item.kind.singular).font(.headline)
+                case .activityList, .activity: Text(selected?.kind.singular ?? "Activity").font(.headline)
                 }
                 Spacer()
-                HelixIconButton("xmark", "Close Details") { session.inspector = nil }
+                HelixIconButton("xmark", inspector.isActivity ? "Hide activity" : "Close Details") {
+                    if inspector.isActivity { session.activityPanel = nil }
+                    else { session.inspector = nil }
+                }
             }
-            .padding(.horizontal, 16)
-            .frame(height: 52)
+            .padding(.horizontal, 12)
+            .frame(height: compact ? 32 : 52)
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 15) {
-                    switch inspector {
-                    case .usage: usage
-                    case .step(let event):
-                        HelixStep(session: session, event: event).id(event.number("id"))
-                    case .activity(let selected):
-                        if let item = selected.latest(in: session) {
-                            activity(item).id(item.id)
+            if inspector.isActivity {
+                activityPanel
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 15) {
+                        if case let .step(event) = inspector {
+                            HelixStep(session: session, event: event).id(event.number("id"))
                         } else {
-                            Text("This item is no longer in the recent list. Check the chat history for its result.")
-                                .foregroundStyle(.secondary)
+                            usage
                         }
                     }
+                    .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(18)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
 
-    @ViewBuilder private func activity(_ item: HelixActivityItem) -> some View {
-        let state = item.state
-        HStack {
-            Image(systemName: state.symbol).foregroundStyle(state.color)
-            Text(state.text).fontWeight(.medium)
-            Spacer(minLength: 4)
-            Text(HelixFormat.date(item.record.number("started"))).font(.callout).foregroundStyle(.secondary)
-        }
-        switch item.kind {
-        case .subagent:
-            let assignment = item.event.string("text", item.title)
-            let clipped = assignment.unicodeScalars.count > 2048
-            Text(clipped ? "Assignment preview" : "Assignment").font(.headline)
-            Text(verbatim: clipped ? String(assignment.unicodeScalars.prefix(2048)) + "…" : assignment)
-                .textSelection(.enabled)
-            let summary = item.record.string("summary")
-            if !summary.isEmpty {
-                let partial = summary.unicodeScalars.count > 1024
-                Text(item.active ? "Latest update" : partial ? "Result preview" : "Result").font(.headline)
-                if partial || item.active {
-                    Text(verbatim: partial ? String(summary.unicodeScalars.prefix(1024)) + "…" : summary)
-                        .textSelection(.enabled)
+    private var activityPanel: some View {
+        ZStack(alignment: .top) {
+            // Keep the list's scroll position and disclosure choices on Back.
+            ScrollView { HelixActivityList(session: session) }
+                .id(session.threadID)
+                .opacity(selected == nil ? 1 : 0)
+                .accessibilityHidden(selected != nil)
+                .disabled(selected != nil)
+                .allowsHitTesting(selected == nil)
+            if let selected {
+                if let item = selected.latest(in: session) {
+                    activity(item).id(item.id)
                 } else {
-                    HelixMarkdown(text: summary, citations: [])
+                    Text("This item is no longer in the recent list. Check the chat history for its result.")
+                        .foregroundStyle(.secondary)
+                        .padding(18)
                 }
             }
-            if let run = session.runs.first(where: { $0.recordID == item.run && !$0.string("parent").isEmpty }) {
-                agentFiles(run)
+        }
+    }
+
+    private func activity(_ item: HelixActivityItem) -> some View {
+        let state = item.state
+        return VStack(spacing: 0) {
+            HStack {
+                Image(systemName: state.symbol).foregroundStyle(state.color)
+                Text(state.text).fontWeight(.medium)
+                Spacer(minLength: 4)
+                Text(HelixFormat.date(item.record.number("started")))
+                    .font(.callout).foregroundStyle(.secondary)
             }
-        case .command:
-            HelixStep(session: session, event: item.event, activity: item)
+            .padding(.horizontal, 16).padding(.vertical, compact ? 4 : 11)
+            switch item.kind {
+            case .subagent:
+                HelixAgentTranscript(session: session, item: item)
+                if !compact, let run = session.runs.first(where: { $0.recordID == item.run && !$0.string("parent").isEmpty }) {
+                    Divider()
+                    agentFiles(run).frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                }
+            case .command:
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HelixStep(session: session, event: item.event, compact: true)
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
         }
     }
 
@@ -156,10 +184,11 @@ import SwiftUI
     }
 }
 
-@MainActor private struct HelixStep: View {
+@MainActor struct HelixStep: View {
     @ObservedObject var session: HelixSession
     let event: HelixObject
-    var activity: HelixActivityItem?
+    var compact = false
+    var readOnly = false
     @State private var source: HelixObject = [:]
     @State private var loading = false
     @State private var input = ""
@@ -177,7 +206,7 @@ import SwiftUI
     }
 
     var body: some View {
-        if activity == nil {
+        if !compact {
             Label(event.string("text"), systemImage: HelixFormat.icon(event))
                 .font(.headline).textSelection(.enabled)
             Text(HelixFormat.date(event.number("at"))).foregroundStyle(.secondary)
@@ -193,25 +222,25 @@ import SwiftUI
                 .textSelection(.enabled).help(url.absoluteString)
         }
         if let command = fullCommand ?? data["command"] as? String, !command.isEmpty {
-            if activity != nil && fullCommand == nil && !data.string("command_source").isEmpty {
+            if compact && fullCommand == nil && !data.string("command_source").isEmpty {
                 commandPreview(command)
             } else {
                 HelixCodeBlock(language: "Command", source: command)
             }
-        } else if let activity {
-            Text(verbatim: activity.title).textSelection(.enabled)
+        } else if compact {
+            Text(verbatim: event.string("text")).textSelection(.enabled)
         }
         if let output = data["output"] as? String, !output.isEmpty {
-            HelixCodeBlock(language: activity == nil ? "Output" : "Output preview", source: output)
+            HelixCodeBlock(language: compact ? "Output preview" : "Output", source: output)
         }
         if let error = data["error"] as? String { Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled) }
-        if let liveJob { process(interactive: liveJob.flag("interactive")) }
+        if !readOnly, let liveJob { process(interactive: liveJob.flag("interactive")) }
         if !data.string("source_id").isEmpty { archive }
     }
 
     // A truncated shell command must never be offered as a copyable command.
     private func commandPreview(_ command: String) -> some View {
-        let key = "command-" + job
+        let key = "command-" + run + "-" + data.string("command_source")
         return VStack(alignment: .leading, spacing: 8) {
             Text("Command preview").font(.callout.weight(.medium)).foregroundStyle(.secondary)
             Text(verbatim: command).font(.body.monospaced()).lineLimit(4)

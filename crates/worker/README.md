@@ -25,6 +25,17 @@ For a temporary project containing `sample.txt` with one line `old`, compare a p
 
 A failed check leaves any already completed edit in place. Read back the result before deciding whether to retry.
 
+## Temporary files
+
+The first Bash or Code Mode call in a run gets a private directory outside the project. Both `$TMPDIR` and `$HELIX_SCRATCH` point there, including in Bash calls from JavaScript. Jobs in that run share it across service restarts. A subagent or a later run in the same chat gets a different directory. Commands still start in the project, so explicitly writing a relative file creates a project file.
+
+```bash
+work=$(mktemp -d -t helix)
+printf 'temporary data\n' > "$work/input.txt"
+```
+
+Keep deliverables in the project. Once per UTC calendar month, the running service checks for scratch directories belonging to runs that finished more than 30 days ago. It catches up when available, without a model call or a Mac wake request. Paused, waiting, active and leased work stays in place. Cleanup uses the registered directory's filesystem identity and skips unrecognized or replaced folders. Links inside temporary data are removed without following their targets. This policy does not apply to project files, chat history, evidence, attachments or artifacts.
+
 ## Isolation and limits
 
 - The service invokes [sandbox-exec](https://man.freebsd.org/cgi/man.cgi?manpath=macOS+27.0&query=sandbox-exec&sektion=1) with a deny-by-default macOS profile. Missing support or invalid policy fails the job. Apple has deprecated this interface, so repeat the boundary tests after OS changes.

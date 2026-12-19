@@ -7,6 +7,15 @@ struct HelixWindow: View {
     @ObservedObject private var browser = HelixBrowserBroker.shared
     @State private var preferredBrowserWidth: CGFloat?
     @State private var dragStart: CGFloat?
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.displayScale) private var scale
+
+    private var typography: HelixTypography {
+        var type = session.typography
+        type.soften = scheme == .dark && contrast == .standard && scale >= 2
+        return type
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -14,6 +23,8 @@ struct HelixWindow: View {
             let docked = !compact && session.sidebar
             let available = proxy.size.width - (docked ? 234 : 0)
             let wide = available >= 840
+            let panel = session.shownPanel
+            let inChat = !wide && panel?.isActivity == true && !browser.isPresented
             let maxBrowser = available - 488
             let splitBrowser = maxBrowser >= 336
             let preferred = preferredBrowserWidth ?? min(560, max(380, (available * 0.42).rounded()))
@@ -24,21 +35,29 @@ struct HelixWindow: View {
                     VStack(spacing: 0) {
                         titlebar(docked)
                         banners
-                        content
+                        content(inline: inChat ? panel : nil)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color.helixCanvas)
                     .padding(.trailing, browser.isPresented ? (splitBrowser ? browserWidth : 0)
-                             : (wide && session.inspector != nil ? 352 : 0))
+                             : (wide && panel != nil ? 352 : 0))
                     if browser.isPresented {
                         if !splitBrowser { dim { browser.hideBrowser() } }
-                        HelixBrowserPanel(broker: browser)
+                        VStack(spacing: 0) {
+                            HelixBrowserPanel(broker: browser)
+                            if let panel, panel.isActivity {
+                                Divider()
+                                HelixSidePanel(session: session, inspector: panel, compact: true)
+                                    .frame(height: max(0, min(proxy.size.height - 241, proxy.size.height * 0.40)))
+                                    .background(Color.helixSidebar)
+                            }
+                        }
                             .frame(width: browserWidth)
                             .overlay(alignment: .leading) {
                                 Color.helixLine.frame(width: 1)
                                 if splitBrowser { browserDivider(width: browserWidth, maximum: maxBrowser) }
                             }
-                    } else if let inspector = session.inspector {
+                    } else if let inspector = panel, !inChat {
                         if !wide { dim { session.inspector = nil } }
                         HelixSidePanel(session: session, inspector: inspector)
                             .frame(width: wide ? 352 : min(430, available - (docked ? 30 : 88)))
@@ -73,6 +92,8 @@ struct HelixWindow: View {
                 if compact && open { browser.hideBrowser() }
             }
         }
+        .font(typography.regular(13))
+        .environment(\.helixType, typography)
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
             guard let checked = HelixFormat.webURL(url.absoluteString) else { return .discarded }
@@ -197,7 +218,7 @@ struct HelixWindow: View {
         }
     }
 
-    @ViewBuilder private var content: some View {
+    @ViewBuilder private func content(inline: HelixInspector?) -> some View {
         if session.stopped {
             ContentUnavailableView {
                 Label("Helix Service is stopped", systemImage: "pause.circle")
@@ -217,7 +238,7 @@ struct HelixWindow: View {
                 HelixWelcome(session: session)
             case .chat(let id):
                 if session.current {
-                    HelixChat(session: session, threadID: id, draft: session.draft(id)).id(id)
+                    HelixChat(session: session, threadID: id, draft: session.draft(id), inlinePanel: inline).id(id)
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }

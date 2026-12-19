@@ -172,7 +172,7 @@ def run(home):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run with Python assertions enabled.")
-    with tempfile.TemporaryDirectory(prefix="helix-planner-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix=".helix-planner-", suffix=".noindex", dir="/tmp") as directory:
         private = Path(directory).resolve()
         # Both processes must use the same build, even if another build replaces dist.
         fixture.BUNDLE = Path(shutil.copytree(fixture.BUNDLE, private / "Helix.app"))

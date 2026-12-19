@@ -5,11 +5,13 @@ use ring::digest;
 use std::{
     fs::{self, File},
     io::{Read, Seek, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     process::Command,
 };
 use walkdir::WalkDir;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+pub(crate) const USER_FEED: &str = ".helix-update-feed.noindex";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct Info {
@@ -29,6 +31,8 @@ pub(crate) struct Info {
     pub public_key: String,
     #[serde(default, rename = "HelixUpdateFeed")]
     pub feed: Option<String>,
+    #[serde(default, rename = "HelixUserUpdateDirectory")]
+    pub user_feed: Option<String>,
     #[serde(default, rename = "HelixFixture")]
     pub fixture: bool,
 }
@@ -50,6 +54,12 @@ impl Info {
             "Unexpected app identity."
         );
         manifest::parse_key(&info.public_key)?;
+        if let Some(dir) = &info.user_feed {
+            ensure!(
+                dir == USER_FEED && !info.fixture && info.feed.is_none(),
+                "Invalid user installation channel."
+            );
+        }
         if let Some(feed) = &info.feed {
             let u = url::Url::parse(feed)?;
             ensure!(
@@ -78,8 +88,31 @@ impl Info {
             public_key: key,
             fixture: true,
             feed: None,
+            user_feed: None,
         }
     }
+}
+
+/// Verify an existing product without running code inside the app or creating a new key.
+pub fn check_user_build(private: &Path, app: &Path) -> Result<String> {
+    let info = Info::load(app)?;
+    ensure!(
+        info.user_feed.as_deref() == Some(USER_FEED),
+        "Build a local release with scripts/build.sh --release before installing."
+    );
+    manifest::require_key(private, &info.public_key)?;
+    let uid = unsafe { libc::geteuid() };
+    for entry in WalkDir::new(app).follow_links(false) {
+        let meta = entry?.metadata()?;
+        ensure!(
+            meta.uid() == uid
+                && meta.mode() & 0o022 == 0
+                && (meta.is_dir() || (meta.is_file() && meta.nlink() == 1)),
+            "The application must contain only user-owned, unlinked files and directories."
+        );
+    }
+    architecture(app)?;
+    signed_by(app, &info)
 }
 
 pub(crate) fn current() -> Result<PathBuf> {
@@ -362,12 +395,19 @@ pub fn stage(private: &Path, app: &Path, feed: &Path) -> Result<()> {
     );
     let feed = feed.canonicalize()?;
     let latest = feed.join("latest.json");
-    let _lease = File::options()
+    let lease = File::options()
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
         .open(feed.join(".stage.lock"))?;
-    _lease
+    let meta = lease.metadata()?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() },
+        "Expected a user-owned update lock with no links."
+    );
+    lease
         .try_lock()
         .context("Another build is already staging an update.")?;
     if latest.try_exists()? {

@@ -357,3 +357,46 @@ async fn project_containing_helix_protects_its_installation() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn bash_and_code_mode_share_only_the_assigned_scratch_folder() -> Result<()> {
+    const OWN: &str = "95c61567-e9d0-4b31-8d65-7b5a7a19dd91";
+    const OTHER: &str = "93a5818d-13b4-4b55-a7ae-e2b93b420c08";
+    let mut f = Fixture::new()?;
+    let data = f.dir.path().canonicalize()?;
+    let scratch = helix_worker::Scratch::create(&data, OWN)?;
+    let other = helix_worker::Scratch::create(&data, OTHER)?;
+    fs::write(other.path().join("message"), "other")?;
+    symlink(other.path(), scratch.path().join("link"))?;
+    f.worker = f.worker.read_only().with_scratch(scratch)?;
+    let first = f.call("bash", json!({"op":"bash","command":r#"
+        test -n "$HELIX_SCRATCH"
+        test "$TMPDIR" = "$HELIX_SCRATCH"
+        temporary=$(mktemp -d -t helix)
+        case "$temporary" in "$HELIX_SCRATCH"/*) ;; *) exit 11 ;; esac
+        printf ready > "$HELIX_SCRATCH/message"
+        for file in "$HELIX_SCRATCH/link/message" "$HELIX_SCRATCH/../93a5818d-13b4-4b55-a7ae-e2b93b420c08/message"; do
+            if cat "$file" 2>/dev/null; then exit 12; fi
+            if (printf changed > "$file") 2>/dev/null; then exit 13; fi
+        done
+        if (printf changed > project-file) 2>/dev/null; then exit 14; fi
+        if mv "$HELIX_SCRATCH" "$HELIX_SCRATCH.moved" 2>/dev/null; then exit 15; fi
+    "#})).await?;
+    assert_eq!(first["ok"], true, "{first}");
+    let second = f
+        .call(
+            "code",
+            json!({"op":"code","script":r#"
+        return bash('cat "$TMPDIR/message"; printf done > "$HELIX_SCRATCH/message"')
+    "#}),
+        )
+        .await?;
+    assert_eq!(second["preview"], "ready\n", "{second}");
+    assert_eq!(
+        fs::read_to_string(data.join("scratch").join(OWN).join("message"))?,
+        "done"
+    );
+    assert_eq!(fs::read_to_string(other.path().join("message"))?, "other");
+    assert!(fs::read_dir(&f.root)?.next().is_none());
+    Ok(())
+}

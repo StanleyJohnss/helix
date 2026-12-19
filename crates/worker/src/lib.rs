@@ -5,6 +5,8 @@ pub use sandbox::{check_install_path, project_root, sandbox_command, sandbox_rea
 
 mod capture;
 mod process;
+mod scratch;
+pub use scratch::Scratch;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -36,6 +38,7 @@ pub struct Worker {
     jobs: Jobs,
     private: Option<PathBuf>,
     notes: Option<PathBuf>,
+    scratch: Option<Arc<Scratch>>,
     read_only: bool,
 }
 
@@ -81,6 +84,24 @@ impl Worker {
         }
     }
 
+    /// Keep a shared lease until every clone assigned to this job is dropped.
+    /// Monthly cleanup requires a separate, exclusive descriptor lock.
+    pub fn with_scratch(&self, scratch: Scratch) -> Result<Self> {
+        scratch
+            .directory()
+            .try_lock_shared()
+            .context("Scratch folder is busy")?;
+        scratch.verify(
+            self.private
+                .as_deref()
+                .context("Missing Helix data directory")?,
+        )?;
+        Ok(Self {
+            scratch: Some(Arc::new(scratch)),
+            ..self.clone()
+        })
+    }
+
     /// The service supplies a fresh job ID and a fresh path in its private
     /// storage. Only arguments are model controlled. Always scope control()
     /// to the owning run before calling it.
@@ -95,6 +116,13 @@ impl Worker {
         ensure!(!job_id.is_empty(), "Missing job ID");
         ensure!(!cancel.is_cancelled(), "Job cancelled before launch");
         let root = sandbox::workspace(cwd, self.private.as_deref())?;
+        if let Some(scratch) = &self.scratch {
+            scratch.verify(
+                self.private
+                    .as_deref()
+                    .context("Missing Helix data directory")?,
+            )?;
+        }
         if let Some(notes) = &self.notes {
             ensure!(
                 notes.canonicalize()? == *notes
@@ -109,7 +137,11 @@ impl Worker {
             .canonicalize()?;
         ensure!(
             !parent.starts_with(&root)
-                && !self.notes.as_ref().is_some_and(|d| parent.starts_with(d)),
+                && !self.notes.as_ref().is_some_and(|d| parent.starts_with(d))
+                && !self
+                    .scratch
+                    .as_ref()
+                    .is_some_and(|d| parent.starts_with(d.path())),
             "Output must be outside writable folders"
         );
         let op = text(&args, "op")?;
@@ -149,7 +181,17 @@ impl Worker {
         } else {
             sandbox::Access::Work
         };
-        let mut cmd = sandbox::command(&root, &helper, access, self.notes.as_deref())?;
+        let scratch = self
+            .scratch
+            .as_deref()
+            .filter(|_| matches!(op, "bash" | "code"));
+        let mut cmd = sandbox::command(
+            &root,
+            &helper,
+            access,
+            self.notes.as_deref(),
+            scratch.map(Scratch::path),
+        )?;
         cmd.arg(op).arg(std::process::id().to_string());
         let file = tokio::fs::OpenOptions::new()
             .write(true)
@@ -257,6 +299,7 @@ pub fn help() -> Value {
         "wait_file": {"op":"wait_file", "path":"Relative regular file, stable for 250 ms", "timeout_secs":"default 3600"},
         "jobs": [{"job":"ID","stdin":"text", "eof":true}, {"job":"ID","signal":"INT | TERM | KILL"}],
         "context":"When HELIX_CONTEXT_DIR is set, memory.md and context.json in that folder hold your editable notes and selection.",
+        "scratch":"Use $HELIX_SCRATCH or $TMPDIR in Bash and Code Mode for temporary files. Shared by jobs in this run only. Save final work in the project.",
         "limits":"Project only. /bin and /usr/bin utilities. No network or control channel. Bash jobs stop at 64 MiB output. Use background:true for separate jobs. Never detach."
     })
 }

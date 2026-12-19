@@ -6,6 +6,7 @@ pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
     rows(
         db,
         "SELECT json_object('id',t.id,'project',t.project,'title',t.title,'updated',t.updated,
+          'empty',json(iif(EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id),'false','true')),
           'pinned_at',t.pinned_at,'pinned',json(iif(t.pinned_at IS NULL,'false','true')),
           'standalone',json(iif(t.project IS NULL,'true','false')),
           'can_assign',json(iif(EXISTS(
@@ -39,11 +40,40 @@ fn project<'a>(db: &Connection, id: &'a Value) -> Result<Option<&'a str>> {
 
 pub fn create(db: &Connection, scope: &Value, title: &str) -> Result<Value> {
     let id = uuid();
+    insert(db, &id, scope, title)?;
+    get(db, &id)
+}
+
+/// A manual name always wins, even when the first response is still arriving.
+pub fn rename(db: &Connection, args: &Value) -> Result<Value> {
+    let id = required(args, "thread")?;
+    let title = required(args, "title")?.trim();
+    ensure!(
+        title.chars().count() <= 120 && !title.contains(char::is_control),
+        "Use a single line of up to 120 characters."
+    );
+    ensure!(
+        db.execute("UPDATE threads SET title=? WHERE id=?", params![title, id])? == 1,
+        "Chat no longer exists"
+    );
+    db.execute("DELETE FROM title_intents WHERE thread=?", [id])?;
+    Ok(json!({"id":id}))
+}
+
+pub fn insert(db: &Connection, id: &str, scope: &Value, title: &str) -> Result<()> {
+    ensure!(
+        uuid::Uuid::parse_str(id)?.to_string() == id,
+        "Invalid chat identifier"
+    );
+    ensure!(
+        find(db, "SELECT id FROM threads WHERE id=?", [id])?.is_none(),
+        "This chat was already started. Reopen it before sending another message."
+    );
     db.execute(
         "INSERT INTO threads(id,project,title,updated) VALUES(?,?,?,?)",
         params![id, project(db, scope)?, clip(title, 200), now()],
     )?;
-    get(db, &id)
+    Ok(())
 }
 
 /// Pinning changes only sidebar placement. Preserve recency, ownership and

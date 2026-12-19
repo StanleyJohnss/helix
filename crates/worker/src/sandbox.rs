@@ -59,6 +59,7 @@ fn external(
         &program,
         if writable { Access::Work } else { Access::Read },
         None,
+        None,
     )?;
     cmd.args(args);
     Ok(cmd)
@@ -79,9 +80,8 @@ fn app_bundle(executable: &Path) -> Option<&Path> {
     })
 }
 
-// The service owns the actual chat assignment. Here we accept only the
-// dedicated directory layout and never grant the containing chat folder.
-fn chat_id(name: &str) -> bool {
+// The service owns assignment. A grant names exactly one UUID component.
+pub(super) fn directory_id(name: &str) -> bool {
     name.split('-').map(str::len).eq([8, 4, 4, 4, 12])
         && name.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit())
 }
@@ -161,7 +161,7 @@ pub(super) fn workspace(cwd: &Path, private_root: Option<&Path>) -> Result<PathB
                 matches!(
                     parts.as_slice(),
                     ["projects", _, "workspace"] | ["children", _]
-                ) || matches!(parts.as_slice(), ["chats", id, "workspace"] if chat_id(id)),
+                ) || matches!(parts.as_slice(), ["chats", id, "workspace"] if directory_id(id)),
                 "Only dedicated work folders are accessible in Helix storage"
             );
         }
@@ -207,6 +207,7 @@ pub(super) fn command(
     program: &Path,
     access: Access,
     context: Option<&Path>,
+    scratch: Option<&Path>,
 ) -> Result<Command> {
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     ensure!(
@@ -234,6 +235,7 @@ pub(super) fn command(
         ("PROGRAM", program),
         ("BUNDLE", bundle),
         ("NOTES", context.unwrap_or(root)),
+        ("SCRATCH", scratch.unwrap_or(root)),
         ("HOST", protect),
         ("FEED", &install.join("Updates")),
         ("UPDATE_STAGE", &install.join(".helix-update-")),
@@ -252,6 +254,12 @@ pub(super) fn command(
             "CONTEXT=no"
         })
         .arg("-D")
+        .arg(if scratch.is_some() {
+            "TEMP=yes"
+        } else {
+            "TEMP=no"
+        })
+        .arg("-D")
         .arg(match access {
             Access::Work => "ACCESS=work",
             Access::View => "ACCESS=view",
@@ -265,7 +273,7 @@ pub(super) fn command(
         .env("PATH", env::join_paths(search_path)?)
         .env("LANG", "en_US.UTF-8")
         .env("HOME", root)
-        .env("TMPDIR", root)
+        .env("TMPDIR", scratch.unwrap_or(root))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -273,6 +281,9 @@ pub(super) fn command(
         .kill_on_drop(true);
     if let Some(notes) = context {
         cmd.env("HELIX_CONTEXT_DIR", notes);
+    }
+    if let Some(scratch) = scratch {
+        cmd.env("HELIX_SCRATCH", scratch);
     }
     let max_processes = process_budget()?;
     // SAFETY: no allocation, locks, or nontrivial Rust destructors between

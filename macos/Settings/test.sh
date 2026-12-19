@@ -5,7 +5,8 @@ stage=$(mktemp -d "${TMPDIR:-/tmp}/helix-settings.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 xcrun swiftc -parse-as-library -swift-version 5 -warnings-as-errors \
     -target "$(uname -m)-apple-macosx14.4" -D HELIX_UI_TESTING \
-    ./*.swift ../System/Services.swift Tests/ConnectionTests.swift -o "$stage/ConnectionTests"
+    ./*.swift ../Browser/*.swift ../UI/Support.swift ../System/Services.swift \
+    Tests/ConnectionTests.swift -o "$stage/ConnectionTests"
 "$stage/ConnectionTests"
 xcrun swiftc -parse-as-library -swift-version 5 -warnings-as-errors \
     -target "$(uname -m)-apple-macosx14.4" UsageSource.swift Tests/UsageTests.swift -o "$stage/UsageTests"

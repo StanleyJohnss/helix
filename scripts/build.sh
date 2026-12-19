@@ -35,6 +35,10 @@ if $fixture; then
     # A fixture must never become a trusted client of the real wake helper.
     export HELIX_SIGN_IDENTITY=-
     build_target="$target/fixture"
+elif [[ -f "$root/.helix-local/update/installation.json" && "$profile" == debug ]]; then
+    # A user-installed copy always gets optimized updates, even with no arguments.
+    profile=release
+    cargo_args+=(--release)
 fi
 
 # Keep a standalone rg. Some Homebrew builds link PCRE2 from a path on the build host.

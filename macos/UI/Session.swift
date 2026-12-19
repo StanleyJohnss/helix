@@ -8,7 +8,20 @@ enum HelixPage: Equatable {
 enum HelixInspector {
     case step(HelixObject)
     case activity(HelixActivityItem)
+    case activityList
     case usage
+
+    var isActivityDetail: Bool {
+        if case .activity = self { return true }
+        return false
+    }
+
+    var isActivity: Bool {
+        switch self {
+        case .activityList, .activity: true
+        case .step, .usage: false
+        }
+    }
 }
 
 enum HelixDialog: Identifiable {
@@ -28,7 +41,8 @@ enum HelixDialog: Identifiable {
     @Published var topic = ""
     @Published var files: [String] = []
     @Published var grants: Set<String> = []
-    @Published var mode = "local"
+    @Published var effort = ""
+    var mode: String { effort == "persistent" ? "persistent" : "local" }
     @Published var sending = false
     @Published var focus = 0
     @Published var questionID: String?
@@ -61,8 +75,16 @@ enum HelixDialog: Identifiable {
     @Published private(set) var loadingEarlier = false
     @Published var failure: String?
     @Published var inspector: HelixInspector?
+    @Published var activityPanel: HelixInspector?
+    var shownPanel: HelixInspector? { inspector ?? (current ? activityPanel : nil) }
+
+    func showActivity(_ item: HelixActivityItem? = nil) {
+        inspector = nil
+        activityPanel = item.map(HelixInspector.activity) ?? .activityList
+    }
     @Published var dialog: HelixDialog?
     @Published var sidebar = true
+    @Published var typography = HelixTypography()
     @Published var locating: String?
     @Published var working = Set<String>()
 
@@ -82,6 +104,7 @@ enum HelixDialog: Identifiable {
     var notify: (_ question: HelixObject) -> Void = { _ in }
     var answerDrafts: [String: [String: String]] = [:]
     private var drafts: [String: HelixDraft] = [:]
+    @Published private var pendingChats: [String: HelixObject] = [:]
     private var pendingStates: [String: HelixObject] = [:]
     private var savingStates = Set<String>()
     private var poller: Task<Void, Never>?
@@ -109,16 +132,21 @@ enum HelixDialog: Identifiable {
         if case .chat(let id) = page { return id }
         return nil
     }
-    var thread: HelixObject? { threads.first { $0.recordID == threadID } }
+    var composingNewChat: Bool { threadID.flatMap { pendingChats[$0] } != nil }
+    var thread: HelixObject? {
+        guard let id = threadID else { return nil }
+        return pendingChats[id] ?? threads.first { $0.recordID == id }
+    }
     var project: HelixObject? { projects.first { $0.recordID == thread?.string("project") } }
     var standalone: Bool { thread?.flag("standalone") == true }
     var assigningProject: Bool { threadID.map { working.contains("assign-" + $0) } ?? false }
     var canAssignProject: Bool {
         current && connected && !assigningProject && active == nil && thread?.flag("can_assign") == true
     }
-    var current: Bool { threadID != nil && snapshot.string("thread") == threadID }
-    var hasEarlier: Bool { current && snapshot.flag("has_earlier") }
-    var runs: [HelixObject] { current ? snapshot.rows("runs") : [] }
+    var current: Bool { composingNewChat || threadID != nil && snapshot.string("thread") == threadID }
+    var hasEarlier: Bool { current && !composingNewChat && snapshot.flag("has_earlier") }
+    var runs: [HelixObject] { current && !composingNewChat ? snapshot.rows("runs") : [] }
+    var followups: [HelixObject] { current && !composingNewChat ? snapshot.rows("followups") : [] }
     var active: HelixObject? { runs.last { $0.isActive && $0.string("parent").isEmpty } }
     var connected: Bool { !snapshot.isEmpty && !stopped && offline == nil }
     var hasModel: Bool { fixture || (provider.flag("connected") && !provider.string("model").isEmpty) }
@@ -140,6 +168,9 @@ enum HelixDialog: Identifiable {
     func draft(_ id: String) -> HelixDraft {
         if let saved = drafts[id] { return saved }
         let draft = HelixDraft()
+        if id == threadID, let last = runs.last(where: { $0.string("parent").isEmpty }) {
+            draft.effort = last.string("mode") == "persistent" ? "persistent" : last.string("effort")
+        }
         drafts[id] = draft
         return draft
     }
@@ -182,9 +213,10 @@ enum HelixDialog: Identifiable {
         let requestGeneration = generation
         var args: HelixObject = ["windowed": true]
         if let id = threadID { args["thread"] = id }
+        if composingNewChat { args["draft"] = true }
         if !force, let cursor {
             args["cursor"] = cursor
-            if current, let last = snapshot.rows("events").last { args["after_event"] = last.number("id") }
+            if current, !composingNewChat, let last = snapshot.rows("events").last { args["after_event"] = last.number("id") }
         }
         do {
             let value = try await transport.send("snapshot", args)
@@ -332,7 +364,6 @@ enum HelixDialog: Identifiable {
             }
         }
         snapshot = new
-        HelixUsageWindow.shared.update(provider: provider)
         if fetched {
             if provider.string("account") != previousAccount || !provider.flag("connected") && !fixture {
                 for draft in drafts.values where !draft.grants.isEmpty { draft.grants.removeAll() }
@@ -340,7 +371,14 @@ enum HelixDialog: Identifiable {
                 for draft in drafts.values { draft.grants.remove("gmail") }
             }
         }
-        let valid = Set(threads.map(\.recordID))
+        var valid = Set(threads.map(\.recordID))
+        for id in pendingChats.keys where valid.contains(id) { pendingChats[id] = nil }
+        for (id, chat) in pendingChats where !chat.flag("standalone") &&
+            !projects.contains(where: { $0.recordID == chat.string("project") }) {
+            pendingChats[id] = Self.localChat(id: id, project: nil)
+            drafts[id]?.resetWorkspace()
+        }
+        valid.formUnion(pendingChats.keys)
         drafts = drafts.filter { valid.contains($0.key) }
         let pending = Set(questions.map(\.recordID))
         answerDrafts = answerDrafts.filter { pending.contains($0.key) }
@@ -351,6 +389,7 @@ enum HelixDialog: Identifiable {
         if !fetched {
             fetched = true
             restoreAfterUpdate()
+            valid.formUnion(pendingChats.keys)
             let saved = try? String(contentsOf: selectionFile, encoding: .utf8)
             if lastThread == nil, let saved, valid.contains(saved) { lastThread = saved }
         }
@@ -360,6 +399,7 @@ enum HelixDialog: Identifiable {
             if let nextID, valid.contains(nextID) {
                 page = .chat(nextID)
                 lastThread = nextID
+                if composingNewChat { clearTranscript() }
                 if new.string("thread") != nextID { reload() }
             } else {
                 page = .home
@@ -370,17 +410,21 @@ enum HelixDialog: Identifiable {
 
     func show(_ target: HelixPage, row: String? = nil) {
         inspector = nil
+        if activityPanel != nil, target != page { activityPanel = .activityList }
         locating = row
         if case .chat(let id) = target {
             if let draft = drafts[id], target != page, row == nil, !draft.pinned {
                 locating = draft.visibleRow
             }
             lastThread = id
-            if UUID(uuidString: id) != nil {
+            if UUID(uuidString: id) != nil, pendingChats[id] == nil {
                 try? id.write(to: selectionFile, atomically: true, encoding: .utf8)
             }
         }
         if target != page {
+            if case .chat(let id) = target, pendingChats[id] != nil {
+                clearTranscript()
+            }
             page = target
             reload()
         }
@@ -423,20 +467,44 @@ enum HelixDialog: Identifiable {
         }
     }
 
+    private static func localChat(id: String, project: String?) -> HelixObject {
+        ["id": id, "title": "New chat", "project": project as Any? ?? NSNull(),
+         "standalone": project == nil, "can_assign": true, "status": "idle"]
+    }
+
+    private func clearTranscript() {
+        var empty = snapshot
+        for key in ["events", "runs", "artifacts", "subagents", "background_commands", "followups"] {
+            empty[key] = [HelixObject]()
+        }
+        empty.removeValue(forKey: "thread")
+        empty["has_earlier"] = false
+        snapshot = empty
+    }
+
     func newChat(in project: String? = nil) {
         guard connected else { openWindow(); return }
-        let args: HelixObject = project.map { ["project": $0] } ?? [:]
-        request("thread.create", args, key: "newChat") { result in
-            if let id = (result as? HelixObject)?["id"] as? String {
-                self.show(.chat(id))
-            }
+        // Reopen the unsent draft for this destination. No service-side
+        // conversation or filesystem workspace exists until the first send.
+        if let id = pendingChats.first(where: { ($0.value["project"] as? String) == project })?.key {
+            show(.chat(id))
+            draft(id).focus += 1
+            return
         }
+        let id = UUID().uuidString.lowercased()
+        pendingChats[id] = Self.localChat(id: id, project: project)
+        show(.chat(id))
     }
 
     func assignProject(_ id: String?, to threadID: String) {
         guard self.threadID == threadID, canAssignProject, !draft(threadID).sending, let thread else { return }
         let old = thread["project"] as? String
         guard old != id else { return }
+        if composingNewChat {
+            pendingChats[threadID] = Self.localChat(id: threadID, project: id)
+            draft(threadID).resetWorkspace()
+            return
+        }
         let args: HelixObject = [
             "thread": threadID, "project": id as Any? ?? NSNull(), "from_project": old as Any? ?? NSNull()
         ]
@@ -472,15 +540,33 @@ enum HelixDialog: Identifiable {
         request(command, ["run": id], key: "control-" + id)
     }
 
-    func submit(_ id: String) async throws {
+    func retract(_ item: HelixObject) {
+        guard let id = threadID, let run = active, run.recordID == item.string("run") else { return }
+        let args: HelixObject = ["id": item.recordID, "run": run.recordID, "revision": run.number("revision"),
+                                "account": run.string("account")]
+        request("followup.retract", args, key: item.recordID) { _ in
+            let draft = self.draft(id)
+            if !draft.text.isEmpty { draft.text += "\n" }
+            draft.text += item.string("text")
+            draft.focus += 1
+        }
+    }
+
+    func submit(_ id: String, interrupt: Bool = false) async throws {
         let draft = draft(id)
-        let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !draft.sending, !assigningProject, !text.isEmpty, current, threadID == id, connected else { return }
+        let text = draft.text
+        let files = draft.files
+        let originalTopic = draft.topic
+        guard !draft.sending, !assigningProject, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              current, threadID == id, connected else { return }
         draft.sending = true
         defer { draft.sending = false }
         if let active {
             guard draft.files.isEmpty else { return }
-            _ = try await transport.send("steer", ["run": active.recordID, "text": text])
+            _ = try await transport.send(interrupt ? "steer" : "followup.queue", [
+                "run": active.recordID, "text": text, "revision": active.number("revision"),
+                "account": active.string("account")
+            ])
         } else {
             guard canStart else { openSettings("chatgpt"); return }
             guard let thread else { return }
@@ -488,6 +574,9 @@ enum HelixDialog: Identifiable {
                 "thread": id, "project": thread["project"] ?? NSNull(), "text": text, "mode": draft.mode,
                 "grants": draft.grants.sorted(), "files": draft.files
             ]
+            if draft.mode == "local" && !draft.effort.isEmpty { args["effort"] = draft.effort }
+            let initial = composingNewChat
+            if initial || thread.flag("empty") { args["auto_title"] = true }
             let topic = draft.topic.trimmingCharacters(in: .whitespacesAndNewlines)
             if draft.grants.contains("search"), !topic.isEmpty { args["topic"] = topic }
             if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
@@ -495,11 +584,12 @@ enum HelixDialog: Identifiable {
                 guard gmail.flag("connected") else { openSettings("gmail"); return }
                 args["gmail"] = gmail.string("account")
             }
-            _ = try await transport.send("send", args)
+            _ = try await transport.send(initial ? "chat.start" : "send", args)
+            if initial, threadID == id { try? id.write(to: selectionFile, atomically: true, encoding: .utf8) }
         }
-        draft.text = ""
-        draft.topic = ""
-        draft.files.removeAll()
+        if draft.text == text { draft.text = "" }
+        if draft.topic == originalTopic { draft.topic = "" }
+        if draft.files == files { draft.files.removeAll() }
         draft.focus += 1
         draft.pinned = true
         reload()
@@ -546,7 +636,6 @@ enum HelixDialog: Identifiable {
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         working.insert("stop")
-        HelixUsageWindow.shared.stop()
         Task {
             defer { working.remove("stop"); refreshMenu() }
             poller?.cancel()
@@ -563,6 +652,7 @@ enum HelixDialog: Identifiable {
                 }
                 stopped = true
                 inspector = nil
+                activityPanel = nil
                 _ = try await transport.send("stop")
             } catch {
                 failure = error.localizedDescription
@@ -672,16 +762,18 @@ extension HelixSession {
     }
 
     func checkpoint(preflight: Bool) throws {
-        let saved = drafts.mapValues { draft in
-            HelixRestartState.Draft(
+        var saved: [String: HelixRestartState.Draft] = [:]
+        for (id, draft) in drafts {
+            saved[id] = HelixRestartState.Draft(
                 text: draft.text, topic: draft.topic, files: draft.files, mode: draft.mode,
-                row: draft.pinned ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID
+                row: draft.pinned ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
+                effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String
             )
         }
         let pending = Set(questions.filter { !$0.flag("approval") }.map(\.recordID))
         let state = HelixRestartState(
             page: page == .scheduled ? "scheduled" : page == .questions ? "questions" : "chat",
-            thread: threadID ?? lastThread, sidebar: sidebar, drafts: saved,
+            thread: threadID ?? lastThread, sidebar: sidebar, activityVisible: activityPanel != nil, drafts: saved,
             answers: answerDrafts.filter { pending.contains($0.key) }
         )
         try state.save(Transport.root, preflight: preflight)
@@ -690,13 +782,19 @@ extension HelixSession {
     private func restoreAfterUpdate() {
         do {
             guard let state = try HelixRestartState.load(Transport.root) else { return }
-            let valid = Set(threads.map(\.recordID))
+            var valid = Set(threads.map(\.recordID))
+            for (id, item) in state.drafts where item.unsent == true && !valid.contains(id) &&
+                UUID(uuidString: id)?.uuidString.lowercased() == id {
+                let project = projects.first { $0.recordID == item.project }?.recordID
+                pendingChats[id] = Self.localChat(id: id, project: project)
+                valid.insert(id)
+            }
             for (id, item) in state.drafts where valid.contains(id) {
                 let draft = draft(id)
                 draft.text = item.text
                 draft.files = item.files
                 draft.topic = item.topic
-                draft.mode = item.mode
+                draft.effort = item.effort ?? (item.mode == "persistent" ? "persistent" : "")
                 draft.expanded = item.expanded
                 draft.questionID = item.question
                 draft.visibleRow = item.row
@@ -708,6 +806,7 @@ extension HelixSession {
             if state.page == "scheduled" { page = .scheduled }
             if state.page == "questions" { page = .questions }
             sidebar = state.sidebar
+            if state.activityVisible == true { activityPanel = .activityList }
             restoredCheckpoint = true
         } catch {
             failure = "Helix couldn’t finish restoring drafts. The restart file has been kept in Application Support."

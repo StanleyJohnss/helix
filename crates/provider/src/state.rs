@@ -1,5 +1,6 @@
 //! Only registration metadata goes on disk. Keychain items are bound to an
 //! installation, an issued client and a verified subject, never an email.
+use crate::limits::PlanLimits;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -126,9 +127,28 @@ pub(crate) struct Capabilities {
 pub(crate) struct Model {
     pub slug: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_levels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub advertises_persistent: bool,
 }
 
 impl Model {
+    pub const EFFORTS: [&'static str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+    fn efforts(&self) -> Vec<&'static str> {
+        Self::EFFORTS
+            .into_iter()
+            .filter(|effort| {
+                self.effort_levels
+                    .as_ref()
+                    .is_none_or(|levels| levels.iter().any(|level| level == effort))
+            })
+            .collect()
+    }
+
     fn is_astra(&self) -> bool {
         self.slug == "gpt-6.3-astra" || self.display_name.eq_ignore_ascii_case("GPT-6.3 Astra")
     }
@@ -139,6 +159,7 @@ pub(crate) struct Session {
     pub end: CancellationToken,
     pub renew: tokio::sync::Mutex<()>,
     pub catalog: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    pub limits: PlanLimits,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -153,6 +174,8 @@ pub(crate) struct Account {
     pub pending_removal: bool,
     pub models: Vec<Model>,
     pub capabilities: Capabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_reason: Option<String>,
     pub usage: Usage,
     pub notice: Option<String>,
     #[serde(skip)]
@@ -172,17 +195,43 @@ impl Account {
             pending_removal: false,
             models: vec![],
             capabilities: Capabilities::default(),
+            persistent_reason: None,
             usage: Usage::default(),
             notice: None,
             session: Arc::default(),
         }
     }
 
+    fn astra(&self) -> Option<&Model> {
+        self.models.iter().find(|m| m.is_astra())
+    }
+
     pub fn model(&self) -> Option<&str> {
-        self.models
-            .iter()
-            .find(|m| m.is_astra())
-            .map(|m| m.slug.as_str())
+        self.astra().map(|m| m.slug.as_str())
+    }
+
+    fn persistent_available(&self) -> Option<bool> {
+        match self.capabilities.persistent {
+            Availability::Verified => Some(true),
+            Availability::Unavailable => Some(false),
+            Availability::NotTested => self.astra()?.advertises_persistent.then_some(true),
+        }
+    }
+
+    fn check_reasoning(&self, reasoning: &Value) -> Result<()> {
+        if let Some(effort) = reasoning.get("effort") {
+            ensure!(
+                self.astra()
+                    .is_some_and(|m| m.efforts().iter().any(|s| effort == s)),
+                "This ChatGPT account does not offer that reasoning effort for Astra. Choose an available effort."
+            );
+        }
+        if reasoning.pointer("/experimental/persistent").is_some()
+            && self.persistent_available() == Some(false)
+        {
+            return Err(anyhow!("{}", self.persistent_reason.as_deref().unwrap_or("Native Persistent is unavailable. Choose a fixed effort or refresh the catalog.")));
+        }
+        Ok(())
     }
 
     pub fn check_plan(&self) -> Result<()> {
@@ -358,7 +407,7 @@ impl State {
         })
     }
 
-    pub fn start_attempt(&self, account: &Account, slug: &str) -> Result<()> {
+    pub fn start_attempt(&self, account: &Account, slug: &str, reasoning: &Value) -> Result<()> {
         self.transaction(|r| {
             let a = r.same_session(account)?;
             a.check_inference()?;
@@ -366,6 +415,7 @@ impl State {
                 a.model() == Some(slug),
                 "ChatGPT model availability has changed."
             );
+            a.check_reasoning(reasoning)?;
             a.usage.begin();
             Ok(())
         })
@@ -427,6 +477,22 @@ impl State {
             json!(!registry.acknowledged && current.is_some_and(|a| a.check_plan().is_ok()));
         value["models"] = current.map_or_else(|| json!([]), |a| json!(a.models));
         value["model"] = json!(current.and_then(Account::model));
+        let connected = current.filter(|a| a.check_plan().is_ok());
+        let model = connected.and_then(Account::astra);
+        let efforts = model.map(Model::efforts).unwrap_or_default();
+        value["default_effort"] = json!(
+            model
+                .and_then(|m| m.default_effort.as_deref())
+                .filter(|effort| efforts.contains(effort))
+        );
+        value["effort_levels"] = json!(efforts);
+        value["persistent_available"] = json!(connected.and_then(Account::persistent_available));
+        value["persistent_reason"] = json!(connected.and_then(|a| a.persistent_reason.as_deref()));
+        value["limits"] = connected.map_or(Value::Null, |a| {
+            a.session
+                .limits
+                .snapshot(&a.id, chrono::Utc::now().timestamp())
+        });
         value["capabilities"] = json!(
             current
                 .map(|a| &a.capabilities)

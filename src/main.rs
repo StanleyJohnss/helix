@@ -26,6 +26,7 @@ mod chats;
 mod commands;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;
+mod followups;
 mod history;
 mod inference;
 mod ipc;
@@ -33,7 +34,9 @@ mod ipc;
 mod power;
 mod research;
 mod runtime;
+mod scratch;
 mod store;
+mod titles;
 mod tools;
 mod updates;
 
@@ -221,6 +224,7 @@ async fn main() -> Result<()> {
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let calendar = tokio::spawn(calendar::run(app.clone()));
     tokio::spawn(updates::monitor(app.clone()));
+    tokio::spawn(scratch::monitor(app.clone()));
     let runtime = tokio::spawn(runtime::dispatch(app.clone()));
     let slots = Arc::new(Semaphore::new(64));
     loop {

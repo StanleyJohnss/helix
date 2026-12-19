@@ -15,10 +15,16 @@ from update_smoke import inspect
 
 def restart_interface(home, chat):
     draft = "Привет · 明日"
-    after = [{"cmd": "editor", "expect": draft}, {"cmd": "inspect"}, {"cmd": "quit"}]
+    unsent = "First message · こんにちは"
+    after = [{"cmd": "editor", "expect": unsent}, {"cmd": "inspect"},
+             {"cmd": "show", "thread": chat}, {"cmd": "editor", "expect": draft},
+             {"cmd": "inspect"}, {"cmd": "quit"}]
     before = [
         {"cmd": "show", "thread": chat},
         {"cmd": "compose", "draft": True, "text": draft, "grants": ["workspace"]},
+        {"cmd": "inspect"},
+        {"cmd": "newChat"},
+        {"cmd": "compose", "draft": True, "text": unsent, "effort": "persistent", "grants": ["workspace"]},
         {"cmd": "inspect"},
         {"cmd": "restartInterface", "after": after},
     ]
@@ -35,7 +41,13 @@ def restart_interface(home, chat):
         assert inspect(home, "smoke-before.json", lambda steps: len(steps) == len(before))
         wait_for(lambda: inspect(home, "smoke-results.json", lambda steps: len(steps) == len(after)),
                  "The replacement window did not finish restoring the draft")
-        restored = json.loads((home / "smoke-results.json").read_text())[1]
+        original = json.loads((home / "smoke-before.json").read_text())[-2]
+        results = json.loads((home / "smoke-results.json").read_text())
+        pending, restored = results[1], results[4]
+        assert pending["unsent"] and pending["thread"] == original["thread"]
+        assert pending["effort"] == "persistent" and not pending["grants"]
+        assert not pending["events"] and pending["chats"] == original["chats"]
+        assert pending["thread"] not in {item["id"] for item in call(home, "snapshot")["threads"]}
         assert restored["mac_controls"] and restored["standalone"] and restored["thread"] == chat
         assert restored["interface_pid"] != ui.pid and not restored["grants"] and restored["healthy"]
         assert not (home / "ui-restart.json").exists()
@@ -43,7 +55,7 @@ def restart_interface(home, chat):
         assert call(home, "service.status")["running"]
         assert len(call(home, "snapshot", thread=chat)["runs"]) == 1
         wait_for(lambda: load.usage(restored["interface_pid"]) is None, "Fixture interface still running")
-        print("Reopened the interface with the original service, draft and chat but no grants")
+        print("Reopened the interface with the original service, existing draft and unsent chat without grants")
     finally:
         if ui.poll() is None:
             ui.terminate()
@@ -107,5 +119,5 @@ if __name__ == "__main__":
         meta = plistlib.load(stream)
     if not meta.get("HelixFixture") or meta["CFBundleIdentifier"] != "org.helix.desktop.fixture":
         raise SystemExit("Build the isolated test bundle first")
-    with tempfile.TemporaryDirectory(prefix="helix-project-", dir="/private/tmp") as path:
+    with tempfile.TemporaryDirectory(prefix=".helix-project-", suffix=".noindex", dir="/private/tmp") as path:
         check(Path(path).resolve())

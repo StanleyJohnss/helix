@@ -145,6 +145,7 @@ private struct HelixTerminalGlyph: View {
 /// The disclosure button is separate from selectable command text so that
 /// a drag to copy output never folds the history.
 struct HelixLogButton: View {
+    @Environment(\.helixType) private var type
     let icon: String
     let title: String
     let open: Bool
@@ -163,7 +164,7 @@ struct HelixLogButton: View {
                 .frame(width: 16)
                 .accessibilityHidden(true)
                 Text(verbatim: title)
-                    .font(.system(size: 14, design: .monospaced))
+                    .font(.system(size: type.monoSize, design: .monospaced))
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .padding(.leading, 8)
@@ -176,7 +177,7 @@ struct HelixLogButton: View {
                     .opacity(hover || open || focused ? 1 : 0)
                 Spacer(minLength: 2)
             }
-            .frame(height: 20)
+            .frame(height: max(20, type.monoSize + 6))
             .foregroundStyle(hover || focused ? Color.helixConversation : .helixMuted)
             .contentShape(Rectangle())
         }
@@ -223,6 +224,7 @@ struct HelixLogButton: View {
 }
 
 @MainActor private struct HelixShell: View {
+    @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
     let operation: HelixOperation
     @State private var completeCommand: String?
@@ -294,11 +296,11 @@ struct HelixLogButton: View {
                 Spacer()
                 status
             }
-            .font(.system(size: 14, design: .monospaced))
+            .font(.system(size: type.monoSize, design: .monospaced))
             .foregroundStyle(Color.helixMuted)
             .padding(.top, 13)
         }
-        .font(.system(size: 13, design: .monospaced))
+        .font(.system(size: type.monoSize, design: .monospaced))
         .foregroundStyle(Color.helixOutput)
         .padding(.horizontal, 9)
         .padding(.vertical, 6)

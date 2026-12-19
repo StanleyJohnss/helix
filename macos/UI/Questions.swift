@@ -40,14 +40,17 @@ import SwiftUI
 }
 
 @MainActor struct HelixQuestion: View {
+    @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
     let question: HelixObject
     let child: Bool
     var answerHeight: CGFloat = 0
+    var readingDetail = false
     @State private var answers: [String: String] = [:]
     @State private var custom = Set<String>()
     @State private var contentHeight: CGFloat = 160
-    @State private var folded = false
+    @State private var collapsed = false
+    private var folded: Bool { collapsed || readingDetail }
     @State private var moreBelow = false
     @FocusState private var focused: Bool
 
@@ -114,7 +117,8 @@ import SwiftUI
                         await Task.yield()
                         guard draft.questionFocus == focus, !Task.isCancelled else { return }
                         draft.questionFocus = nil
-                        folded = false
+                        if readingDetail { session.showActivity() }
+                        collapsed = false
                         focused = true
                     }
                 if child { agent }
@@ -138,7 +142,12 @@ import SwiftUI
                 }
                 HelixIconButton(folded ? "chevron.up" : "chevron.down",
                                 folded ? "Expand question" : "Collapse question", size: 23) {
-                    folded.toggle()
+                    if readingDetail {
+                        session.showActivity()
+                        collapsed = false
+                    } else {
+                        collapsed.toggle()
+                    }
                 }
                 .foregroundStyle(.secondary)
             } else {
@@ -161,7 +170,7 @@ import SwiftUI
             ForEach(question.rows("items"), id: \.recordID) { item in
                 VStack(alignment: .leading, spacing: 6) {
                     Text(verbatim: item.string("title"))
-                        .font(.system(size: 14, weight: .medium))
+                        .font(type.medium(min(type.size, 18)))
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                     if pending {

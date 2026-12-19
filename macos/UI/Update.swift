@@ -12,10 +12,14 @@ struct HelixRestartState: Codable {
         let row: String?
         let expanded: [String: Bool]
         let question: String?
+        let effort: String?
+        let unsent: Bool?
+        let project: String?
     }
     let page: String
     let thread: String?
     let sidebar: Bool
+    let activityVisible: Bool?
     let drafts: [String: Draft]
     let answers: [String: [String: String]]
 

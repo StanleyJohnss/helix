@@ -1,0 +1,404 @@
+//! Deferred user messages live in the owning run's inbox until the next model
+//! request is assembled. Receipt, withdrawal and intake use the service writer.
+use crate::*;
+
+fn owner(db: &Connection, args: &Value) -> Result<Run> {
+    let run = Run::get(db, required(args, "run")?)?;
+    ensure!(
+        run.parent.is_none()
+            && run.root_run == run.id
+            && args["revision"].as_i64() == Some(run.revision)
+            && args["account"] == run.account
+            && matches!(
+                run.status.as_str(),
+                "running" | "ready" | "waiting" | "paused"
+            )
+            && (!run.scheduled || helix_calendar::current(db, &run.id, now())?),
+        "This task has changed or ended. Check the conversation."
+    );
+    Ok(run)
+}
+
+pub fn queue(db: &Connection, args: &Value, id: &str) -> Result<Value> {
+    let r = owner(db, args)?;
+    let text = required(args, "text")?;
+    ensure!(text.len() <= 256 * 1024, "Message too long");
+    // Carry this marker across several queued messages, so withdrawing the
+    // last one can restore a wait even if the first was already withdrawn.
+    let woke = r.status == "waiting"
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM suspended WHERE run=?1 AND prior='waiting')
+             OR EXISTS(SELECT 1 FROM inbox WHERE run=?1 AND kind='followup'
+                AND consumed=0 AND json_extract(payload,'$.woke'))",
+            [&r.id],
+            |row| row.get::<_, bool>(0),
+        )?;
+    notify(
+        db,
+        &r.id,
+        &format!("followup:{id}"),
+        "followup",
+        &json!({"id":id,"run":r.id,"revision":r.revision,"account":r.account,
+            "text":text,"at":now(),"status":"queued","woke":woke}),
+    )?;
+    Ok(json!({"id": id}))
+}
+
+pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
+    rows(
+        db,
+        "SELECT json_remove(i.payload,'$.woke') FROM inbox i JOIN runs r ON r.id=i.run
+         WHERE r.thread=? AND r.parent IS NULL AND i.kind='followup' AND i.consumed=0
+         ORDER BY i.seq",
+        [thread],
+    )
+}
+
+// One terminal transition wins. Never infer permission from the message body.
+fn settle(db: &Connection, run: &str, id: &str, status: &str) -> Result<()> {
+    ensure!(
+        db.execute(
+            "UPDATE inbox SET consumed=1,payload=json_set(payload,'$.status',?1)
+             WHERE run=?2 AND source=?3 AND kind='followup' AND consumed=0",
+            params![status, run, format!("followup:{id}")],
+        )? == 1,
+        "This follow-up is no longer queued."
+    );
+    Ok(())
+}
+
+pub fn retract(db: &Connection, args: &Value) -> Result<Value> {
+    let r = owner(db, args)?;
+    let id = required(args, "id")?;
+    let message = one(
+        db,
+        "SELECT payload FROM inbox WHERE run=? AND source=? AND kind='followup' AND consumed=0",
+        params![r.id, format!("followup:{id}")],
+    )
+    .context("This follow-up is no longer queued.")?;
+    ensure!(
+        message["revision"] == r.revision && message["account"] == r.account,
+        "This follow-up belongs to an earlier task."
+    );
+    settle(db, &r.id, id, "retracted")?;
+    if message["woke"] == true && !pending(db, &r.id)? {
+        // A timer with a specific wait condition may also have expired.
+        let timer: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox WHERE run=? AND kind='timer' AND consumed=0)",
+            [&r.id],
+            |row| row.get(0),
+        )?;
+        if !timer {
+            db.execute(
+                "UPDATE runs SET status='waiting' WHERE id=? AND status IN ('ready','running')",
+                [&r.id],
+            )?;
+            db.execute("UPDATE suspended SET prior='waiting' WHERE run=?", [&r.id])?;
+        }
+    }
+    Ok(json!({"id":id}))
+}
+
+fn undelivered(db: &Connection, run: &str, message: &Value, status: &str) -> Result<()> {
+    let id = required(message, "id")?;
+    let text = required(message, "text")?;
+    settle(db, run, id, status)?;
+    let reason = if status == "superseded" {
+        "Follow-up not included. The task changed."
+    } else {
+        "Follow-up not included. The task ended."
+    };
+    event_once(
+        db,
+        run,
+        "error",
+        &format!("{reason}\n\n{text}"),
+        json!({"followup_id":id,"status":status,"text":text}),
+        Some(&format!("followup:{id}")),
+    )
+}
+
+pub fn close(db: &Connection, run: &str, status: &str) -> Result<()> {
+    for message in rows(
+        db,
+        "SELECT payload FROM inbox WHERE run=? AND kind='followup' AND consumed=0 ORDER BY seq",
+        [run],
+    )? {
+        undelivered(db, run, &message, status)?;
+    }
+    Ok(())
+}
+
+/// Called inside the transaction building the next private model request.
+/// A request assembly failure rolls back both intake and the timeline event.
+pub fn include(app: &Service, db: &Connection, r: &Run, row: &Value) -> Result<()> {
+    let message = &row["data"];
+    let id = required(message, "id")?;
+    let source = format!("followup:{id}");
+    ensure!(
+        row["source"] == source && message["run"] == r.id,
+        "Invalid follow-up owner."
+    );
+    if r.parent.is_some()
+        || r.id != r.root_run
+        || message["revision"] != r.revision
+        || message["account"] != r.account
+        || (r.scheduled && !helix_calendar::current(db, &r.id, now())?)
+    {
+        return undelivered(db, &r.id, message, "superseded");
+    }
+    let text = required(message, "text")?;
+    settle(db, &r.id, id, "included")?;
+    // A clarification may change a draft or a proposed schedule. Existing
+    // workspace and read access, running jobs and child tasks are unaffected.
+    db.execute(
+        "UPDATE questions SET status='obsolete' WHERE run=? AND status='open' AND
+         (json_extract(approval,'$.target') LIKE 'gmail:%' OR json_extract(approval,'$.target') LIKE 'schedule:%')",
+        [&r.id],
+    )?;
+    db.execute(
+        "DELETE FROM grants WHERE run=? AND (target LIKE 'gmail:%' OR target LIKE 'schedule:%')",
+        [&r.id],
+    )?;
+    let source_id = r
+        .history(db, &app.root)
+        .user(&format!("signal:{source}"), text)?;
+    event_once(
+        db,
+        &r.id,
+        "user",
+        text,
+        json!({"followup_id":id,"status":"included","source_id":source_id}),
+        Some(&source),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn start() -> Result<(tempfile::TempDir, App, Run)> {
+        let tmp = tempfile::tempdir()?;
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        let thread = commands::handle(&app, "thread.create", &json!({}), &uuid()).await?;
+        let run = commands::handle(
+            &app,
+            "send",
+            &json!({"thread":thread["id"],"text":"Review my report."}),
+            &uuid(),
+        )
+        .await?;
+        let r = app.transaction(|db| {
+            let id = required(&run, "run")?;
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [id])?;
+            Run::get(db, id)
+        })?;
+        Ok((tmp, app, r))
+    }
+
+    fn args(r: &Run, text: &str) -> Value {
+        json!({"run":r.id,"revision":r.revision,"account":r.account,"text":text})
+    }
+
+    fn request(app: &App, db: &Connection, r: &Run) -> Result<Value> {
+        r.check(db)?;
+        runtime::receive(app, db, r)?;
+        inference::request(r, db, app)
+    }
+
+    #[tokio::test]
+    async fn next_request_takes_a_followup_once_without_interrupting_the_current_work() -> Result<()>
+    {
+        let (tmp, app, r) = start().await?;
+        let child = uuid();
+        let token = CancellationToken::new();
+        tools::execute(
+            &app,
+            &r,
+            &child,
+            "agent",
+            json!({"task":"Check a source"}),
+            &token,
+        )
+        .await?;
+        app.active.lock().insert(r.id.clone(), token.clone());
+        app.transaction(|db| {
+            for target in ["gmail:draft", "screen:window", "schedule:pending"] {
+                let question = ask(
+                    db,
+                    &r,
+                    &json!([{"id":"decision","title":"Approve?"}]),
+                    Some(&json!({"target":target})),
+                )?;
+                if target != "schedule:pending" {
+                    answer(
+                        db,
+                        &json!({"question":question,"answers":{"decision":"Approve"}}),
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
+        let mut message = args(&r, "  Сверь даты.\n\tNo mail, please.  ");
+        message["approval"] = json!("Approve");
+        let id = uuid();
+        commands::handle(&app, "followup.queue", &message, &id).await?;
+        commands::handle(&app, "followup.queue", &message, &id).await?;
+        assert!(!token.is_cancelled());
+        let mut wrong = message.clone();
+        wrong["run"] = json!(child);
+        assert!(
+            commands::handle(&app, "followup.queue", &wrong, &uuid())
+                .await
+                .is_err()
+        );
+        app.transaction(|db| {
+            assert_eq!(Run::get(db, &r.id)?.revision, r.revision);
+            assert_eq!(Run::get(db, &child)?.status, "ready");
+            assert_eq!(
+                rows(db, "SELECT json_quote(target) FROM grants", [])?.len(),
+                2
+            );
+            assert_eq!(list(db, Some(&r.thread))?.len(), 1);
+            assert!(list(db, Some("elsewhere"))?.is_empty());
+            Ok(())
+        })?;
+        // Simulate a rolled-back request and a service restart at the intake boundary.
+        let interruption = app.transaction(|db| -> Result<()> {
+            request(&app, db, &r)?;
+            bail!("Simulated interruption")
+        });
+        assert_eq!(
+            interruption.unwrap_err().to_string(),
+            "Simulated interruption"
+        );
+        drop(app);
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        app.transaction(|db| {
+            assert_eq!(list(db, Some(&r.thread))?[0]["text"], message["text"]);
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
+            for _ in 0..2 {
+                let body = request(&app, db, &r)?;
+                let matches = body["input"].as_array().unwrap().iter()
+                    .filter(|item| item["role"] == "user" && item["content"] == message["text"])
+                    .count();
+                assert_eq!(matches, 1);
+            }
+            let remaining = rows(db, "SELECT json_quote(target) FROM grants", [])?;
+            assert_eq!(remaining, [json!("screen:window")]);
+            let status = find(
+                db, "SELECT status FROM questions WHERE json_extract(approval,'$.target')='schedule:pending'", [],
+            )?;
+            assert_eq!(status.as_deref(), Some("obsolete"));
+            let events = rows(
+                db, "SELECT json_quote(text) FROM events WHERE kind='user' AND json_extract(data,'$.followup_id')=?", [&id],
+            )?;
+            assert_eq!(events, [message["text"].clone()]);
+            assert!(list(db, Some(&r.thread))?.is_empty());
+            Ok(())
+        })?;
+        message["id"] = json!(id);
+        assert!(
+            commands::handle(&app, "followup.retract", &message, &uuid())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn withdrawing_the_only_wake_restores_the_wait_without_losing_another_signal()
+    -> Result<()> {
+        let (_tmp, app, r) = start().await?;
+        app.db.lock().execute(
+            "UPDATE runs SET status='waiting',wait_for='job:one' WHERE id=?",
+            [&r.id],
+        )?;
+        commands::handle(&app, "pause", &json!({"run":r.id}), &uuid()).await?;
+        let mut a = args(&r, "First");
+        a["id"] = commands::handle(&app, "followup.queue", &a, &uuid()).await?["id"].clone();
+        assert_eq!(Run::get(&app.db.lock(), &r.id)?.status, "paused");
+        commands::handle(&app, "resume", &json!({"run":r.id}), &uuid()).await?;
+        let mut b = args(&r, "Second");
+        b["id"] = commands::handle(&app, "followup.queue", &b, &uuid()).await?["id"].clone();
+        commands::handle(&app, "followup.retract", &a, &uuid()).await?;
+        assert_eq!(Run::get(&app.db.lock(), &r.id)?.status, "ready");
+        commands::handle(&app, "followup.retract", &b, &uuid()).await?;
+        assert_eq!(Run::get(&app.db.lock(), &r.id)?.status, "waiting");
+
+        let mut c = args(&r, "Third");
+        c["id"] = commands::handle(&app, "followup.queue", &c, &uuid()).await?["id"].clone();
+        notify(&app.db.lock(), &r.id, "job:one", "job", &json!({"ok":true}))?;
+        commands::handle(&app, "followup.retract", &c, &uuid()).await?;
+        assert_eq!(Run::get(&app.db.lock(), &r.id)?.status, "ready");
+        assert!(pending(&app.db.lock(), &r.id)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaced_and_cancelled_messages_stay_visible_without_reaching_another_task()
+    -> Result<()> {
+        let (_tmp, app, r) = start().await?;
+        let mut old = args(&r, "  Old follow-up\n");
+        old["account"] = json!("different");
+        assert!(
+            commands::handle(&app, "followup.queue", &old, &uuid())
+                .await
+                .is_err()
+        );
+        old["account"] = json!(r.account);
+        let queued = commands::handle(&app, "followup.queue", &old, &uuid()).await?;
+        commands::handle(&app, "steer", &args(&r, "Switch topics"), &uuid()).await?;
+        old["id"] = queued["id"].clone();
+        assert!(
+            commands::handle(&app, "followup.retract", &old, &uuid())
+                .await
+                .is_err()
+        );
+        assert!(
+            commands::handle(&app, "followup.queue", &old, &uuid())
+                .await
+                .is_err()
+        );
+        let current = Run::get(&app.db.lock(), &r.id)?;
+        let new = args(&current, "  Pending at cancellation\n");
+        commands::handle(&app, "followup.queue", &new, &uuid()).await?;
+        commands::handle(&app, "cancel", &json!({"run":r.id}), &uuid()).await?;
+        assert!(
+            commands::handle(&app, "followup.queue", &new, &uuid())
+                .await
+                .is_err()
+        );
+        let view = commands::handle(&app, "snapshot", &json!({"thread":r.thread}), &uuid()).await?;
+        assert_eq!(view["followups"], json!([]));
+        for (status, text) in [("superseded", &old["text"]), ("undelivered", &new["text"])] {
+            assert!(
+                view["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["kind"] == "error"
+                        && e["data"]["status"] == status
+                        && &e["data"]["text"] == text)
+            );
+        }
+        let next = commands::handle(
+            &app,
+            "send",
+            &json!({"thread":r.thread,"text":"New task."}),
+            &uuid(),
+        )
+        .await?;
+        let db = app.db.lock();
+        let next = Run::get(&db, required(&next, "run")?)?;
+        let body = inference::request(&next, &db, &app)?;
+        assert!(
+            !body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["content"] == old["text"] || item["content"] == new["text"])
+        );
+        Ok(())
+    }
+}

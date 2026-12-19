@@ -61,12 +61,23 @@ import SwiftUI
                     if let show = step["sidebar"] as? Bool { session.sidebar = show }
                     try await Task.sleep(for: .milliseconds(350))
                     let output = root.appendingPathComponent(name + ".png")
-                    if ["usage", "activity"].contains(step.string("surface")) {
+                    let surface = step.string("surface")
+                    if ["usage", "activity", "effort", "setup", "chatgpt", "background", "browser"].contains(surface) {
                         let view = Group {
-                            if step.string("surface") == "activity" {
-                                HelixActivityPopover(session: session)
+                            if surface == "setup" {
+                                HelixSetupView(transport: session.transport,
+                                    plan: SettingsSession("provider", session.transport, {}, initial: session.provider),
+                                    mail: SettingsSession("gmail", session.transport, {}, initial: session.gmail),
+                                    firstRun: true) { _ in }
+                            } else if ["chatgpt", "background", "browser"].contains(surface) {
+                                HelixSettings(transport: session.transport, initialPane: surface, snapshot: session.snapshot,
+                                              onChange: {}, onStop: {}).frame(width: 768, height: 560)
+                            } else if surface == "effort" {
+                                HelixEffortPicker(provider: session.provider, selection: .constant(step.string("effort", "persistent")))
+                            } else if surface == "activity" {
+                                HelixSidePanel(session: session, inspector: .activityList).frame(width: 352, height: 520)
                             } else {
-                                HelixUsageControl(transport: session.transport, provider: session.provider).details
+                                HelixUsageControl(provider: session.provider).details
                             }
                         }.background(Color(nsColor: .windowBackgroundColor))
                         let host = NSHostingView(rootView: view)
@@ -133,6 +144,14 @@ import SwiftUI
                     outcome = delegate.inspectMenuBar()
                 case "inspect":
                     outcome = try await inspect(session, window)
+                case "textStyle":
+                    let title = step.string("title")
+                    guard ["Larger Text", "Smaller Text", "Actual Size", "Inter", "System"].contains(title),
+                          let menu = NSApp.mainMenu?.item(withTitle: "View")?.submenu,
+                          let item = menu.item(withTitle: title) ?? menu.item(withTitle: "Chat Font")?.submenu?.item(withTitle: title),
+                          let action = item.action, NSApp.sendAction(action, to: item.target, from: item)
+                    else { throw Failure("The reading preference is unavailable.") }
+                    outcome = ["size": session.typography.size, "system": session.typography.system]
                 case "toggleSection":
                     guard HelixSidebarPreferences.shared.toggle(step.string("section")) else {
                         throw Failure("Could not save sidebar layout.")
@@ -167,12 +186,13 @@ import SwiftUI
                     case "questions": session.show(.questions)
                     case "scheduled": session.show(.scheduled)
                     case "usage": session.inspector = .usage
+                    case "activity": session.showActivity()
                     case "subagent", "command":
                         let kind: HelixActivityItem.Kind = step.string("page") == "subagent" ? .subagent : .command
                         guard let item = HelixActivityItem.items(kind, in: session).first else {
                             throw Failure("The requested activity was missing.")
                         }
-                        session.inspector = .activity(item)
+                        session.showActivity(item)
                     case "question":
                         let index = Int(step.number("index"))
                         let pending = session.pendingQuestions
@@ -192,7 +212,8 @@ import SwiftUI
                     draft.text = step.string("text")
                     draft.topic = step.string("topic")
                     draft.grants = Set(step.strings("grants"))
-                    draft.mode = step.string("mode", "local")
+                    if let effort = step["effort"] as? String { draft.effort = effort }
+                    if step.string("mode") == "persistent" { draft.effort = "persistent" }
                     if step.flag("draft"), step.flag("attach") {
                         draft.attach([root.appendingPathComponent("sample.txt")])
                     }
@@ -265,7 +286,7 @@ import SwiftUI
         let level = step.string("level", "turn")
         let rows = HelixRow.make(session, expanded: draft.expanded).filter { row in
             switch (level, row.kind) {
-            case ("turn", .header), ("group", .group), ("command", .command): return true
+            case ("turn", .header), ("group", .group), ("command", .command), ("note", .note): return true
             default: return false
             }
         }
@@ -338,6 +359,15 @@ import SwiftUI
         report["folded"] = ["pinned", "projects", "chats"].filter(HelixSidebarPreferences.shared.isCollapsed)
         report["subagents"] = HelixActivityItem.items(.subagent, in: session).map(\.id)
         report["background"] = HelixActivityItem.items(.command, in: session).map(\.id)
+        report["unsent"] = session.composingNewChat
+        report["editor_focused"] = editor != nil && window.firstResponder === editor
+        report["editor_size"] = editor?.font?.pointSize ?? 0
+        report["editor_inter"] = editor?.font?.familyName == "Inter Variable"
+        report["followups"] = session.followups.count
+        report["effort"] = draft?.effort ?? ""
+        report["stage"] = session.active?.string("stage") ?? ""
+        report["activity"] = session.shownPanel?.isActivity == true
+        if case let .activity(item) = session.shownPanel { report["activity_id"] = item.id }
         report["browser"] = broker.isPresented
         report["browser_attached"] = broker.current?.web.window === window
         report["tabs"] = broker.tabs.count
@@ -355,6 +385,7 @@ import SwiftUI
               let text = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityLabel() == "Message Astra" })
         else { throw Failure("Message editor is missing.") }
         let draft = session.draft(id)
+        if step.flag("focus"), !window.makeFirstResponder(text) { throw Failure("Could not focus the editor.") }
         if let expected = step["expect"] as? String, text.string != expected || draft.text != expected {
             throw Failure("The editor did not restore this chat’s draft.")
         }

@@ -1,0 +1,230 @@
+import SwiftUI
+
+/// A child has its own window into the event log. Main chat pagination never
+/// changes this window. Streaming updates replace events with the same ID.
+struct HelixAgentHistory {
+    private(set) var events: [HelixObject] = []
+    private(set) var hasEarlier = false
+    private(set) var loaded = false
+
+    mutating func merge(_ page: HelixObject, for item: HelixActivityItem, before: Int64?) throws {
+        guard item.kind == .subagent, page.string("thread") == item.thread, page.string("run") == item.run,
+              events.isEmpty || events.first?.string("run") == item.run,
+              let incoming = page["events"] as? [HelixObject],
+              let earlier = page["has_earlier"] as? Bool else { throw CocoaError(.coderReadCorrupt) }
+        var previous: Int64 = 0
+        for event in incoming {
+            let id = event.number("id")
+            guard event.string("run") == item.run, id > previous, id < (before ?? .max) else {
+                throw CocoaError(.coderReadCorrupt)
+            }
+            previous = id
+        }
+        if let before {
+            guard before == events.first?.number("id") else { return }
+            events = incoming + events
+            hasEarlier = earlier
+        } else if earlier, let first = incoming.first?.number("id"),
+                  let overlap = events.firstIndex(where: { $0.number("id") == first }) {
+            events.replaceSubrange(overlap..., with: incoming)
+        } else {
+            // A gap after disconnection must stay pageable. Joining unrelated
+            // ranges would make the missing messages impossible to retrieve.
+            events = incoming
+            hasEarlier = earlier
+        }
+        loaded = true
+    }
+}
+
+@MainActor struct HelixAgentTranscript: View {
+    @ObservedObject var session: HelixSession
+    let item: HelixActivityItem
+
+    @State private var history = HelixAgentHistory()
+    @State private var before: Int64?
+    @State private var error: String?
+    @State private var failedBefore: Int64?
+    @State private var retry = 0
+    @State private var away = false
+    @State private var latestPage = 0
+
+    private var selected: Bool {
+        guard session.current, session.threadID == item.thread, case let .activity(current) = session.shownPanel
+        else { return false }
+        return current.kind == .subagent && current.run == item.run && current.thread == item.thread
+    }
+
+    private var revision: String {
+        "\(item.run)/\(item.record.string("timeline"))/\(item.status)/\(session.connected)/\(retry)"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let error {
+                HStack {
+                    Text(error).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Retry") {
+                        if let failedBefore, failedBefore == history.events.first?.number("id") {
+                            before = failedBefore
+                        } else {
+                            failedBefore = nil
+                            retry += 1
+                        }
+                    }
+                    .disabled(before != nil || !session.connected)
+                }
+                .padding(.horizontal, 15).padding(.bottom, 10)
+            }
+            if selected && history.loaded {
+                conversation
+            } else if selected && error == nil && session.connected {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Spacer()
+            }
+        }
+        .task(id: revision) { await load(before: nil) }
+        .task(id: before) {
+            guard let boundary = before else { return }
+            await load(before: boundary)
+            before = nil
+        }
+    }
+
+    private func load(before boundary: Int64?) async {
+        guard selected, session.connected else { return }
+        var args: HelixObject = ["thread": item.thread, "run": item.run]
+        if let boundary { args["before"] = boundary }
+        do {
+            let response = try await session.transport.send("activity.transcript", args)
+            guard !Task.isCancelled, selected else { return }
+            guard let page = response as? HelixObject else { throw CocoaError(.coderReadCorrupt) }
+            try history.merge(page, for: item, before: boundary)
+            if boundary == nil { latestPage += 1 }
+            if failedBefore == nil || boundary != nil {
+                error = nil
+                failedBefore = nil
+            }
+        } catch {
+            guard !Task.isCancelled, selected else { return }
+            failedBefore = boundary
+            self.error = error.localizedDescription
+        }
+    }
+
+    private var conversation: some View {
+        let entries = HelixRow.activity(history.events)
+        return GeometryReader { area in
+            let height = area.size.height
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 15) {
+                        if history.hasEarlier {
+                            Button(before == nil ? "Show earlier messages" : "Loading earlier messages…") {
+                                before = history.events.first?.number("id")
+                            }
+                            .buttonStyle(.link)
+                            .disabled(before != nil || !session.connected)
+                            .frame(maxWidth: .infinity)
+                        }
+                        if entries.isEmpty {
+                            Text("No messages yet").foregroundStyle(.secondary)
+                        }
+                        ForEach(entries, id: \.transcriptID) { event in
+                            HelixAgentMessage(session: session, event: event, item: item)
+                        }
+                        Color.clear.frame(height: 1).id("end")
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    .onGeometryChange(for: Bool.self, of: { layout in
+                        layout.frame(in: .named("agent-messages")).maxY > height + 36
+                    }, action: { away = $0 })
+                }
+                .coordinateSpace(name: "agent-messages")
+                .onChange(of: entries.first?.transcriptID) { old, next in
+                    guard let old, let next, next < old else { return }
+                    if let anchor = entries.first(where: { $0.transcriptID >= old }) {
+                        proxy.scrollTo(anchor.transcriptID, anchor: .top)
+                    }
+                }
+                .onChange(of: latestPage) {
+                    if !away { proxy.scrollTo("end", anchor: .bottom) }
+                }
+                .overlay(alignment: .bottom) {
+                    if away {
+                        HelixIconButton("arrow.down", "Jump to latest message") {
+                            proxy.scrollTo("end", anchor: .bottom)
+                        }
+                        .background(.regularMaterial, in: Circle())
+                        .padding(.bottom, 8)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private extension Dictionary where Key == String, Value == Any {
+    var transcriptID: Int64 { number("id") }
+}
+
+@MainActor private struct HelixAgentMessage: View {
+    @Environment(\.helixType) private var type
+    @ObservedObject var session: HelixSession
+    let event: HelixObject
+    let item: HelixActivityItem
+    @State private var expanded = false
+
+    var body: some View {
+        let text = event.string("text")
+        let data = event.object("data")
+        let kind = event.string("kind")
+        if kind == "activity" && data.string("tool") == "agent" {
+            bubble("Assignment", text)
+        } else if kind == "user" || kind == "answer" {
+            bubble("You", text)
+        } else if kind == "assistant" || kind == "commentary" {
+            HelixMarkdown(text: text, citations: data.rows("citations"),
+                          commentary: kind == "commentary", streaming: data.flag("streaming"))
+        } else if kind == "error" {
+            Text(verbatim: text).foregroundStyle(.red).textSelection(.enabled)
+        } else if kind == "ask" {
+            let question = session.snapshot.rows("questions").first {
+                $0.string("run") == item.run && $0.recordID == data.string("question")
+            }
+            let titles = question?.rows("items").map { $0.string("title") }.joined(separator: "\n")
+            bubble("Question", titles ?? text)
+        } else if let operation = HelixOperation(event, runStatus: item.status), operation.isWeb {
+            HelixCommandRow(session: session, operation: operation, open: expanded, nested: false,
+                            last: true) { expanded.toggle() }
+        } else if ["tool", "result", "job"].contains(kind) {
+            let operation = HelixOperation(event, runStatus: item.status)
+            let state = operation?.status ?? data.string("status")
+            VStack(alignment: .leading, spacing: 8) {
+                HelixLogButton(icon: operation?.icon ?? HelixFormat.icon(event),
+                               title: operation?.label ?? text, open: expanded, failed: state == "failed") {
+                    expanded.toggle()
+                }
+                if expanded {
+                    HelixStep(session: session, event: event, compact: true, readOnly: true)
+                    if !state.isEmpty { Text(state.capitalized).font(.callout).foregroundStyle(.secondary) }
+                }
+            }
+        } else {
+            Label(text, systemImage: HelixFormat.icon(event))
+                .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+    }
+
+    private func bubble(_ label: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            Text(verbatim: text).font(type.body).textSelection(.enabled).lineSpacing(type.leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 12))
+    }
+}

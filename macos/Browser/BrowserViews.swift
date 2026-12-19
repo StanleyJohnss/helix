@@ -244,63 +244,107 @@ private struct BrowserPageState: View {
 struct BrowserAccessView: View {
     @ObservedObject private var broker = HelixBrowserBroker.shared
     @ObservedObject private var personal = HelixBrowserBroker.shared.personal
-    @State private var confirm = false
+    @StateObject private var access = HelixMacAccess.forSettings
     @State private var confirmClear = false
+    @State private var showMac = false
+    private static var revealAfterRestart = CommandLine.arguments.contains("--reopen-mac-controls")
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("The built-in browser keeps its own sign-ins between sessions.").foregroundStyle(.secondary)
-                    HStack {
-                        Button("Open Browser") { broker.showBrowser() }
-                        if broker.paused {
-                            Button("Resume Control") { broker.resume() }
-                        } else if broker.owner != nil {
-                            Button("Take Control") { broker.handoff() }
-                        }
-                    }
-                    Text(broker.state).font(.caption).foregroundStyle(.secondary)
-                    Button("Clear Browser Data…") { confirmClear = true }
+            HStack {
+                Label("Helix Browser", systemImage: "globe")
+                Spacer()
+                if broker.paused {
+                    Button("Resume Control") { broker.resume() }
+                } else if broker.owner != nil {
+                    Button("Take Control") { broker.handoff() }
+                }
+                Button("Open Browser") { broker.showBrowser() }
+                Menu {
+                    Button("Clear Browser Data…", role: .destructive) { confirmClear = true }
                         .disabled(broker.clearing)
-                        .confirmationDialog("Clear Helix Browser data?", isPresented: $confirmClear) {
-                            Button("Clear Data", role: .destructive) { Task { await broker.clearProfile() } }
-                        } message: {
-                            Text("This closes all Helix tabs and removes their website data, including sign-ins. Your Chrome profile stays separate.")
-                        }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
-            } label: { Label("Helix Browser", systemImage: "globe") }
-
-            GroupBox {
-                VStack(alignment: .leading, spacing: 10) {
-                    if let site = personal.site {
-                        Label(site, systemImage: "link").textSelection(.enabled)
-                        Button("Disconnect Tab") { personal.disconnect() }
-                    } else {
-                        Text("Share a single tab from Google Chrome. Click the extension again or switch tabs to disconnect.")
-                            .foregroundStyle(.secondary)
-                    }
-                    if personal.registered {
-                        Text("In chrome://extensions, enable Developer mode. Choose Load unpacked and select the HelixTab folder.")
-                            .textSelection(.enabled)
-                        ViewThatFits(in: .horizontal) {
-                            HStack { chromeActions }
-                            VStack(alignment: .leading) { chromeActions }
-                        }
-                    } else {
-                        Button("Set Up Chrome") { confirm = true }
-                            .confirmationDialog("Register the Helix helper with Google Chrome?", isPresented: $confirm) {
-                                Button("Register Helper") { personal.register(true) }
-                            } message: {
-                                Text("Helix adds a native messaging host for this user. You choose which tab to share after loading the extension.")
-                            }
-                    }
-                    if !personal.notice.isEmpty { Text(personal.notice).foregroundStyle(.secondary).font(.caption) }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
-            } label: { Label("Personal tab", systemImage: "rectangle.on.rectangle") }
-
-            HelixMacControlsPanel(access: .shared)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("Browser data")
+                .confirmationDialog("Clear Helix Browser data?", isPresented: $confirmClear) {
+                    Button("Clear Data", role: .destructive) { Task { await broker.clearProfile() } }
+                } message: {
+                    Text("This closes all Helix tabs and removes their website data, including sign-ins. Your Chrome profile stays separate.")
+                }
+            }
+            Divider()
+            DisclosureGroup(isExpanded: $showMac) {
+                HelixMacControlsPanel(access: access).padding(.top, 12)
+            } label: {
+                HStack {
+                    Label("Mac control", systemImage: "cursorarrow")
+                    Spacer()
+                    Text(access.accessSummary).foregroundStyle(.secondary)
+                }
+            }
+            Divider()
+            DisclosureGroup {
+                HelixChromePanel(personal: personal).padding(.top, 12)
+            } label: {
+                HStack {
+                    Label("Chrome tabs", systemImage: "rectangle.on.rectangle")
+                    Spacer()
+                    Text(personal.shareSummary).foregroundStyle(.secondary)
+                }
+            }
         }
+        .onAppear {
+            if Self.revealAfterRestart {
+                Self.revealAfterRestart = false
+                showMac = true
+            }
+            access.refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            access.refresh()
+        }
+    }
+}
+
+extension HelixPersonalTab {
+    var shareSummary: String {
+        site != nil ? "Connected" : registered ? "Helper installed" : "Off"
+    }
+}
+
+@MainActor
+struct HelixChromePanel: View {
+    @ObservedObject var personal: HelixPersonalTab
+    @State private var confirm = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let site = personal.site {
+                Label(site, systemImage: "link").textSelection(.enabled)
+                Button("Disconnect Tab") { personal.disconnect() }
+            } else {
+                Text("Choose a single tab in Chrome. Switch tabs or click the extension again to disconnect.")
+                    .foregroundStyle(.secondary)
+            }
+            if personal.registered {
+                Text("In chrome://extensions, enable Developer mode. Choose Load unpacked and select the HelixTab folder.")
+                    .textSelection(.enabled)
+                ViewThatFits(in: .horizontal) {
+                    HStack { chromeActions }
+                    VStack(alignment: .leading) { chromeActions }
+                }
+            } else {
+                Button("Set Up Chrome…") { confirm = true }
+                    .confirmationDialog("Set up Chrome tab sharing?", isPresented: $confirm) {
+                        Button("Register Helper") { personal.register(true) }
+                    } message: {
+                        Text("Helix adds a Chrome helper for this user. You choose which tab to share after loading the extension.")
+                    }
+            }
+            if !personal.notice.isEmpty { Text(personal.notice).foregroundStyle(.secondary).font(.caption) }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder private var chromeActions: some View {
