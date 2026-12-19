@@ -1,0 +1,14 @@
+# Historic sources are tracked. Keep local extras out of the active project.
+/archive/
+
+# Rust and macOS build outputs
+/target/
+/dist/
+.DS_Store
+*.dSYM/
+
+# Local configuration and test accounts
+/.helix-local/
+.env
+.env.*
+!.env.example
