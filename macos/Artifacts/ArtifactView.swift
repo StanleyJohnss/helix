@@ -90,7 +90,7 @@ struct ArtifactView: View {
             Text(verbatim: doc.description)
                 .font(.callout).foregroundStyle(.secondary).lineLimit(large && doc.kind != .html ? nil : 3)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                .accessibilityLabel(doc.description).help(doc.description)
+                .help(doc.description)
             if let warning = model.warning {
                 Label(warning, systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(.secondary)

@@ -161,7 +161,9 @@ def scenario(home):
     # decision behind the first page must survive a restart and paging.
     with sqlite3.connect(home / "history.sqlite3") as db:
         # The other chat has a single answer taller than the viewport.
-        response = "## Summary\n\n" + "- One item in a long response.\n" * 94 + "\n~~~text\nExample\n~~~"
+        response = ("## Summary\n\n" + "- One item in a long response.\n" * 94
+                    + "\n~~~text\nExample\n~~~\n\n| Date | Total |\n| --- | ---: |\n"
+                    + "".join(f"| Day {day} | 42 |\n" for day in range(10)))
         db.execute("UPDATE events SET text=? WHERE run=? AND kind='assistant'", (response, first[7]["run"]))
         db.executemany(
             "INSERT INTO events(run,kind,at,revision,text,data,source) "
@@ -211,12 +213,14 @@ def scenario(home):
     # A small upward movement used to trigger a new height estimate and
     # snap back to the end. Scroll in both directions before returning.
     distances = (0, 22, 430, 90, 0)
-    scroll = interface(home, [{"cmd": "show", "title": "Draft"}] + [
-        {"cmd": "scrollTranscript", "distance": distance} for distance in distances
-    ])
-    for distance, frame in zip(distances, scroll[1:-1]):
+    steps = [{"cmd": "show", "title": "Draft"}]
+    for distance in distances:
+        # Reading selectable cells as they reappear could recurse in AppKit.
+        steps.extend([{"cmd": "scrollTranscript", "distance": distance}, {"cmd": "inspect"}])
+    scroll = [frame for frame in interface(home, steps, accessibility=True) if "gap" in frame]
+    for distance, frame in zip(distances, scroll):
         assert abs(frame["gap"] - distance) < 1, (distance, frame)
-    assert not scroll[2]["pinned"] and scroll[-2]["pinned"]
+    assert not scroll[1]["pinned"] and scroll[-1]["pinned"]
     print("Passed small and large scrolls through a long answer")
     stop_during_question(home)
     tool_history(home, first[0])

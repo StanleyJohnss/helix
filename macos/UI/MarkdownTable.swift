@@ -34,7 +34,10 @@ struct MarkdownTableView: View {
                             .multilineTextAlignment(align == .right ? .trailing : align == .center ? .center : .leading)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: align == .right ? .trailing : align == .center ? .center : .leading)
-                            .accessibilityAddTraits(i == 0 ? .isHeader : [])
+                            // Label the cell separately from its selectable AppKit
+                            // text. A direct label override can recurse on scroll.
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(i == 0 ? .isHeader : .isStaticText)
                             .accessibilityLabel(accessible(text, row: i, column: j))
                     }
                 }
