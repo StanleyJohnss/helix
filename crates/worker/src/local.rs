@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-fn relative(name: &str) -> Result<&Path> {
+fn patch_path(name: &str) -> Result<&Path> {
     let path = Path::new(name);
     ensure!(
         !name.is_empty()
@@ -21,6 +21,12 @@ fn relative(name: &str) -> Result<&Path> {
         "Expected a project-relative filename"
     );
     Ok(path)
+}
+
+fn input_file(path: &Path) -> io::Result<File> {
+    let resolved = path.canonicalize()?;
+    helix_worker::check_install_path(&resolved).map_err(io::Error::other)?;
+    regular(&resolved)
 }
 
 fn regular(path: &Path) -> io::Result<File> {
@@ -49,10 +55,11 @@ fn version(meta: &Metadata) -> (u64, u64, i64, i64, i64, i64) {
 }
 
 pub fn wait_file(name: &str) -> Result<()> {
-    let path = relative(name)?;
+    let path = Path::new(name);
     let mut previous = None;
     loop {
-        match regular(path) {
+        // The file or its containing directory can appear after registration.
+        match input_file(path) {
             Ok(file) => {
                 let metadata = file.metadata()?;
                 let current = version(&metadata);
@@ -74,7 +81,7 @@ pub fn wait_file(name: &str) -> Result<()> {
 
 pub fn image(name: &str) -> Result<()> {
     const MAX: u64 = 12 * 1024 * 1024;
-    let file = regular(relative(name)?)?;
+    let file = input_file(Path::new(name))?;
     let before = file.metadata()?;
     ensure!(before.len() <= MAX, "Image exceeds 12 MiB");
     let mut data = Vec::new();
@@ -124,7 +131,7 @@ pub fn patch(source: &str) -> Result<String> {
     };
     // Resolve a symlink before atomic replacement so the original link
     // remains intact. Other hard links keep their previous contents.
-    let requested = relative(name)?;
+    let requested = patch_path(name)?;
     let path = requested.canonicalize()?;
     helix_worker::check_install_path(&path)?;
     let file = regular(&path)?;

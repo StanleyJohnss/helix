@@ -40,6 +40,23 @@ pub struct Worker {
     scratch: Option<Arc<Scratch>>,
 }
 
+fn scratch_relative(path: &Path) -> Option<&Path> {
+    ["$HELIX_SCRATCH", "${HELIX_SCRATCH}"]
+        .into_iter()
+        .find_map(|prefix| path.strip_prefix(prefix).ok())
+}
+
+/// Only request a per-run temporary directory when a file operation uses it.
+pub fn needs_scratch(args: &Value) -> bool {
+    match args["op"].as_str() {
+        Some("bash" | "code") => true,
+        Some("image" | "wait_file") => args["path"]
+            .as_str()
+            .is_some_and(|name| scratch_relative(Path::new(name)).is_some()),
+        _ => false,
+    }
+}
+
 impl Worker {
     pub fn new() -> Self {
         Self::default()
@@ -93,6 +110,35 @@ impl Worker {
         })
     }
 
+    // Expand directory prefixes without evaluating a filename as shell input.
+    // Resolve symlinks later in the worker, where the project is the cwd.
+    async fn input_path(&self, name: &str) -> Result<PathBuf> {
+        let path = Path::new(name);
+        if let Some(relative) = scratch_relative(path) {
+            let scratch = self
+                .scratch
+                .as_ref()
+                .context("Missing run scratch directory")?;
+            return Ok(scratch.path().join(relative));
+        }
+        for prefix in ["$TMPDIR", "${TMPDIR}"] {
+            if let Ok(relative) = path.strip_prefix(prefix) {
+                let temporary = user_env("TMPDIR")
+                    .await
+                    .context("Missing temporary directory")?;
+                return Ok(PathBuf::from(temporary).join(relative));
+            }
+        }
+        for prefix in ["~", "$HOME", "${HOME}"] {
+            if let Ok(relative) = path.strip_prefix(prefix) {
+                return Ok(std::env::home_dir()
+                    .context("Missing home directory")?
+                    .join(relative));
+            }
+        }
+        Ok(path.to_owned())
+    }
+
     /// The service supplies a fresh job ID and a fresh path in its private
     /// storage. Only arguments are model controlled. Always scope control()
     /// to the owning run before calling it.
@@ -142,7 +188,7 @@ impl Worker {
                 ensure!(!command.contains('\0'), "NUL in Bash command");
                 let mut bytes = command.as_bytes().to_vec();
                 bytes.push(0);
-                if let Some(stdin) = args.get("stdin") {
+                if let Some(stdin) = optional(&args, "stdin") {
                     bytes.extend_from_slice(
                         stdin.as_str().context("Expected stdin text")?.as_bytes(),
                     );
@@ -151,12 +197,17 @@ impl Worker {
             }
             "code" => text(&args, "script")?.as_bytes().to_vec(),
             "patch" => text(&args, "patch")?.as_bytes().to_vec(),
-            "image" | "wait_file" => text(&args, "path")?.as_bytes().to_vec(),
+            "image" | "wait_file" => self
+                .input_path(text(&args, "path")?)
+                .await?
+                .to_str()
+                .context("File path must be UTF-8")?
+                .as_bytes()
+                .to_vec(),
             _ => bail!("Unknown worker operation"),
         };
         let interactive = op == "bash" && args["interactive"] == true;
-        let seconds = args
-            .get("timeout_secs")
+        let seconds = optional(&args, "timeout_secs")
             .map(|value| {
                 value
                     .as_u64()
@@ -175,12 +226,13 @@ impl Worker {
         };
         if let Some(notes) = &self.notes {
             cmd.env("HELIX_CONTEXT_DIR", notes);
+        } else {
+            cmd.env_remove("HELIX_CONTEXT_DIR");
         }
         if matches!(op, "bash" | "code")
             && let Some(scratch) = &self.scratch
         {
-            cmd.env("HELIX_SCRATCH", scratch.path())
-                .env("TMPDIR", scratch.path());
+            cmd.env("HELIX_SCRATCH", scratch.path());
         }
         cmd.arg(op).arg(std::process::id().to_string());
         let file = tokio::fs::OpenOptions::new()
@@ -194,7 +246,8 @@ impl Worker {
         let mut group = process::Group::spawn(&self.jobs, job_id, cmd, interactive, payload)?;
         let stdout = group.child.stdout.take().context("Missing stdout")?;
         let stderr = group.child.stderr.take().context("Missing stderr")?;
-        let capture = capture::collect(stdout, stderr, file, op == "image");
+        let (finish_capture, stopped) = oneshot::channel();
+        let capture = capture::collect(stdout, stderr, file, op == "image", stopped);
         tokio::pin!(capture);
         let deadline = async {
             match seconds {
@@ -215,6 +268,7 @@ impl Worker {
             }
         };
         let status = group.finish().await?;
+        let _ = finish_capture.send(());
         let recorded = match collected {
             Some(data) => data,
             None => capture.await?,
@@ -230,7 +284,7 @@ impl Worker {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Worker unavailable"))?;
             let job = jobs.get(job_id).context("Job is not running")?;
-            if let Some(signal) = args.get("signal") {
+            if let Some(signal) = optional(&args, "signal") {
                 let signal = match signal.as_str() {
                     Some("INT") => libc::SIGINT,
                     Some("TERM") => libc::SIGTERM,
@@ -268,6 +322,10 @@ impl Worker {
     }
 }
 
+fn optional<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
+    args.get(key).filter(|value| !value.is_null())
+}
+
 fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args[key]
         .as_str()
@@ -282,11 +340,12 @@ pub fn help() -> Value {
                  "interactive":"true to keep stdin open", "timeout_secs":"optional positive seconds, omitted for no timeout"},
         "code": {"op":"code", "script":"JavaScript function body. bash(command) returns combined output, patch(unifiedDiff) edits one file. Both throw on error. print(value) or return a value. Use bash() for network requests, project commands or Node.js. Optional timeout_secs applies to the whole script."},
         "patch": {"op":"patch", "patch":"Unified diff for one UTF-8 project file, --- a/path and +++ b/path. Exact context required."},
-        "image": {"op":"image", "path":"Relative PNG, JPEG, GIF or WebP path up to 12 MiB."},
-        "wait_file": {"op":"wait_file", "path":"Relative regular file, stable for 250 ms", "timeout_secs":"optional positive seconds"},
+        "image": {"op":"image", "path":"PNG, JPEG, GIF or WebP path up to 12 MiB."},
+        "wait_file": {"op":"wait_file", "path":"Wait for a regular file to appear and remain stable for 250 ms", "timeout_secs":"optional positive seconds"},
+        "paths":"image and wait_file accept absolute paths, project-relative paths including .., ~/Desktop, $HELIX_SCRATCH and $TMPDIR.",
         "jobs": [{"job":"ID","stdin":"text", "eof":true}, {"job":"ID","signal":"INT | TERM | KILL"}],
         "context":"When HELIX_CONTEXT_DIR is set, memory.md and context.json in that folder hold your editable notes and selection.",
-        "scratch":"Use $HELIX_SCRATCH or $TMPDIR in Bash and Code Mode for temporary files. Shared by jobs in this run only. Save final work in the project.",
+        "scratch":"Use $HELIX_SCRATCH to share temporary files across jobs in this run. $TMPDIR is the usual system temporary directory for tools and sockets. Save final work in the project.",
         "environment":"Commands start in the project with your shell environment, network, developer tools and Git access. Subagents share project files.",
         "background":"Use background:true for long commands such as curl -fL -o report.csv 'https://example.org/report.csv?year=2026'. Call wait with the returned job ID to resume on completion. Keep the command in the foreground inside its job."
     })

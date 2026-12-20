@@ -1,7 +1,7 @@
 //! One sequential JSON-RPC client for stdio and Streamable HTTP.
-use std::{future::pending, time::Duration};
+use std::{future::pending, io, time::Duration};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
@@ -17,6 +17,7 @@ const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 pub struct Wire {
     transport: Transport,
     id: u64,
+    late: Option<u64>,
     protocol: Option<&'static str>,
     cancel: CancellationToken,
     deadline: Option<Instant>,
@@ -26,46 +27,70 @@ enum Transport {
     Stdio {
         reader: Box<dyn AsyncBufRead + Unpin + Send>,
         writer: Box<dyn AsyncWrite + Unpin + Send>,
+        frame: Vec<u8>,
     },
     Http(Box<Http>),
 }
 
 enum Response {
     Ok(Value),
-    Fault(i64),
+    Fault(String),
     Timeout,
+}
+
+pub fn fault(error: &Value) -> String {
+    let message = error["message"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Server error");
+    match error["code"].as_i64() {
+        Some(code) => format!("{message} ({code})"),
+        None => message.to_owned(),
+    }
+}
+
+fn supports_modern(result: &Value) -> bool {
+    result["supportedVersions"]
+        .as_array()
+        .is_some_and(|versions| versions.iter().any(|v| v == MODERN))
+}
+
+pub fn deadline(seconds: Option<u64>) -> Option<Instant> {
+    seconds
+        .filter(|s| *s > 0)
+        .and_then(|s| Instant::now().checked_add(Duration::from_secs(s)))
 }
 
 impl Wire {
     pub fn stdio(
         reader: impl AsyncBufRead + Send + Unpin + 'static,
         writer: impl AsyncWrite + Send + Unpin + 'static,
-        seconds: Option<u64>,
+        deadline: Option<Instant>,
         cancel: CancellationToken,
     ) -> Self {
         Self::new(
             Transport::Stdio {
                 reader: Box::new(reader),
                 writer: Box::new(writer),
+                frame: Vec::new(),
             },
-            seconds,
+            deadline,
             cancel,
         )
     }
 
     pub fn http(http: Http, seconds: Option<u64>, cancel: CancellationToken) -> Self {
-        Self::new(Transport::Http(Box::new(http)), seconds, cancel)
+        Self::new(Transport::Http(Box::new(http)), deadline(seconds), cancel)
     }
 
-    fn new(transport: Transport, seconds: Option<u64>, cancel: CancellationToken) -> Self {
+    fn new(transport: Transport, deadline: Option<Instant>, cancel: CancellationToken) -> Self {
         Self {
             transport,
             id: 0,
+            late: None,
             protocol: Some(MODERN),
             cancel,
-            deadline: seconds
-                .filter(|s| *s > 0)
-                .and_then(|s| Instant::now().checked_add(Duration::from_secs(s))),
+            deadline,
         }
     }
 
@@ -76,41 +101,42 @@ impl Wire {
     }
 
     pub async fn discover(&mut self) -> Result<Value> {
-        let result = match self.request("server/discover", json!({}), None).await? {
-            Response::Ok(result) => {
-                ensure!(
-                    result["supportedVersions"]
-                        .as_array()
-                        .is_some_and(|versions| versions.iter().any(|version| version == MODERN)),
-                    "Incompatible MCP protocol"
-                );
-                result
-            }
-            Response::Fault(code @ -32099..=-32020) => {
-                bail!("MCP discovery failed with protocol error {code}");
-            }
-            Response::Fault(_) | Response::Timeout => {
-                self.protocol = None;
-                let init = self.rpc("initialize", json!({
+        match self.request("server/discover", json!({}), None).await? {
+            Response::Ok(result) if supports_modern(&result) => self.identity(&result),
+            _ => self.initialize().await,
+        }
+    }
+
+    pub async fn initialize(&mut self) -> Result<Value> {
+        self.protocol = None;
+        let init = self
+            .rpc(
+                "initialize",
+                json!({
                     "protocolVersion":LEGACY[0], "capabilities":{}, "clientInfo":client_info()
-                })).await?;
-                let protocol = LEGACY
-                    .iter()
-                    .copied()
-                    .find(|s| init["protocolVersion"] == *s)
-                    .context("Incompatible MCP handshake")?;
-                self.protocol = Some(protocol);
-                let cancel = self.cancel.clone();
-                let initialized = json!({"jsonrpc":"2.0", "method":"notifications/initialized"});
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => bail!("MCP request cancelled"),
-                    _ = expired(self.deadline) => bail!("MCP initialization timed out"),
-                    result = self.send(&initialized, None) => result?,
-                };
-                init
-            }
-        };
+                }),
+            )
+            .await?;
+        if self.protocol != Some(MODERN) {
+            let protocol = LEGACY
+                .iter()
+                .copied()
+                .find(|s| init["protocolVersion"] == *s)
+                .context("Incompatible MCP handshake")?;
+            self.protocol = Some(protocol);
+            let cancel = self.cancel.clone();
+            let initialized = json!({"jsonrpc":"2.0", "method":"notifications/initialized"});
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("MCP request cancelled"),
+                _ = expired(self.deadline) => bail!("MCP initialization timed out"),
+                result = self.send(&initialized, None) => result?,
+            };
+        }
+        self.identity(&init)
+    }
+
+    fn identity(&self, result: &Value) -> Result<Value> {
         ensure!(
             result["capabilities"]["tools"].is_object(),
             "MCP server has no tools capability"
@@ -152,7 +178,7 @@ impl Wire {
     ) -> Result<Value> {
         match self.request(method, params, schema).await? {
             Response::Ok(result) => Ok(result),
-            Response::Fault(code) => bail!("MCP {method} returned an error ({code})"),
+            Response::Fault(problem) => bail!("MCP {method} failed: {problem}"),
             Response::Timeout => bail!("MCP {method} timed out"),
         }
     }
@@ -176,7 +202,7 @@ impl Wire {
         let mut deadline = self.deadline;
         // Older stdio servers can ignore unknown methods before initialize.
         if method == "server/discover" && matches!(self.transport, Transport::Stdio { .. }) {
-            let probe = Instant::now() + Duration::from_secs(3);
+            let probe = Instant::now() + Duration::from_millis(150);
             deadline = Some(deadline.map_or(probe, |at| at.min(probe)));
         }
         let cancel = self.cancel.clone();
@@ -189,6 +215,11 @@ impl Wire {
                 self.receive().await
             } => return result,
         };
+        if method == "server/discover" && !cancelled {
+            // Queue initialize without cancelling a slow-starting server.
+            self.late = Some(self.id);
+            return Ok(Response::Timeout);
+        }
         // Modern HTTP cancellation closes the original response stream.
         if method != "initialize" && (!modern || matches!(self.transport, Transport::Stdio { .. }))
         {
@@ -217,12 +248,20 @@ impl Wire {
         loop {
             let message: Value = match &mut self.transport {
                 Transport::Http(http) => http.receive().await?,
-                Transport::Stdio { reader, .. } => {
-                    let mut line = Vec::new();
-                    reader.read_until(b'\n', &mut line).await?;
-                    ensure!(!line.is_empty(), "MCP server closed its output");
-                    serde_json::from_slice(&line)
-                        .map_err(|_| anyhow!("Invalid JSON from MCP server"))?
+                Transport::Stdio { reader, frame, .. } => {
+                    // A partial frame must survive the switch from the discovery
+                    // probe to initialize. A response can span multiple reads.
+                    if reader.read_until(b'\n', frame).await? == 0 {
+                        bail!(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "MCP server closed its output"
+                        ));
+                    }
+                    let value = serde_json::from_slice(frame).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "Invalid JSON from MCP server")
+                    })?;
+                    frame.clear();
+                    value
                 }
             };
             ensure!(message["jsonrpc"] == "2.0", "Invalid MCP envelope");
@@ -241,18 +280,33 @@ impl Wire {
                 }
                 continue;
             }
-            if self.protocol != Some(MODERN) && message["id"] == 1 {
-                continue; // Late result of a timed-out discovery probe.
+            if self.late.is_some_and(|id| message["id"] == id) {
+                self.late = None;
+                if self.protocol.is_none() && supports_modern(&message["result"]) {
+                    // A cold modern server answered the probe while initialize
+                    // was pending. Ignore the reply to that redundant request.
+                    self.protocol = Some(MODERN);
+                    self.late = Some(self.id);
+                    return Ok(Response::Ok(message["result"].clone()));
+                }
+                continue;
             }
-            ensure!(message["id"] == self.id, "MCP response ID mismatch");
+            // A pre-initialization error can have a null ID if the server
+            // rejected the method before parsing the rest of the envelope.
+            let probe_error = self.id == 1
+                && self.protocol == Some(MODERN)
+                && message["id"].is_null()
+                && message.get("error").is_some();
+            ensure!(
+                message["id"] == self.id || probe_error,
+                "MCP response ID mismatch"
+            );
             ensure!(
                 message.get("result").is_some() ^ message.get("error").is_some(),
                 "Ambiguous MCP response"
             );
             if let Some(error) = message.get("error") {
-                return Ok(Response::Fault(
-                    error["code"].as_i64().context("Invalid MCP error")?,
-                ));
+                return Ok(Response::Fault(fault(error)));
             }
             let result = &message["result"];
             ensure!(result.is_object(), "Invalid MCP result");
@@ -286,11 +340,58 @@ mod tests {
     use tokio::io::{BufReader, duplex, split};
 
     #[tokio::test]
+    async fn a_split_modern_reply_survives_the_start_of_initialize() -> Result<()> {
+        let (client, server) = duplex(2048);
+        let (reader, writer) = split(client);
+        let mut wire = Wire::stdio(
+            BufReader::new(reader),
+            writer,
+            deadline(Some(2)),
+            CancellationToken::new(),
+        );
+        let (input, mut output) = split(server);
+        let mut lines = BufReader::new(input).lines();
+        let peer = async {
+            let discover: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+            assert_eq!(discover["method"], "server/discover");
+            let result = json!({"jsonrpc":"2.0","id":discover["id"],"result":{
+                "supportedVersions":[MODERN],"capabilities":{"tools":{}}
+            }})
+            .to_string();
+            let (head, tail) = result.split_at(12);
+            output.write_all(head.as_bytes()).await?;
+            let init: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+            assert_eq!(init["method"], "initialize");
+            let unused = json!({"jsonrpc":"2.0","id":init["id"],"error":{"code":-32601,"message":"Unknown method"}});
+            output
+                .write_all(format!("{tail}\n{unused}\n").as_bytes())
+                .await?;
+            let list: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+            assert_eq!(list["method"], "tools/list");
+            let tools = json!({"jsonrpc":"2.0","id":list["id"],"result":{"tools":[]}});
+            output.write_all(format!("{tools}\n").as_bytes()).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = async {
+            assert_eq!(wire.discover().await?["protocol"], MODERN);
+            assert_eq!(wire.rpc("tools/list", json!({})).await?["tools"], json!([]));
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(client, peer)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancelling_an_inflight_call_notifies_the_correct_request() -> Result<()> {
         let cancel = CancellationToken::new();
         let (client, server) = duplex(2048);
         let (reader, writer) = split(client);
-        let mut wire = Wire::stdio(BufReader::new(reader), writer, Some(2), cancel.clone());
+        let mut wire = Wire::stdio(
+            BufReader::new(reader),
+            writer,
+            deadline(Some(2)),
+            cancel.clone(),
+        );
         let mut server = BufReader::new(server).lines();
         let peer = async {
             let request: Value = serde_json::from_str(&server.next_line().await?.unwrap())?;

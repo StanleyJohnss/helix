@@ -123,6 +123,41 @@ async fn code_mode_follows_http_redirects_and_keeps_query_parameters() -> Result
 }
 
 #[tokio::test]
+async fn wait_for_external_file_then_open_the_image_in_scratch() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let data = f.dir.path().canonicalize()?;
+    let scratch = helix_worker::Scratch::create(&data, "fc854ddb-f7d3-4021-9ae7-0d97a2dd0e45")?;
+    let file = scratch.path().join("plots/result.png");
+    f.worker = f.worker.with_scratch(scratch)?;
+    let relative = PathBuf::from("../../..").join(file.strip_prefix(&data)?);
+    let wait = f.call(
+        "wait",
+        json!({"op":"wait_file", "path":relative, "timeout_secs":5}),
+    );
+    tokio::pin!(wait);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut wait)
+            .await
+            .is_err()
+    );
+    fs::create_dir(file.parent().unwrap())?;
+    image::RgbImage::new(2, 1).save(&file)?;
+    let done = wait.await?;
+    assert_eq!(done["ok"], true, "{done}");
+    for (id, path, needs_scratch) in [
+        ("absolute", file.to_str().unwrap(), false),
+        ("temporary", "$HELIX_SCRATCH/plots/result.png", true),
+    ] {
+        let request = json!({"op":"image", "path":path});
+        assert_eq!(helix_worker::needs_scratch(&request), needs_scratch);
+        let image = f.call(id, request).await?;
+        assert_eq!(image["mime_type"], "image/png", "{image}");
+        assert_eq!(fs::read(f.dir.path().join(id))?, fs::read(&file)?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn even_an_inheritable_control_descriptor_is_closed() -> Result<()> {
     let f = Fixture::new()?;
     let (control, _peer) = UnixStream::pair()?;
@@ -181,6 +216,59 @@ async fn shell_can_handle_a_requested_signal_before_cleanup() -> Result<()> {
     let (result, _) = tokio::try_join!(f.call("shell", args), request)?;
     assert_eq!(result["exit_code"], 42, "{result}");
     assert_eq!(result["preview"], "graceful\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn null_options_are_omitted_from_workspace_calls() -> Result<()> {
+    let f = Fixture::new()?;
+    let command = json!({
+        "op":"bash","interactive":true,"command":"echo ready > ready; cat",
+        "timeout_secs":null,"stdin":null
+    });
+    let input = async {
+        f.wait_for("ready").await?;
+        f.worker
+            .control("shell", json!({"signal":null,"stdin":"done","eof":true}))
+            .await
+    };
+    let (result, _) = tokio::try_join!(f.call("shell", command), input)?;
+    assert_eq!(result["preview"], "done");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_drains_available_output_without_waiting_for_detached_writers() -> Result<()> {
+    let f = Fixture::new()?;
+    let token = CancellationToken::new();
+    let log = f.dir.path().join("log");
+    let args = json!({"op":"bash","command":r#"
+        /usr/bin/python3 -IS -c '
+import os, time
+os.setsid()
+os.write(1, b"available")
+with open("ready", "w") as f:
+    f.write("ready")
+deadline = time.monotonic() + 10
+while os.path.exists("ready") and time.monotonic() < deadline:
+    time.sleep(0.02)
+'
+    "#});
+    let job = f
+        .worker
+        .execute("shell", &f.root, &log, args, token.clone());
+    tokio::pin!(job);
+    tokio::select! {
+        done = &mut job => anyhow::bail!("Writer exited early: {done:?}"),
+        ready = f.wait_for("ready") => ready?,
+    }
+    token.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), &mut job).await;
+    fs::remove_file(f.root.join("ready"))?;
+    let result = result??;
+    assert_eq!(result["stop_reason"], "cancelled");
+    assert_eq!(result["preview"], "available");
+    assert_eq!(fs::read(&log)?, b"available");
     Ok(())
 }
 
@@ -317,6 +405,21 @@ async fn project_containing_helix_protects_its_installation() -> Result<()> {
                 .unwrap()
                 .contains("outside the app")
         );
+        let wait = worker
+            .execute(
+                "wait",
+                &project,
+                &data.join("wait"),
+                json!({"op":"wait_file","path":project.join("linked-updater"),"timeout_secs":3}),
+                CancellationToken::new(),
+            )
+            .await?;
+        assert!(
+            wait["preview"]
+                .as_str()
+                .unwrap()
+                .contains("outside the app")
+        );
         for blocked in [
             "dist/Helix.app",
             "dist/Updates",
@@ -390,9 +493,13 @@ async fn bash_and_code_mode_share_the_assigned_scratch_folder() -> Result<()> {
             "bash",
             json!({"op":"bash","command":r#"
         test -n "$HELIX_SCRATCH"
-        test "$TMPDIR" = "$HELIX_SCRATCH"
-        temporary=$(mktemp -d "$TMPDIR/helix-XXXXXXXX")
-        case "$temporary" in "$HELIX_SCRATCH"/*) ;; *) exit 11 ;; esac
+        test -n "$TMPDIR"
+        /usr/bin/python3 -IS -c '
+import os, socket, tempfile
+with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as directory:
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(os.path.join(directory, "build.sock"))
+'
         printf ready > "$HELIX_SCRATCH/message"
     "#}),
         )
@@ -402,7 +509,7 @@ async fn bash_and_code_mode_share_the_assigned_scratch_folder() -> Result<()> {
         .call(
             "code",
             json!({"op":"code","script":r#"
-        return bash('cat "$TMPDIR/message"; printf done > "$HELIX_SCRATCH/message"')
+        return bash('test "$TMPDIR" != "$HELIX_SCRATCH"; cat "$HELIX_SCRATCH/message"; printf done > "$HELIX_SCRATCH/message"')
     "#}),
         )
         .await?;

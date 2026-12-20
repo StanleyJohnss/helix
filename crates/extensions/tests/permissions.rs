@@ -112,13 +112,11 @@ async fn linked_skill_resources_respect_the_selected_project_and_version() -> Re
             .unwrap()
             .contains("timezone")
     );
-    // A partially edited skill still belongs to its original project.
+    // A broken skill should identify the file and the reason in the catalog.
     fs::write(directory.join("SKILL.md"), "---\nname: check-report\n")?;
-    assert!(
-        !catalog(&f.root, &f.other)?
-            .to_string()
-            .contains("check-report")
-    );
+    let broken = catalog(&f.root, &f.project)?;
+    let issue = broken["issues"][0].as_str().unwrap();
+    assert!(issue.contains("check-report/SKILL.md") && issue.contains("header"));
     fs::write(
         directory.join("SKILL.md"),
         include_str!("fixtures/check-report/SKILL.md"),
@@ -235,5 +233,31 @@ async fn an_unmatched_server_reply_is_never_delivered() -> Result<()> {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("ID mismatch"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_silent_probe_does_not_exhaust_the_servers_startup_budget() -> Result<()> {
+    let f = Fixture::new("silent")?;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        f.run(json!({"op":"tools","server":"test"})),
+    )
+    .await??;
+    assert_eq!(result["source"]["protocol"], "2025-11-25");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_closed_probe_restarts_only_the_handshake_and_reports_the_call_error() -> Result<()> {
+    let f = Fixture::new("strict")?;
+    let error = f
+        .run(json!({"op":"call","server":"test","tool":"report",
+        "arguments":{"period":"week"}}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("-32602") && error.contains("Choose a calendar month"));
+    assert_eq!(fs::read_to_string(f.project.join("calls.txt"))?, "called\n");
     Ok(())
 }

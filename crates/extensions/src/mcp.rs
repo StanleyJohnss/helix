@@ -9,7 +9,11 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use jsonschema::Validator;
 use serde_json::{Value, json};
-use tokio::{io::BufReader, process::Child, time::timeout};
+use tokio::{
+    io::BufReader,
+    process::Child,
+    time::{Instant, timeout},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -17,7 +21,7 @@ use crate::{
     config::{Directory, Server, expand},
     digest,
     http::Http,
-    wire::Wire,
+    wire::{Wire, deadline},
 };
 
 // user_command starts a private process group. Dropping a request before the
@@ -32,6 +36,18 @@ impl ServerProcess {
                 libc::killpg(id as libc::pid_t, libc::SIGKILL);
             }
         }
+    }
+
+    async fn finish(mut self, graceful: bool) -> Result<()> {
+        if !graceful
+            || timeout(Duration::from_millis(500), self.0.wait())
+                .await
+                .is_err()
+        {
+            self.stop();
+            self.0.wait().await.context("Could not stop MCP server")?;
+        }
+        Ok(())
     }
 }
 
@@ -51,7 +67,10 @@ pub async fn run(
     if let Some(url) = &server.url {
         let http = Http::new(url, &server.headers).await?;
         let mut wire = Wire::http(http, server.timeout_secs, cancel);
-        let result = dispatch(&mut wire, server, request).await;
+        let result = match wire.discover().await {
+            Ok(identity) => dispatch(&mut wire, server, request, identity).await,
+            Err(error) => Err(error),
+        };
         wire.close().await;
         return result;
     }
@@ -80,29 +99,45 @@ pub async fn run(
             .open(path)?,
         None => tempfile::tempfile()?,
     };
-    let process = cmd
-        .stderr(diagnostics.try_clone()?)
-        .spawn()
-        .map_err(|e| anyhow!("MCP server unavailable: {e}"))?;
-    let mut process = ServerProcess(process);
-    let reader = BufReader::new(process.0.stdout.take().context("No MCP stdout")?);
-    let writer = process.0.stdin.take().context("No MCP stdin")?;
-    let mut wire = Wire::stdio(reader, writer, server.timeout_secs, cancel.clone());
-    let result = dispatch(&mut wire, server, request).await;
-    drop(wire); // Closing stdin asks a well-behaved stdio server to stop.
-    if result.is_err()
-        || cancel.is_cancelled()
-        || timeout(Duration::from_millis(500), process.0.wait())
-            .await
-            .is_err()
-    {
-        process.stop();
+    let deadline = deadline(server.timeout_secs);
+    let mut initialize_first = false;
+    let result = loop {
+        ensure!(!cancel.is_cancelled(), "MCP request cancelled");
+        let process = cmd
+            .stderr(diagnostics.try_clone()?)
+            .spawn()
+            .map_err(|e| anyhow!("MCP server unavailable: {e}"))?;
+        let mut process = ServerProcess(process);
+        let reader = BufReader::new(process.0.stdout.take().context("No MCP stdout")?);
+        let writer = process.0.stdin.take().context("No MCP stdin")?;
+        let mut wire = Wire::stdio(reader, writer, deadline, cancel.clone());
+        let handshake = if initialize_first {
+            wire.initialize().await
+        } else {
+            wire.discover().await
+        };
+        // A strict server may quit on any method before initialize. Start
+        // fresh once, before dispatching a tool, with the same time budget.
+        let result = match handshake {
+            Err(error)
+                if !initialize_first
+                    && error.is::<std::io::Error>()
+                    && deadline.is_none_or(|at| at > Instant::now()) =>
+            {
+                drop(wire);
+                process.finish(false).await?;
+                initialize_first = true;
+                continue;
+            }
+            Err(error) => Err(error),
+            Ok(identity) => dispatch(&mut wire, server, request, identity).await,
+        };
+        drop(wire);
         process
-            .0
-            .wait()
-            .await
-            .context("Could not stop MCP server")?;
-    }
+            .finish(result.is_ok() && !cancel.is_cancelled())
+            .await?;
+        break result;
+    };
     ensure!(!cancel.is_cancelled(), "MCP request cancelled");
     attach_diagnostics(result, &diagnostics)
 }
@@ -122,8 +157,12 @@ fn attach_diagnostics(result: Result<Value>, diagnostics: &File) -> Result<Value
     Ok(value)
 }
 
-async fn dispatch(wire: &mut Wire, server: &Server, request: Request) -> Result<Value> {
-    let identity = wire.discover().await?;
+async fn dispatch(
+    wire: &mut Wire,
+    server: &Server,
+    request: Request,
+    identity: Value,
+) -> Result<Value> {
     let configuration = server.version()?;
     let tools = list(wire).await?;
     let summary = |tool: &Value| -> Result<Value> {

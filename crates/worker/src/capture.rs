@@ -1,10 +1,15 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+use std::{
+    io,
+    os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    process::ExitStatus,
+};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStderr, ChildStdout},
+    sync::oneshot,
 };
 
 const HALF: usize = 4096;
@@ -61,11 +66,21 @@ impl Capture {
     }
 }
 
+fn queued_bytes(pipe: &impl AsRawFd) -> io::Result<u64> {
+    let mut bytes: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one integer to the valid pointer. We own the read end.
+    if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut bytes) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(bytes as u64)
+}
+
 pub(super) async fn collect(
-    mut stdout: ChildStdout,
-    mut stderr: ChildStderr,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
     mut file: File,
     image: bool,
+    mut stopped: oneshot::Receiver<()>,
 ) -> Result<Capture> {
     let mut result = Capture {
         image,
@@ -75,9 +90,20 @@ pub(super) async fn collect(
     };
     let mut out = vec![0u8; 32 * 1024];
     let mut err = vec![0u8; 8192];
+    let mut stdout = stdout.take(u64::MAX);
+    let mut stderr = stderr.take(u64::MAX);
+    let mut draining = false;
     let (mut out_done, mut err_done) = (false, false);
     while !out_done || !err_done {
         let (chunk, diagnostic) = tokio::select! {
+            _ = &mut stopped, if !draining => {
+                // A detached descendant can retain the pipe writers indefinitely.
+                // Once the job exits, drain exactly the bytes already in each pipe.
+                draining = true;
+                stdout.set_limit(queued_bytes(stdout.get_ref())?);
+                stderr.set_limit(queued_bytes(stderr.get_ref())?);
+                continue;
+            }
             n = stdout.read(&mut out), if !out_done => {
                 let n = n?;
                 out_done = n == 0;

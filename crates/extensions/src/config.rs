@@ -140,8 +140,7 @@ impl Directory {
                 match self.load(&name) {
                     Ok(Some((metadata, _))) => skills.push(metadata),
                     Ok(None) => (),
-                    // A broken header cannot prove which project may see its name.
-                    Err(_) => issues.push("Check skill files and permissions".to_owned()),
+                    Err(error) => issues.push(format!("skills/{name}/SKILL.md: {error:#}")),
                 }
             }
         }
@@ -231,7 +230,7 @@ impl Directory {
             },
         };
         let skill: Skill = serde_saphyr::from_str_with_options(header, options)
-            .map_err(|_| anyhow!("Invalid skill metadata"))?;
+            .map_err(|error| anyhow!("Invalid skill metadata: {error}"))?;
         ensure!(
             skill.name == name && (1..=1024).contains(&skill.description.trim().chars().count()),
             "Skill name or description does not match the directory"

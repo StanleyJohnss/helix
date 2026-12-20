@@ -89,7 +89,7 @@ fn run() -> Result<u8> {
 fn bash() -> Command {
     // The initial NUL-terminated script is consumed before interactive input,
     // keeping model-supplied text out of the process list.
-    let mut bash = Command::new("/bin/bash");
+    let mut bash = Command::new("bash");
     bash.args([
         "-e",
         "-o",

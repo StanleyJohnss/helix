@@ -106,23 +106,27 @@ impl Http {
             .await
             .map_err(reqwest::Error::without_url)?;
         let status = response.status();
-        let discovery = method == Some("server/discover");
-        if discovery && matches!(status.as_u16(), 400 | 404 | 405) {
-            // Some legacy endpoints require initialize before accepting any method.
-            // Modern protocol errors must not trigger a downgrade.
-            let fault = response
-                .json::<Value>()
-                .await
-                .ok()
-                .and_then(|v| v["error"]["code"].as_i64())
-                .filter(|code| (-32099..=-32020).contains(code))
-                .unwrap_or(-32601);
+        if method == Some("server/discover")
+            && (status.is_client_error() || status.is_server_error())
+        {
+            // Some endpoints reject every method before initialize, even with
+            // a non-JSON error. Only this side-effect-free probe can fall back.
             self.incoming = Some(Incoming::Json(
-                json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":fault}}),
+                json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":status.to_string()}}),
             ));
             return Ok(());
         }
-        ensure!(status.is_success(), "MCP HTTP request failed ({status})");
+        if !status.is_success() {
+            if let Ok(body) = response.json::<Value>().await
+                && let Some(error) = body.get("error")
+            {
+                bail!(
+                    "MCP HTTP request failed ({status}): {}",
+                    crate::wire::fault(error)
+                );
+            }
+            bail!("MCP HTTP request failed ({status})");
+        }
         if !is_request {
             return Ok(());
         }

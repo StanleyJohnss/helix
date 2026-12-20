@@ -66,7 +66,7 @@ pub async fn execute(
     args: Value,
     cancel: CancellationToken,
 ) -> Result<Value> {
-    request(root, cwd, args, cancel, None).await
+    request(root, cwd, args, cancel, None, None).await
 }
 
 /// Save stderr from a local server in the caller's output spool. Only a stdio
@@ -78,7 +78,19 @@ pub async fn execute_with_stderr(
     cancel: CancellationToken,
     stderr: &Path,
 ) -> Result<Value> {
-    request(root, cwd, args, cancel, Some(stderr)).await
+    request(root, cwd, args, cancel, Some(stderr), None).await
+}
+
+/// Charge a process slot only after resolving the requested transport.
+pub async fn execute_with_slots(
+    root: &Path,
+    cwd: &Path,
+    args: Value,
+    cancel: CancellationToken,
+    stderr: &Path,
+    slots: &tokio::sync::Semaphore,
+) -> Result<Value> {
+    request(root, cwd, args, cancel, Some(stderr), Some(slots)).await
 }
 
 async fn request(
@@ -87,6 +99,7 @@ async fn request(
     args: Value,
     cancel: CancellationToken,
     stderr: Option<&Path>,
+    slots: Option<&tokio::sync::Semaphore>,
 ) -> Result<Value> {
     ensure!(!cancel.is_cancelled(), "Extension request cancelled");
     let request: Request = serde_json::from_value(args).map_err(|_| {
@@ -121,6 +134,14 @@ async fn request(
     match prepared {
         Prepared::Local(value) => Ok(value),
         Prepared::Mcp(directory, server, request) => {
+            let _slot = match slots {
+                Some(slots) if server.command.is_some() => Some(tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => anyhow::bail!("Extension request cancelled"),
+                    slot = slots.acquire() => slot?,
+                }),
+                _ => None,
+            };
             mcp::run(&directory, &server, request, cancel, stderr).await
         }
     }

@@ -117,8 +117,8 @@ async fn login_environment(shell: &OsStr, home: &Path) -> Option<Environment> {
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
-    // SAFETY: only mark descriptors close-on-exec in the child.
-    unsafe { shell.pre_exec(seal_fds) };
+    // SAFETY: both hooks only perform async-signal-safe operations in the child.
+    unsafe { shell.pre_exec(seal_fds).pre_exec(tool_umask) };
     let output = tokio::time::timeout(Duration::from_secs(10), shell.output())
         .await
         .ok()?
@@ -132,7 +132,12 @@ async fn login_environment(shell: &OsStr, home: &Path) -> Option<Environment> {
             continue;
         };
         let name = OsStr::from_bytes(&row[..separator]);
-        if name.is_empty() || matches!(name.to_str(), Some("SHLVL" | "_" | "PWD" | "OLDPWD")) {
+        if name.is_empty()
+            || matches!(
+                name.to_str(),
+                Some("SHLVL" | "_" | "PWD" | "OLDPWD" | "HELIX_UPDATE_PENDING")
+            )
+        {
             continue;
         }
         values.insert(
@@ -157,35 +162,38 @@ async fn environment() -> &'static Environment {
                 let shell = env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
                 values = login_environment(&shell, home).await.unwrap_or_default();
             }
-            // Preserve explicit service exports, including proxy settings. Keep all
-            // PATH entries, with the login shell's ordering and bundled rg last.
+            // Login exports override launchd defaults. Keep inherited PATH entries
+            // after the login shell's own search paths, with bundled rg last.
             let mut paths = Vec::new();
             let mut append = |path: PathBuf| {
                 if !paths.contains(&path) {
                     paths.push(path);
                 }
             };
+            let mut developer_bins = home.map(|home| home.join(".cargo/bin")).into_iter().chain(
+                [
+                    "/opt/homebrew/bin",
+                    "/opt/homebrew/sbin",
+                    "/usr/local/bin",
+                    "/usr/local/sbin",
+                ]
+                .map(PathBuf::from),
+            );
             for search in [values.remove(OsStr::new("PATH")), env::var_os("PATH")]
                 .into_iter()
                 .flatten()
             {
                 for path in env::split_paths(&search) {
+                    // Preserve custom prefixes while preferring developer tools
+                    // over macOS stubs and the legacy system Bash.
+                    if path == Path::new("/usr/bin") || path == Path::new("/bin") {
+                        developer_bins.by_ref().for_each(&mut append);
+                    }
                     append(path);
                 }
             }
-            if let Some(home) = home {
-                append(home.join(".cargo/bin"));
-            }
-            for path in [
-                "/opt/homebrew/bin",
-                "/opt/homebrew/sbin",
-                "/usr/local/bin",
-                "/usr/local/sbin",
-                "/usr/bin",
-                "/bin",
-                "/usr/sbin",
-                "/sbin",
-            ] {
+            developer_bins.for_each(&mut append);
+            for path in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
                 append(path.into());
             }
             if let Some(bin) = host.as_deref().and_then(Path::parent)
@@ -193,10 +201,15 @@ async fn environment() -> &'static Environment {
             {
                 append(bin.to_owned());
             }
-            values.retain(|key, _| env::var_os(key).is_none());
             if let Ok(path) = env::join_paths(paths) {
                 values.insert("PATH".into(), path);
             }
+            let temporary = values
+                .remove(OsStr::new("TMPDIR"))
+                .or_else(|| env::var_os("TMPDIR"))
+                .filter(|path| !path.is_empty())
+                .unwrap_or_else(|| "/tmp".into());
+            values.insert("TMPDIR".into(), temporary);
             values
         })
         .await
@@ -223,7 +236,16 @@ pub async fn user_command(cwd: &Path, executable: &Path) -> Result<Command> {
     );
     let mut command = local_command(cwd, executable);
     command.envs(environment().await);
+    // SAFETY: umask only changes the freshly forked child.
+    unsafe { command.pre_exec(tool_umask) };
     Ok(command)
+}
+
+fn tool_umask() -> io::Result<()> {
+    // SAFETY: umask is async-signal-safe. Keep the service's private 077
+    // default in the parent and use the standard macOS mask for tools.
+    unsafe { libc::umask(0o022) };
+    Ok(())
 }
 
 /// Built-in file operations do not need to run a login shell.

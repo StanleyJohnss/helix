@@ -94,7 +94,7 @@ async fn round_trip(legacy: bool) -> Result<()> {
                 "server/discover" if legacy => {
                     reader
                         .get_mut()
-                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .await?;
                     continue;
                 }
