@@ -10,11 +10,23 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
     private let city = NSTextField(string: "Harbor")
     private let protected = NSSecureTextField(string: "fixture-hidden-value")
     private let second = NSTextField(string: "Second window")
+    private let keyboard = NSTextField(string: "Replace me")
     private let scratch = URL(fileURLWithPath: CommandLine.arguments[1])
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let bar = NSMenu()
+        let items = NSMenu(title: "Edit")
+        items.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        bar.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = items
+        NSApp.mainMenu = bar
         main = makeWindow([name, city, protected])
-        other = makeWindow([second])
+        other = makeWindow([second, keyboard])
+        // Plenty of real accessibility entries to exercise large-window capture.
+        for i in 0..<340 {
+            let label = NSTextField(labelWithString: "Row \(i)")
+            label.frame = NSRect(x: 18 + i % 200, y: 4 + i / 200, width: 1, height: 1)
+            other.contentView?.addSubview(label)
+        }
         main.makeKeyAndOrderFront(nil)
         main.makeFirstResponder(name)
         NSApp.activate(ignoringOtherApps: true)
@@ -46,7 +58,8 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
     private func verify() {
         if FileManager.default.fileExists(atPath: scratch.appendingPathComponent("done").path) {
             exit(name.stringValue == "Ada" && city.stringValue == "Harbor" &&
-                 protected.stringValue == "fixture-hidden-value" && second.stringValue == "Second window" ? 0 : 1)
+                 protected.stringValue == "fixture-hidden-value" && second.stringValue == "Second window" &&
+                 keyboard.stringValue == "Résumé · 日本語" ? 0 : 1)
         } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.verify() } }
     }
 

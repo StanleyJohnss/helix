@@ -1,0 +1,290 @@
+//! Request-scoped MCP Streamable HTTP. The session ID is used only by legacy
+//! servers and never appears in catalog metadata or the agent's result.
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use reqwest::{
+    Client, Response, Url,
+    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+};
+use serde_json::{Value, json};
+
+use crate::{config::expand, wire::MODERN};
+
+#[cfg(target_os = "macos")]
+mod macos;
+
+pub struct Http {
+    client: Client,
+    endpoint: Url,
+    session: Option<HeaderValue>,
+    incoming: Option<Incoming>,
+}
+
+enum Incoming {
+    Json(Value),
+    Stream(Response, Events),
+}
+
+impl Http {
+    pub async fn new(raw_url: &str, headers: &BTreeMap<String, String>) -> Result<Self> {
+        let endpoint = Url::parse(&expand(raw_url).await?).context("Invalid MCP URL")?;
+        ensure!(
+            matches!(endpoint.scheme(), "http" | "https"),
+            "Use an HTTP or HTTPS MCP URL"
+        );
+        let mut defaults = HeaderMap::new();
+        for (key, value) in headers {
+            let mut item = HeaderValue::from_str(&expand(value).await?)?;
+            item.set_sensitive(true);
+            defaults.insert(HeaderName::from_bytes(key.as_bytes())?, item);
+        }
+        let builder = Client::builder();
+        #[cfg(target_os = "macos")]
+        let builder = macos::route(builder, &endpoint);
+        let client = builder
+            .default_headers(defaults)
+            .retry(reqwest::retry::never())
+            .build()?;
+        Ok(Self {
+            client,
+            endpoint,
+            session: None,
+            incoming: None,
+        })
+    }
+
+    pub async fn send(
+        &mut self,
+        message: &Value,
+        version: Option<&str>,
+        schema: Option<&Value>,
+    ) -> Result<()> {
+        let method = message["method"].as_str();
+        let is_request = method.is_some() && message.get("id").is_some();
+        if is_request {
+            self.incoming = None;
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        if let Some(version) = version {
+            headers.insert("mcp-protocol-version", HeaderValue::from_str(version)?);
+        }
+        if let Some(session) = &self.session {
+            headers.insert("mcp-session-id", session.clone());
+        }
+        if version == Some(MODERN) {
+            headers.insert(
+                "mcp-method",
+                HeaderValue::from_str(method.context("Expected MCP method")?)?,
+            );
+            if let Some(schema) = schema {
+                let params = &message["params"];
+                headers.insert(
+                    "mcp-name",
+                    encoded(params["name"].as_str().context("Missing MCP name")?)?,
+                );
+                parameters(
+                    schema,
+                    &params["arguments"],
+                    &mut HashSet::new(),
+                    &mut headers,
+                )?;
+            }
+        }
+
+        let response = self
+            .client
+            .post(self.endpoint.clone())
+            .headers(headers)
+            .json(message)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let status = response.status();
+        let discovery = method == Some("server/discover");
+        if discovery && matches!(status.as_u16(), 400 | 404 | 405) {
+            // Some legacy endpoints require initialize before accepting any method.
+            // Modern protocol errors must not trigger a downgrade.
+            let fault = response
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v["error"]["code"].as_i64())
+                .filter(|code| (-32099..=-32020).contains(code))
+                .unwrap_or(-32601);
+            self.incoming = Some(Incoming::Json(
+                json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":fault}}),
+            ));
+            return Ok(());
+        }
+        ensure!(status.is_success(), "MCP HTTP request failed ({status})");
+        if !is_request {
+            return Ok(());
+        }
+        if method == Some("initialize") {
+            self.session = response.headers().get("mcp-session-id").cloned();
+            if let Some(id) = &mut self.session {
+                id.set_sensitive(true);
+            }
+        }
+        let streaming = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"));
+        self.incoming = Some(if streaming {
+            Incoming::Stream(response, Events::default())
+        } else {
+            Incoming::Json(response.json().await.map_err(reqwest::Error::without_url)?)
+        });
+        Ok(())
+    }
+
+    pub async fn receive(&mut self) -> Result<Value> {
+        match self.incoming.take().context("Missing MCP HTTP response")? {
+            Incoming::Json(message) => Ok(message),
+            Incoming::Stream(mut response, mut events) => loop {
+                if let Some(event) = events.ready.pop_front() {
+                    self.incoming = Some(Incoming::Stream(response, events));
+                    return serde_json::from_slice(&event)
+                        .map_err(|_| anyhow!("Invalid MCP event data"));
+                }
+                let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(reqwest::Error::without_url)?
+                else {
+                    bail!("MCP event stream ended before the response");
+                };
+                events.push(&chunk);
+            },
+        }
+    }
+
+    pub async fn close(&mut self, version: Option<&str>) {
+        self.incoming = None;
+        if let (Some(id), Some(version)) = (self.session.take(), version) {
+            let _ = self
+                .client
+                .delete(self.endpoint.clone())
+                .header("mcp-session-id", id)
+                .header("mcp-protocol-version", version)
+                .send()
+                .await;
+        }
+    }
+}
+
+// Parse an SSE event as soon as its empty line arrives. Chunks may split CRLF,
+// a Unicode character or an entire field. Ignore keep-alives and empty events.
+#[derive(Default)]
+struct Events {
+    ready: VecDeque<Vec<u8>>,
+    data: Vec<u8>,
+    line: Vec<u8>,
+    after_cr: bool,
+}
+
+impl Events {
+    fn push(&mut self, chunk: &[u8]) {
+        for &byte in chunk {
+            let skip = self.after_cr && byte == b'\n';
+            self.after_cr = byte == b'\r';
+            if skip {
+                continue;
+            }
+            if !matches!(byte, b'\n' | b'\r') {
+                self.line.push(byte);
+                continue;
+            }
+            if self.line.is_empty() && !self.data.is_empty() {
+                self.ready.push_back(std::mem::take(&mut self.data));
+            } else if let Some(value) = self.line.strip_prefix(b"data:") {
+                if !self.data.is_empty() {
+                    self.data.push(b'\n');
+                }
+                self.data
+                    .extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
+            }
+            self.line.clear();
+        }
+    }
+}
+
+fn encoded(value: &str) -> Result<HeaderValue> {
+    let needs_encoding = !value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        || value.trim() != value
+        || (value.starts_with("=?base64?") && value.ends_with("?="));
+    let mut header = if needs_encoding {
+        HeaderValue::from_str(&format!("=?base64?{}?=", STANDARD.encode(value)))?
+    } else {
+        HeaderValue::from_str(value)?
+    };
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+// Only properties along static object paths can be mirrored. An invalid tool
+// definition is excluded individually, leaving the rest of the server usable.
+pub fn valid_headers(schema: &Value) -> bool {
+    parameters(
+        schema,
+        &Value::Null,
+        &mut HashSet::new(),
+        &mut HeaderMap::new(),
+    )
+    .is_ok()
+}
+
+fn parameters(
+    schema: &Value,
+    args: &Value,
+    seen: &mut HashSet<HeaderName>,
+    headers: &mut HeaderMap,
+) -> Result<()> {
+    let Some(properties) = schema["properties"].as_object() else {
+        return Ok(());
+    };
+    for (name, property) in properties {
+        let value = &args[name];
+        if let Some(label) = property.get("x-mcp-header") {
+            let label = label
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("Invalid MCP parameter header")?;
+            let key = HeaderName::from_bytes(format!("mcp-param-{label}").as_bytes())?;
+            ensure!(seen.insert(key.clone()), "Duplicate MCP parameter header");
+            ensure!(
+                matches!(
+                    property["type"].as_str(),
+                    Some("integer" | "string" | "boolean")
+                ),
+                "Invalid MCP header type"
+            );
+            if !value.is_null() {
+                let text = match value {
+                    Value::String(s) => s.clone(),
+                    Value::Bool(b) => b.to_string(),
+                    Value::Number(n) => {
+                        let number = n.as_f64().context("Invalid MCP header value")?;
+                        ensure!(
+                            number.fract() == 0. && number.abs() <= 9_007_199_254_740_991.,
+                            "MCP header requires a safe integer"
+                        );
+                        (number as i64).to_string()
+                    }
+                    _ => bail!("Invalid MCP header value"),
+                };
+                headers.insert(key, encoded(&text)?);
+            }
+        }
+        parameters(property, value, seen, headers)?;
+    }
+    Ok(())
+}

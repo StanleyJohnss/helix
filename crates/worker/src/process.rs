@@ -49,7 +49,7 @@ impl Group {
             .lock()
             .map_err(|_| anyhow::anyhow!("Worker unavailable"))?;
         ensure!(!running.contains_key(id), "Duplicate running job ID");
-        let mut child = cmd.spawn().context("Could not start sandboxed helper")?;
+        let mut child = cmd.spawn().context("Could not start the worker")?;
         let pid = child.id().context("Missing job process")? as libc::pid_t;
         let stdin = child.stdin.take().context("Missing stdin")?;
         let (tx, rx) = mpsc::channel(8);
@@ -114,42 +114,6 @@ impl Group {
     pub async fn finish(&mut self) -> Result<ExitStatus> {
         self.stop();
         Ok(self.child.wait().await?)
-    }
-
-    // Darwin's resource limits apply to individual processes or the whole
-    // user. Supplement them with a bounded sample of this process group.
-    pub fn over_budget(&self) -> Option<&'static str> {
-        let mut pids = [0 as libc::pid_t; 49];
-        // SAFETY: all output buffers match the sizes passed to libproc.
-        unsafe {
-            let count = libc::proc_listpgrppids(
-                self.pid,
-                pids.as_mut_ptr().cast(),
-                size_of_val(&pids) as i32,
-            );
-            if count <= 0 {
-                return None;
-            }
-            if count as usize >= size_of_val(&pids) {
-                return Some("process_limit");
-            }
-            let mut total = 0u64;
-            for pid in pids.iter().take(count as usize / size_of::<libc::pid_t>()) {
-                let mut info = MaybeUninit::<libc::proc_taskinfo>::uninit();
-                let size = size_of::<libc::proc_taskinfo>() as i32;
-                if libc::proc_pidinfo(
-                    *pid,
-                    libc::PROC_PIDTASKINFO,
-                    0,
-                    info.as_mut_ptr().cast(),
-                    size,
-                ) == size
-                {
-                    total = total.saturating_add(info.assume_init().pti_resident_size);
-                }
-            }
-            (total > 768 * 1024 * 1024).then_some("memory_limit")
-        }
     }
 }
 

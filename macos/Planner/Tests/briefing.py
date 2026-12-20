@@ -16,7 +16,6 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 import load as fixture
 
-TOPIC = "Public transit updates"
 VIEWS = {
     "chart": dict(version=1, series=0, start=1, end=1, index=1),
     "diagram": dict(version=1, node=1),
@@ -90,11 +89,10 @@ def seed_missed(database, task_id):
     return int(latest.timestamp())
 
 
-def verify_mail_and_search(database):
+def verify_mail(database):
     # Inspect only our stopped fixture. Assert the actual calls, independent of the answer text.
     with closing(sqlite3.connect(database)) as db:
         assert db.execute("SELECT COUNT(*) FROM effects").fetchone() == (0,)
-        assert db.execute("SELECT topic,status FROM research").fetchall() == [(TOPIC, "done")]
         blocks = db.execute("SELECT items FROM memory_blocks WHERE kind='exchange'")
         items = [item for row in blocks for item in json.loads(row[0])]
         messages = [item for item in items if item.get("name") == "gmail"]
@@ -110,7 +108,7 @@ def run(home):
         tomorrow = dt.datetime.now(dt.timezone.utc).date() + dt.timedelta(days=1)
         task = dict(title="Briefing", prompt="Morning briefing", date=tomorrow.isoformat(),
                     time="09:00", zone="UTC", repeat="daily", wake=True, mode="local",
-                    grants=["workspace", "gmail", "search"], gmail="test@example.invalid", topic=TOPIC)
+                    gmail="test@example.invalid")
         _, created, paused = interface(home, dict(cmd="project.create", args=dict(name="Research")),
                                        dict(cmd="schedule.create", args=task), dict(cmd="schedule.pause"))
         assert paused["status"] == "paused"
@@ -126,12 +124,12 @@ def run(home):
         fixture.wait_for(lambda: ready(home), "The morning briefing did not reach Ask with four artifacts")
         snapshot = fixture.call(home, "snapshot")
         question = snapshot["questions"][0]
-        assert question["status"] == "open" and not question["approval"]
+        assert question["status"] == "open"
         events = snapshot["events"]
         assert any(e["data"].get("citations") for e in events if e["kind"] == "commentary")
         queries = [e["data"]["action"]["query"] for e in events
                    if e["kind"] == "activity" and e["data"].get("tool") == "web_search"]
-        assert queries == [TOPIC], "Only the designated public topic belongs in the search"
+        assert queries == ["Recent news from primary sources"], "The scheduled run lost the agent’s search query"
         output = next(e for e in events if e["kind"] == "result" and e["data"]["tool"] == "workspace")
         assert output["data"]["exit_code"] == 0
         source = dict(run=output["run"], source_id=output["data"]["source_id"])
@@ -161,10 +159,12 @@ def run(home):
         history, cancelled = interface(home, dict(cmd="schedule.history"), dict(cmd="schedule.cancel"))
         assert len(history) == 1 and history[0]["run_id"] == run["run_id"]
         assert "17 and 11" in history[0]["result"] and "Last 7 days" in history[0]["result"]
+        usage = fixture.call(home, "snapshot", thread=restored["thread"])["runs"][0]["usage"]
+        assert history[0]["usage"] == {key: usage[key] for key in ("input", "output", "cached", "missing")}
         assert cancelled["status"] == "cancelled"
         fixture.wait_for(lambda: fixture.call(home, "snapshot")["wake"]["status"] == "clear",
                          "Cancellation left a simulated wake")
-    verify_mail_and_search(database)
+    verify_mail(database)
     print(f"Three deadlines, one run, {run['late_by']}s late. Ask, four views, source and result restored. "
           "One fixture mail search, no sends. Simulated wake cleared.")
 

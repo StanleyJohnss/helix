@@ -21,12 +21,16 @@ import SwiftUI
                 }
                 switch inspector {
                 case .usage: Text("Usage and activity").font(.headline)
-                case .step: Text("Activity details").font(.headline)
-                case .activityList, .activity: Text(selected?.kind.singular ?? "Activity").font(.headline)
+                case .activityList, .activity:
+                    Text(selected?.kind.singular ?? "Activity")
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
                 }
                 Spacer()
+                if inspector.isActivity && !session.activityPinned {
+                    HelixIconButton("pin", "Pin activity beside chat", size: 25) { session.activityPinned = true }
+                }
                 HelixIconButton("xmark", inspector.isActivity ? "Hide activity" : "Close Details") {
-                    if inspector.isActivity { session.activityPanel = nil }
+                    if inspector.isActivity { session.closeActivity() }
                     else { session.inspector = nil }
                 }
             }
@@ -38,11 +42,7 @@ import SwiftUI
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 15) {
-                        if case let .step(event) = inspector {
-                            HelixStep(session: session, event: event).id(event.number("id"))
-                        } else {
-                            usage
-                        }
+                        usage
                     }
                     .padding(18)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -88,12 +88,12 @@ import SwiftUI
                 HelixAgentTranscript(session: session, item: item)
                 if !compact, let run = session.runs.first(where: { $0.recordID == item.run && !$0.string("parent").isEmpty }) {
                     Divider()
-                    agentFiles(run).frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                    workingFolder(run).frame(maxWidth: .infinity, alignment: .leading).padding(14)
                 }
             case .command:
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        HelixStep(session: session, event: item.event, compact: true)
+                        HelixStep(session: session, event: item.event)
                     }
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -102,16 +102,17 @@ import SwiftUI
         }
     }
 
-    private func agentFiles(_ run: HelixObject) -> some View {
-        Button("Show Agent Files") {
-            guard session.runs.contains(where: { $0.recordID == run.recordID }),
-                  let folder = HelixLocalFolder.agent(run) else {
-                session.failure = "This agent’s folder is unavailable."
+    // A chat may have changed projects since this run completed.
+    private func workingFolder(_ run: HelixObject) -> some View {
+        Button("Show Working Folder") {
+            guard let current = session.runs.first(where: { $0.recordID == run.recordID }),
+                  let folder = HelixLocalFolder.existing(current.string("cwd")) else {
+                session.failure = "This working folder is unavailable."
                 return
             }
             NSWorkspace.shared.activateFileViewerSelecting([folder])
         }
-        .help("Reveal this agent’s isolated working folder in Finder")
+        .help(run.string("cwd"))
     }
 
     @ViewBuilder private var usage: some View {
@@ -164,13 +165,6 @@ import SwiftUI
                 Text(HelixFormat.date(run.number("started"))).font(.callout)
                 Text(run.string("mode") == "persistent" ? "Persistent" : "Local continuation")
                 if let account = run["gmail"] as? String { Text(account).textSelection(.enabled) }
-                if !run.strings("grants").isEmpty {
-                    Text("Access · " + run.strings("grants").joined(separator: ", "))
-                        .foregroundStyle(.secondary)
-                }
-                if !run.string("parent").isEmpty {
-                    agentFiles(run)
-                }
                 let counters = run.object("usage")
                 if let last = counters["last_input"] as? NSNumber {
                     Text("Last request · \(last.int64Value.formatted()) input tokens").font(.callout)
@@ -187,8 +181,8 @@ import SwiftUI
 @MainActor struct HelixStep: View {
     @ObservedObject var session: HelixSession
     let event: HelixObject
-    var compact = false
     var readOnly = false
+    var attachmentsOnly = false
     @State private var source: HelixObject = [:]
     @State private var loading = false
     @State private var input = ""
@@ -206,36 +200,45 @@ import SwiftUI
     }
 
     var body: some View {
-        if !compact {
-            Label(event.string("text"), systemImage: HelixFormat.icon(event))
-                .font(.headline).textSelection(.enabled)
-            Text(HelixFormat.date(event.number("at"))).foregroundStyle(.secondary)
-        }
-        if let duration = data["duration_ms"] as? NSNumber {
-            LabeledContent("Duration", value: "\(duration.intValue) ms")
-        }
-        if let code = data["exit_code"] as? NSNumber {
-            LabeledContent("Exit code", value: code.stringValue)
+        if !attachmentsOnly { content }
+        if !readOnly, let liveJob { process(interactive: liveJob.flag("interactive")) }
+        if !data.string("source_id").isEmpty { archive }
+    }
+
+    @ViewBuilder private var content: some View {
+        if data["exit_code"] != nil || data["duration_ms"] != nil {
+            HStack {
+                if let duration = data["duration_ms"] as? NSNumber, duration.intValue > 0 {
+                    Text(duration.intValue < 1000 ? "\(duration.intValue) ms" : HelixFormat.elapsed(duration.int64Value / 1000))
+                }
+                if let code = data["exit_code"] as? NSNumber { Text("Exit " + code.stringValue) }
+            }
+            .font(.callout.monospacedDigit()).foregroundStyle(Color.helixOutput)
         }
         if let url = HelixFormat.webURL(data.string("url")) {
             Link(data.string("title", url.absoluteString), destination: url)
                 .textSelection(.enabled).help(url.absoluteString)
         }
         if let command = fullCommand ?? data["command"] as? String, !command.isEmpty {
-            if compact && fullCommand == nil && !data.string("command_source").isEmpty {
+            if fullCommand == nil && !data.string("command_source").isEmpty {
                 commandPreview(command)
             } else {
-                HelixCodeBlock(language: "Command", source: command)
+                HelixOutputBlock(label: "Command", text: command)
             }
-        } else if compact {
-            Text(verbatim: event.string("text")).textSelection(.enabled)
+        } else if data.string("output").isEmpty && data.string("error").isEmpty {
+            if !data.string("op").isEmpty {
+                Text(verbatim: data.string("op")).font(.body.monospaced()).textSelection(.enabled)
+            } else if data.string("tool") == "help" {
+                Text("This older entry has no saved documentation.").foregroundStyle(.secondary)
+            } else {
+                Text(verbatim: event.string("text")).textSelection(.enabled)
+            }
         }
-        if let output = data["output"] as? String, !output.isEmpty {
-            HelixCodeBlock(language: compact ? "Output preview" : "Output", source: output)
+        if let output = data["output"] as? String, !output.isEmpty, output != data.string("error") {
+            HelixOutputBlock(label: data.string("tool") == "help" ? "Documentation" : "Output preview",
+                             text: output, documentation: data.string("tool") == "help")
         }
         if let error = data["error"] as? String { Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled) }
-        if !readOnly, let liveJob { process(interactive: liveJob.flag("interactive")) }
-        if !data.string("source_id").isEmpty { archive }
     }
 
     // A truncated shell command must never be offered as a copyable command.
@@ -259,10 +262,9 @@ import SwiftUI
     @ViewBuilder private var archive: some View {
         let id = data.string("source_id")
         Divider()
-        Text("Saved source").font(.headline)
-        Text(id).textSelection(.enabled).font(.caption.monospaced())
+        Text("Saved output").font(.headline).help(id)
         if let text = source["text"] as? String {
-            HelixCodeBlock(language: "Lines \(source.number("start"))–\(source.number("end"))", source: text)
+            HelixOutputBlock(label: "Lines \(source.number("start"))–\(source.number("end"))", text: text)
         } else if let bytes = source["image_base64"] as? String, let data = Data(base64Encoded: bytes),
                   let image = NSImage(data: data) {
             Image(nsImage: image).resizable().scaledToFit().accessibilityLabel("Saved image")
@@ -279,7 +281,7 @@ import SwiftUI
                     } catch { session.failure = error.localizedDescription }
                 }
             }
-            .disabled(loading)
+            .disabled(loading || !session.connected)
         }
         if source.number("start") > 1 {
             Button("Back to Start") { source = [:] }
@@ -319,37 +321,132 @@ import SwiftUI
 
 
 @MainActor enum HelixLocalFolder {
-    static func agent(_ run: HelixObject) -> URL? {
-        guard !run.string("parent").isEmpty else { return nil }
-        return folder(id: run.recordID, chat: false)
+    static func existing(_ path: String) -> URL? {
+        var directory: ObjCBool = false
+        guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path, isDirectory: &directory),
+              directory.boolValue else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
     }
 
     static func chat(_ thread: HelixObject) -> URL? {
-        folder(id: thread.recordID, chat: true)
+        if let id = thread["task_folder"] as? String { return task(id) }
+        return workspace("chats", thread.recordID)
     }
 
-    /// Neither a model-provided path nor a symlink inside the private data
-    /// directory can choose the Finder target. Never create a workspace here.
-    private static func folder(id: String, chat: Bool) -> URL? {
+    static func task(_ id: String) -> URL? {
+        workspace("schedules", id)
+    }
+
+    private static func workspace(_ category: String, _ id: String) -> URL? {
         guard let uuid = UUID(uuidString: id), uuid.uuidString.lowercased() == id else { return nil }
-        var location = Transport.root
-        let flags = O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC
-        var fd = open(location.path, flags)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        func owned() -> Bool {
-            var info = stat()
-            return fstat(fd, &info) == 0 && info.st_uid == geteuid() && info.st_mode & S_IFMT == S_IFDIR
+        return existing(Transport.root.appending(path: "\(category)/\(id)/workspace").path)
+    }
+}
+
+/// Share the same bounded disclosure in the chat and in a child transcript.
+/// A selecting drag inside a detail must never toggle the enclosing row.
+@MainActor struct HelixToolRow: View {
+    @ObservedObject var session: HelixSession
+    let event: HelixObject
+    let title: String
+    let expanded: Bool
+    var readOnly = false
+    let toggle: () -> Void
+
+    var body: some View {
+        let data = event.object("data")
+        let status = data.string("status")
+        VStack(alignment: .leading, spacing: 9) {
+            HelixLogButton(icon: HelixFormat.icon(event), title: title, open: expanded,
+                           failed: status == "failed", toggle: toggle)
+            if expanded {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text(HelixFormat.date(event.number("at")))
+                        Spacer(minLength: 0)
+                        if !status.isEmpty { Text(status.capitalized) }
+                    }
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(Color.helixOutput)
+                    HelixStep(session: session, event: event, readOnly: readOnly)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.helixPanelLine))
+            }
         }
-        guard owned() else { return nil }
-        for component in chat ? ["chats", id, "workspace"] : ["children", id] {
-            let child = openat(fd, component, flags)
-            guard child >= 0 else { return nil }
-            close(fd)
-            fd = child
-            guard owned() else { return nil }
-            location.appendPathComponent(component, isDirectory: true)
+    }
+}
+
+/// Preserve literal tool output when displaying and copying text.
+private struct HelixOutputBlock: View {
+    @Environment(\.helixType) private var type
+    let label: String
+    let text: String
+    var documentation = false
+    @State private var raw = false
+    @State private var copied = false
+
+    var body: some View {
+        let fields = documentation ? (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? HelixObject : nil
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text(label)
+                Spacer()
+                if fields != nil {
+                    Button(raw ? "Overview" : "JSON") { raw.toggle() }.buttonStyle(.plain)
+                }
+                HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : "Copy output", size: 22) {
+                    HelixFormat.copy(text)
+                    copied = true
+                }
+                .task(id: copied) {
+                    if copied {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copied = false
+                    }
+                }
+            }
+            .font(.system(size: 12, design: .monospaced))
+            .foregroundStyle(Color.helixOutput)
+            ViewThatFits(in: .vertical) {
+                content(fields).fixedSize(horizontal: false, vertical: true)
+                ScrollView { content(fields).padding(.trailing, 10) }
+                    .scrollBounceBehavior(.basedOnSize)
+            }
+            .frame(maxHeight: 218, alignment: .top)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        return location
+    }
+
+    @ViewBuilder private func content(_ fields: HelixObject?) -> some View {
+        if let fields, !raw {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(fields.keys.sorted(), id: \.self) { key in
+                    if let value = fields[key] {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: key).font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Color.helixConversation)
+                            Text(verbatim: description(value)).font(type.regular(13))
+                                .foregroundStyle(Color.helixOutput)
+                        }
+                    }
+                }
+            }
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Text(verbatim: text).font(.system(size: type.monoSize, design: .monospaced))
+                .lineSpacing(3).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func description(_ value: Any) -> String {
+        guard let object = value as? HelixObject else { return HelixFormat.json(value) }
+        return object.keys.sorted().filter { $0 != "op" }.compactMap { key in
+            object[key].map { key + " · " + HelixFormat.json($0) }
+        }.joined(separator: "\n")
     }
 }

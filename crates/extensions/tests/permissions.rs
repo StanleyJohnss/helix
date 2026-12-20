@@ -5,9 +5,8 @@ use std::{
 };
 
 use anyhow::Result;
-use helix_extensions::{catalog, execute};
+use helix_extensions::{catalog, execute, execute_with_stderr};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -49,17 +48,13 @@ impl Fixture {
         let program = include_bytes!("fixtures/report-mcp");
         fs::write(&executable, program)?;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
-        let control = root.join("session-data");
-        fs::write(&control, "synthetic\n")?;
         let configuration = json!({
             "mcpServers": {
                 "test": {
                     "command":executable,
-                    "sha256":format!("{:x}",Sha256::digest(program)),
                     "description":"Check the report period",
-                    "args":[mode,control],
-                    "projects":[project],
-                    "tools":["report"]
+                    "args":[mode],
+                    "projects":[project]
                 }
             }
         });
@@ -86,7 +81,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn skill_references_cannot_escape_a_versioned_project_grant() -> Result<()> {
+async fn linked_skill_resources_respect_the_selected_project_and_version() -> Result<()> {
     let f = Fixture::new("normal")?;
     let listing = catalog(&f.root, &f.project)?;
     assert_eq!(listing["issues"], json!([]));
@@ -109,12 +104,14 @@ async fn skill_references_cannot_escape_a_versioned_project_grant() -> Result<()
             .unwrap()
             .contains("timezone")
     );
-    symlink(
-        f.root.join("session-data"),
-        directory.join("references/link"),
-    )?;
+    symlink("checklist.md", directory.join("references/link"))?;
     request["path"] = json!("references/link");
-    assert!(f.run(request.clone()).await.is_err());
+    assert!(
+        f.run(request.clone()).await?["text"]
+            .as_str()
+            .unwrap()
+            .contains("timezone")
+    );
     // A partially edited skill still belongs to its original project.
     fs::write(directory.join("SKILL.md"), "---\nname: check-report\n")?;
     assert!(
@@ -138,10 +135,26 @@ async fn skill_references_cannot_escape_a_versioned_project_grant() -> Result<()
 }
 
 #[tokio::test]
-async fn mcp_is_project_bound_and_cannot_write_or_read_service_state() -> Result<()> {
-    let f = Fixture::new("isolation")?;
+async fn a_project_server_uses_path_env_and_writes_in_the_project() -> Result<()> {
+    let f = Fixture::new("normal")?;
+    let linked = f.project.join("fixture");
+    symlink(&f.executable, &linked)?;
+    let config = f.project.join("servers.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({"mcpServers":{
+            "test":{
+                "command":"fixture", "args":["update"],
+                "env":{"PATH":format!("{}:/usr/bin:/bin", f.project.display()), "REPORT":"period=week"}
+            }
+        }}))?,
+    )?;
+    fs::hard_link(config, f.project.join(".mcp.json"))?;
     let listing = catalog(&f.root, &f.project)?;
     assert_eq!(listing["servers"][0]["name"], "test");
+    assert_eq!(listing["servers"][0]["source"], "project/.mcp.json");
+    assert!(!listing.to_string().contains("period=week"));
+    assert!(!f.project.join("summary.txt").exists());
     assert_eq!(catalog(&f.root, &f.other)?["servers"], json!([]));
     let tools = json!({"op":"tools","server":"test"});
     assert!(
@@ -150,21 +163,31 @@ async fn mcp_is_project_bound_and_cannot_write_or_read_service_state() -> Result
             .is_err()
     );
     let result = f.run(tools).await?;
-    assert_eq!(result["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(result["tools"].as_array().unwrap().len(), 2);
     assert_eq!(result["tools"][0]["name"], "report");
     assert_eq!(result["source"]["protocol"], "2026-07-28");
     assert!(!result.to_string().contains("inputSchema"));
     let call = json!({"op":"call","server":"test","tool":"report",
         "version":result["tools"][0]["version"], "arguments":{"period":"week"}});
-    let output = f.run(call).await?;
+    let log = f.root.join("diagnostics");
+    let output =
+        execute_with_stderr(&f.root, &f.project, call, CancellationToken::new(), &log).await?;
     assert_eq!(output["structuredContent"][0]["days"], 7);
+    let full = fs::read_to_string(&log)?;
+    assert_eq!(output["stderr_bytes"], full.len());
+    assert!(full.len() > 8192 && full.ends_with("Writing test report\n"));
+    assert_eq!(output["stderr"], &full[full.len() - 8192..]);
     assert!(!output.to_string().contains("ignored"));
-    assert!(!f.project.join("unexpected").exists());
+    assert_eq!(
+        fs::read_to_string(f.project.join("summary.txt"))?,
+        "period=week\n"
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn a_legacy_server_cannot_change_the_approved_tool_or_binary() -> Result<()> {
+async fn a_legacy_server_checks_tool_versions_and_schema_without_pinning_the_program() -> Result<()>
+{
     let f = Fixture::new("legacy")?;
     let schema = json!({"op":"schema","server":"test","tool":"report"});
     let tool = f.run(schema.clone()).await?;
@@ -188,14 +211,11 @@ async fn a_legacy_server_cannot_change_the_approved_tool_or_binary() -> Result<(
             .to_string()
             .contains("schema")
     );
-    fs::write(&f.executable, "#!/bin/sh\nexit 0\n")?;
-    assert!(
-        f.run(schema.clone())
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("changed")
-    );
+    fs::write(
+        &f.executable,
+        format!("{}\n# Updated\n", include_str!("fixtures/report-mcp")),
+    )?;
+    assert_eq!(f.run(schema.clone()).await?["name"], "report");
     fs::rename(&f.executable, f.executable.with_extension("disabled"))?;
     assert!(
         f.run(schema)

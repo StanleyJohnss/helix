@@ -77,6 +77,11 @@ import SwiftUI
         verifyBlocks()
         verifyLinks()
         verifyStream()
+        verifyBreaks()
+        verifyTaskMarkers()
+        verifyCitationBoundary()
+        verifyPartialLink()
+        verifyStreamReplacement()
         print("PASS · Native Markdown, restricted links, Unicode citations and streaming fences")
     }
 
@@ -95,7 +100,7 @@ import SwiftUI
         guard table.columns == [.left, .center, .right], table.rows.count == 4,
               let text = table.rows[2][0], String(text.characters) == "Поддержка | чат",
               parts[5].nesting.marker == "1.", parts[7].nesting.listDepth == 2,
-              parts.contains(where: { $0.nesting.quotes == 1 }),
+              parts.contains(where: { $0.nesting.quoteIDs.count == 1 }),
               parts.contains(where: { if case .divider = $0.kind { return true }; return false }) else {
             fail("Lost column alignment, escaped data or block nesting.")
         }
@@ -129,5 +134,53 @@ import SwiftUI
         }
         let listCode = HelixMarkdown.parse("- ~~~text\n  [x] literal\n  ~~~")
         guard listCode.first?.text == "[x] literal" else { fail("Task formatting changed a code sample.") }
+    }
+
+    static func verifyBreaks() {
+        let input = """
+        **Сейчас**
+        Проверяю `<br>`.
+
+        | Файл | Состояние |
+        | --- | --- |
+        | a<br />b | Готово |
+        """
+        let parts = HelixMarkdown.parse(input)
+        guard parts.count == 2, parts[0].text == "Сейчас\nПроверяю <br>.",
+              case .table(let table) = parts[1].kind, let cell = table.rows[1][0],
+              String(cell.characters) == "a\nb" else {
+            fail("Line breaks disappeared from the reply or a literal code span was changed.")
+        }
+    }
+
+    static func verifyTaskMarkers() {
+        let parts = HelixMarkdown.parse("- \\[x] literal\n- [x] done\n- [ ] pending")
+        guard parts.map(\.nesting.marker) == ["•", "☑", "☐"], parts.first?.text == "[x] literal" else {
+            fail("An escaped task marker was shown as a completed task.")
+        }
+    }
+
+    static func verifyPartialLink() {
+        let source = "См. [сводку](https://example.invalid/report"
+        let pending = HelixMarkdown.parse(source, streaming: true).first
+        let ready = HelixMarkdown.parse(source + ")").first
+        guard pending?.text == ready?.text, pending?.content.runs.allSatisfy({ $0.link == nil }) == true,
+              ready?.content.runs.last?.link?.path == "/report" else {
+            fail("A streaming reply exposed an incomplete URL or jumped when the link closed.")
+        }
+    }
+
+    static func verifyCitationBoundary() {
+        let sources = [["url": "https://example.invalid", "start_index": 0, "end_index": 6] as HelixObject]
+        let block = HelixMarkdown.parse("Отчёт готов.", sources: sources.enumerated().compactMap(MarkdownSource.init)).first
+        guard block?.text == "Отчёт\u{202f}[1] готов." else { fail("A citation joined the next word.") }
+    }
+
+    static func verifyStreamReplacement() {
+        let stream = MarkdownStream()
+        let prefix = String(repeating: "Пример. ", count: 200) + "\n\n1. First\n\n"
+        _ = stream.blocks(prefix + "Another paragraph", sources: [], streaming: true)
+        let next = stream.blocks(prefix + "1. Second", sources: [], streaming: true)
+        guard next.last?.nesting.marker == "2." else { fail("A revised stream kept stale list numbering.") }
     }
 }

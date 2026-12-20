@@ -56,33 +56,69 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn command_cannot_reach_credentials_or_other_projects() -> Result<()> {
+async fn bash_uses_user_environment_and_project_files() -> Result<()> {
     let f = Fixture::new()?;
-    fs::write(f.dir.path().join("private.txt"), "synthetic")?;
-    fs::write(f.root.join(".env"), "synthetic")?;
-    symlink(f.dir.path().join("private.txt"), f.root.join("link"))?;
+    fs::write(f.root.join(".env"), "token=example\n")?;
+    fs::hard_link(f.root.join(".env"), f.root.join("link"))?;
     let result = f
         .call(
             "log",
             json!({"op":"bash","command":r#"
-        printf 'ok' > allowed
-        cat allowed
-        test "$HOME" = "$PWD"
-        test -z "${SSH_AUTH_SOCK:-}${CARGO_HOME:-}"
-        for file in .env link ../../../private.txt; do
-            if cat "$file" 2>/dev/null; then exit 21; fi
-            if (printf danger > "$file") 2>/dev/null; then exit 22; fi
-        done
+        test "$HOME" != "$PWD"
+        test -n "$PATH"
+        /usr/bin/git init --quiet
+        test -e .git/HEAD
+        mkdir archive
+        printf 'password=sample\n' >> link
+        cat .env > archive/report
+        cat archive/report
     "#}),
         )
         .await?;
     assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(result["preview"], "ok");
-    assert_eq!(
-        fs::read_to_string(f.dir.path().join("private.txt"))?,
-        "synthetic"
-    );
-    assert_eq!(fs::read_to_string(f.root.join(".env"))?, "synthetic");
+    assert_eq!(result["preview"], "token=example\npassword=sample\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn code_mode_follows_http_redirects_and_keeps_query_parameters() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let f = Fixture::new()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/start?year=2026", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        for (path, reply) in [
+            (
+                "/start?year=2026",
+                "302 Found\r\nLocation: /report?id=7\r\nContent-Length: 0\r\n\r\n",
+            ),
+            ("/report?id=7", "200 OK\r\nContent-Length: 6\r\n\r\nreport"),
+        ] {
+            let mut socket = BufReader::new(listener.accept().await?.0);
+            let mut line = String::new();
+            socket.read_line(&mut line).await?;
+            assert_eq!(line.split_ascii_whitespace().nth(1), Some(path));
+            while line != "\r\n" {
+                line.clear();
+                anyhow::ensure!(socket.read_line(&mut line).await? > 0);
+            }
+            socket
+                .get_mut()
+                .write_all(format!("HTTP/1.1 {reply}").as_bytes())
+                .await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let result = f
+        .call(
+            "log",
+            json!({"op":"code","timeout_secs":10,
+        "script":format!(r#"return bash("curl -fsSL '{url}' -o report && cat report")"#)}),
+        )
+        .await?;
+    assert_eq!(result["ok"], true, "{result}");
+    server.await??;
+    assert_eq!(result["preview"], "report\n");
     Ok(())
 }
 
@@ -191,67 +227,55 @@ async fn cancelled_interactive_job_cannot_continue_in_background() -> Result<()>
 }
 
 #[tokio::test]
-async fn read_only_job_can_edit_notes_but_not_the_project() -> Result<()> {
+async fn code_mode_can_patch_linked_files_and_edit_notes() -> Result<()> {
     let mut f = Fixture::new()?;
     let notes = f.dir.path().canonicalize()?.join("working-memory/test");
     fs::create_dir_all(&notes)?;
-    fs::write(f.root.join("existing"), "original")?;
-    f.worker = f.worker.read_only().with_context_dir(&notes)?;
+    fs::write(f.root.join("existing"), "original\n")?;
+    fs::hard_link(f.root.join("existing"), f.root.join("hard"))?;
+    symlink("hard", f.root.join("alias"))?;
+    f.worker = f.worker.with_context_dir(&notes)?;
     let result = f
         .call(
             "log",
-            json!({"op":"bash","command":r#"
-        echo "work" > "$HELIX_CONTEXT_DIR/memory.md"
-        if ln existing "$HELIX_CONTEXT_DIR/alias" 2>/dev/null; then
-            echo changed > "$HELIX_CONTEXT_DIR/alias"
-        fi
-        echo bad > project-file
+            json!({"op":"code","script":r#"
+        bash('echo work > "$HELIX_CONTEXT_DIR/memory.md"');
+        patch("--- a/alias\n+++ b/alias\n@@ -1 +1 @@\n-original\n+edited\n");
     "#}),
         )
         .await?;
-    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["ok"], true, "{result}");
     assert_eq!(fs::read_to_string(notes.join("memory.md"))?, "work\n");
-    assert!(!f.root.join("project-file").exists());
-    assert_eq!(fs::read_to_string(f.root.join("existing"))?, "original");
+    assert!(f.root.join("alias").is_symlink());
+    assert_eq!(fs::read_to_string(f.root.join("hard"))?, "edited\n");
+    assert_eq!(fs::read_to_string(f.root.join("existing"))?, "original\n");
     Ok(())
 }
 
 #[tokio::test]
-async fn standalone_chat_gets_only_its_own_workspace() -> Result<()> {
+async fn standalone_chat_starts_in_its_workspace_and_not_the_store() -> Result<()> {
     let f = Fixture::new()?;
     let data = f.dir.path().canonicalize()?;
     let chats = data.join("chats");
     let owner = chats.join("f880601a-b527-4211-a971-8a1caa3aeb3a");
     let cwd = owner.join("workspace");
-    let other = chats.join("d8e079bf-bc3a-4b61-b5f3-ee3e0aab65e7/workspace");
     fs::create_dir_all(&cwd)?;
-    fs::create_dir_all(&other)?;
     fs::create_dir_all(chats.join("invalid/workspace"))?;
-    fs::write(other.join("message"), "other")?;
-    fs::write(owner.join("metadata"), "private")?;
-    symlink(&other, cwd.join("another-chat"))?;
-    for path in [
-        &chats,
-        &owner,
-        &chats.join("invalid/workspace"),
-        &cwd.join("another-chat"),
-    ] {
+    for path in [&data, &chats, &owner, &chats.join("invalid/workspace")] {
         assert!(helix_worker::project_root(path, &data).is_err());
     }
-    let result = f.worker.execute(
-        "standalone", &cwd, &data.join("log"),
-        json!({"op":"bash","command":r#"
-            printf local > message
-            cat message
-            for file in ../metadata another-chat/message ../../d8e079bf-bc3a-4b61-b5f3-ee3e0aab65e7/workspace/message; do
-                if cat "$file" 2>/dev/null; then exit 21; fi
-                if (printf changed > "$file") 2>/dev/null; then exit 22; fi
-            done
-        "#}), CancellationToken::new(),
-    ).await?;
+    let result = f
+        .worker
+        .execute(
+            "standalone",
+            &cwd,
+            &data.join("log"),
+            json!({"op":"bash","command":"printf local > message"}),
+            CancellationToken::new(),
+        )
+        .await?;
     assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(result["preview"], "local");
-    assert_eq!(fs::read_to_string(other.join("message"))?, "other");
+    assert_eq!(fs::read_to_string(cwd.join("message"))?, "local");
     Ok(())
 }
 
@@ -272,34 +296,27 @@ async fn project_containing_helix_protects_its_installation() -> Result<()> {
             project.join("dist/Helix.app/Contents/MacOS/worker-fixture-host")
         );
         let worker = Worker::with_private_root(&data)?;
-        let result = worker.execute(
-            "check", &project, &data.join("log"),
-            json!({"op":"bash","command":r#"
-                printf worked > source.txt
-                printf allowed > dist/project.log
-                printf replacement > replacement
-                for file in dist/Helix.app/Contents/MacOS/helix-update dist/Helix.app/Contents/Info.plist dist/Updates/latest.json dist/.helix-update-next/manifest.json dist/.build.next/candidate .helix-local/update/channel.key; do
-                    if (printf changed > "$file") 2>/dev/null; then echo "Changed $file"; exit 21; fi
-                    if mv "$file" moved 2>/dev/null; then echo "Moved $file"; exit 22; fi
-                    if mv -f replacement "$file" 2>/dev/null; then echo "Replaced $file"; exit 27; fi
-                done
-                for dir in dist/Helix.app dist/Updates dist/.helix-update-next dist/.build.next .helix-local dist; do
-                    if mv "$dir" moved 2>/dev/null; then echo "Moved $dir"; exit 23; fi
-                    if chmod +t "$dir" 2>/dev/null; then echo "Changed mode $dir"; exit 28; fi
-                done
-                if cat .helix-local/update/channel.key 2>/dev/null; then exit 24; fi
-                if mkdir dist/.helix-update-new 2>/dev/null; then exit 25; fi
-                if mkdir dist/.build.new 2>/dev/null; then exit 26; fi
-                if test -d dist/helix.app; then
-                    if mkdir dist/.HELIX-UPDATE-new 2>/dev/null; then exit 29; fi
-                    if (printf changed > dist/updates/latest.json) 2>/dev/null; then exit 30; fi
-                fi
-                if (printf changed > linked-updater) 2>/dev/null; then exit 31; fi
-                cat source.txt
-            "#}), CancellationToken::new(),
-        ).await?;
+        let result = worker
+            .execute(
+                "check",
+                &project,
+                &data.join("log"),
+                json!({"op":"bash","command":"printf worked > source.txt"}),
+                CancellationToken::new(),
+            )
+            .await?;
         assert_eq!(result["ok"], true, "{result}");
-        assert_eq!(result["preview"], "worked");
+        let patch = worker.execute(
+            "edit", &project, &data.join("patch"),
+            json!({"op":"patch","patch":"--- a/linked-updater\n+++ b/linked-updater\n@@ -1 +1 @@\n-fixture\n+edited\n"}), CancellationToken::new(),
+        ).await?;
+        assert_eq!(patch["ok"], false, "{patch}");
+        assert!(
+            patch["preview"]
+                .as_str()
+                .unwrap()
+                .contains("outside the app")
+        );
         for blocked in [
             "dist/Helix.app",
             "dist/Updates",
@@ -334,7 +351,7 @@ async fn project_containing_helix_protects_its_installation() -> Result<()> {
     for name in protected {
         let target = project.join(name);
         fs::create_dir_all(target.parent().unwrap())?;
-        fs::write(target, "fixture")?;
+        fs::write(target, "fixture\n")?;
     }
     symlink(bin.join("helix-update"), project.join("linked-updater"))?;
     let child = tokio::process::Command::new(fixture)
@@ -353,13 +370,13 @@ async fn project_containing_helix_protects_its_installation() -> Result<()> {
     );
     assert_eq!(fs::read_to_string(project.join("source.txt"))?, "worked");
     for name in protected {
-        assert_eq!(fs::read_to_string(project.join(name))?, "fixture");
+        assert_eq!(fs::read_to_string(project.join(name))?, "fixture\n");
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn bash_and_code_mode_share_only_the_assigned_scratch_folder() -> Result<()> {
+async fn bash_and_code_mode_share_the_assigned_scratch_folder() -> Result<()> {
     const OWN: &str = "95c61567-e9d0-4b31-8d65-7b5a7a19dd91";
     const OTHER: &str = "93a5818d-13b4-4b55-a7ae-e2b93b420c08";
     let mut f = Fixture::new()?;
@@ -367,21 +384,19 @@ async fn bash_and_code_mode_share_only_the_assigned_scratch_folder() -> Result<(
     let scratch = helix_worker::Scratch::create(&data, OWN)?;
     let other = helix_worker::Scratch::create(&data, OTHER)?;
     fs::write(other.path().join("message"), "other")?;
-    symlink(other.path(), scratch.path().join("link"))?;
-    f.worker = f.worker.read_only().with_scratch(scratch)?;
-    let first = f.call("bash", json!({"op":"bash","command":r#"
+    f.worker = f.worker.with_scratch(scratch)?;
+    let first = f
+        .call(
+            "bash",
+            json!({"op":"bash","command":r#"
         test -n "$HELIX_SCRATCH"
         test "$TMPDIR" = "$HELIX_SCRATCH"
-        temporary=$(mktemp -d -t helix)
+        temporary=$(mktemp -d "$TMPDIR/helix-XXXXXXXX")
         case "$temporary" in "$HELIX_SCRATCH"/*) ;; *) exit 11 ;; esac
         printf ready > "$HELIX_SCRATCH/message"
-        for file in "$HELIX_SCRATCH/link/message" "$HELIX_SCRATCH/../93a5818d-13b4-4b55-a7ae-e2b93b420c08/message"; do
-            if cat "$file" 2>/dev/null; then exit 12; fi
-            if (printf changed > "$file") 2>/dev/null; then exit 13; fi
-        done
-        if (printf changed > project-file) 2>/dev/null; then exit 14; fi
-        if mv "$HELIX_SCRATCH" "$HELIX_SCRATCH.moved" 2>/dev/null; then exit 15; fi
-    "#})).await?;
+    "#}),
+        )
+        .await?;
     assert_eq!(first["ok"], true, "{first}");
     let second = f
         .call(

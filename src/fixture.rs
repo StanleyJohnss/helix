@@ -24,6 +24,7 @@ pub fn mail(_app: &Service, account: &str, id: &str, request: &Value) -> Result<
             json!({"messages":[{"id":"message-1","subject":"Morning count","snippet":"17 new items"}]}),
         ),
         "send" => bail!("Fixture lost the reply after accepting {id}"),
+        "modify" | "draft_create" | "trash" => Ok(json!({"id":id, "ok":true})),
         "reconcile" => Ok(json!({"state":"sent","retry_allowed":false})),
         _ => bail!("Unsupported fixture action"),
     }
@@ -136,10 +137,13 @@ pub async fn response(
         ] {
             output.push(call("workspace", json!({"op":"bash","command":command})));
         }
-        output.push(call("research", json!({})));
+        output.push(call(
+            "research",
+            json!({"query":"Rust and AppKit on macOS"}),
+        ));
     } else if prompt == "Web history" {
         output.push(message("The sample references cover the Rust service and the [AppKit interface](https://developer.apple.com/documentation/appkit).", "final_answer"));
-    } else if prompt == SAMPLE && r.has("workspace") {
+    } else if prompt == SAMPLE {
         match r.turns {
             0 => {
                 output.push(message("I’ll save the five sample times and have a second agent check the median.", "commentary"));
@@ -152,10 +156,10 @@ pub async fn response(
             }
             _ => output.push(message("## Startup time\n\nThe median for the five sample runs is **659 ms**.\n\n| Metric | Time |\n|:---|---:|\n| Fastest | 638 ms |\n| Median | **659 ms** |\n| Slowest | 691 ms |\n\nThe fastest and slowest runs are 53 ms apart.", "final_answer")),
         }
-    } else if prompt == ASSIGNMENT && r.parent.is_some() && r.has("workspace") {
+    } else if prompt == ASSIGNMENT && r.parent.is_some() {
         if r.turns == 0 {
             output.push(message(
-                "I’ll sort the numbers in my copy of `timings.txt` and check the middle value.",
+                "I’ll sort the numbers in `timings.txt` and check the middle value.",
                 "commentary",
             ));
             output.push(call(
@@ -165,7 +169,7 @@ pub async fn response(
         } else {
             output.push(message("The middle value is **659 ms**.\n\nSorted values in milliseconds\n\n```text\n638  644  659  662  691\n```", "final_answer"));
         }
-    } else if prompt == "Command history" && r.has("workspace") {
+    } else if prompt == "Command history" {
         let commands: &[&str] = match r.turns {
             0 => {
                 output.push(message("I’ll collect the timings from the last five runs and check the sample before calculating the median.", "commentary"));
@@ -224,18 +228,15 @@ pub async fn response(
             "commentary",
         ));
         output.push(call("ask", json!({"questions":[{"id":"range","title":"Which period should I compare?","options":["Last 7 days","Last 30 days"]},{"id":"focus","title":"Anything to highlight?"}]})));
-        if r.has("workspace") {
-            output.push(call("workspace", json!({"op":"bash","command":"printf 'Source 1: 17\\nSource 2: 11\\n' > observations.txt; cat observations.txt"})));
-        }
-        if r.has("gmail") {
-            output.push(call(
-                "gmail",
-                json!({"action":"search","q":"subject:Morning"}),
-            ));
-        }
-        if r.has("search") {
-            output.push(call("research", json!({})));
-        }
+        output.push(call("workspace", json!({"op":"bash","command":"printf 'Source 1: 17\\nSource 2: 11\\n' > observations.txt; cat observations.txt"})));
+        output.push(call(
+            "gmail",
+            json!({"action":"search","q":"subject:Morning"}),
+        ));
+        output.push(call(
+            "research",
+            json!({"query":"Recent news from primary sources"}),
+        ));
         output.extend(objects());
         output.push(call("wait", json!({"for":"answer"})));
     } else if prompt == "Morning briefing"
@@ -247,7 +248,7 @@ pub async fn response(
         .is_some()
     {
         output.push(call("wait", json!({"for":"answer"})));
-    } else if r.turns == 0 && r.has("workspace") {
+    } else if r.turns == 0 && (r.parent.is_some() || prompt == "Try the local workspace.") {
         output.push(message(
             "I’ll run a short check in this project.",
             "commentary",

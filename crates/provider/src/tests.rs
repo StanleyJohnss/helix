@@ -3,8 +3,8 @@
 use super::*;
 use crate::state::PERMISSION;
 use openidconnect::{
-    AccessToken, Audience, EmptyAdditionalClaims, EndUserEmail, IssuerUrl, JsonWebKeyId, Nonce,
-    PrivateSigningKey, StandardClaims, SubjectIdentifier,
+    AccessToken, Audience, EmptyAdditionalClaims, EndUserEmail, EndUserName, IssuerUrl,
+    JsonWebKeyId, Nonce, PrivateSigningKey, StandardClaims, SubjectIdentifier,
     core::{
         CoreIdToken, CoreIdTokenClaims, CoreJsonWebKeySet, CoreJwsSigningAlgorithm,
         CoreRsaPrivateSigningKey,
@@ -309,6 +309,61 @@ async fn rejected_callbacks_cannot_replace_a_session() -> Result<()> {
     Ok(())
 }
 
+fn signed_profile(nonce: Nonce) -> Result<(CoreJsonWebKeySet, CoreIdToken)> {
+    // A deterministic, short-lived issuer exists only inside this fixture.
+    let key = rsa::RsaPrivateKey::new(&mut rand::rngs::StdRng::seed_from_u64(19), 2048)?;
+    let signing = CoreRsaPrivateSigningKey::from_pem(
+        &key.to_pkcs1_pem(LineEnding::LF)?,
+        Some(JsonWebKeyId::new("fixture".into())),
+    )
+    .unwrap();
+    let keys = CoreJsonWebKeySet::new(vec![signing.as_verification_key()]);
+    let claims = CoreIdTokenClaims::new(
+        IssuerUrl::new(net::ISSUER.into())?,
+        vec![Audience::new("client".into())],
+        Utc::now() + chrono::Duration::minutes(5),
+        Utc::now(),
+        StandardClaims::new(SubjectIdentifier::new("subject".into()))
+            .set_name(Some(EndUserName::new(" Ada ".into()).into()))
+            .set_email(Some(EndUserEmail::new("user@example.test".into()))),
+        EmptyAdditionalClaims {},
+    )
+    .set_nonce(Some(nonce));
+    let id = CoreIdToken::new(
+        claims,
+        &signing,
+        CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+        Some(&AccessToken::new("test-access".into())),
+        None,
+    )?;
+    Ok((keys, id))
+}
+
+#[tokio::test]
+async fn catalog_restores_only_the_matching_saved_display_name() -> Result<()> {
+    let (root, server, provider, account) = fixture().await?;
+    let (_, id) = signed_profile(Nonce::new_random())?;
+    let mut saved = credentials();
+    saved.id_token = id.to_string();
+    let mut other = account.clone();
+    other.client_id = "different-workspace".into();
+    assert_eq!(saved.saved_display_name(&other), None);
+    provider.store(&account, saved).await?;
+    assert!(provider.status()["display_name"].is_null());
+    server.models();
+    let status = provider
+        .command("models", json!({"account":account.id}))
+        .await?;
+    assert_eq!(status["display_name"], "Ada");
+    assert_eq!(status["account"], account.id);
+    let vault = provider.0.vault.clone();
+    drop(provider);
+    let reopened = Provider::open(root.path(), server.http(), vault)?;
+    assert_eq!(reopened.status()["display_name"], "Ada");
+    assert_eq!(server.calls.lock().unwrap().len(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn signed_identity_without_plan_permission_cannot_infer() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -324,31 +379,7 @@ async fn signed_identity_without_plan_permission_cannot_infer() -> Result<()> {
     let mut reply = String::new();
     callback.read_to_string(&mut reply).await?;
     assert!(reply.starts_with("HTTP/1.1 200"));
-    // A deterministic, short-lived issuer exists only inside this fixture.
-    let key = rsa::RsaPrivateKey::new(&mut rand::rngs::StdRng::seed_from_u64(19), 2048)?;
-    let signing = CoreRsaPrivateSigningKey::from_pem(
-        &key.to_pkcs1_pem(LineEnding::LF)?,
-        Some(JsonWebKeyId::new("fixture".into())),
-    )
-    .unwrap();
-    let keys = CoreJsonWebKeySet::new(vec![signing.as_verification_key()]);
-    let claims = CoreIdTokenClaims::new(
-        IssuerUrl::new(net::ISSUER.into())?,
-        vec![Audience::new("client".into())],
-        Utc::now() + chrono::Duration::minutes(5),
-        Utc::now(),
-        StandardClaims::new(SubjectIdentifier::new("subject".into()))
-            .set_email(Some(EndUserEmail::new("user@example.test".into()))),
-        EmptyAdditionalClaims {},
-    )
-    .set_nonce(Some(attempt.nonce.clone()));
-    let id = CoreIdToken::new(
-        claims,
-        &signing,
-        CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
-        Some(&AccessToken::new("test-access".into())),
-        None,
-    )?;
+    let (keys, id) = signed_profile(attempt.nonce.clone())?;
     server.push(200,json!({"access_token":"test-access","refresh_token":"test-refresh","id_token":id.to_string(),"token_type":"Bearer","expires_in":3600,"scope":"openid offline_access"}));
     let http = &provider.0.http;
     let credentials = attempt.exchange(http, &grant).await?;
@@ -383,13 +414,18 @@ async fn signed_identity_without_plan_permission_cannot_infer() -> Result<()> {
             .await
             .is_err()
     );
-    let (subject, email) = http
+    let verified = http
         .validate_identity(&credentials, "client", &attempt.nonce, None)
         .await?;
-    let next = provider
-        .connect(Account::register(grant.client, subject, email), credentials)
-        .await?;
+    let next = provider.connect(verified, credentials).await?;
     assert!(next.connected && !next.plan_enabled);
+    let status = provider.status();
+    assert_eq!(status["display_name"], "Ada");
+    assert_eq!(
+        status["accounts"][0]["label"],
+        format!("Ada · {}", &next.id[..8])
+    );
+    assert!(!status.to_string().contains("user@example.test"));
     assert!(run(&provider, &next, json!({"input":[]})).await.is_err());
     assert!(
         !server
@@ -441,6 +477,10 @@ async fn simultaneous_agents_renew_once_and_restore_the_same_registration() -> R
     std::fs::write(&registry, serde_json::to_vec(&legacy)?)?;
     let reopened = Provider::open(root.path(), server.http(), vault)?;
     assert!(reopened.0.state.host == host && reopened.status()["account"] == account.id);
+    assert_eq!(
+        reopened.status()["label"],
+        format!("ChatGPT · {}", &account.id[..8])
+    );
     assert_eq!(
         reopened.status()["effort_levels"],
         json!(["low", "medium", "high", "xhigh", "max"])
@@ -954,6 +994,7 @@ async fn plan_windows_only_follow_their_own_session_and_authentic_metadata() -> 
     server.events(&[
         json!({"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":16,"window_minutes":300,"reset_at":now+300},
             "secondary":{"used_percent":42,"window_minutes":10080,"reset_at":now+86400}}}),
+        json!({"type":"codex.rate_limits","limit_name":"other","rate_limits":{"primary":{"used_percent":75,"window_minutes":300}}}),
         json!({"type":"response.output_text.delta","delta":"fixture","rate_limits":{"primary":{"used_percent":99,"window_minutes":300}}}),
         json!({"type":"response.completed","response":{"output":[]}})
     ]);

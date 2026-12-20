@@ -12,7 +12,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("help", "Pass {name} for one tool's fields and constraints."),
         tool(
             "ask",
-            "Nonblocking. {questions:[{id,title,options?:[string]}]}. First option recommended. Do not treat a receipt as permission.",
+            "Nonblocking. {questions:[{id,title,options?:[string]}]}. Put the recommended option first. Wait for the user's answer when a decision is necessary. A receipt or a skipped item (null) conveys no choice or permission.",
         ),
         tool(
             "memory",
@@ -24,37 +24,27 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool(
             "wait",
-            "Sleep until an outstanding event or deadline. {for?:any|job|child|answer|job:ID|child:ID,seconds?:integer}.",
+            "Resume this chat without polling. {for?:any|job|child|answer|job:ID|child:ID|timer,seconds?:integer,until?:local HH:MM or RFC3339,note?:short user-visible next step}. Use seconds or until, never both.",
         ),
         tool(
             "jobs",
             "List owned work, send stdin or a signal. {job?:ID,stdin?,eof?,signal?:INT|TERM|KILL}.",
         ),
     ];
-    if r.parent.is_none() {
-        list.push(tool("agent", "Delegate a parallel scoped subtask to Astra. {task,files?:[relative paths],budget?:integer}. Isolated workspace."));
-    }
-    if r.parent.is_none() && !r.scheduled && !r.standalone() {
-        list.push(tool("schedule", "Propose a scheduled task only on request. See help. After approval submit {approval:question_id}."));
-    }
-    if r.has("search") {
-        list.push(tool("research", "Use web search for the user's public topic. {focus?:overview|primary|latest|cross_check}. Only the authorized topic goes out, never this chat."));
-    }
-    if r.has("workspace") {
-        list.push(tool("workspace", "Sandboxed project commands. {op:bash|code|patch|image|wait_file,command?,script?,patch?,path?,background?:bool}."));
-    }
-    if r.has("extensions") {
-        list.push(tool(
-            "extensions",
-            "Configured local MCP and Skills. Start with {op:catalog}.",
-        ));
-    }
-    if r.has("gmail") {
-        list.push(tool("gmail", "Use the assigned Gmail account. See help. Submit mutations once. After approval invoke {approval:question_id}."));
-    }
-    if ["mac", "browser", "personal"].iter().any(|v| r.has(v)) {
-        list.push(tool("screen", "Visible browser, attached tab or Mac app. See help. Repeat a requested step only after target approval."));
-    }
+    list.extend([
+        tool("agent", "Delegate parallel work to Astra in the same working directory, with the same tools. {task,budget?:integer}. Coordinate edits to shared files."),
+        tool("workspace", "Run commands with the owner's normal environment, files and network. {op:bash|code|patch|image|wait_file,command?,script?,patch?,path?,background?:bool,timeout_secs?:integer}. For downloads and long jobs use background:true, then wait for job:ID."),
+        tool("research", "Search the web. Write a query for the task. {query,focus?:overview|primary|latest|cross_check}."),
+        tool("extensions", "Configured MCP servers (stdio or HTTP) and skills. Start with {op:catalog}."),
+        tool("screen", "Work in the Helix browser, the selected Chrome tab or a Mac app. See help for controls."),
+        tool("gmail", "Use the connected Gmail account for the task. See help. Perform requested changes directly. Check uncertain outcomes before retrying."),
+    ]);
+    let destination = if r.standalone() {
+        "The task gets its own working folder shared by its runs."
+    } else {
+        "Runs use this project."
+    };
+    list.push(tool("schedule", &format!("Create a scheduled task when requested. Include the prompt for each future run. {destination} See help.")));
     list
 }
 
@@ -106,17 +96,34 @@ pub async fn execute(
     match name {
         "help" => Ok(match required(&a, "name")? {
             "workspace" => helix_worker::help(),
+            "wait" => json!({
+                "local_time":chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+                "persistent_deadline":r.deadline,
+                "event":"Use for:job or for:job:ID to resume on command completion or failure, child or child:ID for subagents. No polling needed.",
+                "timer":"Use until for the next HH:MM on this Mac or a future RFC3339 timestamp with an offset. Seconds is a relative timeout. Up to one year, before any Persistent deadline.",
+                "behavior":"Until alone waits for the timer. Otherwise the default is any event. With both an event and a timer, the first wins. User messages and answers can always wake you earlier. This never wakes the Mac.",
+                "note":"Briefly tell the user what you will do next in their language. Omit private details."
+            }),
             "memory" => helix_memory::help(),
             "gmail" => helix_gmail::help(),
-            "schedule" => json!({"fields":"{title,prompt,date:YYYY-MM-DD,time:HH:MM,zone:IANA,repeat:once|daily|weekdays|weekly,grants?:string[],wake?:bool,topic?:public string}. Your account, mode and project are fixed. Never include private data in the public topic. On approval invoke schedule with only the approval question ID."}),
+            "schedule" => {
+                json!({"fields":"{title,prompt,date:YYYY-MM-DD,time:HH:MM,zone:IANA,repeat:once|daily|weekdays|weekly,wake?:bool}. Uses the current account and mode. Each run starts in a new chat. Set wake only if the owner wants the Mac to wake up.",
+                       "local_time":chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+                       "local_zone":helix_calendar::local_zone(),
+                       "workspace":if r.standalone() { "A separate task folder shared by this schedule's runs. Include all instructions needed for a fresh start." } else { "The current project folder." }})
+            }
             "artifact" => artifact::help(),
             "screen" => serde_json::from_str(include_str!("../macos/Browser/help.json"))?,
             "extensions" => helix_extensions::help(),
-            "agent" => json!({"task":"explicit assignment for a child run","files":"optional list of up to 32 ordinary project files for an isolated copy, up to 16 MiB total","budget":"1 to 100 model decisions, default 24","results":"Use wait for the child event. Child work never modifies the original workspace."}),
+            "agent" => {
+                json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","budget":"Optional positive number of model decisions. Defaults to the parent budget.","results":"Use wait with child:ID. Commands and changes affect the same project immediately."})
+            }
             _ => json!(definitions(r)),
         }),
-        "research" => research::search(app, r, cancel, s(&a["focus"])).await,
-        "ask" => app.transaction(|db| Ok(json!({"accepted":true,"question":ask(db,r,&a["questions"],None)?}))),
+        "research" => research::search(app, r, cancel, &a).await,
+        "ask" => {
+            app.transaction(|db| Ok(json!({"accepted":true,"question":ask(db,r,&a["questions"])?})))
+        }
         "memory" => app.transaction(|db| {
             r.check(db)?;
             if a["op"] == "stats" {
@@ -127,31 +134,23 @@ pub async fn execute(
         "artifact" => app.transaction(|db| {
             r.check(db)?;
             let manifest = artifact::manifest(&a)?;
-            db.execute("INSERT INTO artifacts(id,run,revision,manifest) VALUES(?,?,1,?)", params![id, r.id, manifest.to_string()])?;
-            event(db, &r.id, "artifact", s(&a["title"]), json!({"artifact_id":id,"revision":1}))?;
+            db.execute(
+                "INSERT INTO artifacts(id,run,revision,manifest) VALUES(?,?,1,?)",
+                params![id, r.id, manifest.to_string()],
+            )?;
+            event(
+                db,
+                &r.id,
+                "artifact",
+                s(&a["title"]),
+                json!({"artifact_id":id,"revision":1}),
+            )?;
             Ok(json!({"artifact_id":id,"revision":1}))
         }),
-        "wait" => app.transaction(|db| {
-            r.check(db)?;
-            let condition = a["for"].as_str().unwrap_or("any");
-            let deadline = a.get("seconds").map(|v| v.as_i64().filter(|n| (1..=31_536_000).contains(n)).context("Set seconds between 1 and 31536000")).transpose()?.map(|seconds| now() + seconds);
-            let possible = rows(
-                db,
-                "SELECT json_quote('job:'||id) FROM jobs WHERE run=?1 AND status IN ('queued','running')
-                UNION ALL SELECT json_quote('child:'||id) FROM runs WHERE parent=?1 AND status IN ('ready','running','paused','waiting')
-                UNION ALL SELECT json_quote('question:'||id) FROM questions WHERE run=?1 AND status='open'
-                UNION ALL SELECT json_quote(source) FROM inbox WHERE run=?1 AND NOT consumed",
-                [&r.id],
-            )?;
-            let available = possible.iter().any(|v| condition == "any" || condition == s(v) || s(v).split(':').next() == Some(if condition == "answer" { "question" } else { condition }));
-            ensure!(deadline.is_some() || available, "No matching outstanding work. Use jobs to inspect completed work.");
-            db.execute("UPDATE runs SET wait_for=?,wake_at=? WHERE id=?", params![condition, deadline, r.id])?;
-            Ok(json!({"waiting_for":condition,"until":deadline}))
-        }),
+        "wait" => app.transaction(|db| waits::register(db, r, &a)),
         "jobs" => {
             if let Some(job) = a["job"].as_str() {
-                ensure!(app.jobs.lock().contains_key(&format!("{}:{job}", r.id)), "Job not running or not owned");
-                return app.worker.control(job, a.clone()).await;
+                return control_job(app, &r.id, job, &a).await;
             }
             let db = app.db.lock();
             Ok(json!({
@@ -171,9 +170,31 @@ pub async fn execute(
             }
         }
         "extensions" => {
-            let _permit = app.processes.acquire().await?;
-            r.check(&app.db.lock())?;
-            helix_extensions::execute(&app.root, &r.cwd, a, cancel.clone()).await
+            let _permit = tokio::select! {
+                _ = cancel.cancelled() => bail!("Cancelled"),
+                permit = app.processes.acquire() => permit?,
+            };
+            r.check_effect(&app.db.lock())?;
+            let spool = app.root.join("spool");
+            fs::create_dir_all(&spool)?;
+            let path = spool.join(id);
+            let result =
+                helix_extensions::execute_with_stderr(&app.root, &r.cwd, a, cancel.clone(), &path)
+                    .await;
+            if !path.exists() {
+                return result;
+            }
+            let mut data = result
+                .unwrap_or_else(|e| json!({"error":clip(&e.to_string(),2048),"operation_id":id}));
+            if path.metadata()?.len() > 0 {
+                let source = app.transaction(|db| {
+                    r.history(db, &app.root)
+                        .archive_file(id, &path, "MCP stderr", false)
+                })?;
+                data["source_id"] = json!(source);
+            }
+            let _ = fs::remove_file(path);
+            Ok(data)
         }
         "schedule" => schedule(app, r, id, a),
         "gmail" => mail(app, r, id, a, cancel).await,
@@ -185,91 +206,44 @@ pub async fn execute(
 fn spawn_child(app: &App, parent: &Run, id: &str, args: &Value) -> Result<Value> {
     let task = required(args, "task")?;
     ensure!(task.len() <= 65536, "Subtask is too large");
-    let budget = args["budget"].as_i64().unwrap_or(24);
-    ensure!(
-        (1..=100).contains(&budget),
-        "Choose a budget between 1 and 100 requests"
-    );
-    let cwd = app.root.join("children").join(id);
+    let budget = match args.get("budget") {
+        Some(value) => value
+            .as_i64()
+            .filter(|n| *n > 0)
+            .context("Use a positive budget")?,
+        None => parent.budget,
+    };
     let files = args["files"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let result = app.transaction(|db| {
+        parent.check(db)?;
+        db.execute(
+            "INSERT INTO runs(id,thread,parent,root_run,cwd,account,gmail,mode,effort,grants,status,started,budget,instructions,scheduled)
+             SELECT ?1,thread,id,root_run,cwd,account,gmail,mode,effort,'[]','ready',?2,?3,instructions,scheduled FROM runs WHERE id=?4",
+            params![id, now(), budget, parent.id],
+        )?;
+        let child = Run::get(db, id)?;
+        child.history(db, &app.root).assignment(&parent.id, task, files)?;
+        event(db, id, "activity", task, json!({"tool":"agent","parent":parent.id}))?;
+        Ok(json!({"child":id,"budget":budget,"workspace":"shared"}))
+    })?;
+    app.dispatch.notify_one();
+    Ok(result)
+}
+
+pub async fn control_job(app: &App, run: &str, job: &str, args: &Value) -> Result<Value> {
     ensure!(
-        files.len() <= 32 && (files.is_empty() || parent.has("workspace")),
-        "Choose up to 32 granted project files"
+        app.jobs.lock().contains_key(&format!("{run}:{job}")),
+        "Job is no longer running."
     );
-    let mut copy = Vec::new();
-    let mut total = 0;
-    for file in files {
-        let rel = Path::new(s(file));
-        ensure!(rel.components().all(|c| matches!(c,std::path::Component::Normal(n) if n.to_str().is_some_and(|s|!s.starts_with('.') && !s.eq_ignore_ascii_case("archive")))), "Choose a relative project file");
-        let file = parent.cwd.join(rel);
-        ensure!(
-            file.canonicalize()? == file && file.is_file(),
-            "Not a regular project file"
-        );
-        let name = rel
-            .file_name()
-            .context("Missing file name")?
-            .to_string_lossy()
-            .to_lowercase();
-        ensure!(
-            !name.starts_with("id_")
-                && !["pem", "key", "p12", "pfx", "keychain", "keychain-db"]
-                    .contains(&name.rsplit('.').next().unwrap_or_default()),
-            "Cannot share private keys"
-        );
-        let bytes = super::commands::read_local(&file, 16 * 1024 * 1024)?;
-        total += bytes.len();
-        ensure!(total <= 16 * 1024 * 1024, "Child inputs exceed 16 MiB");
-        copy.push((cwd.join(rel), bytes));
-    }
-    fs::create_dir_all(app.root.join("children"))?;
-    fs::create_dir(&cwd)?;
-    let grants = if parent.has("workspace") {
-        json!(["workspace"])
-    } else {
-        json!([])
-    };
-    let result = (|| {
-        for (dest, data) in copy {
-            fs::create_dir_all(dest.parent().context("Invalid child path")?)?;
-            fs::write(dest, data)?;
-        }
-        app.transaction(|db| {
-            parent.check(db)?;
-            let count: i64 = db.query_row("SELECT count(*) FROM runs WHERE parent=? AND status IN ('running','ready','waiting','paused')", [&parent.id], |row| row.get(0))?;
-            ensure!(count < 20, "Wait for a child agent before starting another");
-            db.execute(
-                "INSERT INTO runs(id,thread,parent,root_run,cwd,account,mode,effort,grants,status,started,budget,instructions,scheduled) VALUES(?,?,?,?,?,?,?,?,?,'ready',?,?,?,?)",
-                params![id, parent.thread, parent.id, parent.id, cwd.to_str(), parent.account, parent.mode, parent.effort, grants.to_string(), now(), budget, parent.instructions, parent.scheduled],
-            )?;
-            let child = Run::get(db, id)?;
-            let task = helix_memory::redact(task);
-            child.history(db, &app.root).assignment(&parent.id, &task, files)?;
-            event(db, id, "activity", &task, json!({"tool":"agent","parent":parent.id}))?;
-            Ok(json!({"child":id,"budget":budget,"workspace":"isolated"}))
-        })
-    })();
-    if result.is_ok() {
-        app.dispatch.notify_one();
-    } else {
-        // This unpublished directory was created exclusively by this call.
-        let _ = fs::remove_dir_all(&cwd);
-    }
-    result
+    app.worker.control(job, args.clone()).await
 }
 
 fn start_job(app: &App, r: &Run, id: &str, args: Value) -> Result<Value> {
     app.transaction(|db| {
         r.check(db)?;
-        let count: i64 = db.query_row(
-            "SELECT count(*) FROM jobs WHERE run=? AND status IN ('queued','running')",
-            [&r.id],
-            |row| row.get(0),
-        )?;
-        ensure!(count < 32, "Too many pending jobs");
         db.execute(
             "INSERT INTO jobs(id,run,revision,args,status,started) VALUES(?,?,?,?,'queued',?)",
             params![id, r.id, r.revision, args.to_string(), now()],
@@ -283,6 +257,7 @@ fn start_job(app: &App, r: &Run, id: &str, args: Value) -> Result<Value> {
         )?;
         Ok(())
     })?;
+    let receipt = json!({"job":id,"status":"queued"});
     let token = app.shutdown.child_token();
     let key = format!("{}:{id}", r.id);
     app.jobs.lock().insert(key.clone(), token.clone());
@@ -291,7 +266,7 @@ fn start_job(app: &App, r: &Run, id: &str, args: Value) -> Result<Value> {
         let start = Instant::now();
         let mut data = work(&app, &run, &job, args, &token, true)
             .await
-            .unwrap_or_else(|e| json!({"error":helix_memory::redact(&e.to_string())}));
+            .unwrap_or_else(|e| json!({"error":e.to_string()}));
         data["job"] = json!(job);
         data["duration_ms"] = json!(start.elapsed().as_millis());
         let done = app.transaction(|db| {
@@ -302,7 +277,10 @@ fn start_job(app: &App, r: &Run, id: &str, args: Value) -> Result<Value> {
                 data["error"] =
                     json!("Interrupted by service shutdown. Inspect results before retrying.");
                 "interrupted"
-            } else if token.is_cancelled() {
+            } else if token.is_cancelled()
+                || state.revision != run.revision
+                || state.status == "cancelled"
+            {
                 "cancelled"
             } else if data["ok"] == true {
                 "completed"
@@ -333,7 +311,13 @@ fn start_job(app: &App, r: &Run, id: &str, args: Value) -> Result<Value> {
                 &format!("Background job {status}"),
                 timeline,
             )?;
-            if run.revision == state.revision && (!token.is_cancelled() || interrupted) {
+            if run.revision == state.revision
+                && matches!(
+                    state.status.as_str(),
+                    "running" | "waiting" | "paused" | "ready"
+                )
+                && (!token.is_cancelled() || interrupted)
+            {
                 notify(db, &run.id, &format!("job:{job}"), "job", &data)?;
             }
             Ok(())
@@ -344,7 +328,7 @@ fn start_job(app: &App, r: &Run, id: &str, args: Value) -> Result<Value> {
         app.jobs.lock().remove(&key);
         app.dispatch.notify_one();
     });
-    Ok(json!({"job":id,"status":"queued"}))
+    Ok(receipt)
 }
 
 async fn work(
@@ -401,18 +385,14 @@ async fn work(
     let saved = app.transaction(|db| {
         let state = Run::get(db, &r.id)?;
         let history = r.history(db, &app.root);
-        let mut data =
-            result.unwrap_or_else(|e| json!({"error":helix_memory::redact(&e.to_string())}));
+        let mut data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
         if path.is_file() {
             if args["op"] == "image" && data["ok"] == true {
                 let bytes = fs::read(&path)?;
                 data["source_id"] = json!(history.archive_bytes(id, &bytes, "Image", true)?);
                 data["image_base64"] = json!(STANDARD.encode(bytes));
             } else {
-                let owner = Run::get(db, &r.root_run)?;
-                let shared = owner.has("workspace")
-                    && owner.grants.iter().all(|g| g == "workspace")
-                    && !owner.scheduled;
+                let shared = !r.scheduled;
                 let source = history.archive_file(id, &path, s(&args["op"]), shared)?;
                 data["source_id"] = json!(source);
                 data["preview"] = json!(history.preview(&source)?);
@@ -437,35 +417,6 @@ async fn work(
         let _ = fs::remove_file(path);
     }
     saved
-}
-
-fn approval(
-    db: &Connection,
-    r: &Run,
-    target: &str,
-    description: &str,
-    request: &Value,
-) -> Result<Value> {
-    r.check_effect(db)?;
-    let mut existing = rows(
-        db,
-        "SELECT json_quote(id) FROM questions WHERE run=? AND revision=? AND status='open' AND json_extract(approval,'$.target')=?",
-        params![r.id, r.revision, target],
-    )?;
-    let id = if let Some(id) = existing.pop() {
-        s(&id).to_owned()
-    } else {
-        let data = json!({"target":target,"request":request});
-        ask(
-            db,
-            r,
-            &json!([{"id":"decision","title":description,"options":["Decline","Approve"]}]),
-            Some(&data),
-        )?
-    };
-    Ok(
-        json!({"pending_approval":true,"question":id,"note":"Wait for the user's explicit answer. Continue independent work."}),
-    )
 }
 
 fn intent(db: &Connection, r: &Run, id: &str, account: &str, request: &Value) -> Result<()> {
@@ -515,15 +466,21 @@ fn confirmed(app: &App, r: &Run, id: &str, result: Result<Value>) -> Result<Valu
     })
 }
 
-// Approval and dispatch may be separated by a restart or a second chat.
+// Recovery may expose the same unfinished delivery to a new request.
 // Never disclose another chat's private operation ID or recipients.
 fn blocked_mail(db: &Connection, r: &Run, account: &str, args: &Value) -> Result<Option<Value>> {
+    // Confirmed reversible changes can recur. A label may have been removed
+    // between two requests to apply it, including by another mail client.
+    let delivery = matches!(
+        s(&args["action"]),
+        "send" | "reply" | "forward" | "draft_send"
+    );
     let prior = rows(
         db,
         "SELECT json_array(id,status,run) FROM effects
-        WHERE account=?1 AND request=?2 AND (run=?3 OR status IN ('executing','unknown'))
+        WHERE account=?1 AND request=?2 AND ((?4 AND run=?3) OR status IN ('executing','unknown'))
         ORDER BY rowid DESC LIMIT 1",
-        params![account, args.to_string(), r.id],
+        params![account, args.to_string(), r.id, delivery],
     )?;
     Ok(prior.first().map(|row| {
         let same_owner = row[2] == r.id;
@@ -533,44 +490,42 @@ fn blocked_mail(db: &Connection, r: &Run, account: &str, args: &Value) -> Result
 }
 
 async fn mail(app: &App, r: &Run, id: &str, a: Value, cancel: &CancellationToken) -> Result<Value> {
-    let account = r
-        .gmail
-        .as_deref()
-        .context("Gmail not enabled for this run")?;
-    let mutation = a.get("approval").is_some() || helix_gmail::is_mutation(&a);
-    let request = if let Some(question) = a["approval"].as_str() {
-        app.transaction(|db| {
-            let grant = one(
-                db,
-                "SELECT json_extract(q.approval,'$.request') FROM grants g JOIN questions q ON q.id=g.question
-                WHERE g.question=? AND g.run=? AND g.revision=? AND g.target LIKE 'gmail:%'",
-                params![question, r.id, r.revision],
-            )
-            .context("Approval is missing, expired or already used.")?;
-            ensure!(blocked_mail(db, r, account, &grant)?.is_none(), "Already submitted. Verify the original result in Gmail first.");
-            db.execute("DELETE FROM grants WHERE question=?", [question])?;
-            intent(db, r, id, account, &grant)?;
-            Ok(grant)
-        })?
-    } else if mutation {
-        let target = format!("gmail:{}", digest(format!("{account}:{a}")));
-        let description = format!(
-            "Allow this Gmail action for {account}?\n{}",
-            serde_json::to_string_pretty(&a)?
-        );
+    let account = app.transaction(|db| {
+        r.check_effect(db)?;
+        let profiles = app.profiles.lock();
+        let mailbox = &profiles["gmail"];
+        ensure!(mailbox["connected"] == true, "Connect Gmail in Settings.");
+        let current = required(mailbox, "account")?;
+        let bound = find(
+            db,
+            "SELECT gmail FROM runs WHERE thread=? AND gmail IS NOT NULL LIMIT 1",
+            [&r.thread],
+        )?;
         ensure!(
-            description.len() <= 24000,
-            "Use a smaller message or selection so the full request can be reviewed."
+            bound.as_deref().is_none_or(|expected| expected == current),
+            "Reconnect the Gmail account for this chat or start a new chat."
         );
-        return app.transaction(|db| {
-            if let Some(prior) = blocked_mail(db, r, account, &a)? {
-                return Ok(prior);
+        db.execute(
+            "UPDATE runs SET gmail=? WHERE root_run=? AND gmail IS NULL",
+            params![current, r.root_run],
+        )?;
+        Ok(current.to_owned())
+    })?;
+    let account = account.as_str();
+    let mutation = helix_gmail::is_mutation(&a);
+    if mutation {
+        let prior = app.transaction(|db| {
+            if let Some(previous) = blocked_mail(db, r, account, &a)? {
+                return Ok(Some(previous));
             }
-            approval(db, r, &target, &description, &a)
-        });
-    } else {
-        a
-    };
+            intent(db, r, id, account, &a)?;
+            Ok(None)
+        })?;
+        if let Some(previous) = prior {
+            return Ok(previous);
+        }
+    }
+    let request = a;
     let result = if let Some(g) = &app.gmail {
         g.execute(account, id, request.clone(), cancel.clone())
             .await
@@ -603,30 +558,10 @@ async fn screen(
 ) -> Result<Value> {
     let surface = required(&a, "surface")?;
     ensure!(
-        matches!(surface, "browser" | "mac" | "personal") && r.has(surface),
-        "This control surface is not enabled"
+        matches!(surface, "browser" | "mac" | "personal"),
+        "Unknown control surface"
     );
     let action = required(&a, "action")?;
-    let scope = if action == "handoff" || (action == "status" && surface == "mac") {
-        String::new()
-    } else if surface == "mac" {
-        required(&a, "bundle")?.to_owned()
-    } else if matches!(action, "handoff" | "tabs" | "disconnect") {
-        String::new()
-    } else {
-        let url = url::Url::parse(required(
-            &a,
-            if action == "open" { "url" } else { "origin" },
-        )?)?;
-        ensure!(
-            matches!(url.scheme(), "http" | "https")
-                && url.host().is_some()
-                && url.username().is_empty()
-                && url.password().is_none(),
-            "Supply a website origin without credentials"
-        );
-        url.origin().ascii_serialization()
-    };
     if !app.broker.available()
         && app.transaction(|db| {
             r.check_effect(db)?;
@@ -650,30 +585,18 @@ async fn screen(
     {
         return Ok(json!({"waiting_for":"interface","executed":false}));
     }
-    let target = format!("{surface}:{scope}");
-    let mutating = matches!(action, "type" | "click" | "upload" | "close" | "open");
-    if !scope.is_empty() {
-        let pending = app.transaction(|db| {
-            r.check_effect(db)?;
-            let authorized = find(db, "SELECT question FROM grants WHERE run=? AND revision=? AND target=?", params![r.id, r.revision, target])?.is_some();
-            if !authorized {
-                let title = format!("Let Helix view and control {scope} through {surface} for this task? You can take control at any time.");
-                return Ok(Some(approval(db, r, &target, &title, &a)?));
-            }
-            if mutating {
-                intent(db, r, id, &target, &a)?;
-            }
-            Ok(None)
-        })?;
-        if let Some(pending) = pending {
-            return Ok(pending);
+    let mutating = matches!(
+        action,
+        "type" | "click" | "upload" | "close" | "open" | "key" | "scroll"
+    );
+    app.transaction(|db| {
+        if mutating {
+            intent(db, r, id, surface, &a)
+        } else {
+            r.check_effect(db)
         }
-    }
-    let mut request = a.clone();
-    if action == "open" {
-        request["origin"] = json!(scope);
-    }
-    let result = app.broker.execute(r, request, cancel, app).await;
+    })?;
+    let result = app.broker.execute(r, a, cancel, app).await;
     let mut data = if mutating {
         confirmed(app, r, id, result)?
     } else {
@@ -691,42 +614,23 @@ async fn screen(
     Ok(data)
 }
 
-// The chat proposal cannot pick a new account, inherit unreviewed grants or create a chain
-// of scheduled tasks. Registration, approval consumption and the receipt commit together.
+// The calendar change, operation ID and receipt commit together.
 fn schedule(app: &App, r: &Run, id: &str, args: Value) -> Result<Value> {
     let result = app.transaction(|db| {
         r.check_effect(db)?;
-        if let Some(q) = args["approval"].as_str() {
-            let request = one(
-                db,
-                "SELECT json_extract(q.approval,'$.request') FROM grants g JOIN questions q ON q.id=g.question
-                WHERE g.question=? AND g.run=? AND g.revision=? AND g.target LIKE 'schedule:%'",
-                params![q, r.id, r.revision],
-            )
-            .context("Schedule approval expired or already used.")?;
-            commands::validate_accounts(&app.profiles.lock(), &request)?;
-            intent(db, r, id, &r.account, &request)?;
-            let task = helix_calendar::command(db, "create", request, now())?;
-            db.execute("DELETE FROM grants WHERE question=?", [q])?;
-            db.execute("UPDATE effects SET status='confirmed',confirmation=? WHERE id=?", params![json!({"schedule":task["id"]}).to_string(), id])?;
-            return Ok(json!({"schedule":task["id"],"next_due":task["next_due"],"zone":task["zone"]}));
-        }
-        let grants: Vec<String> = serde_json::from_value(args.get("grants").cloned().unwrap_or(json!([])))?;
-        ensure!(grants.iter().all(|g| r.has(g)), "Scheduled access must be a subset of this task's access.");
-        let gmail = grants.iter().any(|g| g == "gmail").then_some(&r.gmail);
-        let topic = if grants.iter().any(|g| g == "search") { Some(required(&args, "topic")?) } else { None };
         let request = json!({
             "title":required(&args,"title")?,"prompt":required(&args,"prompt")?,"zone":required(&args,"zone")?,
             "time":required(&args,"time")?,"date":required(&args,"date")?,"repeat":required(&args,"repeat")?,
-            "wake":args["wake"]==true,"mode":r.mode,"project":r.project,"account":r.account,"gmail":gmail,
-            "grants":grants,"topic":topic
+            "wake":args["wake"]==true,"mode":r.mode,
+            "project":if r.standalone() { calendar::TASK_FOLDER } else { &r.project },
+            "account":r.account,"gmail":r.gmail
         });
-        let target = format!("schedule:{}", digest(request.to_string()));
-        let description = format!("Create this scheduled task on your ChatGPT plan?\n{}", serde_json::to_string_pretty(&request)?);
-        approval(db, r, &target, &description, &request)
+        commands::validate_accounts(&app.profiles.lock(), &request)?;
+        intent(db, r, id, &r.account, &request)?;
+        let task = helix_calendar::command(db, "create", request, now())?;
+        db.execute("UPDATE effects SET status='confirmed',confirmation=? WHERE id=?", params![json!({"schedule":task["id"]}).to_string(), id])?;
+        Ok(json!({"schedule":task["id"],"next_due":task["next_due"],"zone":task["zone"]}))
     })?;
-    if result.get("schedule").is_some() {
-        app.schedule.notify_one();
-    }
+    app.schedule.notify_one();
     Ok(result)
 }

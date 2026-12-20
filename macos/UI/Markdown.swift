@@ -19,89 +19,107 @@ struct HelixMarkdown: View {
 }
 
 private struct MarkdownAnswer: View, Equatable {
+    @State private var stream = MarkdownStream()
     let text: String
     let sources: [MarkdownSource]
     let commentary: Bool
     let streaming: Bool
     let type: HelixTypography
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.sources == rhs.sources && lhs.commentary == rhs.commentary &&
+        lhs.streaming == rhs.streaming && lhs.type == rhs.type
+    }
+
     var body: some View {
-        let blocks = HelixMarkdown.parse(text, sources: sources)
+        let blocks = stream.blocks(text, sources: sources, streaming: streaming)
         VStack(alignment: .leading, spacing: 0) {
             ForEach(blocks.indices, id: \.self) { index in
+                // Keep completed tables, selections and code scroll positions
+                // intact while new text arrives at the end of the message.
                 let block = blocks[index]
-                blockView(block)
-                    .padding(.top, index == 0 ? 0 : spacing(before: block, after: blocks[index - 1]))
+                let previous = index > 0 ? blocks[index - 1] : nil
+                MarkdownSection(block: block, previous: previous, type: type).equatable()
             }
-            ForEach(sources, id: \.number) { source in
-                Link(destination: source.url) {
-                    HStack(spacing: 7) {
-                        Text("\(source.number)").monospacedDigit()
-                        Text(verbatim: source.title).lineLimit(1)
-                        Text(verbatim: source.url.host ?? "").lineLimit(1).foregroundStyle(Color.helixOutput)
-                        Image(systemName: "arrow.up.right").font(.caption)
-                    }
-                    .font(.callout)
-                }
-                .help(source.url.absoluteString)
-                .contextMenu {
-                    Button("Copy Link") { HelixFormat.copy(source.url.absoluteString) }
-                    Button("Open in Default Browser") { NSWorkspace.shared.open(source.url) }
-                }
-                .padding(.top, source.number == sources.first?.number ? 12 : 5)
-            }
-            if !blocks.isEmpty && !commentary && !streaming {
-                HelixCopyButton(text: text, label: "Copy response").padding(.top, 6)
+            let canCopy = !blocks.isEmpty && !commentary && !streaming
+            if canCopy || !sources.isEmpty {
+                MarkdownActions(text: canCopy ? text : nil, sources: sources)
+                    .padding(.top, 8)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
     }
+}
 
-    private func spacing(before block: MarkdownBlock, after last: MarkdownBlock) -> CGFloat {
-        if case .heading = block.kind { return 20 }
-        if case .heading = last.kind { return 9 }
-        if block.nesting.listDepth > 0 && last.nesting.listDepth > 0 { return 5 }
-        if block.nesting.quotes > 0 && last.nesting.quotes > 0 { return 4 }
-        return 12
+private struct MarkdownSection: View, Equatable {
+    let block: MarkdownBlock
+    let type: HelixTypography
+    let gap: CGFloat
+    let continuedQuotes: Int
+
+    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography) {
+        self.block = block
+        self.type = type
+        guard let previous else { gap = 0; continuedQuotes = 0; return }
+        let quotes = zip(block.nesting.quoteIDs.reversed(), previous.nesting.quoteIDs.reversed())
+        continuedQuotes = quotes.prefix(while: { $0 == $1 }).count
+        if case .heading = block.kind { gap = (type.size * 1.4).rounded() }
+        else if case .heading = previous.kind { gap = type.leading + 2 }
+        else if block.nesting.listDepth > 0, previous.nesting.listDepth > 0 {
+            gap = type.leading + (block.nesting.listDepth < previous.nesting.listDepth ? 3 : 0)
+        } else if continuedQuotes > 0 { gap = type.leading + 2 }
+        else { gap = (type.size * 0.9).rounded() }
     }
 
-    private func blockView(_ block: MarkdownBlock) -> some View {
+    var body: some View {
         let nesting = block.nesting
-        return HStack(alignment: .firstTextBaseline, spacing: 7) {
+        let quotes = min(nesting.quoteIDs.count, 3)
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
             if nesting.listDepth > 0 {
-                Text(verbatim: nesting.marker ?? "")
-                    .font(type.medium(type.size)).monospacedDigit()
+                marker
                     .foregroundStyle(Color.helixOutput)
-                    .frame(minWidth: nesting.markerWidth, alignment: .trailing)
+                    .frame(minWidth: type.size * (0.35 + 0.66 * CGFloat(nesting.markerDigits)), alignment: .trailing)
                     .fixedSize()
             }
-            content(block)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            content.frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.leading, CGFloat(min(max(nesting.listDepth - 1, 0), 4)) * 20)
-        .padding(.leading, CGFloat(min(nesting.quotes, 3)) * 12)
+        .padding(.leading, CGFloat(min(max(nesting.listDepth - 1, 0), 4)) * (type.size + 7))
+        .padding(.leading, CGFloat(quotes) * 14)
+        .padding(.top, gap)
         .overlay(alignment: .leading) {
-            if nesting.quotes > 0 {
-                HStack(spacing: 10) {
-                    ForEach(0..<min(nesting.quotes, 3), id: \.self) { _ in
-                        Capsule().fill(Color.helixControl.opacity(0.62)).frame(width: 2)
+            if quotes > 0 {
+                HStack(spacing: 11) {
+                    ForEach(0..<quotes, id: \.self) { depth in
+                        Rectangle().fill(Color.helixControl.opacity(0.55)).frame(width: 3)
+                            .padding(.top, depth < continuedQuotes ? 0 : gap)
                     }
                 }
+                .accessibilityHidden(true)
             }
         }
     }
 
-    @ViewBuilder
-    private func content(_ block: MarkdownBlock) -> some View {
+    @ViewBuilder private var marker: some View {
+        let value = block.nesting.marker ?? ""
+        if value == "☑" || value == "☐" {
+            Image(systemName: value == "☑" ? "checkmark.square" : "square")
+                .font(.system(size: type.size))
+                .accessibilityLabel(value == "☑" ? "Completed" : "Incomplete")
+        } else {
+            Text(verbatim: value).font(type.body).monospacedDigit()
+        }
+    }
+
+    @ViewBuilder private var content: some View {
         switch block.kind {
         case .paragraph:
             Text(type.styled(block.content, at: type.size))
                 .font(type.body).lineSpacing(type.leading)
-                .foregroundStyle(commentary || block.nesting.quotes > 0 ? Color.helixOutput : Color.helixConversation)
+                .foregroundStyle(block.nesting.quoteIDs.isEmpty ? Color.helixConversation : .helixOutput)
                 .fixedSize(horizontal: false, vertical: true)
         case .heading(let level):
-            let size = type.size + [7, 4, 2, 1, 0, 0][min(5, max(0, level - 1))]
+            let size = type.size + [6, 4, 2, 1, 0, 0][min(5, max(0, level - 1))]
             Text(type.styled(block.content, at: size))
                 .font(type.heading(size)).lineSpacing(3)
                 .foregroundStyle(Color.helixConversation)
@@ -118,31 +136,105 @@ private struct MarkdownAnswer: View, Equatable {
     }
 }
 
+private struct MarkdownActions: View {
+    let text: String?
+    let sources: [MarkdownSource]
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                if let text { HelixCopyButton(text: text, label: "Copy response") }
+                if !sources.isEmpty {
+                    Button { expanded.toggle() } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "globe")
+                            Text(sources.count == 1 ? "1 source" : "\(sources.count) sources")
+                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9, weight: .medium))
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.helixOutput)
+                        .frame(minHeight: 24).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint(expanded ? "Hide sources" : "Show sources")
+                }
+            }
+            if expanded {
+                ForEach(sources, id: \.number) { source in
+                    Link(destination: source.url) {
+                        HStack(spacing: 7) {
+                            Text("\(source.number)").monospacedDigit()
+                                .foregroundStyle(Color.helixOutput).frame(minWidth: 20)
+                            Text(verbatim: source.title).lineLimit(2).multilineTextAlignment(.leading)
+                            if let host = source.url.host, host != source.title {
+                                Text(verbatim: host).lineLimit(1).foregroundStyle(Color.helixOutput)
+                            }
+                            Image(systemName: "arrow.up.right").font(.caption)
+                        }
+                        .font(.callout).frame(minHeight: 22)
+                    }
+                    .help(source.url.absoluteString)
+                    .contextMenu {
+                        Button("Copy Link") { HelixFormat.copy(source.url.absoluteString) }
+                        Button("Open in Default Browser") { NSWorkspace.shared.open(source.url) }
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct HelixCodeBlock: View {
     @Environment(\.helixType) private var type
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var wrap = false
     let language: String
     let source: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(language.isEmpty ? "Code" : language)
-                    .font(.system(size: 12, weight: .medium))
-                Spacer()
-                HelixCopyButton(text: source, label: "Copy code")
-            }
-            .foregroundStyle(.secondary)
-            ScrollView(.horizontal, showsIndicators: true) {
-                Text(verbatim: source)
-                    .font(.system(size: type.monoSize, design: .monospaced))
-                    .lineSpacing(3.5)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: true, vertical: true)
-                    .padding(.bottom, 4)
+        let code = Text(contrast == .increased ? AttributedString(source) :
+                        MarkdownSyntax.highlight(source, language: language, dark: scheme == .dark))
+            .font(.system(size: type.monoSize, design: .monospaced))
+            .foregroundStyle(Color.helixConversation)
+            .lineSpacing(4)
+            .textSelection(.enabled)
+            .padding(.horizontal, 14).padding(.top, 2).padding(.bottom, 14)
+        ViewThatFits(in: .horizontal) {
+            panel(overflow: false) { code.fixedSize() }
+            panel(overflow: true) {
+                if wrap {
+                    code.fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ScrollView(.horizontal) { code.fixedSize() }
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
-        .padding(.horizontal, 14).padding(.vertical, 9)
-        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 12))
+        .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.helixLine, lineWidth: 0.5))
+    }
+
+    private func panel(overflow: Bool, @ViewBuilder code: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                Text(verbatim: language.isEmpty ? "Code" : language)
+                    .font(.system(size: 12, design: .monospaced)).lineLimit(1)
+                Spacer()
+                if overflow {
+                    HelixIconButton(wrap ? "arrow.left.and.right" : "return",
+                                    wrap ? "Scroll long lines" : "Wrap long lines", size: 24) {
+                        wrap.toggle()
+                    }
+                }
+                HelixCopyButton(text: source, label: "Copy code")
+            }
+            .foregroundStyle(Color.helixOutput)
+            .padding(.leading, 14).padding(.trailing, 8).frame(height: 34)
+            code()
+        }
     }
 }
 
@@ -156,7 +248,7 @@ private struct HelixCopyButton: View {
             HelixFormat.copy(text)
             copied = true
         }
-        .foregroundStyle(.secondary)
+        .foregroundStyle(Color.helixOutput)
         .task(id: copied) {
             if copied {
                 try? await Task.sleep(for: .seconds(1.5))

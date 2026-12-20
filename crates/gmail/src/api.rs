@@ -297,7 +297,7 @@ impl<'a> Api<'a> {
         let kind = kind(args)?;
         ensure!(
             args.get("q").is_none(),
-            "Search first and approve the exact list of Gmail IDs."
+            "Use search first, then pass the matching message or thread IDs without q."
         );
         let (route, body) = match action {
             "trash" => ("trash", None),

@@ -67,15 +67,15 @@ struct HelixActivityItem: Identifiable {
     @State private var hover = false
 
     var body: some View {
-        let presented = session.shownPanel?.isActivity == true
+        let presented = session.activityPresented
         let count = session.current && !session.composingNewChat ? [HelixActivityItem.Kind.subagent, .command].reduce(0) { total, kind in
             total + session.snapshot.rows(kind.rawValue).lazy.filter(HelixActivityItem.isActive).count
         } : 0
         Button {
-            if presented { session.activityPanel = nil } else { session.showActivity() }
+            if presented { session.closeActivity() } else { session.showActivity() }
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "list.bullet").font(.system(size: 14, weight: .medium))
+                Image(systemName: "list.bullet.circle").font(.system(size: 14, weight: .medium))
                 if count > 0 {
                     Text(String(count))
                         .font(.system(size: 11, weight: .semibold).monospacedDigit())
@@ -95,6 +95,12 @@ struct HelixActivityItem: Identifiable {
         .accessibilityLabel(presented ? "Hide activity" : "Show subagents and background commands")
         .accessibilityValue("\(count) active")
         .help(presented ? "Hide activity" : "Show subagents and background commands")
+        .popover(isPresented: Binding(
+            get: { session.activityPresented && !session.activityPinned },
+            set: { if !$0 && !session.activityPinned { session.closeActivity() } }
+        ), arrowEdge: .bottom) {
+            HelixActivityPopover(session: session)
+        }
     }
 }
 
@@ -107,7 +113,7 @@ struct HelixActivityItem: Identifiable {
             section(.subagent)
             section(.command)
             Spacer()
-            HelixIconButton("xmark", "Hide activity", size: 23) { session.activityPanel = nil }
+            HelixIconButton("xmark", "Hide activity", size: 23) { session.closeActivity() }
         }
         .padding(.horizontal, 18)
         .frame(height: 30)
@@ -134,83 +140,114 @@ struct HelixActivityItem: Identifiable {
     }
 }
 
-@MainActor struct HelixActivityList: View {
+private extension HelixInspector {
+    var isCommand: Bool {
+        if case .activity(let item) = self { return item.kind == .command }
+        return false
+    }
+}
+
+/// Choosing a row keeps the same popover alive. Pinning it is the only
+/// action that can change the reading column or persist across a restart.
+@MainActor struct HelixActivityPopover: View {
     @ObservedObject var session: HelixSession
-    @State private var agents = HelixActivitySection.Disclosure()
-    @State private var commands = HelixActivitySection.Disclosure()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            section(.subagent, disclosure: $agents)
-            Divider().padding(.horizontal, 8)
-            section(.command, disclosure: $commands)
+        let panel = session.activityPanel ?? .activityList
+        let agents = HelixActivityItem.items(.subagent, in: session)
+        let jobs = HelixActivityItem.items(.command, in: session)
+        let count = agents.count + jobs.count
+        let sections = [agents.filter(\.active), jobs.filter(\.active)].filter { !$0.isEmpty }
+        let live = sections.reduce(0) { $0 + $1.count }
+        let visible = live == 0 ? count : live
+        let height = count == 0 ? 145 : min(465, 80 + max(1, sections.count) * 34 + visible * 49 + (live > 0 && count > live ? 45 : 0))
+        HelixSidePanel(session: session, inspector: panel)
+            .frame(width: 404, height: panel.isActivityDetail ? (panel.isCommand ? 335 : 465) : CGFloat(height))
+            .background(Color.helixSidebar)
+    }
+}
+
+@MainActor struct HelixActivityList: View {
+    @ObservedObject var session: HelixSession
+    @State private var recentVisible = false
+
+    var body: some View {
+        let agents = HelixActivityItem.items(.subagent, in: session)
+        let jobs = HelixActivityItem.items(.command, in: session)
+        let active = (agents + jobs).filter(\.active)
+        let recent = (agents + jobs).filter { !$0.active }.sorted {
+            $0.record.number("ended") > $1.record.number("ended")
+        }
+        VStack(alignment: .leading, spacing: 10) {
+            if agents.isEmpty && jobs.isEmpty {
+                Label("No background work yet", systemImage: "moon")
+                    .foregroundStyle(Color.helixOutput)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 26)
+            } else {
+                section("Subagents", agents.filter(\.active))
+                section("Background commands", jobs.filter(\.active))
+                if !recent.isEmpty {
+                    if !active.isEmpty { Divider().padding(.horizontal, 8) }
+                    if active.isEmpty {
+                        section("Recent", recent)
+                    } else {
+                        DisclosureGroup(isExpanded: $recentVisible) {
+                            items(recent)
+                        } label: {
+                            Text("Recent · \(recent.count)").font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(Color.helixOutput)
+                        }
+                        .padding(.leading, 8)
+                    }
+                }
+            }
         }
         .padding(10)
     }
 
-    private func section(_ kind: HelixActivityItem.Kind, disclosure: Binding<HelixActivitySection.Disclosure>) -> some View {
-        HelixActivitySection(kind: kind, items: HelixActivityItem.items(kind, in: session), disclosure: disclosure) { item in
-            if let current = item.latest(in: session) { session.showActivity(current) }
+    @ViewBuilder private func section(_ title: String, _ rows: [HelixActivityItem]) -> some View {
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(title)
+                    Spacer()
+                    Text(String(rows.count))
+                }
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(Color.helixOutput)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, 9)
+                .frame(height: 23)
+                items(rows)
+            }
+        }
+    }
+
+    private func items(_ rows: [HelixActivityItem]) -> some View {
+        ForEach(rows) { item in
+            HelixActivityRow(item: item) {
+                if let current = item.latest(in: session) { session.showActivity(current) }
+            }
         }
     }
 }
 
-private struct HelixActivitySection: View {
-    struct Disclosure {
-        var expanded = true
-        var showAll = false
-    }
-
-    let kind: HelixActivityItem.Kind
-    let items: [HelixActivityItem]
-    @Binding var disclosure: Disclosure
-    let select: (HelixActivityItem) -> Void
-    private var limit: Int { max(5, items.prefix(while: \.active).count) }
+/// Derive a stable mark from the run instead of exposing its storage key.
+struct HelixAgentMark: View {
+    let id: String
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            if items.isEmpty {
-                header
-            } else {
-                Button { disclosure.expanded.toggle() } label: { header }
-                    .buttonStyle(.plain)
-                    .accessibilityValue(disclosure.expanded ? "Expanded" : "Collapsed")
-                    .help("Active and recent work in this chat")
-            }
-            if disclosure.expanded {
-                ForEach(items.prefix(disclosure.showAll ? items.count : limit)) { item in
-                    HelixActivityRow(item: item) { select(item) }
-                }
-                if items.count > limit {
-                    Button(disclosure.showAll ? "Show fewer" : "Show \(items.count - limit) more") {
-                        disclosure.showAll.toggle()
-                    }
-                    .buttonStyle(.link)
-                    .font(.callout)
-                    .padding(.leading, 31)
-                    .frame(height: 24)
-                }
-            }
-        }
-    }
-
-    private var header: some View {
-        HStack(spacing: 6) {
-            Text(kind.title).font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color.helixConversation)
-            Spacer()
-            Text(items.isEmpty ? "None yet" : String(items.count))
-                .font(.callout.monospacedDigit())
-            if !items.isEmpty {
-                Image(systemName: disclosure.expanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 10, weight: .medium))
-                    .frame(width: 13)
-            }
-        }
-        .foregroundStyle(Color.helixOutput)
-        .padding(.horizontal, 8)
-        .frame(height: 27)
-        .contentShape(Rectangle())
+        let index = id.utf8.reduce(0) { ($0 * 31 + Int($1)) % 4093 }
+        let symbols = ["diamond.fill", "fanblades.fill", "seal.fill", "suit.club.fill", "hexagon.fill", "sparkle"]
+        let colors: [Color] = [.purple, .cyan, .orange, .indigo, .teal, .pink]
+        Image(systemName: symbols[index % symbols.count])
+            .font(.system(size: 13))
+            .foregroundStyle(colors[(index / symbols.count) % colors.count])
+            .brightness(scheme == .dark ? 0.12 : -0.08)
+            .frame(width: 16, height: 16)
+            .accessibilityHidden(true)
     }
 }
 
@@ -222,26 +259,38 @@ private struct HelixActivityRow: View {
     var body: some View {
         let state = item.state
         Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: state.symbol)
-                    .foregroundStyle(state.color)
-                    .frame(width: 15)
-                    .accessibilityHidden(true)
-                Text(verbatim: item.title)
-                    .font(item.kind == .command ? .system(size: 12, design: .monospaced) : .body)
-                    .foregroundStyle(Color.helixConversation)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(item.kind == .command ? 1 : 2)
-                Spacer(minLength: 0)
-                Text(state.text)
-                    .font(.callout)
+            HStack(spacing: 10) {
+                if item.kind == .subagent {
+                    HelixAgentMark(id: item.id)
+                } else {
+                    Image(systemName: "terminal").foregroundStyle(Color.helixOutput).frame(width: 16)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: item.title)
+                        .font(item.kind == .command ? .system(size: 12.5, design: .monospaced) : .body)
+                        .foregroundStyle(Color.helixConversation)
+                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Image(systemName: state.symbol).foregroundStyle(state.color)
+                        Text(state.text)
+                        if item.active && item.record.number("started") > 0 {
+                            Text("·").accessibilityHidden(true)
+                            HelixElapsed(started: item.record.number("started"))
+                        } else if item.record.number("ended") > 0 {
+                            Text("·").accessibilityHidden(true)
+                            let ended = Date(timeIntervalSince1970: Double(item.record.number("ended")))
+                            Text(ended.formatted(date: Calendar.current.isDateInToday(ended) ? .omitted : .abbreviated, time: .shortened))
+                                .lineLimit(1)
+                        }
+                    }
+                    .font(.system(size: 11.5))
                     .foregroundStyle(Color.helixOutput)
-                    .fixedSize()
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 7)
-            .frame(minHeight: 33)
-            .background(hover ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .padding(.horizontal, 9).padding(.vertical, 7)
+            .background(hover ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 8))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

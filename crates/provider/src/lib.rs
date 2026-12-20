@@ -219,18 +219,11 @@ impl Provider {
                 Err(e) => return Err(e),
             }
         };
-        let (subject, email) = self
+        let account = self
             .0
             .http
             .validate_identity(&credentials, &grant.client, &attempt.nonce, selected)
             .await?;
-        let account = if let Some(existing) = selected {
-            let mut account = existing.clone();
-            account.email = email;
-            account
-        } else {
-            Account::register(grant.client, subject, email)
-        };
         Ok((account, credentials))
     }
 

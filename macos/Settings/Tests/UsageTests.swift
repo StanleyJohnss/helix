@@ -22,6 +22,9 @@ struct UsageTests {
         precondition(report.current(at: start + 869).count == 1)
         precondition(report.current(at: start + 870).isEmpty)
         precondition(report.ticks.contains(start + 870))
+        precondition(report.previous(at: start + 870).map(\.period) == [.weekly])
+        precondition(report.previous(at: start + 190800).isEmpty)
+        precondition(report.ticks.contains(start + 190800))
         precondition(report.current(at: start - 1).isEmpty)
 
         // A cached provider payload from the previous selection cannot supply
@@ -29,6 +32,20 @@ struct UsageTests {
         for change: Object in [["account": "B"], ["pending_removal": true], ["connected": false]] {
             precondition(UsageSource.report(for: provider.merging(change) { _, new in new }) == nil)
         }
+        // A provider can return periods other than the three familiar
+        // durations, or omit the duration while supplying a balance.
+        var varied = provider
+        varied["limits"] = ["account": "A", "observed_at": observed, "windows": [
+            ["period": "primary", "window_minutes": 60, "used": 82, "remaining": 18],
+            ["period": "secondary", "used": 16, "remaining": 84]
+        ]] as Object
+        guard let variedReport = UsageSource.report(for: varied) else {
+            print("Rejected valid 60-minute and unspecified periods")
+            exit(1)
+        }
+        precondition(variedReport.current(at: start).map(\.label) == ["1-hour limit", "Secondary limit"])
+        precondition(variedReport.current(at: start + 900).isEmpty)
+
         var unknown = provider
         unknown["limits"] = nil
         unknown["usage"] = ["input_tokens": 1_250_000]

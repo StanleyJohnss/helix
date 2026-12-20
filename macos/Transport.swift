@@ -162,6 +162,20 @@ final class Transport {
         }
     }
 
+    /// Preserve the user's toolchain and proxy settings across a service start
+    /// or interface restart. Only the updater can request a pending migration.
+    static var launchEnvironment: [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["HELIX_UPDATE_PENDING"] = nil
+        env["HELIX_UI_SMOKE"] = nil
+        #if HELIX_UI_TESTING
+        env["HELIX_FIXTURE"] = "1"
+        env["HELIX_HOME"] = root.path
+        env["HOME"] = root.path
+        #endif
+        return env
+    }
+
     private func launch() throws {
         let process = Process()
         guard let file = try? service.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
@@ -171,17 +185,7 @@ final class Transport {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-        let names = ["USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "SHELL",
-                     "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"]
-        var env = ProcessInfo.processInfo.environment.filter { names.contains($0.key.uppercased()) }
-        env["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
-        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
-        #if HELIX_UI_TESTING
-        env["HELIX_FIXTURE"] = "1"
-        env["HELIX_HOME"] = Self.root.path
-        env["HELIX_UPDATE_SMOKE"] = ProcessInfo.processInfo.environment["HELIX_UPDATE_SMOKE"]
-        #endif
-        process.environment = env
+        process.environment = Self.launchEnvironment
         do { try process.run() } catch { throw LinkError.launch }
         launched = .now
     }

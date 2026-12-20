@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UserNotifications
 
@@ -53,6 +54,7 @@ enum HelixRestartError: LocalizedError {
     private var showedPlanNotice = false
     private var statusSignature: [String] = []
     private var chatFonts: NSMenu?
+    private var appearanceChanges: AnyCancellable?
     var exitCode: Int32 = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -81,6 +83,17 @@ enum HelixRestartError: LocalizedError {
         session.typography.system = defaults.bool(forKey: "SystemChatFont")
         #endif
         NSApp.mainMenu = mainMenu()
+        appearanceChanges = session.appearance.$typography.removeDuplicates().dropFirst().sink { [weak self] type in
+            guard let self else { return }
+            self.session.objectWillChange.send()
+            for item in self.chatFonts?.items ?? [] {
+                item.state = (item.tag == 1) == type.system ? .on : .off
+            }
+            #if !HELIX_UI_TESTING
+            UserDefaults.standard.set(type.system, forKey: "SystemChatFont")
+            UserDefaults.standard.set(Int(type.size), forKey: "ChatTextSize")
+            #endif
+        }
         main = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
             styleMask: [.titled, .fullSizeContentView, .closable, .resizable, .miniaturizable],
@@ -93,6 +106,9 @@ enum HelixRestartError: LocalizedError {
         main.minSize = NSSize(width: 540, height: 460)
         main.isReleasedWhenClosed = false
         main.delegate = self
+        session.readingWindow = { [weak main] in
+            main?.isKeyWindow == true && main?.occlusionState.contains(.visible) == true
+        }
         let host = NSHostingView(rootView: HelixWindow(session: session))
         host.safeAreaRegions = []
         host.sizingOptions = []
@@ -144,6 +160,7 @@ enum HelixRestartError: LocalizedError {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
         configuration.arguments = ["--reopen-mac-controls"]
+        configuration.environment = Transport.launchEnvironment
         #if HELIX_UI_TESTING
         var path = [CChar](repeating: 0, count: Int(PATH_MAX))
         guard Transport.validFixture, session.fixture,
@@ -153,10 +170,7 @@ enum HelixRestartError: LocalizedError {
             throw CocoaError(.fileReadNoPermission)
         }
         configuration.activates = false
-        configuration.environment = [
-            "HELIX_FIXTURE": "1", "HELIX_HOME": Transport.root.path,
-            "HELIX_UI_SMOKE": Transport.root.appendingPathComponent("smoke.json").path
-        ]
+        configuration.environment["HELIX_UI_SMOKE"] = Transport.root.appendingPathComponent("smoke.json").path
         #endif
         try session.prepareRestart(forUpdate: false)
         main.orderOut(nil)
@@ -184,14 +198,17 @@ enum HelixRestartError: LocalizedError {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if HelixBrowserBroker.shared.owner != nil { HelixBrowserBroker.shared.handoff() }
+        HelixBrowserBroker.shared.suspendInput()
         if let item { NSStatusBar.system.removeStatusItem(item) }
     }
 
+    func windowDidBecomeKey(_ notification: Notification) { session.markViewed() }
+    func windowDidChangeOcclusionState(_ notification: Notification) { session.markViewed() }
+
     func windowWillClose(_ notification: Notification) {
         if let window = notification.object as? NSWindow, window === main {
+            HelixBrowserBroker.shared.suspendInput()
             HelixBrowserBroker.shared.hideBrowser()
-            if HelixBrowserBroker.shared.owner != nil { HelixBrowserBroker.shared.handoff() }
         }
     }
 
@@ -233,7 +250,7 @@ enum HelixRestartError: LocalizedError {
             settings = window
         }
         let view = HelixSettings(
-            transport: session.transport, initialPane: pane, snapshot: session.snapshot,
+            transport: session.transport, initialPane: pane, snapshot: session.snapshot, appearance: session.appearance,
             onChange: { [weak self] in self?.session.reload() },
             onStop: { [weak self] in
                 self?.settings?.close()
@@ -292,8 +309,12 @@ enum HelixRestartError: LocalizedError {
             edit.addItem(withTitle: title, action: action, keyEquivalent: key)
         }
         let view = submenu("View")
-        view.addItem(withTitle: "Toggle Sidebar", action: #selector(toggleSidebar), keyEquivalent: "s")
-            .keyEquivalentModifierMask = [.command, .control]
+        view.addItem(withTitle: "Toggle Sidebar", action: #selector(toggleSidebar), keyEquivalent: "b").target = self
+        let alternate = view.addItem(withTitle: "Toggle Sidebar", action: #selector(toggleSidebar), keyEquivalent: "s")
+        alternate.target = self
+        alternate.keyEquivalentModifierMask = [.command, .control]
+        alternate.isHidden = true
+        alternate.allowsKeyEquivalentWhenHidden = true
         view.addItem(withTitle: "Scheduled Tasks", action: #selector(scheduled), keyEquivalent: "2")
         view.addItem(withTitle: "Questions", action: #selector(showQuestions), keyEquivalent: "3")
         view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
@@ -332,15 +353,7 @@ enum HelixRestartError: LocalizedError {
 
     private func setUpStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let url = Bundle.main.url(forResource: "helixTemplate", withExtension: "png"),
-           let icon = NSImage(contentsOf: url) {
-            if let large = Bundle.main.url(forResource: "helixTemplate@2x", withExtension: "png"),
-               let rep = NSImageRep(contentsOf: large) {
-                rep.size = NSSize(width: 18, height: 18)
-                icon.addRepresentation(rep)
-            }
-            icon.size = NSSize(width: 18, height: 18)
-            icon.isTemplate = true
+        if let icon = HelixMark.template {
             item.button?.image = icon
         } else {
             item.button?.title = "Helix"
@@ -427,19 +440,12 @@ enum HelixRestartError: LocalizedError {
     @objc private func newChat() { showMain(); session.newChat() }
     @objc private func changeFont(_ sender: NSMenuItem) {
         session.typography.system = sender.tag == 1
-        for option in chatFonts?.items ?? [] { option.state = option.tag == sender.tag ? .on : .off }
-        #if !HELIX_UI_TESTING
-        UserDefaults.standard.set(session.typography.system, forKey: "SystemChatFont")
-        #endif
     }
 
     @objc private func changeTextSize(_ sender: NSMenuItem) {
         let points = sender.tag == 0 ? HelixTypography.normal : Int(session.typography.size) + sender.tag
         guard HelixTypography.sizes.contains(points) else { return }
         session.typography.size = CGFloat(points)
-        #if !HELIX_UI_TESTING
-        UserDefaults.standard.set(points, forKey: "ChatTextSize")
-        #endif
     }
     @objc private func newProject() { showMain(); if session.connected { session.dialog = .newProject } }
     @objc private func scheduled() { session.show(.scheduled) }
@@ -451,7 +457,7 @@ enum HelixRestartError: LocalizedError {
         session.inspector = .usage
     }
     @objc private func takeControl() { HelixBrowserBroker.shared.handoff() }
-    @objc private func toggleSidebar() { showMain(); session.sidebar.toggle() }
+    @objc private func toggleSidebar() { session.openWindow(); session.sidebar.toggle() }
     @objc private func manageService() {
         showMain()
         if session.stopped { session.start() }

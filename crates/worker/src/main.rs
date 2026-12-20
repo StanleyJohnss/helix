@@ -1,5 +1,4 @@
-//! This executable runs *inside* Seatbelt. It accepts no project root,
-//! credentials, output file, service socket or run identifiers.
+//! Run a job in a process group supervised by the Helix service.
 mod code;
 mod local;
 
@@ -29,14 +28,10 @@ fn run() -> Result<u8> {
         .nth(2)
         .context("Missing supervisor")?
         .parse::<libc::pid_t>()?;
-    // The forbidden metadata probe is only a startup assertion. Process
-    // isolation comes from the policy installed by sandbox-exec before exec.
+    // SAFETY: these calls only inspect the supervisor and process group.
     ensure!(
-        unsafe { libc::getpgrp() == libc::getpid() && libc::getppid() == parent }
-            && parent > 1
-            && std::fs::metadata("/private/etc/hosts")
-                .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
-        "Refusing to run without project isolation"
+        parent > 1 && unsafe { libc::getpgrp() == libc::getpid() && libc::getppid() == parent },
+        "Run the worker under the Helix service"
     );
     // macOS has no Linux-style parent-death signal. Reap this group on an
     // abrupt service exit, without looking up any persisted PID.
@@ -44,7 +39,7 @@ fn run() -> Result<u8> {
         loop {
             thread::sleep(Duration::from_millis(250));
             // SAFETY: getppid observes this child's parent. The process is its
-            // own group leader and the sandbox prohibits leaving that group.
+            // own group leader. Signal only processes still in this group.
             if unsafe { libc::getppid() } != parent {
                 unsafe { libc::kill(0, libc::SIGKILL) };
                 std::process::exit(1);
@@ -80,10 +75,7 @@ fn run() -> Result<u8> {
     }
 
     let mut input = String::new();
-    io::stdin()
-        .take(1024 * 1024 + 1)
-        .read_to_string(&mut input)?;
-    ensure!(input.len() <= 1024 * 1024, "Job input exceeds 1 MiB");
+    io::stdin().read_to_string(&mut input)?;
     match op.as_str() {
         "code" => code::run(&input)?,
         "patch" => println!("{}", local::patch(&input)?),
@@ -99,8 +91,6 @@ fn bash() -> Command {
     // keeping model-supplied text out of the process list.
     let mut bash = Command::new("/bin/bash");
     bash.args([
-        "--noprofile",
-        "--norc",
         "-e",
         "-o",
         "pipefail",

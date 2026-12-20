@@ -143,8 +143,7 @@ def wait_for(predicate, message, timeout=30):
 
 def workload(home, threads):
     def start(prompt):
-        return [call(home, "send", thread=thread, text=prompt, mode="local",
-                     grants=["workspace"])["run"] for thread in threads]
+        return [call(home, "send", thread=thread, text=prompt, mode="local")["run"] for thread in threads]
 
     def reached(expected):
         status = {t["id"]: t["status"] for t in call(home, "snapshot")["threads"]}

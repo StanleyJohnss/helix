@@ -7,12 +7,14 @@ struct ScheduledTasksView: View {
     let onChange: () -> Void
     let onRun: (String) -> Void
     let onSettings: (String) -> Void
-    let onNewProject: (() -> Void)?
     private let context: PlannerContext
     private let tasks: [PlannerSchedule]?
     private let threadCount: Int
 
     @State private var selected: String?
+    @State private var query = PlannerQuery()
+    @State private var listPosition: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editor: PlannerDraft?
     @State private var cancelling: PlannerSchedule?
     @State private var changing = false
@@ -24,13 +26,11 @@ struct ScheduledTasksView: View {
     @State private var check = 0
 
     init(transport: Transport, snapshot: [String: Any], onChange: @escaping () -> Void,
-         onRun: @escaping (String) -> Void, onSettings: @escaping (String) -> Void,
-         onNewProject: (() -> Void)? = nil) {
+         onRun: @escaping (String) -> Void, onSettings: @escaping (String) -> Void) {
         self.transport = transport
         self.onChange = onChange
         self.onRun = onRun
         self.onSettings = onSettings
-        self.onNewProject = onNewProject
         context = PlannerContext(snapshot)
         tasks = try? plannerDecode([PlannerSchedule].self, snapshot["schedules"] ?? [])
         threadCount = (snapshot["threads"] as? [PlannerContext.Object])?.count ?? 0
@@ -43,10 +43,25 @@ struct ScheduledTasksView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let tasks {
-                if let task = tasks.first(where: { $0.id == selected }) {
-                    detail(task)
-                } else {
-                    overview(tasks)
+                GeometryReader { proxy in
+                    let width = proxy.size.width
+                    let task = tasks.first { $0.id == selected }
+                    let split = task != nil && width >= 840
+                    let listWidth = split ? min(420, max(320, width * 0.38)) : width
+                    HStack(spacing: 0) {
+                        if task == nil || split {
+                            PlannerList(tasks: tasks, context: context, width: listWidth, query: $query,
+                                        selected: $selected, scrollPosition: $listPosition) { createTask }
+                                .frame(width: listWidth)
+                        }
+                        if let task {
+                            if split { Color.helixLine.frame(width: 1) }
+                            detail(task, split: split)
+                                .id(task.id)
+                                .transition(.opacity)
+                        }
+                    }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: selected)
                 }
             } else {
                 ContentUnavailableView("Couldn’t load scheduled tasks", systemImage: "calendar.badge.exclamationmark")
@@ -69,7 +84,13 @@ struct ScheduledTasksView: View {
             check += 1
         }
         .sheet(item: $editor) { draft in
-            ScheduleEditor(draft: draft, context: context, wakeAvailable: wakeAvailable, transport: transport) { id in
+            let current = tasks?.first { $0.id == draft.source?.id }
+            ScheduleEditor(draft: draft, context: context, wakeAvailable: wakeAvailable, transport: transport,
+                           editingActiveRun: current?.activeRun != nil) { id in
+                if draft.source == nil {
+                    query = PlannerQuery()
+                    listPosition = id
+                }
                 selected = id
                 onChange()
             }
@@ -132,55 +153,12 @@ struct ScheduledTasksView: View {
             .font(.callout)
             Spacer(minLength: 0)
             Button("Manage…") { onSettings("background") }
+                .buttonStyle(.link)
                 .help("Manage background runs and Mac wake")
                 .accessibilityLabel("Manage background runs and Mac wake")
         }
         .padding(.horizontal, 22)
-        .padding(.vertical, 12)
-    }
-
-    private func overview(_ tasks: [PlannerSchedule]) -> some View {
-        let current = tasks.filter { !$0.ended }
-        let ended = tasks.filter(\.ended)
-        return VStack(spacing: 0) {
-            if tasks.isEmpty {
-                ContentUnavailableView {
-                    Label("No scheduled tasks", systemImage: "calendar.badge.clock")
-                } description: {
-                    Text("Run a task once, daily, on weekdays, or weekly.\nHelix combines missed runs when your Mac wakes.")
-                } actions: {
-                    createTask
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                HStack {
-                    Text("Upcoming").font(.title2.weight(.semibold))
-                    Spacer()
-                    createTask
-                }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 14)
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        if current.isEmpty {
-                            Text("No upcoming runs").foregroundStyle(.secondary).padding(.vertical)
-                        }
-                        ForEach(current.sorted(by: { ($0.nextDue ?? .max) < ($1.nextDue ?? .max) })) { task in
-                            row(task)
-                        }
-                        if !ended.isEmpty {
-                            Text("Past tasks")
-                                .font(.title3.weight(.semibold))
-                                .padding(.top, 24)
-                                .padding(.bottom, 8)
-                            ForEach(ended) { task in row(task) }
-                        }
-                    }
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 24)
-                }
-            }
-        }
+        .padding(.vertical, 10)
     }
 
     @ViewBuilder private var createTask: some View {
@@ -188,151 +166,152 @@ struct ScheduledTasksView: View {
             Button {
                 editor = PlannerDraft(context: context)
             } label: {
-                Label("New task", systemImage: "plus")
-            }
-            .buttonStyle(.borderedProminent)
-        } else if context.projects.isEmpty {
-            if let onNewProject {
-                Button("Create project…", action: onNewProject)
-                    .help("Create a project, then return here to schedule its first task")
-            } else {
-                Text("Create a project in the sidebar first.").foregroundStyle(.secondary)
-            }
-        } else {
-            Button(context.connected ? "Review ChatGPT plan…" : "Connect ChatGPT…") { onSettings("chatgpt") }
-        }
-    }
-
-    private func row(_ task: PlannerSchedule) -> some View {
-        VStack(spacing: 0) {
-            Button {
-                selected = task.id
-            } label: {
-                HStack(alignment: .center, spacing: 12) {
-                    Image(systemName: task.repeat == "once" ? "calendar" : "arrow.triangle.2.circlepath")
-                        .frame(width: 22)
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(task.title).font(.headline).lineLimit(2)
-                        Text(context.projectName(task.project) + " · " + task.timing)
-                            .foregroundStyle(.secondary)
-                        if let next = task.nextDue {
-                            Text("Next · \(plannerStamp(next, zone: task.zone))")
-                        }
-                        if let last = task.last {
-                            Text("Last run · \(last.status.capitalized)" + (last.delay.isEmpty ? "" : " · " + last.delay))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .font(.callout)
-                    .multilineTextAlignment(.leading)
-                    Spacer(minLength: 2)
-                    status(task)
-                    Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                HStack(spacing: 5) {
+                    Image(systemName: "plus")
+                    Text("Add")
                 }
-                .padding(.vertical, 14)
-                .contentShape(Rectangle())
+                .font(.system(size: 13, design: .monospaced))
+                .padding(.horizontal, 15)
+                .frame(height: 32)
+                .foregroundStyle(Color.helixCanvas)
+                .background(Color.helixConversation, in: Capsule())
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            Divider()
+            .accessibilityLabel("Add scheduled task")
+            .help("Add scheduled task")
+        } else {
+            Button(context.connected ? "Review plan…" : "Connect ChatGPT…") { onSettings("chatgpt") }
         }
     }
 
-    private func status(_ task: PlannerSchedule) -> some View {
-        let issue = task.status == "active" ? context.accessIssue(for: task) : nil
-        let blocked = task.blocked != nil || issue != nil
-        let label = issue != nil ? "Needs setup" : blocked ? "Waiting" : task.status.capitalized
-        return Label(label, systemImage: blocked ? "exclamationmark.circle" :
-                        task.status == "paused" ? "pause.circle" :
-                        task.ended ? "clock.arrow.circlepath" : "clock")
-            .font(.callout)
-            .foregroundStyle(blocked ? Color.orange : .secondary)
-            .help(issue?.message ?? task.blocked ?? label)
-    }
-
-    private func detail(_ task: PlannerSchedule) -> some View {
+    private func detail(_ task: PlannerSchedule, split: Bool) -> some View {
         VStack(spacing: 0) {
-            HStack {
-                Button {
-                    selected = nil
-                } label: {
-                    Label("All tasks", systemImage: "chevron.left")
+            HStack(spacing: 12) {
+                if split {
+                    Label(context.projectName(task.project), systemImage: "folder")
+                        .lineLimit(1)
+                        .help(context.projectName(task.project))
+                } else {
+                    Button {
+                        selected = nil
+                    } label: {
+                        Label("All tasks", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.borderless)
-                Spacer()
+                Spacer(minLength: 0)
                 if changing { ProgressView().controlSize(.small) }
                 if task.canEdit {
-                    Button("Edit…") { editor = PlannerDraft(context: context, source: task) }
                     let paused = task.status == "paused"
                     Button(paused ? "Resume" : "Pause") { change(task, paused ? "resume" : "pause") }
+                        .buttonStyle(.plain)
+                    Button {
+                        editor = PlannerDraft(context: context, source: task)
+                    } label: {
+                        Label("Edit", systemImage: "pencil")
+                    }
+                    .buttonStyle(.plain)
                 }
                 if !task.ended {
-                    Button("Cancel task…", role: .destructive) { cancelling = task }
+                    Menu {
+                        Button("Cancel task…", role: .destructive) { cancelling = task }
+                    } label: {
+                        Label("More task actions", systemImage: "ellipsis")
+                            .labelStyle(.iconOnly)
+                            .frame(width: 26, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .accessibilityLabel("More task actions")
+                }
+                if split {
+                    HelixIconButton("xmark", "Close task details") { selected = nil }
                 }
             }
             .disabled(changing)
-            .padding(.horizontal, 22)
-            .padding(.vertical, 14)
+            .foregroundStyle(Color.helixOutput)
+            .padding(.horizontal, 24)
+            .frame(height: 54)
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(task.title).font(.title.weight(.semibold)).textSelection(.enabled)
-                        Spacer()
-                        status(task)
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(verbatim: task.title)
+                            .font(.system(size: 18, weight: .medium, design: .monospaced))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityAddTraits(.isHeader)
+                            .textSelection(.enabled)
+                        Label("\(task.timing) · \(task.zone)", systemImage: "calendar")
+                            .foregroundStyle(Color.helixOutput)
+                        if let next = task.nextDue {
+                            Text("Next run · \(plannerStamp(next, zone: task.zone))").monospacedDigit()
+                        } else if task.ended || task.status == "paused" {
+                            Text(task.status.capitalized).fontWeight(.medium)
+                        }
                     }
-                    Text(task.prompt).textSelection(.enabled)
-                    Divider()
-                    summary(task)
+                    notices(task)
+                    PlannerInstructions(prompt: task.prompt)
+                    summary(task, split: split)
                     Divider()
                     PlannerHistory(task: task, transport: transport, onRun: onRun)
                         .id([task.id, task.last?.runId, task.last?.status, String(historyVersion)])
                 }
                 .frame(maxWidth: 700, alignment: .leading)
-                .padding(.horizontal, 22)
-                .padding(.vertical, 14)
+                .padding(.horizontal, 26)
+                .padding(.bottom, 24)
                 .frame(maxWidth: .infinity)
             }
         }
+        .foregroundStyle(Color.helixConversation)
     }
 
-    private func summary(_ task: PlannerSchedule) -> some View {
-        let access = PlannerDraft.access.filter { task.grants.contains($0.0) }.map(\.1)
-        return VStack(alignment: .leading, spacing: 10) {
-            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 10) {
-                field("Project", context.projectName(task.project))
-                field("Profile", context.profileName(task.account))
-                field("Schedule", task.timing)
-                if let next = task.nextDue {
-                    field("Next run", plannerStamp(next, zone: task.zone) + " · " + task.zone)
-                }
-                if let pending = task.pending {
-                    let count = pending.count > 1 ? " · \(pending.count) runs combined" : ""
-                    field("Pending", plannerStamp(pending.latestDue, zone: task.zone) + count)
-                }
-                if !task.ended { field("Mac wake", wakeDescription(task)) }
-                field("Mode", task.mode == "persistent" ? "Persistent" : "Local continuation")
-                field("Tools", access.isEmpty ? "None" : access.joined(separator: ", "))
-                if let topic = task.topic { field("Public topic", topic) }
-                if let gmail = task.gmail { field("Gmail", gmail) }
+    @ViewBuilder private func notices(_ task: PlannerSchedule) -> some View {
+        if let issue = context.planIssue(for: task) {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                Button("ChatGPT settings…") { onSettings("chatgpt") }.buttonStyle(.link)
             }
-            if let issue = context.accessIssue(for: task) {
-                Label(issue.message, systemImage: "exclamationmark.triangle")
-                Button(issue.pane == "gmail" ? "Gmail settings…" : "ChatGPT settings…") {
-                    onSettings(issue.pane)
+        } else if let reason = task.blocked {
+            Label(reason, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+        }
+        if let run = task.activeRun, !task.ended {
+            VStack(alignment: .leading, spacing: 6) {
+                Button("Open current run") { onRun(run) }
+                    .buttonStyle(.link)
+                    .foregroundStyle(Color.accentColor)
+                if task.canEdit {
+                    Text("Editing or pausing cancels this run. Actions already started may still finish.")
+                        .foregroundStyle(Color.helixOutput)
                 }
-            } else if let reason = task.blocked {
-                Label(reason, systemImage: "exclamationmark.triangle")
             }
-            if task.canEdit && task.activeRun != nil {
-                Text("Editing or pausing this task cancels the current run. Actions already started may still finish.")
-                    .foregroundStyle(.secondary)
+        } else if task.status == "paused" {
+            Text(task.repeat == "once" ? "If the time has passed, resuming starts this task as soon as possible." :
+                "Resuming skips dates missed while paused.")
+                .foregroundStyle(Color.helixOutput)
+        }
+    }
+
+    private func summary(_ task: PlannerSchedule, split: Bool) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 10) {
+            if let pending = task.pending {
+                let count = pending.count > 1 ? " · \(pending.count) runs combined" : ""
+                field("Pending", plannerStamp(pending.latestDue, zone: task.zone) + count)
             }
-            if task.status == "paused" {
-                Text(task.repeat == "once" ? "If the time has passed, resuming starts this task as soon as possible." :
-                    "Resuming skips dates missed while paused.")
-                    .foregroundStyle(.secondary)
+            if !split { field("Workspace", context.projectName(task.project)) }
+            if task.project == PlannerContext.taskFolder, let folder = HelixLocalFolder.task(task.id) {
+                GridRow {
+                    Text("Files").font(.system(size: 12, design: .monospaced)).foregroundStyle(Color.helixOutput)
+                    Button("Show in Finder") { NSWorkspace.shared.open(folder) }.buttonStyle(.link)
+                }
+            }
+            field("ChatGPT", context.profileName(task.account))
+            field("Mode", task.mode == "persistent" ? "Persistent" : "Local continuation")
+            if let gmail = task.gmail { field("Gmail", context.mailLabel(gmail)) }
+            if !task.ended { field("Mac wake", wakeDescription(task)) }
+            if task.nextDue == nil || task.repeat != "once" {
+                field(task.repeat == "once" ? "Scheduled for" : "Start date", task.startDate)
             }
         }
         .textSelection(.enabled)
@@ -340,8 +319,8 @@ struct ScheduledTasksView: View {
 
     private func field(_ label: String, _ value: String) -> some View {
         GridRow(alignment: .firstTextBaseline) {
-            Text(label).foregroundStyle(.secondary).fixedSize()
-            Text(value).fixedSize(horizontal: false, vertical: true)
+            Text(label).font(.system(size: 12, design: .monospaced)).foregroundStyle(Color.helixOutput).fixedSize()
+            Text(verbatim: value).fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .combine)
     }
@@ -376,5 +355,44 @@ struct ScheduledTasksView: View {
                 self.error = error.localizedDescription
             }
         }
+    }
+}
+
+private struct PlannerInstructions: View {
+    @Environment(\.helixType) private var type
+    let prompt: String
+    @State private var expanded = false
+    @State private var copied = false
+
+    var body: some View {
+        let long = prompt.count > 350 || prompt.lazy.filter(\.isNewline).prefix(6).count == 6
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Instructions").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : "Copy instructions", size: 23) {
+                    HelixFormat.copy(prompt)
+                    copied = true
+                }
+                .task(id: copied) {
+                    guard copied else { return }
+                    try? await Task.sleep(for: .seconds(2))
+                    if !Task.isCancelled { copied = false }
+                }
+            }
+            Text(verbatim: prompt)
+                .font(type.regular(14))
+                .lineSpacing(4)
+                .textSelection(.enabled)
+                .lineLimit(long && !expanded ? 6 : nil)
+                .fixedSize(horizontal: false, vertical: true)
+            if long {
+                Button(expanded ? "Show less" : "Show full instructions") { expanded.toggle() }
+                    .buttonStyle(.link)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 13))
     }
 }

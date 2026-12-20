@@ -168,6 +168,8 @@ pub(crate) struct Account {
     pub client_id: String,
     pub subject: String,
     pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub connected: bool,
     pub plan_enabled: bool,
     pub usage_limited: bool,
@@ -189,6 +191,7 @@ impl Account {
             client_id,
             subject,
             email,
+            display_name: None,
             connected: false,
             plan_enabled: false,
             usage_limited: false,
@@ -253,9 +256,10 @@ impl Account {
     }
 
     fn public(&self) -> Value {
-        let name = self.email.as_deref().unwrap_or("ChatGPT");
+        let name = self.display_name.as_deref().unwrap_or("ChatGPT");
         json!({
             "id":self.id,
+            "display_name":self.display_name,
             "label":format!("{name} · {}", self.id.get(..8).unwrap_or(&self.id)),
             "connected": self.connected && !self.session.end.is_cancelled(),
             "plan_enabled":self.plan_enabled,
@@ -459,7 +463,7 @@ impl State {
         let mut value = current.map_or_else(
             || {
                 json!({
-                    "connected":false, "plan_enabled":false, "usage_limited":false, "pending_removal":false, "label":null
+                    "connected":false, "plan_enabled":false, "usage_limited":false, "pending_removal":false, "label":null, "display_name":null
                 })
             },
             Account::public,

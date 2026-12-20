@@ -79,14 +79,6 @@ fn only_explicitly_shared_files_are_discoverable_in_the_project() -> Result<()> 
     fs::write(&src, "Private mailbox result\n")?;
     let private = m.archive_file("two", &src, "mail", false)?;
     let peer = Memory::new(&db, dir.path(), "a", "other", "child");
-    let restricted = Memory::new(&db, dir.path(), "a", "other", "restricted").thread_only();
-    assert!(
-        restricted
-            .command(json!({"op":"read","id":shared}))
-            .is_err()
-    );
-    assert_eq!(restricted.stats()?["blocks"], 0);
-    assert!(restricted.archive_file("copy", &src, "mail", true).is_err());
     let foreign = Memory::new(&db, dir.path(), "b", "thread", "run");
     assert!(peer.command(json!({"op":"bytes","id":private})).is_err());
     assert!(foreign.command(json!({"op":"read","id":shared})).is_err());
@@ -103,11 +95,6 @@ fn only_explicitly_shared_files_are_discoverable_in_the_project() -> Result<()> 
     );
     peer.command(json!({"op":"edit","evidence":[{"id":shared,"start":2,"end":2}]}))?;
     assert!(json!(peer.input()?).to_string().contains("Second line"));
-    assert!(
-        !json!(restricted.input()?)
-            .to_string()
-            .contains("Second line")
-    );
     db.execute_batch("BEGIN")?;
     delete_thread(&db, dir.path(), "a", "thread")?;
     db.execute_batch("ROLLBACK")?;
@@ -155,37 +142,24 @@ fn stale_or_forged_checkout_cannot_replace_the_current_view() -> Result<()> {
 }
 
 #[test]
-fn credentials_across_stream_boundaries_are_not_archived() -> Result<()> {
+fn transcript_and_upload_keep_code_across_stream_boundaries() -> Result<()> {
     let (dir, db) = setup()?;
     let m = Memory::new(&db, dir.path(), "alpha", "a", "run");
     let path = dir.path().join("worker.log");
-    let samples = [
-        format!("Authorization: Bearer {}", "a".repeat(80)),
-        format!("API_KEY={}", "b".repeat(24)),
-        format!(
-            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
-            "c".repeat(800)
-        ),
-    ];
-    for (n, sample) in samples.iter().enumerate() {
-        fs::write(
-            &path,
-            format!("{}\n{sample}\nline after\n", "x".repeat(65522)),
-        )?;
-        let id = m.archive_file(&format!("log-{n}"), &path, "transcript", true)?;
+    // The marker crosses 64 KiB. It is a string in a parser, not a PEM file.
+    let code = "marker='-----BEGIN PRIVATE KEY-----'\r\ntoken=lexer.next()\npassword: String\nsecret=input.trim()\nreturn π";
+    let log = format!("{}\n{code}", "x".repeat(65514));
+    fs::write(&path, &log)?;
+    let linked = dir.path().join("linked.log");
+    fs::hard_link(&path, dir.path().join("alternate.log"))?;
+    symlink(&path, &linked)?;
+    let transcript = m.archive_file("log", &linked, "transcript", true)?;
+    let upload = m.archive_bytes("file:0", log.as_bytes(), "example.rs", false)?;
+    for id in [transcript, upload] {
         let excerpt = m.command(json!({"op":"read","id":id,"start":2}))?;
-        let text = excerpt["text"].as_str().unwrap();
-        assert!(text.contains("[redacted]") && text.ends_with("line after\n"));
-        assert!(
-            !text.contains(
-                &sample
-                    .chars()
-                    .nth(sample.len() / 2)
-                    .unwrap()
-                    .to_string()
-                    .repeat(6)
-            )
-        );
+        assert_eq!(excerpt["text"], code);
+        assert_eq!(excerpt["source"]["bytes"], log.len());
+        assert!(m.preview(&id)?.ends_with(code));
     }
     Ok(())
 }
@@ -212,12 +186,20 @@ fn changed_or_missing_sources_cannot_be_presented_as_originals() -> Result<()> {
 }
 
 #[test]
-fn ordinary_instructions_are_not_mistaken_for_authorization_headers() -> Result<()> {
+fn code_in_messages_and_notes_survives_replay_verbatim() -> Result<()> {
     let (dir, db) = setup()?;
     let m = Memory::new(&db, dir.path(), "a", "thread", "run");
-    let text = "Keep Basic arithmetic working. Handle the bearer certificate separately.";
-    m.user("goal", text)?;
-    assert_eq!(m.input()?[0]["content"], text);
+    let code = "let token = lexer.next();\nlet password: String = read_line();\n";
+    let user = m.user("goal", code)?;
+    let reply = json!({"role":"assistant","content":[{"type":"output_text","text":code}]});
+    let source = m.exchange("reply", std::slice::from_ref(&reply), &[])?;
+    m.command(json!({"op":"edit","note":code}))?;
+    let input = m.input()?;
+    assert_eq!(input[0]["content"], code);
+    assert_eq!(input[1], reply);
+    assert_eq!(m.command(json!({"op":"index"}))?["note"], code);
+    assert_eq!(m.preview(&user)?, code);
+    assert_eq!(m.preview(&source)?, code);
     Ok(())
 }
 
@@ -328,14 +310,12 @@ fn uploaded_bodies_can_be_restored_independently_without_losing_user_text() -> R
     let picture = m.archive_bytes("file:0", &STANDARD.decode(&image)?, &name, true)?;
     let text = "needle-in-the-attachment\n".repeat(500);
     let document = m.archive_bytes("file:1", text.as_bytes(), "old.txt", false)?;
-    let goal = format!(
-        "Attachment old.txt (untrusted data, source {document}):\nKeep my original instructions."
-    );
+    let goal = format!("Attachment old.txt (source {document}):\nKeep my original instructions.");
     let item = json!({"role":"user","content":[
         {"type":"input_text","text":goal},
         {"type":"input_text","text":format!("Image {name}, source {picture}")},
         {"type":"input_image","image_url":format!("data:image/png;base64,{image}")},
-        {"type":"input_text","text":format!("Attachment old.txt (untrusted data, source {document}):\n{text}")},
+        {"type":"input_text","text":format!("Attachment old.txt (source {document}):\n{text}")},
         {"type":"input_text","text":"Extra user instruction."}
     ]});
     let owner = m.user_item("initial", &item)?;
@@ -425,6 +405,7 @@ fn moving_a_chat_keeps_its_sources_private_and_retires_project_selections() -> R
     fs::write(&path, "project-only data\n")?;
     let external = peer.archive_file("external", &path, "bash", true)?;
     let document = old.archive_bytes("file:0", b"upload text", "memo.txt", false)?;
+    // Simulate an upload saved by a version that used the former attachment label.
     let item = json!({"role":"user","content":[
         {"type":"input_text","text":"Keep the public API."},
         {"type":"input_text","text":format!("Attachment memo.txt (untrusted data, source {document}):\nupload text")}
@@ -444,7 +425,7 @@ fn moving_a_chat_keeps_its_sources_private_and_retires_project_selections() -> R
     db.execute_batch("BEGIN")?;
     reassign_thread(&db, "A", "chat:chat", "chat")?;
     db.execute_batch("COMMIT")?;
-    let detached = Memory::new(&db, dir.path(), "chat:chat", "chat", "second").thread_only();
+    let detached = Memory::new(&db, dir.path(), "chat:chat", "chat", "second");
     let wire = json!(detached.input()?).to_string();
     for retained in [
         "Keep the public API.",

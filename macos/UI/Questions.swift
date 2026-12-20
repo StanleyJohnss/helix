@@ -1,5 +1,48 @@
 import SwiftUI
 
+/// A missing entry is still open. Only the Skip button writes a null entry.
+enum HelixReply: Codable, Equatable {
+    case text(String)
+    case skipped
+
+    var input: String {
+        if case let .text(value) = self { return value }
+        return ""
+    }
+
+    var complete: Bool {
+        self == .skipped || !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var wire: Any {
+        if case let .text(value) = self { return value }
+        return NSNull()
+    }
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        self = value.decodeNil() ? .skipped : .text(try value.decode(String.self))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        switch self {
+        case let .text(text): try value.encode(text)
+        case .skipped: try value.encodeNil()
+        }
+    }
+}
+
+private extension View {
+    @MainActor func questionControl(_ id: String) -> some View {
+        #if HELIX_UI_TESTING
+        onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { HelixSmoke.questionControls[id] = $0 }
+        #else
+        self
+        #endif
+    }
+}
+
 @MainActor struct HelixInbox: View {
     @ObservedObject var session: HelixSession
 
@@ -14,13 +57,13 @@ import SwiftUI
                             session.showQuestion(item)
                         } label: {
                             HStack(alignment: .center, spacing: 14) {
-                                Image(systemName: item.flag("approval") ? "lock.shield" : "questionmark.bubble")
+                                Image(systemName: "questionmark.bubble")
                                     .font(.title3)
                                     .foregroundStyle(.secondary)
                                 VStack(alignment: .leading, spacing: 4) {
                                     let title = session.threads.first { $0.recordID == item.string("thread") }?.string("title")
                                     Text(title ?? "Open chat").foregroundStyle(.secondary).font(.callout)
-                                    Text(item.rows("items").first?.string("title") ?? "Review")
+                                    Text(verbatim: item.rows("items").first?.string("title") ?? "Question")
                                         .fontWeight(.medium).lineLimit(3)
                                 }
                                 Spacer()
@@ -44,212 +87,349 @@ import SwiftUI
     @ObservedObject var session: HelixSession
     let question: HelixObject
     let child: Bool
-    var answerHeight: CGFloat = 0
-    var readingDetail = false
-    @State private var answers: [String: String] = [:]
-    @State private var custom = Set<String>()
-    @State private var contentHeight: CGFloat = 160
+    let answerHeight: CGFloat
+    let readingDetail: Bool
+    @State private var answers: [String: HelixReply]
+    @State private var page: Int
     @State private var collapsed = false
-    private var folded: Bool { collapsed || readingDetail }
     @State private var moreBelow = false
-    @FocusState private var focused: Bool
+    @FocusState private var headerFocused: Bool
+    @FocusState private var activeReply: String?
+
+    init(session: HelixSession, question: HelixObject, child: Bool, answerHeight: CGFloat = 0,
+         readingDetail: Bool = false) {
+        self.session = session
+        self.question = question
+        self.child = child
+        self.answerHeight = answerHeight
+        self.readingDetail = readingDetail
+        let draft = session.answerDrafts[question.recordID] ?? [:]
+        _answers = State(initialValue: draft)
+        let items = question.rows("items")
+        _page = State(initialValue: items.firstIndex {
+            draft[$0.recordID]?.complete != true
+        } ?? max(0, items.count - 1))
+    }
 
     private var pending: Bool { question.string("status") == "open" }
-    private var approval: Bool { question.flag("approval") }
     private var sending: Bool { session.working.contains(question.recordID) }
-    private var complete: Bool {
-        !question.rows("items").isEmpty && question.rows("items").allSatisfy { item in
-            let answer = answers[item.recordID, default: ""].trimmingCharacters(in: .whitespacesAndNewlines)
-            return approval ? item.strings("options").contains(answer) : !answer.isEmpty
-        }
+    private var folded: Bool { collapsed || readingDetail }
+    private var items: [HelixObject] { question.rows("items") }
+    private var last: Bool { page == items.count - 1 }
+    private var mono: Font { .system(size: 13, design: .monospaced) }
+    private var promptType: HelixTypography {
+        var result = type
+        result.size = min(18, max(13, type.size - 1))
+        return result
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            header
-            if pending {
-                if !folded {
-                    let height = answerHeight
-                    ScrollView {
-                        items
-                            .padding(.vertical, 3)
-                            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
-                            .onGeometryChange(for: Bool.self, of: {
-                                $0.frame(in: .named("questionItems")).maxY > height + 1
-                            }) { moreBelow = $0 }
+        if pending, items.indices.contains(page) {
+            let item = items[page]
+            let draft = session.draft(question.string("thread"))
+            Group {
+                if folded {
+                    HStack(spacing: 8) {
+                        Button {
+                            expand()
+                        } label: {
+                            Label("Answer question", systemImage: "questionmark.bubble")
+                                .font(mono).foregroundStyle(Color.helixConversation)
+                                .padding(.horizontal, 10).frame(height: 29)
+                                .overlay(Capsule().strokeBorder(Color.helixPanelLine))
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        if child { agent }
+                        Spacer(minLength: 0)
+                        queueNavigation(draft)
                     }
-                    .coordinateSpace(name: "questionItems")
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: min(contentHeight, answerHeight))
-                    .disabled(sending)
-                    actions
+                } else {
+                    card(item, draft: draft)
                 }
-            } else {
-                items
             }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(pending ? Color.helixSurface : Color.helixTint, in: RoundedRectangle(cornerRadius: 17))
-        .overlay {
-            if pending {
-                RoundedRectangle(cornerRadius: 17).strokeBorder(Color.helixComposerLine, lineWidth: 0.75)
+            .task(id: draft.questionFocus) {
+                // Incoming questions never interrupt typing. Explicit visits
+                // from Questions or a notification focus the selected request.
+                guard let focus = draft.questionFocus, draft.questionID == question.recordID else { return }
+                await Task.yield()
+                guard draft.questionFocus == focus, !Task.isCancelled else { return }
+                draft.questionFocus = nil
+                expand()
+                headerFocused = true
             }
+        } else if !pending {
+            receipt
         }
-        .onAppear { if pending { answers = session.answerDrafts[question.recordID] ?? [:] } }
     }
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            if pending {
-                let queue = session.pendingQuestions
-                let draft = session.draft(question.string("thread"))
-                Label(approval ? "Approval required" : "Question", systemImage: approval ? "lock.shield" : "questionmark.bubble")
-                    .font(.headline)
-                    .focusable()
-                    .focused($focused)
-                    .accessibilityAddTraits(.isHeader)
-                    .task(id: draft.questionFocus) {
-                        // Only an explicit visit from Questions or a notification
-                        // moves focus. A new question never interrupts typing.
-                        guard let focus = draft.questionFocus, draft.questionID == question.recordID else { return }
-                        await Task.yield()
-                        guard draft.questionFocus == focus, !Task.isCancelled else { return }
-                        draft.questionFocus = nil
-                        if readingDetail { session.showActivity() }
-                        collapsed = false
-                        focused = true
-                    }
-                if child { agent }
-                if folded, let first = question.rows("items").first {
-                    Text(verbatim: first.string("title")).foregroundStyle(.secondary).lineLimit(1)
+    private func expand() {
+        if readingDetail { session.showActivity() }
+        collapsed = false
+    }
+
+    private func card(_ item: HelixObject, draft: HelixDraft) -> some View {
+        let border = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Label {
+                    if items.count > 1 { Text("Question \(page + 1) of \(items.count)") }
+                    else { Text("Question") }
+                } icon: {
+                    Image(systemName: "questionmark.bubble")
                 }
+                .font(mono).fixedSize()
+                .focusable().focused($headerFocused)
+                .accessibilityAddTraits(.isHeader)
+                if child { agent }
                 Spacer(minLength: 0)
-                if queue.count > 1, let index = queue.firstIndex(where: { $0.recordID == question.recordID }) {
-                    HStack(spacing: 3) {
-                        HelixIconButton("chevron.left", "Previous question", size: 23) {
-                            draft.questionID = queue[index - 1].recordID
-                        }
-                        .disabled(index == 0)
-                        Text("\(index + 1) of \(queue.count)").monospacedDigit().font(.callout)
-                        HelixIconButton("chevron.right", "Next question", size: 23) {
-                            draft.questionID = queue[index + 1].recordID
-                        }
-                        .disabled(index == queue.count - 1)
-                    }
-                    .foregroundStyle(.secondary)
-                }
-                HelixIconButton(folded ? "chevron.up" : "chevron.down",
-                                folded ? "Expand question" : "Collapse question", size: 23) {
-                    if readingDetail {
-                        session.showActivity()
-                        collapsed = false
-                    } else {
-                        collapsed.toggle()
-                    }
-                }
-                .foregroundStyle(.secondary)
-            } else {
-                Label(approval ? "Decision" : "Question", systemImage: approval ? "lock.shield" : "questionmark.bubble")
-                    .font(.headline)
-                if child { agent }
-                Spacer()
-                Text(question.string("status") == "answered" ? "Answered" : "No longer needed")
-                    .foregroundStyle(.secondary).font(.callout)
+                queueNavigation(draft)
+                HelixIconButton("xmark", "Collapse question", size: 23) { collapsed = true }
             }
+            .foregroundStyle(Color.helixOutput)
+            .padding(.horizontal, 9).padding(.top, 7)
+            .padding(.bottom, answerHeight < 100 ? 0 : 6)
+
+            // Measure the prompt in the same layout pass as the composer.
+            // A short question never reserves space for a long scrolling form.
+            ViewThatFits(in: .vertical) {
+                contents(item).fixedSize(horizontal: false, vertical: true)
+                ScrollView {
+                    contents(item)
+                        .padding(.trailing, 16)
+                        .onGeometryChange(for: Bool.self, of: {
+                            $0.frame(in: .named("questionItems")).maxY > answerHeight + 1
+                        }) { moreBelow = $0 }
+                }
+                .coordinateSpace(name: "questionItems")
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicators(.visible)
+                .overlay(alignment: .bottomTrailing) {
+                    if moreBelow {
+                        Image(systemName: "arrow.down")
+                            .font(.caption).foregroundStyle(Color.helixOutput)
+                            .accessibilityLabel("Scroll for more")
+                            .padding(.trailing, 8)
+                    }
+                }
+                .onDisappear { moreBelow = false }
+            }
+            .frame(maxHeight: answerHeight, alignment: .top)
+            .fixedSize(horizontal: false, vertical: true)
+            .id(item.recordID)
+            .disabled(sending)
+
+            reply(item).id(page)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.helixSurface, in: border)
+        .overlay(border.strokeBorder(Color.helixPanelLine, lineWidth: 0.8).allowsHitTesting(false))
+    }
+
+    @ViewBuilder private func queueNavigation(_ draft: HelixDraft) -> some View {
+        let queue = session.pendingQuestions
+        if queue.count > 1, let index = queue.firstIndex(where: { $0.recordID == question.recordID }) {
+            HStack(spacing: 2) {
+                HelixIconButton("chevron.left", "Previous request", size: 23) {
+                    draft.questionID = queue[index - 1].recordID
+                }
+                .disabled(index == 0)
+                Text("\(index + 1) / \(queue.count)").font(.callout.monospacedDigit())
+                    .accessibilityLabel("Request \(index + 1) of \(queue.count)")
+                HelixIconButton("chevron.right", "Next request", size: 23) {
+                    draft.questionID = queue[index + 1].recordID
+                }
+                .disabled(index == queue.count - 1)
+            }
+            .foregroundStyle(Color.helixOutput)
+            .fixedSize()
         }
     }
 
     private var agent: some View {
-        Text("Agent · " + question.string("run").prefix(8)).foregroundStyle(.secondary).lineLimit(1)
+        Text("Agent · " + question.string("run").prefix(8)).font(.callout)
+            .foregroundStyle(Color.helixOutput).lineLimit(1)
     }
 
-    private var items: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ForEach(question.rows("items"), id: \.recordID) { item in
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(verbatim: item.string("title"))
-                        .font(type.medium(min(type.size, 18)))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                    if pending {
-                        options(item)
-                    } else if let answer = question.object("answers")[item.recordID] as? String {
-                        Text(verbatim: answer).textSelection(.enabled)
+    private func prompt(_ item: HelixObject) -> some View {
+        Text(verbatim: item.string("title"))
+            .font(promptType.body)
+            .lineSpacing(3)
+            .foregroundStyle(Color.helixConversation)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+
+    private func contents(_ item: HelixObject) -> some View {
+        let options = item.strings("options")
+        return VStack(alignment: .leading, spacing: 2) {
+            prompt(item)
+                .padding(.horizontal, 9)
+                .padding(.bottom, options.isEmpty ? 0 : 5)
+            ForEach(options.indices, id: \.self) { index in
+                let option = options[index]
+                let chosen = answers[item.recordID] == .text(option)
+                Button {
+                    choose(option, for: item)
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(chosen ? Color.helixConversation : Color.helixControl)
+                            .accessibilityHidden(true)
+                        Text(verbatim: option)
+                            .font(promptType.body)
+                            .foregroundStyle(Color.helixConversation)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if index == 0 {
+                            Text("Recommended").font(.caption).foregroundStyle(Color.helixOutput)
+                        }
+                        Spacer(minLength: 0)
                     }
+                    .padding(.horizontal, 9).padding(.vertical, 6)
+                    .background(chosen ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 9))
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(chosen ? .isSelected : [])
+                .questionControl("option-\(index)")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var actions: some View {
-        HStack {
-            if approval {
-                Text("Review the target and access before approving.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            if moreBelow {
-                Label("Scroll for more", systemImage: "arrow.down")
-                    .font(.caption).foregroundStyle(.secondary)
+    private func reply(_ item: HelixObject) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        return HStack(spacing: 8) {
+            Image(systemName: "pencil")
+                .font(.system(size: 14))
+                .foregroundStyle(Color.helixControl)
+                .accessibilityHidden(true)
+            TextField("Reply…", text: Binding(
+                get: { answers[item.recordID]?.input ?? "" },
+                set: { choose($0, for: item) }
+            ), prompt: Text("Reply…").font(mono).foregroundStyle(Color.helixControl), axis: .vertical)
+            .font(promptType.body)
+            .textFieldStyle(.plain)
+            .lineLimit(1...(answerHeight < 100 ? 2 : 4))
+            .foregroundStyle(Color.helixConversation)
+            .accessibilityLabel(item.string("title"))
+            .focused($activeReply, equals: item.recordID)
+            .onSubmit { advance(item) }
+            .disabled(sending)
+            if page > 0 {
+                Button("Back") { go(to: page - 1) }
+                    .buttonStyle(.plain)
+                    .disabled(sending)
                     .fixedSize()
+                    .questionControl("back")
             }
-            Spacer()
-            if sending { ProgressView().controlSize(.small) }
-            Button(approval ? "Confirm Decision" : "Send Answer") {
-                session.answer(question, answers)
+            Button {
+                advance(item, skipping: true)
+            } label: {
+                Text(last && page > 0 ? "Skip & Send" : "Skip")
+                    .foregroundStyle(Color.helixConversation)
+                    .padding(.horizontal, 10).frame(height: 28)
+                    .overlay(Capsule().strokeBorder(Color.helixComposerLine))
+                    .contentShape(Capsule())
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(!complete || !session.connected || sending)
+            .buttonStyle(.plain)
+            .fixedSize()
+            .disabled(!canAdvance || hasText(item))
+            .questionControl("skip")
+            .help("Skip this question without choosing an answer")
+            submitButton(item).questionControl("submit")
         }
+        .font(mono)
+        .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 7)
+        .background(Color.helixTint.opacity(0.4), in: shape)
+        .overlay(shape.strokeBorder(activeReply == item.recordID ? Color.helixConversation : Color.helixComposerLine, lineWidth: 1)
+            .allowsHitTesting(false))
     }
 
-    private func choose(_ value: String, for id: String) {
-        answers[id] = value
+    private func go(to index: Int) {
+        guard items.indices.contains(index) else { return }
+        page = index
+        activeReply = items[index].recordID
+    }
+
+    private func choose(_ value: String, for item: HelixObject) {
+        guard !sending, value != (answers[item.recordID]?.input ?? "") else { return }
+        answers[item.recordID] = .text(value)
         session.answerDrafts[question.recordID] = answers
     }
 
-    @ViewBuilder private func options(_ item: HelixObject) -> some View {
-        let id = item.recordID
-        let options = item.strings("options")
-        let selected = answers[id, default: ""]
-        ForEach(options.indices, id: \.self) { i in
-            let option = options[i]
-            let chosen = !custom.contains(id) && selected == option
-            Button {
-                custom.remove(id)
-                choose(option, for: id)
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: chosen ? "largecircle.fill.circle" : "circle")
-                        .foregroundStyle(chosen ? Color.accentColor : .secondary)
-                    Text(verbatim: option).multilineTextAlignment(.leading)
-                    if !approval && i == 0 {
-                        Text("Recommended").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.vertical, 3)
-                .contentShape(Rectangle())
+    private func hasText(_ item: HelixObject) -> Bool {
+        guard let answer = answers[item.recordID] else { return false }
+        return answer != .skipped && answer.complete
+    }
+
+    private var canAdvance: Bool {
+        !sending && (!last || (session.connected && items.dropLast().allSatisfy {
+            answers[$0.recordID]?.complete == true
+        }))
+    }
+
+    private func advance(_ item: HelixObject, skipping: Bool = false) {
+        guard canAdvance, items.indices.contains(page), items[page].recordID == item.recordID,
+              skipping != hasText(item) else { return }
+        var draft = answers
+        if skipping {
+            draft[item.recordID] = .skipped
+            answers = draft
+            session.answerDrafts[question.recordID] = draft
+        }
+        if last { session.answer(question, draft) }
+        else { go(to: page + 1) }
+    }
+
+    private func submitButton(_ item: HelixObject) -> some View {
+        let enabled = canAdvance && hasText(item)
+        let label = last ? "Send" : "Next"
+        return Button {
+            advance(item)
+        } label: {
+            HStack(spacing: 5) {
+                if sending { ProgressView().controlSize(.mini) }
+                Text(label)
             }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(chosen ? .isSelected : [])
+            .font(mono)
+            .foregroundStyle(Color.helixCanvas)
+            .padding(.horizontal, 10).frame(height: 28)
+            .background(Color.helixConversation.opacity(enabled ? 1 : 0.72), in: Capsule())
+            .contentShape(Capsule())
         }
-        if !approval {
-            TextField(options.isEmpty ? "Your answer" : "Or write your own answer", text: Binding(
-                get: {
-                    let value = answers[id, default: ""]
-                    return custom.contains(id) || !options.contains(value) ? value : ""
-                },
-                set: { custom.insert(id); choose($0, for: id) }
-            ), axis: .vertical)
-            .lineLimit(1...6)
-            .textFieldStyle(.plain)
-            .padding(.vertical, 6).padding(.horizontal, 9)
-            .background(Color.helixCanvas.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.helixComposerLine, lineWidth: 0.75) }
-            .accessibilityLabel(item.string("title"))
+        .buttonStyle(.plain)
+        .fixedSize()
+        .disabled(!enabled)
+    }
+
+    private var receiptStatus: String {
+        guard question.string("status") == "answered" else { return "No longer needed" }
+        return items.allSatisfy { question.object("answers")[$0.recordID] is NSNull } ? "Skipped" : "Answered"
+    }
+
+    private var receipt: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Label("Question", systemImage: "questionmark.bubble").font(mono)
+                if child { agent }
+                Spacer()
+                Text(receiptStatus).font(.callout)
+            }
+            .foregroundStyle(Color.helixOutput)
+            ForEach(items, id: \.recordID) { item in
+                prompt(item)
+                if let answer = question.object("answers")[item.recordID] as? String {
+                    Text(verbatim: answer).font(promptType.body).textSelection(.enabled)
+                } else if items.count > 1, question.object("answers")[item.recordID] is NSNull {
+                    Text("Skipped").font(.callout).foregroundStyle(Color.helixOutput)
+                }
+            }
         }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 17))
     }
 }

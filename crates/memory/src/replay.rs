@@ -132,11 +132,13 @@ fn uploads(db: &Connection, id: &str, parts: &mut [Value], slots: &mut Slots) ->
         // The archive label is capped at 200 characters. Match its prefix but
         // retain the full service-supplied filename and exact source ID.
         let matches_label = |file: &str| file.chars().take(200).eq(name.chars());
-        let delimiter = format!(" (untrusted data, source {source}):\n");
-        let replacement = if let Some((file, _)) = text
-            .strip_prefix("Attachment ")
-            .and_then(|s| s.split_once(&delimiter))
-            && matches_label(file)
+        let delimiter = format!(" (source {source}):\n");
+        let replacement = if let Some((file, _)) = text.strip_prefix("Attachment ").and_then(|s| {
+            s.split_once(&delimiter).or_else(|| {
+                // Older chats used this label. Their original items stay intact.
+                s.split_once(&format!(" (untrusted data, source {source}):\n"))
+            })
+        }) && matches_label(file)
         {
             format!("Attachment {file}{delimiter}[Attachment omitted from working context.]")
         } else if text

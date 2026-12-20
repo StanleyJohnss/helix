@@ -1,11 +1,15 @@
 use crate::net::{Http, ISSUER, RESOURCE, SHORT, backoff, decode, identifier};
 use crate::state::{Account, Credentials};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use openidconnect::{
     AccessToken, AccessTokenHash, ClientId, CsrfToken, IssuerUrl, Nonce, PkceCodeChallenge,
     PkceCodeVerifier,
-    core::{CoreIdToken, CoreIdTokenVerifier, CoreJsonWebKeySet, CoreJwsSigningAlgorithm},
+    core::{
+        CoreIdToken, CoreIdTokenClaims, CoreIdTokenVerifier, CoreJsonWebKeySet,
+        CoreJwsSigningAlgorithm,
+    },
 };
 use reqwest::Url;
 use serde::Deserialize;
@@ -17,6 +21,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::timeout,
 };
+use zeroize::Zeroizing;
 
 const DYNAMIC: &str = "dynamic_agent_client";
 const SCOPE: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
@@ -268,8 +273,8 @@ impl Tokens {
                 "Missing renewable ChatGPT session. Sign in again."
             );
         }
-        // The original validated ID token is only a sign-in hint. It can
-        // expire. A refresh response never replaces the verified identity.
+        // Keep the original verified ID token for returning sign-in and the
+        // saved profile. A refresh response never replaces the verified identity.
         let id_token = old
             .map(|c| c.id_token.clone())
             .or(self.id_token)
@@ -327,6 +332,40 @@ impl std::fmt::Display for OAuthError {
 }
 impl std::error::Error for OAuthError {}
 
+fn profile_name(claims: &CoreIdTokenClaims) -> Option<String> {
+    let name = claims.name()?.get(None)?.as_str().trim();
+    // Some identity providers return an email address in the name field.
+    // Keep the visible registration suffix separate from user-supplied text.
+    if name.is_empty()
+        || name.chars().count() > 256
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '@' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+impl Credentials {
+    /// Older registrations saved the verified ID token in Helix's Keychain
+    /// but omitted its display name. Recover only this label during ordinary
+    /// catalog refresh. The hint can be expired and never authorizes a session.
+    pub(super) fn saved_display_name(&self, account: &Account) -> Option<String> {
+        let (_, rest) = self.id_token.split_once('.')?;
+        let (payload, _) = rest.split_once('.')?;
+        let data = Zeroizing::new(URL_SAFE_NO_PAD.decode(payload).ok()?);
+        let claims: CoreIdTokenClaims = serde_json::from_slice(&data).ok()?;
+        if claims.issuer().as_str() != ISSUER
+            || claims.subject().as_str() != account.subject
+            || !matches!(claims.audiences().as_slice(), [aud] if aud.as_str() == account.client_id)
+        {
+            return None;
+        }
+        profile_name(&claims)
+    }
+}
+
 impl Http {
     async fn token(&self, body: &[(&str, &str)]) -> Result<Tokens> {
         let response = self
@@ -360,7 +399,7 @@ impl Http {
         client_id: &str,
         nonce: &Nonce,
         selected: Option<&Account>,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<Account> {
         let keys = self.endpoint("jwks_uri").await?;
         let response = self
             .client
@@ -401,10 +440,12 @@ impl Http {
                 && selected.is_none_or(|s| s.subject == subject && s.client_id == client_id),
             "Choose the original ChatGPT account for this registration."
         );
-        Ok((
-            subject.to_owned(),
-            claims.email().map(|email| email.as_str().to_owned()),
-        ))
+        let mut account = selected
+            .cloned()
+            .unwrap_or_else(|| Account::register(client_id.to_owned(), subject.to_owned(), None));
+        account.email = claims.email().map(|email| email.as_str().to_owned());
+        account.display_name = profile_name(claims);
+        Ok(account)
     }
 
     pub async fn refresh(&self, account: &Account, old: &Credentials) -> Result<Credentials> {

@@ -9,92 +9,130 @@ struct PlannerHistory: View {
     @State private var records: [PlannerRun] = []
     @State private var more = true
     @State private var loading = false
-    @State private var error: String?
+    @State private var error: (message: String, reload: Bool)?
     private let pageSize = 30
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Run history").font(.title3.weight(.semibold))
+                Text("Run history").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 if task.last != nil {
-                    Button {
-                        records.removeAll()
-                        more = true
-                        Task { await load() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+                    HelixIconButton("arrow.clockwise", "Refresh run history", size: 23) {
+                        Task { await load(reload: true) }
                     }
                     .disabled(loading)
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Refresh run history")
-                    .help("Refresh run history")
                 }
             }
             if task.last == nil {
-                Text("No runs yet").foregroundStyle(.secondary)
+                Text(task.ended ? "No saved runs." : "Each run opens a new chat in this project.")
+                    .foregroundStyle(Color.helixOutput)
             } else {
                 ForEach(records) { run in
-                    entry(run)
+                    PlannerRunEntry(run: run, onRun: onRun)
                     Divider()
                 }
                 if loading {
                     ProgressView().controlSize(.small)
                 } else if let error {
-                    Text(error).foregroundStyle(.red).textSelection(.enabled)
-                    Button("Try again") { Task { await load() } }
+                    Text(error.message).foregroundStyle(.red).textSelection(.enabled)
+                    Button("Try again") { Task { await load(reload: error.reload) } }
                 } else if more && !records.isEmpty {
                     Button("Show earlier runs") { Task { await load() } }
+                } else if records.isEmpty {
+                    Text("No saved runs.").foregroundStyle(Color.helixOutput)
                 }
             }
         }
         .task { if records.isEmpty && task.last != nil { await load() } }
     }
 
-    private func entry(_ run: PlannerRun) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Text(run.status.capitalized).font(.headline)
-                if !run.delay.isEmpty { Text(run.delay).foregroundStyle(.secondary) }
-                Spacer()
-                Button("View chat") { onRun(run.id) }
-                    .accessibilityHint("Open this run in its project")
-            }
-            if let result = run.result, !result.isEmpty {
-                Text(verbatim: result)
-                    .font(.body)
-                    .lineLimit(5)
-                    .textSelection(.enabled)
-                    .padding(.vertical, 3)
-            }
-            if run.count > 1 {
-                Text("First missed · \(plannerStamp(run.firstDue, zone: run.zone))")
-            }
-            Text("Due · \(plannerStamp(run.latestDue, zone: run.zone))")
-            Text("Started · \(plannerStamp(run.actual, zone: run.zone, seconds: true))")
-            Text("\(run.zone) · Revision \(run.revision)").foregroundStyle(.secondary)
-        }
-        .font(.callout)
-    }
-
-    private func load() async {
-        guard !loading, more else { return }
+    private func load(reload: Bool = false) async {
+        guard !loading, reload || more else { return }
         loading = true
         error = nil
         defer { loading = false }
         do {
             let response = try await transport.send("schedule.history", [
-                "id": task.id, "offset": records.count, "limit": pageSize
+                "id": task.id, "offset": reload ? 0 : records.count, "limit": pageSize
             ])
             let page = try plannerDecode([PlannerRun].self, response)
             try Task.checkCancellation()
-            let known = Set(records.map(\.id))
-            records.append(contentsOf: page.filter { !known.contains($0.id) })
+            if reload {
+                records = page
+            } else {
+                let known = Set(records.map(\.id))
+                records.append(contentsOf: page.filter { !known.contains($0.id) })
+            }
             more = page.count == pageSize
         } catch is CancellationError {
             return
         } catch {
-            self.error = error.localizedDescription
+            self.error = (error.localizedDescription, reload)
+        }
+    }
+}
+
+private struct PlannerRunEntry: View {
+    let run: PlannerRun
+    let onRun: (String) -> Void
+
+    private var symbol: String {
+        switch run.status {
+        case "completed": "checkmark.circle"
+        case "failed": "exclamationmark.circle"
+        case "cancelled": "minus.circle"
+        case "paused": "pause.circle"
+        case "waiting": "hourglass"
+        default: "clock"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Label(run.status.capitalized, systemImage: symbol)
+                    .foregroundStyle(run.status == "failed" ? Color.orange : Color.helixConversation)
+                    .fixedSize()
+                Text(plannerStamp(run.actual, zone: run.zone))
+                    .foregroundStyle(Color.helixOutput)
+                Spacer(minLength: 0)
+                Button("View chat") { onRun(run.id) }
+                    .buttonStyle(.link)
+                    .foregroundStyle(Color.accentColor)
+                    .fixedSize()
+                    .accessibilityHint("Open this run in its project")
+            }
+            if !run.delay.isEmpty {
+                Text(run.delay).font(.callout).foregroundStyle(Color.helixOutput)
+            }
+            if let result = run.result, !result.isEmpty {
+                Text(verbatim: result)
+                    .lineSpacing(3)
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+            }
+            DisclosureGroup("Timing and usage") {
+                VStack(alignment: .leading, spacing: 5) {
+                    if run.count > 1 {
+                        Text("First missed · \(plannerStamp(run.firstDue, zone: run.zone))")
+                    }
+                    Text("Due · \(plannerStamp(run.latestDue, zone: run.zone))")
+                    Text("Started · \(plannerStamp(run.actual, zone: run.zone, seconds: true))")
+                    Text("\(run.zone) · Revision \(run.revision)")
+                    if let usage = run.usage {
+                        if usage.input > 0 || usage.output > 0 {
+                            Text("\(usage.input.formatted()) input tokens (\(usage.cached.formatted()) cached) · \(usage.output.formatted()) output tokens")
+                        }
+                        if usage.missing > 0 { Text("Some usage data is missing.") }
+                    }
+                }
+                .padding(.vertical, 6)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .font(.callout.monospacedDigit())
+            .foregroundStyle(Color.helixOutput)
         }
     }
 }

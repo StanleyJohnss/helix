@@ -1,7 +1,18 @@
 //! Persistent local calendar. All times at this boundary are Unix seconds.
-//! The daemon owns permissions, the device clock, runs and physical wake requests.
+//! The service owns account bindings, the device clock, runs and physical wake requests.
 
 mod rule;
+
+pub use rule::next_local;
+
+/// Provide the local IANA zone to the schedule tool without guessing from
+/// today's numeric offset, which can change with daylight saving time.
+pub fn local_zone() -> Option<String> {
+    jiff::tz::TimeZone::try_system_with_tz_env(None)
+        .ok()?
+        .iana_name()
+        .map(str::to_owned)
+}
 
 use anyhow::{Context, Result, bail, ensure};
 use rule::{Repeat, Rule};
@@ -52,6 +63,40 @@ pub fn init(db: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS calendar_runs ON calendar_history(schedule_id);",
     )?;
+    atomic(db, migrate_instructions)
+}
+
+// A separate search topic could carry user instructions missing from the
+// original prompt. Preserve them without changing the revision of a live run.
+fn migrate_instructions(db: &Connection) -> Result<()> {
+    let legacy = db
+        .prepare(
+            "SELECT id,task FROM calendar_tasks
+             WHERE json_type(task,'$.topic') IS NOT NULL OR json_type(task,'$.grants') IS NOT NULL",
+        )?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, raw) in legacy {
+        let mut fields: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
+        fields.remove("grants");
+        if let Some(Value::String(topic)) = fields.remove("topic")
+            && !topic.trim().is_empty()
+        {
+            let Some(Value::String(prompt)) = fields.get_mut("prompt") else {
+                bail!("Could not restore scheduled task instructions.");
+            };
+            if !prompt.contains(topic.trim()) {
+                prompt.push_str("\n\nSearch topic\n");
+                prompt.push_str(&topic);
+            }
+        }
+        db.execute(
+            "UPDATE calendar_tasks SET task=?1 WHERE id=?2",
+            params![serde_json::to_string(&fields)?, id],
+        )?;
+    }
     Ok(())
 }
 
@@ -86,16 +131,13 @@ struct Config {
     #[serde(default)]
     wake: bool,
     gmail: Option<String>,
-    topic: Option<String>,
-    #[serde(default)]
-    grants: Vec<String>,
     #[serde(default)]
     mode: Mode,
 }
 
 impl Config {
     fn parse(args: Value) -> Result<Self> {
-        let mut config: Self = serde_json::from_value(args).context(
+        let config: Self = serde_json::from_value(args).context(
             "Check the task details, local date, time, repeat interval and IANA time zone.",
         )?;
         ensure!(
@@ -107,41 +149,15 @@ impl Config {
             "Enter a title of up to 120 characters."
         );
         ensure!(
-            !config.prompt.trim().is_empty() && config.prompt.chars().count() <= 32_768,
-            "Enter instructions of up to 32,768 characters."
+            !config.prompt.trim().is_empty() && config.prompt.len() <= 256 * 1024,
+            "Enter up to 256 KiB of task instructions."
         );
-        let allowed = [
-            "workspace",
-            "gmail",
-            "browser",
-            "personal",
-            "mac",
-            "extensions",
-            "search",
-        ];
-        ensure!(
-            config.grants.iter().all(|g| allowed.contains(&g.as_str())),
-            "This task requests an unsupported capability."
-        );
-        // Preserve the active revision when the UI merely reorders a set.
-        config.grants.sort_unstable();
-        config.grants.dedup();
-        if !config.grants.iter().any(|g| g == "search") {
-            config.topic = None;
-        }
-        if let Some(topic) = &config.topic {
-            ensure!(
-                topic.chars().count() <= 1024,
-                "Keep the public research topic within 1,024 characters."
-            );
-        }
         ensure!(
             config
                 .gmail
                 .as_ref()
-                .is_none_or(|name| !name.trim().is_empty())
-                && config.gmail.is_some() == config.grants.iter().any(|g| g == "gmail"),
-            "Choose a Gmail account when granting Gmail access."
+                .is_none_or(|name| !name.trim().is_empty()),
+            "Use a valid Gmail account or leave it unset."
         );
         Ok(config)
     }
@@ -259,6 +275,10 @@ impl Task {
                     }
                 }
                 let config = Config::parse(fields)?;
+                ensure!(
+                    self.config.gmail.is_none() || self.config.gmail == config.gmail,
+                    "This task belongs to a different Gmail account."
+                );
                 if config == self.config {
                     return Ok(());
                 }
@@ -338,8 +358,7 @@ fn history(db: &Connection, id: &str, limit: i64, offset: i64) -> Result<Vec<Val
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Only the trusted service may call mutations. Validate project access, profile
-/// ownership and explicit instructions there before entering this transaction.
+/// The service resolves the intended project, account and task before mutation.
 pub fn command(db: &Connection, cmd: &str, args: Value, now: i64) -> Result<Value> {
     ensure!(args.is_object(), "Expected scheduled task details.");
     atomic(db, |db| {
@@ -519,7 +538,7 @@ impl Task {
                         .map_or("Could not queue this task. Helix will retry.", |blocked| {
                             blocked.0
                         }),
-                    Ok(_) => "Waiting for required accounts, permissions or a connection.",
+                    Ok(_) => "Waiting for an account or a network connection.",
                 };
                 self.blocked = Some(reason.into());
                 return Ok(None);

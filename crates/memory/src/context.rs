@@ -14,8 +14,8 @@ use tempfile::TempDir;
 
 use super::{
     Memory,
-    archive::{Excerpt, directory, regular_file},
-    evidence, redact,
+    archive::{Excerpt, directory, private_file},
+    evidence,
 };
 
 const NOTE_BYTES: usize = 64 * 1024;
@@ -267,10 +267,9 @@ impl Memory<'_> {
         operation: &str,
         parent: i64,
         restored_from: Option<i64>,
-        mut state: State,
+        state: State,
     ) -> Result<Value> {
         ensure!(state.note.len() <= NOTE_BYTES, "Notes must fit in 64 KiB.");
-        state.note = redact(&state.note);
         let eligible = self.hideable()?;
         ensure!(
             state.hidden.iter().all(|id| eligible.contains_key(id)),
@@ -336,8 +335,8 @@ impl Memory<'_> {
         let rev = self.current()?;
         let mut result = self.db.query_row(
             "SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(redacted),0)
-             FROM memory_blocks WHERE project=? AND (thread=? OR (? AND shared=1))",
-            params![self.project, self.thread, self.project_access],
+             FROM memory_blocks WHERE project=? AND (thread=? OR shared=1)",
+            params![self.project, self.thread],
             |r| {
                 Ok(json!({
                     "blocks":r.get::<_,u64>(0)?,"archive_bytes":r.get::<_,u64>(1)?,
@@ -431,7 +430,7 @@ impl Memory<'_> {
         );
         let read = |name: &str, max: usize| -> Result<String> {
             let mut value = String::new();
-            regular_file(&checkout.path().join(name))?
+            private_file(&checkout.path().join(name))?
                 .take(max as u64 + 1)
                 .read_to_string(&mut value)?;
             ensure!(

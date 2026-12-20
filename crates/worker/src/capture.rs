@@ -6,14 +6,12 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStderr, ChildStdout},
 };
-use tokio_util::sync::CancellationToken;
 
 const HALF: usize = 4096;
 
 pub(super) struct Capture {
     image: bool,
     bytes: usize,
-    truncated: bool,
     first: Vec<u8>,
     last: Vec<u8>,
 }
@@ -30,12 +28,11 @@ impl Capture {
     }
 
     pub fn result(self, status: ExitStatus, reason: Option<&str>) -> Result<Value> {
-        let reason = reason.or(self.truncated.then_some("output_limit"));
         let ok = reason.is_none() && status.success();
         let mut value = json!({
             "ok": ok, "exit_code": status.code(), "signal": status.signal(),
             "stop_reason": reason, "bytes": self.bytes,
-            "truncated": self.truncated || reason.is_some() || status.signal().is_some(),
+            "truncated": reason.is_some() || status.signal().is_some(),
         });
         if ok && self.image {
             let info: Value =
@@ -69,13 +66,10 @@ pub(super) async fn collect(
     mut stderr: ChildStderr,
     mut file: File,
     image: bool,
-    limit: CancellationToken,
 ) -> Result<Capture> {
-    let max = if image { 12 } else { 64 } * 1024 * 1024;
     let mut result = Capture {
         image,
         bytes: 0,
-        truncated: false,
         first: Vec::new(),
         last: Vec::new(),
     };
@@ -99,18 +93,12 @@ pub(super) async fn collect(
             result.preview(chunk);
             continue;
         }
-        let n = chunk.len().min(max - result.bytes);
-        file.write_all(&chunk[..n])
+        file.write_all(chunk)
             .await
             .context("Output archive incomplete")?;
-        result.bytes += n;
+        result.bytes += chunk.len();
         if !image {
-            result.preview(&chunk[..n]);
-        }
-        if n < chunk.len() {
-            result.truncated = true;
-            limit.cancel();
-            break;
+            result.preview(chunk);
         }
     }
     // A failed decode produces no image bytes. Preserve its text diagnostic

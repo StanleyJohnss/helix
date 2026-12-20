@@ -15,6 +15,11 @@ browser = Path(__file__).resolve().parents[1]
 
 class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", self.server.other + "/arrived")
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -26,16 +31,20 @@ class Fixture(BaseHTTPRequestHandler):
             <label>Name<input id="name"></label><label>City<input id="city" value="Harbor"></label>
             <input type="password" id="protected" value="sensitive-fixture">
             <input type="file" aria-label="Attachment">
+            <div contenteditable aria-label="Note" oninput="this.dataset.edited='1'">Draft</div>
             <button id="check">Check</button><p id="output"></p>
-            <a href="http://127.0.0.1:1/forbidden">Other site</a>
+            <a href="OTHER_ORIGIN/linked">Other site</a>
             <a href="/dialog" target="_blank">Popup</a>
+            <iframe srcdoc="Embedded content"></iframe>
             <script>
             document.querySelector('#check').onclick = () => {
-                if (document.querySelector('#name').value === 'Ada' && document.querySelector('#city').value === 'Harbor')
+                const note = document.querySelector('[contenteditable]');
+                if (document.querySelector('#name').value === 'Ada' && document.querySelector('#city').value === 'Harbor'
+                    && note.innerText === 'Updated <plain text>\\nΚαλημέρα' && note.dataset.edited === '1')
                     document.querySelector('#output').textContent = 'Correct field';
                 document.querySelector('#protected').remove();
             };
-            </script>"""
+            </script>""".replace("OTHER_ORIGIN", self.server.other)
         self.wfile.write((body + ("<p>Fixture signed in</p>" if signed_in else "")).encode())
 
     def log_message(self, *args):
@@ -45,7 +54,7 @@ class Fixture(BaseHTTPRequestHandler):
 with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
     runner = Path(scratch) / "BrowserChecks"
     if "--access" in sys.argv:
-        sources = ["BrowserSupport.swift", "MacAccess.swift", "MacControl.swift",
+        sources = ["BrowserSupport.swift", "MacAccess.swift", "MacControl.swift", "MacEvents.swift",
                    "MacControlsPanel.swift", "Tests/MacAccessChecks.swift"]
         subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "HELIX_UI_TESTING", "-warnings-as-errors",
                         "-target", platform.machine() + "-apple-macosx14.4",
@@ -89,9 +98,10 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
         sys.exit(0)
 
     profile = str(uuid.uuid4())
-    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as http:
-        thread = threading.Thread(target=http.serve_forever, daemon=True)
-        thread.start()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as http, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as other:
+        for server, peer in ((http, other), (other, http)):
+            server.other = "http://127.0.0.1:" + str(peer.server_port)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
         url = "http://127.0.0.1:" + str(http.server_port)
 
         def check(stage):
@@ -102,10 +112,12 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
                 check("window")
             finally:
                 http.shutdown()
+                other.shutdown()
             sys.exit(0)
         try:
             check("login")
             check("restart")
         finally:
             http.shutdown()
+            other.shutdown()
             check("cleanup")

@@ -36,16 +36,16 @@ struct BrowserChecks {
     static func checkSelection() throws {
         let focus = HelixMacFocus(bundle: "fixture", pid: 123, window: "A", focused: "name")
         let other = HelixMacFocus(bundle: "fixture", pid: 123, window: "B", focused: "name")
-        let field = HelixMacSelection(focus: focus, element: "name", signature: ["first"], created: 1)
+        let field = HelixMacSelection(focus: focus, element: "name", signature: ["first"])
         var form = ["name": "", "city": "Harbor"]
-        if field.permits("type", in: focus, window: "A", signature: ["first"], now: 2) {
+        if field.permits("type", in: focus, window: "A", signature: ["first"]) {
             form[field.element] = "Ada"
         }
-        if field.permits("type", in: other, window: "A", signature: ["first"], now: 3) {
+        if field.permits("type", in: other, window: "A", signature: ["first"]) {
             form[field.element] = "wrong"
         }
         try require(form == ["name": "Ada", "city": "Harbor"] &&
-                    !field.permits("type", in: focus, window: "A", signature: ["stale"], now: 4),
+                    !field.permits("type", in: focus, window: "A", signature: ["stale"]),
                     "AX selection outlived the original field or window")
         print("Verified locally — simulated AX form and focus change")
     }
@@ -84,9 +84,19 @@ struct BrowserChecks {
             if personal.site == site { break }
             try await Task.sleep(for: .milliseconds(10))
         }
-        let status = try await personal.run("status", request: ["origin": site])
-        let target = ["origin": site, "tab": "17:" + lease]
+        let status = try await personal.run("status", request: [:])
+        let target = ["tab": "17:" + lease]
         try require(status["tab"] as? String == target["tab"], "Unexpected tab binding")
+        let destination = "https://destination.invalid"
+        try wire.write(contentsOf: HelixTabWire.frame(["kind": "navigated", "tab": "17", "lease": lease,
+                                                       "origin": destination]))
+        for _ in 0..<50 {
+            if personal.site == destination { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let updated = try await personal.run("status", request: [:])
+        try require(updated["tab"] as? String == target["tab"] && updated["origin"] as? String == destination,
+                    "A site change lost the selected tab")
         let request = Task { try await personal.run("read", request: target) }
         let incoming = try await Task.detached {
             let header = try wire.read(upToCount: 4) ?? Data()
@@ -94,7 +104,7 @@ struct BrowserChecks {
             let message = try JSONSerialization.jsonObject(with: body) as! [String: Any]
             return message["id"] as! String
         }.value
-        let response: [String: Any] = ["kind": "result", "tab": "17", "lease": lease, "origin": site,
+        let response: [String: Any] = ["kind": "result", "tab": "17", "lease": lease, "origin": destination,
                                        "id": incoming, "result": ["ok": true, "text": "Selected"]]
         try wire.write(contentsOf: HelixTabWire.frame(response))
         try require(try await request.value["text"] as? String == "Selected", "No response for selected tab")
@@ -133,7 +143,7 @@ struct BrowserChecks {
         }
         try require(!tab.loading && tab.failure == nil && tab.origin == root, "Fixture did not load")
         func action(_ name: String, extra: [String: Any] = [:]) async throws -> [String: Any] {
-            let request = ["action": name, "origin": root] as [String: Any]
+            let request = ["action": name] as [String: Any]
             return try await tab.interact(request.merging(extra) { a, _ in a }, lease: "fixture") { true }
         }
         func handle(_ title: String) async throws -> String {
@@ -153,24 +163,48 @@ struct BrowserChecks {
         try require(!String(describing: initial).contains("sensitive-fixture"), "A protected value escaped")
         let denied = try await action("snapshot")
         try require(denied["ok"] as? Bool == false, "Snapshot included a protected field")
-        let external = try await handle("Other site")
-        let stopped = try await action("click", extra: ["element": external])
-        try require(stopped["ok"] as? Bool == false, "Direct navigation to an unapproved origin")
         let name = try await handle("Name")
         let changed = try await action("type", extra: ["element": name, "text": "Ada"])
         try require(changed["matches"] as? Bool == true, "The selected field was not updated")
         let replay = try await action("type", extra: ["element": name, "text": "wrong"])
         try require(replay["ok"] as? Bool == false, "A stale control was accepted")
+        let editor = try await handle("Note")
+        let edited = try await action("type", extra: ["element": editor, "text": "Updated <plain text>\nΚαλημέρα"])
+        try require(edited["matches"] as? Bool == true, "The editable region did not accept plain text")
         let submit = try await handle("Check")
         _ = try await action("click", extra: ["element": submit])
         let checked = try await action("read")
         try require((checked["text"] as? String)?.contains("Correct field") == true, "The form did not confirm its values")
         let shot = try await action("snapshot", extra: ["rect": ["x": 0, "y": 0, "width": 150, "height": 100]])
         try require(shot["image_base64"] is String, "No image from the controlled area")
-        print("Verified live — WebKit form, stale control rejection, protected field, area snapshot")
+        print("Verified live — WebKit form, editable region, stale control rejection, protected field, iframe snapshot")
+        func waitForPage(_ path: String) async throws {
+            for _ in 0..<200 {
+                try await Task.sleep(for: .milliseconds(25))
+                if !tab.loading && tab.web.url?.path == path && tab.failure == nil { return }
+            }
+            throw HelixBrowserError("Failed to reach " + path)
+        }
+        let external = try await handle("Other site")
+        let clicked = try await action("click", extra: ["element": external])
+        try require(clicked["ok"] as? Bool == true, "Could not click a link to another site")
+        try await waitForPage("/linked")
+        guard let destination = tab.origin, destination != root else { throw HelixBrowserError("Origin did not change") }
+        _ = try await handle("Check")
+        tab.load(URL(string: destination + "/redirect")!)
+        try await waitForPage("/arrived")
+        try require(tab.origin == root, "Could not follow a cross-site redirect")
+        print("Verified live — link and redirect between loopback origins")
         let broker = HelixBrowserBroker(store: store, script: script)
         let status = await broker.execute(["surface": "mac", "action": "status", "owner": "fixture"])
-        try require(status["ok"] as? Bool == true, "The Mac must be unlocked for this check")
+        if HelixBrowserSafety.unlocked() {
+            try require(status["ok"] as? Bool == true, "Could not read Mac control status")
+        } else {
+            try require(status["ok"] as? Bool == false && status["requires_user"] as? Bool == true &&
+                        status["error"] as? String == "Unlock this Mac to continue." && !broker.paused,
+                        "A locked desktop should report the lock without requesting manual handoff")
+            print("Verified live — locked desktop reported without pausing control. Foreground access not exercised.")
+        }
         if status["accessibility"] as? Bool == false {
             let denied = await broker.execute(["surface": "mac", "action": "read", "owner": "fixture", "bundle": "org.helix.fixture.form.denied"])
             try require((denied["error"] as? String)?.contains("Accessibility") == true, "Access denial not reported")
@@ -178,7 +212,8 @@ struct BrowserChecks {
         }
         broker.handoff()
         let paused = await broker.execute(["surface": "browser", "action": "tabs", "owner": "fixture"])
-        try require(paused["ok"] as? Bool == false, "Handoff still allowed control")
+        try require(paused["ok"] as? Bool == false && paused["error"] as? String == "Use Resume Control in Helix to continue.",
+                    "Handoff did not require Resume Control")
         print("Verified locally — manual handoff blocks another action")
         try await Task.sleep(for: .milliseconds(750))
     }
@@ -212,12 +247,12 @@ struct BrowserChecks {
             data.merge(extra) { first, _ in first }
             return await broker.execute(data)
         }
-        let unapproved = await run("open", ["url": root + "/login", "origin": "https://unrelated.invalid"])
-        try require(unapproved["ok"] as? Bool == false && broker.tabs.isEmpty, "Mismatched approved origin was accepted")
-        let first = await run("open", ["url": root + "/login", "origin": root])
+        let first = await run("open", ["url": root + "/redirect"])
         try require(first["ok"] as? Bool == true, first["error"] as? String ?? "The browser did not open the first tab")
+        try require(first["origin"] as? String == broker.current?.origin && broker.current?.origin != root,
+                    "A redirect must expose the destination site")
         try require(await attached(broker.current), "The browser escaped the main window")
-        let target = ["origin": root, "tab": first["tab"] as! String]
+        let target = ["tab": first["tab"] as! String]
         let visible = await run("read", target)
         try require(visible["ok"] as? Bool == true, "The visible tab did not load")
         guard let controls = visible["elements"] as? [[String: Any]],
@@ -232,6 +267,13 @@ struct BrowserChecks {
                     broker.current?.address.hasSuffix("/dialog") == true, "The linked popup did not open in a new tab")
         try require(await run("read", target)["ok"] as? Bool == false, "Cross-tab input accepted")
         try require(await run("select", target, caller: "unrelated")["ok"] as? Bool == false, "Other task selected a tab")
+        let child = await run("open", ["url": root + "/login"], caller: "child")
+        try require(child["ok"] as? Bool == true, "One task held the browser while waiting for a subagent")
+        let childTabs = await run("tabs", caller: "child")["tabs"] as? [[String: Any]]
+        try require(childTabs?.count == 1, "The child task received unrelated tabs")
+        let closed = await run("close", ["tab": child["tab"] as! String], caller: "child")
+        try require(closed["ok"] as? Bool == true, "Could not close the child tab")
+        broker.cancel(owner: "child")
         try require(await run("select", target)["ok"] as? Bool == true, "Tab selection failed")
         try await Task.sleep(for: .milliseconds(250))
         try require(await run("read", target)["ok"] as? Bool == true, "Selection did not restore the page")
@@ -249,12 +291,10 @@ struct BrowserChecks {
         try require(result["ok"] as? Bool == true && probe.requested, "WebKit did not request a user file picker")
         tab.web.uiDelegate = tab
         broker.hideBrowser()
-        try require(!broker.isPresented && broker.paused && broker.owner == nil,
-                    "Hiding the panel must return control to the user")
-        try require(await run("select", target)["ok"] as? Bool == false, "A hidden task reopened the browser during handoff")
-        broker.resume()
+        try require(!broker.isPresented && !broker.paused && broker.owner == nil,
+                    "Hiding the panel must release the task without setting a manual pause")
         try require(await run("read", target)["ok"] as? Bool == false, "A hidden browser accepted input")
-        broker.showBrowser()
+        try require(await run("select", target)["ok"] as? Bool == true, "Selecting a tab could not restore the panel")
         try require(await attached(tab) && broker.current === tab && broker.tabs.count == 2,
                     "Reopening the panel lost the selected tab")
         try require(await run("read", target)["ok"] as? Bool == true, "Visible tab did not resume")
@@ -276,8 +316,9 @@ struct BrowserChecks {
         try require(await run("select", target)["ok"] as? Bool == false, "Manual takeover did not stop tab changes")
         broker.resume()
         window.orderOut(nil)
-        let hidden = await run("open", ["url": root + "/hidden", "origin": root])
-        try require(hidden["ok"] as? Bool == false && broker.current?.web.url == nil, "Hidden client started navigation")
+        let hidden = await run("open", ["url": root + "/hidden"])
+        try require(hidden["ok"] as? Bool == false && broker.current?.web.url == nil && !broker.paused,
+                    "A hidden client started navigation or paused all controls")
         await broker.clearProfile()
         try require(broker.tabs.isEmpty && broker.current == nil && !broker.isPresented, "Clearing left browser tabs behind")
         print("Verified live — right browser panel, two tabs, caller isolation, hiding and manual control")
@@ -321,11 +362,6 @@ struct BrowserChecks {
         }
         try await Task.sleep(for: .milliseconds(300))
         let capture = CommandLine.arguments.contains("--capture-fixture") && CGPreflightScreenCaptureAccess()
-        if capture {
-            let protected = try await run("snapshot")
-            try require(protected["ok"] as? Bool == false &&
-                (protected["error"] as? String)?.contains("protected") == true, "Protected window screenshot was not rejected")
-        }
         let id = try await field("Original")
         let changed = try await run("type", ["element": id, "text": "Ada"])
         try require(changed["matches"] as? Bool == true, "Actual AX change not confirmed")
@@ -339,8 +375,28 @@ struct BrowserChecks {
             try require(screenshot["image_base64"] is String && screenshot["width"] as? Int == 200 &&
                         screenshot["height"] as? Int == 60,
                         (screenshot["error"] as? String) ?? "Unexpected screenshot dimensions")
-            print("Verified live — ScreenCaptureKit protected form refusal and 200 × 60 crop of the isolated second window")
+            print("Verified live — 200 × 60 crop from an isolated window with more than 320 controls")
         }
+        let read = try await run("read")
+        guard let rows = read["elements"] as? [[String: Any]],
+              let field = rows.first(where: { $0["value"] as? String == "Replace me" }),
+              let x = field["x"], let y = field["y"] else {
+            throw HelixBrowserError("The second field has no click coordinates.")
+        }
+        try require(try await run("click", ["x": x, "y": y])["ok"] as? Bool == true, "Coordinate click failed")
+        try await Task.sleep(for: .milliseconds(100))
+        let focused = try await run("read")["elements"] as? [[String: Any]]
+        try require(focused?.contains(where: { $0["value"] as? String == "Replace me" &&
+            $0["focused"] as? Bool == true }) == true, "The wrong field received the click")
+        try require(try await run("key", ["key": "a", "modifiers": ["cmd"]])["ok"] as? Bool == true,
+                    "The keyboard shortcut failed")
+        try require(try await run("type", ["text": "Résumé · 日本語"])["ok"] as? Bool == true, "Unicode typing failed")
+        try await Task.sleep(for: .milliseconds(100))
+        let typed = try await run("read")
+        let updated = typed["elements"] as? [[String: Any]]
+        try require(updated?.contains(where: { $0["value"] as? String == "Résumé · 日本語" &&
+            $0["focused"] as? Bool == true }) == true, "Events did not type into the intended field")
+        print("Verified live — window-relative click, Command-A and Unicode keyboard input")
         broker.handoff()
         let paused = try await run("read")
         try require(paused["requires_user"] as? Bool == true, "Control not paused")

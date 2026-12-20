@@ -5,12 +5,14 @@ import Foundation
 /// activity in other apps and prior web sessions cannot establish a balance.
 struct UsageSource: Decodable {
     enum Period: String, Decodable, CaseIterable {
-        case fiveHours, weekly, monthly
+        case fiveHours, weekly, monthly, primary, secondary
         var label: String {
             switch self {
             case .fiveHours: "5-hour limit"
             case .weekly: "Weekly limit"
             case .monthly: "Monthly limit"
+            case .primary: "Primary limit"
+            case .secondary: "Secondary limit"
             }
         }
     }
@@ -19,6 +21,16 @@ struct UsageSource: Decodable {
         let period: Period
         let used, remaining: Double
         let resetsAt, observedAt: Date?
+        let windowMinutes: Int?
+
+        var label: String {
+            guard period == .primary || period == .secondary, let minutes = windowMinutes else {
+                return period.label
+            }
+            if minutes.isMultiple(of: 1440) { return "\(minutes / 1440)-day limit" }
+            if minutes.isMultiple(of: 60) { return "\(minutes / 60)-hour limit" }
+            return "\(minutes)-minute limit"
+        }
 
         var id: Period { period }
         var percent: String {
@@ -47,6 +59,13 @@ struct UsageSource: Decodable {
         return min(deadline, window.resetsAt ?? .distantFuture)
     }
 
+    // A dated balance can still be useful until reset, but it must never
+    // be presented as a current percentage on the composer.
+    func previous(at now: Date) -> [Window] {
+        guard now >= observedAt else { return [] }
+        return windows.filter { now >= expiry(of: $0) && ($0.resetsAt ?? .distantPast) > now }
+    }
+
     static func report(for provider: [String: Any]) -> Self? {
         guard provider["connected"] as? Bool == true, provider["pending_removal"] as? Bool != true,
               let account = provider["account"] as? String, !account.isEmpty,
@@ -62,6 +81,7 @@ struct UsageSource: Decodable {
               Set(report.windows.map(\.period)).count == report.windows.count,
               report.windows.allSatisfy({ limit in
                   (0...100).contains(limit.used) && (0...100).contains(limit.remaining)
+                      && (1...527040).contains(limit.windowMinutes ?? 1)
                       && abs(limit.remaining + limit.used - 100) <= 0.01
                       && (limit.observedAt ?? report.observedAt) <= report.observedAt
                       && (limit.resetsAt ?? report.observedAt) < .distantFuture
@@ -82,6 +102,7 @@ struct UsageSource: Decodable {
             let end = expiry(of: window)
             if end > observedAt { dates.insert(end) }
             if let reset = window.resetsAt {
+                if reset > observedAt { dates.insert(reset) }
                 for threshold in [86399.0, 3599.0, 59.0] {
                     let change = reset - threshold
                     if change > observedAt && change < end { dates.insert(change) }

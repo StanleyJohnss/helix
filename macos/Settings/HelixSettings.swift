@@ -1,11 +1,12 @@
 import AppKit
 import SwiftUI
 
-private enum SettingsPane: String, CaseIterable {
-    case chatgpt, gmail, browser, background
+private enum SettingsPane: String {
+    case appearance, background, browser, chatgpt, gmail
 
     var title: String {
         switch self {
+        case .appearance: "Appearance"
         case .chatgpt: "ChatGPT"
         case .gmail: "Gmail"
         case .browser: "Browser & Mac"
@@ -15,6 +16,7 @@ private enum SettingsPane: String, CaseIterable {
 
     var symbol: String {
         switch self {
+        case .appearance: "textformat.size"
         case .chatgpt: "bubble.left.and.bubble.right"
         case .gmail: "envelope"
         case .browser: "macwindow"
@@ -25,7 +27,8 @@ private enum SettingsPane: String, CaseIterable {
 
 @MainActor
 struct HelixSettings: View {
-    @State private var selection: SettingsPane?
+    @State private var selection: SettingsPane
+    @StateObject private var appearance: HelixAppearance
     @StateObject private var plan: SettingsSession<PlanStatus>
     @StateObject private var mail: SettingsSession<MailStatus>
     @State private var setupVisible = false
@@ -37,7 +40,8 @@ struct HelixSettings: View {
     private let presentation = UUID()
 
     init(transport: Transport, initialPane: String = "chatgpt", snapshot: [String: Any] = [:],
-         onChange: @escaping () -> Void, onStop: @escaping () -> Void) {
+         appearance: HelixAppearance? = nil, onChange: @escaping () -> Void, onStop: @escaping () -> Void) {
+        _appearance = StateObject(wrappedValue: appearance ?? HelixAppearance())
         self.transport = transport
         self.onStop = onStop
         self.onChange = onChange
@@ -48,35 +52,17 @@ struct HelixSettings: View {
     }
 
     var body: some View {
-        NavigationSplitView {
-            VStack(spacing: 0) {
-                List(SettingsPane.allCases, id: \.self, selection: $selection) { pane in
-                    Label(pane.title, systemImage: pane.symbol)
-                        .foregroundStyle(Color(nsColor: .labelColor))
-                        .padding(.vertical, 4)
-                        .listRowSeparator(.hidden)
-                        .tag(pane)
-                }
-                .listStyle(.inset)
-                Button {
-                    setupDestination = .close
-                    setupVisible = true
-                } label: {
-                    Label("Set Up Helix…", systemImage: "slider.horizontal.3")
-                        .foregroundStyle(Color(nsColor: .labelColor))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-                .disabled(plan.pending != nil || mail.pending != nil)
-                .padding(16)
-            }
-            .navigationSplitViewColumnWidth(min: 155, ideal: 172, max: 208)
-        } detail: {
-            let pane = selection ?? .chatgpt
+        HStack(spacing: 0) {
+            sidebar
+            Color.helixLine.frame(width: 1)
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text(pane.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                    switch pane {
+                VStack(alignment: .leading, spacing: 22) {
+                    Text(selection.title)
+                        .font(.system(size: 22, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    switch selection {
+                    case .appearance:
+                        AppearancePanel(appearance: appearance)
                     case .chatgpt:
                         ConnectorPane(session: plan) { ChatGPTPanel(session: plan, status: $0) }
                     case .gmail:
@@ -87,14 +73,15 @@ struct HelixSettings: View {
                         BrowserAccessView()
                     }
                 }
-                .frame(maxWidth: 640, alignment: .leading)
-                .padding(24)
+                .frame(maxWidth: 620, alignment: .leading)
+                .padding(30)
                 .frame(maxWidth: .infinity)
             }
-            .background(Color(nsColor: .windowBackgroundColor))
-            .id(pane)
-            .onChange(of: pane, initial: true) { refresh(pane) }
+            .scrollBounceBehavior(.basedOnSize)
+            .id(selection)
+            .onChange(of: selection, initial: true) { refresh(selection) }
         }
+        .background(Color.helixCanvas)
         .onChange(of: presentation) {
             if selection == requestedPane { refresh(requestedPane) }
             selection = requestedPane
@@ -113,6 +100,57 @@ struct HelixSettings: View {
             }
         }
         .frame(minWidth: 680, idealWidth: 770, minHeight: 485, idealHeight: 570)
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            List(selection: Binding<SettingsPane?>(
+                get: { selection }, set: { if let pane = $0 { selection = pane } }
+            )) {
+                heading("Preferences")
+                row(.appearance)
+                row(.background)
+                row(.browser)
+                heading("Accounts").padding(.top, 16)
+                row(.chatgpt)
+                row(.gmail)
+            }
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            .padding(.top, 10)
+            Divider().padding(.horizontal, 15)
+            Button {
+                setupDestination = .close
+                setupVisible = true
+            } label: {
+                Label("Set Up Helix…", systemImage: "slider.horizontal.3")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(plan.pending != nil || mail.pending != nil)
+            .padding(18)
+        }
+        .frame(width: 188)
+        .background(Color.helixSidebar)
+    }
+
+    private func heading(_ title: String) -> some View {
+        Text(title).font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
+            .selectionDisabled().listRowSeparator(.hidden)
+    }
+
+    private func row(_ pane: SettingsPane) -> some View {
+        Label {
+            Text(pane.title)
+        } icon: {
+            Image(systemName: pane.symbol).frame(width: 19)
+        }
+        .foregroundStyle(.primary)
+        .padding(.vertical, 5)
+        .listRowSeparator(.hidden)
+        .tag(pane)
     }
 
     private func refresh(_ pane: SettingsPane) {
@@ -197,7 +235,7 @@ struct ConnectorPane<Status: Decodable, Content: View>: View {
                 Button("Try again") { session.perform("status") }
             }
         }
-        if let action = session.pending {
+        if let action = session.pending, action != "status" || session.status == nil {
             HStack {
                 ProgressView().controlSize(.small)
                 if action == "login" {
@@ -205,7 +243,7 @@ struct ConnectorPane<Status: Decodable, Content: View>: View {
                     Spacer()
                     Button("Cancel") { session.cancelLogin() }.disabled(session.cancelling)
                 } else {
-                    Text("Updating…")
+                    Text(action == "status" ? "Checking account…" : "Updating…")
                 }
             }
         }
@@ -231,11 +269,37 @@ struct SettingsGroup<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-            VStack(alignment: .leading, spacing: 12, content: content)
+            VStack(alignment: .leading, spacing: 14, content: content)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
-                .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(.quaternary, lineWidth: 1))
+                .padding(16)
+                .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 13))
+                .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Color.helixLine))
+        }
+    }
+}
+
+struct SettingsRow<Control: View>: View {
+    let title: String
+    let detail: String?
+    @ViewBuilder let control: () -> Control
+
+    init(_ title: String, detail: String? = nil, @ViewBuilder control: @escaping () -> Control) {
+        self.title = title
+        self.detail = detail
+        self.control = control
+    }
+
+    var body: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).fontWeight(.medium)
+                if let detail {
+                    Text(detail).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            control().fixedSize()
         }
     }
 }

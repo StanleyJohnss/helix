@@ -1,6 +1,6 @@
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tempfile::Builder;
 use uuid::Uuid;
 
-use super::{Memory, redact, scrub};
+use super::Memory;
 
 const PAGE: usize = 48;
 const EXCERPT_BYTES: u64 = 64 * 1024;
@@ -63,7 +63,7 @@ impl Block {
     fn open(&self, root: &Path) -> Result<File> {
         let path = object_path(root, &self.id)?;
         let mut file =
-            regular_file(&path).context("Source unavailable. The archive is incomplete.")?;
+            private_file(&path).context("Source unavailable. The archive is incomplete.")?;
         let mut digest = Sha256::new();
         let size = io::copy(&mut file, &mut digest)?;
         ensure!(
@@ -85,7 +85,9 @@ pub(super) struct Excerpt {
     end: Option<u64>,
 }
 
-pub(super) fn regular_file(path: &Path) -> Result<File> {
+/// Helix owns the evidence and checkout files. Do not substitute another
+/// file, such as the service database, for one of these internal objects.
+pub(super) fn private_file(path: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -96,6 +98,17 @@ pub(super) fn regular_file(path: &Path) -> Result<File> {
         "Expected a regular file with a single link."
     );
     Ok(f)
+}
+
+/// Project inputs can be linked. Check the opened target to avoid blocking
+/// the service on a pipe while snapshotting a regular file.
+fn snapshot_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "Expected a regular file.");
+    Ok(file)
 }
 
 pub(super) fn directory(root: &Path, name: &str) -> Result<PathBuf> {
@@ -135,45 +148,42 @@ fn object_path(root: &Path, id: &str) -> Result<PathBuf> {
 
 /// Searchable representation. Protocol-only reasoning is preserved exclusively
 /// for the provider. No model-facing operation exposes encrypted reasoning.
-fn searchable(items: &[Value]) -> Result<Vec<u8>> {
+fn searchable(items: &[Value]) -> Vec<u8> {
     let mut out = Vec::new();
+    let mut append = |text: &str| {
+        if !out.is_empty() && !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(text.as_bytes());
+    };
     for item in items {
         if item["type"] == "reasoning" {
             continue;
         }
-        if let Some(content) = item["content"].as_str() {
-            out.write_all(content.as_bytes())?;
-        } else if let Some(parts) = item["content"].as_array() {
-            for part in parts {
-                if let Some(text) = part["text"].as_str() {
-                    writeln!(out, "{text}")?;
-                }
-                if let Some(annotations) = part["annotations"].as_array() {
-                    for annotation in annotations {
-                        writeln!(out, "{annotation}")?;
+        match item.get("content").or_else(|| item.get("output")) {
+            Some(Value::String(text)) => append(text),
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    if let Some(text) = part["text"].as_str() {
+                        append(text);
+                    }
+                    if let Some(annotations) = part["annotations"].as_array() {
+                        for annotation in annotations {
+                            append(&annotation.to_string());
+                        }
                     }
                 }
             }
-        } else if let Some(result) = item["output"].as_str() {
-            out.write_all(result.as_bytes())?;
-        } else if let Some(parts) = item["output"].as_array() {
-            for part in parts {
-                if let Some(text) = part["text"].as_str() {
-                    writeln!(out, "{text}")?;
+            _ => {
+                let mut visible = item.clone();
+                if let Some(object) = visible.as_object_mut() {
+                    object.remove("encrypted_content");
                 }
+                append(&visible.to_string());
             }
-        } else {
-            let mut visible = item.clone();
-            if let Some(object) = visible.as_object_mut() {
-                object.remove("encrypted_content");
-            }
-            serde_json::to_writer(&mut out, &visible)?;
-        }
-        if !out.ends_with(b"\n") {
-            out.push(b'\n');
         }
     }
-    Ok(out)
+    out
 }
 
 struct Blob<'a> {
@@ -181,7 +191,6 @@ struct Blob<'a> {
     label: &'a str,
     shared: bool,
     items: Option<String>,
-    redacted: bool,
 }
 
 struct Writer<'a> {
@@ -207,18 +216,15 @@ impl Write for Writer<'_> {
 
 impl Memory<'_> {
     pub(super) fn record(&self, key: &str, kind: &str, items: &[Value]) -> Result<String> {
-        let mut safe = items.to_vec();
-        safe.iter_mut().for_each(scrub::item);
         let blob = Blob {
             kind,
             label: kind,
             shared: false,
-            items: Some(serde_json::to_string(&safe)?),
-            redacted: safe != items,
+            items: Some(serde_json::to_string(items)?),
         };
         let id = self.save(key, blob, |file| {
-            io::copy(&mut Cursor::new(searchable(&safe)?), file)?;
-            Ok(false)
+            file.write_all(&searchable(items))?;
+            Ok(())
         })?;
         if matches!(kind, "signal" | "user") {
             super::replay::register(self.db, &id)?;
@@ -235,18 +241,16 @@ impl Memory<'_> {
         label: &str,
         shared: bool,
     ) -> Result<String> {
-        ensure!(
-            !shared || self.project_access,
-            "Project sharing is unavailable in this run."
-        );
         let blob = Blob {
             kind: "file",
             label,
             shared,
             items: None,
-            redacted: false,
         };
-        self.save(key, blob, |to| scrub::copy(regular_file(path)?, to))
+        self.save(key, blob, |to| {
+            io::copy(&mut snapshot_file(path)?, to)?;
+            Ok(())
+        })
     }
 
     /// Archive the same private snapshot used to build a message. An attachment
@@ -263,16 +267,11 @@ impl Memory<'_> {
             label,
             shared: false,
             items: None,
-            redacted: false,
         };
         self.save(key, blob, |to| {
-            if binary {
-                to.binary = true;
-                to.write_all(bytes)?;
-                Ok(false)
-            } else {
-                scrub::copy(bytes, to)
-            }
+            to.binary = binary;
+            to.write_all(bytes)?;
+            Ok(())
         })
     }
 
@@ -284,12 +283,11 @@ impl Memory<'_> {
             label,
             shared: false,
             items: None,
-            redacted: false,
         };
         self.save(key, blob, |to| {
             to.binary = true;
-            io::copy(&mut regular_file(path)?, to)?;
-            Ok(false)
+            io::copy(&mut snapshot_file(path)?, to)?;
+            Ok(())
         })
     }
 
@@ -297,7 +295,7 @@ impl Memory<'_> {
         &self,
         key: &str,
         blob: Blob<'_>,
-        write: impl FnOnce(&mut Writer<'_>) -> Result<bool>,
+        write: impl FnOnce(&mut Writer<'_>) -> Result<()>,
     ) -> Result<String> {
         ensure!(!key.is_empty(), "A stable source key is required.");
         if let Some((id, kind, shared, items)) = self
@@ -339,7 +337,7 @@ impl Memory<'_> {
             size: 0,
             binary: false,
         };
-        let redacted = write(&mut writer)? || blob.redacted;
+        write(&mut writer)?;
         writer.flush()?;
         let size = writer.size;
         let binary = writer.binary;
@@ -348,11 +346,12 @@ impl Memory<'_> {
             .sync_all()
             .context("Could not save evidence. Check available storage.")?;
         temp.keep()?;
-        let label: String = redact(blob.label).chars().take(200).collect();
+        let label: String = blob.label.chars().take(200).collect();
+        // Keep the old flag readable. Existing filtered records cannot be restored.
         let result = self.db.execute(
             "INSERT INTO memory_blocks
              (id,project,thread,run,event_key,kind,label,shared,items,bytes,digest,binary,redacted)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)",
             params![
                 id,
                 self.project,
@@ -365,8 +364,7 @@ impl Memory<'_> {
                 blob.items,
                 size,
                 digest,
-                binary,
-                redacted
+                binary
             ],
         );
         if let Err(err) = result {
@@ -385,8 +383,8 @@ impl Memory<'_> {
         self.db
             .query_row(
                 "SELECT seq,id,kind,label,run,observed,bytes,digest,shared,binary,redacted
-             FROM memory_blocks WHERE id=? AND project=? AND (thread=? OR (? AND shared=1))",
-                params![id, self.project, self.thread, self.project_access],
+             FROM memory_blocks WHERE id=? AND project=? AND (thread=? OR shared=1)",
+                params![id, self.project, self.thread],
                 Block::from_row,
             )
             .optional()?
@@ -397,18 +395,12 @@ impl Memory<'_> {
         let before = args["before"].as_i64().unwrap_or(i64::MAX);
         let mut statement = self.db.prepare(
             "SELECT seq,id,kind,label,run,observed,bytes,digest,shared,binary,redacted
-             FROM memory_blocks WHERE project=? AND (thread=? OR (? AND shared=1))
+             FROM memory_blocks WHERE project=? AND (thread=? OR shared=1)
                AND seq < ? ORDER BY seq DESC LIMIT ?",
         )?;
         let mut blocks = statement
             .query_map(
-                params![
-                    self.project,
-                    self.thread,
-                    self.project_access,
-                    before,
-                    PAGE + 1
-                ],
+                params![self.project, self.thread, before, PAGE + 1],
                 Block::from_row,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -523,8 +515,7 @@ impl Memory<'_> {
         ))
     }
 
-    /// Derive a preview after redaction, so a crop never exposes a partial
-    /// credential that was only recognizable in the complete transcript.
+    /// The preview may omit the middle of a long output. The archive retains it.
     pub fn preview(&self, id: &str) -> Result<String> {
         let block = self.block(id)?;
         if block.binary {
@@ -599,7 +590,6 @@ impl Memory<'_> {
                 // Pass the pattern on stdin. Explicit, validated filenames prevent
                 // ripgrep from walking unrelated projects or reading its config.
                 let mut child = Command::new(ripgrep()?)
-                    .env_clear()
                     .current_dir(directory(self.root, "evidence")?)
                     .args([
                         "--no-config",

@@ -38,11 +38,48 @@ struct ConnectionTests {
     static func main() throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try firstRun()
+        try accountNames()
+        localNames()
         switchAccountPanes()
         cancelSignIn()
     }
 
-    /// Opening setup is not a login, grant or service registration.
+    /// Prefer the ChatGPT profile name, even if an older registration label
+    /// contains an email. Two matching names must still identify distinct users.
+    static func accountNames() throws {
+        func status(_ names: [String?]) throws -> PlanStatus {
+            let accounts: [[String: Any]] = names.enumerated().map { index, name in
+                let id = "0000000\(index)"
+                return ["id": id, "label": "user\(index)@example.com · \(id)",
+                        "display_name": name as Any, "connected": true]
+            }
+            var plan = accounts[0]
+            plan["account"] = plan["id"]
+            plan["accounts"] = accounts
+            plan["plan_enabled"] = true
+            plan["usage_limited"] = false
+            return try JSONDecoder().decode(PlanStatus.self, from: JSONSerialization.data(withJSONObject: plan))
+        }
+        let named = try status(["Ada", "Lou"])
+        let duplicate = try status(["Ada", "ada"])
+        let unnamed = try status([nil])
+        precondition(named.accountName == "Ada")
+        precondition(duplicate.accountName == "Ada · 00000000")
+        precondition(unnamed.accountName == "ChatGPT")
+    }
+
+    static func localNames() {
+        let names = HelixAccountNames.shared
+        let id = UUID().uuidString
+        names.save("  Ada\nLovelace  ", for: id)
+        precondition(names.name(for: ["account": id]) == "Ada Lovelace")
+        precondition(names.name(for: ["account": UUID().uuidString]) == "ChatGPT")
+        precondition(names.name(for: ["account": id, "display_name": "Grace"]) == "Grace")
+        names.save("", for: id)
+        precondition(names.name(for: ["account": id]) == "ChatGPT")
+    }
+
+    /// Opening setup must leave accounts and background services unchanged.
     static func firstRun() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)

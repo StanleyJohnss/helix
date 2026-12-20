@@ -2,11 +2,10 @@ import AppKit
 import SwiftUI
 
 /// A one-use checkpoint for a user-requested restart. It never contains
-/// tool grants, approval choices, account credentials or executable actions.
+/// account credentials or executable actions.
 struct HelixRestartState: Codable {
     struct Draft: Codable {
         let text: String
-        let topic: String
         let files: [String]
         let mode: String
         let row: String?
@@ -15,13 +14,21 @@ struct HelixRestartState: Codable {
         let effort: String?
         let unsent: Bool?
         let project: String?
+        // An older interface saved search details outside the draft text.
+        // Preserve the owner's unsent words in the editor during an upgrade.
+        var topic: String? = nil
+        var restoredText: String {
+            guard let topic, !topic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !text.contains(topic) else { return text }
+            return text.isEmpty ? topic : text + "\n\n" + topic
+        }
     }
     let page: String
     let thread: String?
     let sidebar: Bool
     let activityVisible: Bool?
     let drafts: [String: Draft]
-    let answers: [String: [String: String]]
+    let answers: [String: [String: HelixReply]]
 
     private static func file(_ root: URL) -> URL { root.appendingPathComponent("ui-restart.json") }
 
@@ -140,7 +147,7 @@ struct HelixRestartState: Codable {
                     Text(verbatim: message).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }
                 if status == "ready" || status == "deferred" {
-                    Text("Helix will restart when active work can pause safely. Your drafts will reopen. Choose tool access again before starting a new task.")
+                    Text("Helix will restart when active work can pause safely. Your drafts will reopen.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

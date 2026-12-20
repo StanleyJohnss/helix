@@ -9,7 +9,6 @@ struct HelixComposer: View {
     @ObservedObject var draft: HelixDraft
     let availableHeight: CGFloat
     var readingDetail = false
-    @State private var showAccess = false
     @State private var showModel = false
     @State private var editorHeight: CGFloat = 40
     @State private var hoveringFiles = false
@@ -22,7 +21,6 @@ struct HelixComposer: View {
         }
         return draft.effort.isEmpty ? session.provider.string("default_effort") : draft.effort
     }
-    private var persistent: Bool { selectedEffort == "persistent" }
     private var stopButton: Bool {
         active != nil && draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -30,9 +28,15 @@ struct HelixComposer: View {
         !draft.sending && !session.assigningProject && session.connected && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (active != nil ? draft.files.isEmpty : session.canStart)
     }
+    private var placeholder: String {
+        guard let active else { return "Message Helix" }
+        if session.selectedQuestion != nil { return "Add a separate message" }
+        if active.string("status") == "waiting" { return "Send a message to resume now" }
+        return "Work with Helix"
+    }
+
     private var accountStatus: String {
         if session.fixture { return "" }
-        if session.otherAccount { return "Chat account · " + session.accountLabel }
         if !session.provider.flag("connected") { return "Sign in with ChatGPT…" }
         if session.provider.flag("usage_limited") { return "Plan limit reached" }
         if !session.provider.flag("plan_enabled") { return "Review ChatGPT plan" }
@@ -46,6 +50,7 @@ struct HelixComposer: View {
         let editorLimit = tight ? type.size + 8 : max(40, min(160, availableHeight - (question == nil ? 300 : 510)))
         let editor = min(editorHeight, editorLimit)
         let extra = (session.otherAccount ? 30.0 : 0) + (draft.files.isEmpty ? 0 : 31.0)
+            + (session.followups.isEmpty ? 0 : 39)
         VStack(spacing: 8) {
             if !session.followups.isEmpty { queuedMessages }
             if session.otherAccount {
@@ -56,40 +61,33 @@ struct HelixComposer: View {
                     Button("Review Accounts") { session.openSettings("chatgpt") }.buttonStyle(.link)
                 }
             }
+            if let active, active.string("mode") == "persistent" || active.string("status") == "waiting" {
+                HelixWorkingStatus(run: active, connected: session.connected, compact: tight)
+                    .id(active.recordID)
+            }
             if let question {
                 let child = session.runs.first { $0.recordID == question.string("run") }?.string("parent") ?? ""
                 HelixQuestion(session: session, question: question, child: !child.isEmpty,
-                              answerHeight: max(58, min(320, availableHeight - 325 - editor - extra)),
+                              answerHeight: max(58, min(320, availableHeight - 270 - editor - extra)),
                               readingDetail: readingDetail)
                     .id(question.recordID)
             }
-            HelixProjectBar(session: session, draft: draft, threadID: threadID)
-                .padding(.horizontal, 13)
-                .padding(.bottom, -8)
-                .zIndex(1)
+            if active == nil {
+                HelixProjectBar(session: session, draft: draft, threadID: threadID)
+                    .padding(.horizontal, 13)
+                    .padding(.bottom, -8)
+                    .zIndex(1)
+            }
             VStack(alignment: .leading, spacing: 6) {
                 if !draft.files.isEmpty { fileBar }
-                if active == nil && draft.grants.contains("search") {
-                    HStack(spacing: 7) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("Public search topic", text: $draft.topic)
-                            .textFieldStyle(.plain)
-                            .accessibilityLabel("Public search topic")
-                    }
-                    .padding(.vertical, 6).padding(.horizontal, 9)
-                    .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 8))
-                    Text("Use public information only. For a new web-only chat, a blank topic uses your message.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
                 ZStack(alignment: .topLeading) {
                     if draft.text.isEmpty {
-                        Text(active == nil ? "Message Helix" : "Add a message for the next step")
-                            .font(type.body)
+                        Text(placeholder)
+                            .font(.system(size: type.size, design: .monospaced))
                             .foregroundStyle(Color.helixPlaceholder)
                             .allowsHitTesting(false)
                     }
-                    HelixMessageEditor(draft: draft, height: $editorHeight, send: submit)
+                    HelixMessageEditor(draft: draft, height: $editorHeight) { submit() }
                         .frame(height: editor)
                 }
                 .padding(.horizontal, 4)
@@ -130,18 +128,6 @@ struct HelixComposer: View {
             }
             .disabled(active != nil)
 
-            Button("Custom") { showAccess = true }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .disabled(session.assigningProject)
-                .foregroundStyle(Color.helixControl)
-                .padding(.leading, 9)
-                .help("Custom access · " + selectedAccess)
-                .accessibilityLabel("Custom access")
-                .accessibilityValue(selectedAccess)
-                .popover(isPresented: $showAccess, arrowEdge: .top) {
-                    HelixAccessMenu(session: session, draft: draft)
-                }
             Spacer(minLength: 4)
 
             if !session.otherAccount {
@@ -150,13 +136,7 @@ struct HelixComposer: View {
             }
 
             Button { showModel = true } label: {
-                HStack(spacing: 8) {
-                    Text("GPT-6.3 Astra")
-                    Text(HelixEffortPicker.label(selectedEffort))
-                        .foregroundStyle(persistent ? Color.helixPersistent : Color.helixControl)
-                }
-                .frame(height: 28)
-                .contentShape(Rectangle())
+                HelixEffortLabel(effort: selectedEffort, presented: showModel)
             }
             .buttonStyle(.plain)
             .fixedSize()
@@ -195,7 +175,7 @@ struct HelixComposer: View {
                 .padding(.trailing, stopButton ? 0 : 7)
             }
             if !stopButton {
-                Button(action: submit) {
+                Button { submit() } label: {
                     Image(systemName: active == nil ? "arrow.up" : "text.append")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Color.helixCanvas)
@@ -207,9 +187,9 @@ struct HelixComposer: View {
                 .accessibilityLabel(active == nil ? "Send message" : "Queue message for the next step")
                 .help(active == nil ? "Return to send. Shift-Return for a new line." : "Queue for the next step. Right-click to interrupt instead.")
                 .contextMenu {
-                    if active != nil {
-                        Button("Queue for Next Step", action: submit)
-                        Button("Interrupt and Send…") { interruptNow() }
+                    if let run = active {
+                        Button("Queue for Next Step") { submit() }
+                        Button("Interrupt and Send", role: .destructive) { submit(interrupting: run) }
                     }
                 }
             }
@@ -217,26 +197,6 @@ struct HelixComposer: View {
         .font(type.regular(13))
         .foregroundStyle(Color.helixConversation)
         .frame(height: 28)
-    }
-
-    private var selectedAccess: String {
-        let enabled = active?.strings("grants") ?? draft.grants.sorted()
-        return enabled.isEmpty ? "No tools selected" : enabled.joined(separator: ", ")
-    }
-
-    private func interruptNow() {
-        guard canSend, let run = active else { return }
-        let alert = NSAlert()
-        alert.messageText = "Interrupt this task?"
-        alert.informativeText = "Stop current work and its subagents, clear pending decisions and use your new instructions now."
-        alert.addButton(withTitle: "Interrupt and Send").hasDestructiveAction = true
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        guard alert.runModal() == .alertFirstButtonReturn,
-              active?.recordID == run.recordID, session.threadID == threadID else { return }
-        Task {
-            do { try await session.submit(threadID, interrupt: true) }
-            catch { session.failure = error.localizedDescription }
-        }
     }
 
     private var queuedMessages: some View {
@@ -284,59 +244,12 @@ struct HelixComposer: View {
         .frame(height: 25)
     }
 
-    private func submit() {
+    private func submit(interrupting run: HelixObject? = nil) {
         guard canSend else { return }
         Task {
-            do { try await session.submit(threadID) }
+            do { try await session.submit(threadID, interrupting: run) }
             catch { session.failure = error.localizedDescription }
         }
-    }
-}
-
-@MainActor private struct HelixAccessMenu: View {
-    @ObservedObject var session: HelixSession
-    @ObservedObject var draft: HelixDraft
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            Text(session.active == nil ? "Custom access" : "Access for this task").font(.headline)
-            Text(session.active == nil
-                 ? "These choices apply to new tasks in this chat until you quit Helix. A task can use the access you select without asking at each step."
-                 : "Access is fixed for the current task. You can change it when starting another task.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Divider()
-            if session.standalone {
-                option("workspace", "Workspace", "Run commands and edit files in this chat’s private folder. Project files stay separate.")
-            } else {
-                option("workspace", "Workspace", "Run commands and edit project files.")
-                option("extensions", "Extensions", "Read project files with local skills and approved MCP tools.")
-            }
-            option("search", "Web search", "Research a public topic separately.")
-            if session.gmail.flag("connected") {
-                option("gmail", "Gmail · " + session.gmail.string("account"), "Read messages. Changes need your approval.")
-            } else {
-                Button("Connect Gmail…") { session.openSettings("gmail") }.buttonStyle(.link)
-            }
-            option("browser", "Helix Browser", "Use the browser in Helix.")
-            option("personal", "Personal tab", "Use a tab you attach from your browser.")
-            option("mac", "Mac apps", "Control a window you approve.")
-        }
-        .padding(18)
-        .frame(width: 320)
-    }
-
-    private func option(_ id: String, _ label: String, _ detail: String) -> some View {
-        Toggle(isOn: Binding(get: { session.active?.strings("grants").contains(id) ?? draft.grants.contains(id) }, set: { enabled in
-            if enabled { draft.grants.insert(id) } else { draft.grants.remove(id) }
-        })) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label).lineLimit(2)
-                Text(detail).font(.callout).foregroundStyle(.secondary)
-            }
-        }
-        .disabled(session.active != nil)
     }
 }
 

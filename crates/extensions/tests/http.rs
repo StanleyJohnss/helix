@@ -1,0 +1,165 @@
+use std::fs;
+
+use anyhow::{Context, Result, ensure};
+use helix_extensions::execute;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    time::{Duration, timeout},
+};
+use tokio_util::sync::CancellationToken;
+
+// Simulate a stateful legacy server and a modern server accepting streamed replies.
+// Only the final tools/call is allowed to perform the synthetic write.
+async fn round_trip(legacy: bool) -> Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("data");
+    let cwd = temp.path().join("project");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(cwd.join(".helix"))?;
+    fs::write(
+        cwd.join(".helix/mcp.json"),
+        serde_json::to_vec(&json!({
+            "mcpServers": {
+                "local": {
+                    "type":"http",
+                    "url":format!("http://{}/mcp", listener.local_addr()?),
+                    "headers":{"X-Client":"${HELIX_MCP_FIXTURE_CLIENT:-test}"}
+                }
+            }
+        }))?,
+    )?;
+
+    let client = async {
+        let output = execute(
+            &root,
+            &cwd,
+            json!({
+                "op":"call","server":"local","tool":"save","arguments":{"name":"Каталог"}
+            }),
+            CancellationToken::new(),
+        )
+        .await?;
+        ensure!(output["text"] == json!(["Saved"]));
+        Ok::<_, anyhow::Error>(())
+    };
+    let server = async {
+        let mut steps = vec!["server/discover"];
+        if legacy {
+            steps.extend(["initialize", "notifications/initialized"]);
+        }
+        steps.extend(["tools/list", "tools/call"]);
+        if legacy {
+            steps.push("delete");
+        }
+        for step in steps {
+            let (stream, _) = listener.accept().await?;
+            let mut reader = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                ensure!(reader.read_line(&mut headers).await? > 0);
+            }
+            let headers = headers.to_lowercase();
+            ensure!(headers.contains("x-client: test"));
+            if legacy && !matches!(step, "server/discover" | "initialize") {
+                ensure!(headers.contains("mcp-session-id: test-session"));
+                ensure!(headers.contains("mcp-protocol-version: 2025-11-25"));
+            }
+            if step == "delete" {
+                ensure!(headers.starts_with("delete /mcp "));
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .await?;
+                continue;
+            }
+            ensure!(headers.starts_with("post /mcp "));
+            ensure!(headers.contains("text/event-stream") && headers.contains("application/json"));
+            let len = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .context("missing content length")?
+                .parse()?;
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).await?;
+            let msg: Value = serde_json::from_slice(&body)?;
+            ensure!(msg["method"] == step);
+            if !legacy || step == "server/discover" {
+                ensure!(headers.contains("mcp-protocol-version: 2026-07-28"));
+                ensure!(headers.contains(&format!("mcp-method: {step}")));
+            }
+            let result = match step {
+                "server/discover" if legacy => {
+                    reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await?;
+                    continue;
+                }
+                "server/discover" => {
+                    json!({"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}})
+                }
+                "initialize" => json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}),
+                "notifications/initialized" => {
+                    reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await?;
+                    continue;
+                }
+                "tools/list" => json!({"tools":[{"name":"save","inputSchema":{
+                    "type":"object", "properties":{"name":{"type":"string","x-mcp-header":"Name"}}
+                }}]}),
+                "tools/call" => {
+                    ensure!(msg["params"]["arguments"]["name"] == "Каталог");
+                    if !legacy {
+                        ensure!(headers.contains("mcp-name: save"));
+                        ensure!(headers.contains("mcp-param-name: =?base64?"));
+                    }
+                    json!({"content":[{"type":"text","text":"Saved"}]})
+                }
+                _ => unreachable!(),
+            };
+            let response = json!({"jsonrpc":"2.0", "id":msg["id"],"result":result});
+            let stream = reader.get_mut();
+            if step == "tools/call" {
+                let progress = json!({"jsonrpc":"2.0","method":"notifications/progress"});
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n: heartbeat\r\n\r\n").await?;
+                stream
+                    .write_all(
+                        format!("data: {progress}\r\n\r\nevent: message\ndata: {response}\n\n")
+                            .as_bytes(),
+                    )
+                    .await?;
+                // A valid response must not wait for the server to close the stream.
+                let mut byte = [0];
+                ensure!(reader.read(&mut byte).await? == 0);
+            } else {
+                let session = if step == "initialize" {
+                    "Mcp-Session-Id: test-session\r\n"
+                } else {
+                    ""
+                };
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{session}Connection: close\r\n\r\n{response}").as_bytes()).await?;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(8), async {
+        tokio::try_join!(client, server)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_headers_and_sse_are_bound_to_the_call() -> Result<()> {
+    round_trip(false).await
+}
+
+#[tokio::test]
+async fn legacy_http_session_is_negotiated_used_and_released() -> Result<()> {
+    round_trip(true).await
+}

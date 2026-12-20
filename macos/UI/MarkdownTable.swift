@@ -1,56 +1,53 @@
 import AppKit
 import SwiftUI
 
-/// Size a column to its contents, give longer prose more of the available
-/// width and scroll the table independently when even the minimums won't fit.
 struct MarkdownTableView: View {
     let table: MarkdownBlock.Table
     @Environment(\.helixType) private var type
-    @State private var available: CGFloat = 0
 
     var body: some View {
-        let widths = columnWidths()
-        let overflow = available > 0 && widths.reduce(0, +) > available + 0.5
-        VStack(alignment: .leading, spacing: 4) {
-            grid(widths)
-            if overflow {
+        let columns = TableColumns(table: table, type: type)
+        ViewThatFits(in: .horizontal) {
+            rows(columns)
+            VStack(alignment: .leading, spacing: 4) {
+                ScrollView(.horizontal) {
+                    rows(columns).frame(width: columns.preferred)
+                }
+                .fixedSize(horizontal: false, vertical: true)
                 Label("Scroll horizontally", systemImage: "arrow.left.and.right")
                     .font(.caption).foregroundStyle(Color.helixOutput)
             }
         }
-        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }, action: { available = $0 })
     }
 
-    private func grid(_ widths: [CGFloat]) -> some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(table.rows.indices, id: \.self) { i in
-                    HStack(alignment: .firstTextBaseline, spacing: 0) {
-                        ForEach(table.columns.indices, id: \.self) { j in
-                            let align = table.columns[j]
-                            let text = table.rows[i][j] ?? AttributedString()
-                            Text(type.styled(text, at: type.tableSize))
-                                .font(Font(type.tableFont(header: i == 0)))
-                                .foregroundStyle(Color.helixConversation)
-                                .lineSpacing(3.5)
-                                .multilineTextAlignment(align == .right ? .trailing : align == .center ? .center : .leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 10)
-                                .frame(width: widths[j], alignment: align == .right ? .trailing : align == .center ? .center : .leading)
-                                .accessibilityAddTraits(i == 0 ? .isHeader : [])
-                                .accessibilityLabel(accessible(text, row: i, column: j))
-                        }
+    private func rows(_ columns: TableColumns) -> some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(table.rows.indices, id: \.self) { i in
+                TableRowLayout(columns: columns) {
+                    ForEach(table.columns.indices, id: \.self) { j in
+                        let align = table.columns[j]
+                        let text = table.rows[i][j] ?? AttributedString()
+                        Text(type.styled(text, at: type.tableSize))
+                            .font(Font(type.tableFont(header: i == 0)))
+                            .foregroundStyle(Color.helixConversation)
+                            .lineSpacing(3.5)
+                            .multilineTextAlignment(align == .right ? .trailing : align == .center ? .center : .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: align == .right ? .trailing : align == .center ? .center : .leading)
+                            .accessibilityAddTraits(i == 0 ? .isHeader : [])
+                            .accessibilityLabel(accessible(text, row: i, column: j))
                     }
-                    .padding(.vertical, 8)
-                    .background(i == 0 ? Color.helixPanel : Color.clear)
-                    .overlay(alignment: .bottom) {
-                        Rectangle().fill(i == 0 ? Color.helixPanelLine : Color.helixLine).frame(height: 1)
+                }
+                .padding(.vertical, 9)
+                .overlay(alignment: .bottom) {
+                    if i != table.rows.count - 1 {
+                        Rectangle().fill(i == 0 ? Color.helixPanelLine : Color.helixLine)
+                            .frame(height: i == 0 ? 1 : 0.5)
                     }
                 }
             }
         }
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(minWidth: columns.minimum)
     }
 
     private func accessible(_ text: AttributedString, row: Int, column: Int) -> String {
@@ -58,23 +55,62 @@ struct MarkdownTableView: View {
         guard row > 0, let heading = table.rows[0][column] else { return value }
         return "\(String(heading.characters)), \(value)"
     }
+}
 
-    private func columnWidths() -> [CGFloat] {
-        var natural = Array(repeating: CGFloat(48), count: table.columns.count)
+/// Measure the columns once per table. Resolve them from the current layout
+/// proposal so the first frame already has the correct height and wrapping.
+private struct TableColumns {
+    let spacing: CGFloat = 18
+    let preferred: CGFloat
+    let minimum: CGFloat
+    private let natural: [CGFloat]
+    private let floors: [CGFloat]
+
+    init(table: MarkdownBlock.Table, type: HelixTypography) {
+        let font = type.tableFont(header: false)
+        let header = type.tableFont(header: true)
+        var widths = Array(repeating: CGFloat(30), count: table.columns.count)
         for i in table.rows.indices.prefix(48) {
-            let font = type.tableFont(header: i == 0)
             for (j, cell) in table.rows[i] {
                 let sample = String(cell.characters.prefix(96)) as NSString
-                let size = ceil(sample.size(withAttributes: [.font: font]).width) + 24
-                natural[j] = min(300, max(natural[j], size))
+                let width = ceil(sample.size(withAttributes: [.font: i == 0 ? header : font]).width) + 4
+                widths[j] = min(300, max(widths[j], width))
             }
         }
-        let minimum = natural.map { min(99, $0) }
-        let floor = minimum.reduce(0, +)
-        let total = natural.reduce(0, +)
-        if available < floor { return natural }
-        if available >= total { return natural.map { $0 + (available - total) / CGFloat(natural.count) } }
-        let ratio = (available - floor) / (total - floor)
-        return natural.indices.map { minimum[$0] + ratio * (natural[$0] - minimum[$0]) }
+        natural = widths
+        floors = widths.map { min(type.tableSize * 6.5, $0) }
+        let gaps = CGFloat(max(0, widths.count - 1)) * spacing
+        preferred = widths.reduce(0, +) + gaps
+        minimum = floors.reduce(0, +) + gaps
+    }
+
+    func widths(for proposal: CGFloat?) -> [CGFloat] {
+        guard let width = proposal, width.isFinite, width > minimum else { return floors }
+        if width >= preferred {
+            return natural.map { $0 + (width - preferred) / CGFloat(natural.count) }
+        }
+        let ratio = (width - minimum) / (preferred - minimum)
+        return natural.indices.map { floors[$0] + ratio * (natural[$0] - floors[$0]) }
+    }
+}
+
+private struct TableRowLayout: Layout {
+    let columns: TableColumns
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let widths = columns.widths(for: proposal.width)
+        let height = zip(subviews, widths).map { view, width in
+            view.sizeThatFits(.init(width: width, height: nil)).height
+        }.max() ?? 0
+        let gaps = CGFloat(max(0, widths.count - 1)) * columns.spacing
+        return CGSize(width: widths.reduce(0, +) + gaps, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        for (view, width) in zip(subviews, columns.widths(for: bounds.width)) {
+            view.place(at: CGPoint(x: x, y: bounds.minY), proposal: .init(width: width, height: nil))
+            x += width + columns.spacing
+        }
     }
 }

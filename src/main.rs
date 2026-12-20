@@ -39,6 +39,7 @@ mod store;
 mod titles;
 mod tools;
 mod updates;
+mod waits;
 
 use store::*;
 type App = Arc<Service>;
@@ -200,9 +201,9 @@ impl Service {
         }
         self.broker.release(run);
         let jobs = self.jobs.lock();
-        for (key, token) in jobs.iter() {
+        for (key, job) in jobs.iter() {
             if key.starts_with(&format!("{run}:")) {
-                token.cancel();
+                job.cancel();
             }
         }
     }

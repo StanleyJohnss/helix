@@ -70,6 +70,10 @@ enum HelixFormat {
         if tool.contains("wait") || tool == "status" { return "clock" }
         if tool.contains("memory") { return "books.vertical" }
         switch tool {
+        case "help": return "book"
+        case "schedule": return "calendar"
+        case "jobs": return "list.bullet"
+        case "extensions": return "puzzlepiece.extension"
         case "commentary": return "text.bubble"
         case "error": return "exclamationmark.triangle"
         case "result": return "checkmark.circle"
@@ -144,6 +148,19 @@ struct HelixIconButton: View {
 
 /// No window captures or browser data are used for the app artwork.
 struct HelixMark: View {
+    static let template: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "helixTemplate", withExtension: "png"),
+           let icon = NSImage(contentsOf: url) else { return nil }
+        if let large = Bundle.main.url(forResource: "helixTemplate@2x", withExtension: "png"),
+           let rep = NSImageRep(contentsOf: large) {
+            rep.size = NSSize(width: 18, height: 18)
+            icon.addRepresentation(rep)
+        }
+        icon.size = NSSize(width: 18, height: 18)
+        icon.isTemplate = true
+        return icon
+    }()
+
     let size: CGFloat
 
     var body: some View {

@@ -118,15 +118,17 @@ fn an_overdue_ask_cannot_authorize_an_old_report_or_overlap_the_next_one() -> Re
 }
 
 #[test]
-fn disconnected_mail_account_defers_only_its_own_task() -> Result<()> {
+fn a_retried_task_keeps_its_original_accounts() -> Result<()> {
     let db = database()?;
     let due = at("2026-12-21T09:00:00Z");
     let mut private = daily();
     private["gmail"] = json!("test@example.invalid");
-    private["grants"] = json!(["gmail", "search"]);
-    private["topic"] = json!("Public weather forecast");
     private["repeat"] = json!("once");
     let task = command(&db, "create", private, due)?;
+    assert!(task.get("grants").is_none() && task.get("topic").is_none());
+    let mut edit = task.clone();
+    edit["gmail"] = json!("other@example.invalid");
+    assert!(command(&db, "update", edit, due).is_err());
     let mut public = daily();
     public["account"] = json!("two");
     command(&db, "create", public, due)?;
@@ -155,7 +157,7 @@ fn disconnected_mail_account_defers_only_its_own_task() -> Result<()> {
         |db, job| {
             assert_eq!(job["account"], "one");
             assert_eq!(job["gmail"], "test@example.invalid");
-            assert_eq!(job["topic"], "Public weather forecast");
+            assert!(job.get("grants").is_none() && job.get("topic").is_none());
             assert_eq!(job["late_by"], 900);
             insert(db, "private")
         },
@@ -168,6 +170,57 @@ fn disconnected_mail_account_defers_only_its_own_task() -> Result<()> {
         |_, _| unreachable!(),
     )?;
     assert_eq!(command(&db, "get", task, late)?["status"], "finished");
+    Ok(())
+}
+
+#[test]
+fn old_search_topics_survive_upgrade_once_without_rescheduling() -> Result<()> {
+    let mut db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let mut request = daily();
+    let prompt = "🌤".repeat(32_768);
+    let topic = "☀".repeat(1_024);
+    request["prompt"] = json!(prompt);
+    let original = command(&db, "create", request, due)?;
+    let mut existing = daily();
+    existing["prompt"] = json!("Check Kyoto news each morning.");
+    let duplicate = command(&db, "create", existing, due)?;
+    for (task, topic) in [(&original, topic.as_str()), (&duplicate, "Kyoto news")] {
+        db.execute(
+            "UPDATE calendar_tasks SET task=json_set(task,'$.grants',json('[\"search\"]'),'$.topic',?1)
+             WHERE id=?2",
+            [topic, task["id"].as_str().unwrap()],
+        )?;
+    }
+    // Abandon an update before the new interface confirms a healthy launch.
+    {
+        let tx = db.transaction()?;
+        init(&tx)?;
+    }
+    let legacy: i64 = db.query_row(
+        "SELECT count(*) FROM calendar_tasks WHERE json_type(task,'$.topic')='text'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(legacy, 2);
+    init(&db)?;
+    init(&db)?;
+    let restored = command(&db, "get", original.clone(), due)?;
+    assert_eq!(restored["revision"], original["revision"]);
+    assert_eq!(restored["next_due"], original["next_due"]);
+    assert!(restored["prompt"] == format!("{prompt}\n\nSearch topic\n{topic}"));
+    assert_eq!(
+        command(&db, "get", duplicate.clone(), due)?["prompt"],
+        duplicate["prompt"]
+    );
+    let edited = command(
+        &db,
+        "update",
+        json!({"id":restored["id"], "revision":1, "title":"Updated"}),
+        due,
+    )?;
+    assert!(edited["prompt"] == restored["prompt"]);
+    assert!(edited.get("grants").is_none() && edited.get("topic").is_none());
     Ok(())
 }
 

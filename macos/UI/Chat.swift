@@ -3,7 +3,7 @@ import SwiftUI
 
 struct HelixRow: Identifiable {
     enum Kind {
-        case user, step, note, answer, research, question, artifact, error
+        case user, step, note, answer, research, question, artifact, error, wake
         case header(HelixRunProgress?, disclosure: Bool)
         case agent(HelixActivityItem)
         case group(HelixOperationGroup)
@@ -26,7 +26,7 @@ struct HelixRow: Identifiable {
             newState = open ?? !group.open
             draft.expanded[owner] = true
             draft.expanded[id] = newState
-        case .command:
+        case .command, .step:
             newState = open ?? !(draft.expanded[id] == true)
             draft.expanded[owner] = true
             draft.expanded[id] = newState
@@ -68,13 +68,14 @@ struct HelixRow: Identifiable {
                 if receipt.string("text") != "Result" {
                     merged["text"] = receipt.string("text") + " · " + event.string("text")
                 } else if ["artifact", "ask", "wait", "research"].contains(data.string("tool")) { return nil }
+
                 data.merge(receipt.object("data")) { prior, next in next is NSNull ? prior : next }
                 if receipt.string("text").lowercased().contains("error") { data["status"] = "failed" }
             }
             if let job = jobs[operation] {
                 // A queued job calls its executor "bash". Keep the tool record's
                 // workspace identity and change only its live outcome fields.
-                for field in ["job", "status", "output", "preview", "error", "duration_ms", "source_id", "exit_code"] {
+                for field in ["job", "status", "output", "preview", "error", "duration_ms", "source_id", "exit_code", "path", "bytes"] {
                     if let value = job[field], !(value is NSNull) { data[field] = value }
                 }
                 if !job.string("error").isEmpty { data["status"] = "failed" }
@@ -153,6 +154,9 @@ struct HelixRow: Identifiable {
             }
             let answers = questions[id] ?? []
             let objects = artifacts[id] ?? []
+            let lastWaitID = run.string("status") == "waiting" ? history.last {
+                $0.string("run") == id && $0.string("kind") == "status" && $0.object("data").string("phase") == "waiting"
+            }?.number("id") : nil
             var bundle: [HelixOperation] = []
             func flushCommands() {
                 guard let first = bundle.first else { return }
@@ -216,9 +220,11 @@ struct HelixRow: Identifiable {
                         add(.research, key, event)
                     } else if !event.string("text").isEmpty { add(.note, key, event, detail: true) }
                 case "status":
-                    // Pause, resume and wait events describe the live state,
-                    // not additional steps. Keep schedule records inspectable.
-                    if data["schedule"] != nil || event.string("text") == "This scheduled run was superseded." {
+                    if isRoot && ["resume", "timer"].contains(data.string("phase")) {
+                        add(.wake, key, event, detail: true)
+                    } else if isRoot && data.string("phase") == "waiting" && event.number("id") != lastWaitID && !data.string("wait_note").isEmpty {
+                        add(.wake, key, event, detail: true)
+                    } else if data["schedule"] != nil || event.string("text") == "This scheduled run was superseded." {
                         add(.step, key, event, detail: true)
                     }
                 case "tool" where isRoot && run.isActive && data.string("status") == "running":
@@ -246,7 +252,9 @@ struct HelixRow: Identifiable {
                 } else {
                     let pending = session.pendingQuestions.first { root($0.string("run")) == id }
                     let live = HelixRunProgress.live(run, history: history, question: pending)
-                    add(.header(live, disclosure: disclosure), "run-" + id, run)
+                    if run.string("status") != "waiting" || disclosure || !run.string("wait_note").isEmpty {
+                        add(.header(live, disclosure: disclosure), "run-" + id, run)
+                    }
                 }
             } else if disclosure || ["failed", "cancelled"].contains(run.string("status")) {
                 // A simple reply has nothing to reveal. Completed work belongs
@@ -331,11 +339,6 @@ struct HelixRow: Identifiable {
                 }
                 .controlSize(.large)
                 .buttonStyle(.borderedProminent)
-            } else {
-                Text("Choose Custom below to let Astra work with files, search the web or use connected apps.")
-                    .font(type.regular(14))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: 395)
             }
         }
         .multilineTextAlignment(.center)
@@ -380,11 +383,14 @@ struct HelixRow: Identifiable {
                         }
                         Color.clear.frame(height: 6).id("tail")
                     }
-                    .frame(maxWidth: 724)
+                    .frame(maxWidth: 736)
                     .padding(.horizontal, 29)
                     .padding(.top, 12)
                     .frame(maxWidth: .infinity)
                     .background(HelixScrollMonitor(draft: draft, active: session.active?.recordID))
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { _ in
+                        if draft.pinned && session.threadID == threadID { proxy.scrollTo("tail", anchor: .bottom) }
+                    }
                     .onGeometryChange(for: Bool.self, of: { proxy in
                         proxy.frame(in: .named("chat")).maxY > height + 60
                     }, action: { scrolled in
@@ -417,12 +423,9 @@ struct HelixRow: Identifiable {
                     }
                     if !Task.isCancelled { seeking = nil }
                 }
-                .onChange(of: session.snapshot.number("cursor")) {
+                .onChange(of: size.size) { old, new in
                     if draft.pinned { proxy.scrollTo("tail", anchor: .bottom) }
-                }
-                .onChange(of: size.size) {
-                    if draft.pinned { proxy.scrollTo("tail", anchor: .bottom) }
-                    else if let row = draft.visibleRow { proxy.scrollTo(row, anchor: .top) }
+                    else if let row = draft.visibleRow, old.width != new.width { proxy.scrollTo(row, anchor: .top) }
                 }
                 .overlay(alignment: .bottom) {
                     if away && height >= 104 {
@@ -477,7 +480,9 @@ struct HelixRow: Identifiable {
             switch data.string("tool") {
             case "memory": return "Saved context"
             case "jobs": return "Background work"
-            case "help": return "Tool details"
+            case "help":
+                let topic = data.string("topic")
+                return topic.isEmpty ? "Tool details" : "Read " + topic + " documentation"
             case "extensions": return "Extension"
             case "schedule": return "Schedule"
             default: break
@@ -496,7 +501,9 @@ struct HelixRow: Identifiable {
                     header.toggle(session: session, draft: draft, open: false)
                 } label: {
                     HStack(spacing: 6) {
-                        HelixElapsed(started: run.number("started"))
+                        if run.string("mode") != "persistent" {
+                            HelixElapsed(started: run.number("started"))
+                        }
                         Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
                     }
                     .frame(height: 20)
@@ -505,7 +512,7 @@ struct HelixRow: Identifiable {
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
                 .accessibilityHint("Hide activity")
-                .help("Elapsed task time. Click to hide activity.")
+                .help("Hide activity")
             }
         } else { render(row) }
     }
@@ -516,7 +523,7 @@ struct HelixRow: Identifiable {
         switch row.kind {
         case .user:
             HStack(alignment: .top) {
-                Spacer(minLength: 55)
+                Spacer(minLength: 42)
                 VStack(alignment: .leading, spacing: 7) {
                     let files = item.object("data").strings("files")
                     ForEach(files.indices, id: \.self) { index in
@@ -527,10 +534,12 @@ struct HelixRow: Identifiable {
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.vertical, 11).padding(.horizontal, 15)
-                .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 17))
+                .padding(.vertical, 12).padding(.horizontal, 16)
+                .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 21))
+                .frame(maxWidth: 516, alignment: .trailing)
             }
-            .padding(.top, 12)
+            .foregroundStyle(Color.helixConversation)
+            .padding(.vertical, 12)
         case .header(let progress, let disclosure):
             HStack(spacing: 10) {
                 let clock = HelixRunClock(run: item, progress: progress)
@@ -556,8 +565,25 @@ struct HelixRow: Identifiable {
                         .disabled(!session.connected || session.working.contains("control-" + row.owner))
                 }
             }
-            .foregroundStyle(.secondary)
+            .font(.system(size: type.monoSize, design: .monospaced))
+            .foregroundStyle(Color.helixMuted)
             .padding(.top, 4)
+        case .wake:
+            let data = item.object("data")
+            let timestamp = Date(timeIntervalSince1970: Double(item.number("at")))
+            let waiting = data.string("phase") == "waiting"
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: waiting ? "moon" : "clock.arrow.circlepath").frame(width: 16)
+                Text(timestamp, style: .time).fixedSize()
+                Text(verbatim: waiting ? data.string("wait_note") : item.string("text"))
+                    .textSelection(.enabled)
+                if data.number("late_by") >= 60 {
+                    Text("· " + HelixFormat.elapsed(data.number("late_by")) + " late")
+                }
+            }
+            .font(.system(size: type.monoSize, design: .monospaced))
+            .foregroundStyle(Color.helixOutput)
+            .help(HelixFormat.date(item.number("at")))
         case .agent(let agent):
             Button {
                 draft.expanded[row.owner] = true
@@ -565,7 +591,7 @@ struct HelixRow: Identifiable {
                 session.showActivity(agent)
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "person.2").frame(width: 17)
+                    HelixAgentMark(id: agent.id)
                     Text(verbatim: agent.title).lineLimit(1).foregroundStyle(Color.helixConversation)
                     Spacer(minLength: 8)
                     Label(agent.state.text, systemImage: agent.state.symbol).font(.callout)
@@ -588,28 +614,10 @@ struct HelixRow: Identifiable {
                 row.toggle(session: session, draft: draft)
             }
         case .step:
-            Button {
-                draft.expanded[row.owner] = true
-                draft.pinned = false
-                session.inspector = .step(item)
-            } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: HelixFormat.icon(item)).frame(width: 17)
-                    if child { Text("Agent · " + item.string("run").prefix(6)).font(.caption) }
-                    Text(verbatim: stepTitle(item)).lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    Spacer(minLength: 10)
-                    let duration = item.object("data").number("duration_ms")
-                    if duration > 0 {
-                        Text(duration < 1000 ? "\(duration) ms" : HelixFormat.elapsed(duration / 1000)).monospacedDigit()
-                    }
-                    Image(systemName: "chevron.right").font(.caption)
-                }
-                .contentShape(Rectangle())
+            HelixToolRow(session: session, event: item, title: prefix(child, item) + stepTitle(item),
+                         expanded: expanded[row.id] == true) {
+                row.toggle(session: session, draft: draft)
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .padding(.leading, 8)
         case .note, .answer:
             let data = item.object("data")
             HelixMarkdown(text: item.string("text"), citations: data.rows("citations"),

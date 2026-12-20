@@ -63,7 +63,7 @@ import SwiftUI
                         HelixIconButton("xmark.circle", "Use a new folder", size: 24) { directory = nil }
                     }
                 }
-                Text("With Workspace access, Astra can run commands and edit files in this folder.")
+                Text("Astra can run commands and edit files in this folder.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

@@ -6,39 +6,29 @@ struct ScheduleEditor: View {
     let context: PlannerContext
     let wakeAvailable: Bool
     let transport: Transport
+    var editingActiveRun = false
     let saved: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var showAccess = false
+    @Environment(\.helixType) private var type
     @State private var saving = false
     @State private var error: String?
     @FocusState private var titleFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text(draft.source == nil ? "New scheduled task" : "Edit scheduled task")
-                    .font(.headline)
-                Spacer()
-                Picker("Task settings", selection: $showAccess) {
-                    Text("Task").tag(false)
-                    Text("Tools (\(draft.grants.count))").tag(true)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 180)
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 16)
+            Text(draft.source == nil ? "New scheduled task" : "Edit scheduled task")
+                .font(.system(size: 17, design: .monospaced))
+                .accessibilityAddTraits(.isHeader)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 24)
+                .padding(.top, 20)
             Form {
-                if showAccess {
-                    access
-                } else {
-                    details
-                    calendar
-                }
+                details.listRowBackground(Color.helixPanel)
+                calendar.listRowBackground(Color.helixPanel)
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
             .disabled(saving)
             Divider()
             HStack(spacing: 12) {
@@ -50,6 +40,11 @@ struct ScheduleEditor: View {
                         .textSelection(.enabled)
                 } else if saving {
                     ProgressView().controlSize(.small)
+                } else if editingActiveRun {
+                    Text("Saving changes cancels the current run.")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
                 Button("Cancel") { dismiss() }
@@ -61,6 +56,7 @@ struct ScheduleEditor: View {
             }
             .padding(16)
         }
+        .background(Color.helixCanvas)
         .frame(width: 504, height: 620)
         .interactiveDismissDisabled(saving)
         .onAppear { titleFocused = true }
@@ -68,30 +64,43 @@ struct ScheduleEditor: View {
 
     private var details: some View {
         Section {
-            TextField("Title", text: $draft.title, prompt: Text("Morning briefing"))
+            TextField("Task name", text: $draft.title, prompt: Text("Task name").foregroundColor(.helixControl))
+                .labelsHidden()
+                .font(type.medium(15))
+                .accessibilityLabel("Task name")
                 .focused($titleFocused)
             TextField("Instructions", text: $draft.prompt,
-                      prompt: Text("What should Helix do?"), axis: .vertical)
+                      prompt: Text("What should Helix do?").foregroundColor(.helixControl), axis: .vertical)
                 .labelsHidden()
+                .font(type.body)
+                .lineSpacing(3)
                 .lineLimit(3...10)
                 .multilineTextAlignment(.leading)
                 .padding(.vertical, 3)
             if draft.source == nil {
-                Picker("Project", selection: $draft.project) {
+                Picker("Workspace", selection: $draft.project) {
+                    Text("Task folder").tag(PlannerContext.taskFolder)
+                    if !context.projects.isEmpty { Divider() }
                     ForEach(context.projects.compactMap { $0["id"] as? String }, id: \.self) { id in
                         Text(context.projectName(id)).tag(id)
                     }
                 }
             } else {
-                LabeledContent("Project", value: context.projectName(draft.project))
+                LabeledContent("Workspace", value: context.projectName(draft.project))
             }
             LabeledContent(context.fixture ? "Test profile" : "ChatGPT plan",
                            value: context.profileName(draft.account))
+            if let gmail = draft.gmail {
+                LabeledContent("Gmail", value: context.mailLabel(gmail))
+            }
             Picker("Mode", selection: $draft.mode) {
                 Text("Local continuation").tag("local")
                 Text("Persistent").tag("persistent")
             }
         } footer: {
+            if draft.project == PlannerContext.taskFolder {
+                Text("Each run starts a new chat and reuses this task’s files.")
+            }
             if draft.mode == "persistent" {
                 Text("Each run requires native Persistent on this profile. It won’t switch modes automatically.")
             } else if !context.fixture {
@@ -129,55 +138,6 @@ struct ScheduleEditor: View {
                     Text("This task will stay paused after you save.")
                 }
             }
-        }
-    }
-
-    private var access: some View {
-        Section {
-            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading),
-                                GridItem(.flexible(), alignment: .leading)], spacing: 10) {
-                ForEach(PlannerDraft.access, id: \.0) { key, name in
-                    Toggle(name, isOn: grant(key))
-                        .toggleStyle(.checkbox)
-                        .disabled(key == "gmail" && context.gmail == nil && draft.gmail == nil)
-                }
-            }
-            .padding(.vertical, 6)
-            if draft.grants.contains("search") {
-                TextField("Public topic", text: $draft.topic,
-                          prompt: Text("What can Helix search for publicly?"), axis: .vertical)
-                    .lineLimit(2...5)
-            }
-            if let gmail = draft.gmail {
-                LabeledContent("Gmail", value: gmail)
-            } else if context.gmail == nil {
-                Text("Connect Gmail in Settings to include mail.").foregroundStyle(.secondary)
-            }
-        } header: {
-            Text("Tool access")
-        } footer: {
-            if draft.grants.contains("search") {
-                Text("Use a public search topic without private details. Leave it blank for Helix to ask in chat.")
-            }
-            if draft.grants.contains("gmail") {
-                Text("Gmail access allows reading. Changes and sending require approval.")
-            }
-            if !draft.grants.isDisjoint(with: ["browser", "personal", "mac"]) {
-                Text("Window actions need an unlocked desktop and an approved target.")
-            }
-            if draft.grants.contains("workspace") {
-                Text("Commands can change files in this project.")
-            }
-        }
-    }
-
-    private func grant(_ key: String) -> Binding<Bool> {
-        Binding {
-            draft.grants.contains(key)
-        } set: { enabled in
-            if enabled { draft.grants.insert(key) }
-            else { draft.grants.remove(key) }
-            if key == "gmail" { draft.gmail = enabled ? context.gmail : nil }
         }
     }
 

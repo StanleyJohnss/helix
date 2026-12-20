@@ -9,13 +9,19 @@ pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
           'empty',json(iif(EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id),'false','true')),
           'pinned_at',t.pinned_at,'pinned',json(iif(t.pinned_at IS NULL,'false','true')),
           'standalone',json(iif(t.project IS NULL,'true','false')),
+          'task_folder',CASE WHEN t.project IS NULL THEN (
+              SELECT h.schedule_id FROM runs r JOIN calendar_history h ON h.run_id=r.id
+              WHERE r.thread=t.id AND r.scheduled AND r.parent IS NULL LIMIT 1
+          ) END,
           'can_assign',json(iif(EXISTS(
               SELECT 1 FROM runs r WHERE r.thread=t.id
               AND (r.scheduled OR r.status IN ('ready','running','paused','waiting'))
           ),'false','true')),
-          'status',coalesce((SELECT status FROM runs r WHERE r.thread=t.id AND r.parent IS NULL
-                             ORDER BY r.rowid DESC LIMIT 1),'idle'))
-         FROM threads t WHERE (?1 IS NULL OR t.id=?1) ORDER BY t.updated DESC,t.rowid DESC",
+          'status',coalesce(last.status,'idle'),'last_run',last.id)
+         FROM threads t LEFT JOIN runs last ON last.rowid=(
+             SELECT r.rowid FROM runs r WHERE r.thread=t.id AND r.parent IS NULL
+             ORDER BY r.rowid DESC LIMIT 1
+         ) WHERE (?1 IS NULL OR t.id=?1) ORDER BY t.updated DESC,t.rowid DESC",
         [thread],
     )
 }
@@ -145,38 +151,45 @@ pub fn assign(app: &Service, db: &Connection, args: &Value) -> Result<Value> {
     }
     helix_memory::reassign_thread(db, &from, &to, id)?;
     db.execute(
-        "DELETE FROM grants WHERE run IN (SELECT id FROM runs WHERE thread=?)",
-        [id],
-    )?;
-    db.execute(
         "UPDATE threads SET project=?,updated=? WHERE id=?",
         params![target, now(), id],
     )?;
     get(db, id)
 }
 
-pub fn workspace(root: &Path, thread: &str, requested: bool) -> Result<PathBuf> {
-    let id = uuid::Uuid::parse_str(thread)?;
-    ensure!(
-        id.to_string() == thread,
-        "Invalid standalone chat identifier"
-    );
-    let path = root.join("chats").join(thread).join("workspace");
-    if requested {
-        // Never follow a replaced parent to create files outside Helix data.
-        let mut part = root.to_path_buf();
-        for component in ["chats", thread, "workspace"] {
-            part.push(component);
-            if let Err(e) = std::fs::create_dir(&part)
-                && e.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                return Err(e.into());
-            }
-            ensure!(
-                part.symlink_metadata()?.is_dir(),
-                "Chat workspace is unavailable"
-            );
+// The first run is queued before the calendar writes its history row. On
+// restart and follow-up, resolve the original schedule from that row.
+pub fn workspace(
+    db: &Connection,
+    root: &Path,
+    thread: &str,
+    new_task: Option<&str>,
+) -> Result<PathBuf> {
+    let existing;
+    let (category, key) = if let Some(id) = new_task {
+        ("schedules", id)
+    } else {
+        existing = get(db, thread)?;
+        match existing["task_folder"].as_str() {
+            Some(id) => ("schedules", id),
+            None => ("chats", thread),
         }
+    };
+    let id = uuid::Uuid::parse_str(key)?;
+    ensure!(id.to_string() == key, "Invalid workspace identifier");
+    // Never follow a replaced parent to create files outside Helix data.
+    let mut part = root.to_path_buf();
+    for component in [category, key, "workspace"] {
+        part.push(component);
+        if let Err(e) = std::fs::create_dir(&part)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e.into());
+        }
+        ensure!(
+            part.symlink_metadata()?.is_dir(),
+            "Chat workspace is unavailable"
+        );
     }
-    Ok(path)
+    Ok(part)
 }

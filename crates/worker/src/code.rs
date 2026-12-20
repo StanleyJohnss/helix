@@ -5,12 +5,9 @@ use std::{
     process::Stdio,
 };
 
-// QuickJS has no Node environment, native modules, filesystem or service
-// bindings. Both local callbacks inherit the worker's exact OS policy.
+// QuickJS and its nested Bash commands run in the same worker process group.
 pub fn run(source: &str) -> Result<()> {
     let runtime = Runtime::new()?;
-    runtime.set_memory_limit(64 * 1024 * 1024);
-    runtime.set_max_stack_size(512 * 1024);
     let context = Context::full(&runtime)?;
     context.with(|ctx| -> Result<()> {
         let globals = ctx.globals();
@@ -35,12 +32,8 @@ pub fn run(source: &str) -> Result<()> {
 }
 
 fn shell(script: &str) -> Result<String> {
-    const LIMIT: u64 = 1024 * 1024;
-    ensure!(
-        script.len() <= LIMIT as usize && !script.contains('\0'),
-        "Invalid Bash command"
-    );
-    let (reader, writer) = io::pipe()?;
+    ensure!(!script.contains('\0'), "NUL in Bash command");
+    let (mut reader, writer) = io::pipe()?;
     let mut child = super::bash()
         .stdin(Stdio::piped())
         .stdout(writer.try_clone()?)
@@ -51,12 +44,7 @@ fn shell(script: &str) -> Result<String> {
         stdin.write_all(&[0])?;
     }
     let mut output = Vec::new();
-    reader.take(LIMIT + 1).read_to_end(&mut output)?;
-    if output.len() > LIMIT as usize {
-        let _ = child.kill();
-        let _ = child.wait();
-        anyhow::bail!("Code Mode command output exceeds 1 MiB. Use a Bash job for large logs.");
-    }
+    reader.read_to_end(&mut output)?;
     let status = child.wait()?;
     let output = String::from_utf8_lossy(&output);
     ensure!(status.success(), "Bash {status}\n{output}");

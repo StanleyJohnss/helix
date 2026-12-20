@@ -17,16 +17,14 @@ struct HelixRunProgress {
         if run.string("status") == "waiting" {
             switch stage {
             case "wait_answer": return Self("Waiting for your answer", "questionmark.bubble")
-            case "wait_approval": return Self("Waiting for approval", "lock.shield")
             case "wait_job": return Self("Waiting for a command", "terminal")
             case "wait_agent": return Self("Waiting for an agent", "person.2")
             case "wait_file": return Self("Waiting for a file", "doc")
             case "wait_interface": return Self("Waiting for the Helix window", "macwindow")
             case "wait_timer": return Self("Waiting for the timer", "timer")
             default:
-                if let question {
-                    return question.flag("approval") ? Self("Waiting for approval", "lock.shield")
-                                                     : Self("Waiting for your answer", "questionmark.bubble")
+                if question != nil {
+                    return Self("Waiting for your answer", "questionmark.bubble")
                 }
                 return Self("Waiting for an event", "clock")
             }
@@ -101,18 +99,60 @@ struct HelixRunClock: View {
     var body: some View {
         if run.isActive {
             let phase = progress ?? HelixRunProgress.live(run, history: [], question: nil)
-            HStack(spacing: 7) {
-                Image(systemName: phase.icon).frame(width: 16).accessibilityHidden(true)
-                Text(phase.label)
-                Text("·")
-                HelixElapsed(started: run.number("started"))
+            if run.string("status") == "waiting" {
+                let note = run.string("wait_note")
+                Text(verbatim: note.isEmpty ? "Activity" : note)
+                    .multilineTextAlignment(.leading)
+                    .foregroundStyle(Color.helixOutput)
+            } else {
+                HStack(spacing: 7) {
+                    if !["thinking", "model"].contains(run.string("stage")) {
+                        Image(systemName: phase.icon).frame(width: 16).accessibilityHidden(true)
+                    }
+                    HelixLiveLabel(label: phase.label, active: run.string("status") == "running")
+                    if run.string("mode") != "persistent" {
+                        Text("·")
+                        HelixElapsed(started: run.number("started"))
+                    }
+                }
+                .accessibilityElement(children: .combine)
             }
-            .accessibilityElement(children: .combine)
         } else {
             let status = run.string("status")
             let label = status == "failed" ? "Failed after" : status == "cancelled" ? "Stopped after" : "Worked for"
             Text("\(label) \(HelixFormat.elapsed(run.number("ended") - run.number("started")))")
                 .monospacedDigit()
         }
+    }
+}
+
+/// Keep the animation in the label. In particular, elapsed time and streaming
+/// updates shouldn't animate layout or the surrounding disclosure controls.
+private struct HelixLiveLabel: View {
+    let label: String
+    let active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var sweep = false
+
+    var body: some View {
+        Text(label)
+            .overlay {
+                if active && !reduceMotion && contrast == .standard {
+                    GeometryReader { size in
+                        let width = min(size.size.width, 88)
+                        LinearGradient(colors: [.clear, .helixConversation, .clear],
+                                       startPoint: .leading, endPoint: .trailing)
+                            .frame(width: width)
+                            .offset(x: sweep ? size.size.width : -width)
+                            .animation(.linear(duration: 2.25).repeatForever(autoreverses: false), value: sweep)
+                            .onAppear { sweep = true }
+                            .onDisappear { sweep = false }
+                    }
+                    .mask(Text(label))
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
+                }
+            }
     }
 }

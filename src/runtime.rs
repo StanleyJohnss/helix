@@ -9,10 +9,7 @@ pub async fn dispatch(app: App) {
             break;
         }
         if let Err(e) = claim(&app) {
-            eprintln!(
-                "Unable to schedule work: {}",
-                helix_memory::redact(&e.to_string())
-            );
+            eprintln!("Unable to schedule work: {}", e);
         }
         tokio::select! {
             _ = app.shutdown.cancelled() => break,
@@ -54,17 +51,15 @@ fn claim(app: &App) -> Result<()> {
             if let Err(error) = result
                 && !token.is_cancelled()
             {
-                let message = helix_memory::redact(&clip(&error.to_string(), 2048));
+                let message = clip(&error.to_string(), 2048);
                 let _ = app.transaction(|db| {
                     let run = Run::get(db, &id)?;
                     if run.status == "running" {
                         finish(db, &id, "failed", Some(&message))?;
-                        if run.parent.is_none() {
-                            let mut cancel = vec![];
-                            commands::cancel_tree(db, &id, &mut cancel)?;
-                            for child in cancel {
-                                app.cancel_tasks(&child);
-                            }
+                        let mut cancel = vec![];
+                        commands::cancel_tree(db, &id, &mut cancel)?;
+                        for child in cancel {
+                            app.cancel_tasks(&child);
                         }
                     }
                     Ok(())
@@ -87,11 +82,17 @@ fn claim(app: &App) -> Result<()> {
 
 pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
     let history = r.history(db, &app.root);
-    for row in rows(
+    let incoming = rows(
         db,
         "SELECT json_object('id',seq,'kind',kind,'source',source,'data',json(payload)) FROM inbox WHERE run=? AND NOT consumed ORDER BY seq",
         [&r.id],
-    )? {
+    )?;
+    let wake = if incoming.is_empty() {
+        None
+    } else {
+        pending_signal(db, &r.id)?
+    };
+    for row in incoming {
         let key = format!("signal:{}", s(&row["source"]));
         match s(&row["kind"]) {
             "followup" => {
@@ -112,6 +113,9 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
             "UPDATE inbox SET consumed=1 WHERE seq=?",
             [row["id"].as_i64()],
         )?;
+    }
+    if let Some(signal) = wake {
+        waits::resume(db, &r.id, &signal)?;
     }
     db.execute(
         "UPDATE runs SET wait_for=NULL,wake_at=NULL WHERE id=?",
@@ -156,9 +160,6 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
             r.turns < r.budget,
             "The run reached its request budget. Review the activity before continuing."
         );
-        if r.has("search") {
-            research::topic(app, &r, false)?;
-        }
         let request = app.transaction(|db| {
             r.check(db)?;
             receive(app, db, &r)?;
@@ -227,7 +228,7 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
                 .as_str()
                 .or(parsed["script"].as_str())
                 .or(parsed["patch"].as_str())
-                .map(helix_memory::redact);
+                .map(str::to_owned);
             let command_ref = if let Some(text) = command.as_ref().filter(|text| text.len() > 16384)
             {
                 Some(r.history(db, &app.root).archive_bytes(
@@ -253,17 +254,38 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
         if !active {
             continue;
         }
+        // Help returns built-in documentation. Keep just the recognized topic
+        // and the displayed text when transient call payloads are cleared.
+        let topic = (name == "help").then(|| match s(&parsed["name"]) {
+            topic @ ("workspace" | "memory" | "gmail" | "schedule" | "artifact" | "screen"
+            | "extensions" | "agent" | "wait") => topic.to_owned(),
+            _ => "tools".to_owned(),
+        });
         let result = tools::execute(app, r, id, name, parsed, cancel).await;
         let data = match result {
             Ok(value) => value,
             Err(e) => {
-                json!({"error":helix_memory::redact(&clip(&e.to_string(),2048)),"operation_id":id})
+                json!({"error":clip(&e.to_string(),2048),"operation_id":id})
             }
         };
         app.transaction(|db| {
-            let status = if data.get("error").is_some() { "error" } else { "done" };
-            db.execute("UPDATE calls SET status=?,result=? WHERE id=?", params![status, data.to_string(), id])?;
-            let preview = data["preview"].as_str().or(data["error"].as_str()).map(|v| clip(v, 16384));
+            let status = if data.get("error").is_some() {
+                "error"
+            } else {
+                "done"
+            };
+            db.execute(
+                "UPDATE calls SET status=?,result=? WHERE id=?",
+                params![status, data.to_string(), id],
+            )?;
+            let preview = if (topic.is_some() || name == "extensions") && status == "done" {
+                Some(clip(&serde_json::to_string_pretty(&data)?, 16384))
+            } else {
+                data["preview"]
+                    .as_str()
+                    .or(data["error"].as_str())
+                    .map(|v| clip(v, 16384))
+            };
             let label = if status == "error" {
                 "Tool error"
             } else if data["ok"] == false {
@@ -280,14 +302,16 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
             } else {
                 "success"
             };
-            event(
-                db,
-                &r.id,
-                "result",
-                label,
-                json!({"tool":name,"status":outcome,"error":data["error"],"duration_ms":(chrono::Utc::now().timestamp_millis()-now_ms).max(0),
-                "source_id":data["source_id"],"job":data["job"],"operation_id":id,"output":preview,"exit_code":data["exit_code"]}),
-            )?;
+            let mut receipt = json!({
+                "tool":name, "status":outcome, "error":data["error"],
+                "duration_ms":(chrono::Utc::now().timestamp_millis()-now_ms).max(0),
+                "source_id":data["source_id"], "job":data["job"], "operation_id":id,
+                "output":preview, "exit_code":data["exit_code"]
+            });
+            if let Some(topic) = topic {
+                receipt["topic"] = json!(topic);
+            }
+            event(db, &r.id, "result", label, receipt)?;
             Ok(())
         })?;
     }
@@ -298,9 +322,13 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
         r.check(db)?;
         let output = one(db, "SELECT output FROM turns WHERE id=?", [turn])?;
         let mut results = vec![];
-        for row in rows(db, "SELECT json_array(call_id,json(result)) FROM calls WHERE turn=? ORDER BY rowid", [turn])? {
+        let mut wait_note = None;
+        for row in rows(db, "SELECT json_array(call_id,json(result),name) FROM calls WHERE turn=? ORDER BY rowid", [turn])? {
             let result = &row[1];
             ensure!(!result.is_null(), "Missing tool result");
+            if row[2] == "wait" && result["waiting_for"].is_string() {
+                wait_note = result["wait_note"].as_str().map(str::to_owned);
+            }
             let output = if result["image_base64"].is_string() {
                 let mut meta = result.clone();
                 let image = meta.as_object_mut().unwrap().remove("image_base64").unwrap();
@@ -322,16 +350,8 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
         if pending(db, &r.id)? {
             return Ok(true);
         }
-        let work: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM questions WHERE run=?1 AND status='open')
-            OR EXISTS(SELECT 1 FROM jobs WHERE run=?1 AND status IN ('running','queued'))
-            OR EXISTS(SELECT 1 FROM runs WHERE parent=?1 AND status IN ('running','ready','paused','waiting'))",
-            [&r.id],
-            |row| row.get(0),
-        )?;
-        if waiting || work {
-            db.execute("UPDATE runs SET status='waiting' WHERE id=?", [&r.id])?;
-            event(db, &r.id, "status", "Waiting for an event", json!({}))?;
+        if waiting || waits::outstanding(db, r, "any")? {
+            waits::enter(db, &r.id, wait_note.as_deref())?;
         } else {
             finish(db, &r.id, "completed", None)?;
         }
@@ -339,7 +359,7 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
     })
 }
 
-// This label is presentation metadata only. Permissions never depend on parsing a command.
+// This label is presentation metadata only.
 // Avoid assigning a single file operation to a pipeline or a shell program.
 fn activity(tool: &str, args: &Value) -> &'static str {
     if tool != "workspace" {

@@ -21,8 +21,8 @@ private enum MailAccess: String, CaseIterable {
     var detail: String {
         switch self {
         case .readonly: "Search and read mail, including attachments."
-        case .compose: "Read mail and manage drafts. Google includes permission to send mail with draft access."
-        case .modify: "Read mail, manage drafts, send messages, apply labels, archive and move mail to Trash."
+        case .compose: "Read mail and manage drafts. Astra can send mail at your request without a second confirmation."
+        case .modify: "Read mail, manage drafts and labels, and archive messages. At your request, Astra can send messages or move them to Trash without a second confirmation."
         }
     }
 }
@@ -54,54 +54,65 @@ struct GmailPanel: View {
         }
     }
 
-    private func connection(_ account: String) -> some View {
+    @ViewBuilder private func connection(_ account: String) -> some View {
         group("Connected account") {
-            HStack {
-                Label(account, systemImage: "envelope").textSelection(.enabled)
-                Spacer()
+            HStack(spacing: 12) {
+                Label(account, systemImage: "envelope")
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
                 Button("Disconnect…") { disconnecting = true }
+                    .fixedSize()
                     .confirmationDialog("Disconnect Gmail?", isPresented: $disconnecting) {
                         Button("Disconnect", role: .destructive) {
                             session.perform("logout", ["account": account])
                         }
                     } message: {
-                        Text("Helix will cancel active tasks using \(account). Scheduled tasks will wait for it to reconnect. Your desktop client will stay in Keychain.")
+                        Text("Helix will lose access to \(account). Scheduled tasks can continue without this mailbox. Your Google desktop client will stay in Keychain.")
                     }
             }
-            Divider()
             if let level = status.access.flatMap(MailAccess.init) {
-                Text(level.label).fontWeight(.medium)
-                Text(level.detail)
+                Divider()
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(level.label).fontWeight(.medium)
+                    Text(level.detail).font(.callout).foregroundStyle(.secondary)
+                }
             }
-            Text("Disconnect to change accounts or access. Schedules stay linked to this account.")
-                .foregroundStyle(.secondary)
         }
+        Text("Disconnect to change accounts or access. Schedules linked to this address won’t switch to another mailbox.")
+            .font(.callout).foregroundStyle(.secondary)
     }
 
     private var signIn: some View {
         group("Connect your account") {
-            Picker("Access", selection: $access) {
-                ForEach(MailAccess.allCases, id: \.self) { permission in
-                    Text(permission.label).tag(permission)
+            SettingsRow("Access", detail: access.detail) {
+                Picker("Gmail access", selection: $access) {
+                    ForEach(MailAccess.allCases, id: \.self) { permission in
+                        Text(permission.label).tag(permission)
+                    }
                 }
+                .labelsHidden()
             }
-            Text(access.detail)
+            Divider()
             TextField("Require a specific email address (optional)", text: $address)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
-            Text("Sign in through your browser. Choose Gmail in a chat or schedule to grant it access.")
-                .foregroundStyle(.secondary)
-            Button("Connect Gmail") {
-                var args = ["access": access.rawValue]
-                let expected = address.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !expected.isEmpty { args["account"] = expected }
-                session.perform("login", args)
+            HStack(spacing: 16) {
+                Text("Once connected, Astra can use this mailbox in chats and scheduled tasks.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Connect Gmail") {
+                    var args = ["access": access.rawValue]
+                    let expected = address.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !expected.isEmpty { args["account"] = expected }
+                    session.perform("login", args)
+                }
+                .buttonStyle(.borderedProminent)
+                .fixedSize()
             }
-            .buttonStyle(.borderedProminent)
         }
     }
 
-    private var setup: some View {
+    @ViewBuilder private var setup: some View {
         group("Google desktop client") {
             if status.configured {
                 HStack {
@@ -117,33 +128,48 @@ struct GmailPanel: View {
                         }
                 }
             } else {
-                Text("To connect Gmail, choose your Google Cloud client file. Helix saves it in Keychain.")
-                Button("Choose JSON file…") {
-                    fileError = nil
-                    pickingFile = true
-                }
-                .buttonStyle(.borderedProminent)
-                .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.json]) { result in
-                    switch result {
-                    case .success(let url):
-                        session.perform("config", ["path": url.path])
-                    case .failure(let failure):
-                        fileError = failure.localizedDescription
+                SettingsRow("OAuth credentials", detail: "Choose your Google Cloud client file. Helix saves it in Keychain.") {
+                    Button("Choose JSON file…") {
+                        fileError = nil
+                        pickingFile = true
                     }
-                }
-                DisclosureGroup("How to get the file") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Enable the Gmail API in a separate Google Cloud project. Configure the OAuth consent screen and add yourself as a test user if needed.")
-                        Text("Create an OAuth client for a Desktop app and download its JSON file.")
-                        HStack {
-                            Link("Open Google Cloud", destination: URL(string: "https://console.cloud.google.com/")!)
-                            Divider().frame(height: 14)
-                            Link("Create credentials", destination: URL(string: "https://developers.google.com/workspace/guides/create-credentials")!)
+                    .buttonStyle(.borderedProminent)
+                    .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.json]) { result in
+                        switch result {
+                        case .success(let url):
+                            session.perform("config", ["path": url.path])
+                        case .failure(let failure):
+                            fileError = failure.localizedDescription
                         }
                     }
-                    .padding(.top, 6)
+                }
+                if embedded {
+                    DisclosureGroup("How to get the file") { instructions.padding(.top, 8) }
                 }
             }
+        }
+        if !embedded && !status.configured {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("How to get the file").font(.headline).accessibilityAddTraits(.isHeader)
+                instructions
+            }
+        }
+    }
+
+    private var instructions: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            step(1, "Enable the Gmail API in a separate [Google Cloud](https://console.cloud.google.com/) project.")
+            step(2, "Configure the OAuth consent screen. If your app is in testing, add yourself as a test user.")
+            step(3, "[Create an OAuth client](https://developers.google.com/workspace/guides/create-credentials) for a Desktop app and download its JSON file.")
+        }
+    }
+
+    private func step(_ number: Int, _ instruction: LocalizedStringKey) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text("\(number)").font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                .frame(width: 21, height: 21)
+                .background(Color.helixTint, in: Circle())
+            Text(instruction).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
         }
     }
 

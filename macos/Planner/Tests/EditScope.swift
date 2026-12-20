@@ -7,7 +7,7 @@ struct EditScope {
     static func main() throws {
         let task = try plannerDecode(PlannerSchedule.self, [
             "id": "briefing", "revision": 3, "title": "Briefing", "prompt": "Review mail.",
-            "project": "work", "account": "original", "grants": ["gmail"], "gmail": "a@example.invalid",
+            "project": "work", "account": "original", "gmail": "a@example.invalid",
             "date": "2027-03-28", "time": "02:30", "zone": "Europe/Berlin", "repeat": "daily",
             "wake": false, "mode": "local", "status": "active"
         ])
@@ -17,6 +17,12 @@ struct EditScope {
             "gmail": ["connected": true, "account": "a@example.invalid"]
         ]
         let context = PlannerContext(snapshot)
+        let new = PlannerDraft(context: context).arguments
+        guard new["project"] as? String == PlannerContext.taskFolder,
+              new["gmail"] as? String == context.gmail, new["topic"] == nil, new["grants"] == nil else {
+            print("A new task failed to bind its connected account or supplied obsolete tool settings.")
+            exit(1)
+        }
         var draft = PlannerDraft(context: context, source: task)
         draft.title = "Revised briefing"
         let values = draft.arguments
@@ -29,8 +35,10 @@ struct EditScope {
             exit(1)
         }
         snapshot["gmail"] = ["connected": true, "account": "b@example.invalid"]
-        guard !draft.ready(in: PlannerContext(snapshot)) else {
-            print("The editor accepted a different mailbox.")
+        let switched = PlannerContext(snapshot)
+        let edit = PlannerDraft(context: switched, source: task)
+        guard edit.ready(in: switched), edit.arguments["gmail"] as? String == task.gmail else {
+            print("A mailbox change blocked the edit or replaced the original mailbox.")
             exit(1)
         }
         print("Scheduled task edit kept its original account, project, revision and wall time.")

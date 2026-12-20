@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
 
 struct HelixBrowserError: LocalizedError {
     let message: String
@@ -50,12 +51,38 @@ enum HelixBrowserSafety {
         return result
     }
 
-    @MainActor
-    static func png(_ image: CGImage) throws -> [String: Any] {
-        let bitmap = NSBitmapImageRep(cgImage: image)
-        guard let data = bitmap.representation(using: .png, properties: [:]),
-              data.count <= 3_000_000 else { throw HelixBrowserError("Take a snapshot of a smaller area.") }
-        return ["ok": true, "mime_type": "image/png", "image_base64": data.base64EncodedString(),
-                "width": image.width, "height": image.height]
+    @MainActor static func png(_ image: CGImage, rect: CGRect) async throws -> [String: Any] {
+        let (width, height, payload) = try await Task.detached { try encode(image) }.value
+        return ["ok": true, "mime_type": "image/png", "image_base64": payload,
+                "width": width, "height": height,
+                "scale_x": CGFloat(width) / rect.width, "scale_y": CGFloat(height) / rect.height,
+                "rect": ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]]
+    }
+
+    private static func encode(_ original: CGImage) throws -> (Int, Int, String) {
+        // Transport sends base64 without escaped slashes. Reserve space for
+        // the request ID, tab, dimensions and other JSON fields in its 16 MiB frame.
+        let available = (16 * 1024 * 1024 - 4096) / 4 * 3
+        let failure = HelixBrowserError("The snapshot couldn’t be encoded. Try a smaller area.")
+        var image = original
+        while true {
+            let data = NSMutableData()
+            guard let writer = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else { throw failure }
+            CGImageDestinationAddImage(writer, image, nil)
+            guard CGImageDestinationFinalize(writer) else { throw failure }
+            if data.length <= available {
+                return (image.width, image.height, data.base64EncodedString())
+            }
+            let scale = sqrt(Double(available) / Double(data.length)) * 0.95
+            let width = max(1, Int(Double(image.width) * scale))
+            let height = max(1, Int(Double(image.height) * scale))
+            guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                else { throw failure }
+            context.interpolationQuality = .high
+            context.draw(original, in: CGRect(x: 0, y: 0, width: width, height: height))
+            guard let resized = context.makeImage() else { throw failure }
+            image = resized
+        }
     }
 }

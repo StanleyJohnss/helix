@@ -176,7 +176,7 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
         });
     let response = match result {
         Ok(data) => json!({"ok":true,"data":data}),
-        Err(e) => json!({"ok":false,"error":helix_memory::redact(&clip(&e.to_string(),2048))}),
+        Err(e) => json!({"ok":false,"error":clip(&e.to_string(),2048)}),
     };
     let mut wire = serde_json::to_vec(&response)?;
     wire.push(b'\n');

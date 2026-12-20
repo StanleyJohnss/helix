@@ -43,6 +43,7 @@ struct HelixOperation: Identifiable {
         case "edit": return "doc.text"
         case "image": return "photo"
         case "wait": return "clock"
+
         default: return "terminal"
         }
     }
@@ -53,6 +54,7 @@ struct HelixOperation: Identifiable {
         case "patch": return "Patch"
         case "image": return "Image"
         case "wait_file": return "File watch"
+
         default: return "Shell"
         }
     }
@@ -116,6 +118,7 @@ struct HelixOperationGroup {
             case "edit": return count == 1 ? "applied a patch" : "applied \(count) patches"
             case "image": return count == 1 ? "viewed an image" : "viewed \(count) images"
             case "wait": return count == 1 ? "watched a file" : "watched \(count) files"
+
             default:
                 let verb = running ? "running" : "ran"
                 return count == 1 ? "\(verb) a command" : "\(verb) \(count) commands"
@@ -153,6 +156,7 @@ struct HelixLogButton: View {
     let toggle: () -> Void
     @State private var hover = false
     @FocusState private var focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: toggle) {
@@ -171,8 +175,10 @@ struct HelixLogButton: View {
                 if failed {
                     Image(systemName: "exclamationmark.circle").foregroundStyle(.orange).padding(.leading, 5)
                 }
-                Image(systemName: open ? "chevron.down" : "chevron.right")
+                Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .medium))
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: open)
                     .padding(.leading, 5)
                     .opacity(hover || open || focused ? 1 : 0)
                 Spacer(minLength: 2)
@@ -246,13 +252,9 @@ struct HelixLogButton: View {
         return ms < 1000 ? "\(ms) ms" : HelixFormat.elapsed(ms / 1000)
     }
 
-    private func inspect() {
-        var record = operation.event
-        var content = data
-        if full { content["command"] = command }
-        record["data"] = content
-        record["text"] = operation.title
-        session.inspector = .step(record)
+    @State private var more = false
+    private var hasDetails: Bool {
+        !data.string("source_id").isEmpty || (operation.status == "running" && !data.string("job").isEmpty)
     }
 
     var body: some View {
@@ -270,8 +272,12 @@ struct HelixLogButton: View {
                         HelixIconButton("doc.text", "Copy visible output", size: 22) { HelixFormat.copy(output) }
                             .focused($focusedAction, equals: "output")
                     }
-                    HelixIconButton("sidebar.right", "Activity details and saved output", size: 22, action: inspect)
+                    if hasDetails {
+                        HelixIconButton(more ? "chevron.up" : "ellipsis", more ? "Hide details" : "Show process and saved output", size: 22) {
+                            more.toggle()
+                        }
                         .focused($focusedAction, equals: "details")
+                    }
                 }
                 .opacity(showActions ? 1 : 0)
             }
@@ -299,6 +305,14 @@ struct HelixLogButton: View {
             .font(.system(size: type.monoSize, design: .monospaced))
             .foregroundStyle(Color.helixMuted)
             .padding(.top, 13)
+            if more && hasDetails {
+                VStack(alignment: .leading, spacing: 10) {
+                    HelixStep(session: session, event: operation.event, attachmentsOnly: true)
+                }
+                .font(.body)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 8)
+            }
         }
         .font(.system(size: type.monoSize, design: .monospaced))
         .foregroundStyle(Color.helixOutput)
@@ -310,7 +324,7 @@ struct HelixLogButton: View {
         .contextMenu {
             if !command.isEmpty { Button("Copy Command") { HelixFormat.copy(command) }.disabled(!full) }
             if !output.isEmpty { Button("Copy Visible Output") { HelixFormat.copy(output) } }
-            Button("Activity Details", action: inspect)
+            if hasDetails { Button(more ? "Hide Details" : "Show Details") { more.toggle() } }
         }
         .task(id: data.string("command_source")) {
             guard !full else { return }
@@ -347,18 +361,21 @@ private struct HelixLogText: View {
     let text: String
     let prompt: Bool
     let limit: CGFloat
-    @State private var contentHeight: CGFloat?
+    private var content: some View {
+        Text(verbatim: (prompt ? "$ " : "") + text)
+            .lineSpacing(3.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
 
     var body: some View {
-        ScrollView(.vertical) {
-            Text(verbatim: (prompt ? "$ " : "") + text)
-                .lineSpacing(3.5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: { contentHeight = $0 })
+        ViewThatFits(in: .vertical) {
+            content
+            ScrollView { content.padding(.trailing, 8) }
+                .scrollBounceBehavior(.basedOnSize)
         }
-        .frame(height: min(contentHeight ?? limit, limit))
-        .scrollDisabled((contentHeight ?? limit) < limit)
+        .frame(maxHeight: limit, alignment: .top)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

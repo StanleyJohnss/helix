@@ -32,12 +32,19 @@ import SwiftUI
             if steps.contains(where: { ["installUpdate", "restartInterface"].contains($0.string("cmd")) }) {
                 output = root.appendingPathComponent("smoke-before.json")
             }
+            if steps.contains(where: { $0.string("cmd") == "pressQuestion" }) {
+                // AppKit routes local mouse events only after the window has a number.
+                window.alphaValue = 0
+                window.orderBack(nil)
+            }
             session.exitForUpdate = {}
             await session.refresh()
             if session.threadID != nil && !session.current { await settle(session) }
             guard session.fixture else { throw Failure(session.offline ?? "Missing test provider.") }
             // Never take focus from the user, even when a step opens a chat.
             session.openWindow = {}
+            session.readingWindow = { true }
+            session.markViewed()
             for step in steps {
                 let command = step.string("cmd")
                 var args = step.object("args")
@@ -62,20 +69,20 @@ import SwiftUI
                     try await Task.sleep(for: .milliseconds(350))
                     let output = root.appendingPathComponent(name + ".png")
                     let surface = step.string("surface")
-                    if ["usage", "activity", "effort", "setup", "chatgpt", "background", "browser"].contains(surface) {
+                    if ["usage", "activity", "effort", "setup", "chatgpt", "background", "browser", "gmail", "appearance"].contains(surface) {
                         let view = Group {
                             if surface == "setup" {
                                 HelixSetupView(transport: session.transport,
                                     plan: SettingsSession("provider", session.transport, {}, initial: session.provider),
                                     mail: SettingsSession("gmail", session.transport, {}, initial: session.gmail),
                                     firstRun: true) { _ in }
-                            } else if ["chatgpt", "background", "browser"].contains(surface) {
-                                HelixSettings(transport: session.transport, initialPane: surface, snapshot: session.snapshot,
+                            } else if ["chatgpt", "background", "browser", "gmail", "appearance"].contains(surface) {
+                                HelixSettings(transport: session.transport, initialPane: surface, snapshot: session.snapshot, appearance: session.appearance,
                                               onChange: {}, onStop: {}).frame(width: 768, height: 560)
                             } else if surface == "effort" {
                                 HelixEffortPicker(provider: session.provider, selection: .constant(step.string("effort", "persistent")))
                             } else if surface == "activity" {
-                                HelixSidePanel(session: session, inspector: .activityList).frame(width: 352, height: 520)
+                                HelixActivityPopover(session: session)
                             } else {
                                 HelixUsageControl(provider: session.provider).details
                             }
@@ -158,6 +165,18 @@ import SwiftUI
                     }
                 case "toggleBrowser":
                     HelixBrowserBroker.shared.toggle()
+                case "sidebarShortcut":
+                    let before = session.sidebar
+                    let focused = window.firstResponder
+                    guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, characters: "b", charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11),
+                        NSApp.mainMenu?.performKeyEquivalent(with: event) == true, session.sidebar != before
+                    else { throw Failure("Command-B did not toggle the sidebar.") }
+                    try await Task.sleep(for: .milliseconds(220))
+                    if let focused, focused is NSTextView, focused !== window.firstResponder {
+                        throw Failure("Command-B moved focus out of the editor.")
+                    }
                 case "editor":
                     outcome = try await editor(session, window, step)
                 case "measure":
@@ -187,6 +206,7 @@ import SwiftUI
                     case "scheduled": session.show(.scheduled)
                     case "usage": session.inspector = .usage
                     case "activity": session.showActivity()
+                    case "pinActivity": session.activityPinned = true
                     case "subagent", "command":
                         let kind: HelixActivityItem.Kind = step.string("page") == "subagent" ? .subagent : .command
                         guard let item = HelixActivityItem.items(kind, in: session).first else {
@@ -199,9 +219,7 @@ import SwiftUI
                         guard pending.indices.contains(index) else { throw Failure("Expected an open question.") }
                         session.showQuestion(pending[index])
                     case "step":
-                        guard let item = session.snapshot.rows("events").last(where: { $0.string("kind") == "result" })
-                        else { throw Failure("Expected an activity result.") }
-                        session.inspector = .step(item)
+                        outcome = try history(session, ["level": "step"])
                     default:
                         let chat = session.threads.first { $0.string("title") == step.string("title") }
                         session.show(.chat(step.string("thread", chat?.recordID ?? session.lastThread ?? "")))
@@ -210,16 +228,16 @@ import SwiftUI
                     guard let id = session.threadID else { throw Failure("Select a chat before composing.") }
                     let draft = session.draft(id)
                     draft.text = step.string("text")
-                    draft.topic = step.string("topic")
-                    draft.grants = Set(step.strings("grants"))
                     if let effort = step["effort"] as? String { draft.effort = effort }
                     if step.string("mode") == "persistent" { draft.effort = "persistent" }
                     if step.flag("draft"), step.flag("attach") {
                         draft.attach([root.appendingPathComponent("sample.txt")])
                     }
                     if !step.flag("draft") { try await session.submit(id) }
+                case "pressQuestion":
+                    try press(step.string("control"), in: window)
                 case "answerFirst":
-                    guard let question = session.questions.first(where: { $0.string("thread") == session.threadID && !$0.flag("approval") })
+                    guard let question = session.pendingQuestions.first
                     else { throw Failure("Expected a question in this chat.") }
                     outcome = try await session.transport.send("answer", [
                         "question": question.recordID, "answers": step.object("answers")
@@ -244,6 +262,7 @@ import SwiftUI
                     if command == "schedule.create" {
                         if args["project"] == nil { args["project"] = session.projects.first?.recordID }
                         if args["account"] == nil { args["account"] = session.provider["account"] }
+                        if args["gmail"] == nil, let mailbox = session.connectedMailbox { args["gmail"] = mailbox }
                     } else if command != "schedule.list", let task = session.snapshot.rows("schedules").first {
                         if args["id"] == nil { args["id"] = task["id"] }
                         if args["revision"] == nil { args["revision"] = task["revision"] }
@@ -286,7 +305,7 @@ import SwiftUI
         let level = step.string("level", "turn")
         let rows = HelixRow.make(session, expanded: draft.expanded).filter { row in
             switch (level, row.kind) {
-            case ("turn", .header), ("group", .group), ("command", .command), ("note", .note): return true
+            case ("turn", .header), ("group", .group), ("command", .command), ("step", .step), ("note", .note): return true
             default: return false
             }
         }
@@ -298,6 +317,7 @@ import SwiftUI
         if step["align"] as? Bool != false { session.locating = row.id }
         var response: HelixObject = ["id": row.id, "open": open]
         switch row.kind {
+        case .step: response["output"] = row.record.object("data").string("output")
         case .group(let group): response["summary"] = group.title
         case .command(let item, _, _):
             response["summary"] = item.label
@@ -312,6 +332,25 @@ import SwiftUI
 
     private static func views(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(views)
+    }
+
+    static var questionControls: [String: CGRect] = [:]
+
+    // Send only to the isolated offscreen window. No global events or cursor changes.
+    private static func press(_ id: String, in window: NSWindow) throws {
+        guard let view = window.contentView, let frame = questionControls[id] else {
+            throw Failure("Missing question button \(id).")
+        }
+        let point = view.convert(NSPoint(x: frame.midX, y: frame.midY), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else {
+                throw Failure("Missing button event.")
+            }
+            guard event.window === window else { throw Failure("Test window has no event target.") }
+            window.sendEvent(event)
+        }
     }
 
     private static func inspect(_ session: HelixSession, _ window: NSWindow) async throws -> HelixObject {
@@ -342,10 +381,10 @@ import SwiftUI
             "artifacts": session.snapshot.rows("artifacts").count,
             "projects": session.projects.count, "chats": session.threads.count, "standalone": session.standalone,
             "project": session.project?.recordID ?? "", "can_assign": session.canAssignProject,
-            "has_topic": draft?.topic.isEmpty == false, "attachments": draft?.files.count ?? 0,
+            "attachments": draft?.files.count ?? 0,
             "private_folder": session.thread.flatMap(HelixLocalFolder.chat) != nil,
             "thread": session.threadID ?? "", "title": session.thread?.string("title") ?? "",
-            "sidebar": session.sidebar, "grants": draft?.grants.sorted() ?? [],
+            "sidebar": session.sidebar,
             "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
             "healthy": session.updateHealthy, "update": session.update,
             "mac_controls": CommandLine.arguments.contains("--reopen-mac-controls"),
@@ -353,6 +392,7 @@ import SwiftUI
             "healthy_ms": session.healthyAt, "observed_ms": Int64(Date.now.timeIntervalSince1970 * 1000),
             "labels": labels, "menus": menus, "editor": editor != nil,
                                    "row": draft?.visibleRow ?? "", "pinned": draft?.pinned ?? false]
+        report["unread"] = session.threads.filter(session.hasUnreadResult).map(\.recordID)
         report["sidebar_pins"] = sidebar.pinned.map(\.recordID)
         report["sidebar_chats"] = sidebar.chats.map(\.recordID)
         report["sidebar_nested"] = sidebar.projects.flatMap(\.threads).map(\.recordID)
@@ -366,8 +406,13 @@ import SwiftUI
         report["followups"] = session.followups.count
         report["effort"] = draft?.effort ?? ""
         report["stage"] = session.active?.string("stage") ?? ""
-        report["activity"] = session.shownPanel?.isActivity == true
-        if case let .activity(item) = session.shownPanel { report["activity_id"] = item.id }
+        report["activity"] = session.activityPresented
+        report["inspector"] = session.shownPanel != nil
+        report["inline_details"] = rows.compactMap { row -> String? in
+            guard case .step = row.kind, draft?.expanded[row.id] == true else { return nil }
+            return row.id
+        }
+        if case let .activity(item) = session.activityPanel { report["activity_id"] = item.id }
         report["browser"] = broker.isPresented
         report["browser_attached"] = broker.current?.web.window === window
         report["tabs"] = broker.tabs.count
@@ -402,7 +447,6 @@ import SwiftUI
             guard text.selectedRange().length == message.utf16.count else { throw Failure("Text selection failed.") }
         }
         if step.flag("submit") {
-            draft.grants = Set(step.strings("grants"))
             text.doCommand(by: #selector(NSResponder.insertNewline(_:)))
             try await Task.sleep(for: .milliseconds(300))
             await session.refresh(force: true)

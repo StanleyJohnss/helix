@@ -15,12 +15,11 @@ struct HelixMacSelection<Element: Equatable> {
     let focus: HelixMacFocus<Element>
     let element: Element
     let signature: [String]
-    let created: TimeInterval
 
     func permits(_ action: String, in current: HelixMacFocus<Element>, window: Element?,
-                 signature: [String], now: TimeInterval) -> Bool {
+                 signature: [String]) -> Bool {
         focus == current && current.window == window && signature == self.signature &&
-            now >= created && now - created < 60 && (action != "type" || current.focused == element)
+            (action != "type" || current.focused == element)
     }
 }
 
@@ -31,9 +30,13 @@ final class HelixMacControl {
     init(access: HelixMacAccess? = nil) { self.access = access ?? .shared }
 
     private var selections: [String: HelixMacSelection<AXUIElement>] = [:]
+    private var observed: Target?
     private let focusError = HelixBrowserError("The app, window or field changed. Read the foreground window again.")
 
-    func reset() { selections.removeAll() }
+    func reset() {
+        selections.removeAll()
+        observed = nil
+    }
 
     private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var item: CFTypeRef?
@@ -75,19 +78,19 @@ final class HelixMacControl {
               let fields = raw as? [Any], fields.count == keys.count, let role = fields[0] as? String else { return nil }
         let attributes = fields.prefix(5).map { String(($0 as? String ?? "").prefix(256)) }
         let title = attributes[2].isEmpty ? attributes[3] : attributes[2]
-        let protected = attributes[1] == kAXSecureTextFieldSubrole ||
-            attributes.joined(separator: " ").range(of: "password|passcode|securetext|one.time|verification.?code|credit.?card|secret|otp",
-                                                    options: [.regularExpression, .caseInsensitive]) != nil
+        let protected = attributes[1] == kAXSecureTextFieldSubrole
         let enabled = fields[5] as? Bool ?? true
         let readable = [kAXStaticTextRole, kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, kAXCheckBoxRole].contains(role)
-        let value = (protected || !readable) ? "" : String((attribute(element, kAXValueAttribute) as? String ?? "").prefix(8193))
+        let value = (protected || !readable) ? "" : (attribute(element, kAXValueAttribute) as? String ?? "")
         return Field(role: role, title: title, protected: protected, enabled: enabled, value: value,
                      signature: attributes + [value, String(enabled)])
     }
 
-    private func scan(_ focus: Target, active: () -> Bool) async throws -> (result: [String: Any], safe: Bool) {
+    private func scan(_ focus: Target, active: () -> Bool) async throws -> [String: Any] {
+        let bounds = try? frame(of: focus.window)
         var queue = [focus.window], index = 0
-        var elements: [[String: Any]] = [], safe = true, truncated = false
+        var elements: [[String: Any]] = [], truncated = false
+        var visited = Set<AXUIElement>()
         var saved: [String: HelixMacSelection<AXUIElement>] = [:]
         let start = ProcessInfo.processInfo.systemUptime
         while index < queue.count {
@@ -96,10 +99,10 @@ final class HelixMacControl {
             if ProcessInfo.processInfo.systemUptime - start > 2 { truncated = true; break }
             let element = queue[index]
             index += 1
+            guard visited.insert(element).inserted else { continue }
             _ = AXUIElementSetMessagingTimeout(element, 0.15)
-            guard let entry = field(element) else { safe = false; continue }
+            guard let entry = field(element) else { continue }
             if entry.protected {
-                safe = false
                 elements.append(["role": "protected", "label": "User input required"])
                 continue
             }
@@ -109,51 +112,115 @@ final class HelixMacControl {
                 var row: [String: Any] = ["role": entry.role, "label": entry.title,
                     "focused": focus.focused == element, "enabled": entry.enabled]
                 if !entry.value.isEmpty { row["value"] = String(entry.value.prefix(1024)) }
-                if entry.enabled && interactive && entry.value.count <= 8192 {
+                if entry.enabled && interactive {
+                    if let bounds, let box = try? frame(of: element), bounds.contains(CGPoint(x: box.midX, y: box.midY)) {
+                        row["x"] = box.midX - bounds.minX
+                        row["y"] = box.midY - bounds.minY
+                    }
                     row["id"] = id
-                    saved[id] = HelixMacSelection(focus: focus, element: element, signature: entry.signature, created: start)
+                    saved[id] = HelixMacSelection(focus: focus, element: element, signature: entry.signature)
                 }
                 elements.append(row)
             }
-            var raw: CFArray?
-            let space = 320 - queue.count
-            let status = AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, space + 1, &raw)
-            if status == .success, let children = raw as? [AXUIElement] {
-                if children.count > space { truncated = true }
-                queue.append(contentsOf: children.prefix(space))
-            } else if status == .illegalArgument {
-                // An empty AXChildren array has no valid index zero. Confirm it
-                // really is a leaf before allowing a window snapshot.
-                var count: CFIndex = -1
-                let code = AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count)
-                if code != .success || count != 0 { safe = false }
-            } else if status != .attributeUnsupported && status != .noValue { safe = false }
+            let children = attribute(element, kAXVisibleChildrenAttribute) ?? attribute(element, kAXChildrenAttribute)
+            if let children = children as? [AXUIElement] { queue.append(contentsOf: children) }
         }
         guard active(), try target(focus.bundle) == focus else { throw focusError }
         selections = saved
-        return (["ok": true, "bundle": focus.bundle, "elements": elements, "truncated": truncated], safe && !truncated)
+        observed = focus
+        var result: [String: Any] = ["ok": true, "bundle": focus.bundle, "elements": elements, "truncated": truncated]
+        result["window_width"] = bounds?.width
+        result["window_height"] = bounds?.height
+        return result
+    }
+
+    private func point(_ request: [String: Any], in frame: CGRect) throws -> CGPoint {
+        guard let x = request["x"] as? NSNumber, let y = request["y"] as? NSNumber,
+              x.doubleValue >= 0, y.doubleValue >= 0, x.doubleValue < frame.width, y.doubleValue < frame.height else {
+            throw HelixBrowserError("Specify x and y in points from the top left of the window.")
+        }
+        return CGPoint(x: frame.minX + x.doubleValue, y: frame.minY + y.doubleValue)
+    }
+
+    private func directInput(_ action: String, request: [String: Any],
+                             focus: Target, active: () -> Bool) async throws -> [String: Any] {
+        if let observed, observed.bundle == focus.bundle,
+           observed.pid != focus.pid || observed.window != focus.window { throw focusError }
+        let events = HelixMacEvents(pid: focus.pid)
+        func current() -> Bool { active() && (try? target(focus.bundle)) == focus }
+        guard current() else { throw focusError }
+        switch action {
+        case "click":
+            let bounds = try frame(of: focus.window)
+            try events.click(point(request, in: bounds), in: bounds, request: request)
+        case "scroll":
+            throw HelixBrowserError("Choose a scroll area from read and supply its element ID.")
+        case "key":
+            try events.press(request)
+        case "type":
+            guard let text = request["text"] as? String else { throw HelixBrowserError("Supply text to type.") }
+            if let element = focus.focused, field(element)?.protected == true {
+                throw HelixBrowserError("Enter the value in this secure field yourself.")
+            }
+            // Quartz keyboard events carry short UTF-16 strings. Keep
+            // composed characters intact across successive key pairs.
+            var chunk = ""
+            for character in text {
+                if !chunk.isEmpty && chunk.utf16.count + character.utf16.count > 20 {
+                    try events.insert(chunk)
+                    chunk.removeAll(keepingCapacity: true)
+                    await Task.yield()
+                    guard current() else {
+                        return ["ok": false, "outcome_unknown": true, "error": "Focus changed during typing. Check the field."]
+                    }
+                }
+                chunk.append(character)
+            }
+            if !chunk.isEmpty { try events.insert(chunk) }
+        default: throw HelixBrowserError("Unsupported Mac action.")
+        }
+        observed = focus
+        return ["ok": true, "posted": true]
     }
 
     func run(_ action: String, request: [String: Any], active: () -> Bool) async throws -> [String: Any] {
-        if action == "status" { return access.status() }
+        if action == "status" {
+            var status = access.status()
+            #if !HELIX_UI_TESTING
+            status["bundle"] = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            #endif
+            return status
+        }
         guard let bundle = request["bundle"] as? String, !bundle.isEmpty else { throw HelixBrowserError("Specify the app bundle identifier.") }
         let focus = try target(bundle)
         let selected = (request["element"] as? String).flatMap { selections[$0] }
-        reset()
-        if action == "read" { return try await scan(focus, active: active).result }
+        selections.removeAll()
+        if action == "read" { return try await scan(focus, active: active) }
         if action == "snapshot" { return try await snapshot(focus, request: request, active: active) }
+        if request["element"] == nil {
+            return try await directInput(action, request: request, focus: focus, active: active)
+        }
         guard let selected, selected.focus == focus, let entry = field(selected.element), !entry.protected, entry.enabled,
               selected.permits(action, in: focus, window: linked(selected.element, kAXWindowAttribute),
-                               signature: entry.signature, now: ProcessInfo.processInfo.systemUptime),
+                               signature: entry.signature),
               active(), try target(bundle) == focus else { throw focusError }
         let element = selected.element
         let status: AXError
         switch action {
         case "click":
-            status = AXUIElementPerformAction(element, kAXPressAction as CFString)
+            let custom = request["button"] != nil || request["count"] != nil || request["modifiers"] != nil
+            status = custom ? .actionUnsupported : AXUIElementPerformAction(element, kAXPressAction as CFString)
+            if status == .actionUnsupported || status == .notImplemented {
+                let box = try frame(of: element)
+                let center = CGPoint(x: box.midX, y: box.midY)
+                let bounds = try frame(of: focus.window)
+                guard bounds.contains(center), active(), try target(bundle) == focus else { throw focusError }
+                try HelixMacEvents(pid: focus.pid).click(center, in: bounds, request: request)
+                return ["ok": true, "posted": true]
+            }
         case "type":
             guard [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(entry.role),
-                  let text = request["text"] as? String, text.count <= 8192,
+                  let text = request["text"] as? String,
                   attribute(element, kAXFocusedAttribute) as? Bool == true,
                   try target(bundle) == focus else { throw focusError }
             status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFString)
@@ -190,28 +257,31 @@ final class HelixMacControl {
 
     private func snapshot(_ focus: Target, request: [String: Any], active: () -> Bool) async throws -> [String: Any] {
         try access.requireCapture()
-        guard try await scan(focus, active: active).safe else { throw HelixBrowserError("This window may contain protected fields.") }
         let content = try await access.withCaptureAccess {
             try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         }
         guard active(), try target(focus.bundle) == focus else { throw focusError }
         let frame = try frame(of: focus.window)
-        let windows = content.windows.filter { $0.owningApplication?.processID == focus.pid && $0.frame == frame }
-        guard windows.count == 1, let window = windows.first else { throw focusError }
+        let id = try HelixMacEvents(pid: focus.pid).windowNumber(in: frame)
+        guard let window = content.windows.first(where: {
+            $0.owningApplication?.processID == focus.pid && $0.windowID == id
+        }) else { throw focusError }
         let rect = try HelixBrowserSafety.crop(for: request, bounds: CGRect(origin: .zero, size: frame.size))
         let config = SCStreamConfiguration()
-        let scale = min(1, 1440 / max(rect.width, rect.height))
         config.sourceRect = rect
-        config.width = max(1, Int(rect.width * scale))
-        config.height = max(1, Int(rect.height * scale))
+        config.width = max(1, Int(rect.width))
+        config.height = max(1, Int(rect.height))
         config.showsCursor = false
         let filter = SCContentFilter(desktopIndependentWindow: window)
-        guard try await scan(focus, active: active).safe else { throw HelixBrowserError("This window may contain protected fields.") }
         let image = try await access.withCaptureAccess {
             try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         }
-        guard active(), try self.frame(of: focus.window) == frame,
-              try await scan(focus, active: active).safe else { throw focusError }
-        return try HelixBrowserSafety.png(image)
+        var result = try await HelixBrowserSafety.png(image, rect: rect)
+        guard active(), try target(focus.bundle) == focus,
+              try self.frame(of: focus.window) == frame else { throw focusError }
+        observed = focus
+        result["window_width"] = frame.width
+        result["window_height"] = frame.height
+        return result
     }
 }

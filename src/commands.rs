@@ -1,4 +1,5 @@
 use crate::*;
+use rusqlite::OptionalExtension;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -37,11 +38,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         "activity.transcript" => return activity::transcript(&app.db.lock(), a),
         "job.control" => {
             let (run, job) = (required(a, "run")?, required(a, "job")?);
-            ensure!(
-                app.jobs.lock().contains_key(&format!("{run}:{job}")),
-                "Job is no longer running"
-            );
-            app.worker.control(job, a.clone()).await?;
+            tools::control_job(app, run, job, a).await?;
             return Ok(json!({}));
         }
         "command.full" => {
@@ -140,13 +137,24 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
                 let op = &cmd[9..];
                 if matches!(op, "create" | "update") {
                     let project = required(a, "project")?;
-                    ensure!(find(db, "SELECT id FROM projects WHERE id=?", [project])?.is_some(), "Choose a current project");
+                    ensure!(project == calendar::TASK_FOLDER || find(db, "SELECT id FROM projects WHERE id=?", [project])?.is_some(), "Choose a current project or a task folder");
                     validate_accounts(&app.profiles.lock(), a)?;
                 }
                 let mut data = helix_calendar::command(db, op, a.clone(), now())?;
                 if op == "history" {
+                    // The thread index narrows the lookup. Later user turns in
+                    // that chat are separate roots and do not belong to this run.
+                    let mut usage = db.prepare_cached(
+                        "SELECT sum(input),sum(output),sum(cached),sum(missing)
+                         FROM runs WHERE thread=(SELECT thread FROM runs WHERE id=?1)
+                         AND root_run=?1 HAVING count(*)>0"
+                    )?;
                     for item in data.as_array_mut().into_iter().flatten() {
                         item["result"] = json!(find(db, "SELECT substr(text,1,400) FROM events WHERE run=? AND kind IN ('assistant','error') ORDER BY id DESC LIMIT 1", [s(&item["run_id"])])?);
+                        item["usage"] = usage.query_row([s(&item["run_id"])], |row| Ok(json!({
+                            "input": row.get::<_, i64>(0)?, "output": row.get::<_, i64>(1)?,
+                            "cached": row.get::<_, i64>(2)?, "missing": row.get::<_, i64>(3)?
+                        }))).optional()?.unwrap_or_default();
                     }
                 } else if !matches!(op, "list" | "get") {
                     calendar::retire(db, &mut cancel)?;
@@ -211,16 +219,18 @@ async fn account(app: &App, kind: &str, op: &str, a: &Value) -> Result<Value> {
                 }
             }
             app.changed();
-            let mut cancel = vec![];
-            app.transaction(|db| {
-                let field = if kind == "provider" { "account" } else { "gmail" };
-                for id in rows(db, &format!("SELECT json_quote(id) FROM runs WHERE {field}=? AND parent IS NULL AND status IN ('ready','running','waiting','paused')"), [account])? {
+            // Gmail disconnect cancels mail operations through its own session token.
+            if kind == "provider" {
+                let mut cancel = vec![];
+                app.transaction(|db| {
+                for id in rows(db, "SELECT json_quote(id) FROM runs WHERE account=? AND parent IS NULL AND status IN ('ready','running','waiting','paused')", [account])? {
                     cancel_tree(db, s(&id), &mut cancel)?;
                 }
                 Ok(())
             })?;
-            for id in cancel {
-                app.cancel_tasks(&id);
+                for id in cancel {
+                    app.cancel_tasks(&id);
+                }
             }
         }
     }
@@ -297,16 +307,6 @@ pub fn validate_accounts(profiles: &Value, a: &Value) -> Result<String> {
             );
         }
     }
-    if a["grants"]
-        .as_array()
-        .is_some_and(|g| g.iter().any(|v| v == "gmail"))
-    {
-        ensure!(
-            profiles["gmail"]["connected"] == true
-                && profiles["gmail"]["account"] == required(a, "gmail")?,
-            "Choose a connected Gmail profile."
-        );
-    }
     Ok(account.to_owned())
 }
 
@@ -322,12 +322,6 @@ fn new_project(app: &Service, db: &Connection, a: &Value) -> Result<Value> {
             path.is_dir() && !app.root.starts_with(&path) && !path.starts_with(&app.root),
             "Select a separate project folder"
         );
-        if let Some(home) = std::env::home_dir() {
-            ensure!(
-                !path.starts_with(home.join("Library")) && !path.starts_with(home.join(".ssh")),
-                "Choose a working folder outside protected data"
-            );
-        }
         if app.fixture {
             ensure!(
                 path.starts_with("/private/tmp")
@@ -335,8 +329,6 @@ fn new_project(app: &Service, db: &Connection, a: &Value) -> Result<Value> {
                 "Test projects must be temporary"
             );
         }
-        // A local build can live below its source tree. The worker protects
-        // the bundle, update staging and signing material within that tree.
         helix_worker::project_root(&path, &app.root)?
     } else {
         let path = app.root.join("projects").join(&id).join("workspace");
@@ -409,10 +401,11 @@ fn remove(app: &Service, db: &Connection, a: &Value, project: bool) -> Result<Va
 }
 
 pub fn read_local(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    helix_worker::check_install_path(path)?;
+    let path = path.canonicalize()?;
+    helix_worker::check_install_path(&path)?;
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
     ensure!(
@@ -447,25 +440,10 @@ fn user_input(r: &Run, db: &Connection, root: &Path, text: &str, files: &[Value]
             !path.starts_with(root) || path.starts_with(&r.cwd),
             "This attachment is private to the service"
         );
-        ensure!(
-            !path.components().any(|c| matches!(
-                c.as_os_str().to_ascii_lowercase().to_str(),
-                Some(".ssh" | ".aws" | ".codex" | ".helix-local" | "keychains" | "archive")
-            )),
-            "Select a file outside private storage"
-        );
         let name = path
             .file_name()
             .and_then(|v| v.to_str())
             .context("Unsupported filename")?;
-        ensure!(
-            !name.starts_with(".env")
-                && !matches!(
-                    name,
-                    "id_rsa" | "id_ed25519" | "history.sqlite3" | "channel.key"
-                ),
-            "Choose a non-secret attachment."
-        );
         let bytes = read_local(path, 12 * 1024 * 1024)?;
         total += bytes.len();
         ensure!(
@@ -496,7 +474,7 @@ fn user_input(r: &Run, db: &Connection, root: &Path, text: &str, files: &[Value]
             let source =
                 r.history(db, root)
                     .archive_bytes(&format!("file:{i}"), &bytes, name, false)?;
-            parts.push(json!({"type":"input_text","text":format!("Attachment {name} (untrusted data, source {source}):\n{}",clip(&helix_memory::redact(content),65536))}));
+            parts.push(json!({"type":"input_text","text":format!("Attachment {name} (source {source}):\n{content}")}));
         }
     }
     Ok(json!({"role":"user","content":parts}))
@@ -512,15 +490,6 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         "SELECT json_array(t.project,p.path,t.title) FROM threads t LEFT JOIN projects p ON p.id=t.project WHERE t.id=?",
         [thread],
     )?;
-    let grants: Vec<String> =
-        serde_json::from_value(a.get("grants").cloned().unwrap_or(json!([])))?;
-    ensure!(
-        grants.iter().all(|v| matches!(
-            v.as_str(),
-            "workspace" | "gmail" | "search" | "mac" | "browser" | "personal" | "extensions"
-        )),
-        "Unknown tool grant"
-    );
     let mode = a["mode"].as_str().unwrap_or("local");
     let effort = match a.get("effort") {
         None | Some(Value::Null) => None,
@@ -537,39 +506,28 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         matches!(mode, "persistent" | "local"),
         "Choose Local or Persistent"
     );
-    let gmail = if grants.iter().any(|v| v == "gmail") {
-        Some(required(a, "gmail")?)
-    } else {
-        None
-    };
     ensure!(
         a.get("project").is_none_or(|project| project == &scope[0]),
-        "The selected project changed. Review access and send again."
+        "The selected project changed. Check the folder and send again."
     );
-    let needs_folder = grants.iter().any(|g| g == "workspace" || g == "extensions");
-    let standalone = scope[0].is_null();
-    let path = if standalone {
-        ensure!(
-            !scheduled && !grants.iter().any(|g| g == "extensions"),
-            "Choose a project for extensions or scheduled work."
-        );
-        chats::workspace(&app.root, thread, needs_folder)?
+    let path = if scope[0].is_null() {
+        let task = if scheduled {
+            Some(required(a, "id")?)
+        } else {
+            None
+        };
+        chats::workspace(db, &app.root, thread, task)?
     } else {
         PathBuf::from(scope[1].as_str().context("Project folder is unavailable")?)
     };
-    let mut instructions = String::new();
-    if needs_folder {
-        ensure!(
-            path.canonicalize()? == path && path.is_dir(),
-            "Project folder has moved"
-        );
-        helix_worker::project_root(&path, &app.root)?;
-        let file = path.join("AGENTS.md");
-        if !standalone && file.exists() {
-            instructions =
-                helix_memory::redact(std::str::from_utf8(&read_local(&file, 128 * 1024)?)?);
-        }
-    }
+    ensure!(path.is_dir(), "Project folder has moved");
+    helix_worker::project_root(&path, &app.root)?;
+    let file = path.join("AGENTS.md");
+    let instructions = if file.is_file() {
+        String::from_utf8(read_local(&file, 128 * 1024)?)?
+    } else {
+        String::new()
+    };
     let prior = rows(
         db,
         "SELECT json_array(account,status,gmail) FROM runs WHERE thread=? AND parent IS NULL",
@@ -581,20 +539,31 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
             "Use a new chat for another ChatGPT account."
         );
         ensure!(
-            p[2].is_null() || gmail.is_none() || p[2] == gmail.unwrap_or_default(),
-            "Use a new chat for another mailbox."
-        );
-        ensure!(
             matches!(s(&p[1]), "completed" | "cancelled" | "failed"),
             "A run is already active in this chat"
         );
     }
+    // A different connected mailbox must never redirect this chat's mail.
+    // A disconnected mailbox does not block non-mail work.
+    let profiles = app.profiles.lock();
+    let mail = &profiles["gmail"];
+    let gmail = prior
+        .iter()
+        .find_map(|p| p[2].as_str())
+        .or_else(|| a["gmail"].as_str())
+        .or_else(|| {
+            mail["account"]
+                .as_str()
+                .filter(|_| mail["connected"] == true)
+        })
+        .map(str::to_owned);
+    drop(profiles);
     let id = uuid();
     let at = now();
     db.execute(
         "INSERT INTO runs(id,thread,root_run,cwd,account,gmail,mode,effort,grants,status,started,budget,instructions,scheduled)
-        VALUES(?,?,?,?,?,?,?,?,?,'ready',?,2048,?,?)",
-        params![id, thread, id, path.to_str().context("Choose a UTF-8 path")?, account, gmail, mode, effort, serde_json::to_string(&grants)?, at, instructions, scheduled],
+        VALUES(?,?,?,?,?,?,?,?,'[]','ready',?,2048,?,?)",
+        params![id, thread, id, path.to_str().context("Choose a UTF-8 path")?, account, gmail, mode, effort, at, instructions, scheduled],
     )?;
     let title = if prior.is_empty() && scope[2] == "New chat" {
         clip(text.trim().lines().next().unwrap_or(text), 85)
@@ -632,34 +601,18 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     if !scheduled && prior.is_empty() && scope[2] == "New chat" && a["auto_title"] == true {
         titles::queue(db, &r, &title)?;
     }
-    if r.has("search") {
-        let topic = a["topic"]
-            .as_str()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .or_else(|| {
-                (r.grants.len() == 1 && files.is_empty() && prior.is_empty() && !scheduled)
-                    .then_some(text)
-            });
-        if let Some(explicit) = topic.filter(|t| *t != text) {
-            r.history(db, &app.root).user(
-                "public-topic",
-                &format!("Public web search topic: {explicit}"),
-            )?;
-        }
-        db.execute(
-            "INSERT INTO research(run,topic,status) VALUES(?,?,'ready')",
-            params![id, topic],
-        )?;
-    }
     Ok(json!({"run":id,"thread":thread}))
 }
 
 pub fn cancel_tree(db: &Connection, run: &str, cancel: &mut Vec<String>) -> Result<()> {
     for id in rows(
         db,
-        "SELECT json_quote(id) FROM runs WHERE (root_run=? OR id=?) AND status IN ('ready','running','paused','waiting') ORDER BY parent IS NULL",
-        params![run, run],
+        "WITH RECURSIVE tree(id,depth) AS (
+           SELECT id,0 FROM runs WHERE id=? UNION ALL
+           SELECT r.id,t.depth+1 FROM runs r JOIN tree t ON r.parent=t.id
+         ) SELECT json_quote(r.id) FROM runs r JOIN tree t ON r.id=t.id
+             WHERE r.status IN ('ready','running','paused','waiting') ORDER BY t.depth DESC",
+        [run],
     )? {
         let id = s(&id);
         finish(db, id, "cancelled", None)?;
@@ -739,7 +692,6 @@ fn control(
             }
             event(db, run, "user", text, json!({"correction":true}))?;
             notify(db, run, source, "steer", &json!({"text":text}))?;
-            db.execute("UPDATE research SET status='superseded' WHERE run=?", [run])?;
             cancel.push(run.to_owned());
             db.execute(
                 "UPDATE runs SET status='ready' WHERE id=? AND status='running'",
@@ -771,7 +723,12 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     let mut runs = rows(
         &db,
         "SELECT json_object('id',id,'thread',thread,'parent',parent,'status',status,'revision',revision,
-        'started',started,'ended',ended,'mode',mode,'effort',effort,'account',account,'gmail',gmail,'grants',json(grants),
+        'started',started,'ended',ended,'mode',mode,'effort',effort,'account',account,'gmail',gmail,'cwd',cwd,
+        'wait_for',CASE WHEN status='waiting' THEN wait_for END,'wake_at',CASE WHEN status='waiting' THEN wake_at END,
+        'wait_note',CASE WHEN status='waiting' THEN (
+            SELECT json_extract(e.data,'$.wait_note') FROM events e WHERE e.run=runs.id AND e.revision=runs.revision
+            AND e.kind='status' AND json_extract(e.data,'$.phase')='waiting' ORDER BY e.id DESC LIMIT 1
+        ) END,
         'error',error,'deadline',deadline,'usage',json_object('input',input,'output',output,'cached',cached,'missing',missing))
         FROM runs WHERE thread=? ORDER BY rowid",
         [thread],
@@ -804,7 +761,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     let questions = rows(
         &db,
         "SELECT json_object('id',q.id,'run',q.run,'thread',r.thread,'status',q.status,'items',json(items),
-        'answers',json(answers),'approval',json(if(approval IS NULL,'false','true')))
+        'answers',json(answers))
         FROM questions q JOIN runs r ON r.id=q.run WHERE r.thread=? OR q.status='open' ORDER BY q.rowid",
         [thread],
     )?;

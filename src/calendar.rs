@@ -1,6 +1,10 @@
 use crate::*;
 use helix_calendar as calendar;
 
+// Project IDs are UUIDs. This binding gives a task a stable workspace without
+// creating an entry in Projects or changing the calendar's stored schema.
+pub const TASK_FOLDER: &str = "task-folder";
+
 pub fn retire(db: &Connection, cancel: &mut Vec<String>) -> Result<()> {
     retire_at(db, cancel, now())
 }
@@ -52,12 +56,20 @@ fn tick_at(app: &App, at: i64, available: bool) -> Result<()> {
             [at],
         )? {
             let run = s(&row[0]);
+            let due = row[1].as_i64().context("Missing timer deadline")?;
             notify(
                 db,
                 run,
-                &format!("timer:{}", row[1]),
+                &format!("timer:{due}"),
                 "timer",
-                &json!({"deadline":row[1],"now":at}),
+                &json!({"deadline":due,"now":at,"late_by":at-due}),
+            )?;
+            event(
+                db,
+                run,
+                "status",
+                "Timer elapsed",
+                json!({"phase":"timer","wake_at":due,"actual":at,"late_by":at-due}),
             )?;
             db.execute(
                 "UPDATE runs SET status='ready',wake_at=NULL WHERE id=?",
@@ -91,20 +103,19 @@ fn enqueue(app: &App, db: &Connection, task: &Value, available: bool) -> Result<
     {
         let profiles = app.profiles.lock();
         if let Err(err) = commands::validate_accounts(&profiles, task) {
-            let reason = if task["gmail"].is_string()
-                && (profiles["gmail"]["connected"] != true
-                    || profiles["gmail"]["account"] != task["gmail"])
-            {
-                "Reconnect this task’s Gmail account in Settings."
-            } else {
-                "Check this task’s ChatGPT profile, plan usage and model availability."
-            };
+            let reason = "Check this task’s ChatGPT profile, plan usage and model availability.";
             return Err(err.context(calendar::Blocked(reason)));
         }
     }
     let project = required(task, "project")?;
-    let thread = commands::new_thread(db, project, required(task, "title")?)?;
     let mut args = task.clone();
+    let title = required(task, "title")?;
+    let thread = if project == TASK_FOLDER {
+        args["project"] = Value::Null;
+        chats::create(db, &Value::Null, title)?
+    } else {
+        commands::new_thread(db, project, title)?
+    };
     args["thread"] = thread["id"].clone();
     args["text"] = task["prompt"].clone();
     let run = match commands::new_run(app, db, &args, true) {
@@ -265,8 +276,141 @@ mod tests {
         json!({
             "project": project["id"], "account": "fixture", "title": "Briefing",
             "prompt": "Prepare a summary.", "date": "2026-12-21", "time": "09:00",
-            "zone": "UTC", "repeat": "once", "grants": ["workspace"]
+            "zone": "UTC", "repeat": "once"
         })
+    }
+
+    #[tokio::test]
+    async fn a_chat_timer_survives_restart_and_resumes_once_at_the_requested_time() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let app = Service::open(root.clone(), true).await?;
+        let thread = uuid();
+        let due = now() + 7_200;
+        let until = chrono::DateTime::from_timestamp(due, 0)
+            .unwrap()
+            .to_rfc3339();
+        let script = json!([
+            [{"name":"wait","args":{"until":until,"note":"Check the report."}}],
+            ["Done."]
+        ]);
+        let start = commands::handle(
+            &app,
+            "chat.start",
+            &json!({"thread":thread,"text":format!("fixture:{script}")}),
+            &uuid(),
+        )
+        .await?;
+        let run = required(&start, "run")?;
+        let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+        // A completed drive notifies the scheduler, which this test advances manually.
+        tokio::time::timeout(Duration::from_secs(10), app.schedule.notified()).await?;
+        app.shutdown.cancel();
+        dispatch.await?;
+        assert_eq!(Run::get(&app.db.lock(), run)?.status, "waiting");
+        drop(app);
+
+        let app = Service::open(root, true).await?;
+        notify(&app.db.lock(), run, "job:other", "job", &json!({}))?;
+        tick_at(&app, due - 1, true)?;
+        let args = json!({"thread":thread});
+        let view = commands::handle(&app, "snapshot", &args, &uuid()).await?;
+        let current = &view["runs"][0];
+        assert_eq!(current["stage"], "wait_timer");
+        assert_eq!(current["wake_at"], due);
+        assert_eq!(current["wait_for"], "timer");
+        assert_eq!(current["wait_note"], "Check the report.");
+        assert_eq!(current["usage"]["requests"], 1);
+        tick_at(&app, due + 7, true)?;
+        tick_at(&app, due + 8, true)?;
+        let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+        tokio::time::timeout(Duration::from_secs(10), app.schedule.notified()).await?;
+        app.shutdown.cancel();
+        dispatch.await?;
+        let view = commands::handle(&app, "snapshot", &args, &uuid()).await?;
+        let current = &view["runs"][0];
+        assert_eq!(current["status"], "completed");
+        assert!(current["wake_at"].is_null() && current["wait_note"].is_null());
+        assert_eq!(current["usage"]["requests"], 2);
+        let wakes = view["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["data"]["phase"] == "timer")
+            .collect::<Vec<_>>();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0]["data"]["late_by"], 7);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_schedule_without_a_project_reuses_only_its_own_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let app = Service::open(root.clone(), true).await?;
+        let message = json!({"thread":uuid(),"text":"Prepare a daily briefing."});
+        let sent = commands::handle(&app, "chat.start", &message, &uuid()).await?;
+        let owner = app.transaction(|db| {
+            let run = required(&sent, "run")?;
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [run])?;
+            Run::get(db, run)
+        })?;
+        let mut request = schedule(&json!({"id":TASK_FOLDER}));
+        request["date"] = json!(
+            chrono::Utc::now()
+                .date_naive()
+                .succ_opt()
+                .unwrap()
+                .to_string()
+        );
+        request["repeat"] = json!("daily");
+        let task = tools::execute(
+            &app,
+            &owner,
+            &uuid(),
+            "schedule",
+            request.clone(),
+            &CancellationToken::new(),
+        )
+        .await?;
+        let id = required(&task, "schedule")?;
+        let due = task["next_due"].as_i64().unwrap();
+        let other = commands::handle(&app, "schedule.create", &request, &uuid()).await?;
+        app.transaction(|db| finish(db, &owner.id, "completed", None))?;
+        tick_at(&app, due, true)?;
+        let latest = |app: &App, key: &str| -> Result<Run> {
+            let db = app.db.lock();
+            let task = calendar::command(&db, "get", json!({"id":key}), due)?;
+            Run::get(&db, required(&task["last"], "run_id")?)
+        };
+        let first = latest(&app, id)?;
+        let separate = latest(&app, required(&other, "id")?)?;
+        assert_ne!(first.cwd, owner.cwd);
+        assert_ne!(first.cwd, separate.cwd);
+        std::fs::write(first.cwd.join("yesterday.txt"), "saved")?;
+        app.transaction(|db| {
+            finish(db, &first.id, "completed", None)?;
+            finish(db, &separate.id, "completed", None)
+        })?;
+        drop(app);
+        let app = Service::open(root, true).await?;
+        tick_at(&app, due + 86_400, true)?;
+        let second = latest(&app, id)?;
+        assert_ne!(first.thread, second.thread);
+        assert_eq!(
+            std::fs::read_to_string(second.cwd.join("yesterday.txt"))?,
+            "saved"
+        );
+        let view = chats::list(&app.db.lock(), Some(&second.thread))?;
+        assert_eq!(view[0]["task_folder"], id);
+        assert!(view[0]["project"].is_null());
+        let send = json!({"thread":first.thread,"project":null,"text":"Show the report."});
+        let follow = commands::handle(&app, "send", &send, &uuid()).await?;
+        assert_eq!(
+            Run::get(&app.db.lock(), required(&follow, "run")?)?.cwd,
+            first.cwd
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -357,29 +501,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offline_mail_waits_for_the_bound_account_without_spinning() -> Result<()> {
+    async fn schedule_keeps_its_mailbox_while_unrelated_work_can_start() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let app = Service::open(tmp.path().canonicalize()?, true).await?;
         let project =
             commands::handle(&app, "project.create", &json!({"name":"Mail"}), &uuid()).await?;
         let due = chrono::DateTime::parse_from_rfc3339("2026-12-21T09:00:00Z")?.timestamp();
         let mut task = schedule(&project);
-        task["grants"] = json!(["gmail"]);
         task["gmail"] = json!("test@example.invalid");
         let task = calendar::command(&app.db.lock(), "create", task, due)?;
         tick_at(&app, due, false)?;
         assert_eq!(delay(&app, due)?, Duration::from_secs(60));
         let offline = calendar::command(&app.db.lock(), "get", task.clone(), due)?;
         assert!(s(&offline["blocked"]).contains("network"));
-        app.profiles.lock()["gmail"]["account"] = json!("other@example.invalid");
-        tick_at(&app, due + 60, true)?;
-        assert_eq!(delay(&app, due + 60)?, Duration::from_secs(60));
-        assert!(rows(&app.db.lock(), "SELECT json_quote(id) FROM threads", [])?.is_empty());
-        let blocked = calendar::command(&app.db.lock(), "get", task.clone(), due + 60)?;
-        assert!(s(&blocked["blocked"]).contains("Gmail"));
         {
             let mut profiles = app.profiles.lock();
-            profiles["gmail"]["account"] = task["gmail"].clone();
             profiles["provider"]["account"] = json!("other");
             profiles["provider"]["accounts"][0]["id"] = json!("other");
         }
@@ -388,7 +524,25 @@ mod tests {
         assert!(s(&blocked["blocked"]).contains("ChatGPT"));
         assert!(blocked["last"].is_null());
         *app.profiles.lock() = fixture::profiles();
+        app.profiles.lock()["gmail"]["account"] = json!("other@example.invalid");
         tick_at(&app, due + 180, true)?;
+        let run = app.transaction(|db| {
+            let id = find(db, "SELECT id FROM runs", [])?.context("Missing scheduled run")?;
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [&id])?;
+            Run::get(db, &id)
+        })?;
+        let request = json!({"action":"search","q":"subject:Morning"});
+        let err = tools::execute(
+            &app,
+            &run,
+            &uuid(),
+            "gmail",
+            request,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Reconnect the Gmail account"));
         let db = app.db.lock();
         let after = calendar::command(&db, "get", task, due + 180)?;
         assert_eq!(after["last"]["late_by"], 180);

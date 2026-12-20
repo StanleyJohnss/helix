@@ -48,7 +48,7 @@ def scenario(folder, busy, draft_only=False):
     before = [
         {"cmd": "project.create", "args": {"name": "Update test"}},
         {"cmd": "newChat"} if draft_only else {"cmd": "thread.create", "args": {"title": "Restart target"}},
-        {"cmd": "compose", "draft": True, "text": "", "grants": ["workspace"], "effort": "persistent"},
+        {"cmd": "compose", "draft": True, "text": "", "effort": "persistent"},
         {"cmd": "editor", "text": draft},
         {"cmd": "inspect"},
         {"cmd": "update.check"},
@@ -60,7 +60,7 @@ def scenario(folder, busy, draft_only=False):
                "command": "until test -f resume; do sleep 0.1; done; echo finished >> calls"}}
         wait = {"name": "wait", "args": {"for": "job"}}
         before[1:1] = [{"cmd": "thread.create", "args": {"title": "Running"}},
-                       {"cmd": "compose", "grants": ["workspace"],
+                       {"cmd": "compose",
                         "text": "fixture:" + json.dumps([[job, wait], ["Complete"]])},
                        {"cmd": "wait", "status": "waiting"}]
     after = [{"cmd": "editor", "expect": draft}, {"cmd": "inspect"}, {"cmd": "quit"}]
@@ -96,7 +96,6 @@ def scenario(folder, busy, draft_only=False):
             assert start["chats"] == end["chats"] and not end["events"]
         else:
             assert end["title"] == "Restart target"
-        assert start["grants"] == ["workspace"] and end["grants"] == []
         assert start["healthy"] and end["healthy"]
         assert not (home / "ui-restart.json").exists()
         state = call(home, "snapshot", thread=end["thread"], draft=draft_only)
@@ -114,10 +113,18 @@ def scenario(folder, busy, draft_only=False):
         assert state["update"]["build"] == release["build"]
         assert info(app)["HelixBuild"] == release["build"]
         subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
-        print(f"Updated {old} → {release['build']} and restored the editor without restoring grants.")
+        print(f"Updated {old} → {release['build']} and restored the editor.")
         clicked = initial[-1]["install_started_ms"]
         assert clicked <= initial[-1]["exiting_ms"] <= end["healthy_ms"] <= end["observed_ms"]
         assert json.loads((home / "last-update.json").read_text())["previous"] == old
+        # The new service should be able to work directly after the handoff.
+        project = initial[0]
+        chat = call(home, "thread.create", project=project["id"])["id"]
+        job = {"name": "workspace", "args": {"op": "bash", "command": "printf restored > status.txt"}}
+        call(home, "send", thread=chat, text="fixture:" + json.dumps([[job], ["Done"]]))
+        wait_for(lambda: call(home, "snapshot", thread=chat)["runs"][0]["status"] == "completed",
+                 "Post-update workspace command did not complete")
+        assert (Path(project["path"]) / "status.txt").read_text() == "restored"
         print("Click to healthy app", end["healthy_ms"] - clicked, "ms. Editor checked at",
               end["observed_ms"] - clicked, "ms.")
     finally:

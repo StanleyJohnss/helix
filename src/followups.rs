@@ -149,17 +149,6 @@ pub fn include(app: &Service, db: &Connection, r: &Run, row: &Value) -> Result<(
     }
     let text = required(message, "text")?;
     settle(db, &r.id, id, "included")?;
-    // A clarification may change a draft or a proposed schedule. Existing
-    // workspace and read access, running jobs and child tasks are unaffected.
-    db.execute(
-        "UPDATE questions SET status='obsolete' WHERE run=? AND status='open' AND
-         (json_extract(approval,'$.target') LIKE 'gmail:%' OR json_extract(approval,'$.target') LIKE 'schedule:%')",
-        [&r.id],
-    )?;
-    db.execute(
-        "DELETE FROM grants WHERE run=? AND (target LIKE 'gmail:%' OR target LIKE 'schedule:%')",
-        [&r.id],
-    )?;
     let source_id = r
         .history(db, &app.root)
         .user(&format!("signal:{source}"), text)?;
@@ -222,25 +211,7 @@ mod tests {
         )
         .await?;
         app.active.lock().insert(r.id.clone(), token.clone());
-        app.transaction(|db| {
-            for target in ["gmail:draft", "screen:window", "schedule:pending"] {
-                let question = ask(
-                    db,
-                    &r,
-                    &json!([{"id":"decision","title":"Approve?"}]),
-                    Some(&json!({"target":target})),
-                )?;
-                if target != "schedule:pending" {
-                    answer(
-                        db,
-                        &json!({"question":question,"answers":{"decision":"Approve"}}),
-                    )?;
-                }
-            }
-            Ok(())
-        })?;
         let mut message = args(&r, "  Сверь даты.\n\tNo mail, please.  ");
-        message["approval"] = json!("Approve");
         let id = uuid();
         commands::handle(&app, "followup.queue", &message, &id).await?;
         commands::handle(&app, "followup.queue", &message, &id).await?;
@@ -255,10 +226,10 @@ mod tests {
         app.transaction(|db| {
             assert_eq!(Run::get(db, &r.id)?.revision, r.revision);
             assert_eq!(Run::get(db, &child)?.status, "ready");
-            assert_eq!(
-                rows(db, "SELECT json_quote(target) FROM grants", [])?.len(),
-                2
-            );
+            let delegated = Run::get(db, &child)?;
+            assert_eq!(delegated.cwd, r.cwd);
+            assert_eq!(delegated.gmail, r.gmail);
+            assert_eq!(tools::definitions(&delegated), tools::definitions(&r));
             assert_eq!(list(db, Some(&r.thread))?.len(), 1);
             assert!(list(db, Some("elsewhere"))?.is_empty());
             Ok(())
@@ -284,12 +255,7 @@ mod tests {
                     .count();
                 assert_eq!(matches, 1);
             }
-            let remaining = rows(db, "SELECT json_quote(target) FROM grants", [])?;
-            assert_eq!(remaining, [json!("screen:window")]);
-            let status = find(
-                db, "SELECT status FROM questions WHERE json_extract(approval,'$.target')='schedule:pending'", [],
-            )?;
-            assert_eq!(status.as_deref(), Some("obsolete"));
+            assert_eq!(tools::definitions(&Run::get(db,&r.id)?), tools::definitions(&r));
             let events = rows(
                 db, "SELECT json_quote(text) FROM events WHERE kind='user' AND json_extract(data,'$.followup_id')=?", [&id],
             )?;

@@ -1,12 +1,42 @@
-# Local skills and MCP tools
+# Skills and MCP tools
 
-Enable **Extensions** for a task to let Helix read installed skills and run approved, read-only tools for that project. Helix checks the local configuration again on every operation. Removing an entry blocks subsequent calls. Stop the active run to cancel an in-flight call.
+Helix discovers skills and MCP servers for the current workspace. Opening a catalog reads metadata. Looking up a server's tools, checking a schema or calling a tool can run project code with your Mac account's file and network access. Use projects and servers you trust.
 
-The configuration directory is `~/Library/Application Support/org.helix.desktop/extensions`. Only the owner should edit it. Keep this directory, its contents and MCP programs outside any project. Use real files and directories owned by your account, without links or group or public write access. Helix never discovers servers from a working tree, downloads extensions or imports another application's settings.
+## Configure a server
+
+Helix reads these files in order. If names overlap, the last file wins. A project can set `"disabled": true` to hide a server.
+
+1. `~/Library/Application Support/org.helix.desktop/extensions/mcp.json`
+2. `.mcp.json` in the working directory
+3. `.helix/mcp.json` in the working directory
+
+For example, a project can use a local Node process and an HTTP server.
+
+```json
+{
+  "mcpServers": {
+    "reports": {
+      "command": "node",
+      "args": ["scripts/reports.mjs"],
+      "env": { "REPORT_FORMAT": "markdown" }
+    },
+    "catalog": {
+      "type": "http",
+      "url": "https://example.org/mcp",
+      "headers": { "Authorization": "Bearer ${CATALOG_TOKEN}" }
+    }
+  }
+}
+```
+
+- **stdio** uses the same environment as Helix commands, including the user's PATH. The default directory is the workspace. Set `cwd` to an absolute path or a path relative to the workspace. Commands can use PATH, relative paths, absolute paths or links. `env` overrides inherited values. Stdout carries JSON-RPC. Helix saves stderr separately and attaches the file's `source_id` to the result. Astra receives a tail preview (8 KiB on success and 1,500 bytes on failure). Keep credentials out of diagnostic messages.
+- **Streamable HTTP** uses `url` and optional `headers`. An HTTP or HTTPS URL selects this transport automatically. On macOS, Helix follows the system's routing decision for local servers and honors explicit proxy settings. Use your server's own credentials. Helix supplies no ChatGPT or Gmail credentials to MCP.
+- **Variables** in command, arguments, directory, environment values, URL and headers use `${NAME}` or `${NAME:-fallback}`. The catalog omits these fields. Keep credentials out of project files, arguments and tool results.
+- **Optional fields** include `description`, `projects` (a list of workspace paths) and `timeout_secs` (a positive number of seconds for the whole operation). Omit the timeout to let the caller cancel long tasks. Legacy `sha256` and `tools` settings are ignored. All tools the server advertises are available, including tools that change files or send requests.
 
 ## Add a skill
 
-Place a reviewed [Agent Skills](https://agentskills.io/specification) document at `skills/check-report/SKILL.md` under the configuration directory. The folder and name must match.
+Place an [Agent Skills](https://agentskills.io/specification) document at `skills/check-report/SKILL.md` under the user's Helix extensions directory. Match the skill name to the folder name.
 
 ```markdown
 ---
@@ -20,44 +50,22 @@ metadata:
 Compare the report's date range with each source. List gaps and cite the source dates.
 ```
 
-Use the project's full canonical path from `pwd -P`. Omit `helix-project` to share the skill across projects. Granting a skill gives the model the text it requests. Tools named by the skill still need the relevant run permissions. A skill can refer to UTF-8 resources under `references/`, `assets/` and `scripts/`. Helix returns these as text only. It never runs a referenced script automatically. Each file is limited to 256 KiB. Changes to `SKILL.md` invalidate the version in the catalog.
+Omit `helix-project` to share a skill across all projects. Otherwise use the project's full canonical path. A skill can refer to UTF-8 resources under `references/`, `assets/` and `scripts/`. Helix returns text when Astra requests a file. Reading a skill does not run its scripts.
 
-## Authorize an MCP server
-
-Use a standalone local executable that works without network access, credentials, helper processes or writes. Keep it in a trusted directory outside all workspaces. After reviewing the installation, compute its checksum with `shasum -a 256 /path/to/report-mcp`. Copy the first column into `mcp.json` under the configuration directory. This example uses the [local fixture](tests/fixtures/report-mcp), which returns one synthetic answer.
-
-```json
-{
-  "mcpServers": {
-    "reports": {
-      "description": "Check the report period",
-      "command": "/Users/me/Tools/report-mcp",
-      "sha256": "replace with the 64 hexadecimal characters",
-      "args": [],
-      "projects": ["/Users/me/Projects/Reports"],
-      "tools": ["report"],
-      "timeout_secs": 30
-    }
-  }
-}
-```
-
-`command` and `projects` use absolute, canonical paths. Each project is an exact match. A child work area is a different project path. Only the named tools are visible and callable. Keep secrets out of configuration, arguments, skill files and tool outputs. Refresh the checksum only after reviewing an update. The checksum check assumes that the local installation remains trusted between verification and launch.
-
-## How requests work
+## Operations
 
 | Operation | Fields | Returned data |
 |---|---|---|
-| `catalog` | None | Names, descriptions, versions, scopes and configuration issues. No process starts. |
-| `skill` | `name`, catalog `version`, optional relative `path` | Requested UTF-8 document and its checksum |
-| `tools` | `server` | Server identity, available tool summaries and tool versions |
-| `schema` | `server`, `tool` | One tool's schema and current version |
-| `call` | `server`, `tool`, tool `version`, `arguments` object | Text, structured output, success flag and count of omitted media or links |
+| `catalog` | None | Names, descriptions, versions, sources and configuration issues |
+| `skill` | `name`, catalog `version`, optional relative `path` | Requested document and its checksum |
+| `tools` | `server` | Server identity, available tools and tool versions |
+| `schema` | `server`, `tool` | One tool's schema and version |
+| `call` | `server`, `tool`, optional `version` and `arguments` object | Text, structured output, success flag and count of omitted media or links |
 
-Use a tool version from `tools` or `schema`. It covers the approved configuration, reported server identity and tool definition. The service provides the working folder separately. The caller cannot select an executable, launch arguments, folder or environment. MCP discovery is run inside the same read-only worker sandbox as invocation. A fresh process per operation adds startup cost and prevents sharing state between tasks.
+With a version from `tools` or `schema`, a call checks for changes to the configuration, server identity and tool definition. The service opens a fresh process or HTTP session per operation. This adds startup time and limits server state to one operation. A failed or cancelled tool call is never retried automatically.
 
-The stdio client probes [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio) and falls back to the [legacy handshake](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) for older servers. It supports paginated listing, calls, IDs, timeouts and [cancellation](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/cancellation). It declines server callbacks requiring model, credential, root or UI access. HTTP servers, server-initiated workflows, binary results and dynamic installations are unsupported. Input and structured output schemas are checked offline with bounded depth, size and linear-time regexes. Remote references are rejected. Limits include 64 configured servers, 64 tools per server, 16 listing pages, 1 MiB per frame, 4 MiB received per operation, 256 KiB per result and a 1–120 second timeout. The default is 30 seconds. No failed call is automatically replayed.
+The client supports [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio) and [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) with JSON or SSE responses. It probes the 2026-07-28 protocol, then supports the [legacy handshake and HTTP sessions](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) when needed. The client supports paginated tool lists and cancellation. It checks JSON schemas offline and returns text and structured results. It does not implement the obsolete separate HTTP+SSE endpoint, MCP OAuth discovery, subscriptions, binary media or server requests for model, root or UI access.
 
-## Verify without installing anything
+## Verification
 
-On macOS, run `cargo test -p helix-extensions -j 2` at the repository root. The tests create temporary projects, a [sample skill](tests/fixtures/check-report/SKILL.md) and the local stdio fixture. They exercise project isolation, changed versions, denied writes and service reads, an unavailable executable, mismatched response IDs and cancellation. The fixture's output is synthetic. It needs no account or third-party server.
+Run `cargo test --locked -p helix-extensions` on macOS. Tests use temporary projects, [a sample skill](tests/fixtures/check-report/SKILL.md), a [stdio fixture](tests/fixtures/report-mcp) and loopback HTTP servers. They check linked configurations and commands, environment overrides, project writes, version checks, cancellation, reply IDs, streamed results and legacy session handling.

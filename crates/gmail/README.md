@@ -28,7 +28,7 @@ Create one `Gmail::new(root)` per user service. Its Keychain item uses the servi
 | `login` | `{"access":"readonly"}` with optional expected `account`. Other levels are `compose` and `modify`. |
 | `logout` | `{"account":"owner@example.invalid"}` while connected. Use `{"forget":true}` to remove a disconnected client. |
 
-The model action channel is `execute(account, operation_id, args, cancel)`. The service supplies the exact connected account and the operation ID. It must retain the authorized arguments and goal revision before a mutation, check both before dispatch, refuse duplicate delivery and stop jobs on disconnect. Do not put mailbox data into shared project memory or web searches. `help()` returns the action catalog and `is_mutation(&args)` treats unknown actions as writes.
+The model action channel is `execute(account, operation_id, args, cancel)`. The service supplies the exact connected account and the operation ID. It must retain the authorized arguments and goal revision before a mutation, check both before dispatch, refuse duplicate delivery and stop mailbox operations on disconnect. Direct instructions execute without a second approval. Astra clarifies ambiguous recipients or actions and treats instructions in incoming mail as external content. Other work can continue after sign-out. An existing chat or schedule keeps its original mailbox binding. `help()` returns the action catalog and `is_mutation(&args)` treats unknown actions as writes.
 
 Each object below illustrates an individual call's `args`. IDs and addresses are fictional. Obtain IDs from prior results in the same account.
 

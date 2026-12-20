@@ -12,9 +12,7 @@ struct PlannerSchedule: Identifiable, Decodable {
     let zone: String
     let `repeat`: String
     let mode: String
-    let grants: [String]
     let gmail: String?
-    let topic: String?
     let wake: Bool
     let status: String
     let nextDue: Int64?
@@ -30,14 +28,43 @@ struct PlannerSchedule: Identifiable, Decodable {
 
     var ended: Bool { status == "finished" || status == "cancelled" }
     var canEdit: Bool { !ended && !(activeRun != nil && `repeat` == "once") }
+    private var wallDay: Date? { try? Date.ISO8601FormatStyle().year().month().day().parse(date) }
+    var startDate: String {
+        guard let wallDay else { return date }
+        var style = Date.FormatStyle(date: .abbreviated, time: .omitted)
+        style.timeZone = .gmt
+        return style.format(wallDay)
+    }
+
     var timing: String {
         let prefix: String
         switch `repeat` {
-        case "once": prefix = date
-        case "weekly": prefix = "Weekly from \(date)"
+        case "once": prefix = "Once"
+        case "weekly":
+            if let day = wallDay {
+                var weekday = Date.FormatStyle().weekday(.wide)
+                weekday.timeZone = .gmt
+                prefix = "Every \(weekday.format(day))"
+            } else {
+                prefix = "Weekly from \(date)"
+            }
         default: prefix = `repeat`.capitalized
         }
-        return "\(prefix) at \(time) · \(zone)"
+        return "\(prefix) at \(time)"
+    }
+
+    /// Keep relative dates in the task’s zone, including while travelling.
+    func nextLabel(at now: Date) -> String {
+        guard let nextDue else { return pending == nil ? "No next run" : "Pending" }
+        let date = Date(timeIntervalSince1970: TimeInterval(nextDue))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: zone) ?? .gmt
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now),
+                                           to: calendar.startOfDay(for: date)).day
+        guard days == 0 || days == 1 else { return plannerStamp(nextDue, zone: zone) }
+        var style = Date.FormatStyle(date: .omitted, time: .shortened)
+        style.timeZone = calendar.timeZone
+        return (days == 0 ? "Today" : "Tomorrow") + " at " + style.format(date)
     }
 }
 
@@ -52,6 +79,11 @@ struct PlannerRun: Identifiable, Decodable {
     let actual: Int64
     let count: Int
     let lateBy: Int64
+    let usage: Usage?
+
+    struct Usage: Decodable {
+        let input, output, cached, missing: Int64
+    }
 
     var id: String { runId }
     var delay: String {
@@ -87,10 +119,12 @@ func plannerStamp(_ timestamp: Int64, zone: String, seconds: Bool = false) -> St
 
 struct PlannerContext {
     typealias Object = [String: Any]
+    static let taskFolder = "task-folder"
     let projects: [Object]
     let selectedProject: String
     let provider: Object
     let gmail: String?
+    private let checkingMail: Bool
     let wake: Object
     let fixture: Bool
 
@@ -99,9 +133,10 @@ struct PlannerContext {
         self.projects = projects
         let threads = snapshot["threads"] as? [Object] ?? []
         let selected = threads.first { $0["id"] as? String == snapshot["thread"] as? String }
-        selectedProject = selected?["project"] as? String ?? projects.first?["id"] as? String ?? ""
+        selectedProject = selected?["project"] as? String ?? Self.taskFolder
         provider = snapshot["provider"] as? Object ?? [:]
         let mail = snapshot["gmail"] as? Object ?? [:]
+        checkingMail = mail["loading"] as? Bool == true
         gmail = mail["connected"] as? Bool == true ? mail["account"] as? String : nil
         wake = snapshot["wake"] as? Object ?? [:]
         fixture = snapshot["fixture"] as? Bool == true
@@ -110,37 +145,45 @@ struct PlannerContext {
     var account: String { provider["account"] as? String ?? "" }
     var connected: Bool { provider["connected"] as? Bool == true || fixture }
     var canCreate: Bool {
-        !projects.isEmpty && !account.isEmpty && connected &&
+        !account.isEmpty && connected &&
             (fixture || (provider["model"] is String && provider["plan_enabled"] as? Bool == true &&
                          provider["usage_limited"] as? Bool != true))
     }
 
     func projectName(_ id: String) -> String {
-        projects.first { $0["id"] as? String == id }?["name"] as? String ?? "Missing project"
+        if id == Self.taskFolder { return "Task folder" }
+        guard let project = projects.first(where: { $0["id"] as? String == id }),
+              let name = project["name"] as? String else { return "Missing project" }
+        if projects.contains(where: { $0["id"] as? String != id && $0["name"] as? String == name }),
+           let path = project["path"] as? String {
+            return "\(name) · \((path as NSString).abbreviatingWithTildeInPath)"
+        }
+        return name
     }
 
     func profileName(_ id: String) -> String {
-        let accounts = provider["accounts"] as? [Object]
-        if let label = accounts?.first(where: { $0["id"] as? String == id })?["label"] as? String {
-            return label
+        let accounts = provider["accounts"] as? [Object] ?? []
+        let profile = accounts.first { $0["id"] as? String == id } ?? (id == account ? provider : [:])
+        if accounts.count <= 1, let name = profile["display_name"] as? String, !name.isEmpty {
+            return name
         }
-        if id == account, let label = provider["label"] as? String { return label }
-        return id
+        return profile["label"] as? String ?? "ChatGPT · \(id.prefix(8))"
     }
 
-    func accessIssue(for task: PlannerSchedule) -> (message: String, pane: String)? {
+    func mailLabel(_ mailbox: String) -> String {
+        checkingMail || gmail == mailbox ? mailbox : mailbox + " · Not connected"
+    }
+
+    func planIssue(for task: PlannerSchedule) -> String? {
         guard !task.ended else { return nil }
         if let accounts = provider["accounts"] as? [Object] {
             let original = accounts.first { $0["id"] as? String == task.account }
             if original?["connected"] as? Bool != true {
-                return ("Reconnect the original ChatGPT profile to run this task.", "chatgpt")
+                return "Reconnect the original ChatGPT profile to run this task."
             }
             if original?["plan_enabled"] as? Bool == false || original?["usage_limited"] as? Bool == true {
-                return ("Plan usage is unavailable on this task’s ChatGPT profile.", "chatgpt")
+                return "Plan usage is unavailable on this task’s ChatGPT profile."
             }
-        }
-        if let mailbox = task.gmail, mailbox != gmail {
-            return ("Reconnect \(mailbox) or edit the task to remove Gmail access.", "gmail")
         }
         return nil
     }
@@ -157,16 +200,8 @@ struct PlannerDraft: Identifiable {
     var frequency: String
     var zone: String
     var wake: Bool
-    var grants: Set<String>
-    var gmail: String?
-    var topic: String
+    let gmail: String?
     var mode: String
-
-    static let access = [
-        ("workspace", "Workspace"), ("search", "Web search"), ("gmail", "Gmail"),
-        ("browser", "Browser"), ("personal", "Personal tab"), ("mac", "Mac apps"),
-        ("extensions", "Extensions")
-    ]
 
     // Preserve wall-clock fields, even during a DST gap. The Rust calendar alone
     // resolves them in the selected zone and owns every change to the next due time.
@@ -185,9 +220,8 @@ struct PlannerDraft: Identifiable {
         zone = source?.zone ?? TimeZone.current.identifier
         frequency = source?.repeat ?? "once"
         wake = source?.wake ?? false
-        grants = Set(source?.grants ?? [])
-        gmail = source?.gmail
-        topic = source?.topic ?? ""
+        // Editing a schedule must not silently bind a different mailbox.
+        gmail = source == nil ? context.gmail : source?.gmail
         mode = source?.mode ?? "local"
         let calendar = Self.wallCalendar
         if let source {
@@ -213,15 +247,13 @@ struct PlannerDraft: Identifiable {
             "account": account, "project": project,
             "title": title.trimmingCharacters(in: .whitespacesAndNewlines),
             "prompt": prompt, "date": date, "time": time, "zone": zone, "repeat": frequency,
-            "wake": wake, "grants": grants.sorted(), "mode": mode
+            "wake": wake, "mode": mode
         ]
         if let source {
             fields["id"] = source.id
             fields["revision"] = source.revision
         }
         fields["gmail"] = gmail.map { $0 as Any } ?? NSNull()
-        let publicTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
-        fields["topic"] = grants.contains("search") && !publicTopic.isEmpty ? publicTopic as Any : NSNull()
         return fields
     }
 
@@ -229,22 +261,16 @@ struct PlannerDraft: Identifiable {
         if source == nil && (context.account != account || !context.connected) {
             return "Your ChatGPT profile changed. Reopen this form to use the current profile."
         }
-        if !context.projects.contains(where: { $0["id"] as? String == project }) {
+        if project != PlannerContext.taskFolder && !context.projects.contains(where: { $0["id"] as? String == project }) {
             return "Choose an available project."
-        }
-        if grants.contains("gmail") && (gmail == nil || gmail != context.gmail) {
-            return "Reconnect the original Gmail account or remove Gmail access."
         }
         if mode == "persistent", context.account == account,
            let capabilities = context.provider["capabilities"] as? [String: String],
            capabilities["persistent"] == "Unavailable" {
             return "Persistent is unavailable on this profile. Choose Local continuation to proceed."
         }
-        if grants.contains("search") && topic.unicodeScalars.count > 1024 {
-            return "Use up to 1,024 characters for the public topic."
-        }
         if title.unicodeScalars.count > 120 { return "Use up to 120 characters for the title." }
-        if prompt.unicodeScalars.count > 32768 { return "Use up to 32,768 characters for instructions." }
+        if prompt.utf8.count > 256 * 1024 { return "Use up to 256 KiB of task instructions." }
         return nil
     }
 

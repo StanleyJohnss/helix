@@ -16,8 +16,7 @@ async fn setup() -> Result<(tempfile::TempDir, App, Run)> {
     let run = commands::handle(
         &app,
         "send",
-        &json!({"thread":thread["id"],"text":"Prepare an analysis. Do not send anything.",
-        "grants":["workspace","gmail"],"gmail":"test@example.invalid"}),
+        &json!({"thread":thread["id"],"text":"Prepare a report for the team."}),
         &uuid(),
     )
     .await?;
@@ -37,7 +36,7 @@ async fn wait_registration_cannot_lose_an_early_signal_or_accept_it_twice() -> R
     let signal = json!({"ok":true,"job":"one"});
     app.transaction(|db| {
         notify(db, &r.id, "job:one", "job", &signal)?;
-        db.execute("UPDATE runs SET wait_for='job:one' WHERE id=?", [&r.id])?;
+        waits::register(db, &r, &json!({"for":"job:one"}))?;
         assert!(pending(db, &r.id)?);
         db.execute("UPDATE inbox SET consumed=1 WHERE run=?", [&r.id])?;
         db.execute("UPDATE runs SET status='waiting' WHERE id=?", [&r.id])?;
@@ -52,19 +51,72 @@ async fn wait_registration_cannot_lose_an_early_signal_or_accept_it_twice() -> R
 }
 
 #[tokio::test]
+async fn a_wait_never_promises_to_continue_after_the_persistent_deadline() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let deadline = now() + 3_600;
+    app.db.lock().execute(
+        "UPDATE runs SET mode='persistent', deadline=? WHERE id=?",
+        params![deadline, r.id],
+    )?;
+    let r = Run::get(&app.db.lock(), &r.id)?;
+    let token = CancellationToken::new();
+    let refused = tools::execute(&app, &r, &uuid(), "wait", json!({"seconds":7200}), &token).await;
+    assert!(refused.unwrap_err().to_string().contains("Persistent"));
+    let allowed = tools::execute(&app, &r, &uuid(), "wait", json!({"seconds":60}), &token).await?;
+    assert_eq!(allowed["waiting_for"], "any");
+    assert!(allowed["until"].as_i64().unwrap() < deadline);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupted_command_cannot_leave_the_next_revision_waiting_forever() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.transaction(|db| {
+        db.execute(
+            "INSERT INTO jobs(id,run,revision,args,status,started) VALUES(?,?,1,'{}','running',?)",
+            params![uuid(), r.id, now()],
+        )?;
+        db.execute("UPDATE runs SET wait_for='job',turns=1 WHERE id=?", [&r.id])?;
+        waits::enter(db, &r.id, None)
+    })?;
+    // The stopped job is still winding down. Its old revision cannot signal the new one.
+    commands::handle(
+        &app,
+        "steer",
+        &json!({"run":r.id,"text":"Finish now."}),
+        &uuid(),
+    )
+    .await?;
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    tokio::time::timeout(Duration::from_secs(10), app.schedule.notified()).await?;
+    app.shutdown.cancel();
+    dispatch.await?;
+    let view = commands::handle(&app, "snapshot", &json!({"thread":r.thread}), &uuid()).await?;
+    assert_eq!(view["runs"][0]["status"], "completed");
+    assert!(view["events"].as_array().unwrap().iter().any(|event|
+        event["data"]["phase"] == "resume" && event["data"]["reason"] == "message"
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_paused_answer_survives_restart_exactly_once() -> Result<()> {
     let (tmp, app, r) = setup().await?;
     let q = app.transaction(|db| {
         ask(
             db,
             &r,
-            &json!([{"id":"range","title":"Period?","options":["Last week","Last month"]}]),
-            None,
+            &json!([
+                {"id":"range","title":"Period?","options":["Last week","Last month"]},
+                {"id":"delivery","title":"Send by email?","options":["Yes","No"]}
+            ]),
         )
     })?;
     commands::handle(&app, "pause", &json!({"run":r.id}), &uuid()).await?;
     let receipt = uuid();
-    let a = json!({"question":q,"answers":{"range":"Three weeks"}});
+    let mut a = json!({"question":q,"answers":{"range":"Three weeks"}});
+    assert!(commands::handle(&app, "answer", &a, &uuid()).await.is_err());
+    a["answers"]["delivery"] = Value::Null;
     commands::handle(&app, "answer", &a, &receipt).await?;
     drop(app);
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
@@ -74,27 +126,92 @@ async fn a_paused_answer_survives_restart_exactly_once() -> Result<()> {
     commands::handle(&app, "resume", &json!({"run":r.id}), &uuid()).await?;
     let db = app.db.lock();
     assert_eq!(Run::get(&db, &r.id)?.status, "ready");
-    assert_eq!(
-        rows(&db, "SELECT payload FROM inbox WHERE run=?", [&r.id])?.len(),
-        1
-    );
+    let replies = rows(&db, "SELECT payload FROM inbox WHERE run=?", [&r.id])?;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["answers"], a["answers"]);
+    assert_eq!(replies[0]["skipped"], json!(["delivery"]));
     Ok(())
 }
 
 #[tokio::test]
-async fn corrected_assignment_invalidates_a_pending_send_even_if_a_late_answer_arrives()
--> Result<()> {
+async fn upgrade_resumes_retired_tool_prompts_without_answering_real_questions() -> Result<()> {
+    let (tmp, app, r) = setup().await?;
+    let child = uuid();
+    tools::execute(
+        &app,
+        &r,
+        &child,
+        "agent",
+        json!({"task":"Read the sample."}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    let (obsolete, real) = app.transaction(|db| {
+        let old = ask(
+            db,
+            &r,
+            &json!([{"id":"decision","title":"Allow this target?"}]),
+        )?;
+        db.execute(
+            "UPDATE questions SET approval=? WHERE id=?",
+            params![
+                json!({"target":"browser:https://example.org"}).to_string(),
+                old
+            ],
+        )?;
+        db.execute(
+            "UPDATE runs SET status='waiting',wait_for='answer',grants='[]' WHERE id=?",
+            [&r.id],
+        )?;
+        db.execute(
+            "UPDATE runs SET status='running',cwd='old-copy',gmail=NULL WHERE id=?",
+            [&child],
+        )?;
+        let delegated = Run::get(db, &child)?;
+        let real = ask(
+            db,
+            &delegated,
+            &json!([{"id":"format","title":"Which report format?"}]),
+        )?;
+        db.execute(
+            "UPDATE runs SET status='waiting',wait_for='answer' WHERE id=?",
+            [&child],
+        )?;
+        Ok((old, real))
+    })?;
+    drop(app);
+    for _ in 0..2 {
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        let db = app.db.lock();
+        let owner = Run::get(&db, &r.id)?;
+        let delegated = Run::get(&db, &child)?;
+        assert_eq!(owner.status, "ready");
+        assert_eq!(delegated.status, "waiting");
+        assert_eq!(delegated.cwd, owner.cwd);
+        assert_eq!(delegated.gmail, owner.gmail);
+        assert_eq!(tools::definitions(&delegated), tools::definitions(&owner));
+        assert_eq!(
+            find(&db, "SELECT status FROM questions WHERE id=?", [&obsolete])?.as_deref(),
+            Some("obsolete")
+        );
+        assert_eq!(
+            find(&db, "SELECT status FROM questions WHERE id=?", [&real])?.as_deref(),
+            Some("open")
+        );
+        assert_eq!(
+            rows(&db, "SELECT json_quote(kind) FROM inbox", [])?,
+            vec![json!("tool_update")]
+        );
+        assert!(rows(&db, "SELECT json_quote(id) FROM effects", [])?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn steering_rejects_a_stale_send_before_dispatch() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     let token = CancellationToken::new();
-    let args = json!({"action":"send","to":["reader@example.invalid"],"subject":"Test","text":"Synthetic"});
-    let review = tools::execute(&app, &r, &uuid(), "gmail", args, &token).await?;
-    let q = required(&review, "question")?;
-    let permit = json!({"approval":q});
-    assert!(
-        tools::execute(&app, &r, &uuid(), "gmail", permit.clone(), &token)
-            .await
-            .is_err()
-    );
+    let args = json!({"action":"send","to":["reader@example.invalid"],"subject":"Test","body":"Synthetic"});
     commands::handle(
         &app,
         "steer",
@@ -102,14 +219,8 @@ async fn corrected_assignment_invalidates_a_pending_send_even_if_a_late_answer_a
         &uuid(),
     )
     .await?;
-    let late = json!({"question":q,"answers":{"decision":"Approve"}});
     assert!(
-        commands::handle(&app, "answer", &late, &uuid())
-            .await
-            .is_err()
-    );
-    assert!(
-        tools::execute(&app, &r, &uuid(), "gmail", permit, &token)
+        tools::execute(&app, &r, &uuid(), "gmail", args, &token)
             .await
             .is_err()
     );
@@ -118,17 +229,13 @@ async fn corrected_assignment_invalidates_a_pending_send_even_if_a_late_answer_a
 }
 
 #[tokio::test]
-async fn a_lost_send_response_keeps_the_approved_scope_and_blocks_redelivery() -> Result<()> {
+async fn a_lost_send_response_keeps_the_requested_scope_and_blocks_redelivery() -> Result<()> {
     let (tmp, app, r) = setup().await?;
     let token = CancellationToken::new();
-    let args = json!({"action":"send","to":["reader@example.invalid"],"subject":"Test","text":"Synthetic"});
-    let review = tools::execute(&app, &r, &uuid(), "gmail", args.clone(), &token).await?;
-    let q = required(&review, "question")?;
-    let answer = json!({"question":q,"answers":{"decision":"Approve"}});
-    commands::handle(&app, "answer", &answer, &uuid()).await?;
+    let args = json!({"action":"send","to":["reader@example.invalid"],"subject":"Test","body":"Synthetic"});
     let id = uuid();
-    let permit = json!({"approval":q,"action":"search","to":["changed@example.invalid"]});
-    let lost = tools::execute(&app, &r, &id, "gmail", permit.clone(), &token).await;
+    let lost = tools::execute(&app, &r, &id, "gmail", args.clone(), &token).await;
+    assert!(rows(&app.db.lock(), "SELECT json_quote(id) FROM questions", [])?.is_empty());
     assert!(lost.unwrap_err().to_string().contains("Outcome unknown"));
     assert_eq!(
         one(
@@ -143,11 +250,6 @@ async fn a_lost_send_response_keeps_the_approved_scope_and_blocks_redelivery() -
     app.db
         .lock()
         .execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
-    assert!(
-        tools::execute(&app, &r, &uuid(), "gmail", permit, &token)
-            .await
-            .is_err()
-    );
     let repeat = tools::execute(&app, &r, &uuid(), "gmail", args.clone(), &token).await?;
     assert_eq!(repeat["retry_allowed"], false);
     // A later task on the same mailbox cannot bypass an unresolved delivery.
@@ -156,7 +258,7 @@ async fn a_lost_send_response_keeps_the_approved_scope_and_blocks_redelivery() -
         let task = commands::new_run(
             &app,
             db,
-            &json!({"thread":thread["id"],"gmail":r.gmail,"text":"Continue","grants":["gmail"]}),
+            &json!({"thread":thread["id"],"text":"Continue"}),
             false,
         )?;
         let id = required(&task, "run")?;
@@ -244,30 +346,23 @@ async fn revoked_project_sources_are_not_reused_by_a_new_project() -> Result<()>
 }
 
 #[tokio::test]
-async fn chat_schedule_takes_effect_only_once_after_explicit_bound_approval() -> Result<()> {
+async fn requested_schedule_is_bound_to_its_project_and_operation() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     let token = CancellationToken::new();
-    let create = json!({"title":"Morning note","prompt":"Summarize the notes","date":chrono::Utc::now().date_naive().to_string(),
-        "time":"09:00","zone":"Europe/Berlin","repeat":"daily","grants":["workspace"],"wake":false});
-    let result = tools::execute(&app, &r, &uuid(), "schedule", create, &token).await?;
-    let q = required(&result, "question")?;
-    assert!(rows(&app.db.lock(), "SELECT task FROM calendar_tasks", [])?.is_empty());
-    commands::handle(
-        &app,
-        "answer",
-        &json!({"question":q,"answers":{"decision":"Approve"}}),
-        &uuid(),
-    )
-    .await?;
-    let args = json!({"approval":q});
-    tools::execute(&app, &r, &uuid(), "schedule", args.clone(), &token).await?;
+    let create = json!({"title":"Morning note","prompt":"Summarize the notes.\nKeep **all** dates.","date":chrono::Utc::now().date_naive().to_string(),
+        "time":"09:00","zone":"Europe/Berlin","repeat":"daily","wake":false});
+    let id = uuid();
+    let result = tools::execute(&app, &r, &id, "schedule", create.clone(), &token).await?;
+    assert!(result["schedule"].is_string());
     assert!(
-        tools::execute(&app, &r, &uuid(), "schedule", args, &token)
+        tools::execute(&app, &r, &id, "schedule", create.clone(), &token)
             .await
             .is_err()
     );
+    assert!(rows(&app.db.lock(), "SELECT json_quote(id) FROM questions", [])?.is_empty());
     let tasks = rows(&app.db.lock(), "SELECT task FROM calendar_tasks", [])?;
     assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["prompt"], create["prompt"]);
     assert_eq!(tasks[0]["project"], r.project);
     assert_eq!(tasks[0]["account"], r.account);
     Ok(())
@@ -454,20 +549,8 @@ async fn long_histories_reopen_without_skipping_or_repeating_large_events() -> R
 }
 
 #[tokio::test]
-async fn revised_web_task_can_request_a_new_public_topic_without_disclosing_old_context()
--> Result<()> {
+async fn revised_task_can_search_with_a_new_query_right_away() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
-    app.transaction(|db| {
-        db.execute(
-            "UPDATE runs SET grants='[\"search\",\"gmail\"]' WHERE id=?",
-            [&r.id],
-        )?;
-        db.execute(
-            "INSERT INTO research(run,topic,status) VALUES(?,'Old public topic','ready')",
-            [&r.id],
-        )?;
-        Ok(())
-    })?;
     commands::handle(
         &app,
         "steer",
@@ -480,38 +563,16 @@ async fn revised_web_task_can_request_a_new_public_topic_without_disclosing_old_
         Run::get(db, &r.id)
     })?;
     let token = CancellationToken::new();
-    let blocked = research::search(&app, &revised, &token, "overview").await?;
-    assert_eq!(blocked["executed"], false);
-    let q = find(
-        &app.db.lock(),
-        "SELECT id FROM questions WHERE run=? AND status='open'",
-        [&r.id],
-    )?
-    .context("A fresh public topic must be requested")?;
-    assert!(
-        find(
-            &app.db.lock(),
-            "SELECT id FROM requests WHERE run=?",
-            [&r.id]
-        )?
-        .is_none()
-    );
-    commands::handle(
-        &app,
-        "answer",
-        &json!({"question":q,"answers":{"topic":"New public topic"}}),
-        &uuid(),
-    )
-    .await?;
-    let result = research::search(&app, &revised, &token, "overview").await?;
-    assert_eq!(result["topic"], "New public topic");
+    let args = json!({"query":"HTTP status 403 in v2.1.0"});
+    let result = tools::execute(&app, &revised, &uuid(), "research", args.clone(), &token).await?;
+    assert_eq!(result["query"], args["query"]);
+    assert!(rows(&app.db.lock(), "SELECT json_quote(id) FROM questions", [])?.is_empty());
     assert_eq!(result["cited_search"], true);
     Ok(())
 }
 
 #[tokio::test]
-async fn standalone_chat_survives_detach_and_project_deletion_without_folder_access() -> Result<()>
-{
+async fn standalone_chat_keeps_its_folder_after_detach_and_project_deletion() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;
     let app = Service::open(root.clone(), true).await?;
@@ -527,7 +588,7 @@ async fn standalone_chat_survives_detach_and_project_deletion_without_folder_acc
     assert_eq!(view["projects"], json!([]));
     let prompt = json!({"thread":id,"text":"Private notes","project":null});
     let run = commands::handle(&app, "send", &prompt, &uuid()).await?;
-    assert!(!workspace.exists());
+    assert!(workspace.is_dir());
     let p = commands::handle(&app, "project.create", &json!({"name":"Work"}), &uuid()).await?;
     let set = json!({"thread":id,"project":p["id"],"from_project":null});
     assert!(
@@ -561,7 +622,7 @@ async fn standalone_chat_survives_detach_and_project_deletion_without_folder_acc
     let follow = commands::handle(
         &app,
         "send",
-        &json!({"thread":id,"text":"Save it","grants":["workspace"]}),
+        &json!({"thread":id,"text":"Save it"}),
         &uuid(),
     )
     .await?;
@@ -571,7 +632,7 @@ async fn standalone_chat_survives_detach_and_project_deletion_without_folder_acc
         assert!(workspace.is_dir());
         assert_eq!(r.history(db, &root).input()?[0]["content"], "Private notes");
         assert!(
-            !tools::definitions(&r)
+            tools::definitions(&r)
                 .iter()
                 .any(|t| t["name"] == "schedule")
         );

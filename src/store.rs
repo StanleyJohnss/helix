@@ -55,8 +55,41 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     Ok(Startup { archived })
 }
 
+// Version 5 allowed a task to run without a working folder or to wait on
+// a tool permission. Upgrade live work in the startup transaction. Keep the
+// original history and completed child folders available after the update.
+fn upgrade_active_tasks(db: &Connection, root: &Path) -> Result<()> {
+    for row in rows(db,
+        "SELECT json_array(r.thread,r.id) FROM runs r JOIN threads t ON t.id=r.thread
+         WHERE t.project IS NULL AND r.parent IS NULL AND r.status IN ('ready','running','waiting','paused')", [])? {
+        // A missing or inaccessible folder in one chat cannot prevent startup.
+        if let Err(err) = chats::workspace(db, root, s(&row[0]), None) {
+            event_once(db, s(&row[1]), "error", &format!("Chat folder unavailable. {err}"), json!({}), Some("workspace:unavailable"))?;
+        }
+    }
+    db.execute(
+        "UPDATE runs AS child SET cwd=owner.cwd,gmail=owner.gmail
+         FROM runs AS owner WHERE owner.id=child.root_run AND child.parent IS NOT NULL
+         AND child.status IN ('ready','running','waiting','paused') AND child.cwd<>owner.cwd",
+        [],
+    )?;
+    for row in rows(db,
+        "SELECT json_array(q.id,q.run) FROM questions q
+         WHERE q.status='open' AND (q.approval IS NOT NULL OR q.id IN (SELECT question FROM research))", [])? {
+        let (id,run) = (s(&row[0]),s(&row[1]));
+        db.execute("UPDATE questions SET status='obsolete' WHERE id=?", [id])?;
+        db.execute("UPDATE runs SET wait_for='any' WHERE id=?1 AND wait_for='answer'
+                    AND NOT EXISTS(SELECT 1 FROM questions WHERE run=?1 AND status='open')", [run])?;
+        notify(db, run, &format!("question:{id}"), "tool_update", &json!({
+            "question":id, "note":"The previous tool prompt is obsolete. No reply was given or action performed. Continue according to the owner's instructions using the current tools."
+        }))?;
+    }
+    Ok(())
+}
+
 fn recover(tx: &Connection, root: &Path) -> Result<Vec<PathBuf>> {
     let mut archived = vec![];
+    upgrade_active_tasks(tx, root)?;
     tx.execute_batch(
         "UPDATE runs SET status='ready' WHERE status='running';
         UPDATE runs SET missing=missing+(SELECT count(*) FROM requests q WHERE q.run=runs.id AND q.status='pending')
@@ -126,7 +159,12 @@ fn recover(tx: &Connection, root: &Path) -> Result<Vec<PathBuf>> {
         data["job"] = json!(id);
         tx.execute("UPDATE jobs SET status='interrupted',result=? WHERE id=?", params![data.to_string(), id])?;
         event(tx, run, "job", "Background job interrupted", data.clone())?;
-        notify(tx, run, &format!("job:{id}"), "job", &data)?;
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs j JOIN runs r ON j.run=r.id AND j.revision=r.revision
+             WHERE j.id=? AND r.status IN ('ready','waiting','paused'))", [id], |row| row.get(0))?;
+        if current {
+            notify(tx, run, &format!("job:{id}"), "job", &data)?;
+        }
     }
     Ok(archived)
 }
@@ -177,12 +215,18 @@ pub fn notify(db: &Connection, run: &str, source: &str, kind: &str, payload: &Va
 }
 
 pub fn pending(db: &Connection, run: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM inbox i JOIN runs r ON i.run=r.id WHERE i.run=? AND consumed=0
-        AND (r.wait_for IS NULL OR r.wait_for='any' OR r.wait_for=i.source OR r.wait_for=i.kind OR i.kind IN ('answer','steer','approval','followup')))",
+    Ok(pending_signal(db, run)?.is_some())
+}
+
+pub fn pending_signal(db: &Connection, run: &str) -> Result<Option<String>> {
+    find(
+        db,
+        "SELECT i.kind
+         FROM inbox i JOIN runs r ON i.run=r.id WHERE i.run=? AND consumed=0
+        AND (r.wait_for IS NULL OR r.wait_for='any' OR r.wait_for=i.source OR r.wait_for=i.kind OR i.kind IN ('answer','steer','approval','followup'))
+        ORDER BY i.seq LIMIT 1",
         [run],
-        |r| r.get(0),
-    )?)
+    )
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -195,7 +239,6 @@ pub struct Run {
     pub cwd: PathBuf,
     pub account: String,
     pub gmail: Option<String>,
-    pub grants: Vec<String>,
     pub mode: String,
     pub effort: Option<String>,
     pub status: String,
@@ -212,14 +255,11 @@ impl Run {
         Ok(serde_json::from_value(one(
             db,
             "SELECT json_object('id',r.id,'thread',r.thread,'project',coalesce(t.project,'chat:'||t.id),'root_run',r.root_run,
-        'parent',r.parent,'cwd',r.cwd,'account',r.account,'gmail',r.gmail,'grants',json(r.grants),'mode',r.mode,'effort',r.effort,'status',r.status,
+        'parent',r.parent,'cwd',r.cwd,'account',r.account,'gmail',r.gmail,'mode',r.mode,'effort',r.effort,'status',r.status,
         'revision',r.revision,'deadline',r.deadline,'instructions',r.instructions,'turns',r.turns,'budget',r.budget,'scheduled',json(if(r.scheduled,'true','false')))
          FROM runs r JOIN threads t ON r.thread=t.id WHERE r.id=?",
             [id],
         )?)?)
-    }
-    pub fn has(&self, grant: &str) -> bool {
-        self.grants.iter().any(|g| g == grant)
     }
     pub fn standalone(&self) -> bool {
         self.project.starts_with("chat:")
@@ -242,7 +282,7 @@ impl Run {
     }
     pub fn history<'a>(&'a self, db: &'a Connection, root: &'a Path) -> helix_memory::Memory<'a> {
         // A child's working context is private even when the UI presents it in the parent conversation.
-        let memory = helix_memory::Memory::new(
+        helix_memory::Memory::new(
             db,
             root,
             &self.project,
@@ -252,12 +292,7 @@ impl Run {
                 &self.thread
             },
             &self.id,
-        );
-        if self.has("workspace") {
-            memory
-        } else {
-            memory.thread_only()
-        }
+        )
     }
 }
 
@@ -302,12 +337,11 @@ pub fn invalidate(db: &Connection, run: &str) -> Result<()> {
         "UPDATE questions SET status='obsolete' WHERE run=? AND status='open'",
         [run],
     )?;
-    db.execute("DELETE FROM grants WHERE run=?", [run])?;
     db.execute("DELETE FROM interface_waits WHERE run=?", [run])?;
     Ok(())
 }
 
-pub fn ask(db: &Connection, r: &Run, items: &Value, approval: Option<&Value>) -> Result<String> {
+pub fn ask(db: &Connection, r: &Run, items: &Value) -> Result<String> {
     r.check(db)?;
     let questions = items.as_array().context("Supply a questions array")?;
     ensure!(
@@ -329,14 +363,8 @@ pub fn ask(db: &Connection, r: &Run, items: &Value, approval: Option<&Value>) ->
     }
     let id = uuid();
     db.execute(
-        "INSERT INTO questions(id,run,revision,items,status,approval) VALUES(?,?,?,?,'open',?)",
-        params![
-            id,
-            r.id,
-            r.revision,
-            items.to_string(),
-            approval.map(Value::to_string)
-        ],
+        "INSERT INTO questions(id,run,revision,items,status) VALUES(?,?,?,?,'open')",
+        params![id, r.id, r.revision, items.to_string()],
     )?;
     event(
         db,
@@ -352,7 +380,7 @@ pub fn answer(db: &Connection, a: &Value) -> Result<()> {
     let id = required(a, "question")?;
     let q = one(
         db,
-        "SELECT json_object('run',q.run,'items',json(items),'approval',json(approval),'revision',q.revision)
+        "SELECT json_object('run',q.run,'items',json(items),'revision',q.revision)
         FROM questions q JOIN runs r ON r.id=q.run WHERE q.id=? AND r.status IN ('running','ready','waiting','paused')
         AND q.status='open' AND r.revision=q.revision",
         [id],
@@ -370,56 +398,31 @@ pub fn answer(db: &Connection, a: &Value) -> Result<()> {
         answers.len() == items.len()
             && items.iter().all(|item| answers
                 .get(s(&item["id"]))
-                .is_some_and(|v| !s(v).trim().is_empty()))
+                .is_some_and(|v| v.is_null() || !s(v).trim().is_empty()))
             && a["answers"].to_string().len() <= 65536,
-        "Please answer every question"
+        "Answer or skip each question"
     );
     db.execute(
         "UPDATE questions SET status='answered',answers=? WHERE id=?",
         params![a["answers"].to_string(), id],
     )?;
-    let approval = &q["approval"];
-    // Prompt text came from the model. Never replay it with a user role.
+    // Record the owner's actual answers separately from the agent's question.
     let mut info = json!({"question":id,"answers":answers});
-    if approval.is_null() {
-        // A clarification can change content. Invalidate pending irreversible decisions.
-        db.execute(
-            "UPDATE questions SET status='obsolete' WHERE run=? AND status='open' AND
-            (json_extract(approval,'$.target') LIKE 'gmail:%' OR json_extract(approval,'$.target') LIKE 'schedule:%')",
-            [run],
-        )?;
-        db.execute("DELETE FROM grants WHERE run=? AND (target LIKE 'gmail:%' OR target LIKE 'schedule:%')", [run])?;
-    } else {
-        let approved = a["answers"]["decision"] == "Approve";
-        if approved {
-            db.execute(
-                "INSERT OR REPLACE INTO grants VALUES(?,?,?,?)",
-                params![run, r.revision, required(approval, "target")?, id],
-            )?;
-        }
-        info["approved"] = json!(approved);
-    }
-    event(
-        db,
-        run,
-        "answer",
-        &items
-            .iter()
-            .map(|i| s(&a["answers"][s(&i["id"])]))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        info.clone(),
-    )?;
-    notify(
-        db,
-        run,
-        &format!("question:{id}"),
-        if approval.is_null() {
-            "answer"
+    let mut skipped = Vec::new();
+    let mut text = Vec::with_capacity(items.len());
+    for item in items {
+        let key = s(&item["id"]);
+        if let Some(value) = answers[key].as_str() {
+            text.push(value);
         } else {
-            "approval"
-        },
-        &info,
-    )?;
+            skipped.push(key);
+            text.push("Skipped");
+        }
+    }
+    if !skipped.is_empty() {
+        info["skipped"] = json!(skipped);
+    }
+    event(db, run, "answer", &text.join("\n"), info.clone())?;
+    notify(db, run, &format!("question:{id}"), "answer", &info)?;
     Ok(())
 }

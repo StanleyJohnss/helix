@@ -41,7 +41,7 @@ def tool(name, **args):
 def scripted(home, project, *turns):
     thread = call(home, "thread.create", project=project)["id"]
     prompt = "fixture:" + json.dumps(turns)
-    run = call(home, "send", thread=thread, text=prompt, grants=["workspace"])
+    run = call(home, "send", thread=thread, text=prompt)
     return thread, run["run"]
 
 
@@ -77,7 +77,7 @@ def scenario(home):
         question = pending["questions"][0]["id"]
         call(home, "pause", run=run)
         other = call(home, "schedule.create", project=project["id"], title="Other task",
-                     prompt="B only", account="fixture", grants=[], mode="local", repeat="daily",
+                     prompt="B only", account="fixture", mode="local", repeat="daily",
                      zone="UTC", date=(datetime.now(timezone.utc) + timedelta(days=1)).date().isoformat(),
                      time="09:00")
         Path(project["path"], "ready.txt").write_text("complete\n")
@@ -115,8 +115,8 @@ def scenario(home):
         assert {c["title"] for c in result["subagents"]} == {"Inspect one", "Inspect two"}
         assert all(c["status"] == "completed" and c["summary"] for c in result["subagents"])
         assert not call(home, "snapshot", thread=a)["subagents"]
-        assert len(list((home / "children").iterdir())) == 2
-        print("Two child agents used independent workspaces and returned two results")
+        assert {r["cwd"] for r in result["runs"]} == {project["path"]}
+        print("Two child agents used the shared project and returned separate results")
         check, _ = scripted(home, project["id"], [
             tool("workspace", op="code", script="bash('printf 42 > answer'); return bash('cat answer')"),
             tool("workspace", op="bash", command="rg '42' answer")], ["Checked"])

@@ -170,7 +170,13 @@ final class HelixPersonalTab: ObservableObject {
               let lease = message["lease"] as? String, UUID(uuidString: lease) != nil else { throw HelixTabWire.Failure.frame }
         let origin = try HelixBrowserSafety.requireOrigin(message)
         if let link {
-            guard message["kind"] as? String == "result", link.tab == tab, link.lease == lease, link.origin == origin,
+            guard link.tab == tab, link.lease == lease else { throw HelixTabWire.Failure.frame }
+            if message["kind"] as? String == "navigated" {
+                self.link = Link(tab: tab, lease: lease, origin: origin)
+                site = origin
+                return
+            }
+            guard message["kind"] as? String == "result", link.origin == origin,
                   let pending, message["id"] as? String == pending.id,
                   let result = message["result"] as? [String: Any], result["ok"] is Bool else { throw HelixTabWire.Failure.frame }
             self.pending = nil
@@ -195,8 +201,7 @@ final class HelixPersonalTab: ObservableObject {
     }
 
     func run(_ action: String, request: [String: Any]) async throws -> [String: Any] {
-        let origin = try HelixBrowserSafety.requireOrigin(request)
-        guard let channel, let link, link.origin == origin else {
+        guard let channel, let link else {
             throw HelixBrowserError("Click the Helix extension on the intended tab first.")
         }
         if action == "status" { return ["ok": true, "tab": link.handle, "origin": link.origin] }

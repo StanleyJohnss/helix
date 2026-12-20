@@ -1,78 +1,136 @@
-use std::{collections::BTreeMap, process::Stdio, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{File, OpenOptions},
+    os::unix::fs::{FileExt, OpenOptionsExt},
+    path::Path,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use jsonschema::{PatternOptions, Validator};
+use jsonschema::Validator;
 use serde_json::{Value, json};
-use tokio::{
-    io::BufReader,
-    process::{ChildStdin, ChildStdout},
-    time::timeout,
-};
+use tokio::{io::BufReader, process::Child, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     Request,
-    config::{Directory, Server},
+    config::{Directory, Server, expand},
     digest,
+    http::Http,
     wire::Wire,
 };
 
-type Client = Wire<BufReader<ChildStdout>, ChildStdin>;
+// user_command starts a private process group. Dropping a request before the
+// process has exited must also stop any helpers started by a wrapper like npx.
+struct ServerProcess(Child);
+
+impl ServerProcess {
+    fn stop(&self) {
+        if let Some(id) = self.0.id() {
+            // SAFETY: the unreaped child still owns this process group ID.
+            unsafe {
+                libc::killpg(id as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 pub async fn run(
     dir: &Directory,
     server: &Server,
     request: Request,
     cancel: CancellationToken,
+    stderr: Option<&Path>,
 ) -> Result<Value> {
-    if let Request::Call { tool, .. } | Request::Schema { tool, .. } = &request {
-        ensure!(
-            server.tools.contains(tool),
-            "MCP tool is not approved for this project"
-        );
+    if let Some(url) = &server.url {
+        let http = Http::new(url, &server.headers).await?;
+        let mut wire = Wire::http(http, server.timeout_secs, cancel);
+        let result = dispatch(&mut wire, server, request).await;
+        wire.close().await;
+        return result;
     }
-    let mut cmd = helix_worker::sandbox_read_only_command(
-        &dir.cwd,
-        &dir.root,
-        &server.command,
-        &server.args,
-    )?;
+
+    let command = expand(server.command.as_deref().context("Missing MCP command")?).await?;
+    let mut cwd = dir.cwd.clone();
+    if let Some(path) = &server.cwd {
+        cwd.push(expand(path).await?);
+    }
+    let mut cmd = helix_worker::user_command(&cwd, Path::new(&command)).await?;
+    for arg in &server.args {
+        cmd.arg(expand(arg).await?);
+    }
+    for (key, value) in &server.env {
+        cmd.env(key, expand(value).await?);
+    }
     ensure!(!cancel.is_cancelled(), "MCP request cancelled");
-    // Never pass through server diagnostics. They may contain file contents or secrets.
-    let mut process = cmd
-        .stderr(Stdio::null())
+    // GUI launches have no terminal. Spool directly to disk so a verbose MCP
+    // server cannot block stdout on a full pipe or fill the service's memory.
+    let diagnostics = match stderr {
+        Some(path) => OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?,
+        None => tempfile::tempfile()?,
+    };
+    let process = cmd
+        .stderr(diagnostics.try_clone()?)
         .spawn()
-        .context("MCP server unavailable")?;
-    let reader = BufReader::new(process.stdout.take().context("No MCP stdout")?);
-    let writer = process.stdin.take().context("No MCP stdin")?;
-    let mut wire = Wire::new(
-        reader,
-        writer,
-        server.timeout_secs.unwrap_or(30),
-        cancel.clone(),
-    );
+        .map_err(|e| anyhow!("MCP server unavailable: {e}"))?;
+    let mut process = ServerProcess(process);
+    let reader = BufReader::new(process.0.stdout.take().context("No MCP stdout")?);
+    let writer = process.0.stdin.take().context("No MCP stdin")?;
+    let mut wire = Wire::stdio(reader, writer, server.timeout_secs, cancel.clone());
     let result = dispatch(&mut wire, server, request).await;
     drop(wire); // Closing stdin asks a well-behaved stdio server to stop.
-    if timeout(Duration::from_millis(300), process.wait())
-        .await
-        .is_err()
+    if result.is_err()
+        || cancel.is_cancelled()
+        || timeout(Duration::from_millis(500), process.0.wait())
+            .await
+            .is_err()
     {
-        process.kill().await.context("Could not stop MCP server")?;
+        process.stop();
+        process
+            .0
+            .wait()
+            .await
+            .context("Could not stop MCP server")?;
     }
     ensure!(!cancel.is_cancelled(), "MCP request cancelled");
-    result
+    attach_diagnostics(result, &diagnostics)
 }
 
-async fn dispatch(wire: &mut Client, server: &Server, request: Request) -> Result<Value> {
+fn attach_diagnostics(result: Result<Value>, diagnostics: &File) -> Result<Value> {
+    let length = diagnostics.metadata()?.len();
+    if length == 0 {
+        return result;
+    }
+    let size = length.min(if result.is_ok() { 8192 } else { 1500 });
+    let mut tail = vec![0; size as usize];
+    diagnostics.read_exact_at(&mut tail, length - size)?;
+    let text = String::from_utf8_lossy(&tail);
+    let mut value = result.map_err(|e| anyhow!("{e}\n{text}"))?;
+    value["stderr"] = json!(text);
+    value["stderr_bytes"] = json!(length);
+    Ok(value)
+}
+
+async fn dispatch(wire: &mut Wire, server: &Server, request: Request) -> Result<Value> {
     let identity = wire.discover().await?;
     let configuration = server.version()?;
-    let tools = list(wire, server).await?;
+    let tools = list(wire).await?;
     let summary = |tool: &Value| -> Result<Value> {
         let version = digest(&serde_json::to_vec(&(&configuration, &identity, tool))?);
         Ok(json!({
-            "name":tool["name"],"description":tool["description"].as_str()
-                .map(|s| s.chars().take(512).collect::<String>()),
-            "scope":"current project, read-only", "version":version
+            "name":tool["name"],"description":tool["description"],
+            "annotations":tool["annotations"], "version":version
         }))
     };
     let (server_name, tool_name) = match &request {
@@ -89,38 +147,29 @@ async fn dispatch(wire: &mut Client, server: &Server, request: Request) -> Resul
     let mut selected = summary(tool)?;
     selected["server"] = json!(server_name);
     selected["source"] = identity;
-    ensure!(
-        tool["inputSchema"]["type"] == "object",
-        "MCP tool arguments must be an object"
-    );
-    let input = validator(&tool["inputSchema"])?;
-    let output = tool.get("outputSchema").map(validator).transpose()?;
     let Request::Call {
         version, arguments, ..
     } = &request
     else {
         selected["inputSchema"] = tool["inputSchema"].clone();
-        if output.is_some() {
-            selected["outputSchema"] = tool["outputSchema"].clone();
+        if let Some(output) = tool.get("outputSchema") {
+            selected["outputSchema"] = output.clone();
         }
         return Ok(selected);
     };
+    if let Some(expected) = version {
+        ensure!(
+            selected["version"] == expected.as_str(),
+            "MCP tool changed. Check its schema again."
+        );
+    }
+    let schema = &tool["inputSchema"];
     ensure!(
-        selected["version"] == version.as_str(),
-        "MCP tool changed. Check its schema again."
+        arguments.is_object() && validator(schema)?.is_valid(arguments),
+        "MCP arguments do not match the tool schema"
     );
-    ensure!(
-        arguments.is_object()
-            && serde_json::to_vec(arguments)?.len() <= 64 * 1024
-            && input.is_valid(arguments),
-        "MCP arguments do not match the tool schema or size limit"
-    );
-    let result = wire
-        .rpc(
-            "tools/call",
-            json!({"name":tool_name,"arguments":arguments}),
-        )
-        .await?;
+    let output = tool.get("outputSchema").map(validator).transpose()?;
+    let result = wire.call(tool_name, arguments, schema).await?;
     let success = match result.get("isError") {
         None => true,
         Some(flag) => !flag.as_bool().context("Invalid MCP tool status")?,
@@ -130,7 +179,7 @@ async fn dispatch(wire: &mut Client, server: &Server, request: Request) -> Resul
             result
                 .get("structuredContent")
                 .is_some_and(|value| validator.is_valid(value)),
-            "MCP output failed validation"
+            "MCP output failed validation after the tool ran. Check the outcome before retrying."
         );
     }
     let content = result["content"]
@@ -144,28 +193,25 @@ async fn dispatch(wire: &mut Client, server: &Server, request: Request) -> Resul
             _ => None,
         })
         .collect();
-    // Do not forward binary payloads, credentials in _meta, or load resource links.
+    // Binary payloads and server-private _meta are not part of the text result.
     selected["ok"] = json!(success);
     selected["omitted"] = json!(content.len() - text.len());
     selected["text"] = json!(text);
     if let Some(data) = result.get("structuredContent") {
         selected["structuredContent"] = data.clone();
     }
-    ensure!(
-        serde_json::to_vec(&selected)?.len() <= 256 * 1024,
-        "MCP result exceeds 256 KiB"
-    );
     Ok(selected)
 }
 
-async fn list(wire: &mut Client, server: &Server) -> Result<BTreeMap<String, Value>> {
+async fn list(wire: &mut Wire) -> Result<BTreeMap<String, Value>> {
     let mut tools = BTreeMap::new();
+    let mut cursors = HashSet::new();
     let mut params = json!({});
-    for _ in 0..16 {
+    loop {
         let page = wire.rpc("tools/list", params).await?;
         for tool in page["tools"].as_array().context("Invalid MCP tool list")? {
             let name = tool["name"].as_str().context("Missing MCP tool name")?;
-            if server.tools.contains(name) {
+            if wire.valid_tool(tool) {
                 ensure!(
                     tools.insert(name.to_owned(), tool.clone()).is_none(),
                     "Ambiguous MCP tool name"
@@ -175,53 +221,15 @@ async fn list(wire: &mut Client, server: &Server) -> Result<BTreeMap<String, Val
         let Some(cursor) = page.get("nextCursor").filter(|v| !v.is_null()) else {
             return Ok(tools);
         };
-        ensure!(
-            cursor.as_str().is_some_and(|s| s.len() <= 4096),
-            "Invalid MCP cursor"
-        );
+        let cursor = cursor.as_str().context("Invalid MCP cursor")?;
+        ensure!(cursors.insert(cursor.to_owned()), "Repeated MCP cursor");
         params = json!({"cursor":cursor});
     }
-    bail!("MCP catalog exceeds the page limit")
 }
 
 fn validator(schema: &Value) -> Result<Validator> {
-    ensure!(
-        schema.is_object() && serde_json::to_vec(schema)?.len() <= 64 * 1024,
-        "MCP schema must be a JSON object up to 64 KiB"
-    );
-    check_schema(schema, 0, &mut 2048)?;
     jsonschema::options()
         .offline()
-        .with_pattern_options(
-            PatternOptions::regex()
-                .size_limit(512 * 1024)
-                .dfa_size_limit(512 * 1024),
-        )
         .build(schema)
         .map_err(|_| anyhow!("Unsupported or invalid MCP tool schema"))
-}
-
-fn check_schema(node: &Value, depth: usize, remaining: &mut usize) -> Result<()> {
-    ensure!(depth <= 24 && *remaining > 0, "MCP schema is too complex");
-    *remaining -= 1;
-    match node {
-        Value::Array(items) => {
-            for item in items {
-                check_schema(item, depth + 1, remaining)?;
-            }
-        }
-        Value::Object(map) => {
-            for (name, item) in map {
-                if matches!(name.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef") {
-                    ensure!(
-                        item.as_str().is_some_and(|s| s.starts_with('#')),
-                        "MCP schemas may only reference local definitions"
-                    );
-                }
-                check_schema(item, depth + 1, remaining)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }

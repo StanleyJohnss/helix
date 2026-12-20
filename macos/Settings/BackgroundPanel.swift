@@ -27,30 +27,20 @@ struct BackgroundPanel: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: onStop == nil ? 14 : 22) {
             if let warning { SettingsWarning(message: warning) }
-            if busy { ProgressView("Updating…").controlSize(.small) }
             if let onStop {
-                sessionStatus(onStop)
-                Divider()
-            }
-            serviceRow(.agent, status: agentStatus)
-            if onStop == nil {
-                Text("Resume schedules when you log in to your Mac.").font(.callout).foregroundStyle(.secondary)
-            }
-            Divider()
-            serviceRow(.wake, status: wakeStatus)
-            if wakeStatus != .enabled {
-                Label("Run when Mac is available", systemImage: "clock").foregroundStyle(.secondary)
-            }
-            if agentStatus == .approval || wakeStatus == .approval {
-                Button("Open Login Items…") { HelixServices.openSettings() }
-            }
-            if onStop != nil {
-                DisclosureGroup("About background tasks") { guidance }
+                SettingsGroup("Helix service") { sessionStatus(onStop) }
+                SettingsGroup("Scheduled tasks") { services }
             } else {
-                guidance
+                services
             }
+            if agentStatus == .incomplete || wakeStatus == .incomplete {
+                SettingsWarning(message: "A helper is missing. Reinstall the complete Helix app.")
+            }
+            #if !HELIX_UI_TESTING
+            Button("Open Login Items…") { HelixServices.openSettings() }
+            #endif
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .disabled(busy)
@@ -78,61 +68,66 @@ struct BackgroundPanel: View {
         }
     }
 
-    private var guidance: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if onStop != nil {
-                Text("Tasks continue after you quit the interface until you log out of macOS. Start at login resumes scheduling without opening Helix.")
-            }
-            if wakeStatus == .developerID {
-                Text("Scheduled wake requires a notarized copy of Helix signed with Developer ID.")
-            } else {
-                Text("The wake helper needs administrator approval. Choose which tasks can wake your Mac in Scheduled Tasks. The screen stays locked.")
-            }
-            if agentStatus == .incomplete || wakeStatus == .incomplete {
-                SettingsWarning(message: "A helper is missing. Reinstall the complete Helix app.")
-            }
-            if agentStatus != .approval && wakeStatus != .approval {
-                #if !HELIX_UI_TESTING
-                Button("Open Login Items…") { HelixServices.openSettings() }
-                #endif
-            }
-        }
-        .font(.callout)
-        .foregroundStyle(.secondary)
-        .padding(.top, 4)
+    @ViewBuilder private var services: some View {
+        serviceRow(.agent, status: agentStatus)
+        Divider()
+        serviceRow(.wake, status: wakeStatus)
+        if busy { ProgressView("Updating…").controlSize(.small) }
     }
 
     @ViewBuilder private func sessionStatus(_ stop: @escaping () -> Void) -> some View {
         if let running {
-            HStack {
-                Label {
-                    Text(running ? "Running in this session" : "No connection")
-                } icon: {
-                    Image(systemName: running ? "checkmark.circle.fill" : "bolt.slash")
-                        .foregroundStyle(running ? Color.green : .secondary)
+            HStack(spacing: 10) {
+                Image(systemName: running ? "checkmark.circle.fill" : "bolt.slash")
+                    .foregroundStyle(running ? Color.green : .secondary)
+                    .accessibilityHidden(true)
+                SettingsRow(running ? "Running in this session" : "No connection") {
+                    Button("Stop Helix Service…", role: .destructive, action: stop)
                 }
-                Spacer()
-                Button("Stop Helix Service…", role: .destructive, action: stop)
             }
-            if !running { Button("Check again") { check += 1 } }
+            if running {
+                Text("You can quit the interface. Tasks keep running until you log out of macOS.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Button("Check again") { check += 1 }
+            }
         } else {
-            Text("Checking the current session…").foregroundStyle(.secondary)
+            ProgressView("Checking the current session…").controlSize(.small)
         }
     }
 
     private func serviceRow(_ service: Service, status: HelixServices.Registration) -> some View {
-        HStack {
-            Text(service.title).fontWeight(.medium)
-            Spacer()
-            Text(status.rawValue).foregroundStyle(.secondary)
-            if status.registered {
-                Button("Turn off…") { disabling = service }
-                    .accessibilityLabel("Turn off \(service.title)")
-            } else if status.canEnable {
-                Button(service == .wake ? "Turn on…" : "Turn on") { set(service, enabled: true) }
-                    .accessibilityLabel("Turn on \(service.title)")
-                    .help(service == .wake ? "Requires administrator approval." : "Start Helix when you log in to this Mac.")
+        SettingsRow(service.title, detail: detail(for: service, status: status)) {
+            HStack(spacing: 10) {
+                Text(status.rawValue).font(.callout).foregroundStyle(.secondary)
+                if status.registered {
+                    Button("Turn off…") { disabling = service }
+                        .accessibilityLabel("Turn off \(service.title)")
+                } else if status.canEnable {
+                    Button(service == .wake ? "Turn on…" : "Turn on") { set(service, enabled: true) }
+                        .accessibilityLabel("Turn on \(service.title)")
+                        .help(service == .wake ? "Requires administrator approval." : "Start Helix when you log in to this Mac.")
+                }
             }
+        }
+    }
+
+    private func detail(for service: Service, status: HelixServices.Registration) -> String {
+        switch (service, status) {
+        case (.agent, .approval):
+            "Allow Helix to run in the background in Login Items."
+        case (.agent, .unavailable), (.agent, .unconfirmed):
+            "Open Helix after each login until macOS confirms automatic startup."
+        case (.agent, _):
+            "Resume schedules at login without opening Helix."
+        case (.wake, .developerID):
+            "Tasks run when your Mac is available. Scheduled wake requires a notarized build signed with Developer ID."
+        case (.wake, .approval):
+            "An administrator needs to approve the wake helper in Login Items."
+        case (.wake, .enabled):
+            "Choose which tasks can wake your Mac in Scheduled Tasks. The screen stays locked."
+        case (.wake, _):
+            "Tasks run when your Mac is available. Waking it for a schedule requires administrator approval."
         }
     }
 

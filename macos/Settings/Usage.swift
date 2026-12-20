@@ -24,8 +24,9 @@ struct HelixUsageControl: View {
         @ViewBuilder _ content: @escaping ([UsageSource.Window], Date) -> Content
     ) -> some View {
         if let report {
-            TimelineView(.explicit(report.ticks)) { tick in
-                content(report.current(at: .now), tick.date)
+            TimelineView(.explicit(report.ticks)) { _ in
+                let now = Date.now
+                content(report.current(at: now), now)
             }
         } else {
             content([], .now)
@@ -35,7 +36,7 @@ struct HelixUsageControl: View {
     private func hint(_ windows: [UsageSource.Window], now: Date) -> String {
         var lines = paused ? ["Helix requests are paused."] : []
         for window in windows {
-            var label = window.period.label + " · " + window.percent + " left"
+            var label = window.label + " · " + window.percent + " left"
             if let time = window.countdown(at: now) { label += " · Resets in " + time }
             lines.append(label)
         }
@@ -45,12 +46,22 @@ struct HelixUsageControl: View {
 
     var body: some View {
         live { windows, now in
-            let label = hint(windows, now: now)
+            let external = account != nil && windows.isEmpty && (report?.previous(at: now).isEmpty ?? true)
+            let label = external ? "Open ChatGPT usage and limits in your browser" : hint(windows, now: now)
             let lowest = windows.min { $0.remaining < $1.remaining }
-            Button { presented.toggle() } label: {
+            Button {
+                #if !HELIX_UI_TESTING
+                if external {
+                    HelixFormat.manageUsage()
+                    return
+                }
+                #endif
+                presented.toggle()
+            } label: {
                 ViewThatFits(in: .horizontal) {
-                    indicator(lowest, now: now, compact: false)
-                    indicator(lowest, now: now, compact: true)
+                    indicator(lowest, now: now, compact: false, external: external)
+                    indicator(lowest, now: now, compact: true, external: external)
+                    indicator(lowest, now: now, compact: true, external: external, iconOnly: true)
                 }
                 .frame(height: 25)
                 .background(Color.primary.opacity(hovering || presented ? 0.105 : 0.042), in: Capsule())
@@ -66,22 +77,26 @@ struct HelixUsageControl: View {
         .onChange(of: account) { presented = false }
     }
 
-    private func indicator(_ limit: UsageSource.Window?, now: Date, compact: Bool) -> some View {
+    private func indicator(_ limit: UsageSource.Window?, now: Date, compact: Bool, external: Bool, iconOnly: Bool = false) -> some View {
         let warning = paused || (limit?.remaining ?? 100) < 10
         let secondary = scheme == .dark ? Color(red: 0.65, green: 0.71, blue: 0.77) : Color.secondary
         let tint = warning ? Color.orange : secondary
         return HStack(spacing: 6) {
             ZStack {
-                Circle().stroke(tint.opacity(limit == nil ? 0.56 : 0.26), lineWidth: 1.8)
+                if external {
+                    Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .medium))
+                } else {
+                    Circle().stroke(tint.opacity(limit == nil ? 0.56 : 0.26), lineWidth: 1.8)
+                }
                 if let limit, limit.remaining > 0 {
                     Circle().trim(from: 0, to: limit.remaining / 100)
                         .stroke(tint, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 }
-                if paused || limit?.remaining == 0 { Circle().fill(.orange).frame(width: 4, height: 4) }
+                if !external && (paused || limit?.remaining == 0) { Circle().fill(.orange).frame(width: 4, height: 4) }
             }
             .frame(width: 10, height: 10)
-            if let limit {
+            if let limit, !iconOnly {
                 Text(limit.percent).fontWeight(.medium)
                 if !compact, let remaining = limit.countdown(at: now) {
                     HStack(spacing: 4) {
@@ -90,8 +105,8 @@ struct HelixUsageControl: View {
                     }
                     .foregroundStyle(secondary)
                 }
-            } else if account != nil {
-                Text(paused ? "Paused" : "Limits").foregroundStyle(tint)
+            } else if account != nil && !iconOnly {
+                Text(paused ? "Paused" : external ? "Usage" : "Limits").foregroundStyle(tint)
             }
         }
         .font(.system(size: 12, design: .monospaced))
@@ -121,10 +136,19 @@ struct HelixUsageControl: View {
                 } else if account == nil {
                     Text("Connect ChatGPT in Settings to see plan limits.")
                         .foregroundStyle(.secondary)
-                } else if !paused {
-                    Text("ChatGPT hasn’t reported a recent balance. Limits appear here when a response includes them.")
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let report {
+                    let previous = report.previous(at: now)
+                    if !previous.isEmpty {
+                        Text("Last reported").font(.subheadline.weight(.medium))
+                        ForEach(previous) { limit in
+                            VStack(alignment: .leading, spacing: 4) {
+                                LabeledContent(limit.label, value: limit.percent + " left")
+                                Text((limit.observedAt ?? report.observedAt).formatted(date: .abbreviated, time: .shortened))
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 }
                 #if HELIX_UI_TESTING
                 Label("Isolated test usage", systemImage: "testtube.2").foregroundStyle(.secondary).font(.caption)
@@ -133,7 +157,7 @@ struct HelixUsageControl: View {
                     Divider()
                     Button {
                         presented = false
-                        NSWorkspace.shared.open(URL(string: "https://chatgpt.com/settings/usage")!)
+                        HelixFormat.manageUsage()
                     } label: {
                         Label("Manage usage", systemImage: "arrow.up.right.square")
                     }
@@ -155,7 +179,7 @@ private struct UsageBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(limit.period.label)
+                Text(limit.label)
                 Spacer()
                 Text("\(limit.percent) left").fontWeight(.medium).monospacedDigit()
             }

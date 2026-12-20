@@ -26,7 +26,7 @@ fn relative(name: &str) -> Result<&Path> {
 fn regular(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -108,8 +108,6 @@ pub fn image(name: &str) -> Result<()> {
 }
 
 pub fn patch(source: &str) -> Result<String> {
-    const MAX: u64 = 8 * 1024 * 1024;
-    ensure!(source.len() <= 1024 * 1024, "Patch exceeds 1 MiB");
     let patch = Patch::from_str(source)?;
     let old = patch.original().context("Missing --- header")?;
     let new = patch.modified().context("Missing +++ header")?;
@@ -124,19 +122,17 @@ pub fn patch(source: &str) -> Result<String> {
         );
         target
     };
-    let path = relative(name)?;
-    let file = regular(path)?;
+    // Resolve a symlink before atomic replacement so the original link
+    // remains intact. Other hard links keep their previous contents.
+    let requested = relative(name)?;
+    let path = requested.canonicalize()?;
+    helix_worker::check_install_path(&path)?;
+    let file = regular(&path)?;
     let before = file.metadata()?;
-    ensure!(
-        before.len() <= MAX && before.nlink() == 1 && !before.permissions().readonly(),
-        "Expected one writable file up to 8 MiB without additional hard links"
-    );
+    ensure!(!before.permissions().readonly(), "Expected a writable file");
     let mut text = String::new();
-    (&file).take(MAX + 1).read_to_string(&mut text)?;
-    ensure!(
-        text.len() <= MAX as usize && !text.contains('\0'),
-        "Expected a UTF-8 text file"
-    );
+    (&file).read_to_string(&mut text)?;
+    ensure!(!text.contains('\0'), "Expected a UTF-8 text file");
 
     // Require each hunk's exact old location and text. A nearby duplicate
     // must never redirect an edit after the user changed the original.
@@ -175,7 +171,8 @@ pub fn patch(source: &str) -> Result<String> {
         .set_permissions(fs::Permissions::from_mode(before.mode() & 0o777))?;
     next.as_file().sync_all()?;
     ensure!(
-        version(&regular(path)?.metadata()?) == version(&before),
+        requested.canonicalize()? == path
+            && version(&regular(&path)?.metadata()?) == version(&before),
         "File changed during patch"
     );
     next.persist(path)?;

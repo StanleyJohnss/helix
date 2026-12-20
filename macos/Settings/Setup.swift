@@ -91,7 +91,7 @@ struct HelixSetupView: View {
     private enum Option { case mac, chrome, background, gmail }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 14) {
                 HelixMark(size: 48)
                 VStack(alignment: .leading, spacing: 4) {
@@ -105,7 +105,7 @@ struct HelixSetupView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         if let error = plan.error { SettingsWarning(message: error).padding(.bottom, 10) }
-                        Text("Optional access").font(.headline).padding(.bottom, 8)
+                        Text("Optional setup").font(.headline).padding(.bottom, 8)
                         VStack(spacing: 0) {
                             row(.mac, "Mac control", "cursorarrow", access.accessSummary) {
                                 HelixMacControlsPanel(access: access, restart: { close(.restart) })
@@ -115,7 +115,7 @@ struct HelixSetupView: View {
                                 HelixChromePanel(personal: personal)
                             }
                             Divider()
-                            row(.background, "Background tasks", "clock.arrow.circlepath", backgroundSummary) {
+                            row(.background, "Startup and wake", "clock.arrow.circlepath", backgroundSummary) {
                                 BackgroundPanel(transport: transport, onChange: refreshPermissions, onStop: nil)
                             }
                             Divider()
@@ -134,9 +134,11 @@ struct HelixSetupView: View {
                     reader.scrollTo(expanded, anchor: .top)
                 }
             }
-            HStack {
-                if firstRun { Text("You can change these in Settings.").font(.callout).foregroundStyle(.secondary) }
-                Spacer()
+            HStack(spacing: 16) {
+                Text("Commands run as you, with access to your files and network.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button(firstRun && plan.status?.connected != true ? "Skip for now" : "Done") { close(.close) }
                     .keyboardShortcut(.cancelAction)
             }
@@ -189,10 +191,11 @@ struct HelixSetupView: View {
 
     private var backgroundSummary: String {
         if login == .approval || wake == .approval { return "Needs approval" }
-        if login == .enabled && wake == .enabled { return "Login and wake" }
+        if login == .enabled && wake == .enabled { return "Both on" }
         if login == .enabled { return "Starts at login" }
         if wake == .enabled { return "Wake enabled" }
-        return "This session"
+        if login != .off { return login.rawValue }
+        return wake == .developerID ? "Off" : wake.rawValue
     }
 
     private func refreshPermissions() {

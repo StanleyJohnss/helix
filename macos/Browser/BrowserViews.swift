@@ -216,11 +216,7 @@ private struct BrowserPageState: View {
     @ObservedObject var tab: HelixWebTab
     let focus: () -> Void
     var body: some View {
-        if let site = tab.blockedOrigin, tab.address.isEmpty {
-            ContentUnavailableView("Navigation stopped", systemImage: "hand.raised",
-                                   description: Text("This page tried to open " + site + "."))
-                .background(Color.helixSidebar)
-        } else if let message = tab.failure {
+        if let message = tab.failure {
             ContentUnavailableView("Page unavailable", systemImage: "network.slash", description: Text(message))
                 .background(Color.helixSidebar)
         } else if tab.address.isEmpty && !tab.loading {
@@ -236,74 +232,6 @@ private struct BrowserPageState: View {
             .padding(.horizontal, 16)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.helixSidebar)
-        }
-    }
-}
-
-@MainActor
-struct BrowserAccessView: View {
-    @ObservedObject private var broker = HelixBrowserBroker.shared
-    @ObservedObject private var personal = HelixBrowserBroker.shared.personal
-    @StateObject private var access = HelixMacAccess.forSettings
-    @State private var confirmClear = false
-    @State private var showMac = false
-    private static var revealAfterRestart = CommandLine.arguments.contains("--reopen-mac-controls")
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Label("Helix Browser", systemImage: "globe")
-                Spacer()
-                if broker.paused {
-                    Button("Resume Control") { broker.resume() }
-                } else if broker.owner != nil {
-                    Button("Take Control") { broker.handoff() }
-                }
-                Button("Open Browser") { broker.showBrowser() }
-                Menu {
-                    Button("Clear Browser Data…", role: .destructive) { confirmClear = true }
-                        .disabled(broker.clearing)
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .accessibilityLabel("Browser data")
-                .confirmationDialog("Clear Helix Browser data?", isPresented: $confirmClear) {
-                    Button("Clear Data", role: .destructive) { Task { await broker.clearProfile() } }
-                } message: {
-                    Text("This closes all Helix tabs and removes their website data, including sign-ins. Your Chrome profile stays separate.")
-                }
-            }
-            Divider()
-            DisclosureGroup(isExpanded: $showMac) {
-                HelixMacControlsPanel(access: access).padding(.top, 12)
-            } label: {
-                HStack {
-                    Label("Mac control", systemImage: "cursorarrow")
-                    Spacer()
-                    Text(access.accessSummary).foregroundStyle(.secondary)
-                }
-            }
-            Divider()
-            DisclosureGroup {
-                HelixChromePanel(personal: personal).padding(.top, 12)
-            } label: {
-                HStack {
-                    Label("Chrome tabs", systemImage: "rectangle.on.rectangle")
-                    Spacer()
-                    Text(personal.shareSummary).foregroundStyle(.secondary)
-                }
-            }
-        }
-        .onAppear {
-            if Self.revealAfterRestart {
-                Self.revealAfterRestart = false
-                showMac = true
-            }
-            access.refresh()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            access.refresh()
         }
     }
 }
@@ -329,8 +257,10 @@ struct HelixChromePanel: View {
                     .foregroundStyle(.secondary)
             }
             if personal.registered {
-                Text("In chrome://extensions, enable Developer mode. Choose Load unpacked and select the HelixTab folder.")
+                Text("In chrome://extensions, enable Developer mode. Choose Load unpacked and select the HelixTab folder. Reload the extension after updating Helix.")
                     .textSelection(.enabled)
+                Text("Chrome asks for website access so the shared tab can follow links across sites. Helix uses only the tab you share.")
+                    .font(.callout).foregroundStyle(.secondary)
                 ViewThatFits(in: .horizontal) {
                     HStack { chromeActions }
                     VStack(alignment: .leading) { chromeActions }

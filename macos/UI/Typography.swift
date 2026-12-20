@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Chat text size is independent of the layout of sidebars and controls.
 struct HelixTypography: Equatable {
-    static let normal = 15
+    static let normal = 14
     static let sizes = 13...22
     var size = CGFloat(normal)
     var system = false
@@ -18,26 +18,32 @@ struct HelixTypography: Equatable {
         }
     }
 
-    static let available = NSFont(name: "InterVariable", size: 15) != nil
+    static let available = NSFont(name: "InterVariable", size: CGFloat(normal)) != nil
     private var inter: Bool { !system && Self.available }
-    private var lighter: Bool { inter && soften && size >= 15 }
 
-    var editor: NSFont {
-        guard inter, let regular = NSFont(name: "InterVariable", size: size) else {
-            return NSFont.systemFont(ofSize: size)
+    /// Use the same optical size for prose, emphasis and the native editor.
+    /// Weight softening only applies in standard-contrast Retina dark mode.
+    private func readingFont(_ points: CGFloat, strong: Bool = false, italic: Bool = false) -> NSFont {
+        let name = italic ? "InterVariableItalic" : "InterVariable"
+        guard inter, let base = NSFont(name: name, size: points) else {
+            let font = NSFont.systemFont(ofSize: points, weight: strong ? .semibold : .regular)
+            return italic ? NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) : font
         }
-        guard lighter else { return regular }
-        // The OpenType 'wght' axis is expressed as a four-byte tag.
-        let descriptor = regular.fontDescriptor.addingAttributes([
-            .variation: [NSNumber(value: 0x77676874): NSNumber(value: 365)]
+        let weight = strong ? (soften ? 555 : 600) : (soften ? 320 : 400)
+        let descriptor = base.fontDescriptor.addingAttributes([
+            .variation: [
+                NSNumber(value: 0x77676874): NSNumber(value: weight), // wght
+                NSNumber(value: 0x6F70737A): NSNumber(value: 25)      // opsz
+            ]
         ])
-        return NSFont(descriptor: descriptor, size: size) ?? regular
+        return NSFont(descriptor: descriptor, size: points) ?? base
     }
 
-    var body: Font { lighter ? Font(editor) : regular(size) }
-    var leading: CGFloat { (size * 0.3).rounded(.toNearestOrAwayFromZero) }
-    var tableSize: CGFloat { max(13, size - 1) }
-    var monoSize: CGFloat { max(12, size - 1.5) }
+    var editor: NSFont { readingFont(size) }
+    var body: Font { Font(editor) }
+    var leading: CGFloat { (size * 0.4).rounded() }
+    var tableSize: CGFloat { max(13, size - 0.5) }
+    var monoSize: CGFloat { max(12, size - 1) }
 
     func regular(_ points: CGFloat) -> Font {
         inter ? .custom("InterVariable", fixedSize: points) : .system(size: points)
@@ -48,30 +54,30 @@ struct HelixTypography: Equatable {
     }
 
     func heading(_ points: CGFloat) -> Font {
-        inter ? .custom("InterVariable-SemiBold", fixedSize: points) : .system(size: points, weight: .semibold)
+        Font(readingFont(points, strong: true))
     }
 
     func tableFont(header: Bool) -> NSFont {
-        if inter, let font = NSFont(name: header ? "InterVariable-Medium" : "InterVariable", size: tableSize) {
-            return font
-        }
-        return NSFont.systemFont(ofSize: tableSize, weight: header ? .medium : .regular)
+        readingFont(tableSize, strong: header)
     }
 
     /// SwiftUI cannot derive bold and italic descriptors reliably from an
     /// arbitrary variable weight. Preserve links, inline code and citation runs.
     func styled(_ content: AttributedString, at points: CGFloat) -> AttributedString {
-        guard inter else { return content }
         var result = content
         for run in content.runs {
-            guard var intent = run.inlinePresentationIntent, !intent.contains(.code) else { continue }
+            guard var intent = run.inlinePresentationIntent else { continue }
             let strong = intent.contains(.stronglyEmphasized)
             let italic = intent.contains(.emphasized)
-            guard strong || italic else { continue }
-            let face = (italic ? "InterVariableItalic" : "InterVariable") + (strong ? "-SemiBold" : "")
-            intent.remove([.stronglyEmphasized, .emphasized])
+            if intent.contains(.code) {
+                result[run.range].font = .system(size: max(12, points * 0.9), weight: strong ? .semibold : .regular,
+                                                 design: .monospaced)
+                result[run.range].backgroundColor = .helixLine
+            } else if inter && (strong || italic) {
+                result[run.range].font = Font(readingFont(points, strong: strong, italic: italic))
+            } else { continue }
+            intent.remove([.code, .stronglyEmphasized, .emphasized])
             result[run.range].inlinePresentationIntent = intent
-            result[run.range].font = .custom(face, fixedSize: points)
         }
         return result
     }

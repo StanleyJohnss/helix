@@ -23,13 +23,13 @@ pub fn stage(db: &Connection, run: &Value) -> Result<Option<String>> {
         "waiting" =>
             "SELECT CASE
                 WHEN wait_for='interface' THEN 'wait_interface'
+                WHEN wait_for='timer' THEN 'wait_timer'
                 WHEN wait_for='child' OR wait_for LIKE 'child:%' THEN 'wait_agent'
                 WHEN wait_for='job' OR wait_for LIKE 'job:%' THEN
-                    CASE WHEN EXISTS(SELECT 1 FROM jobs j WHERE j.run=?1 AND j.revision=?2
-                        AND j.status IN ('queued','running') AND (wait_for='job' OR wait_for='job:'||j.id)
-                        AND json_extract(j.args,'$.op')='wait_file') THEN 'wait_file' ELSE 'wait_job' END
-                WHEN EXISTS(SELECT 1 FROM questions q WHERE q.run=?1 AND q.revision=?2
-                            AND q.approval IS NOT NULL AND q.status='open') THEN 'wait_approval'
+                    (SELECT CASE
+                        WHEN max(json_extract(j.args,'$.op')='wait_file') THEN 'wait_file' ELSE 'wait_job' END
+                     FROM jobs j WHERE j.run=?1 AND j.revision=?2 AND j.status IN ('queued','running')
+                        AND (wait_for='job' OR wait_for='job:'||j.id))
                 WHEN EXISTS(SELECT 1 FROM questions q WHERE q.run=?1 AND q.revision=?2
                             AND q.status='open') THEN 'wait_answer'
                 WHEN wake_at IS NOT NULL THEN 'wait_timer'
@@ -130,8 +130,7 @@ pub fn transcript(db: &Connection, args: &Value) -> Result<Value> {
 }
 
 pub fn commands(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
-    // Only read the command already redacted for display. Raw arguments can
-    // contain input, environment settings and other material outside the UI.
+    // Only the visible command belongs in the activity list.
     let mut items = rows(
         db,
         "WITH picked AS (
@@ -143,12 +142,13 @@ pub fn commands(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
         )
         SELECT json_object(
             'id',j.id,'run',j.run,'status',j.status,'started',j.started,
+            'op',coalesce(json_extract(j.args,'$.op'),json_extract(j.result,'$.op'),json_extract(e.data,'$.op')),
             'interactive',json(iif(j.status='running' AND json_extract(j.args,'$.interactive')=1,'true','false')),
             'controllable',json(iif(j.status='running' AND json_extract(j.args,'$.op') IN ('bash','code'),'true','false')),
             'event',json_object('id',e.id,'run',j.run,'at',j.started,'kind','job',
                 'text',coalesce(e.text,'Background command'),
                 'data',json_object('job',j.id,'operation_id',j.id,'tool','workspace',
-                    'op',json_extract(e.data,'$.op'),
+                    'op',coalesce(json_extract(e.data,'$.op'),json_extract(j.args,'$.op'),json_extract(j.result,'$.op')),
                     'command',json_extract(e.data,'$.command'),
                     'command_source',json_extract(e.data,'$.command_source'),
                     'output',substr(coalesce(json_extract(j.result,'$.preview'),json_extract(j.result,'$.output')),1,1024),

@@ -50,7 +50,7 @@ struct HelixAgentHistory {
     @State private var latestPage = 0
 
     private var selected: Bool {
-        guard session.current, session.threadID == item.thread, case let .activity(current) = session.shownPanel
+        guard session.current, session.threadID == item.thread, session.activityPresented, case let .activity(current) = session.activityPanel
         else { return false }
         return current.kind == .subagent && current.run == item.run && current.thread == item.thread
     }
@@ -201,17 +201,8 @@ private extension Dictionary where Key == String, Value == Any {
                             last: true) { expanded.toggle() }
         } else if ["tool", "result", "job"].contains(kind) {
             let operation = HelixOperation(event, runStatus: item.status)
-            let state = operation?.status ?? data.string("status")
-            VStack(alignment: .leading, spacing: 8) {
-                HelixLogButton(icon: operation?.icon ?? HelixFormat.icon(event),
-                               title: operation?.label ?? text, open: expanded, failed: state == "failed") {
-                    expanded.toggle()
-                }
-                if expanded {
-                    HelixStep(session: session, event: event, compact: true, readOnly: true)
-                    if !state.isEmpty { Text(state.capitalized).font(.callout).foregroundStyle(.secondary) }
-                }
-            }
+            HelixToolRow(session: session, event: event, title: operation?.label ?? text,
+                         expanded: expanded, readOnly: true) { expanded.toggle() }
         } else {
             Label(text, systemImage: HelixFormat.icon(event))
                 .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)

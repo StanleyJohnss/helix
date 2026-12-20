@@ -1,7 +1,6 @@
-//! Launch isolated macOS tools. Credentials, run authorization and job persistence
-//! belong to the service. No command parser or content heuristic grants access.
-mod sandbox;
-pub use sandbox::{check_install_path, project_root, sandbox_command, sandbox_read_only_command};
+//! Local macOS jobs. The service owns credentials, history and cancellation.
+mod launch;
+pub use launch::{check_install_path, project_root, user_command, user_env};
 
 mod capture;
 mod process;
@@ -39,7 +38,6 @@ pub struct Worker {
     private: Option<PathBuf>,
     notes: Option<PathBuf>,
     scratch: Option<Arc<Scratch>>,
-    read_only: bool,
 }
 
 impl Worker {
@@ -77,13 +75,6 @@ impl Worker {
         })
     }
 
-    pub fn read_only(&self) -> Self {
-        Self {
-            read_only: true,
-            ..self.clone()
-        }
-    }
-
     /// Keep a shared lease until every clone assigned to this job is dropped.
     /// Monthly cleanup requires a separate, exclusive descriptor lock.
     pub fn with_scratch(&self, scratch: Scratch) -> Result<Self> {
@@ -115,7 +106,7 @@ impl Worker {
     ) -> Result<Value> {
         ensure!(!job_id.is_empty(), "Missing job ID");
         ensure!(!cancel.is_cancelled(), "Job cancelled before launch");
-        let root = sandbox::workspace(cwd, self.private.as_deref())?;
+        let root = launch::workspace(cwd, self.private.as_deref())?;
         if let Some(scratch) = &self.scratch {
             scratch.verify(
                 self.private
@@ -163,35 +154,34 @@ impl Worker {
             "image" | "wait_file" => text(&args, "path")?.as_bytes().to_vec(),
             _ => bail!("Unknown worker operation"),
         };
-        ensure!(payload.len() <= 1024 * 1024, "Job input exceeds 1 MiB");
         let interactive = op == "bash" && args["interactive"] == true;
-        let seconds = match args.get("timeout_secs") {
-            Some(value) => value.as_u64().context("Expected a timeout in seconds")?,
-            None if op == "wait_file" => 3600,
-            None if op == "code" => 60,
-            None => 300,
-        };
-        ensure!(
-            (1..=86400).contains(&seconds),
-            "Timeout must be between 1 and 86400 seconds"
-        );
+        let seconds = args
+            .get("timeout_secs")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|seconds| *seconds > 0)
+                    .context("Expected a positive timeout in seconds")
+            })
+            .transpose()?;
         let helper = process::helper()?;
-        let access = if self.read_only || matches!(op, "wait_file" | "image") {
-            sandbox::Access::View
+        let mut cmd = if matches!(op, "bash" | "code") {
+            tokio::select! {
+                _ = cancel.cancelled() => bail!("Job cancelled before launch"),
+                command = user_command(&root, &helper) => command?,
+            }
         } else {
-            sandbox::Access::Work
+            launch::local_command(&root, &helper)
         };
-        let scratch = self
-            .scratch
-            .as_deref()
-            .filter(|_| matches!(op, "bash" | "code"));
-        let mut cmd = sandbox::command(
-            &root,
-            &helper,
-            access,
-            self.notes.as_deref(),
-            scratch.map(Scratch::path),
-        )?;
+        if let Some(notes) = &self.notes {
+            cmd.env("HELIX_CONTEXT_DIR", notes);
+        }
+        if matches!(op, "bash" | "code")
+            && let Some(scratch) = &self.scratch
+        {
+            cmd.env("HELIX_SCRATCH", scratch.path())
+                .env("TMPDIR", scratch.path());
+        }
         cmd.arg(op).arg(std::process::id().to_string());
         let file = tokio::fs::OpenOptions::new()
             .write(true)
@@ -204,25 +194,23 @@ impl Worker {
         let mut group = process::Group::spawn(&self.jobs, job_id, cmd, interactive, payload)?;
         let stdout = group.child.stdout.take().context("Missing stdout")?;
         let stderr = group.child.stderr.take().context("Missing stderr")?;
-        let limit = CancellationToken::new();
-        let capture = capture::collect(stdout, stderr, file, op == "image", limit.clone());
+        let capture = capture::collect(stdout, stderr, file, op == "image");
         tokio::pin!(capture);
-        let deadline = tokio::time::sleep(Duration::from_secs(seconds));
+        let deadline = async {
+            match seconds {
+                Some(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
+                None => std::future::pending().await,
+            }
+        };
         let exit = group.exited();
         tokio::pin!(exit, deadline);
-        let mut watchdog = tokio::time::interval(Duration::from_millis(500));
-        watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut collected = None;
         let reason = loop {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break Some("cancelled"),
                 _ = &mut deadline => break Some("timeout"),
-                _ = limit.cancelled() => break Some("output_limit"),
                 finished = &mut exit => { finished??; break None; }
-                _ = watchdog.tick() => {
-                    if let Some(reason) = group.over_budget() { break Some(reason); }
-                }
                 result = &mut capture, if collected.is_none() => collected = Some(result?),
             }
         };
@@ -259,7 +247,6 @@ impl Worker {
                 !data.is_empty() || eof,
                 "Provide stdin text or close the input"
             );
-            ensure!(data.len() <= 64 * 1024, "Input exceeds 64 KiB");
             let (complete, answer) = oneshot::channel();
             job.input
                 .as_ref()
@@ -292,14 +279,15 @@ fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 pub fn help() -> Value {
     json!({
         "bash": {"op":"bash", "command":"Bash script, -e and pipefail", "stdin":"optional",
-                 "interactive":"true to keep stdin open", "timeout_secs":"1..86400, default 300"},
-        "code": {"op":"code", "script":"JavaScript function body. bash(command) returns combined output, patch(unifiedDiff) edits one file. Both throw on error. print(value) or return a value. No Node.js or network. Default 60 seconds."},
+                 "interactive":"true to keep stdin open", "timeout_secs":"optional positive seconds, omitted for no timeout"},
+        "code": {"op":"code", "script":"JavaScript function body. bash(command) returns combined output, patch(unifiedDiff) edits one file. Both throw on error. print(value) or return a value. Use bash() for network requests, project commands or Node.js. Optional timeout_secs applies to the whole script."},
         "patch": {"op":"patch", "patch":"Unified diff for one UTF-8 project file, --- a/path and +++ b/path. Exact context required."},
         "image": {"op":"image", "path":"Relative PNG, JPEG, GIF or WebP path up to 12 MiB."},
-        "wait_file": {"op":"wait_file", "path":"Relative regular file, stable for 250 ms", "timeout_secs":"default 3600"},
+        "wait_file": {"op":"wait_file", "path":"Relative regular file, stable for 250 ms", "timeout_secs":"optional positive seconds"},
         "jobs": [{"job":"ID","stdin":"text", "eof":true}, {"job":"ID","signal":"INT | TERM | KILL"}],
         "context":"When HELIX_CONTEXT_DIR is set, memory.md and context.json in that folder hold your editable notes and selection.",
         "scratch":"Use $HELIX_SCRATCH or $TMPDIR in Bash and Code Mode for temporary files. Shared by jobs in this run only. Save final work in the project.",
-        "limits":"Project only. /bin and /usr/bin utilities. No network or control channel. Bash jobs stop at 64 MiB output. Use background:true for separate jobs. Never detach."
+        "environment":"Commands start in the project with your shell environment, network, developer tools and Git access. Subagents share project files.",
+        "background":"Use background:true for long commands such as curl -fL -o report.csv 'https://example.org/report.csv?year=2026'. Call wait with the returned job ID to resume on completion. Keep the command in the foreground inside its job."
     })
 }

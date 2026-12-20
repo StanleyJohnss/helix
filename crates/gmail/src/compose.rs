@@ -360,7 +360,7 @@ impl Api<'_> {
                 ]
                 .iter()
                 .all(|k| args.get(k).is_none()),
-                "Update and review the draft before sending changes."
+                "Apply changes with draft_update, then use draft_send with the saved version."
             );
             let selected = id(required(args, "id")?)?;
             let (source, tid) = self

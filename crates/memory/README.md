@@ -1,6 +1,6 @@
 # Helix memory
 
-The Rust service calls `init` in its schema transaction, then `collect` after commit and after deletions. It constructs a `Memory` from the authenticated project, thread and run. Use `thread_only()` when the run lacks a workspace grant. Each child uses its own thread key. Only the service can mark a transcript as shared within a project. Provider exchanges, messages, notes, uploaded attachments and private outputs stay in their thread.
+The Rust service calls `init` in its schema transaction, then `collect` after commit and after deletions. It constructs a `Memory` from the authenticated project, thread and run. Each child uses its own thread key while working with the same project files as its parent. Only the service can mark a transcript as shared within a project. Provider exchanges, messages, notes, uploaded attachments and private outputs stay in their thread.
 
 ## Provider input
 
@@ -8,7 +8,7 @@ Give every incoming item a stable key within the run. Record user instructions a
 
 The `memory` tool identifies eligible blocks with `hideable` in the index. For an `upload`, use the file source ID. A multi-file message keeps its original instructions, filenames and source IDs. For `job_output`, use the signal ID. The event retains the job ID, status, exit details, timestamps and transcript pointer. Use `show` to put a body back, or read selected lines from the archive. For an `exchange`, use its block ID. Each call and its result travel together.
 
-On first open, Helix indexes earlier messages and job events in SQLite. It records an abbreviated version only for recognized service envelopes. This costs additional storage for the retained text and metadata. A fully omitted upload no longer requires decoding the original image on each call. Unrecognized formats replay intact. Keep the original `file:{i}` upload keys and service-generated labels when recording new attachments.
+On first open, Helix indexes earlier messages and job events in SQLite. It records an abbreviated version only for recognized service envelopes. This costs additional storage for the retained text and metadata. A fully omitted upload no longer requires decoding the original image on each call. Unrecognized formats replay intact. Keep the `file:{i}` upload keys. For text uploads, use `Attachment {name} (source {id}):` followed by a newline and the content. Earlier labels remain readable. Child assignments list optional starting files in the shared workspace.
 
 | Operation | Input and effect |
 | --- | --- |
@@ -25,7 +25,9 @@ A requested edit validates the entire selection before publication. The service 
 
 ## Storage and recovery
 
-The private app data directory holds file-backed evidence, SQLite replay data and revisions, and per-command working copies. Snapshot uploads with `archive_bytes`. Use `archive_file` for a completed worker transcript, then `preview` for the redacted head and tail. Use `image` to reopen an authorized PNG, JPEG, GIF or WebP snapshot up to 12 MiB. A SHA-256 check guards against damaged files. Text is filtered for recognizable credentials before publication. This best-effort filter cannot identify arbitrary sensitive data. Keep real credentials outside worker environments and inputs.
+The private app data directory holds file-backed evidence, SQLite replay data and revisions, and per-command working copies. Snapshot uploads with `archive_bytes`. Use `archive_file` for a completed worker transcript, then `preview` for the head and tail. Linked input files are copied from their regular file targets. Use `image` to reopen a PNG, JPEG, GIF or WebP snapshot up to 12 MiB. A SHA-256 check detects damage to stored files.
+
+The archive keeps the original transcript and attachment bytes. Messages and notes retain their text during replay, including code and variable names. A command that prints private data can put it in history and future requests to Astra. Keep Helix OAuth credentials in Keychain and out of command environments and logs at the source. The `redacted` flag still identifies records filtered by older versions. Their missing text cannot be recovered from the archive.
 
 A database-specific staging ticket covers writes inside a larger service transaction. Rollback immediately removes discoverability. The next collection removes incomplete writes and settles committed deletions. A missing or changed source cannot become a new selected excerpt. Previously selected unavailable sources are marked as such during replay. Explicit thread or project deletion revokes access before file removal. Existing quotations in separate conversations are independent records.
 

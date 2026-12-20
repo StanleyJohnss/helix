@@ -12,16 +12,52 @@ struct MarkdownSource: Equatable {
         guard let url = HelixFormat.webURL(item.element.string("url")) else { return nil }
         self.url = url
         number = item.offset + 1
-        title = item.element.string("title", url.host ?? "Source")
+        let label = item.element.string("title").trimmingCharacters(in: .whitespacesAndNewlines)
+        title = label.isEmpty ? (url.host ?? "Source") : label
         start = Int(item.element.number("start_index"))
         end = Int(item.element.number("end_index"))
     }
 }
 
+/// A response-local memo, never shared across messages. Only reuse text
+/// before a complete top-level boundary. A later reference definition can
+/// change an earlier link, so it and all source-indexed replies parse whole.
+final class MarkdownStream {
+    private var previous = ""
+    private var stableBytes = 0
+    private var stable: [MarkdownBlock] = []
+
+    func blocks(_ source: String, sources: [MarkdownSource], streaming: Bool) -> [MarkdownBlock] {
+        let appendable = streaming && sources.isEmpty && !source.contains("]:")
+        if !appendable || !source.utf8.starts(with: previous.utf8) {
+            previous = ""
+            stableBytes = 0
+            stable = []
+        }
+        guard appendable else {
+            return HelixMarkdown.parse(source, sources: sources, streaming: streaming)
+        }
+        previous = source
+        let start = source.utf8.index(source.startIndex, offsetBy: stableBytes)
+        let tail = String(source[start...])
+        guard tail.utf8.count >= 2048 else {
+            return stable + HelixMarkdown.parse(tail, streaming: true)
+        }
+        var boundary = (bytes: 0, count: 0)
+        let remaining = HelixMarkdown.parse(tail, streaming: true) { boundary = ($0, $1) }
+        let result = stable + remaining
+        if boundary.bytes > 0 {
+            stableBytes += boundary.bytes
+            stable.append(contentsOf: remaining.prefix(boundary.count))
+        }
+        return result
+    }
+}
+
 /// Foundation understands GFM tables, escaped delimiters, nesting and unfinished
 /// code fences. SwiftUI's Text renders inline attributes but ignores block layout.
-struct MarkdownBlock {
-    struct Table {
+struct MarkdownBlock: Equatable {
+    struct Table: Equatable {
         typealias Alignment = PresentationIntent.TableColumn.Alignment
 
         let columns: [Alignment]
@@ -34,15 +70,15 @@ struct MarkdownBlock {
         }
     }
 
-    struct Nesting {
-        var quotes = 0
+    struct Nesting: Equatable {
+        var quoteIDs: [Int] = []
         var listDepth = 0
         var marker: String?
         var orderedListID: Int?
-        var markerWidth: CGFloat = 14
+        var markerDigits = 1
     }
 
-    enum Kind {
+    enum Kind: Equatable {
         case paragraph
         case heading(Int)
         case code(String)
@@ -58,11 +94,13 @@ struct MarkdownBlock {
 }
 
 extension HelixMarkdown {
-    static func parse(_ source: String, sources: [MarkdownSource] = []) -> [MarkdownBlock] {
+    static func parse(_ source: String, sources: [MarkdownSource] = [], streaming: Bool = false,
+                      checkpoint: ((_ utf8Offset: Int, _ blockCount: Int) -> Void)? = nil) -> [MarkdownBlock] {
+        let tasks = source.contains("[ ] ") || source.contains("[x] ") || source.contains("[X] ")
         let options = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: false, interpretedSyntax: .full,
             failurePolicy: .returnPartiallyParsedIfPossible,
-            appliesSourcePositionAttributes: !sources.isEmpty
+            appliesSourcePositionAttributes: !sources.isEmpty || tasks || checkpoint != nil
         )
         guard let parsed = try? AttributedString(markdown: source, options: options) else {
             return [MarkdownBlock(kind: .paragraph, content: AttributedString(source), nesting: .init())]
@@ -70,7 +108,7 @@ extension HelixMarkdown {
         var references = MarkdownReferences(source: source, sources: sources, parsed: parsed)
         var result: [MarkdownBlock] = []
         var listed = Set<Int>()
-        var markerWidths: [Int: CGFloat] = [:]
+        var markerDigits: [Int: Int] = [:]
         var table: (id: Int, nesting: MarkdownBlock.Nesting, data: MarkdownBlock.Table)?
 
         func finishTable() {
@@ -93,7 +131,7 @@ extension HelixMarkdown {
                 case .header(let level): kind = .heading(level)
                 case .codeBlock(let language): kind = .code(String((language ?? "").prefix(50)))
                 case .thematicBreak: kind = .divider
-                case .blockQuote: nesting.quotes += 1
+                case .blockQuote: nesting.quoteIDs.append(part.identity)
                 case .listItem(let value):
                     nesting.listDepth += 1
                     if listed.insert(part.identity).inserted && nesting.listDepth == 1 { ordinal = value }
@@ -101,8 +139,7 @@ extension HelixMarkdown {
                     nesting.orderedListID = part.identity
                     if let ordinal {
                         nesting.marker = "\(ordinal)."
-                        let width = 5 + 9 * CGFloat(String(ordinal).count)
-                        markerWidths[part.identity] = max(width, markerWidths[part.identity] ?? 0)
+                        markerDigits[part.identity] = max(String(ordinal).count, markerDigits[part.identity] ?? 0)
                     }
                 case .unorderedList where ordinal != nil && nesting.listDepth == 1:
                     nesting.marker = "•"
@@ -116,7 +153,18 @@ extension HelixMarkdown {
             }
             if tableID != table?.id { finishTable() }
 
+            // A plain top-level paragraph starting on a fresh line after a
+            // blank line cannot still be part of the preceding list or fence.
+            if let checkpoint, components.count == 1, case .paragraph = kind,
+               let position = parsed[range].runs.first?.markdownSourcePosition,
+               let raw = Range<String.Index>(position, in: source),
+               source[raw].first?.isLetter == true, source[..<raw.lowerBound].hasSuffix("\n\n") {
+                checkpoint(source.utf8.distance(from: source.startIndex, to: raw.lowerBound), result.count)
+            }
             var inline = references.consume(range, in: parsed)
+            if streaming, range.upperBound == parsed.endIndex, case .paragraph = kind {
+                hidePendingDestination(source, in: &inline)
+            }
             if let tableID, let column, columns.indices.contains(column), row >= 0 {
                 if table == nil {
                     let definition = MarkdownBlock.Table(columns: columns.map(\.alignment))
@@ -130,7 +178,11 @@ extension HelixMarkdown {
             if case .code = kind, inline.characters.last == "\n" { inline.characters.removeLast() }
             if case .paragraph = kind, nesting.marker == "•", inline.runs.first?.inlinePresentationIntent == nil {
                 let prefix = String(inline.characters.prefix(4))
-                if prefix == "[ ] " || prefix.lowercased() == "[x] " {
+                // Escaped brackets, entities and inline markup can all render as
+                // "[x] ". Only a literal task marker can change the list symbol.
+                if prefix == "[ ] " || prefix.lowercased() == "[x] ",
+                   let position = parsed[range].runs.first?.markdownSourcePosition,
+                   let raw = Range<String.Index>(position, in: source), source[raw].hasPrefix(prefix) {
                     nesting.marker = prefix == "[ ] " ? "☐" : "☑"
                     inline.characters.removeFirst(4)
                 }
@@ -139,11 +191,29 @@ extension HelixMarkdown {
         }
         finishTable()
         for i in result.indices {
-            if let id = result[i].nesting.orderedListID, let width = markerWidths[id] {
-                result[i].nesting.markerWidth = width
+            if let id = result[i].nesting.orderedListID, let digits = markerDigits[id] {
+                result[i].nesting.markerDigits = digits
             }
         }
         return result
+    }
+
+    /// A partial destination can wrap over several lines and even become a
+    /// clickable autolink before the closing parenthesis arrives. Keep only
+    /// its label in the preview. The completed answer always uses the source.
+    private static func hidePendingDestination(_ source: String, in text: inout AttributedString) {
+        guard let split = source.range(of: "](", options: .backwards) else { return }
+        let url = source[split.upperBound...]
+        guard !url.contains(where: { $0.isWhitespace || $0 == ")" }),
+              ["https://", "http://"].contains(where: { $0.hasPrefix(url) || url.hasPrefix($0) }),
+              let start = source[..<split.lowerBound].lastIndex(of: "["),
+              source[..<start].last != "\\", source[..<start].last != "!" else { return }
+        let label = source[source.index(after: start)..<split.lowerBound]
+        guard !label.isEmpty, !label.contains(where: { $0.isNewline || $0 == "]" }),
+              let range = text.range(of: String(source[start...]), options: [.backwards, .anchored]),
+              !text[range].runs.contains(where: { $0.inlinePresentationIntent?.contains(.code) == true })
+        else { return }
+        text.replaceSubrange(range, with: AttributedString(label))
     }
 }
 
@@ -164,8 +234,12 @@ private struct MarkdownReferences {
         let scalars = source.unicodeScalars
         var marks = sources.compactMap { link -> Mark? in
             guard link.start >= 0, link.end > 0, link.end >= link.start,
-                  let limit = scalars.index(scalars.startIndex, offsetBy: link.end, limitedBy: scalars.endIndex)
+                  var limit = scalars.index(scalars.startIndex, offsetBy: link.end, limitedBy: scalars.endIndex)
                   else { return nil }
+            // Keep the original whitespace between a citation and the next word.
+            while limit > scalars.startIndex, scalars[scalars.index(before: limit)].properties.isWhitespace {
+                scalars.formIndex(before: &limit)
+            }
             return Mark(end: limit, number: link.number, url: link.url)
         }.sorted { ($0.end, $0.number) < ($1.end, $1.number) }
 
@@ -211,14 +285,25 @@ private struct MarkdownReferences {
         inline.markdownSourcePosition = nil
         // Keep image alt text. Opening anything is an explicit HTTP(S) click.
         inline.imageURL = nil
+        var result = AttributedString()
+        var start = inline.startIndex
         for run in inline.runs {
             if let url = run.link, HelixFormat.webURL(url.absoluteString) == nil {
                 inline[run.range].link = nil
             }
-            if run.inlinePresentationIntent?.contains(.code) == true {
-                inline[run.range].backgroundColor = .helixTint
+            // Foundation folds soft breaks to spaces. Restore the author's
+            // line breaks after resolving citations against the original text.
+            // No HTML is rendered, including tags inside code examples.
+            guard let intent = run.inlinePresentationIntent else { continue }
+            if intent.contains(.softBreak) || (intent.contains(.inlineHTML) &&
+                ["<br>", "<br/>", "<br />"].contains(String(inline[run.range].characters).lowercased())) {
+                result.append(AttributedString(inline[start..<run.range.lowerBound]))
+                result.append(AttributedString("\n"))
+                start = run.range.upperBound
             }
         }
-        return inline
+        if start == inline.startIndex { return inline }
+        result.append(AttributedString(inline[start..<inline.endIndex]))
+        return result
     }
 }

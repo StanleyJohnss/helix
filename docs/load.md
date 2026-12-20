@@ -25,12 +25,12 @@ Each pass prints JSON. Run without concurrent builds. The fixture workload launc
 
 ## Measured on 20 December 2026
 
-Three runs on arm64 macOS 27.0.1 with 12 logical cores used the optimized fixture with Inter, Markdown rendering, the activity panel and the new request states. No update was pending. All nine trials recorded normal memory pressure (1), zero active builds, zero live models and zero surviving observed processes. The table reports the median of each measurement across the three trials at each concurrency level.
+Three runs on arm64 macOS 27.0.1 with 12 logical cores used the optimized test bundle with shared workspaces, question and completion indicators and the updated sidebar. No update was pending. All nine trials recorded normal memory pressure (1), zero active builds, zero live models and zero surviving observed processes. The table reports the median of each measurement across the three trials at each concurrency level.
 
 | Tasks | Elapsed (s) | CPU (s) | CPU (% of one core) | Peak footprint (MiB) | Peak RSS (MiB) | Peak processes | Frame median (ms) | Frame p95 (ms) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.717 | 0.190 | 26.3 | 49.2 | 136.7 | 5 | 15.11 | 29.78 |
-| 5 | 0.874 | 0.428 | 49.0 | 68.4 | 162.4 | 17 | 14.81 | 59.09 |
-| 20 | 2.081 | 1.372 | 65.4 | 86.3 | 185.2 | 26 | 18.28 | 41.59 |
+| 1 | 0.685 | 0.190 | 28.2 | 49.0 | 139.1 | 5 | 8.09 | 36.68 |
+| 5 | 0.828 | 0.386 | 44.5 | 68.4 | 164.9 | 17 | 17.07 | 46.93 |
+| 20 | 2.071 | 1.028 | 49.6 | 86.8 | 187.9 | 26 | 15.07 | 46.12 |
 
-Only 8–21 frames were sampled per trial. At 20 tasks the per-trial p95 ranged from 35.25 to 51.67 ms. Treat these short runs as a check for regressions and leaked processes. Sustained use with large real conversations, network requests, browser pages or attachments can have different costs.
+Each trial sampled 7–21 frames. At 20 tasks the per-trial p95 ranged from 44.36 to 52.27 ms. Before indexing questions per thread and skipping unchanged sidebar rows, three runs of the same workload measured 19.18 ms median and 54.64 ms p95 at 20 tasks. These short tests measure a full refresh including IPC. They cannot establish sustained frame rate or input latency during long conversations, network access or browsing.

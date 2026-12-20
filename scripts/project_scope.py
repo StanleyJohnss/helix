@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise a project which contains its own app, without granting the checkout."""
+"""Exercise a temporary project containing a copy of its own app bundle."""
 import json
 import os
 from pathlib import Path
@@ -21,10 +21,10 @@ def restart_interface(home, chat):
              {"cmd": "inspect"}, {"cmd": "quit"}]
     before = [
         {"cmd": "show", "thread": chat},
-        {"cmd": "compose", "draft": True, "text": draft, "grants": ["workspace"]},
+        {"cmd": "compose", "draft": True, "text": draft},
         {"cmd": "inspect"},
         {"cmd": "newChat"},
-        {"cmd": "compose", "draft": True, "text": unsent, "effort": "persistent", "grants": ["workspace"]},
+        {"cmd": "compose", "draft": True, "text": unsent, "effort": "persistent"},
         {"cmd": "inspect"},
         {"cmd": "restartInterface", "after": after},
     ]
@@ -45,17 +45,17 @@ def restart_interface(home, chat):
         results = json.loads((home / "smoke-results.json").read_text())
         pending, restored = results[1], results[4]
         assert pending["unsent"] and pending["thread"] == original["thread"]
-        assert pending["effort"] == "persistent" and not pending["grants"]
+        assert pending["effort"] == "persistent"
         assert not pending["events"] and pending["chats"] == original["chats"]
         assert pending["thread"] not in {item["id"] for item in call(home, "snapshot")["threads"]}
         assert restored["mac_controls"] and restored["standalone"] and restored["thread"] == chat
-        assert restored["interface_pid"] != ui.pid and not restored["grants"] and restored["healthy"]
+        assert restored["interface_pid"] != ui.pid and restored["healthy"]
         assert not (home / "ui-restart.json").exists()
         assert os.path.samestat(socket, (home / "control.sock").stat())
         assert call(home, "service.status")["running"]
         assert len(call(home, "snapshot", thread=chat)["runs"]) == 1
         wait_for(lambda: load.usage(restored["interface_pid"]) is None, "Fixture interface still running")
-        print("Reopened the interface with the original service, existing draft and unsent chat without grants")
+        print("Reopened the interface with the original service, existing draft and unsent chat")
     finally:
         if ui.poll() is None:
             ui.terminate()
@@ -96,7 +96,7 @@ def check(scratch):
         assert not directory.exists()
         job = tool("workspace", op="bash", command="test ! -e sample.txt && printf private > result.txt")
         call(home, "send", thread=chat, text="fixture:" + json.dumps([[job], ["Done"]]),
-             project=None, grants=["workspace"])
+             project=None)
         until(home, chat, "completed")
         assert (directory / "result.txt").read_text() == "private"
         assert (project / "result.txt").read_text() == "Example project\n"
@@ -110,7 +110,7 @@ def check(scratch):
         assert len(current["projects"]) == 1
         assert next(t for t in current["threads"] if t["id"] == chat)["project"] is None
         assert (directory / "result.txt").read_text() == "private"
-        print("Standalone work stayed isolated and retained its chat across attach, detach and restart")
+        print("Standalone work retained its original folder and chat across attach, detach and restart")
         restart_interface(home, chat)
 
 

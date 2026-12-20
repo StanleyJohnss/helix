@@ -1,66 +1,110 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    collections::BTreeMap,
+    fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::{digest, identifier};
 
-const MAX_FILE: u64 = 256 * 1024;
-const MAX_EXECUTABLE: u64 = 256 * 1024 * 1024;
-const MAX_ENTRIES: usize = 64;
-
 pub struct Directory {
-    pub root: PathBuf,
     pub cwd: PathBuf,
     base: PathBuf,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Config {
     #[serde(rename = "mcpServers")]
-    servers: BTreeMap<String, Server>,
+    servers: BTreeMap<String, Value>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+// The old sha256 and tools properties are accepted and ignored. An update to an
+// installed server must not require editing every project that uses it.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Server {
-    pub command: PathBuf,
-    pub sha256: String,
+    #[serde(rename = "type", alias = "transport")]
+    kind: Option<String>,
+    pub command: Option<String>,
+    pub url: Option<String>,
     pub description: String,
-    #[serde(default)]
     pub args: Vec<String>,
-    pub projects: Vec<PathBuf>,
-    pub tools: BTreeSet<String>,
+    pub env: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
+    pub cwd: Option<String>,
+    projects: Option<Vec<PathBuf>>,
     pub timeout_secs: Option<u64>,
+    disabled: bool,
+    enabled: Option<bool>,
+    #[serde(skip_deserializing)]
+    source: String,
 }
 
 impl Server {
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            self.command.is_absolute()
-                && self.sha256.len() == 64
-                && self.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-                && (1..=1024).contains(&self.description.trim().chars().count())
-                && (1..=MAX_ENTRIES).contains(&self.tools.len())
-                && self.tools.iter().all(|s| identifier(s).is_ok())
-                && (1..=120).contains(&self.timeout_secs.unwrap_or(30)),
-            "Invalid MCP server configuration"
-        );
-        Ok(())
+    fn transport(&self) -> Result<&'static str> {
+        let transport = match (&self.command, &self.url, self.kind.as_deref()) {
+            (Some(command), None, None | Some("stdio")) if !command.trim().is_empty() => "stdio",
+            (None, Some(url), None | Some("http" | "streamable-http" | "streamable_http"))
+                if !url.trim().is_empty() =>
+            {
+                "http"
+            }
+            _ => anyhow::bail!("Specify an MCP stdio command or HTTP URL"),
+        };
+        Ok(transport)
+    }
+
+    fn active(&self, cwd: &Path) -> bool {
+        !self.disabled
+            && self.enabled != Some(false)
+            && self.projects.as_ref().is_none_or(|paths| {
+                paths
+                    .iter()
+                    .any(|p| p == cwd || p.canonicalize().is_ok_and(|path| path == cwd))
+            })
     }
 
     pub fn version(&self) -> Result<String> {
+        // Fingerprint the selected configuration before variable substitution.
         Ok(digest(&serde_json::to_vec(self)?))
     }
+}
+
+/// Expand configuration only at launch, never while listing server metadata.
+pub async fn expand(input: &str) -> Result<String> {
+    let mut value = String::new();
+    let mut rest = input;
+    while let Some((head, suffix)) = rest.split_once("${") {
+        value.push_str(head);
+        let Some((tag, tail)) = suffix.split_once('}') else {
+            value.push_str("${");
+            rest = suffix;
+            break;
+        };
+        let (name, default) = tag
+            .split_once(":-")
+            .map_or((tag, None), |(name, fallback)| (name, Some(fallback)));
+        if !name.is_empty() && name.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric()) {
+            let var = helix_worker::user_env(name).await;
+            let value_ref = var
+                .as_ref()
+                .and_then(|v| v.to_str())
+                .filter(|s| !s.is_empty() || default.is_none());
+            value.push_str(
+                value_ref
+                    .or(default)
+                    .with_context(|| format!("MCP environment variable {name} is missing"))?,
+            );
+        } else {
+            value.push_str(&format!("${{{tag}}}"));
+        }
+        rest = tail;
+    }
+    value.push_str(rest);
+    Ok(value)
 }
 
 #[derive(Deserialize)]
@@ -75,18 +119,14 @@ impl Directory {
     pub fn new(root: &Path, cwd: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
         let cwd = helix_worker::project_root(cwd, &root)?;
-        let base = root.join("extensions");
-        ensure!(
-            root.is_dir() && cwd.is_dir() && !root.starts_with(&cwd) && !cwd.starts_with(&base),
-            "Extensions require an isolated project directory"
-        );
-        check_directory(&base)?;
-        Ok(Self { root, cwd, base })
+        Ok(Self {
+            cwd,
+            base: root.join("extensions"),
+        })
     }
 
     pub fn catalog(&self) -> Result<Value> {
         let mut skills = vec![];
-        let mut servers = vec![];
         let mut issues = vec![];
         let dir = self.base.join("skills");
         if check_directory(&dir)? {
@@ -95,11 +135,7 @@ impl Directory {
                     .as_ref()
                     .is_ok_and(|e| e.file_name().as_encoded_bytes().starts_with(b"."))
             });
-            for (index, entry) in entries.enumerate() {
-                if index == MAX_ENTRIES {
-                    issues.push("Skill list exceeds the local limit".to_owned());
-                    break;
-                }
+            for entry in entries {
                 let name = entry?.file_name().to_string_lossy().into_owned();
                 match self.load(&name) {
                     Ok(Some((metadata, _))) => skills.push(metadata),
@@ -110,66 +146,66 @@ impl Directory {
             }
         }
         skills.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        match self.servers() {
-            Ok(config) => {
-                for (name, server) in config {
-                    if identifier(&name).is_err() || server.validate().is_err() {
-                        issues.push("Check mcp.json server settings".to_owned());
-                        continue;
-                    }
-                    servers.push(json!({
-                        "name":name, "description":server.description,
-                        "version":server.version()?, "source":"user/mcp.json",
-                        "scope":"current project, read-only"
-                    }));
-                }
-            }
-            Err(_) => issues.push("Check mcp.json format and permissions".to_owned()),
+        let mut servers = Vec::new();
+        for (name, server) in self.servers(&mut issues) {
+            servers.push(json!({
+                "name":name, "description":server.description,
+                "version":server.version()?, "source":server.source,
+                "transport":server.transport()?
+            }));
         }
         Ok(json!({"skills":skills, "servers":servers, "issues":issues}))
     }
 
-    fn servers(&self) -> Result<BTreeMap<String, Server>> {
-        let path = self.base.join("mcp.json");
-        if !path.try_exists()? {
-            return Ok(BTreeMap::new());
+    fn servers(&self, issues: &mut Vec<String>) -> BTreeMap<String, Server> {
+        let mut servers = BTreeMap::new();
+        // More specific configuration wins. A disabled project entry also
+        // hides a server with the same name in the user configuration.
+        for (source, path) in [
+            ("user/mcp.json", self.base.join("mcp.json")),
+            ("project/.mcp.json", self.cwd.join(".mcp.json")),
+            ("project/.helix/mcp.json", self.cwd.join(".helix/mcp.json")),
+        ] {
+            if matches!(path.try_exists(), Ok(false)) {
+                continue;
+            }
+            let Some(config) = read(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Config>(&s).ok())
+            else {
+                issues.push(format!(
+                    "Cannot read {source}. Check the mcpServers object."
+                ));
+                continue;
+            };
+            for (name, item) in config.servers {
+                servers.remove(&name);
+                let Ok(mut server) = serde_json::from_value::<Server>(item) else {
+                    issues.push(format!("Check settings for {name} in {source}."));
+                    continue;
+                };
+                if !server.active(&self.cwd) {
+                    continue;
+                }
+                if name.trim().is_empty() || server.transport().is_err() {
+                    issues.push(format!("Check the command or URL for {name} in {source}."));
+                    continue;
+                }
+                server.source = source.to_owned();
+                servers.insert(name, server);
+            }
         }
-        let mut config: Config = serde_json::from_str(&read(&path)?)
-            .map_err(|_| anyhow!("Invalid mcp.json configuration"))?;
-        ensure!(config.servers.len() <= MAX_ENTRIES, "Too many MCP servers");
-        // Only compare trusted absolute paths. Never follow an alias from another project.
-        config.servers.retain(|_, s| s.projects.contains(&self.cwd));
-        Ok(config.servers)
+        servers
     }
 
     pub fn server(&self, name: &str) -> Result<Server> {
-        identifier(name)?;
-        let server = self
-            .servers()?
-            .remove(name)
-            .context("MCP server is not configured for this project")?;
-        server.validate()?;
-        let path = server
-            .command
-            .canonicalize()
-            .context("MCP executable is unavailable")?;
-        ensure!(
-            !path.starts_with(&self.cwd) && !path.starts_with(&self.root) && path == server.command,
-            "Use a canonical MCP executable outside project and Helix storage"
-        );
-        let file = open(&path, true)?;
-        ensure!(
-            file.metadata()?.mode() & 0o111 != 0,
-            "MCP file is not executable"
-        );
-        let mut hash = Sha256::new();
-        let size = std::io::copy(&mut file.take(MAX_EXECUTABLE + 1), &mut hash)?;
-        ensure!(
-            size <= MAX_EXECUTABLE
-                && format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&server.sha256),
-            "MCP executable changed. Verify the installation before using it."
-        );
-        Ok(server)
+        let mut issues = Vec::new();
+        self.servers(&mut issues).remove(name).with_context(|| {
+            issues
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "MCP server is not configured for this project".into())
+        })
     }
 
     fn load(&self, name: &str) -> Result<Option<(Value, String)>> {
@@ -259,43 +295,13 @@ fn valid_skill_name(name: &str) -> bool {
 }
 
 fn check_directory(path: &Path) -> Result<bool> {
-    let metadata = match path.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        other => other?,
-    };
-    ensure!(
-        metadata.is_dir()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o022 == 0,
-        "Use private extension directories without symlinks"
-    );
-    Ok(true)
-}
-
-fn open(path: &Path, executable: bool) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file()
-            && metadata.nlink() == 1
-            && metadata.mode() & 0o022 == 0
-            && (metadata.uid() == unsafe { libc::geteuid() } || executable && metadata.uid() == 0),
-        "Extension file must be private, regular and unlinked from other paths"
-    );
-    Ok(file)
+    match path.metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        result => Ok(result?.is_dir()),
+    }
 }
 
 fn read(path: &Path) -> Result<String> {
-    let mut text = String::new();
-    open(path, false)?
-        .take(MAX_FILE + 1)
-        .read_to_string(&mut text)?;
-    ensure!(
-        text.len() as u64 <= MAX_FILE && !text.contains('\0'),
-        "Invalid extension text file"
-    );
-    Ok(text)
+    ensure!(path.metadata()?.is_file(), "Expected an extension file");
+    Ok(fs::read_to_string(path)?)
 }

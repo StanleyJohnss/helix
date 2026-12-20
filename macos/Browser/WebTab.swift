@@ -11,8 +11,6 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private let world = WKContentWorld.world(name: "org.helix.desktop.page")
     private var observations: Set<AnyCancellable> = []
     private var navigation = UUID()
-    var authorizedOrigin: String?
-    @Published private(set) var blockedOrigin: String?
     private var picker: NSSavePanel?
     private var activeDownload: WKDownload?
     @Published private(set) var transfer = ""
@@ -52,7 +50,6 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func load(_ url: URL) {
         failure = nil
-        blockedOrigin = nil
         web.load(URLRequest(url: url, timeoutInterval: 30))
     }
 
@@ -69,13 +66,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     private func mayNavigate(_ url: URL?) -> Bool {
-        if url?.absoluteString == "about:blank" { return authorizedOrigin == nil }
-        guard let target = HelixBrowserSafety.origin(url) else { return false }
-        if let authorizedOrigin, target != authorizedOrigin {
-            blockedOrigin = target
-            return false
-        }
-        return true
+        url?.absoluteString == "about:blank" || HelixBrowserSafety.origin(url) != nil
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -126,8 +117,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func download(_ download: WKDownload, willPerformHTTPRedirection response: HTTPURLResponse,
                   newRequest request: URLRequest, decisionHandler: @escaping (WKDownload.RedirectPolicy) -> Void) {
-        let site = HelixBrowserSafety.origin(response.url)
-        decisionHandler(site != nil && site == HelixBrowserSafety.origin(request.url) ? .allow : .cancel)
+        decisionHandler(HelixBrowserSafety.origin(request.url) != nil ? .allow : .cancel)
     }
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
@@ -173,10 +163,6 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         failure = nil
         if activeDownload == nil { transfer = "" }
         picker?.cancel(nil)
-    }
-
-    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
-        if !mayNavigate(webView.url) { webView.stopLoading() }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -228,14 +214,14 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func interact(_ request: [String: Any], lease: String, active: () -> Bool) async throws -> [String: Any] {
         guard let script else { throw HelixBrowserError("The browser interaction resource is missing. Rebuild Helix.") }
-        let site = try HelixBrowserSafety.requireOrigin(request)
-        guard origin == site, active(), !loading, failure == nil else { throw HelixBrowserError("Wait for the intended page to finish loading.") }
-        authorizedOrigin = site
+        guard let site = origin, active(), !loading, failure == nil else {
+            throw HelixBrowserError("Wait for the intended page to finish loading.")
+        }
         let page = navigation
-        let snapshot = request["action"] as? String == "snapshot"
+        let action = request["action"] as? String
         var arguments: [String: Any] = ["lease": lease + page.uuidString, "origin": site]
         for key in ["dy", "action", "element", "text"] { arguments[key] = request[key] }
-        if snapshot { arguments["action"] = "safeToCapture" }
+        if action == "snapshot" { arguments["action"] = "safeToCapture" }
         let source = script + "\nreturn helixPage(request);"
         func evaluate() async throws -> [String: Any] {
             guard let result = try await web.callAsyncJavaScript(source, arguments: ["request": arguments],
@@ -244,16 +230,19 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             return result
         }
         let result = try await evaluate()
-        guard snapshot, result["ok"] as? Bool == true else { return result }
+        // A successful click can start a navigation. Reads must describe the same document.
+        guard action == "read" || action == "snapshot" else { return result }
         guard active(), page == navigation, site == origin, !loading else { throw HelixBrowserError("The page changed.") }
+        guard action == "snapshot", result["ok"] as? Bool == true else { return result }
         let config = WKSnapshotConfiguration()
         config.rect = try HelixBrowserSafety.crop(for: request, bounds: web.bounds)
-        config.snapshotWidth = NSNumber(value: min(config.rect.width, 1200.0 / (web.window?.backingScaleFactor ?? 2)))
         let image = try await web.takeSnapshot(configuration: config)
         guard active(), page == navigation, site == origin, !loading,
               try await evaluate()["ok"] as? Bool == true, active(), page == navigation, site == origin,
               let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
         else { throw HelixBrowserError("The page changed. Check the visible tab.") }
-        return try HelixBrowserSafety.png(bitmap)
+        let encoded = try await HelixBrowserSafety.png(bitmap, rect: config.rect)
+        guard active(), page == navigation, site == origin else { throw HelixBrowserError("The page changed.") }
+        return encoded
     }
 }

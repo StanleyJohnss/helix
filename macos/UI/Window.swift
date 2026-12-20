@@ -10,6 +10,7 @@ struct HelixWindow: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.displayScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var typography: HelixTypography {
         var type = session.typography
@@ -30,7 +31,7 @@ struct HelixWindow: View {
             let preferred = preferredBrowserWidth ?? min(560, max(380, (available * 0.42).rounded()))
             let browserWidth = splitBrowser ? min(maxBrowser, max(336, preferred)) : min(560, available - (docked ? 30 : 88))
             HStack(spacing: 0) {
-                if docked { sidebar }
+                if docked { sidebar.transition(.move(edge: .leading)) }
                 ZStack(alignment: .trailing) {
                     VStack(spacing: 0) {
                         titlebar(docked)
@@ -69,9 +70,10 @@ struct HelixWindow: View {
             .overlay(alignment: .leading) {
                 if compact && session.sidebar {
                     dim { session.sidebar = false }
-                    sidebar
+                    sidebar.transition(.move(edge: .leading))
                 }
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: session.sidebar)
             .onChange(of: compact, initial: true) { _, value in
                 if value { session.sidebar = false }
             }
@@ -79,7 +81,10 @@ struct HelixWindow: View {
                 if compact { session.sidebar = false }
             }
             .onChange(of: session.inspector != nil) { _, open in
-                if open { browser.hideBrowser() }
+                if open {
+                    if !session.activityPinned { session.closeActivity() }
+                    browser.hideBrowser()
+                }
             }
             .onChange(of: browser.isPresented) { _, open in
                 dragStart = nil
@@ -123,6 +128,8 @@ struct HelixWindow: View {
 
     private var sidebar: some View {
         HelixSidebar(session: session)
+            .font(.system(size: 13, design: .monospaced))
+            .foregroundStyle(Color.helixConversation)
             .frame(width: 234)
             .background(Color.helixSidebar)
             .overlay(alignment: .trailing) { Divider() }
@@ -136,7 +143,7 @@ struct HelixWindow: View {
         HStack(spacing: 9) {
             if !docked {
                 Color.clear.frame(width: 61)
-                HelixIconButton("sidebar.left", "Show Sidebar") { session.sidebar = true }
+                HelixIconButton("sidebar.left", "Show Sidebar (⌘B)") { session.sidebar = true }
             }
             if let project = session.project, let thread = session.thread {
                 Menu {
@@ -157,7 +164,7 @@ struct HelixWindow: View {
                 Text(thread.string("title", "New chat")).fontWeight(.medium).lineLimit(1)
             } else {
                 switch session.page {
-                case .scheduled: Text("Scheduled Tasks").fontWeight(.semibold)
+                case .scheduled: EmptyView()
                 case .questions: Text("Questions").fontWeight(.semibold)
                 default: Text("Helix").fontWeight(.semibold)
                 }
@@ -187,6 +194,8 @@ struct HelixWindow: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 52)
+        .font(.system(size: 13, design: .monospaced))
+        .foregroundStyle(Color.helixConversation)
         .background(HelixDragRegion())
     }
 
@@ -247,8 +256,7 @@ struct HelixWindow: View {
             case .scheduled:
                 ScheduledTasksView(
                     transport: session.transport, snapshot: session.snapshot,
-                    onChange: session.reload, onRun: session.showRun, onSettings: session.openSettings,
-                    onNewProject: { session.dialog = .newProject }
+                    onChange: session.reload, onRun: session.showRun, onSettings: session.openSettings
                 )
             }
         }
@@ -324,13 +332,25 @@ private struct HelixDragRegion: NSViewRepresentable {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                Spacer(minLength: 74)
+                HStack(spacing: 5) {
+                    if let mark = HelixMark.template {
+                        Image(nsImage: mark).renderingMode(.template)
+                            .frame(width: 18, height: 18)
+                            .accessibilityHidden(true)
+                    }
+                    Text("Helix").font(.system(size: 14, weight: .semibold, design: .rounded))
+                }
+                .fixedSize()
+                .foregroundStyle(Color.helixConversation)
+                .frame(maxWidth: .infinity)
+                .padding(.leading, 66)
+                .allowsHitTesting(false)
                 HelixIconButton("magnifyingglass", "Find chats") {
                     searching.toggle()
                     if searching { focused = true } else { filter = "" }
                 }
                 .keyboardShortcut("f", modifiers: .command)
-                HelixIconButton("sidebar.left", "Hide Sidebar") { session.sidebar = false }
+                HelixIconButton("sidebar.left", "Hide Sidebar (⌘B)") { session.sidebar = false }
             }
             .frame(height: 52)
             .background(HelixDragRegion())
@@ -350,12 +370,6 @@ private struct HelixDragRegion: NSViewRepresentable {
                 HelixNavRow("Scheduled Tasks", "calendar", selected: session.page == .scheduled) {
                     session.show(.scheduled)
                 }
-                if !session.questions.isEmpty || session.page == .questions {
-                    HelixNavRow("Questions", "questionmark.bubble", selected: session.page == .questions,
-                                hint: String(session.questions.count)) {
-                        session.show(.questions)
-                    }
-                }
             }
             .disabled(!session.connected)
             HelixSidebarList(session: session, filter: filter) { project in
@@ -365,13 +379,10 @@ private struct HelixDragRegion: NSViewRepresentable {
             }
             if !session.stopped { HelixUpdateButton(session: session) }
             Divider().padding(.vertical, 8)
-            HelixNavRow(
-                session.fixture ? "Test session" : session.provider.string("label", "Settings"),
-                "gearshape"
-            ) { session.openSettings("chatgpt") }
-            .disabled(session.stopped)
-            .padding(.bottom, 12)
-            .help("Settings…")
+            HelixAccountButton(session: session)
+                .disabled(session.stopped)
+                .padding(.bottom, 12)
+                .help("Settings…")
         }
         .padding(.horizontal, 10)
     }
@@ -417,5 +428,39 @@ private struct HelixNavRow: View {
         .accessibilityValue(hint)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hovering = $0 }
+    }
+}
+
+@MainActor private struct HelixAccountButton: View {
+    @ObservedObject private var accountNames = HelixAccountNames.shared
+    @ObservedObject var session: HelixSession
+    @State private var hover = false
+
+    var body: some View {
+        let provider = session.provider
+        let signedIn = provider.flag("connected") && !provider.flag("pending_removal")
+        let title = session.fixture ? "Test session" : accountNames.name(for: provider)
+        Button { session.openSettings("chatgpt") } label: {
+            HStack(spacing: 9) {
+                if signedIn {
+                    Text(verbatim: String(title.prefix(2)).uppercased())
+                        .font(.system(size: 9, weight: .medium))
+                        .frame(width: 21, height: 21)
+                        .background(Color.helixControl.opacity(0.32), in: Circle())
+                        .accessibilityHidden(true)
+                }
+                Text(verbatim: title).lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "gearshape").accessibilityHidden(true)
+            }
+            .foregroundStyle(hover ? Color.helixConversation : .helixOutput)
+            .padding(.horizontal, 9)
+            .frame(height: 34)
+            .background(hover ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .accessibilityLabel(signedIn ? "Settings for " + title : title)
     }
 }

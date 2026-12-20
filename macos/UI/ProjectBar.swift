@@ -15,10 +15,12 @@ import SwiftUI
 
     private var available: Bool { session.canAssignProject && !draft.sending }
     private var project: HelixObject? { session.project }
-    private var title: String { project?.string("name") ?? "Choose project" }
+    private var taskID: String? { session.thread?["task_folder"] as? String }
+    private var title: String { taskID != nil ? "Task folder" : project?.string("name") ?? "Choose project" }
     private var hover: Bool { (overTrigger || overList) && available && !pinned && session.dialog == nil }
 
     private var hint: String {
+        if taskID != nil { return "Show this task’s files in Finder" }
         if session.active != nil { return "Finish or stop this task before changing its project." }
         if !available { return "The project is fixed for this chat." }
         return project?.string("path") ?? "Link this chat to a project"
@@ -28,6 +30,13 @@ import SwiftUI
         HStack(spacing: 0) {
             HStack(spacing: 4) {
                 Button {
+                    if let taskID {
+                        guard let folder = HelixLocalFolder.task(taskID), NSWorkspace.shared.open(folder) else {
+                            session.failure = "Couldn’t open this task’s folder."
+                            return
+                        }
+                        return
+                    }
                     preview = false
                     pinned = true
                 } label: {
@@ -36,13 +45,13 @@ import SwiftUI
                         Text(title).lineLimit(1).truncationMode(.middle)
                     }
                     .font(.system(size: 13, design: .monospaced))
-                    .foregroundStyle(project != nil || hover || pinned ? Color.helixConversation : Color.helixMuted)
+                    .foregroundStyle(project != nil || taskID != nil || hover || pinned ? Color.helixConversation : Color.helixMuted)
                     .frame(height: 32)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut("p", modifiers: [.command, .shift])
-                .accessibilityLabel(project == nil ? "Choose project" : "Change project, " + title)
+                .accessibilityLabel(taskID != nil ? hint : project == nil ? "Choose project" : "Change project, " + title)
                 .popover(isPresented: $pinned, arrowEdge: .bottom) { choices }
                 if project != nil && available {
                     Button {
@@ -58,10 +67,10 @@ import SwiftUI
                     .focused($focused)
                     .opacity(hover || pinned || focused || voiceOver ? 1 : 0)
                     .accessibilityLabel("Unlink project")
-                    .help("Unlink project. Tool access and the public search topic will reset.")
+                    .help("Unlink this chat from the project")
                 }
             }
-            .disabled(!available)
+            .disabled(!available && taskID == nil)
             .help(hint)
             .onHover { overTrigger = $0 }
             Spacer(minLength: 0)
@@ -124,12 +133,6 @@ import SwiftUI
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if !draft.grants.isEmpty || !draft.topic.isEmpty {
-                Text("Changing projects resets tool access and the public search topic.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 9).padding(.bottom, 3)
-            }
         }
         .padding(7)
         .frame(width: 308)

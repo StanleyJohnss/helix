@@ -572,6 +572,9 @@ impl Provider {
             let visible = models(&decode(response).await?)?;
             self.current(account)?;
             self.0.state.update(account, |a| {
+                if a.display_name.is_none() {
+                    a.display_name = credentials.saved_display_name(a);
+                }
                 let previous = a.model().map(str::to_owned);
                 a.models = visible;
                 if a.model() != previous.as_deref() {

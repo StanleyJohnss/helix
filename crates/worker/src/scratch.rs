@@ -1,6 +1,6 @@
 //! An open, private scratch directory. The service owns assignment and retention.
-//! Neither a model-supplied path nor a project-relative link can select a grant.
-use super::sandbox::directory_id;
+//! Neither a model-supplied path nor a project-relative link can select a cleanup target.
+use super::launch::directory_id;
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::{CStr, CString},
