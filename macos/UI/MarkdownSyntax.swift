@@ -5,7 +5,7 @@ import SwiftUI
 /// tool output stay literal. Coloring never changes text or the copy payload.
 enum MarkdownSyntax {
     private enum Ink {
-        case comment, string, literal, keyword, name, removed
+        case comment, string, literal, keyword, name, added, removed
 
         func color(dark: Bool) -> Color {
             let rgb: Int
@@ -15,7 +15,8 @@ enum MarkdownSyntax {
             case .literal: rgb = dark ? 0xF7B786 : 0x924111
             case .keyword: rgb = dark ? 0xD6AFF6 : 0x7840A3
             case .name: rgb = dark ? 0x8CCAF8 : 0x135D9C
-            case .removed: rgb = dark ? 0xFF9A9F : 0xAA2B38
+            case .added: rgb = dark ? 0x4EC9B0 : 0x187143
+            case .removed: rgb = dark ? 0xFF5955 : 0xAA2B38
             }
             return Color(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
                          blue: Double(rgb & 255) / 255)
@@ -71,7 +72,7 @@ enum MarkdownSyntax {
             (.keyword, #"(?i:\b(?:select|as|from|where|and|or|order|by|group|join|on|inner|left|right|limit|insert|into|values|update|set|create|table|delete|not|null)\b)"#),
             (.name, call)
         ])
-        add("diff patch", [(.name, #"^@@.*"#), (.string, #"^\+.*"#), (.removed, #"^-.*"#)])
+        add("diff patch", [(.name, #"^@@.*"#), (.added, #"^\+.*"#), (.removed, #"^-.*"#)])
         return result
     }()
 

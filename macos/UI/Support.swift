@@ -112,23 +112,24 @@ extension Color {
         })
     }
 
-    static let helixComposer = adaptive(srgb(0xFFFFFF), 0x182D3E)
-    static let helixProjectStrip = adaptive(srgb(0xF2F2F2), 0x0F2232)
-    static let helixComposerLine = adaptive(srgb(0x000000, alpha: 0.12), 0x263848, highContrast: 0x718392)
-    static let helixPlaceholder = adaptive(srgb(0x000000, alpha: 0.42), 0x8799AB, highContrast: 0xB4C2D2)
+    static let helixAccent = adaptive(.controlAccentColor, 0x3183D8, highContrast: 0x75BFFF)
+    static let helixComposer = adaptive(srgb(0xFFFFFF), 0x2D2D2D)
+    static let helixProjectStrip = adaptive(srgb(0xF2F2F2), 0x252525)
+    static let helixComposerLine = adaptive(srgb(0x000000, alpha: 0.12), 0x414141, highContrast: 0x858585)
+    static let helixPlaceholder = adaptive(srgb(0x000000, alpha: 0.42), 0xA0A0A0, highContrast: 0xCACACA)
     static let helixPersistent = adaptive(NSColor(srgbRed: 0.54, green: 0.24, blue: 0.60, alpha: 1), 0xE4C8F4)
-    static let helixControl = adaptive(srgb(0x000000, alpha: 0.50), 0x899AA9, highContrast: 0xB4C2D2)
-    static let helixCanvas = adaptive(srgb(0xFFFFFF), 0x011627)
-    static let helixSurface = adaptive(srgb(0xFFFFFF), 0x102434)
-    static let helixConversation = adaptive(srgb(0x0D0D0D), 0xD5DEEB, highContrast: 0xFFFFFF)
-    static let helixMuted = adaptive(srgb(0x000000, alpha: 0.52), 0x788A99, highContrast: 0xBBCAD8)
-    static let helixPanel = adaptive(srgb(0x000000, alpha: 0.036), 0x102434)
-    static let helixPanelLine = adaptive(srgb(0x000000, alpha: 0.10), 0x2B3F4E, highContrast: 0x708291)
-    static let helixGuide = adaptive(srgb(0x000000, alpha: 0.09), 0x112636, highContrast: 0x536677)
-    static let helixChip = adaptive(srgb(0x000000, alpha: 0.045), 0x0B1F30)
-    static let helixChipText = adaptive(srgb(0x000000, alpha: 0.72), 0x909CAA, highContrast: 0xD5DEEB)
-    static let helixOutput = adaptive(srgb(0x000000, alpha: 0.76), 0x9AA6B4, highContrast: 0xD5DEEB)
-    static let helixSidebar = adaptive(srgb(0xF6F6F6), 0x081D2D)
+    static let helixControl = adaptive(srgb(0x000000, alpha: 0.50), 0xA3A3A3, highContrast: 0xCACACA)
+    static let helixCanvas = adaptive(srgb(0xFFFFFF), 0x191919)
+    static let helixSurface = adaptive(srgb(0xFFFFFF), 0x262626)
+    static let helixConversation = adaptive(srgb(0x0D0D0D), 0xD9D9D8, highContrast: 0xFFFFFF)
+    static let helixMuted = adaptive(srgb(0x000000, alpha: 0.52), 0x969696, highContrast: 0xD0D0D0)
+    static let helixPanel = adaptive(srgb(0x000000, alpha: 0.036), 0x262626)
+    static let helixPanelLine = adaptive(srgb(0x000000, alpha: 0.10), 0x404040, highContrast: 0x828282)
+    static let helixGuide = adaptive(srgb(0x000000, alpha: 0.09), 0x323232, highContrast: 0x696969)
+    static let helixChip = adaptive(srgb(0x000000, alpha: 0.045), 0x232323)
+    static let helixChipText = adaptive(srgb(0x000000, alpha: 0.72), 0xB0B0AF, highContrast: 0xD9D9D8)
+    static let helixOutput = adaptive(srgb(0x000000, alpha: 0.76), 0xA9A9A8, highContrast: 0xD9D9D8)
+    static let helixSidebar = adaptive(srgb(0xF6F6F6), 0x202020)
     static let helixLine = adaptive(srgb(0x000000, alpha: 0.10), 0xFFFFFF, darkAlpha: 0.10)
     static let helixTint = adaptive(srgb(0x000000, alpha: 0.055), 0xFFFFFF, darkAlpha: 0.055)
 }
@@ -151,6 +152,7 @@ extension View {
 
     func helixStandardSurface() -> some View {
         allowedDynamicRange(.standard)
+            .tint(Color.helixAccent)
     }
 }
 

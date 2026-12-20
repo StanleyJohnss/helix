@@ -321,27 +321,6 @@ private struct HelixDragRegion: NSViewRepresentable {
     }
 }
 
-/// The mascot from helixTemplate@2x, drawn on the same 36-unit grid.
-/// The sidebar is larger than the menu-bar bitmap, including on Retina.
-private struct HelixMascot: Shape {
-    func path(in rect: CGRect) -> Path {
-        var mark = Path()
-        mark.move(to: CGPoint(x: 7.5, y: 8.2))
-        mark.addCurve(to: CGPoint(x: 22, y: 4.5), control1: CGPoint(x: 8.3, y: 0.9), control2: CGPoint(x: 17.8, y: -1.5))
-        mark.addCurve(to: CGPoint(x: 31.8, y: 14.5), control1: CGPoint(x: 28.4, y: 2.4), control2: CGPoint(x: 33.3, y: 8.2))
-        mark.addCurve(to: CGPoint(x: 28, y: 28.6), control1: CGPoint(x: 37.4, y: 18.8), control2: CGPoint(x: 35, y: 27.7))
-        mark.addCurve(to: CGPoint(x: 14, y: 32.1), control1: CGPoint(x: 26.4, y: 35), control2: CGPoint(x: 18.4, y: 37))
-        mark.addCurve(to: CGPoint(x: 3.8, y: 22), control1: CGPoint(x: 7.8, y: 34.1), control2: CGPoint(x: 1.9, y: 28.2))
-        mark.addCurve(to: CGPoint(x: 7.5, y: 8.2), control1: CGPoint(x: -1.2, y: 17.7), control2: CGPoint(x: 1, y: 9.5))
-        mark.closeSubpath()
-        for x: CGFloat in [13.1, 20.6] {
-            mark.addRoundedRect(in: CGRect(x: x, y: 12.6, width: 4.25, height: 6.7), cornerSize: CGSize(width: 2.1, height: 2.1))
-        }
-        return mark.applying(CGAffineTransform(translationX: rect.minX, y: rect.minY)
-            .scaledBy(x: rect.width / 36, y: rect.height / 36))
-    }
-}
-
 @MainActor private struct HelixSidebar: View {
     @ObservedObject var session: HelixSession
     @State private var filter = ""
@@ -352,9 +331,8 @@ private struct HelixMascot: Shape {
         VStack(spacing: 0) {
             HStack(spacing: 7) {
                 HStack(spacing: 7) {
-                    HelixMascot()
-                        .fill(style: FillStyle(eoFill: true))
-                        .frame(width: 26, height: 26)
+                    HelixMascot(running: session.connected && session.active?.string("status") == "running")
+                        .frame(width: HelixMascot.size, height: HelixMascot.size)
                         .accessibilityHidden(true)
                     Text("Helix")
                         .font(.system(size: 19, weight: .bold, design: .rounded))
