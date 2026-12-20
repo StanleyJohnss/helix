@@ -48,9 +48,16 @@ import SwiftUI
                 Spacer(minLength: 0)
             }
             .onHover { hover = $0 }
+            .onChange(of: pinned) { _, open in if !open { hover = false } }
+            .onDisappear { hover = false }
             .padding(.horizontal, 15)
             .frame(height: 40)
-            .background(Color.helixProjectStrip, in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16))
+            .background(Color.helixProjectStrip, in: UnevenRoundedRectangle(topLeadingRadius: 14, topTrailingRadius: 14))
+            .overlay {
+                UnevenRoundedRectangle(topLeadingRadius: 14, topTrailingRadius: 14)
+                    .strokeBorder(Color.helixComposerLine, lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
         }
     }
 

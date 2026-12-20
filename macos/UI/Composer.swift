@@ -39,7 +39,9 @@ struct HelixComposer: View {
     private var active: HelixObject? { session.active }
     private var modelName: String {
         let model = session.selectedModel
-        return model.string("display_name", model.string("slug", "Choose model"))
+        let raw = model.string("display_name")
+        let name = HelixFormat.modelName(raw.isEmpty ? model.string("slug") : raw)
+        return name.isEmpty ? "Choose model" : name
     }
     private var selectedEffort: String {
         let fallback = session.selectedModel.string("default_effort")
@@ -126,7 +128,7 @@ struct HelixComposer: View {
             }
             if active == nil && (session.composingNewChat || session.thread?.flag("empty") == true) {
                 HelixProjectBar(session: session, draft: draft, threadID: threadID)
-                    .padding(.horizontal, 13)
+                    .padding(.horizontal, 18)
                     .padding(.bottom, -8)
                     .zIndex(1)
             }
@@ -180,8 +182,10 @@ struct HelixComposer: View {
         }
         .disabled(draft.sending)
         .padding(.horizontal, 8).padding(.top, answering ? 7 : tight ? 10 : 16).padding(.bottom, 8)
-        .background(Color.helixComposer, in: border)
-        .shadow(color: .black.opacity(0.05), radius: 7, y: 2)
+        .background {
+            border.fill(Color.helixComposer)
+                .shadow(color: .black.opacity(0.05), radius: 7, y: 2)
+        }
         .overlay {
             border.strokeBorder(hoveringFiles ? Color.accentColor : Color.helixComposerLine,
                                 lineWidth: hoveringFiles ? 2 : 0.75)
@@ -218,7 +222,7 @@ struct HelixComposer: View {
             Spacer(minLength: 4)
 
             HelixUsageControl(session: session)
-                .padding(.trailing, 9)
+                .padding(.trailing, 4)
 
             Button { showModel = true } label: {
                 HelixEffortLabel(model: modelName, effort: selectedEffort, presented: showModel)
@@ -236,7 +240,7 @@ struct HelixComposer: View {
                 )
             }
 
-            Spacer().frame(width: 15)
+            Spacer().frame(width: 8)
 
             if let run = active {
                 let quiet = ["waiting", "paused"].contains(run.string("status")) &&
@@ -444,6 +448,8 @@ private struct HelixMessageEditor: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = HelixDraftTextView.scrollableTextView()
         scroll.drawsBackground = false
+        scroll.backgroundColor = .clear
+        scroll.contentView.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
@@ -451,6 +457,7 @@ private struct HelixMessageEditor: NSViewRepresentable {
         text.attach = { [weak coordinator = context.coordinator] urls in coordinator?.parent.attach(urls) }
         text.pasteImage = { [weak coordinator = context.coordinator] data in coordinator?.parent.paste(data) }
         text.drawsBackground = false
+        text.backgroundColor = .clear
         text.isRichText = false
         text.importsGraphics = false
         text.allowsUndo = true
@@ -473,6 +480,8 @@ private struct HelixMessageEditor: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.parent = self
         text.isEditable = !draft.sending
+        text.textColor = NSColor(Color.helixConversation)
+        text.insertionPointColor = NSColor(Color.helixConversation)
         if !text.hasMarkedText(), text.font != type.editor {
             text.font = type.editor
         }

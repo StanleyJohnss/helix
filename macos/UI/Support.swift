@@ -52,6 +52,16 @@ enum HelixFormat {
         NSPasteboard.general.setString(string, forType: .string)
     }
 
+    static func modelName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return trimmed.replacingOccurrences(
+            of: #"^(GPT-\d+(?:\.\d+)?)-([A-Za-z])"#,
+            with: "$1 $2",
+            options: .regularExpression
+        )
+    }
+
     static func icon(_ event: HelixObject) -> String {
         let tool = event.object("data").string("tool", event.string("kind")).lowercased()
         if tool.contains("search") || tool == "source" { return "magnifyingglass" }
@@ -85,35 +95,63 @@ enum HelixFormat {
 }
 
 extension Color {
-    private static func adaptive(_ light: NSColor, _ dark: Int, highContrast: Int? = nil) -> Color {
+    // Keep every surface in explicit sRGB with standard 1.0 headroom so XDR displays
+    // never show brightness seams between SwiftUI layers and AppKit backing views.
+    private static func srgb(_ hex: Int, alpha: CGFloat = 1) -> NSColor {
+        NSColor(srgbRed: CGFloat((hex >> 16) & 255) / 255,
+                green: CGFloat((hex >> 8) & 255) / 255,
+                blue: CGFloat(hex & 255) / 255, alpha: alpha)
+    }
+
+    private static func adaptive(_ light: NSColor, _ dark: Int, darkAlpha: CGFloat = 1, highContrast: Int? = nil) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let match = appearance.bestMatch(from: [.accessibilityHighContrastDarkAqua, .darkAqua, .aqua])
             guard match != .aqua else { return light }
             let rgb = match == .accessibilityHighContrastDarkAqua ? highContrast ?? dark : dark
-            return NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
-                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+            return srgb(rgb, alpha: darkAlpha)
         })
     }
 
-    static let helixComposer = adaptive(.textBackgroundColor, 0x182D3E)
-    static let helixProjectStrip = adaptive(NSColor(white: 0.95, alpha: 1), 0x0F2232)
-    static let helixComposerLine = adaptive(.separatorColor, 0x263848, highContrast: 0x718392)
-    static let helixPlaceholder = adaptive(.secondaryLabelColor, 0x8799AB, highContrast: 0xB4C2D2)
+    static let helixComposer = adaptive(srgb(0xFFFFFF), 0x182D3E)
+    static let helixProjectStrip = adaptive(srgb(0xF2F2F2), 0x0F2232)
+    static let helixComposerLine = adaptive(srgb(0x000000, alpha: 0.12), 0x263848, highContrast: 0x718392)
+    static let helixPlaceholder = adaptive(srgb(0x000000, alpha: 0.42), 0x8799AB, highContrast: 0xB4C2D2)
     static let helixPersistent = adaptive(NSColor(srgbRed: 0.54, green: 0.24, blue: 0.60, alpha: 1), 0xE4C8F4)
-    static let helixControl = adaptive(.secondaryLabelColor, 0x899AA9, highContrast: 0xB4C2D2)
-    static let helixCanvas = adaptive(.textBackgroundColor, 0x011627)
-    static let helixSurface = adaptive(.textBackgroundColor, 0x102434)
-    static let helixConversation = adaptive(.labelColor, 0xD5DEEB, highContrast: 0xFFFFFF)
-    static let helixMuted = adaptive(.secondaryLabelColor, 0x788A99, highContrast: 0xBBCAD8)
-    static let helixPanel = adaptive(.black.withAlphaComponent(0.036), 0x102434)
-    static let helixPanelLine = adaptive(.separatorColor, 0x2B3F4E, highContrast: 0x708291)
-    static let helixGuide = adaptive(.black.withAlphaComponent(0.09), 0x112636, highContrast: 0x536677)
-    static let helixChip = adaptive(.black.withAlphaComponent(0.045), 0x0B1F30)
-    static let helixChipText = adaptive(.black.withAlphaComponent(0.72), 0x909CAA, highContrast: 0xD5DEEB)
-    static let helixOutput = adaptive(.black.withAlphaComponent(0.76), 0x9AA6B4, highContrast: 0xD5DEEB)
-    static let helixSidebar = adaptive(NSColor(white: 0.965, alpha: 1), 0x081D2D)
-    static let helixLine = Color.primary.opacity(0.10)
-    static let helixTint = Color.primary.opacity(0.055)
+    static let helixControl = adaptive(srgb(0x000000, alpha: 0.50), 0x899AA9, highContrast: 0xB4C2D2)
+    static let helixCanvas = adaptive(srgb(0xFFFFFF), 0x011627)
+    static let helixSurface = adaptive(srgb(0xFFFFFF), 0x102434)
+    static let helixConversation = adaptive(srgb(0x0D0D0D), 0xD5DEEB, highContrast: 0xFFFFFF)
+    static let helixMuted = adaptive(srgb(0x000000, alpha: 0.52), 0x788A99, highContrast: 0xBBCAD8)
+    static let helixPanel = adaptive(srgb(0x000000, alpha: 0.036), 0x102434)
+    static let helixPanelLine = adaptive(srgb(0x000000, alpha: 0.10), 0x2B3F4E, highContrast: 0x708291)
+    static let helixGuide = adaptive(srgb(0x000000, alpha: 0.09), 0x112636, highContrast: 0x536677)
+    static let helixChip = adaptive(srgb(0x000000, alpha: 0.045), 0x0B1F30)
+    static let helixChipText = adaptive(srgb(0x000000, alpha: 0.72), 0x909CAA, highContrast: 0xD5DEEB)
+    static let helixOutput = adaptive(srgb(0x000000, alpha: 0.76), 0x9AA6B4, highContrast: 0xD5DEEB)
+    static let helixSidebar = adaptive(srgb(0xF6F6F6), 0x081D2D)
+    static let helixLine = adaptive(srgb(0x000000, alpha: 0.10), 0xFFFFFF, darkAlpha: 0.10)
+    static let helixTint = adaptive(srgb(0x000000, alpha: 0.055), 0xFFFFFF, darkAlpha: 0.055)
+}
+
+private struct HelixCleanScrollModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        let hidden = content.scrollContentBackground(.hidden)
+        if #available(macOS 26.0, *) {
+            hidden.scrollEdgeEffectHidden(true, for: .all)
+        } else {
+            hidden
+        }
+    }
+}
+
+extension View {
+    func helixCleanScroll() -> some View {
+        modifier(HelixCleanScrollModifier())
+    }
+
+    func helixStandardSurface() -> some View {
+        allowedDynamicRange(.standard)
+    }
 }
 
 /// One consistent hit area for icon buttons, including the keyboard focus ring.
@@ -121,13 +159,16 @@ struct HelixIconButton: View {
     let icon: String
     let label: String
     var size: CGFloat = 29
+    var circular = false
     var action: () -> Void
     @State private var hover = false
+    @Environment(\.isEnabled) private var isEnabled
 
-    init(_ icon: String, _ label: String, size: CGFloat = 29, action: @escaping () -> Void) {
+    init(_ icon: String, _ label: String, size: CGFloat = 29, circular: Bool = false, action: @escaping () -> Void) {
         self.icon = icon
         self.label = label
         self.size = size
+        self.circular = circular
         self.action = action
     }
 
@@ -136,13 +177,23 @@ struct HelixIconButton: View {
             Image(systemName: icon)
                 .font(.system(size: size < 26 ? 12 : 14, weight: .medium))
                 .frame(width: size, height: size)
-                .background(hover ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .background {
+                    if hover && isEnabled {
+                        if circular {
+                            Circle().fill(Color.helixTint)
+                        } else {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.helixTint)
+                        }
+                    }
+                }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(label)
         .accessibilityLabel(label)
-        .onHover { hover = $0 }
+        .onHover { hover = $0 && isEnabled }
+        .onChange(of: isEnabled) { _, enabled in if !enabled { hover = false } }
+        .onDisappear { hover = false }
     }
 }
 

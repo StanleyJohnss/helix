@@ -374,6 +374,7 @@ struct HelixRow: Identifiable {
                            draft.expanded[active] == nil { draft.expanded[active] = true }
                     })
                 }
+                .helixCleanScroll()
                 .coordinateSpace(name: "chat")
                 .onAppear {
                     let row = session.locating ?? (draft.pinned ? nil : draft.visibleRow)
@@ -407,13 +408,14 @@ struct HelixRow: Identifiable {
                 .padding(.bottom, jumpSpace)
                 .overlay(alignment: .bottom) {
                     if away && height >= 104 {
-                        HelixIconButton("arrow.down", "Jump to latest", size: 30) {
+                        HelixIconButton("arrow.down", "Jump to latest", size: 30, circular: true) {
                             seeking = nil
                             draft.pinned = true
                             proxy.scrollTo("tail", anchor: .bottom)
                         }
-                        .background(.regularMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(Color.helixLine))
+                        .background(Color.helixSurface, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.helixComposerLine))
+                        .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
                         .padding(.bottom, 7)
                     }
                 }

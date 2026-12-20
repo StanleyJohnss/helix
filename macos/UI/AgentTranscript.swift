@@ -187,11 +187,12 @@ struct HelixAgentHistory {
                 }
                 Spacer(minLength: 0)
                 if away {
-                    HelixIconButton("arrow.down", "Jump to latest message", size: compact ? 24 : 28) {
+                    HelixIconButton("arrow.down", "Jump to latest message", size: compact ? 24 : 28, circular: true) {
                         following = true
                         jump += 1
                     }
-                    .background(Color.helixTint, in: Circle())
+                    .background(Color.helixSurface, in: Circle())
+                    .overlay(Circle().strokeBorder(Color.helixComposerLine))
                 }
             }
             .padding(.horizontal, 14)

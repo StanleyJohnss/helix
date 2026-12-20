@@ -112,14 +112,17 @@ struct HelixSettings: View {
                 }
                 .frame(maxWidth: 620, alignment: .leading)
                 .padding(.horizontal, 30)
-                .padding(.vertical, 24)
+                .padding(.top, 36)
+                .padding(.bottom, 24)
                 .frame(maxWidth: .infinity)
             }
+            .helixCleanScroll()
             .scrollBounceBehavior(.basedOnSize)
             .id(selection)
             .onChange(of: selection, initial: true) { refresh(selection) }
         }
         .background(Color.helixCanvas)
+        .helixStandardSurface()
         .onChange(of: service.stopped) {
             if !service.stopped { refresh(selection) }
         }
@@ -170,7 +173,7 @@ struct HelixSettings: View {
             .disabled(plan.pending != nil || mail.pending != nil)
         }
         .padding(10)
-        .padding(.top, 14)
+        .padding(.top, 36)
         .frame(width: 188)
         .background(Color.helixSidebar)
     }
@@ -195,6 +198,7 @@ private struct SettingsNavigationButton: View {
     let selected: Bool
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
 
     init(_ title: String, symbol: String, selected: Bool = false, action: @escaping () -> Void) {
         self.title = title
@@ -204,19 +208,25 @@ private struct SettingsNavigationButton: View {
     }
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            hovering = false
+            action()
+        } label: {
             HStack(spacing: 9) {
                 Image(systemName: symbol).frame(width: 17).accessibilityHidden(true)
                 Text(title).fontWeight(selected ? .medium : .regular)
             }
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: 33, alignment: .leading)
-            .background(selected ? Color.primary.opacity(0.092) : hovering ? .helixTint : .clear,
+            .background(selected ? Color.primary.opacity(0.092) : (hovering && isEnabled) ? .helixTint : .clear,
                         in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .focusEffectDisabled()
+        .onHover { hovering = $0 && isEnabled }
+        .onChange(of: isEnabled) { _, enabled in if !enabled { hovering = false } }
+        .onDisappear { hovering = false }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

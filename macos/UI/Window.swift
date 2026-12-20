@@ -103,6 +103,8 @@ struct HelixWindow: View {
         }
         .font(typography.regular(13))
         .environment(\.helixType, typography)
+        .background(Color.helixCanvas)
+        .helixStandardSurface()
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
             guard let checked = HelixFormat.webURL(url.absoluteString) else { return .discarded }
@@ -426,6 +428,7 @@ private struct HelixNavRow: View {
     let hint: String
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
 
     init(_ title: String, _ icon: String, selected: Bool = false, hint: String = "", action: @escaping () -> Void) {
         self.title = title
@@ -450,7 +453,7 @@ private struct HelixNavRow: View {
             .padding(.leading, 2.5)
             .padding(.trailing, 10)
             .frame(height: 33)
-            .background(selected ? Color.primary.opacity(0.092) : hovering ? .helixTint : Color.clear,
+            .background(selected ? Color.primary.opacity(0.092) : (hovering && isEnabled) ? .helixTint : Color.clear,
                         in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
@@ -458,7 +461,9 @@ private struct HelixNavRow: View {
         .accessibilityLabel(title)
         .accessibilityValue(hint)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .onHover { hovering = $0 }
+        .onHover { hovering = $0 && isEnabled }
+        .onChange(of: isEnabled) { _, enabled in if !enabled { hovering = false } }
+        .onDisappear { hovering = false }
     }
 }
 
@@ -471,7 +476,10 @@ private struct HelixNavRow: View {
         let provider = session.provider
         let signedIn = provider.flag("connected") && !provider.flag("pending_removal")
         let title = session.fixture ? "Test session" : accountNames.name(for: provider)
-        Button { session.openSettings("chatgpt") } label: {
+        Button {
+            hover = false
+            session.openSettings("chatgpt")
+        } label: {
             HStack(spacing: 9) {
                 if signedIn {
                     Text(verbatim: String(title.prefix(2)).uppercased())
@@ -492,6 +500,7 @@ private struct HelixNavRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
+        .onDisappear { hover = false }
         .accessibilityLabel(signedIn ? "Settings for " + title : title)
     }
 }

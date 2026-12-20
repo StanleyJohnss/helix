@@ -168,7 +168,10 @@ import SwiftUI
                 ForEach(versions.indices, id: \.self) { index in
                     let row = versions[index]
                     let version = row.number("revision")
-                    Button { select(version) } label: {
+                    Button {
+                        hovered = nil
+                        select(version)
+                    } label: {
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 5) {
                                 HStack(spacing: 5) {
@@ -186,7 +189,11 @@ import SwiftUI
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .onHover { hovered = $0 ? version : nil }
+                    .onHover { inside in
+                        if inside { hovered = version }
+                        else if hovered == version { hovered = nil }
+                    }
+                    .onDisappear { if hovered == version { hovered = nil } }
                     Divider().padding(.horizontal, 8)
                 }
                 if let failure {

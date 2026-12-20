@@ -192,7 +192,7 @@ enum HelixDialog: Identifiable {
         }
         // Keep the original selection visible if a catalog refresh removed it.
         // Only the user can switch to another model.
-        return ["slug": slug, "display_name": slug == "gpt-6.3-astra" ? "GPT-6.3 Astra" : slug,
+        return ["slug": slug, "display_name": HelixFormat.modelName(slug == "gpt-6.3-astra" ? "GPT-6.3 Astra" : slug),
                 "effort_levels": [String](), "persistent_available": false, "unavailable": true]
     }
 

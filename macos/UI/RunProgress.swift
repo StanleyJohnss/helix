@@ -91,15 +91,20 @@ private struct HelixShimmer: ViewModifier {
             if active && !reduceMotion && contrast == .standard {
                 GeometryReader { geometry in
                     let width = min(150, max(54, geometry.size.width * 0.66))
-                    let shine = scheme == .dark ? Color.white : Color.black
+                    let shine = scheme == .dark ? Color.white : Color.black.opacity(0.72)
                     LinearGradient(colors: [.clear, shine.opacity(0.28), shine, shine.opacity(0.28), .clear],
                                    startPoint: .bottomLeading, endPoint: .topTrailing)
                         .frame(width: width)
                         .offset(x: sweep ? geometry.size.width : -width)
                         .animation(.linear(duration: 1.85).repeatForever(autoreverses: false), value: sweep)
                         .onAppear { sweep = true }
-                        .onDisappear { sweep = false }
+                        .onDisappear {
+                            var transaction = Transaction()
+                            transaction.disablesAnimations = true
+                            withTransaction(transaction) { sweep = false }
+                        }
                 }
+                .clipped()
                 .mask(content.foregroundStyle(.white))
                 .accessibilityHidden(true)
                 .allowsHitTesting(false)
@@ -119,8 +124,8 @@ struct HelixLiveLabel: View {
                 Text(verbatim: "· " + progress.detail).lineLimit(1).help(progress.detail)
             }
         }
-        .foregroundStyle(Color.helixOutput)
         .helixShimmer(active)
+        .foregroundStyle(Color.helixOutput)
     }
 }
 

@@ -115,17 +115,22 @@ struct HelixUsageControl: View {
                             .background((warning ? Color.orange : Color.helixControl).opacity(0.13), in: Capsule())
                     }
                     ring
-                        .frame(width: 28, height: 28)
-                        .background(hovering || presented ? Color.helixLine : .clear, in: Circle())
+                        .frame(width: 24, height: 24)
                 }
+                .padding(.horizontal, 2)
+                .frame(minWidth: 28, minHeight: 28)
+                .background(hovering || presented ? Color.helixTint : .clear, in: Capsule())
                 .fixedSize()
-                .contentShape(Rectangle())
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .help(label)
             .accessibilityLabel("Context window and usage")
             .accessibilityValue(label)
             .onHover { hovering = $0 }
+            .onChange(of: presented) { _, open in if !open { hovering = false } }
+            .onDisappear { hovering = false }
         }
         .popover(isPresented: $presented, arrowEdge: .top) { details }
         .onChange(of: account) { presented = false }
@@ -134,12 +139,14 @@ struct HelixUsageControl: View {
     private var ring: some View {
         let fraction = min(1, max(0, reading.fraction ?? 0))
         return ZStack {
-            Circle().stroke(Color.helixControl.opacity(0.55), lineWidth: 2.2)
-            Circle().trim(from: 0, to: fraction)
-                .stroke(fraction >= 0.9 ? .orange : Color.helixConversation,
-                        style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
+            Circle().stroke(Color.helixControl.opacity(0.45), lineWidth: 2.0)
+            if fraction > 0.001 {
+                Circle().trim(from: 0, to: fraction)
+                    .stroke(fraction >= 0.85 ? .orange : Color.helixConversation,
+                            style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
+            }
         }
         .frame(width: 14, height: 14)
         .accessibilityHidden(true)
@@ -155,6 +162,7 @@ struct HelixUsageControl: View {
                         Spacer()
                         if let used = reading.used { Text(used).fontWeight(.medium) }
                     }
+                    contextBar
                     if reading.input != nil {
                         measure("Input tokens", value: reading.tokens)
                         measure("Cached input", value: reading.cache)
@@ -199,6 +207,11 @@ struct HelixUsageControl: View {
                 }
                 if account != nil {
                     Divider()
+                    if !paused && windows.isEmpty && previous.isEmpty {
+                        Text("Plan limit percentages appear here when returned by ChatGPT.")
+                            .foregroundStyle(.secondary).font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Button {
                         #if !HELIX_UI_TESTING
                         presented = false
@@ -222,6 +235,27 @@ struct HelixUsageControl: View {
             .frame(width: 310, alignment: .leading)
             .background(Color.helixSurface)
         }
+    }
+
+    private var contextBar: some View {
+        let used = min(1, max(0, reading.fraction ?? 0))
+        let cached = used * min(1, max(0, reading.cacheShare ?? 0))
+        return GeometryReader { track in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.helixLine)
+                if used > 0 {
+                    Capsule().fill(used >= 0.85 ? Color.orange : Color.accentColor)
+                        .frame(width: max(4, track.size.width * used))
+                }
+                if cached > 0 {
+                    Capsule().fill(Color.white.opacity(0.35))
+                        .frame(width: max(3, track.size.width * cached))
+                }
+            }
+            .clipShape(Capsule())
+        }
+        .frame(height: 6)
+        .accessibilityHidden(true)
     }
 
     private func measure(_ label: String, value: String) -> some View {
@@ -281,11 +315,14 @@ private struct UsageBar: View {
                 Text("\(limit.percent) left").fontWeight(.medium).monospacedDigit()
             }
             GeometryReader { track in
-                Capsule().fill(Color.primary.opacity(0.1))
-                    .overlay(alignment: .leading) {
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.helixLine)
+                    if limit.remaining > 0 {
                         Capsule().fill(limit.remaining < 10 ? Color.orange : Color.accentColor)
-                            .frame(width: track.size.width * limit.remaining / 100)
+                            .frame(width: max(4, track.size.width * limit.remaining / 100))
                     }
+                }
+                .clipShape(Capsule())
             }
             .frame(height: 6)
             .accessibilityHidden(true)

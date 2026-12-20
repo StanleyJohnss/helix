@@ -5,10 +5,11 @@ enum HelixTheme: String, CaseIterable {
     case system, light, dark
 
     var appearance: NSAppearance? {
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         switch self {
-        case .system: nil
-        case .light: NSAppearance(named: .aqua)
-        case .dark: NSAppearance(named: .darkAqua)
+        case .system: return nil
+        case .light: return NSAppearance(named: highContrast ? .accessibilityHighContrastAqua : .aqua)
+        case .dark: return NSAppearance(named: highContrast ? .accessibilityHighContrastDarkAqua : .darkAqua)
         }
     }
 }
@@ -80,8 +81,8 @@ struct AppearancePanel: View {
             Text("Preview").font(.headline).accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 18) {
                 Text("How do I change the text size?")
-                    .padding(.horizontal, 14).padding(.vertical, 9)
-                    .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 15))
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 21))
                     .frame(maxWidth: .infinity, alignment: .trailing)
                 Text("Press ⌘+ or ⌘− to change the size. Use ⌘0 to return to \(HelixTypography.normal) pt.")
                     .fixedSize(horizontal: false, vertical: true)

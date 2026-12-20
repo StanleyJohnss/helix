@@ -95,7 +95,9 @@ private struct HelixSourceChip: View {
         }
         .buttonStyle(.plain)
         .focused($focus)
+        .focusEffectDisabled()
         .onHover { hover = $0 }
+        .onDisappear { hover = false }
         .accessibilityLabel(source.title + ", " + source.host)
         .help(source.title + "\n" + source.url.absoluteString)
         .contextMenu {

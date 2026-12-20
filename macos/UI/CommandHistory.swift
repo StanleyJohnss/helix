@@ -229,7 +229,9 @@ struct HelixLogButton: View {
         }
         .buttonStyle(.plain)
         .focused($focused)
+        .focusEffectDisabled()
         .onHover { hover = $0 }
+        .onDisappear { hover = false }
         .accessibilityLabel(title)
         .accessibilityValue((open ? "Expanded" : "Collapsed") + (active ? ", running" : "") + (failed ? ", failed" : ""))
         .accessibilityHint(open ? "Collapse details" : "Expand details")

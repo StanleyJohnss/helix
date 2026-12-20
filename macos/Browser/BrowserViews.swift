@@ -118,7 +118,7 @@ private struct BrowserAddressBar: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Focus address").keyboardShortcut("l", modifiers: .command)
                     TextField("Search Google or enter URL", text: $address)
-                        .textFieldStyle(.plain).focused($focused).onSubmit(navigate)
+                        .textFieldStyle(.plain).focused($focused).focusEffectDisabled().onSubmit(navigate)
                         .background(AddressArea(tab: tab).allowsHitTesting(false))
                         .lineLimit(1)
                         .onAppear { address = tab.address; invalid = false }

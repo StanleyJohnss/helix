@@ -101,6 +101,8 @@ struct HelixActivityItem: Identifiable {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
+        .onChange(of: presented) { _, open in if !open { hover = false } }
+        .onDisappear { hover = false }
         .accessibilityLabel(presented ? "Hide activity" : "Show subagents and background commands")
         .accessibilityValue("\(count) active")
         .help(presented ? "Hide activity" : "Show subagents and background commands")
@@ -270,7 +272,10 @@ private struct HelixActivityRow: View {
         let state = item.state
         let showsCommand = item.kind == .command &&
             item.event.object("data").string("command").contains(where: { !$0.isWhitespace })
-        Button(action: action) {
+        Button {
+            hover = false
+            action()
+        } label: {
             HStack(spacing: 10) {
                 if item.kind == .subagent {
                     HelixAgentMark(id: item.id)
@@ -311,6 +316,7 @@ private struct HelixActivityRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
+        .onDisappear { hover = false }
         .help(item.title)
         .accessibilityHint(item.kind == .subagent ? "Read this subagent’s conversation" : "Show command details")
     }

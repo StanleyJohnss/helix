@@ -139,9 +139,16 @@ struct HelixWait {
         }
         .font(type.regular(13))
         .foregroundStyle(Color.helixConversation)
-        .background(hover || details ? Color.helixComposer : Color.helixSurface, in: Capsule(style: .circular))
+        .background {
+            Capsule(style: .circular).fill(Color.helixSurface)
+            if hover || details {
+                Capsule(style: .circular).fill(Color.helixTint)
+            }
+        }
         .overlay(Capsule(style: .circular).strokeBorder(Color.helixComposerLine).allowsHitTesting(false))
         .onHover { hover = $0 }
+        .onChange(of: details) { _, open in if !open { hover = false } }
+        .onDisappear { hover = false }
     }
 
     private func summary(_ wait: HelixWait, progress: HelixRunProgress) -> some View {
@@ -216,12 +223,21 @@ private struct InfinityLoop: NSViewRepresentable {
                 stroke.fillColor = nil
                 stroke.lineWidth = 1.55
                 stroke.lineCap = .round
+                stroke.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
                 layer?.addSublayer(stroke)
             }
             highlight.lineDashPattern = [10, 26]
         }
 
         required init?(coder: NSCoder) { nil }
+
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            layer?.contentsScale = scale
+            base.contentsScale = scale
+            highlight.contentsScale = scale
+        }
 
         func configure(animated: Bool, waiting: Bool, dark: Bool, highContrast: Bool) {
             CATransaction.begin()

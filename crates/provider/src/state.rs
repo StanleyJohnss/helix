@@ -168,7 +168,9 @@ impl Model {
     }
 
     fn is_astra(&self) -> bool {
-        self.slug == "gpt-6.3-astra" || self.display_name.eq_ignore_ascii_case("GPT-6.3 Astra")
+        self.slug == "gpt-6.3-astra"
+            || self.display_name.eq_ignore_ascii_case("GPT-6.3 Astra")
+            || self.display_name.eq_ignore_ascii_case("GPT-6.3-Astra")
     }
 
     fn persistent_available(&self) -> Option<bool> {

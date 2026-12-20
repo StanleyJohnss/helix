@@ -50,7 +50,7 @@ struct PlanStatus: Decodable {
 
     var modelSummary: String {
         guard let models, !models.isEmpty else { return "ChatGPT plan" }
-        return models.count == 1 ? models[0].display_name : "\(models.count) models available"
+        return models.count == 1 ? HelixFormat.modelName(models[0].display_name) : "\(models.count) models available"
     }
 
     @MainActor var accountName: String? {

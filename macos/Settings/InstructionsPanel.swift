@@ -103,6 +103,7 @@ struct InstructionsPanel: View {
             .autocorrectionDisabled()
             .scrollContentBackground(.hidden)
             .focused($editing)
+            .focusEffectDisabled()
             .accessibilityLabel("Global instructions")
             .overlay(alignment: .topLeading) {
                 if session.draft.isEmpty {

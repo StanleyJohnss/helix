@@ -182,6 +182,7 @@ extension View {
                 }
                 .font(type.regular(13)).fixedSize()
                 .focusable().focused($headerFocused)
+                .focusEffectDisabled()
                 .accessibilityAddTraits(.isHeader)
                 if child { agent }
                 Spacer(minLength: 0)
@@ -333,6 +334,7 @@ extension View {
             .foregroundStyle(Color.helixConversation)
             .accessibilityLabel(item.string("title"))
             .focused($activeReply, equals: item.recordID)
+            .focusEffectDisabled()
             .onSubmit { advance(item) }
             .disabled(sending)
             if page > 0 {

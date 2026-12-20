@@ -145,6 +145,7 @@ struct HelixSidebarContent {
             }
             .padding(.bottom, 12)
         }
+        .helixCleanScroll()
         .scrollIndicators(.automatic)
         .disabled(session.stopped)
         .onChange(of: filter) { foldedMatches.removeAll() }
@@ -370,7 +371,11 @@ private struct HelixThreadIndicator: View {
                 }
                 .frame(width: 9, height: 9)
                 .onAppear { revolving = true }
-                .onDisappear { revolving = false }
+                .onDisappear {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { revolving = false }
+                }
         }
     }
 }

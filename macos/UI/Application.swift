@@ -84,8 +84,10 @@ enum HelixRestartError: LocalizedError {
         session.typography.system = defaults.bool(forKey: "SystemChatFont")
         session.appearance.theme = HelixTheme(rawValue: defaults.string(forKey: "HelixTheme") ?? "") ?? .system
         #endif
-        themeChanges = session.appearance.$theme.removeDuplicates().sink { theme in
+        themeChanges = session.appearance.$theme.removeDuplicates().sink { [weak self] theme in
             NSApp.appearance = theme.appearance
+            self?.main?.invalidateShadow()
+            self?.settings?.invalidateShadow()
             #if !HELIX_UI_TESTING
             UserDefaults.standard.set(theme.rawValue, forKey: "HelixTheme")
             #endif
@@ -111,6 +113,8 @@ enum HelixRestartError: LocalizedError {
         main.titleVisibility = .hidden
         main.titlebarAppearsTransparent = true
         main.titlebarSeparatorStyle = .none
+        main.backgroundColor = NSColor(Color.helixCanvas)
+        main.isOpaque = true
         main.minSize = NSSize(width: 540, height: 460)
         main.isReleasedWhenClosed = false
         main.delegate = self
@@ -120,6 +124,10 @@ enum HelixRestartError: LocalizedError {
         let host = NSHostingView(rootView: HelixWindow(session: session))
         host.safeAreaRegions = []
         host.sizingOptions = []
+        host.wantsLayer = true
+        if #available(macOS 26.0, *) {
+            host.layer?.preferredDynamicRange = .standard
+        }
         main.contentView = host
         main.center()
         #if HELIX_UI_TESTING
@@ -265,13 +273,15 @@ enum HelixRestartError: LocalizedError {
         if settings == nil {
             let window = NSWindow(
                 contentRect: NSRect(origin: .zero, size: HelixSettings.initialSize),
-                styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false
+                styleMask: [.titled, .fullSizeContentView, .closable, .resizable], backing: .buffered, defer: false
             )
             window.isReleasedWhenClosed = false
             window.title = "Helix Settings"
+            window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
             window.backgroundColor = NSColor(Color.helixCanvas)
+            window.isOpaque = true
             window.minSize = NSSize(width: 680, height: 510)
             window.center()
             settings = window
@@ -289,7 +299,13 @@ enum HelixRestartError: LocalizedError {
         if let host = settings?.contentView as? NSHostingView<HelixSettings> {
             host.rootView = view
         } else {
-            settings?.contentView = NSHostingView(rootView: view)
+            let host = NSHostingView(rootView: view)
+            host.safeAreaRegions = []
+            host.wantsLayer = true
+            if #available(macOS 26.0, *) {
+                host.layer?.preferredDynamicRange = .standard
+            }
+            settings?.contentView = host
         }
         settings?.makeKeyAndOrderFront(nil)
         NSApp.activate()
