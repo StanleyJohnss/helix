@@ -18,7 +18,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     private let script: String?
     @Published private(set) var isPresented = false
     private var generation = UUID()
-    private var executing: (owner: String, surface: String)?
+    @Published private var executing: (owner: String, surface: String, passive: Bool)?
     private var ownedSurface: String?
     @Published private(set) var owner: String?
     @Published private(set) var paused = false
@@ -26,6 +26,17 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     @Published private(set) var state = "You’re in control"
     @Published private(set) var tabs: [HelixWebTab] = []
     @Published private(set) var current: HelixWebTab?
+
+    private var activeSurface: String? {
+        if let executing, !executing.passive { return executing.surface }
+        return ownedSurface
+    }
+
+    var controlOwner: String? {
+        if let executing, !executing.passive { return executing.owner }
+        return owner
+    }
+    var hasControl: Bool { controlOwner != nil }
 
     private override convenience init() {
         #if HELIX_UI_TESTING
@@ -59,6 +70,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         guard !clearing else { return }
         if current == nil { add(nil, owner: nil) }
         isPresented = true
+        // Only an explicit user action can bring the main window forward.
         NotificationCenter.default.post(name: Notification.Name("HelixRevealBrowserPanel"), object: self)
     }
 
@@ -66,7 +78,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         guard isPresented else { return }
         isPresented = false
         current?.dismissPicker()
-        if (executing?.surface ?? ownedSurface) == "browser" { suspendInput() }
+        if activeSurface == "browser" { suspendInput() }
     }
 
     // A mounted WebKit view can outlive a closing sidebar or a minimized
@@ -80,7 +92,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     }
 
     private func reveal(_ tab: HelixWebTab, active: () -> Bool) async throws {
-        showBrowser()
+        isPresented = true
         // SwiftUI attaches the selected web view on a later layout pass.
         for _ in 0..<60 {
             guard active(), isPresented, current === tab else { throw HelixBrowserError("Opening the browser was cancelled.") }
@@ -131,13 +143,33 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     }
 
     func select(_ tab: HelixWebTab) { current = tab }
-    func manual() { if owner != nil { handoff() } }
+    func manual() {
+        if activeSurface == "browser" { handoff() }
+    }
+
+    func hasBrowserFocus(in window: NSWindow) -> Bool {
+        guard isPresented, window.attachedSheet == nil, let tab = current, tab.web.window === window,
+              let responder = window.firstResponder as? NSView else { return false }
+        if responder === tab.web || responder.isDescendant(of: tab.web) { return true }
+        guard let editor = responder as? NSTextView, editor.isFieldEditor,
+              let field = editor.delegate as? NSTextField, let area = tab.addressArea,
+              area.window === window, field.window === window else { return false }
+        return field.convert(field.bounds, to: area).intersects(area.bounds)
+    }
+
+    @discardableResult
+    func closeFocusedTab(in window: NSWindow) -> Bool {
+        guard hasBrowserFocus(in: window), let tab = current else { return false }
+        if activeSurface == "browser" { suspendInput() }
+        close(tab)
+        return true
+    }
 
     func clearProfile() async {
         guard !clearing else { return }
         clearing = true
         defer { clearing = false }
-        if (executing?.surface ?? ownedSurface) == "browser" { suspendInput() }
+        if activeSurface == "browser" { suspendInput() }
         for tab in tabs { tab.stop() }
         current = nil
         tabs.removeAll()
@@ -145,11 +177,22 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
     }
 
-    func handoff() {
-        if let owner { stopTabs(owner: owner) }
+    @discardableResult
+    func handoffBrowserIfActive() -> Bool {
+        guard activeSurface == "browser" || activeSurface == "personal" else { return false }
+        return handoffIfActive()
+    }
+
+    func handoff() { handoffIfActive() }
+
+    @discardableResult
+    func handoffIfActive() -> Bool {
+        guard let controller = controlOwner else { return false }
+        stopTabs(owner: controller)
         suspendInput()
         paused = true
         state = "Control paused"
+        return true
     }
 
     func resume() {
@@ -199,7 +242,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             }
         }
         #endif
-        if action == "handoff" { handoff(); return ["ok": true, "paused": true] }
+        if action == "handoff" { handoff(); return ["ok": true, "paused": paused] }
         if paused { return ["ok": false, "error": "Use Resume Control in Helix to continue.", "requires_user": true] }
         guard HelixBrowserSafety.unlocked() else {
             return ["ok": false, "error": "Unlock this Mac to continue.", "requires_user": true]
@@ -211,7 +254,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         let passive = action == "status" || action == "tabs"
         if !passive, owner != caller { suspendInput() }
         let lease = generation
-        executing = (caller, surface)
+        executing = (caller, surface, passive)
         defer { if generation == lease { executing = nil } }
         let active = { [weak self] in
             !Task.isCancelled && self?.generation == lease && HelixBrowserSafety.unlocked()

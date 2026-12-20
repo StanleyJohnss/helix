@@ -26,7 +26,7 @@ struct HelixBrowserPanel: View {
                 .frame(height: 52)
                 BrowserAddressBar(tab: tab, address: $address, focused: $addressFocused, invalid: $invalid, broker: broker)
                     .id(tab.id)
-                if broker.paused || broker.owner != nil {
+                if broker.paused || broker.hasControl {
                     HStack {
                         Label(broker.paused ? "Control paused" : "Helix is in control",
                               systemImage: broker.paused ? "pause.circle" : "cursorarrow")
@@ -36,7 +36,6 @@ struct HelixBrowserPanel: View {
                             Button("Resume Control", action: broker.resume)
                         } else {
                             Button("Take Control", action: broker.handoff)
-                                .keyboardShortcut(.cancelAction)
                         }
                     }
                     .controlSize(.small)
@@ -52,6 +51,7 @@ struct HelixBrowserPanel: View {
             }
         }
         .frame(minWidth: 280, maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
+        .font(.system(size: 13))
         .background(Color.helixSidebar)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Browser")
@@ -89,9 +89,7 @@ private struct BrowserAddressBar: View {
     let broker: HelixBrowserBroker
 
     private func navigate() {
-        let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let input = raw.contains("://") ? raw : "https://" + raw
-        guard let url = HelixBrowserSafety.webURL(input) else { invalid = true; return }
+        guard let url = HelixBrowserSafety.destination(for: address) else { invalid = true; return }
         broker.manual()
         invalid = false
         focused = false
@@ -119,8 +117,9 @@ private struct BrowserAddressBar: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Focus address").keyboardShortcut("l", modifiers: .command)
-                    TextField("Enter a web address", text: $address)
+                    TextField("Search Google or enter URL", text: $address)
                         .textFieldStyle(.plain).focused($focused).onSubmit(navigate)
+                        .background(AddressArea(tab: tab).allowsHitTesting(false))
                         .lineLimit(1)
                         .onAppear { address = tab.address; invalid = false }
                         .onChange(of: tab.address) { _, value in
@@ -131,7 +130,7 @@ private struct BrowserAddressBar: View {
                         }
                     if invalid {
                         Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
-                            .help("Enter an HTTP or HTTPS address.").accessibilityLabel("Invalid address")
+                            .help("Enter a search or an HTTP or HTTPS address.").accessibilityLabel("Invalid address")
                     }
                     if tab.loading { ProgressView().controlSize(.small) }
                 }
@@ -147,6 +146,18 @@ private struct BrowserAddressBar: View {
         }
         .padding(.horizontal, 10).padding(.bottom, 10)
     }
+}
+
+/// AppKit can dispatch Close Tab before SwiftUI has updated FocusState.
+/// Keep an anchor for the address editor in this tab's own coordinate system.
+private struct AddressArea: NSViewRepresentable {
+    let tab: HelixWebTab
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        tab.addressArea = view
+        return view
+    }
+    func updateNSView(_ view: NSView, context: Context) {}
 }
 
 @MainActor
@@ -187,13 +198,16 @@ private struct BrowserWebContainer: NSViewRepresentable {
         init(tab: HelixWebTab, broker: HelixBrowserBroker) {
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) {
                 [weak tab, weak broker] event in
-                guard let broker, let tab, broker.isPresented, broker.current === tab, broker.owner != nil,
+                guard let broker, let tab, broker.isPresented, broker.current === tab, broker.hasControl,
                       let window = tab.web.window, event.window === window else { return event }
                 if event.type == .keyDown {
-                    if let responder = window.firstResponder as? NSView,
-                       responder === tab.web || responder.isDescendant(of: tab.web) { broker.handoff() }
+                    guard !event.modifierFlags.contains(.command), broker.hasBrowserFocus(in: window) else { return event }
+                    if event.keyCode == 53 {
+                        return broker.handoffBrowserIfActive() ? nil : event
+                    }
+                    broker.manual()
                 } else if tab.web.visibleRect.contains(tab.web.convert(event.locationInWindow, from: nil)) {
-                    broker.handoff()
+                    broker.manual()
                 }
                 return event
             }
@@ -223,11 +237,11 @@ private struct BrowserPageState: View {
             VStack(spacing: 10) {
                 Image(systemName: "globe").font(.system(size: 30, weight: .light)).foregroundStyle(.secondary)
                 Text("Helix Browser").font(.title3.weight(.semibold))
-                Text("Enter an address or open a link from chat. Your sign-ins stay in Helix.")
+                Text("Search Google, enter a web address or open a link from chat.")
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: 240)
-                Button("Enter Address", action: focus).padding(.top, 4)
+                Button("Search or Browse", action: focus).padding(.top, 4)
             }
             .padding(.horizontal, 16)
             .frame(maxWidth: .infinity, maxHeight: .infinity)

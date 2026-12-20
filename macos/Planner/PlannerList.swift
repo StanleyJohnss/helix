@@ -33,12 +33,16 @@ struct PlannerQuery {
 
 @MainActor
 struct PlannerList<Create: View>: View {
+    @Environment(\.helixType) private var type
     let tasks: [PlannerSchedule]
     let context: PlannerContext
     let width: CGFloat
     @Binding var query: PlannerQuery
     @Binding var selected: String?
     @Binding var scrollPosition: String?
+    let changing: Bool
+    let runNow: (PlannerSchedule) -> Void
+    let delete: (PlannerSchedule) -> Void
     @ViewBuilder let create: () -> Create
 
     private var narrow: Bool { width < 650 }
@@ -52,7 +56,7 @@ struct PlannerList<Create: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
                 Text("Scheduled")
-                    .font(.system(size: narrow ? 21 : 24, design: .monospaced))
+                    .font(type.medium(narrow ? 21 : 24))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 if !narrow && !tasks.isEmpty { controls.frame(maxWidth: 280) }
@@ -85,7 +89,7 @@ struct PlannerList<Create: View>: View {
                         Text("Schedule").frame(width: column, alignment: .leading)
                     }
                     .foregroundStyle(Color.helixOutput)
-                    .font(.system(size: 13, design: .monospaced))
+                    .font(type.medium(13))
                     .padding(.horizontal, inset + 12)
                     .padding(.top, 22)
                 }
@@ -122,6 +126,16 @@ struct PlannerList<Create: View>: View {
                        now: now, selected: selected == task.id) {
                 selected = task.id
             }
+            .contextMenu {
+                if task.canRunNow {
+                    Button("Run Now", systemImage: "play.fill") { runNow(task) }
+                        .disabled(changing)
+                }
+                if task.canDelete {
+                    Button("Delete task…", systemImage: "trash", role: .destructive) { delete(task) }
+                        .disabled(changing)
+                }
+            }
         }
     }
 
@@ -154,7 +168,7 @@ struct PlannerList<Create: View>: View {
                 Image(systemName: "magnifyingglass").accessibilityHidden(true)
                 TextField("Search", text: $query.search, prompt: Text("Search").foregroundColor(.helixControl))
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13, design: .monospaced))
+                    .font(type.regular(13))
                     .accessibilityLabel("Search tasks, instructions and projects")
                     .foregroundStyle(Color.helixConversation)
                     .onExitCommand { query.search = "" }
@@ -171,6 +185,7 @@ struct PlannerList<Create: View>: View {
 }
 
 private struct PlannerRow: View {
+    @Environment(\.helixType) private var type
     let task: PlannerSchedule
     let context: PlannerContext
     let column: CGFloat?
@@ -182,11 +197,11 @@ private struct PlannerRow: View {
     private var issue: String? { task.status == "active" ? context.planIssue(for: task) : nil }
 
     private var next: String {
+        if task.activeRun != nil { return task.last?.status.capitalized ?? "In progress" }
         if task.ended || task.status == "paused" { return task.status.capitalized }
         if issue != nil { return "Needs setup" }
         if task.blocked != nil { return "Waiting" }
         if task.pending != nil { return "Pending" }
-        if task.activeRun != nil { return task.last?.status.capitalized ?? "In progress" }
         return task.nextLabel(at: now)
     }
 
@@ -197,6 +212,7 @@ private struct PlannerRow: View {
             HStack(alignment: .firstTextBaseline, spacing: 16) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(verbatim: task.title)
+                        .font(type.regular(14))
                         .foregroundStyle(Color.helixConversation)
                         .lineLimit(2)
                     if column == nil {
@@ -204,9 +220,9 @@ private struct PlannerRow: View {
                             .foregroundStyle(warning == nil ? Color.helixOutput : .orange)
                             .lineLimit(2)
                     }
-                    if context.projects.count > 1 {
+                    if !context.projects.isEmpty {
                         Text(verbatim: context.projectName(task.project))
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(type.regular(12))
                             .lineLimit(1)
                     }
                     if task.last?.status == "failed", task.last?.revision == task.revision {
@@ -224,7 +240,7 @@ private struct PlannerRow: View {
             }
             .foregroundStyle(Color.helixOutput)
             .multilineTextAlignment(.leading)
-            .font(.system(size: 13, design: .monospaced))
+            .font(type.regular(13))
             .padding(.horizontal, 12)
             .padding(.vertical, column == nil ? 10 : 16)
             .frame(minHeight: 54)

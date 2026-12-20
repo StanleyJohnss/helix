@@ -3,13 +3,16 @@ import SwiftUI
 
 @MainActor
 final class Transport {
+    @Published var stopped = false
     var sent: [String] = []
     var serviceChecks = 0
+    var starting = false
     var login: CheckedContinuation<Void, Error>?
 
     func serviceRunning() async -> Bool {
         serviceChecks += 1
-        return true
+        if starting { starting = false; return false }
+        return !stopped
     }
 
     func send(_ cmd: String, _ args: [String: Any] = [:]) async throws -> Any {
@@ -20,6 +23,8 @@ final class Transport {
                     "accounts": [], "models": [], "capabilities": [:]] as [String: Any]
         case "gmail.status":
             return ["configured": true, "connected": false]
+        case "wake.refresh":
+            return [:]
         case "gmail.login":
             try await withCheckedThrowingContinuation { login = $0 }
             fatalError("The cancelled login must never finish")
@@ -41,6 +46,9 @@ struct ConnectionTests {
         try accountNames()
         localNames()
         switchAccountPanes()
+        stoppedSettings()
+        backgroundRegistration()
+        usageReset()
         cancelSignIn()
     }
 
@@ -127,6 +135,96 @@ struct ConnectionTests {
         host.rootView = settings("background")
         until { transport.serviceChecks > 0 }
         precondition(transport.sent == ["provider.status", "gmail.status"])
+    }
+
+    /// Merely opening Settings or returning from System Settings must not
+    /// restart a deliberately stopped service. The next start updates the same window.
+    static func stoppedSettings() {
+        let transport = Transport()
+        transport.stopped = true
+        func settings(_ pane: String) -> HelixSettings {
+            HelixSettings(transport: transport, initialPane: pane, serviceStopped: transport.$stopped,
+                          onStart: { transport.stopped = false }, onChange: {}, onStop: {})
+        }
+        let host = NSHostingView(rootView: settings("chatgpt"))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 485),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        host.rootView = settings("background")
+        until { transport.serviceChecks > 0 }
+        precondition(transport.sent.isEmpty && transport.stopped)
+        host.rootView = settings("gmail")
+        host.layoutSubtreeIfNeeded()
+        transport.stopped = false
+        until { transport.sent.contains("gmail.status") }
+        precondition(transport.sent == ["gmail.status"])
+        window.close()
+    }
+
+    /// Reflect the state macOS accepted, even after a registration request
+    /// succeeded but still needs approval or removal failed.
+    static func backgroundRegistration() {
+        let transport = Transport()
+        let service = SettingsService(transport.$stopped)
+        var login = HelixServices.Registration.unconfirmed
+        var wake = HelixServices.Registration.off
+        var changes = 0
+        let controls = BackgroundControls(read: { $0 == .login ? login : wake }, apply: { feature, enabled in
+            changes += 1
+            switch feature {
+            case .login:
+                guard enabled else { throw CocoaError(.userCancelled) }
+                login = .approval
+            case .wake:
+                wake = enabled ? .enabled : .off
+            }
+        })
+        func set(_ feature: BackgroundControls.Feature, _ enabled: Bool) {
+            controls.set(feature, enabled: enabled, service: service, transport: transport, onChange: {})
+            until { controls.pending == nil }
+        }
+        set(.login, true)
+        precondition(controls.login == .approval && !controls.isOn(.login))
+        login = .enabled
+        controls.refresh()
+        set(.login, false)
+        precondition(controls.isOn(.login) && controls.warning != nil)
+        transport.stopped = true
+        set(.wake, true)
+        precondition(changes == 2 && transport.sent.isEmpty)
+        transport.stopped = false
+        set(.wake, true)
+        precondition(controls.isOn(.wake) && controls.warning == nil && transport.sent == ["wake.refresh"])
+        transport.starting = true
+        var connected: Bool?
+        Task { connected = await controls.connected(to: transport, service: service, retry: [.zero]) }
+        until { connected != nil }
+        precondition(connected == true && transport.sent == ["wake.refresh"])
+    }
+
+    /// An open account pane may re-read the local status when a limit expires.
+    /// It must not contact the provider or resume a paused account itself.
+    static func usageReset() {
+        let transport = Transport()
+        let paused: [String: Any] = [
+            "account": "A", "accounts": [], "model": "astra",
+            "connected": true, "plan_enabled": true, "usage_limited": true,
+            "usage_resets_at": 1, "capabilities": ["web_search": "Unavailable"]
+        ]
+        let plan = SettingsSession<PlanStatus>("provider", transport, {}, initial: paused)
+        guard let status = plan.status else { preconditionFailure("Missing account") }
+        precondition(status.availabilityIssue != nil)
+        let host = NSHostingView(rootView: ChatGPTPanel(session: plan, status: status).frame(width: 430))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        until { plan.status?.usage_limited == false }
+        precondition(transport.sent == ["provider.status"])
+        window.close()
     }
 
     static func cancelSignIn() {

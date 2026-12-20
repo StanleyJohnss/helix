@@ -25,7 +25,15 @@ struct UsageTests {
         precondition(report.previous(at: start + 870).map(\.period) == [.weekly])
         precondition(report.previous(at: start + 190800).isEmpty)
         precondition(report.ticks.contains(start + 190800))
-        precondition(report.current(at: start - 1).isEmpty)
+        precondition(report.current(at: start - 1).count == 2)
+        precondition(report.current(at: start - 5).count == 2)
+        precondition(report.current(at: start - 6).isEmpty)
+        var older = provider
+        let archived = weekly.merging(["observed_at": observed - 1_000]) { _, new in new }
+        older["limits"] = ["account": "A", "observed_at": observed, "windows": [recent, archived]] as Object
+        let saved = UsageSource.report(for: older)!
+        precondition(saved.previous(at: start - 5).map(\.period) == [.weekly])
+        precondition(saved.previous(at: start - 6).isEmpty)
 
         // A cached provider payload from the previous selection cannot supply
         // a reading after switching, signing out or disconnecting an account.

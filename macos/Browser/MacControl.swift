@@ -25,17 +25,56 @@ struct HelixMacSelection<Element: Equatable> {
 
 @MainActor
 final class HelixMacControl {
+    struct ScreenWindow: Equatable {
+        let bundle: String
+        let pid: pid_t
+        let id: CGWindowID
+        let frame: CGRect
+
+        // Prefer the frontmost regular window. An app with only a floating
+        // panel still has a valid capture target.
+        static func front(bundle: String, pid: pid_t, windows: [[String: Any]]) -> Self? {
+            var panel: Self?
+            for entry in windows {
+                guard entry[kCGWindowOwnerPID as String] as? pid_t == pid,
+                      (entry[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                      let id = entry[kCGWindowNumber as String] as? CGWindowID,
+                      let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
+                      let frame = CGRect(dictionaryRepresentation: bounds), !frame.isEmpty else { continue }
+                let window = Self(bundle: bundle, pid: pid, id: id, frame: frame)
+                if entry[kCGWindowLayer as String] as? Int == 0 { return window }
+                if panel == nil { panel = window }
+            }
+            return panel
+        }
+    }
+
     private typealias Target = HelixMacFocus<AXUIElement>
+    typealias CaptureImage = @MainActor (ScreenWindow, CGRect, @MainActor () -> Bool) async throws -> CGImage
     private let access: HelixMacAccess
-    init(access: HelixMacAccess? = nil) { self.access = access ?? .shared }
+    private let frontWindow: @MainActor (String) -> ScreenWindow?
+    private let captureImage: CaptureImage
+
+    init(access: HelixMacAccess? = nil,
+         frontWindow: (@MainActor (String) -> ScreenWindow?)? = nil,
+         captureImage: CaptureImage? = nil) {
+        let access = access ?? .shared
+        self.access = access
+        self.frontWindow = frontWindow ?? Self.foregroundWindow
+        self.captureImage = captureImage ?? { window, rect, active in
+            try await Self.capture(window, rect: rect, access: access, active: active)
+        }
+    }
 
     private var selections: [String: HelixMacSelection<AXUIElement>] = [:]
     private var observed: Target?
+    private var captured: ScreenWindow?
     private let focusError = HelixBrowserError("The app, window or field changed. Read the foreground window again.")
 
     func reset() {
         selections.removeAll()
         observed = nil
+        captured = nil
     }
 
     private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -49,16 +88,28 @@ final class HelixMacControl {
         return (value as! AXUIElement)
     }
 
-    private func target(_ bundle: String) throws -> Target {
-        guard AXIsProcessTrusted() else { throw HelixBrowserError("Allow Accessibility for Helix in System Settings to use Mac controls.") }
+    private static func foregroundPID(_ bundle: String) -> pid_t? {
         guard HelixBrowserSafety.unlocked(),
               let app = NSWorkspace.shared.frontmostApplication,
               app.bundleIdentifier == bundle, app.processIdentifier != getpid(), app.isActive
-            else { throw focusError }
-        let handle = AXUIElementCreateApplication(app.processIdentifier)
+            else { return nil }
+        return app.processIdentifier
+    }
+
+    private static func foregroundWindow(_ bundle: String) -> ScreenWindow? {
+        guard let pid = foregroundPID(bundle),
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return nil }
+        return ScreenWindow.front(bundle: bundle, pid: pid, windows: windows)
+    }
+
+    private func target(_ bundle: String) throws -> Target {
+        guard AXIsProcessTrusted() else { throw HelixBrowserError("Allow Accessibility for Helix in System Settings to read controls or send input.") }
+        guard let pid = Self.foregroundPID(bundle) else { throw focusError }
+        let handle = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(handle, 0.25)
         guard let window = linked(handle, kAXFocusedWindowAttribute) else { throw focusError }
-        return Target(bundle: bundle, pid: app.processIdentifier, window: window, focused: linked(handle, kAXFocusedUIElementAttribute))
+        return Target(bundle: bundle, pid: pid, window: window, focused: linked(handle, kAXFocusedUIElementAttribute))
     }
 
     private struct Field {
@@ -127,6 +178,7 @@ final class HelixMacControl {
         }
         guard active(), try target(focus.bundle) == focus else { throw focusError }
         selections = saved
+        captured = nil
         observed = focus
         var result: [String: Any] = ["ok": true, "bundle": focus.bundle, "elements": elements, "truncated": truncated]
         result["window_width"] = bounds?.width
@@ -146,6 +198,10 @@ final class HelixMacControl {
                              focus: Target, active: () -> Bool) async throws -> [String: Any] {
         if let observed, observed.bundle == focus.bundle,
            observed.pid != focus.pid || observed.window != focus.window { throw focusError }
+        if let captured, captured.bundle == focus.bundle {
+            guard frontWindow(focus.bundle) == captured, captured.pid == focus.pid,
+                  try frame(of: focus.window) == captured.frame else { throw focusError }
+        }
         let events = HelixMacEvents(pid: focus.pid)
         func current() -> Bool { active() && (try? target(focus.bundle)) == focus }
         guard current() else { throw focusError }
@@ -179,6 +235,7 @@ final class HelixMacControl {
             if !chunk.isEmpty { try events.insert(chunk) }
         default: throw HelixBrowserError("Unsupported Mac action.")
         }
+        captured = nil
         observed = focus
         return ["ok": true, "posted": true]
     }
@@ -192,11 +249,14 @@ final class HelixMacControl {
             return status
         }
         guard let bundle = request["bundle"] as? String, !bundle.isEmpty else { throw HelixBrowserError("Specify the app bundle identifier.") }
+        if action == "snapshot" {
+            selections.removeAll()
+            return try await snapshot(bundle, request: request, active: active)
+        }
         let focus = try target(bundle)
         let selected = (request["element"] as? String).flatMap { selections[$0] }
         selections.removeAll()
         if action == "read" { return try await scan(focus, active: active) }
-        if action == "snapshot" { return try await snapshot(focus, request: request, active: active) }
         if request["element"] == nil {
             return try await directInput(action, request: request, focus: focus, active: active)
         }
@@ -255,33 +315,45 @@ final class HelixMacControl {
         return CGRect(origin: point, size: size)
     }
 
-    private func snapshot(_ focus: Target, request: [String: Any], active: () -> Bool) async throws -> [String: Any] {
-        try access.requireCapture()
-        let content = try await access.withCaptureAccess {
+    private func snapshot(_ bundle: String, request: [String: Any], active: () -> Bool) async throws -> [String: Any] {
+        guard active(), let target = frontWindow(bundle) else { throw focusError }
+        let rect = try HelixBrowserSafety.crop(for: request, bounds: CGRect(origin: .zero, size: target.frame.size))
+        func current() -> Bool { active() && frontWindow(bundle) == target }
+        let image = try await captureImage(target, rect, current)
+        var result = try await HelixBrowserSafety.png(image, rect: rect)
+        guard current() else { throw focusError }
+        observed = nil
+        captured = target
+        result["window_width"] = target.frame.width
+        result["window_height"] = target.frame.height
+        return result
+    }
+
+    private static func capture(_ target: ScreenWindow, rect: CGRect, access: HelixMacAccess,
+                                active: @MainActor () -> Bool) async throws -> CGImage {
+        let verify: ((SCShareableContent) -> Bool)?
+        #if HELIX_UI_TESTING
+        // A fixture must pass the passive check before enumerating real windows.
+        verify = nil
+        #else
+        verify = { content in
+            content.windows.contains { HelixMacAccess.isOtherApp($0.owningApplication?.processID) }
+        }
+        #endif
+        let content = try await access.withCaptureAccess(verifyingWindows: verify) {
             try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         }
-        guard active(), try target(focus.bundle) == focus else { throw focusError }
-        let frame = try frame(of: focus.window)
-        let id = try HelixMacEvents(pid: focus.pid).windowNumber(in: frame)
-        guard let window = content.windows.first(where: {
-            $0.owningApplication?.processID == focus.pid && $0.windowID == id
-        }) else { throw focusError }
-        let rect = try HelixBrowserSafety.crop(for: request, bounds: CGRect(origin: .zero, size: frame.size))
+        guard active(), let window = content.windows.first(where: {
+            $0.owningApplication?.processID == target.pid && $0.windowID == target.id
+        }) else { throw HelixBrowserError("The foreground window changed. Request another snapshot.") }
         let config = SCStreamConfiguration()
         config.sourceRect = rect
         config.width = max(1, Int(rect.width))
         config.height = max(1, Int(rect.height))
         config.showsCursor = false
         let filter = SCContentFilter(desktopIndependentWindow: window)
-        let image = try await access.withCaptureAccess {
+        return try await access.withCaptureAccess {
             try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         }
-        var result = try await HelixBrowserSafety.png(image, rect: rect)
-        guard active(), try target(focus.bundle) == focus,
-              try self.frame(of: focus.window) == frame else { throw focusError }
-        observed = focus
-        result["window_width"] = frame.width
-        result["window_height"] = frame.height
-        return result
     }
 }

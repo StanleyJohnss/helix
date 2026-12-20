@@ -33,6 +33,75 @@ struct BrowserChecks {
         if !condition { throw HelixBrowserError(message) }
     }
 
+    static func addressAndDownload() throws {
+        let query = "C++ & Swift на macOS"
+        guard let url = HelixBrowserSafety.destination(for: query),
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw HelixBrowserError("Search text was rejected")
+        }
+        try require(url.host == "www.google.com" && parts.queryItems == [URLQueryItem(name: "q", value: query)] &&
+                    parts.percentEncodedQuery?.contains("%2B%2B") == true, "Search terms changed during encoding")
+        try require(HelixBrowserSafety.destination(for: "localhost:8080")?.host == "localhost" &&
+                    HelixBrowserSafety.destination(for: "example.invalid/a b")?.path == "/a b" &&
+                    HelixBrowserSafety.destination(for: "person@example.invalid") == nil,
+                    "The address bar searched for a URL")
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let original = folder.appendingPathComponent("report.txt")
+        let old = Data("Original".utf8), new = Data("Complete".utf8)
+        try old.write(to: original)
+        let file = BrowserDownloadFile(confirmedURL: original)
+        try new.prefix(2).write(to: file.staging)
+        file.discard()
+        try require((try? file.finish()) == nil, "A missing partial download was accepted")
+        try require(try Data(contentsOf: original) == old, "A failed download lost the original file")
+        try new.write(to: file.staging)
+        try file.finish()
+        try require(try Data(contentsOf: original) == new, "The completed download did not replace the original file")
+        let other = folder.appendingPathComponent("late.txt")
+        let pending = BrowserDownloadFile(confirmedURL: other)
+        try new.write(to: pending.staging)
+        try old.write(to: other)
+        try require((try? pending.finish()) == nil, "Replaced a file without confirmation")
+        try require(try Data(contentsOf: other) == old, "A new file was overwritten during the download")
+        print("Verified locally — address bar encoding and safe file replacement after a simulated download")
+    }
+
+    @MainActor
+    static func browserFocus() throws {
+        let broker = HelixBrowserBroker(store: .nonPersistent(), script: nil)
+        let first = broker.add(nil, owner: nil)
+        let second = broker.add(nil, owner: nil)
+        broker.showBrowser()
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 720, height: 540),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: HStack {
+            TextField("Draft", text: .constant(""))
+            HelixBrowserPanel(broker: broker).frame(width: 380)
+        })
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        func fields(_ view: NSView) -> [NSTextField] {
+            if let field = view as? NSTextField, field.isEditable { return [field] }
+            return view.subviews.flatMap(fields)
+        }
+        let editors = fields(host)
+        guard editors.count == 2, let draft = editors.first(where: { $0.placeholderString == "Draft" }),
+              let address = editors.first(where: { $0 !== draft }) else {
+            throw HelixBrowserError("Missing focus targets in the test window")
+        }
+        // A key equivalent can arrive before the next SwiftUI layout pass.
+        try require(window.makeFirstResponder(address) && broker.hasBrowserFocus(in: window), "Missed address focus")
+        try require(window.makeFirstResponder(draft) && !broker.closeFocusedTab(in: window), "A draft closed a tab")
+        try require(window.makeFirstResponder(second.web) && broker.hasBrowserFocus(in: window), "Missed page focus")
+        try require(window.makeFirstResponder(address) && broker.closeFocusedTab(in: window) &&
+                    broker.current === first && !broker.paused, "Close Tab targeted the wrong view")
+        print("Verified locally — address, page and draft focus in a hidden AppKit window")
+    }
+
     static func checkSelection() throws {
         let focus = HelixMacFocus(bundle: "fixture", pid: 123, window: "A", focused: "name")
         let other = HelixMacFocus(bundle: "fixture", pid: 123, window: "B", focused: "name")
@@ -133,6 +202,9 @@ struct BrowserChecks {
         let root = CommandLine.arguments[3]
         let store = WKWebsiteDataStore(forIdentifier: profile)
         let tab = HelixWebTab(store: store, owner: "fixture", script: script)
+        var opened: [String] = []
+        tab.isSelected = { true }
+        tab.openContact = { opened.append($0.absoluteString); return true }
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 540), styleMask: [.borderless],
                               backing: .buffered, defer: false)
         window.contentView = tab.web
@@ -161,8 +233,22 @@ struct BrowserChecks {
             return
         }
         try require(!String(describing: initial).contains("sensitive-fixture"), "A protected value escaped")
-        let denied = try await action("snapshot")
-        try require(denied["ok"] as? Bool == false, "Snapshot included a protected field")
+        let form = try await action("snapshot")
+        try require(form["image_base64"] is String, "A visible masked password field blocked the screenshot")
+        let link = try await handle("Action")
+        let clickedAction = try await action("click", extra: ["element": link])
+        try require(clickedAction["ok"] as? Bool == true, "A JavaScript link could not be clicked")
+        try require((try await action("read")["text"] as? String)?.contains("Link worked") == true,
+                    "WebKit did not run the page's link")
+        try require(opened.isEmpty, "A page opened an external app without a click")
+        for (label, expected) in [("Email", "mailto:contact@example.invalid"), ("Phone", "tel:+12025550123")] {
+            let contact = try await handle(label)
+            let result = try await action("click", extra: ["element": contact])
+            for _ in 0..<80 where opened.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+            try require(result["ok"] as? Bool == true && opened == [expected], "Failed to route " + label)
+            opened.removeAll()
+        }
+        print("Verified live — JavaScript link and explicit mail and phone links with a simulated system opener")
         let name = try await handle("Name")
         let changed = try await action("type", extra: ["element": name, "text": "Ada"])
         try require(changed["matches"] as? Bool == true, "The selected field was not updated")
@@ -211,10 +297,8 @@ struct BrowserChecks {
             print("Verified live — macOS denied Accessibility, no permission request")
         }
         broker.handoff()
-        let paused = await broker.execute(["surface": "browser", "action": "tabs", "owner": "fixture"])
-        try require(paused["ok"] as? Bool == false && paused["error"] as? String == "Use Resume Control in Helix to continue.",
-                    "Handoff did not require Resume Control")
-        print("Verified locally — manual handoff blocks another action")
+        try require(!broker.paused, "A shortcut paused controls when no action was active")
+        print("Verified locally — idle handoff does not pause future actions")
         try await Task.sleep(for: .milliseconds(750))
     }
 
@@ -227,7 +311,7 @@ struct BrowserChecks {
         window.isReleasedWhenClosed = false
         window.ignoresMouseEvents = true
         window.contentView = NSHostingView(rootView: PanelFixture(broker: broker))
-        window.orderFrontRegardless()
+        window.orderBack(nil)
         defer { window.orderOut(nil); window.contentView = nil }
         func attached(_ tab: HelixWebTab?) async -> Bool {
             for _ in 0..<60 {
@@ -247,6 +331,10 @@ struct BrowserChecks {
             data.merge(extra) { first, _ in first }
             return await broker.execute(data)
         }
+        var requestedActivation = false
+        let observer = NotificationCenter.default.publisher(for: .init("HelixRevealBrowserPanel"), object: broker)
+            .sink { _ in requestedActivation = true }
+        defer { observer.cancel() }
         let first = await run("open", ["url": root + "/redirect"])
         try require(first["ok"] as? Bool == true, first["error"] as? String ?? "The browser did not open the first tab")
         try require(first["origin"] as? String == broker.current?.origin && broker.current?.origin != root,
@@ -299,6 +387,20 @@ struct BrowserChecks {
                     "Reopening the panel lost the selected tab")
         try require(await run("read", target)["ok"] as? Bool == true, "Visible tab did not resume")
         // Send events only inside this fixture process and its disposable window.
+        func key(_ code: UInt16, _ text: String, modifiers: NSEvent.ModifierFlags = []) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
+            else { throw HelixBrowserError("Could not create a local keyboard event") }
+            NSApp.sendEvent(event)
+        }
+        try require(window.makeFirstResponder(tab.web), "The browser did not accept focus")
+        try key(47, ".", modifiers: .command)
+        try require(broker.hasControl && !broker.paused, "The browser took over Command-period")
+        try key(53, "\u{1b}")
+        try require(broker.paused && !broker.hasControl, "Escape did not stop browser control")
+        broker.resume()
+        try require(await run("read", target)["ok"] as? Bool == true, "Browser did not resume after Escape")
         func click(_ point: NSPoint) throws {
             for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                 guard let event = NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
@@ -319,6 +421,7 @@ struct BrowserChecks {
         let hidden = await run("open", ["url": root + "/hidden"])
         try require(hidden["ok"] as? Bool == false && broker.current?.web.url == nil && !broker.paused,
                     "A hidden client started navigation or paused all controls")
+        try require(!requestedActivation, "An agent tried to bring Helix to the front")
         await broker.clearProfile()
         try require(broker.tabs.isEmpty && broker.current == nil && !broker.isPresented, "Clearing left browser tabs behind")
         print("Verified live — right browser panel, two tabs, caller isolation, hiding and manual control")
@@ -415,7 +518,12 @@ struct BrowserChecks {
                     exit(0)
                 }
                 if mode == "mac" { try await realMac(); exit(0) }
-                if mode == "login" { try checkSelection(); try await checkHostIdentity() }
+                if mode == "login" {
+                    try addressAndDownload()
+                    try browserFocus()
+                    try checkSelection()
+                    try await checkHostIdentity()
+                }
                 try await exercise(mode, profile: UUID(uuidString: CommandLine.arguments[2])!)
                 exit(0)
             } catch {

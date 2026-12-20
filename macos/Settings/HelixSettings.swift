@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 private enum SettingsPane: String {
@@ -25,9 +26,31 @@ private enum SettingsPane: String {
     }
 }
 
+/// This is the user's explicit stop, distinct from a transient failure to
+/// reach the service. Reading preferences must never undo it.
+@MainActor
+final class SettingsService: ObservableObject {
+    @Published private(set) var stopped = false
+    let start: (() -> Void)?
+    // Keep a single in-flight registration across pane switches and setup.
+    lazy var background = BackgroundControls()
+
+    init(_ stopped: Published<Bool>.Publisher? = nil, onStart: (() -> Void)? = nil) {
+        self.start = onStart
+        stopped?.removeDuplicates().assign(to: &$stopped)
+    }
+
+    func startRow(_ detail: String) -> some View {
+        SettingsRow("Helix Service is stopped", detail: detail) {
+            if let start = self.start { Button("Start Service", action: start) }
+        }
+    }
+}
+
 @MainActor
 struct HelixSettings: View {
     @State private var selection: SettingsPane
+    @StateObject private var service: SettingsService
     @StateObject private var appearance: HelixAppearance
     @StateObject private var plan: SettingsSession<PlanStatus>
     @StateObject private var mail: SettingsSession<MailStatus>
@@ -40,8 +63,10 @@ struct HelixSettings: View {
     private let presentation = UUID()
 
     init(transport: Transport, initialPane: String = "chatgpt", snapshot: [String: Any] = [:],
-         appearance: HelixAppearance? = nil, onChange: @escaping () -> Void, onStop: @escaping () -> Void) {
+         appearance: HelixAppearance? = nil, serviceStopped: Published<Bool>.Publisher? = nil,
+         onStart: (() -> Void)? = nil, onChange: @escaping () -> Void, onStop: @escaping () -> Void) {
         _appearance = StateObject(wrappedValue: appearance ?? HelixAppearance())
+        _service = StateObject(wrappedValue: SettingsService(serviceStopped, onStart: onStart))
         self.transport = transport
         self.onStop = onStop
         self.onChange = onChange
@@ -63,14 +88,18 @@ struct HelixSettings: View {
                     switch selection {
                     case .appearance:
                         AppearancePanel(appearance: appearance)
+                    case .chatgpt where service.stopped, .gmail where service.stopped:
+                        SettingsGroup("Account") {
+                            service.startRow("Start it to manage your \(selection.title) account.")
+                        }
                     case .chatgpt:
                         ConnectorPane(session: plan) { ChatGPTPanel(session: plan, status: $0) }
                     case .gmail:
                         ConnectorPane(session: mail) { GmailPanel(session: mail, status: $0) }
                     case .background:
-                        BackgroundPanel(transport: transport, onChange: onChange, onStop: onStop)
+                        BackgroundPanel(transport: transport, service: service, onChange: onChange, onStop: onStop)
                     case .browser:
-                        BrowserAccessView()
+                        BrowserAccessView(service: service)
                     }
                 }
                 .frame(maxWidth: 620, alignment: .leading)
@@ -82,6 +111,9 @@ struct HelixSettings: View {
             .onChange(of: selection, initial: true) { refresh(selection) }
         }
         .background(Color.helixCanvas)
+        .onChange(of: service.stopped) {
+            if !service.stopped { refresh(selection) }
+        }
         .onChange(of: presentation) {
             if selection == requestedPane { refresh(requestedPane) }
             selection = requestedPane
@@ -92,9 +124,9 @@ struct HelixSettings: View {
             case .settings(let pane): selection = SettingsPane(rawValue: pane) ?? .chatgpt
             case .restart: SetupDestination.requestRestart()
             }
-            onChange()
+            if !service.stopped { onChange() }
         }) {
-            HelixSetupView(transport: transport, plan: plan, mail: mail, firstRun: false) { destination in
+            HelixSetupView(transport: transport, plan: plan, mail: mail, firstRun: false, service: service) { destination in
                 setupDestination = destination
                 setupVisible = false
             }
@@ -154,6 +186,7 @@ struct HelixSettings: View {
     }
 
     private func refresh(_ pane: SettingsPane) {
+        guard !service.stopped else { return }
         if pane == .chatgpt { plan.perform("status") }
         if pane == .gmail { mail.perform("status") }
     }

@@ -28,6 +28,8 @@ struct PlannerSchedule: Identifiable, Decodable {
 
     var ended: Bool { status == "finished" || status == "cancelled" }
     var canEdit: Bool { !ended && !(activeRun != nil && `repeat` == "once") }
+    var canRunNow: Bool { status != "cancelled" && activeRun == nil }
+    var canDelete: Bool { ended && activeRun == nil }
     private var wallDay: Date? { try? Date.ISO8601FormatStyle().year().month().day().parse(date) }
     var startDate: String {
         guard let wallDay else { return date }
@@ -79,6 +81,7 @@ struct PlannerRun: Identifiable, Decodable {
     let actual: Int64
     let count: Int
     let lateBy: Int64
+    let manual: Bool?
     let usage: Usage?
 
     struct Usage: Decodable {
@@ -175,7 +178,7 @@ struct PlannerContext {
     }
 
     func planIssue(for task: PlannerSchedule) -> String? {
-        guard !task.ended else { return nil }
+        guard task.status != "cancelled" else { return nil }
         if let accounts = provider["accounts"] as? [Object] {
             let original = accounts.first { $0["id"] as? String == task.account }
             if original?["connected"] as? Bool != true {
@@ -257,6 +260,21 @@ struct PlannerDraft: Identifiable {
         return fields
     }
 
+    func persistentIssue(in context: PlannerContext) -> String? {
+        guard context.account == account else {
+            return "Switch to this task’s ChatGPT profile to check Persistent support."
+        }
+        let capabilities = context.provider["capabilities"] as? PlannerContext.Object
+        let support = capabilities?["persistent"] as? String
+        if support == "Unavailable" || context.provider["persistent_available"] as? Bool == false {
+            return "Persistent is unavailable on this profile."
+        }
+        guard support == "Verified" else {
+            return "Complete a Persistent chat with this profile to enable it for new tasks."
+        }
+        return nil
+    }
+
     func issue(in context: PlannerContext) -> String? {
         if source == nil && (context.account != account || !context.connected) {
             return "Your ChatGPT profile changed. Reopen this form to use the current profile."
@@ -264,10 +282,8 @@ struct PlannerDraft: Identifiable {
         if project != PlannerContext.taskFolder && !context.projects.contains(where: { $0["id"] as? String == project }) {
             return "Choose an available project."
         }
-        if mode == "persistent", context.account == account,
-           let capabilities = context.provider["capabilities"] as? [String: String],
-           capabilities["persistent"] == "Unavailable" {
-            return "Persistent is unavailable on this profile. Choose Local continuation to proceed."
+        if mode == "persistent", source?.mode != "persistent", let issue = persistentIssue(in: context) {
+            return issue
         }
         if title.unicodeScalars.count > 120 { return "Use up to 120 characters for the title." }
         if prompt.utf8.count > 256 * 1024 { return "Use up to 256 KiB of task instructions." }

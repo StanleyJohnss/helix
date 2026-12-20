@@ -1,6 +1,10 @@
 import SwiftUI
 
 struct PlanStatus: Decodable {
+    struct Capabilities: Decodable {
+        let web_search: String?
+    }
+
     struct Account: Decodable, Identifiable {
         let id: String
         let display_name: String?
@@ -13,6 +17,28 @@ struct PlanStatus: Decodable {
     let account, display_name, model, notice: String?
     let accounts: [Account]
     let persistent_available: Bool?
+    let capabilities: Capabilities?
+    let usage_resets_at: Int64?
+
+    var reset: Date? {
+        guard usage_limited, let usage_resets_at, usage_resets_at > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: TimeInterval(usage_resets_at))
+        return date < .distantFuture ? date : nil
+    }
+
+    var availabilityIssue: (title: String, detail: String)? {
+        guard model != nil else { return ("Astra is unavailable", "Check this account’s model access.") }
+        switch (persistent_available == false, capabilities?.web_search == "Unavailable") {
+        case (true, true):
+            return ("Persistent and web search are unavailable", "Choose a fixed effort for local continuation.")
+        case (true, false):
+            return ("Persistent is unavailable", "Choose a fixed effort for local continuation.")
+        case (false, true):
+            return ("Web search is unavailable", "You can still chat without web search.")
+        default:
+            return nil
+        }
+    }
 
     @MainActor var accountName: String? {
         account.map { displayName($0, profile: display_name) }
@@ -103,10 +129,12 @@ struct ChatGPTPanel: View {
     private func plan(_ id: String) -> some View {
         SettingsGroup("Plan and usage") {
             if status.usage_limited {
-                SettingsWarning(message: "Requests are paused. Check your ChatGPT limit before resuming.")
-                HStack {
-                    Button("Manage usage", action: HelixFormat.manageUsage).buttonStyle(.borderedProminent)
-                    Button("Resume requests") { session.perform("resume", ["account": id]) }
+                let message = status.reset.map { "Requests are paused until " +
+                    $0.formatted(date: .abbreviated, time: .shortened) + "." }
+                SettingsWarning(message: message ?? "Requests are paused. Check your ChatGPT limit before resuming.")
+                ViewThatFits(in: .horizontal) {
+                    HStack { usageActions(id) }
+                    VStack(alignment: .leading) { usageActions(id) }
                 }
             } else {
                 SettingsRow(status.model == nil ? "ChatGPT plan" : "GPT-6.3 Astra",
@@ -119,16 +147,35 @@ struct ChatGPTPanel: View {
                     }
                     .help("Open ChatGPT Usage in your default browser.")
                 }
-                if status.model == nil || status.persistent_available == false {
+                if let issue = status.availabilityIssue {
                     Divider()
-                    SettingsRow(status.model == nil ? "Astra is unavailable" : "Persistent is unavailable",
-                                detail: status.model == nil ? "Check this account’s model access." :
-                                    "Choose a fixed effort for local continuation.") {
-                        Button("Check again") { session.perform("models", ["account": id]) }
-                    }
+                    SettingsRow(issue.title, detail: issue.detail) { checkAgain(id) }
                 }
             }
         }
+        .id(id)
+        .task(id: status.reset) {
+            // Settings has its own status snapshot. Read the local service
+            // once at reset without sending a model request or resuming early.
+            guard let reset = status.reset else { return }
+            do {
+                while reset.timeIntervalSinceNow > 0 {
+                    try await Task.sleep(for: .seconds(reset.timeIntervalSinceNow))
+                }
+            } catch { return }
+            guard !Task.isCancelled, session.status?.account == id, session.status?.reset == reset else { return }
+            session.perform("status")
+        }
+    }
+
+    @ViewBuilder private func usageActions(_ id: String) -> some View {
+        Button("Manage usage", action: HelixFormat.manageUsage).buttonStyle(.borderedProminent)
+        checkAgain(id)
+        Button("Resume requests") { session.perform("resume", ["account": id]) }
+    }
+
+    private func checkAgain(_ id: String) -> some View {
+        Button("Check again") { session.perform("models", ["account": id]) }
     }
 
     private var accounts: some View {

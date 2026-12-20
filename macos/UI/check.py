@@ -132,15 +132,17 @@ def scenario(home):
         {"cmd": "show", "title": "Report"},
         {"cmd": "capture", "name": "narrow", "width": 540, "height": 580, "dark": True},
         {"cmd": "inspect"},
+        {"cmd": "pressQuestion", "control": "collapse"},
         {"cmd": "editor", "text": draft},
+        {"cmd": "pressQuestion", "control": "expand"},
         {"cmd": "pressQuestion", "control": "skip"},
         {"cmd": "checkpoint"},
     ], accessibility=True)
     menu = next(row for row in first if "template" in row)
     assert menu["visible"] and menu["template"] and set(menu["pixels"]) >= {18, 36}
     assert {"Questions", "Report", "Quit Interface", "Stop Helix Service…"} <= set(menu["titles"])
-    before, after = [row for row in first if "editor_label" in row]
-    assert before["editor_label"] == "Message Astra"
+    before, after = [row for row in first if "pending" in row]
+    assert not before["editor"] and not after["editor"]
     assert before["question"] and after["question"] == before["question"]
     for view in [before, after]:
         assert view["pending"] == 1 and not view["open_rows"]
@@ -160,8 +162,12 @@ def scenario(home):
             [(first[10]["run"], f"Sample {index}") for index in range(501)])
     db.close()
     second = interface(home, [
+        {"cmd": "pressQuestion", "control": "collapse"},
         {"cmd": "editor", "expect": draft},
+        {"cmd": "pressQuestion", "control": "expand"},
         {"cmd": "inspect"},
+        {"cmd": "scrollTranscript", "distance": 600},
+        {"cmd": "scrollTranscript", "distance": 0},
         {"cmd": "history", "level": "note", "index": 125},
         {"cmd": "inspect"},
         {"cmd": "earlier"},
@@ -172,7 +178,10 @@ def scenario(home):
         {"cmd": "pressQuestion", "control": "skip"},
         {"cmd": "wait", "status": "completed"},
     ], accessibility=True)
-    restored, reading, older = second[1], second[3], second[5]
+    restored, reading, older = [row for row in second if "pending" in row]
+    above, bottom = [row for row in second if "gap" in row]
+    assert not above["pinned"] and above["gap"] > 60, above
+    assert bottom["pinned"] and bottom["gap"] <= 60, bottom
     assert restored["healthy"] and not (home / "ui-restart.json").exists()
     assert restored["thread"] == before["thread"] and restored["question"] == before["question"]
     assert "Anything to highlight?" in restored["labels"]
@@ -181,8 +190,9 @@ def scenario(home):
     assert older["artifacts"] == 4 and older["question"] == restored["question"]
     # The live clock follows the latest step. Loading a page must preserve
     # the actual leading visible row, which can now be a commentary event.
-    assert not older["open_rows"] and older["row"] == reading["row"] == second[2]["id"], (
-        second[2]["id"], reading["row"], older["row"])
+    anchor = next(row["id"] for row in second if row.get("id", "").startswith("event-"))
+    assert not older["open_rows"] and older["row"] == reading["row"] == anchor, (
+        anchor, reading["row"], older["row"])
     assert not restored["sidebar"]
     chat = call(home, "snapshot", thread=restored["thread"])
     assert sum(e["kind"] == "answer" for e in chat["events"]) == 1
@@ -200,10 +210,12 @@ def tool_history(home, project):
     call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
     result = interface(home, [
         {"cmd": "show", "thread": thread}, {"cmd": "wait", "status": "completed"},
-        {"cmd": "history", "level": "turn"}, {"cmd": "history", "level": "step"},
+        {"cmd": "history", "level": "turn", "align": False},
+        {"cmd": "history", "level": "step", "align": False},
         {"cmd": "inspect"}])
     detail, chat = result[-3:-1]
     assert detail["id"] in chat["inline_details"] and not chat["inspector"]
+    assert chat["pinned"], "Expanding a tool unexpectedly stopped following the task"
     assert "timeout_secs" in detail["output"]
     print("Passed inline tool disclosure with the returned documentation")
 
@@ -268,6 +280,31 @@ def job_history(home, project):
     print("Passed paired command history across a queued job and a failed command")
 
 
+def chat_shortcuts_and_paste(home):
+    thread = call(home, "thread.create", title="Shortcut target")["id"]
+    view = {"cmd": "inspect"}
+    def shortcut(key):
+        return {"cmd": "shortcut", "key": key}
+    timer = "fixture:" + json.dumps([[{"name": "wait", "args": {"seconds": 3600, "for": "timer"}}], ["Done."]])
+    tasks = [
+        {"cmd": "show", "thread": thread}, {"cmd": "sidebarShortcut"}, shortcut("f"),
+        {"cmd": "show", "page": "scheduled"}, shortcut("1"), view,
+        {"cmd": "show", "page": "questions"}, shortcut("1"), view,
+        {"cmd": "toggleBrowser"}, shortcut("w"),
+    ]
+    for action in [{"cmd": "wake"}, shortcut("."), {"cmd": "pasteImage"}]:
+        tasks.extend([{"cmd": "compose", "text": timer}, {"cmd": "wait", "status": "waiting"}, action])
+        if action["cmd"] == "pasteImage":
+            tasks.append({"cmd": "compose", "text": ""})
+        tasks.append({"cmd": "wait", "status": "cancelled" if action["cmd"] == "shortcut" else "completed"})
+    states = [row for row in interface(home, tasks) if "editor" in row]
+    assert len(states) == 2 and all(row["thread"] == thread for row in states)
+    assert not list((home / "draft-images").glob("*/*.png"))
+    with sqlite3.connect(home / "history.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM memory_blocks WHERE label='Pasted image.png' AND binary=1").fetchone()[0] == 1
+    print("Passed Chat, Find, Close Tab, Stop, Wake and TIFF paste during a running task")
+
+
 def main():
     bundle = plistlib.loads((BUNDLE / "Contents/Info.plist").read_bytes())
     if not bundle.get("HelixFixture") or bundle["CFBundleIdentifier"] != "org.helix.desktop.fixture":
@@ -281,6 +318,7 @@ def main():
                 raise RuntimeError("Missing isolated test provider.")
             standalone(home)
             scenario(home)
+            chat_shortcuts_and_paste(home)
             call(home, "stop")
             assert service.wait(timeout=15) == 0
         finally:

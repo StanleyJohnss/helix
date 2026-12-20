@@ -2,164 +2,252 @@ import AppKit
 import SwiftUI
 
 @MainActor
-struct BackgroundPanel: View {
-    let transport: Transport
-    let onChange: () -> Void
-    let onStop: (() -> Void)?
-    @State private var agentStatus = HelixServices.Registration.checking
-    @State private var wakeStatus = HelixServices.Registration.checking
-    @State private var running: Bool?
-    @State private var check = 0
-    @State private var busy = false
-    @State private var warning: String?
-    @State private var disabling: Service?
+final class BackgroundControls: ObservableObject {
+    typealias Registration = HelixServices.Registration
 
-    private enum Service: String, Identifiable {
-        case agent, wake
+    enum Feature: String, Identifiable {
+        case login, wake
         var id: String { rawValue }
-        var title: String { self == .agent ? "Start at macOS login" : "Wake this Mac" }
+        var title: String { self == .login ? "Start at macOS login" : "Wake this Mac" }
         var consequence: String {
             switch self {
-            case .agent: "Turning off automatic startup may interrupt running tasks. Open Helix after each Mac login to resume scheduling. The wake helper stays separate."
-            case .wake: "Helix will cancel its wake requests and remove the helper for all users on this Mac. Tasks can still run when the Mac is available."
+            case .login: "Running tasks may stop. After you log in to your Mac, open Helix to resume scheduled tasks."
+            case .wake: "Helix will cancel scheduled wakes for everyone on this Mac. Tasks can still run while the Mac is awake."
             }
         }
     }
 
+    @Published private(set) var login: Registration = .checking
+    @Published private(set) var wake: Registration = .checking
+    @Published private(set) var pending: Feature?
+    @Published private(set) var warning: String?
+    private var requested = false
+    private let read: @MainActor (Feature) -> Registration
+    private let apply: @MainActor (Feature, Bool) async throws -> Void
+
+    init(read: @escaping @MainActor (Feature) -> Registration = {
+        $0 == .login ? HelixServices.agentRegistration : HelixServices.wakeRegistration
+    }, apply: @escaping @MainActor (Feature, Bool) async throws -> Void = { feature, enabled in
+        switch feature {
+        case .login: try await HelixServices.setAgent(enabled)
+        case .wake: try await HelixServices.setWake(enabled)
+        }
+    }) {
+        self.read = read
+        self.apply = apply
+        refresh()
+    }
+
+    func refresh() {
+        let startup = read(.login)
+        let waking = read(.wake)
+        if pending == nil && (startup != login || waking != wake) { warning = nil }
+        if startup != login { login = startup }
+        if waking != wake { wake = waking }
+    }
+
+    func activated(service: SettingsService, transport: Transport) {
+        let waiting = wake == .approval
+        refresh()
+        // Window and app activation can arrive together. Consume this
+        // transition once, independently of the view's cancellable status task.
+        if waiting, wake == .enabled, pending == nil, !service.stopped {
+            Task { await syncWake(service: service, transport: transport) }
+        }
+    }
+
+    func isOn(_ feature: Feature) -> Bool {
+        if pending == feature { return requested }
+        // A registered service awaiting approval is still off.
+        return (feature == .login ? login : wake) == .enabled
+    }
+
+    /// A user-initiated start may still be opening its socket. These reads
+    /// never launch the service, and a later stop supersedes this check.
+    func connected(to transport: Transport, service: SettingsService, retry: [Duration]) async -> Bool {
+        if await transport.serviceRunning() { return !service.stopped }
+        for delay in retry {
+            guard !service.stopped else { return false }
+            do { try await Task.sleep(for: delay) } catch { return false }
+            guard !service.stopped else { return false }
+            if await transport.serviceRunning() { return !service.stopped }
+        }
+        return false
+    }
+
+    func set(_ feature: Feature, enabled: Bool, service: SettingsService,
+             transport: Transport, onChange: @escaping () -> Void) {
+        guard pending == nil, !service.stopped else { return }
+        refresh()
+        let before = feature == .login ? login : wake
+        guard enabled ? before.canEnable : before.registered else { return }
+        warning = nil
+        requested = enabled
+        pending = feature
+        Task {
+            defer {
+                refresh()
+                pending = nil
+                if !service.stopped { onChange() }
+            }
+            do {
+                try await apply(feature, enabled)
+            } catch {
+                warning = (error as? LocalizedError)?.errorDescription ??
+                    "macOS couldn’t change “\(feature.title)”. Check Login Items in System Settings."
+                return
+            }
+            refresh()
+            let result = feature == .login ? login : wake
+            guard result.registered == enabled else {
+                warning = "macOS hasn’t applied the change to “\(feature.title)”. Check Login Items in System Settings."
+                return
+            }
+            if feature == .wake, result != .approval {
+                await syncWake(service: service, transport: transport)
+            }
+        }
+    }
+
+    private func syncWake(service: SettingsService, transport: Transport) async {
+        guard !service.stopped, await transport.serviceRunning(), !service.stopped else { return }
+        do {
+            let reply = try await transport.send("wake.refresh") as? [String: Any]
+            if wake == .enabled { warning = reply?["error"] as? String }
+        } catch {
+            if !service.stopped { warning = "Helix couldn’t update the next scheduled wake. Check Scheduled Tasks." }
+        }
+    }
+}
+
+@MainActor
+struct BackgroundPanel: View {
+    private typealias Feature = BackgroundControls.Feature
+    let transport: Transport
+    @ObservedObject var service: SettingsService
+    let onChange: () -> Void
+    let onStop: (() -> Void)?
+    @ObservedObject private var controls: BackgroundControls
+    @State private var running: Bool?
+    @State private var check = 0
+    @State private var disabling: Feature?
+
+    init(transport: Transport, service: SettingsService, onChange: @escaping () -> Void, onStop: (() -> Void)?) {
+        self.transport = transport
+        self.service = service
+        self.onChange = onChange
+        self.onStop = onStop
+        self.controls = service.background
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: onStop == nil ? 14 : 22) {
-            if let warning { SettingsWarning(message: warning) }
             if let onStop {
                 SettingsGroup("Helix service") { sessionStatus(onStop) }
                 SettingsGroup("Scheduled tasks") { services }
             } else {
                 services
             }
-            if agentStatus == .incomplete || wakeStatus == .incomplete {
-                SettingsWarning(message: "A helper is missing. Reinstall the complete Helix app.")
-            }
+            if let warning = controls.warning { SettingsWarning(message: warning) }
             #if !HELIX_UI_TESTING
             Button("Open Login Items…") { HelixServices.openSettings() }
             #endif
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .disabled(busy)
+        .disabled(controls.pending != nil)
         .task(id: check) {
-            agentStatus = HelixServices.agentRegistration
-            wakeStatus = HelixServices.wakeRegistration
+            controls.activated(service: service, transport: transport)
             if onStop != nil {
-                let connected = await transport.serviceRunning()
+                let retry: [Duration] = running == nil ? [.milliseconds(250), .milliseconds(750), .seconds(1),
+                                                          .seconds(2), .seconds(2)] : []
+                let connected = await controls.connected(to: transport, service: service, retry: retry)
                 if !Task.isCancelled { running = connected }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+        .onChange(of: service.stopped) {
+            running = nil
             check += 1
-            if wakeStatus == .approval && HelixServices.wakeEnabled {
-                update { try await syncWake() }
-            }
         }
-        .alert(item: $disabling) { service in
-            Alert(
-                title: Text("Turn off “\(service.title)”?"),
-                message: Text(service.consequence),
-                primaryButton: .destructive(Text("Turn off")) { set(service, enabled: false) },
-                secondaryButton: .cancel()
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification))) { _ in
+                check += 1
+            }
+        .alert(item: $disabling) { feature in
+            let pendingApproval = (feature == .login ? controls.login : controls.wake) == .approval
+            return Alert(
+                title: Text(pendingApproval ? "Cancel the request for “\(feature.title)”?" : "Turn off “\(feature.title)”?"),
+                message: Text(feature.consequence),
+                primaryButton: .destructive(Text(pendingApproval ? "Cancel Request" : "Turn off")) { set(feature, enabled: false) },
+                secondaryButton: .cancel(Text(pendingApproval ? "Keep Request" : "Cancel"))
             )
         }
     }
 
     @ViewBuilder private var services: some View {
-        serviceRow(.agent, status: agentStatus)
+        serviceRow(.login, status: controls.login)
         Divider()
-        serviceRow(.wake, status: wakeStatus)
-        if busy { ProgressView("Updating…").controlSize(.small) }
+        serviceRow(.wake, status: controls.wake)
     }
 
     @ViewBuilder private func sessionStatus(_ stop: @escaping () -> Void) -> some View {
-        if let running {
-            HStack(spacing: 10) {
-                Image(systemName: running ? "checkmark.circle.fill" : "bolt.slash")
-                    .foregroundStyle(running ? Color.green : .secondary)
-                    .accessibilityHidden(true)
-                SettingsRow(running ? "Running in this session" : "No connection") {
-                    Button("Stop Helix Service…", role: .destructive, action: stop)
-                }
-            }
+        if service.stopped {
+            service.startRow("Start it to run tasks and change startup settings.")
+        } else if let running {
             if running {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityHidden(true)
+                    SettingsRow("Running in this session") {
+                        Button("Stop Helix Service…", role: .destructive, action: stop)
+                    }
+                }
                 Text("You can quit the interface. Tasks keep running until you log out of macOS.")
                     .font(.callout).foregroundStyle(.secondary)
             } else {
-                Button("Check again") { check += 1 }
+                SettingsRow("Can’t reach Helix Service") {
+                    Button("Try again") { check += 1 }
+                }
             }
         } else {
             ProgressView("Checking the current session…").controlSize(.small)
         }
     }
 
-    private func serviceRow(_ service: Service, status: HelixServices.Registration) -> some View {
-        SettingsRow(service.title, detail: detail(for: service, status: status)) {
+    private func serviceRow(_ feature: Feature, status: HelixServices.Registration) -> some View {
+        SettingsRow(feature.title, detail: detail(for: feature, status: status)) {
             HStack(spacing: 10) {
-                Text(status.rawValue).font(.callout).foregroundStyle(.secondary)
-                if status.registered {
-                    Button("Turn off…") { disabling = service }
-                        .accessibilityLabel("Turn off \(service.title)")
-                } else if status.canEnable {
-                    Button(service == .wake ? "Turn on…" : "Turn on") { set(service, enabled: true) }
-                        .accessibilityLabel("Turn on \(service.title)")
-                        .help(service == .wake ? "Requires administrator approval." : "Start Helix when you log in to this Mac.")
+                if controls.pending == feature { ProgressView().controlSize(.small) }
+                if status == .approval {
+                    Button("Cancel Request…") { disabling = feature }
                 }
+                Toggle(feature.title, isOn: Binding(
+                    get: { controls.isOn(feature) },
+                    set: { enabled in
+                        if enabled { set(feature, enabled: true) }
+                        else { disabling = feature }
+                    }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .disabled(!status.canEnable && status != .enabled)
             }
+            .disabled(service.stopped)
         }
     }
 
-    private func detail(for service: Service, status: HelixServices.Registration) -> String {
-        switch (service, status) {
-        case (.agent, .approval):
-            "Allow Helix to run in the background in Login Items."
-        case (.agent, .unavailable), (.agent, .unconfirmed):
-            "Open Helix after each login until macOS confirms automatic startup."
-        case (.agent, _):
-            "Resume schedules at login without opening Helix."
-        case (.wake, .developerID):
-            "Tasks run when your Mac is available. Scheduled wake requires a notarized build signed with Developer ID."
-        case (.wake, .approval):
-            "An administrator needs to approve the wake helper in Login Items."
-        case (.wake, .enabled):
-            "Choose which tasks can wake your Mac in Scheduled Tasks. The screen stays locked."
-        case (.wake, _):
-            "Tasks run when your Mac is available. Waking it for a schedule requires administrator approval."
+    private func detail(for feature: Feature, status: HelixServices.Registration) -> String {
+        switch (feature, status) {
+        case (_, .approval): "Allow Helix in Login Items to finish setup."
+        case (_, .incomplete): "Reinstall Helix to restore this setting."
+        case (_, .unavailable): "macOS can’t change this setting right now."
+        case (_, .fixture): "Unavailable in this test session."
+        case (.login, _): "Resume scheduled tasks when you log in, without opening Helix."
+        case (.wake, .developerID): "This copy of Helix can only run tasks when your Mac is awake."
+        case (.wake, .enabled): "Choose which tasks can wake your Mac in Scheduled Tasks. The screen stays locked."
+        case (.wake, _): "Let scheduled tasks wake your Mac. An administrator must approve this change."
         }
     }
 
-    private func set(_ service: Service, enabled: Bool) {
-        update {
-            switch service {
-            case .agent:
-                try await HelixServices.setAgent(enabled)
-            case .wake:
-                try await HelixServices.setWake(enabled)
-                try await syncWake()
-            }
-        }
-    }
-
-    private func syncWake() async throws {
-        let reply = try await transport.send("wake.refresh") as? [String: Any]
-        if HelixServices.wakeEnabled { warning = reply?["error"] as? String }
-    }
-
-    private func update(_ change: @escaping () async throws -> Void) {
-        guard !busy else { return }
-        busy = true
-        warning = nil
-        Task {
-            defer {
-                busy = false
-                check += 1
-                onChange()
-            }
-            do { try await change() }
-            catch { warning = error.localizedDescription }
-        }
+    private func set(_ feature: Feature, enabled: Bool) {
+        controls.set(feature, enabled: enabled, service: service, transport: transport, onChange: onChange)
     }
 }

@@ -25,7 +25,7 @@ struct PlannerHistory: View {
                 }
             }
             if task.last == nil {
-                Text(task.ended ? "No saved runs." : "Each run opens a new chat in this project.")
+                Text(task.ended ? "No saved runs." : "Each run opens a new chat.")
                     .foregroundStyle(Color.helixOutput)
             } else {
                 ForEach(records) { run in
@@ -101,9 +101,11 @@ private struct PlannerRunEntry: View {
                     .buttonStyle(.link)
                     .foregroundStyle(Color.accentColor)
                     .fixedSize()
-                    .accessibilityHint("Open this run in its project")
+                    .accessibilityHint("Open the conversation for this run")
             }
-            if !run.delay.isEmpty {
+            if run.manual == true {
+                Text("Manual run").font(.callout).foregroundStyle(Color.helixOutput)
+            } else if !run.delay.isEmpty {
                 Text(run.delay).font(.callout).foregroundStyle(Color.helixOutput)
             }
             if let result = run.result, !result.isEmpty {
@@ -117,12 +119,15 @@ private struct PlannerRunEntry: View {
                     if run.count > 1 {
                         Text("First missed · \(plannerStamp(run.firstDue, zone: run.zone))")
                     }
-                    Text("Due · \(plannerStamp(run.latestDue, zone: run.zone))")
+                    if run.manual != true {
+                        Text("Due · \(plannerStamp(run.latestDue, zone: run.zone))")
+                    }
                     Text("Started · \(plannerStamp(run.actual, zone: run.zone, seconds: true))")
                     Text("\(run.zone) · Revision \(run.revision)")
                     if let usage = run.usage {
                         if usage.input > 0 || usage.output > 0 {
                             Text("\(usage.input.formatted()) input tokens (\(usage.cached.formatted()) cached) · \(usage.output.formatted()) output tokens")
+                                .monospacedDigit()
                         }
                         if usage.missing > 0 { Text("Some usage data is missing.") }
                     }
@@ -131,7 +136,7 @@ private struct PlannerRunEntry: View {
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .font(.callout.monospacedDigit())
+            .font(.callout)
             .foregroundStyle(Color.helixOutput)
         }
     }

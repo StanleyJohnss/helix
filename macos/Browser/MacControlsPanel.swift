@@ -4,7 +4,7 @@ import SwiftUI
 extension HelixMacAccess {
     static var forSettings: HelixMacAccess {
         #if HELIX_UI_TESTING
-        HelixMacAccess(accessibility: { false }, preflight: { false }, verify: { false })
+        HelixMacAccess(accessibility: { false }, preflight: { false })
         #else
         shared
         #endif
@@ -22,6 +22,7 @@ extension HelixMacAccess {
 @MainActor
 struct HelixMacControlsPanel: View {
     @ObservedObject var access: HelixMacAccess
+    var canRestart = true
     var restart: () -> Void = {
         NotificationCenter.default.post(name: Notification.Name("HelixRestartForScreenRecording"), object: nil)
     }
@@ -36,25 +37,23 @@ struct HelixMacControlsPanel: View {
             Divider()
             permission("Screen Recording", status: captureLabel,
                        allowed: access.capture.available, destination: "Privacy_ScreenCapture")
-            if !access.checking, !access.capture.available, access.capture != .unverified {
-                Text(access.capture.guidance).fixedSize(horizontal: false, vertical: true)
-            }
-            Text("Screen access enables snapshots. Check Access only lists windows and may ask for permission.")
+            Text("Helix checks permissions when you return. A requested snapshot can also confirm access.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 10) {
-                Button("Check Access") { Task { await access.checkAccess() } }
-                    .help("If Screen Recording is already on, check access before restarting Helix.")
-                if access.checking {
-                    ProgressView().controlSize(.small)
-                } else if !access.capture.available {
-                    Button("Restart Helix", action: restart)
+            if !access.checking && !access.capture.available {
+                if access.capture != .unverified {
+                    Text(access.capture.guidance).fixedSize(horizontal: false, vertical: true)
                 }
-            }.disabled(access.checking)
+                if canRestart {
+                    Button("Restart Helix", action: restart)
+                        .help("Restart if macOS hasn’t applied a new permission.")
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            activation = UUID()
-        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification))) { _ in
+                activation = UUID()
+            }
         .task(id: activation) { await access.refreshAfterActivation() }
     }
 

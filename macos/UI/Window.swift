@@ -30,52 +30,54 @@ struct HelixWindow: View {
             let splitBrowser = maxBrowser >= 336
             let preferred = preferredBrowserWidth ?? min(560, max(380, (available * 0.42).rounded()))
             let browserWidth = splitBrowser ? min(maxBrowser, max(336, preferred)) : min(560, available - (docked ? 30 : 88))
-            HStack(spacing: 0) {
-                if docked { sidebar.transition(.move(edge: .leading)) }
-                ZStack(alignment: .trailing) {
+            ZStack(alignment: .trailing) {
+                VStack(spacing: 0) {
+                    titlebar(docked)
+                    banners
+                    content(inline: inChat ? panel : nil)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.helixCanvas)
+                .padding(.trailing, browser.isPresented ? (splitBrowser ? browserWidth : 0)
+                         : (wide && panel != nil ? 352 : 0))
+                if browser.isPresented {
+                    if !splitBrowser { dim { browser.hideBrowser() } }
                     VStack(spacing: 0) {
-                        titlebar(docked)
-                        banners
-                        content(inline: inChat ? panel : nil)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.helixCanvas)
-                    .padding(.trailing, browser.isPresented ? (splitBrowser ? browserWidth : 0)
-                             : (wide && panel != nil ? 352 : 0))
-                    if browser.isPresented {
-                        if !splitBrowser { dim { browser.hideBrowser() } }
-                        VStack(spacing: 0) {
-                            HelixBrowserPanel(broker: browser)
-                            if let panel, panel.isActivity {
-                                Divider()
-                                HelixSidePanel(session: session, inspector: panel, compact: true)
-                                    .frame(height: max(0, min(proxy.size.height - 241, proxy.size.height * 0.40)))
-                                    .background(Color.helixSidebar)
-                            }
+                        HelixBrowserPanel(broker: browser)
+                        if let panel, panel.isActivity {
+                            Divider()
+                            HelixSidePanel(session: session, inspector: panel, compact: true)
+                                .frame(height: max(0, min(proxy.size.height - 241, proxy.size.height * 0.40)))
+                                .background(Color.helixSidebar)
                         }
-                            .frame(width: browserWidth)
-                            .overlay(alignment: .leading) {
-                                Color.helixLine.frame(width: 1)
-                                if splitBrowser { browserDivider(width: browserWidth, maximum: maxBrowser) }
-                            }
-                    } else if let inspector = panel, !inChat {
-                        if !wide { dim { session.inspector = nil } }
-                        HelixSidePanel(session: session, inspector: inspector)
-                            .frame(width: wide ? 352 : min(430, available - (docked ? 30 : 88)))
-                            .background(Color.helixSidebar)
-                            .overlay(alignment: .leading) { Color.helixLine.frame(width: 1) }
                     }
+                        .frame(width: browserWidth)
+                        .overlay(alignment: .leading) {
+                            Color.helixLine.frame(width: 1)
+                            if splitBrowser { browserDivider(width: browserWidth, maximum: maxBrowser) }
+                        }
+                } else if let inspector = panel, !inChat {
+                    if !wide { dim { session.inspector = nil } }
+                    HelixSidePanel(session: session, inspector: inspector)
+                        .frame(width: wide ? 352 : min(430, available - (docked ? 30 : 88)))
+                        .background(Color.helixSidebar)
+                        .overlay(alignment: .leading) { Color.helixLine.frame(width: 1) }
                 }
             }
+            .padding(.leading, docked ? 234 : 0)
             .overlay(alignment: .leading) {
-                if compact && session.sidebar {
-                    dim { session.sidebar = false }
-                    sidebar.transition(.move(edge: .leading))
-                }
+                if compact && session.sidebar { dim { session.sidebar = false } }
+                if session.sidebar { sidebar.transition(.move(edge: .leading)) }
             }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: session.sidebar)
             .onChange(of: compact, initial: true) { _, value in
-                if value { session.sidebar = false }
+                if value && session.sidebar {
+                    // A window resize already moves the sidebar. Do not run a
+                    // second removal transition over the newly compact layout.
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { session.sidebar = false }
+                }
             }
             .onChange(of: session.page) {
                 if compact { session.sidebar = false }
@@ -102,8 +104,7 @@ struct HelixWindow: View {
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
             guard let checked = HelixFormat.webURL(url.absoluteString) else { return .discarded }
-            browser.open(checked)
-            return .handled
+            return .systemAction(checked)
         })
     }
 
@@ -128,11 +129,11 @@ struct HelixWindow: View {
 
     private var sidebar: some View {
         HelixSidebar(session: session)
-            .font(.system(size: 13, design: .monospaced))
+            .font(typography.regular(13))
             .foregroundStyle(Color.helixConversation)
             .frame(width: 234)
             .background(Color.helixSidebar)
-            .overlay(alignment: .trailing) { Divider() }
+            .overlay(alignment: .trailing) { Color.helixLine.frame(width: 1) }
     }
 
     private func dim(_ close: @escaping () -> Void) -> some View {
@@ -142,26 +143,19 @@ struct HelixWindow: View {
     private func titlebar(_ docked: Bool) -> some View {
         HStack(spacing: 9) {
             if !docked {
-                Color.clear.frame(width: 61)
+                if session.controlsInset > 0 { Color.clear.frame(width: max(0, session.controlsInset - 23)) }
                 HelixIconButton("sidebar.left", "Show Sidebar (⌘B)") { session.sidebar = true }
             }
-            if let project = session.project, let thread = session.thread {
-                Menu {
-                    Button("New Chat in Project") { session.newChat(in: project.recordID) }
-                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.string("path"))]) }
-                } label: {
-                    let name = project.string("name")
-                    Text(name.count > 19 ? name.prefix(18) + "…" : name[...]).lineLimit(1)
+            if let thread = session.thread {
+                if !session.composingNewChat && !thread.flag("empty") {
+                    HelixProjectBar(session: session, draft: session.draft(thread.recordID),
+                                    threadID: thread.recordID, inHeader: true)
+                        .frame(maxWidth: 144, alignment: .leading)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .medium)).foregroundStyle(.tertiary)
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help(project.string("path"))
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .medium)).foregroundStyle(.tertiary)
-                Text(thread.string("title", "New chat")).fontWeight(.medium).lineLimit(1)
-            } else if let thread = session.thread {
-                Text(thread.string("title", "New chat")).fontWeight(.medium).lineLimit(1)
+                Text(thread.string("title", "New Chat")).fontWeight(.medium).lineLimit(1)
             } else {
                 switch session.page {
                 case .scheduled: EmptyView()
@@ -170,7 +164,7 @@ struct HelixWindow: View {
                 }
             }
             Spacer(minLength: 0)
-            if browser.owner != nil {
+            if browser.hasControl {
                 Button("Take Control") { browser.handoff() }
                     .buttonStyle(.borderedProminent)
                     .help("Stop automated input and take control of the window")
@@ -194,7 +188,7 @@ struct HelixWindow: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 52)
-        .font(.system(size: 13, design: .monospaced))
+        .font(typography.regular(13))
         .foregroundStyle(Color.helixConversation)
         .background(HelixDragRegion())
     }
@@ -342,14 +336,13 @@ private struct HelixDragRegion: NSViewRepresentable {
                 }
                 .fixedSize()
                 .foregroundStyle(Color.helixConversation)
-                .frame(maxWidth: .infinity)
-                .padding(.leading, 66)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, max(0, session.controlsInset - 10))
                 .allowsHitTesting(false)
                 HelixIconButton("magnifyingglass", "Find chats") {
                     searching.toggle()
                     if searching { focused = true } else { filter = "" }
                 }
-                .keyboardShortcut("f", modifiers: .command)
                 HelixIconButton("sidebar.left", "Hide Sidebar (⌘B)") { session.sidebar = false }
             }
             .frame(height: 52)
@@ -380,11 +373,18 @@ private struct HelixDragRegion: NSViewRepresentable {
             if !session.stopped { HelixUpdateButton(session: session) }
             Divider().padding(.vertical, 8)
             HelixAccountButton(session: session)
-                .disabled(session.stopped)
                 .padding(.bottom, 12)
                 .help("Settings…")
         }
         .padding(.horizontal, 10)
+        .task(id: session.searchRequest) {
+            guard let request = session.searchRequest else { return }
+            searching = true
+            await Task.yield()
+            guard session.searchRequest == request, !Task.isCancelled else { return }
+            focused = true
+            session.searchRequest = nil
+        }
     }
 }
 

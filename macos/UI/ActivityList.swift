@@ -131,7 +131,7 @@ struct HelixActivityItem: Identifiable {
                 }
             }
         } label: {
-            Text(kind.title + " · " + String(items.count))
+            Text(kind.title + " · " + String(items.count)).monospacedDigit()
         }
         .disabled(items.isEmpty)
         .menuStyle(.borderlessButton)
@@ -195,7 +195,8 @@ private extension HelixInspector {
                         DisclosureGroup(isExpanded: $recentVisible) {
                             items(recent)
                         } label: {
-                            Text("Recent · \(recent.count)").font(.system(size: 12, design: .monospaced))
+                            Text("Recent · \(recent.count)")
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
                                 .foregroundStyle(Color.helixOutput)
                         }
                         .padding(.leading, 8)
@@ -212,9 +213,9 @@ private extension HelixInspector {
                 HStack {
                     Text(title)
                     Spacer()
-                    Text(String(rows.count))
+                    Text(String(rows.count)).monospacedDigit()
                 }
-                .font(.system(size: 12, design: .monospaced))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Color.helixOutput)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, 9)
@@ -258,6 +259,8 @@ private struct HelixActivityRow: View {
 
     var body: some View {
         let state = item.state
+        let showsCommand = item.kind == .command &&
+            item.event.object("data").string("command").contains(where: { !$0.isWhitespace })
         Button(action: action) {
             HStack(spacing: 10) {
                 if item.kind == .subagent {
@@ -267,7 +270,7 @@ private struct HelixActivityRow: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(verbatim: item.title)
-                        .font(item.kind == .command ? .system(size: 12.5, design: .monospaced) : .body)
+                        .font(showsCommand ? .system(size: 12.5, design: .monospaced) : .body)
                         .foregroundStyle(Color.helixConversation)
                         .lineLimit(1)
                     HStack(spacing: 5) {

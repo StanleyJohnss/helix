@@ -54,6 +54,8 @@ def scenario(folder, busy, draft_only=False):
         {"cmd": "update.check"},
         {"cmd": "installUpdate"},
     ]
+    if draft_only:
+        before.insert(-3, {"cmd": "pasteImage"})
     if busy:
         # A deliberate dependency holds the installer until we observe a deferred state.
         job = {"name": "workspace", "args": {"op": "bash", "background": True,
@@ -94,6 +96,9 @@ def scenario(folder, busy, draft_only=False):
         if draft_only:
             assert start["unsent"] and end["unsent"] and end["effort"] == "persistent"
             assert start["chats"] == end["chats"] and not end["events"]
+            assert start["attachments"] == end["attachments"] == 1
+            [paste] = (home / "draft-images").glob("*/Pasted image.png")
+            assert paste.read_bytes().startswith(b"\x89PNG") and (paste.stat().st_mode & 0o777) == 0o600
         else:
             assert end["title"] == "Restart target"
         assert start["healthy"] and end["healthy"]

@@ -81,6 +81,7 @@ struct HelixSetupView: View {
     @ObservedObject var plan: SettingsSession<PlanStatus>
     @ObservedObject var mail: SettingsSession<MailStatus>
     let firstRun: Bool
+    @ObservedObject var service = SettingsService()
     let finish: (SetupDestination) -> Void
     @State private var expanded: Option?
     @State private var login = HelixServices.agentRegistration
@@ -100,15 +101,19 @@ struct HelixSetupView: View {
                     Text("Astra uses your ChatGPT plan or credits.").foregroundStyle(.secondary)
                 }
             }
-            account
+            if service.stopped {
+                service.startRow("Start it to manage accounts and schedules.")
+            } else {
+                account
+            }
             ScrollViewReader { reader in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        if let error = plan.error { SettingsWarning(message: error).padding(.bottom, 10) }
+                        if !service.stopped, let error = plan.error { SettingsWarning(message: error).padding(.bottom, 10) }
                         Text("Optional setup").font(.headline).padding(.bottom, 8)
                         VStack(spacing: 0) {
                             row(.mac, "Mac control", "cursorarrow", access.accessSummary) {
-                                HelixMacControlsPanel(access: access, restart: { close(.restart) })
+                                HelixMacControlsPanel(access: access, canRestart: !service.stopped, restart: { close(.restart) })
                             }
                             Divider()
                             row(.chrome, "Chrome tabs", "rectangle.on.rectangle", personal.shareSummary) {
@@ -116,11 +121,15 @@ struct HelixSetupView: View {
                             }
                             Divider()
                             row(.background, "Startup and wake", "clock.arrow.circlepath", backgroundSummary) {
-                                BackgroundPanel(transport: transport, onChange: refreshPermissions, onStop: nil)
+                                BackgroundPanel(transport: transport, service: service, onChange: refreshPermissions, onStop: nil)
                             }
                             Divider()
                             row(.gmail, "Gmail", "envelope", mailSummary) {
-                                ConnectorPane(session: mail) { GmailPanel(session: mail, status: $0, embedded: true) }
+                                if service.stopped {
+                                    service.startRow("Start it to manage Gmail.")
+                                } else {
+                                    ConnectorPane(session: mail) { GmailPanel(session: mail, status: $0, embedded: true) }
+                                }
                             }
                         }
                         .padding(.horizontal, 14)
@@ -130,7 +139,7 @@ struct HelixSetupView: View {
                 .scrollBounceBehavior(.basedOnSize)
                 .onChange(of: expanded) {
                     guard let expanded else { return }
-                    if expanded == .gmail, mail.status == nil { mail.perform("status") }
+                    if expanded == .gmail, !service.stopped, mail.status == nil { mail.perform("status") }
                     reader.scrollTo(expanded, anchor: .top)
                 }
             }
@@ -147,6 +156,12 @@ struct HelixSetupView: View {
         .frame(width: Self.size.width, height: Self.size.height)
         .background(Color.helixSidebar)
         .onAppear(perform: refreshPermissions)
+        .onChange(of: service.stopped) {
+            if !service.stopped {
+                plan.perform("status")
+                mail.perform("status")
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshPermissions()
         }
@@ -184,6 +199,7 @@ struct HelixSetupView: View {
     }
 
     private var mailSummary: String {
+        if service.stopped { return "Service stopped" }
         if mail.pending == "login" { return "Signing in…" }
         guard let status = mail.status else { return "Check" }
         return status.connected ? "Connected" : "Not connected"

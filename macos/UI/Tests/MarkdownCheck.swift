@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 /// Local fixture for the chat rendering regression. No provider, clipboard
@@ -75,6 +76,7 @@ import SwiftUI
             try await capture(reply, width: 334, dark: false, destination: folder.appending(path: "narrow.png"))
         }
         verifyBlocks()
+        verifyDarkTableWeight()
         verifyLinks()
         verifyStream()
         verifyBreaks()
@@ -103,6 +105,21 @@ import SwiftUI
               parts.contains(where: { $0.nesting.quoteIDs.count == 1 }),
               parts.contains(where: { if case .divider = $0.kind { return true }; return false }) else {
             fail("Lost column alignment, escaped data or block nesting.")
+        }
+    }
+
+    static func verifyDarkTableWeight() {
+        let type = HelixTypography(soften: true)
+        let cell = type.tableFont(header: false)
+        let sample = "Состояние" as CFString
+        let cyrillic = CTFontCreateForString(cell, sample, CFRangeMake(0, CFStringGetLength(sample)))
+        for face in [type.editor as CTFont, cell as CTFont, cyrillic] {
+            let axes = CTFontCopyVariation(face) as? [NSNumber: NSNumber]
+            // Core Text can omit the wght axis at Inter's default of 400.
+            guard (CTFontCopyPostScriptName(face) as String).hasPrefix("InterVariable"),
+                  (axes?[0x77676874]?.doubleValue ?? 400) >= 400 else {
+                fail("Dark-mode text and Cyrillic table cells must use at least regular Inter.")
+            }
         }
     }
 

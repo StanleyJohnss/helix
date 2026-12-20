@@ -9,6 +9,7 @@ enum HelixInspector {
     case activity(HelixActivityItem)
     case activityList
     case usage
+    case shell(HelixOperation)
 
     var isActivityDetail: Bool {
         if case .activity = self { return true }
@@ -18,7 +19,7 @@ enum HelixInspector {
     var isActivity: Bool {
         switch self {
         case .activityList, .activity: true
-        case .usage: false
+        case .usage, .shell: false
         }
     }
 }
@@ -38,6 +39,8 @@ enum HelixDialog: Identifiable {
 @MainActor final class HelixDraft: ObservableObject {
     @Published var text = ""
     @Published var files: [String] = []
+    @Published var pendingPaste = 0
+    @Published var foldedRequests = Set<String>()
     @Published var effort = ""
     var mode: String { effort == "persistent" ? "persistent" : "local" }
     @Published var sending = false
@@ -98,6 +101,9 @@ enum HelixDialog: Identifiable {
     }
     @Published var dialog: HelixDialog?
     @Published var sidebar = true
+    @Published var searchRequest: UUID?
+    @Published var controlsInset: CGFloat = 0
+    private let pastes = HelixPastedFiles()
     let appearance = HelixAppearance()
     var typography: HelixTypography {
         get { appearance.typography }
@@ -444,8 +450,23 @@ enum HelixDialog: Identifiable {
                 page = .home
             }
         }
+        collectPastes()
         markViewed()
         refreshMenu()
+    }
+
+    func showChat() {
+        if let id = lastThread ?? threads.first?.recordID {
+            show(.chat(id))
+        } else {
+            show(.home)
+        }
+    }
+
+    func findChat() {
+        openWindow()
+        sidebar = true
+        searchRequest = UUID()
     }
 
     func show(_ target: HelixPage, row: String? = nil) {
@@ -487,6 +508,7 @@ enum HelixDialog: Identifiable {
     func showQuestion(_ id: String, in thread: String) {
         let draft = draft(thread)
         draft.questionID = id
+        draft.foldedRequests.remove(id)
         draft.questionFocus = UUID()
         show(.chat(thread))
     }
@@ -509,7 +531,7 @@ enum HelixDialog: Identifiable {
     }
 
     private static func localChat(id: String, project: String?) -> HelixObject {
-        ["id": id, "title": "New chat", "project": project as Any? ?? NSNull(),
+        ["id": id, "title": "New Chat", "project": project as Any? ?? NSNull(),
          "standalone": project == nil, "can_assign": true, "status": "idle"]
     }
 
@@ -577,6 +599,50 @@ enum HelixDialog: Identifiable {
         request(command, ["run": id], key: "control-" + id)
     }
 
+    func stopTask(_ run: HelixObject) {
+        guard current, active?.recordID == run.recordID else { return }
+        runAction("cancel", id: run.recordID)
+        let broker = HelixBrowserBroker.shared
+        if let owner = broker.controlOwner, runs.contains(where: { $0.recordID == owner }) {
+            broker.cancel(owner: owner)
+        }
+    }
+
+    func wake(_ run: HelixObject) {
+        if run.string("status") == "paused" { runAction("resume", id: run.recordID); return }
+        request("wake", ["run": run.recordID, "account": run.string("account"),
+                         "revision": run.number("revision"), "wait_id": run.number("wait_id")],
+                key: "control-" + run.recordID)
+    }
+
+    func attachPaste(_ data: Data, to draft: HelixDraft) {
+        guard !draft.sending, !restarting else { return }
+        draft.pendingPaste += 1
+        Task {
+            defer { draft.pendingPaste -= 1 }
+            do {
+                let url = try await pastes.save(data)
+                draft.attach([url])
+            } catch let error as CocoaError where error.code == .fileReadTooLarge {
+                failure = "Paste an image up to 12 MB."
+            } catch {
+                failure = "Couldn’t paste the image. " + error.localizedDescription
+            }
+        }
+    }
+
+    private func collectPastes() {
+        guard let queued = snapshot["pending_pastes"] as? [String],
+              working.isEmpty, !drafts.values.contains(where: { $0.pendingPaste > 0 || $0.sending }) else { return }
+        pastes.collect(keeping: Set(queued).union(drafts.values.flatMap(\.files)))
+    }
+
+    func removeAttachment(_ path: String, from draft: HelixDraft) {
+        guard !draft.sending else { return }
+        draft.files.removeAll { $0 == path }
+        reload()
+    }
+
     func retract(_ item: HelixObject) {
         guard let id = threadID, let run = active, run.recordID == item.string("run") else { return }
         let args: HelixObject = ["id": item.recordID, "run": run.recordID, "revision": run.number("revision"),
@@ -585,6 +651,7 @@ enum HelixDialog: Identifiable {
             let draft = self.draft(id)
             if !draft.text.isEmpty { draft.text += "\n" }
             draft.text += item.string("text")
+            draft.attach(item.strings("files").map { URL(fileURLWithPath: $0) })
             draft.focus += 1
         }
     }
@@ -593,7 +660,8 @@ enum HelixDialog: Identifiable {
         let draft = draft(id)
         let text = draft.text
         let files = draft.files
-        guard !draft.sending, !assigningProject, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        guard !draft.sending, draft.pendingPaste == 0, !assigningProject,
+              !files.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               current, threadID == id, connected else { return }
         // The task can finish or change while its shortcut menu is open.
         if let target {
@@ -607,9 +675,8 @@ enum HelixDialog: Identifiable {
         draft.sending = true
         defer { draft.sending = false }
         if let active {
-            guard draft.files.isEmpty else { return }
             _ = try await transport.send(target == nil ? "followup.queue" : "steer", [
-                "run": active.recordID, "text": text, "revision": active.number("revision"),
+                "run": active.recordID, "text": text, "files": files, "revision": active.number("revision"),
                 "account": active.string("account")
             ])
         } else {
@@ -800,6 +867,9 @@ extension HelixSession {
     }
 
     func checkpoint(preflight: Bool) throws {
+        guard !drafts.values.contains(where: { $0.pendingPaste > 0 || $0.sending }) else {
+            throw HelixRestartError.busy
+        }
         var saved: [String: HelixRestartState.Draft] = [:]
         for (id, draft) in drafts {
             saved[id] = HelixRestartState.Draft(
@@ -819,7 +889,9 @@ extension HelixSession {
 
     private func restoreAfterUpdate() {
         do {
-            guard let state = try HelixRestartState.load(Transport.root) else { return }
+            let checkpoint = try HelixRestartState.load(Transport.root)
+            pastes.restore()
+            guard let state = checkpoint else { return }
             var valid = Set(threads.map(\.recordID))
             for (id, item) in state.drafts where item.unsent == true && !valid.contains(id) &&
                 UUID(uuidString: id)?.uuidString.lowercased() == id {

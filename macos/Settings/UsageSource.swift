@@ -53,6 +53,9 @@ struct UsageSource: Decodable {
     let observedAt: Date
     private let windows: [Window]
     private static let maxMinutes = 15
+    // A small backwards clock correction should not hide an accepted
+    // provider report. Expiry and reset still use their exact timestamps.
+    private static let clockTolerance: TimeInterval = 5
 
     private func expiry(of window: Window) -> Date {
         let deadline = (window.observedAt ?? observedAt) + Double(Self.maxMinutes * 60)
@@ -62,7 +65,7 @@ struct UsageSource: Decodable {
     // A dated balance can still be useful until reset, but it must never
     // be presented as a current percentage on the composer.
     func previous(at now: Date) -> [Window] {
-        guard now >= observedAt else { return [] }
+        guard now + Self.clockTolerance >= observedAt else { return [] }
         return windows.filter { now >= expiry(of: $0) && ($0.resetsAt ?? .distantPast) > now }
     }
 
@@ -90,7 +93,7 @@ struct UsageSource: Decodable {
     }
 
     func current(at now: Date) -> [Window] {
-        guard now >= observedAt else { return [] }
+        guard now + Self.clockTolerance >= observedAt else { return [] }
         return windows.filter { now < expiry(of: $0) }
     }
 
@@ -98,6 +101,7 @@ struct UsageSource: Decodable {
     /// between minute updates. Other periods remain usable after one expires.
     var ticks: [Date] {
         var dates = Set((0...Self.maxMinutes).map { observedAt + Double($0 * 60) })
+        dates.insert(observedAt - Self.clockTolerance)
         for window in windows {
             let end = expiry(of: window)
             if end > observedAt { dates.insert(end) }

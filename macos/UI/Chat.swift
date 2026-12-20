@@ -33,8 +33,7 @@ struct HelixRow: Identifiable {
         default:
             return
         }
-        draft.pinned = false
-        draft.visibleRow = id
+        if !draft.pinned { draft.visibleRow = id }
         session.objectWillChange.send()
     }
 
@@ -252,7 +251,8 @@ struct HelixRow: Identifiable {
                 } else {
                     let pending = session.pendingQuestions.first { root($0.string("run")) == id }
                     let live = HelixRunProgress.live(run, history: history, question: pending)
-                    if run.string("status") != "waiting" || disclosure || !run.string("wait_note").isEmpty {
+                    let hasWaitNote = run.string("stage") != "wait_answer" && !run.string("wait_note").isEmpty
+                    if run.string("status") != "waiting" || disclosure || hasWaitNote {
                         add(.header(live, disclosure: disclosure), "run-" + id, run)
                     }
                 }
@@ -350,6 +350,7 @@ struct HelixRow: Identifiable {
         let rows = HelixRow.make(session, expanded: expanded)
         return GeometryReader { size in
             let height = size.size.height
+            let jumpSpace: CGFloat = away && height >= 104 ? 42 : 0
             let firstRow = rows.first?.id
             ScrollViewReader { proxy in
                 ScrollView {
@@ -387,7 +388,9 @@ struct HelixRow: Identifiable {
                     .padding(.horizontal, 29)
                     .padding(.top, 12)
                     .frame(maxWidth: .infinity)
-                    .background(HelixScrollMonitor(draft: draft, active: session.active?.recordID))
+                    .background(HelixScrollMonitor(expectedHeight: height - jumpSpace) { [weak draft = draft] pinned in
+                        draft?.pinned = pinned
+                    })
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { _ in
                         if draft.pinned && session.threadID == threadID { proxy.scrollTo("tail", anchor: .bottom) }
                     }
@@ -395,6 +398,10 @@ struct HelixRow: Identifiable {
                         proxy.frame(in: .named("chat")).maxY > height + 60
                     }, action: { scrolled in
                         away = scrolled
+                        // A small nudge should not keep the entire activity
+                        // history expanded after the run finishes.
+                        if scrolled, !draft.pinned, session.threadID == threadID, let active = session.active?.recordID,
+                           draft.expanded[active] == nil { draft.expanded[active] = true }
                     })
                 }
                 .coordinateSpace(name: "chat")
@@ -427,6 +434,7 @@ struct HelixRow: Identifiable {
                     if draft.pinned { proxy.scrollTo("tail", anchor: .bottom) }
                     else if let row = draft.visibleRow, old.width != new.width { proxy.scrollTo(row, anchor: .top) }
                 }
+                .padding(.bottom, jumpSpace)
                 .overlay(alignment: .bottom) {
                     if away && height >= 104 {
                         HelixIconButton("arrow.down", "Jump to latest", size: 30) {
@@ -459,7 +467,12 @@ struct HelixRow: Identifiable {
         if let target = targetRow(row, in: rows) {
             seeking = nil
             draft.visibleRow = target
-            proxy.scrollTo(target, anchor: .top)
+            // After a prepend the lazy stack still has the old row offsets
+            // during this update. Let it lay out the new page before scrolling.
+            DispatchQueue.main.async {
+                guard session.threadID == threadID, !draft.pinned else { return }
+                proxy.scrollTo(target, anchor: .top)
+            }
         } else if session.hasEarlier && !row.hasPrefix("question-") {
             // Hidden or regrouped activities inside the loaded range cannot
             // be restored by requesting older pages.
@@ -522,24 +535,7 @@ struct HelixRow: Identifiable {
         let child = item.string("run") != row.owner
         switch row.kind {
         case .user:
-            HStack(alignment: .top) {
-                Spacer(minLength: 42)
-                VStack(alignment: .leading, spacing: 7) {
-                    let files = item.object("data").strings("files")
-                    ForEach(files.indices, id: \.self) { index in
-                        Label(files[index], systemImage: "paperclip").font(.callout).foregroundStyle(.secondary)
-                    }
-                    Text(verbatim: item.string("text")).font(type.body)
-                        .lineSpacing(type.leading)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.vertical, 12).padding(.horizontal, 16)
-                .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 21))
-                .frame(maxWidth: 516, alignment: .trailing)
-            }
-            .foregroundStyle(Color.helixConversation)
-            .padding(.vertical, 12)
+            HelixUserMessage(text: item.string("text"), files: item.object("data").strings("files"))
         case .header(let progress, let disclosure):
             HStack(spacing: 10) {
                 let clock = HelixRunClock(run: item, progress: progress)
@@ -558,36 +554,14 @@ struct HelixRow: Identifiable {
                     .buttonStyle(.plain)
                     .accessibilityHint(open ? "Hide activity" : "Show activity")
                 } else { clock }
-                if item.string("status") == "paused" {
-                    Button("Resume") { session.runAction("resume", id: row.owner) }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(!session.connected || session.working.contains("control-" + row.owner))
-                }
             }
-            .font(.system(size: type.monoSize, design: .monospaced))
             .foregroundStyle(Color.helixMuted)
             .padding(.top, 4)
         case .wake:
-            let data = item.object("data")
-            let timestamp = Date(timeIntervalSince1970: Double(item.number("at")))
-            let waiting = data.string("phase") == "waiting"
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: waiting ? "moon" : "clock.arrow.circlepath").frame(width: 16)
-                Text(timestamp, style: .time).fixedSize()
-                Text(verbatim: waiting ? data.string("wait_note") : item.string("text"))
-                    .textSelection(.enabled)
-                if data.number("late_by") >= 60 {
-                    Text("· " + HelixFormat.elapsed(data.number("late_by")) + " late")
-                }
-            }
-            .font(.system(size: type.monoSize, design: .monospaced))
-            .foregroundStyle(Color.helixOutput)
-            .help(HelixFormat.date(item.number("at")))
+            HelixWakeEvent(event: item)
         case .agent(let agent):
             Button {
                 draft.expanded[row.owner] = true
-                draft.pinned = false
                 session.showActivity(agent)
             } label: {
                 HStack(spacing: 8) {
@@ -649,37 +623,184 @@ struct HelixRow: Identifiable {
     }
 }
 
-/// A longer streaming message changes the document height. Treat only
-/// live scrolling as an instruction to stop following the latest response.
-private struct HelixScrollMonitor: NSViewRepresentable {
-    let draft: HelixDraft
-    let active: String?
+private struct HelixUserMessage: View {
+    @Environment(\.helixType) private var type
+    let text: String
+    let files: [String]
+    @State private var hover = false
 
-    final class Monitor: NSView {
-        weak var draft: HelixDraft?
-        var active: String?
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            NotificationCenter.default.removeObserver(self)
-            guard window != nil else { return }
-            let center = NotificationCenter.default
-            for name in [NSScrollView.didLiveScrollNotification, NSScrollView.didEndLiveScrollNotification] {
-                center.addObserver(self, selector: #selector(scrolled(_:)), name: name, object: nil)
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            if !text.isEmpty {
+                HelixMessageCopy(text: text, visible: hover)
+                    .padding(.bottom, 8)
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(files.indices, id: \.self) { index in
+                    Label(files[index], systemImage: "paperclip")
+                        .font(.callout.monospaced()).foregroundStyle(.secondary)
+                }
+                if !text.isEmpty {
+                    Text(verbatim: text)
+                        .font(type.body)
+                        .lineSpacing(type.leading)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.vertical, 12).padding(.horizontal, 16)
+            .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 21))
+            .contextMenu {
+                if !text.isEmpty { Button("Copy Message") { HelixFormat.copy(text) } }
             }
         }
+        .foregroundStyle(Color.helixConversation)
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .frame(maxWidth: 548, alignment: .trailing)
+        .padding(.leading, 10)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.vertical, 12)
+    }
+}
+
+struct HelixMessageCopy: View {
+    let text: String
+    var visible = true
+    @FocusState private var focused: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @State private var copied = false
+
+    var body: some View {
+        HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : "Copy message", size: 24) {
+            HelixFormat.copy(text)
+            copied = true
+        }
+        .foregroundStyle(Color.helixOutput)
+        .focused($focused)
+        .opacity(visible || focused || voiceOver || copied ? 1 : 0)
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            copied = false
+        }
+    }
+}
+
+struct HelixWakeEvent: View {
+    @Environment(\.helixType) private var type
+    let event: HelixObject
+
+    var body: some View {
+        let data = event.object("data")
+        let waiting = data.string("phase") == "waiting"
+        let note = data.string("wait_note")
+        let caption = waiting && !note.isEmpty ? "Wait · " + note : event.string("text")
+        let late = data.number("late_by")
+        let timestamp = Date(timeIntervalSince1970: Double(event.number("at")))
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: waiting ? "clock" : "clock.arrow.circlepath")
+                .frame(width: 16).accessibilityHidden(true)
+            Text(timestamp, style: .time).monospacedDigit().fixedSize()
+            Text(verbatim: caption + (late >= 60 ? " · " + HelixFormat.elapsed(late) + " late" : ""))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(type.regular(13))
+        .foregroundStyle(Color.helixOutput)
+        .help(HelixFormat.date(event.number("at")))
+    }
+}
+
+/// A wheel gesture sends live-scroll events. The keyboard and scroller
+/// can instead move the clip view directly. A layout change alone must
+/// neither follow a message the user just expanded nor interrupt streaming.
+struct HelixScrollMonitor: NSViewRepresentable {
+    var bottomMargin: CGFloat = 60
+    var expectedHeight: CGFloat?
+    let onScroll: (Bool) -> Void
+
+    final class Monitor: NSView {
+        var bottomMargin: CGFloat = 60
+        var expectedHeight: CGFloat?
+        var onScroll: ((Bool) -> Void)?
+        private var lastVisible: CGRect?
+        private var lastDocument: CGSize?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            center.removeObserver(self)
+            lastVisible = nil
+            lastDocument = nil
+            guard window != nil, let scroll = enclosingScrollView, let document = scroll.documentView else { return }
+            let clip = scroll.contentView
+            lastVisible = scroll.documentVisibleRect
+            lastDocument = document.bounds.size
+            document.postsFrameChangedNotifications = true
+            clip.postsBoundsChangedNotifications = true
+            clip.postsFrameChangedNotifications = true
+            center.addObserver(self, selector: #selector(scrolled(_:)),
+                               name: NSView.frameDidChangeNotification, object: clip)
+            center.addObserver(self, selector: #selector(scrolled(_:)),
+                               name: NSView.frameDidChangeNotification, object: document)
+            center.addObserver(self, selector: #selector(scrolled(_:)),
+                               name: NSView.boundsDidChangeNotification, object: clip)
+            for name in [NSScrollView.didLiveScrollNotification, NSScrollView.didEndLiveScrollNotification] {
+                center.addObserver(self, selector: #selector(scrolled(_:)), name: name, object: scroll)
+            }
+        }
+
         @objc private func scrolled(_ notification: Notification) {
-            guard let scroll = notification.object as? NSScrollView, scroll === enclosingScrollView,
-                  let document = scroll.documentView else { return }
+            guard let scroll = enclosingScrollView, let document = scroll.documentView else { return }
             let visible = scroll.documentVisibleRect
+            let previous = lastVisible
+            let size = lastDocument
+            lastVisible = visible
+            lastDocument = document.bounds.size
+            // A growing answer need not move the viewport. Refresh the baseline
+            // now, or the next Page Up would look like a document resize.
+            if notification.name == NSView.frameDidChangeNotification { return }
+            if notification.name == NSView.boundsDidChangeNotification {
+                guard let previous, previous.size == visible.size, size == document.bounds.size,
+                      previous.minY != visible.minY else { return }
+                let towardEnd = document.isFlipped ? visible.minY > previous.minY : visible.minY < previous.minY
+                // An explicit jump can trigger lazy measurement immediately.
+                // Stop following before that measurement scrolls back to the
+                // bottom. If a resize is pending, wait for the actual viewport.
+                if let expectedHeight, abs(visible.height - expectedHeight) < 1,
+                   abs(bounds.height - document.bounds.height) < 1 {
+                    let gap = isFlipped ? bounds.maxY - visibleRect.maxY : visibleRect.minY
+                    if towardEnd == (gap <= bottomMargin) {
+                        onScroll?(towardEnd)
+                        return
+                    }
+                }
+                // SwiftUI can move the clip view before resizing the question
+                // card or measuring the rows. Check the actual content once
+                // layout settles. Clamping upward at the bottom must not pin.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.window != nil else { return }
+                    let viewport = self.visibleRect
+                    guard abs(viewport.height - visible.height) < 1 else { return }
+                    let gap = self.isFlipped ? self.bounds.maxY - viewport.maxY : viewport.minY
+                    let atEnd = gap <= self.bottomMargin
+                    if towardEnd == atEnd { self.onScroll?(atEnd) }
+                }
+                return
+            }
             let distance = document.isFlipped ? document.bounds.maxY - visible.maxY : visible.minY
-            draft?.pinned = distance < 60
-            if distance >= 60, let active, draft?.expanded[active] == nil { draft?.expanded[active] = true }
+            // The first frame of Page Up can move just two points. Suspend
+            // following immediately, before lazy row measurements pull it back.
+            let live = notification.name == NSScrollView.didLiveScrollNotification
+            onScroll?(distance <= (live ? 1 : bottomMargin))
         }
     }
 
     func makeNSView(context: Context) -> Monitor { Monitor() }
     func updateNSView(_ view: Monitor, context: Context) {
-        view.draft = draft
-        view.active = active
+        view.bottomMargin = bottomMargin
+        view.expectedHeight = expectedHeight
+        view.onScroll = onScroll
     }
 }

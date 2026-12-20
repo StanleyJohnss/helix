@@ -91,18 +91,19 @@ private extension View {
     let readingDetail: Bool
     @State private var answers: [String: HelixReply]
     @State private var page: Int
-    @State private var collapsed = false
+    @Binding private var collapsed: Bool
     @State private var moreBelow = false
     @FocusState private var headerFocused: Bool
     @FocusState private var activeReply: String?
 
     init(session: HelixSession, question: HelixObject, child: Bool, answerHeight: CGFloat = 0,
-         readingDetail: Bool = false) {
+         readingDetail: Bool = false, collapsed: Binding<Bool> = .constant(false)) {
         self.session = session
         self.question = question
         self.child = child
         self.answerHeight = answerHeight
         self.readingDetail = readingDetail
+        _collapsed = collapsed
         let draft = session.answerDrafts[question.recordID] ?? [:]
         _answers = State(initialValue: draft)
         let items = question.rows("items")
@@ -116,7 +117,6 @@ private extension View {
     private var folded: Bool { collapsed || readingDetail }
     private var items: [HelixObject] { question.rows("items") }
     private var last: Bool { page == items.count - 1 }
-    private var mono: Font { .system(size: 13, design: .monospaced) }
     private var promptType: HelixTypography {
         var result = type
         result.size = min(18, max(13, type.size - 1))
@@ -134,18 +134,20 @@ private extension View {
                             expand()
                         } label: {
                             Label("Answer question", systemImage: "questionmark.bubble")
-                                .font(mono).foregroundStyle(Color.helixConversation)
+                                .font(type.regular(13)).foregroundStyle(Color.helixConversation)
                                 .padding(.horizontal, 10).frame(height: 29)
-                                .overlay(Capsule().strokeBorder(Color.helixPanelLine))
-                                .contentShape(Capsule())
+                                .overlay(Capsule(style: .circular).strokeBorder(Color.helixPanelLine))
+                                .contentShape(Capsule(style: .circular))
                         }
                         .buttonStyle(.plain)
+                        .questionControl("expand")
                         if child { agent }
                         Spacer(minLength: 0)
                         queueNavigation(draft)
                     }
                 } else {
                     card(item, draft: draft)
+                        .onExitCommand { collapsed = true }
                 }
             }
             .task(id: draft.questionFocus) {
@@ -178,13 +180,28 @@ private extension View {
                 } icon: {
                     Image(systemName: "questionmark.bubble")
                 }
-                .font(mono).fixedSize()
+                .font(type.regular(13)).fixedSize()
                 .focusable().focused($headerFocused)
                 .accessibilityAddTraits(.isHeader)
                 if child { agent }
                 Spacer(minLength: 0)
                 queueNavigation(draft)
-                HelixIconButton("xmark", "Collapse question", size: 23) { collapsed = true }
+                Button { collapsed = true } label: {
+                    HStack(spacing: 5) {
+                        if !draft.text.isEmpty || !draft.files.isEmpty {
+                            Text("Show draft").font(type.regular(12)).lineLimit(1)
+                        }
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .medium))
+                            .frame(width: 23, height: 23)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Collapse the question to send a separate message (Esc)")
+                .accessibilityLabel("Collapse question")
+                .accessibilityHint("Show the message field")
+                .questionControl("collapse")
             }
             .foregroundStyle(Color.helixOutput)
             .padding(.horizontal, 9).padding(.top, 7)
@@ -271,7 +288,7 @@ private extension View {
                 let option = options[index]
                 let chosen = answers[item.recordID] == .text(option)
                 Button {
-                    choose(option, for: item)
+                    choose(chosen ? "" : option, for: item)
                 } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
@@ -282,7 +299,7 @@ private extension View {
                             .foregroundStyle(Color.helixConversation)
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
-                        if index == 0 {
+                        if item["recommended"] as? String == option {
                             Text("Recommended").font(.caption).foregroundStyle(Color.helixOutput)
                         }
                         Spacer(minLength: 0)
@@ -309,10 +326,10 @@ private extension View {
             TextField("Reply…", text: Binding(
                 get: { answers[item.recordID]?.input ?? "" },
                 set: { choose($0, for: item) }
-            ), prompt: Text("Reply…").font(mono).foregroundStyle(Color.helixControl), axis: .vertical)
+            ), prompt: Text("Reply…").font(promptType.body).foregroundStyle(Color.helixControl), axis: .vertical)
             .font(promptType.body)
             .textFieldStyle(.plain)
-            .lineLimit(1...(answerHeight < 100 ? 2 : 4))
+            .lineLimit(1...(answerHeight < 180 ? 2 : 4))
             .foregroundStyle(Color.helixConversation)
             .accessibilityLabel(item.string("title"))
             .focused($activeReply, equals: item.recordID)
@@ -331,17 +348,17 @@ private extension View {
                 Text(last && page > 0 ? "Skip & Send" : "Skip")
                     .foregroundStyle(Color.helixConversation)
                     .padding(.horizontal, 10).frame(height: 28)
-                    .overlay(Capsule().strokeBorder(Color.helixComposerLine))
-                    .contentShape(Capsule())
+                    .overlay(Capsule(style: .circular).strokeBorder(Color.helixComposerLine))
+                    .contentShape(Capsule(style: .circular))
             }
             .buttonStyle(.plain)
             .fixedSize()
             .disabled(!canAdvance || hasText(item))
             .questionControl("skip")
-            .help("Skip this question without choosing an answer")
+            .help(hasText(item) ? "Clear the reply to skip this question" : "Skip this question without choosing an answer")
             submitButton(item).questionControl("submit")
         }
-        .font(mono)
+        .font(type.regular(13))
         .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 7)
         .background(Color.helixTint.opacity(0.4), in: shape)
         .overlay(shape.strokeBorder(activeReply == item.recordID ? Color.helixConversation : Color.helixComposerLine, lineWidth: 1)
@@ -394,11 +411,11 @@ private extension View {
                 if sending { ProgressView().controlSize(.mini) }
                 Text(label)
             }
-            .font(mono)
+            .font(type.medium(13))
             .foregroundStyle(Color.helixCanvas)
             .padding(.horizontal, 10).frame(height: 28)
-            .background(Color.helixConversation.opacity(enabled ? 1 : 0.72), in: Capsule())
-            .contentShape(Capsule())
+            .background(Color.helixConversation.opacity(enabled ? 1 : 0.72), in: Capsule(style: .circular))
+            .contentShape(Capsule(style: .circular))
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -413,7 +430,7 @@ private extension View {
     private var receipt: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Label("Question", systemImage: "questionmark.bubble").font(mono)
+                Label("Question", systemImage: "questionmark.bubble").font(type.regular(13))
                 if child { agent }
                 Spacer()
                 Text(receiptStatus).font(.callout)

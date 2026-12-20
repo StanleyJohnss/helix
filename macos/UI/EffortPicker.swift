@@ -2,8 +2,8 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-/// The system positions the popover relative to this label's bounds. Reserve
-/// the longest effort in the same font so its anchor never moves on selection.
+/// The popover follows the center of its button. Measure every label in the
+/// actual proportional font so switching effort never moves the anchor.
 struct HelixEffortLabel: View {
     let effort: String
     let presented: Bool
@@ -13,14 +13,18 @@ struct HelixEffortLabel: View {
     var body: some View {
         HStack(spacing: 8) {
             Text("GPT-6.3 Astra")
-            Text("Persistent").hidden().overlay(alignment: .leading) {
+            ZStack(alignment: .leading) {
+                ForEach(EffortScale.fixedLevels + ["persistent", ""], id: \.self) { level in
+                    Text(HelixEffortPicker.label(level)).hidden()
+                }
                 Text(HelixEffortPicker.label(effort))
                     .foregroundStyle(effort == "persistent" ? Color.helixPersistent : .helixControl)
                     .contentTransition(.opacity)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: effort)
             }
+            .fixedSize()
         }
-        .font(.system(size: 13, design: .monospaced))
+        .font(.system(size: 13))
         .frame(height: 28)
         .background {
             RoundedRectangle(cornerRadius: 8).fill(Color.helixTint)
@@ -81,7 +85,7 @@ struct HelixEffortPicker: View {
                 .disabled(scale.fastest == nil)
                 .opacity(canChange && scale.fastest != nil ? 1 : 0.5)
                 Text(Self.label(current))
-                    .font(.system(size: 14, weight: .regular, design: .monospaced))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(ink)
                     .frame(maxWidth: .infinity)
                 HelixIconButton("arrow.counterclockwise", "Reset to default", size: 26) { selection = "" }
@@ -91,7 +95,7 @@ struct HelixEffortPicker: View {
             .foregroundStyle(secondary)
             .disabled(!canChange)
             Text(scale.subtitle(for: current, enabled: canChange))
-                .font(.system(size: 12, design: .monospaced))
+                .font(.system(size: 12))
                 .foregroundStyle(secondary)
                 .frame(height: 17)
                 .lineLimit(1)
@@ -135,6 +139,7 @@ struct HelixEffortPicker: View {
 }
 
 private struct EffortScale: Equatable {
+    static let fixedLevels = ["low", "medium", "high", "xhigh", "max"]
     let account: String
     let value: String
     let steps: [String]
@@ -157,9 +162,8 @@ private struct EffortScale: Equatable {
         let supported = provider.strings("effort_levels")
         let current = selection.isEmpty ? provider.string("default_effort") : selection
         value = current
-        let order = ["low", "medium", "high", "xhigh", "max"]
-        fastest = order.first(where: supported.contains)
-        var levels = order.filter { supported.contains($0) || current == $0 }
+        fastest = Self.fixedLevels.first(where: supported.contains)
+        var levels = Self.fixedLevels.filter { supported.contains($0) || current == $0 }
         if levels.isEmpty { levels = [""] }
         steps = levels + ["persistent"]
         persistent = provider["persistent_available"] as? Bool

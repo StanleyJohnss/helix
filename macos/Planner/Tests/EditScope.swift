@@ -5,12 +5,13 @@ import Foundation
 @main
 struct EditScope {
     static func main() throws {
-        let task = try plannerDecode(PlannerSchedule.self, [
+        var fields: [String: Any] = [
             "id": "briefing", "revision": 3, "title": "Briefing", "prompt": "Review mail.",
             "project": "work", "account": "original", "gmail": "a@example.invalid",
             "date": "2027-03-28", "time": "02:30", "zone": "Europe/Berlin", "repeat": "daily",
             "wake": false, "mode": "local", "status": "active"
-        ])
+        ]
+        let task = try plannerDecode(PlannerSchedule.self, fields)
         var snapshot: [String: Any] = [
             "projects": [["id": "personal"], ["id": "work"]],
             "provider": ["account": "another", "connected": true],
@@ -41,6 +42,33 @@ struct EditScope {
             print("A mailbox change blocked the edit or replaced the original mailbox.")
             exit(1)
         }
-        print("Scheduled task edit kept its original account, project, revision and wall time.")
+        snapshot["provider"] = [
+            "account": task.account, "connected": true, "persistent_available": true,
+            "capabilities": ["persistent": "Not tested"]
+        ]
+        let untested = PlannerContext(snapshot)
+        var proposed = PlannerDraft(context: untested)
+        proposed.title = task.title
+        proposed.prompt = task.prompt
+        proposed.mode = "persistent"
+        guard !proposed.ready(in: untested) else {
+            print("A catalog entry alone allowed an unverified Persistent schedule.")
+            exit(1)
+        }
+        fields["mode"] = "persistent"
+        let saved = PlannerDraft(context: untested, source: try plannerDecode(PlannerSchedule.self, fields))
+        guard saved.mode == "persistent", saved.ready(in: untested) else {
+            print("An existing Persistent task lost its mode or could no longer be edited.")
+            exit(1)
+        }
+        snapshot["provider"] = [
+            "account": task.account, "connected": true, "persistent_available": true,
+            "capabilities": ["persistent": "Verified"]
+        ]
+        guard proposed.ready(in: PlannerContext(snapshot)) else {
+            print("A verified profile could not schedule a Persistent task.")
+            exit(1)
+        }
+        print("Scheduled tasks kept their identities and required verification for new Persistent runs.")
     }
 }

@@ -109,7 +109,8 @@ struct HelixUsageControl: View {
                 Text(paused ? "Paused" : external ? "Usage" : "Limits").foregroundStyle(tint)
             }
         }
-        .font(.system(size: 12, design: .monospaced))
+        .font(.system(size: 12))
+        .monospacedDigit()
         .padding(.horizontal, 8)
         .fixedSize()
     }

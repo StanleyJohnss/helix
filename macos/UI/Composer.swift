@@ -1,5 +1,7 @@
 import AppKit
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 struct HelixComposer: View {
@@ -12,6 +14,7 @@ struct HelixComposer: View {
     @State private var showModel = false
     @State private var editorHeight: CGFloat = 40
     @State private var hoveringFiles = false
+    @State private var writingMessage = false
 
     private var active: HelixObject? { session.active }
     private var selectedEffort: String {
@@ -21,18 +24,25 @@ struct HelixComposer: View {
         }
         return draft.effort.isEmpty ? session.provider.string("default_effort") : draft.effort
     }
-    private var stopButton: Bool {
-        active != nil && draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var hasMessage: Bool {
+        !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.files.isEmpty
     }
+    private var stopButton: Bool { active != nil && !hasMessage && draft.pendingPaste == 0 }
     private var canSend: Bool {
-        !draft.sending && !session.assigningProject && session.connected && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && (active != nil ? draft.files.isEmpty : session.canStart)
+        !draft.sending && draft.pendingPaste == 0 && !session.assigningProject && session.connected
+            && hasMessage && (active != nil || session.canStart)
     }
     private var placeholder: String {
         guard let active else { return "Message Helix" }
         if session.selectedQuestion != nil { return "Add a separate message" }
         if active.string("status") == "waiting" { return "Send a message to resume now" }
         return "Work with Helix"
+    }
+
+    private var sendingWakesTimer: Bool {
+        guard let active, active.string("status") == "waiting" else { return false }
+        let wait = HelixWait(active)
+        return wait.wake != nil && (wait.timerOnly || active.string("wait_for") == "any")
     }
 
     private var accountStatus: String {
@@ -44,13 +54,26 @@ struct HelixComposer: View {
         return ""
     }
 
+    // Never displace a message being composed, including uncommitted IME
+    // input. The user can explicitly open the question whenever ready.
+    private func collapsed(_ id: String) -> Binding<Bool> {
+        Binding(get: { draft.foldedRequests.contains(id) || writingMessage }, set: { fold in
+            if fold {
+                draft.foldedRequests.insert(id)
+            } else {
+                writingMessage = false
+                draft.foldedRequests.remove(id)
+            }
+        })
+    }
+
     var body: some View {
         let question = session.selectedQuestion
-        let tight = availableHeight < 460 && question != nil
-        let editorLimit = tight ? type.size + 8 : max(40, min(160, availableHeight - (question == nil ? 300 : 510)))
-        let editor = min(editorHeight, editorLimit)
-        let extra = (session.otherAccount ? 30.0 : 0) + (draft.files.isEmpty ? 0 : 31.0)
-            + (session.followups.isEmpty ? 0 : 39)
+        let answering = question.map { !readingDetail && !collapsed($0.recordID).wrappedValue } ?? false
+        let tight = availableHeight < 460
+        let extra = (session.otherAccount ? 30.0 : 0) + (session.followups.isEmpty ? 0 : queueHeight + 8)
+        let answerHeight = min(320, max(58, availableHeight - extra - 250))
+        let editor = min(editorHeight, max(type.size + 8, availableHeight - extra - (question == nil ? 270 : 360)))
         VStack(spacing: 8) {
             if !session.followups.isEmpty { queuedMessages }
             if session.otherAccount {
@@ -61,51 +84,24 @@ struct HelixComposer: View {
                     Button("Review Accounts") { session.openSettings("chatgpt") }.buttonStyle(.link)
                 }
             }
-            if let active, active.string("mode") == "persistent" || active.string("status") == "waiting" {
-                HelixWorkingStatus(run: active, connected: session.connected, compact: tight)
+            if let active, active.string("mode") == "persistent" || ["waiting", "paused"].contains(active.string("status")) {
+                HelixWorkingStatus(session: session, run: active, compact: tight)
                     .id(active.recordID)
             }
             if let question {
                 let child = session.runs.first { $0.recordID == question.string("run") }?.string("parent") ?? ""
                 HelixQuestion(session: session, question: question, child: !child.isEmpty,
-                              answerHeight: max(58, min(320, availableHeight - 270 - editor - extra)),
-                              readingDetail: readingDetail)
+                              answerHeight: answerHeight, readingDetail: readingDetail,
+                              collapsed: collapsed(question.recordID))
                     .id(question.recordID)
             }
-            if active == nil {
+            if active == nil && (session.composingNewChat || session.thread?.flag("empty") == true) {
                 HelixProjectBar(session: session, draft: draft, threadID: threadID)
                     .padding(.horizontal, 13)
                     .padding(.bottom, -8)
                     .zIndex(1)
             }
-            VStack(alignment: .leading, spacing: 6) {
-                if !draft.files.isEmpty { fileBar }
-                ZStack(alignment: .topLeading) {
-                    if draft.text.isEmpty {
-                        Text(placeholder)
-                            .font(.system(size: type.size, design: .monospaced))
-                            .foregroundStyle(Color.helixPlaceholder)
-                            .allowsHitTesting(false)
-                    }
-                    HelixMessageEditor(draft: draft, height: $editorHeight) { submit() }
-                        .frame(height: editor)
-                }
-                .padding(.horizontal, 4)
-                controls
-            }
-            .disabled(draft.sending)
-            .padding(.horizontal, 8).padding(.top, tight ? 10 : 16).padding(.bottom, 8)
-            .background(Color.helixComposer, in: RoundedRectangle(cornerRadius: 21, style: .continuous))
-            .shadow(color: .black.opacity(0.05), radius: 7, y: 2)
-            .overlay {
-                RoundedRectangle(cornerRadius: 21, style: .continuous)
-                    .strokeBorder(hoveringFiles ? Color.accentColor : Color.helixComposerLine, lineWidth: hoveringFiles ? 2 : 0.75)
-            }
-            .dropDestination(for: URL.self) { urls, _ in
-                guard active == nil, !draft.sending, urls.allSatisfy(\.isFileURL) else { return false }
-                draft.attach(urls)
-                return true
-            } isTargeted: { hoveringFiles = $0 && active == nil }
+            if !answering { messageField(height: editor, tight: tight) }
             if !accountStatus.isEmpty && !session.otherAccount && !session.provider.flag("usage_limited") {
                 Button(accountStatus) { session.openSettings("chatgpt") }
                     .buttonStyle(.link).font(.callout)
@@ -115,18 +111,69 @@ struct HelixComposer: View {
         }
         .frame(maxWidth: 736)
         .padding(.horizontal, 23).padding(.bottom, 13).padding(.top, 6)
+        .onChange(of: session.pendingQuestions.map(\.recordID), initial: true) { _, ids in
+            var folded = draft.foldedRequests.intersection(ids)
+            if writingMessage, let id = session.selectedQuestion?.recordID { folded.insert(id) }
+            if folded != draft.foldedRequests { draft.foldedRequests = folded }
+        }
+        .onChange(of: draft.focus) {
+            writingMessage = false
+            if hasMessage, let id = session.selectedQuestion?.recordID { draft.foldedRequests.insert(id) }
+        }
+        .onChange(of: draft.sending) { if draft.sending { writingMessage = false } }
+        .onChange(of: draft.pendingPaste > 0 || !draft.files.isEmpty) { _, attaching in
+            if attaching || draft.text.isEmpty { writingMessage = attaching }
+        }
+    }
+
+    private func messageField(height: CGFloat, tight: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !draft.files.isEmpty || draft.pendingPaste > 0 { fileBar }
+            ZStack(alignment: .topLeading) {
+                if draft.text.isEmpty {
+                    Text(placeholder)
+                        .font(type.body)
+                        .foregroundStyle(Color.helixPlaceholder)
+                        .allowsHitTesting(false)
+                }
+                HelixMessageEditor(draft: draft, height: $editorHeight, writing: $writingMessage,
+                                   attach: attach, paste: { session.attachPaste($0, to: draft) }) { submit() }
+                    .frame(height: height)
+            }
+            .padding(.horizontal, 4)
+            controls
+        }
+        .disabled(draft.sending)
+        .padding(.horizontal, 8).padding(.top, tight ? 10 : 16).padding(.bottom, 8)
+        .background(Color.helixComposer, in: RoundedRectangle(cornerRadius: 21, style: .continuous))
+        .shadow(color: .black.opacity(0.05), radius: 7, y: 2)
+        .overlay {
+            RoundedRectangle(cornerRadius: 21, style: .continuous)
+                .strokeBorder(hoveringFiles ? Color.accentColor : Color.helixComposerLine, lineWidth: hoveringFiles ? 2 : 0.75)
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard !draft.sending, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+            attach(urls)
+            return true
+        } isTargeted: { hoveringFiles = $0 && !draft.sending }
+    }
+
+    private func attach(_ urls: [URL]) {
+        guard !draft.sending, !urls.isEmpty else { return }
+        writingMessage = true
+        draft.attach(urls)
     }
 
     private var controls: some View {
         HStack(spacing: 0) {
-            HelixIconButton("plus", "Attach files", size: 28) {
+            HelixIconButton("plus", "Attach files or folders", size: 28) {
                 let panel = NSOpenPanel()
-                panel.canChooseDirectories = false
+                panel.canChooseDirectories = true
+                panel.canChooseFiles = true
                 panel.allowsMultipleSelection = true
                 panel.prompt = "Attach"
-                if panel.runModal() == .OK { draft.attach(panel.urls) }
+                if panel.runModal() == .OK { attach(panel.urls) }
             }
-            .disabled(active != nil)
 
             Spacer(minLength: 4)
 
@@ -153,42 +200,46 @@ struct HelixComposer: View {
             Spacer().frame(width: 15)
 
             if let run = active {
+                let quiet = ["waiting", "paused"].contains(run.string("status")) &&
+                    !HelixActivityItem.items(.command, in: session).contains(where: \.active) &&
+                    !HelixActivityItem.items(.subagent, in: session).contains(where: \.active)
                 Button {
-                    session.runAction("cancel", id: run.recordID)
+                    session.stopTask(run)
                 } label: {
-                    RoundedRectangle(cornerRadius: 1.2)
-                        .fill(Color.helixCanvas)
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(quiet ? Color.helixOutput : Color.helixCanvas)
                         .frame(width: 9, height: 9)
                         .frame(width: 28, height: 28)
-                        .background(Color.helixConversation, in: Circle())
+                        .background(quiet ? Color.helixTint : Color.helixConversation, in: Circle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(session.working.contains("control-" + run.recordID) || !session.connected)
                 .help("Stop task")
                 .accessibilityLabel("Stop task")
-                .contextMenu {
-                    let paused = run.string("status") == "paused"
-                    Button(paused ? "Resume Task" : "Pause Task") {
-                        session.runAction(paused ? "resume" : "pause", id: run.recordID)
-                    }
-                }
                 .padding(.trailing, stopButton ? 0 : 7)
             }
             if !stopButton {
                 Button { submit() } label: {
-                    Image(systemName: active == nil ? "arrow.up" : "text.append")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color.helixCanvas)
-                        .frame(width: 28, height: 28)
-                        .background(canSend ? Color.helixConversation : Color.helixControl, in: Circle())
+                    Group {
+                        if sendingWakesTimer {
+                            Text("Wake & Send").font(type.medium(12)).fixedSize().padding(.horizontal, 10)
+                        } else {
+                            Image(systemName: active == nil ? "arrow.up" : "text.append")
+                                .font(.system(size: 15, weight: .semibold)).frame(width: 28)
+                        }
+                    }
+                    .foregroundStyle(Color.helixCanvas).frame(height: 28)
+                    .background(canSend ? Color.helixConversation : Color.helixControl, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
-                .accessibilityLabel(active == nil ? "Send message" : "Queue message for the next step")
-                .help(active == nil ? "Return to send. Shift-Return for a new line." : "Queue for the next step. Right-click to interrupt instead.")
+                .accessibilityLabel(active == nil ? "Send message" : sendingWakesTimer ? "Wake and send" : "Queue message for the next step")
+                .help(active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesTimer
+                      ? "Send now and end the current timer." : "Queue for the next step. Right-click to interrupt instead.")
                 .contextMenu {
                     if let run = active {
-                        Button("Queue for Next Step") { submit() }
+                        Button(sendingWakesTimer ? "Wake & Send" : "Queue for Next Step") { submit() }
                         Button("Interrupt and Send", role: .destructive) { submit(interrupting: run) }
                     }
                 }
@@ -199,6 +250,10 @@ struct HelixComposer: View {
         .frame(height: 28)
     }
 
+    private var queueHeight: CGFloat {
+        min(availableHeight < 540 ? 27 : 77, CGFloat(session.followups.count) * 27)
+    }
+
     private var queuedMessages: some View {
         ScrollView {
             VStack(spacing: 4) {
@@ -206,8 +261,10 @@ struct HelixComposer: View {
                     HStack(spacing: 7) {
                         Image(systemName: "text.append")
                         Text("Next step").fontWeight(.medium)
-                        Text(verbatim: item.string("text")).lineLimit(1)
-                            .help(item.string("text"))
+                        let text = item.string("text")
+                        let files = item.strings("files").map { ($0 as NSString).lastPathComponent }
+                        let label = ([text] + files).filter { !$0.isEmpty }.joined(separator: " · ")
+                        Text(verbatim: label).lineLimit(1).help(label)
                         Spacer(minLength: 0)
                         HelixIconButton("arrow.uturn.backward", "Return to draft", size: 23) {
                             session.retract(item)
@@ -219,29 +276,27 @@ struct HelixComposer: View {
         .scrollBounceBehavior(.basedOnSize)
         .font(.callout)
         .foregroundStyle(.secondary)
-        .frame(height: min(availableHeight < 540 ? 27 : 77, CGFloat(session.followups.count) * 27))
+        .frame(height: queueHeight)
         .padding(.horizontal, 10)
     }
 
     private var fileBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+        let images = draft.pendingPaste > 0 || draft.files.contains(where: HelixDraftAttachment.isImage)
+        let height: CGFloat = images ? (availableHeight < 520 ? 44 : 68) : 28
+        return ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 7) {
                 ForEach(draft.files, id: \.self) { path in
-                    HStack(spacing: 4) {
-                        Image(systemName: "paperclip")
-                        Text(URL(fileURLWithPath: path).lastPathComponent).lineLimit(1)
-                        HelixIconButton("xmark", "Remove attachment", size: 22) {
-                            draft.files.removeAll { $0 == path }
-                        }
+                    HelixDraftAttachment(path: path, height: height) {
+                        session.removeAttachment(path, from: draft)
                     }
-                    .font(.callout)
-                    .padding(.leading, 8)
-                    .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 7))
-                    .help(path)
+                }
+                if draft.pendingPaste > 0 {
+                    ProgressView().controlSize(.small).accessibilityLabel("Attaching image")
                 }
             }
+            .padding(.horizontal, 4)
         }
-        .frame(height: 25)
+        .frame(height: height)
     }
 
     private func submit(interrupting run: HelixObject? = nil) {
@@ -253,23 +308,108 @@ struct HelixComposer: View {
     }
 }
 
+private struct HelixDraftAttachment: View {
+    let path: String
+    let height: CGFloat
+    let remove: () -> Void
+    @State private var thumbnail: CGImage?
+    @State private var folder = false
+    @State private var loading = true
+
+    private var name: String { (path as NSString).lastPathComponent }
+    nonisolated static func isImage(_ path: String) -> Bool {
+        ["png", "jpg", "jpeg", "gif", "webp"].contains((path as NSString).pathExtension.lowercased())
+    }
+
+    var body: some View {
+        Group {
+            if thumbnail != nil || (loading && Self.isImage(path)) {
+                Group {
+                    if let thumbnail {
+                        Image(thumbnail, scale: 1, label: Text(verbatim: name)).resizable().scaledToFit()
+                    } else {
+                        Image(systemName: "photo").foregroundStyle(Color.helixControl)
+                    }
+                }
+                .frame(width: (height * 1.4).rounded(), height: height)
+                .background(Color.helixTint)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(alignment: .topTrailing) {
+                    Button(action: remove) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 17, height: 17)
+                            .background(.black.opacity(0.65), in: Circle())
+                            .padding(3).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Remove " + name)
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: folder ? "folder" : "doc")
+                    Text(verbatim: name)
+                        .lineLimit(1).truncationMode(.middle).frame(maxWidth: 180)
+                    HelixIconButton("xmark", "Remove " + name, size: 24, action: remove)
+                }
+                .font(.callout)
+                .padding(.leading, 9).padding(.trailing, 2).frame(height: 28)
+                .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .help(path)
+        .task(id: path) {
+            let path = path
+            let result = await Task.detached(priority: .utility) { Self.preview(path) }.value
+            guard !Task.isCancelled else { return }
+            folder = result.folder
+            thumbnail = result.thumbnail
+            loading = false
+        }
+    }
+
+    // Query metadata and downsample outside the main actor. A large image
+    // never needs a full-size decoded bitmap just to draw a draft thumbnail.
+    private nonisolated static func preview(_ path: String) -> (folder: Bool, thumbnail: CGImage?) {
+        let url = URL(filePath: path, directoryHint: .inferFromPath)
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+        if values?.isDirectory == true { return (true, nil) }
+        guard values?.isRegularFile == true, isImage(path),
+              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return (false, nil) }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 224,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return (false, CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary))
+    }
+}
+
 /// Native marked text, undo and selection. A composing IME consumes Return
 /// before the editor receives the command to send.
 private struct HelixMessageEditor: NSViewRepresentable {
     @Environment(\.helixType) private var type
     @ObservedObject var draft: HelixDraft
     @Binding var height: CGFloat
+    @Binding var writing: Bool
+    let attach: ([URL]) -> Void
+    let paste: (Data) -> Void
     let send: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSTextView.scrollableTextView()
+        let scroll = HelixDraftTextView.scrollableTextView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
-        guard let text = scroll.documentView as? NSTextView else { return scroll }
+        guard let text = scroll.documentView as? HelixDraftTextView else { return scroll }
+        text.attach = { [weak coordinator = context.coordinator] urls in coordinator?.parent.attach(urls) }
+        text.pasteImage = { [weak coordinator = context.coordinator] data in coordinator?.parent.paste(data) }
         text.drawsBackground = false
         text.isRichText = false
         text.importsGraphics = false
@@ -314,8 +454,12 @@ private struct HelixMessageEditor: NSViewRepresentable {
         var focus = -1
 
         init(_ parent: HelixMessageEditor) { self.parent = parent }
+        func textDidBeginEditing(_ notification: Notification) {
+            parent.writing = true
+        }
         func textDidChange(_ notification: Notification) {
             guard let text = notification.object as? NSTextView else { return }
+            parent.writing = text.hasMarkedText() || !text.string.isEmpty
             parent.draft.text = text.string
             measure(text)
         }
@@ -332,5 +476,54 @@ private struct HelixMessageEditor: NSViewRepresentable {
             parent.send()
             return true
         }
+    }
+}
+
+/// AppKit delivers the user's chosen paste or drop here. Leave ordinary
+/// text, including rich text converted to plain text, to NSTextView.
+private final class HelixDraftTextView: NSTextView {
+    var attach: (([URL]) -> Void)?
+    var pasteImage: ((Data) -> Void)?
+    private static let images: [NSPasteboard.PasteboardType] = [.png, .tiff, .init(UTType.jpeg.identifier)]
+
+    override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        [.fileURL] + Self.images + super.readablePasteboardTypes
+    }
+
+    override func readSelection(from board: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        guard isEditable else { return false }
+        if type == .fileURL, let attach,
+           let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            attach(urls)
+            return true
+        }
+        if Self.images.contains(type), let pasteImage {
+            var pasted = false
+            for item in board.pasteboardItems ?? [] {
+                guard let format = item.availableType(from: Self.images), let data = item.data(forType: format) else { continue }
+                pasteImage(data)
+                pasted = true
+            }
+            if pasted { return true }
+        }
+        return super.readSelection(from: board, type: type)
+    }
+}
+
+enum HelixPasteImage {
+    /// Preserve PNG screenshots verbatim. ImageIO converts TIFF and JPEG
+    /// representations on the session's background attachment task.
+    nonisolated static func png(_ data: Data) throws -> Data {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 0, CGImageSourceGetStatus(source) == .statusComplete
+        else { throw CocoaError(.fileReadCorruptFile) }
+        if CGImageSourceGetType(source) as String? == UTType.png.identifier { return data }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil)
+        else { throw CocoaError(.fileWriteUnknown) }
+        CGImageDestinationAddImageFromSource(destination, source, 0, nil)
+        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
+        return output as Data
     }
 }

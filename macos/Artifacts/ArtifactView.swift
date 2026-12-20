@@ -20,9 +20,9 @@ struct ArtifactView: View {
             if let doc = model.document {
                 panel(doc, large: false)
                     .sheet(isPresented: $expanded) {
-                        let screen = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1280, height: 900)
                         panel(doc, large: true)
-                            .frame(minWidth: min(980, screen.width * 0.83), minHeight: min(740, screen.height * 0.84))
+                            .frame(minWidth: 460, idealWidth: 880, maxWidth: .infinity,
+                                   minHeight: 360, idealHeight: 650, maxHeight: .infinity)
                             .background(Color(nsColor: .windowBackgroundColor))
                     }
             } else {
@@ -43,9 +43,7 @@ struct ArtifactView: View {
                 Menu {
                     Button("Add selection to chat", systemImage: "text.bubble") {
                         expanded = false
-                        // Keep author-supplied line breaks quoted inside the reviewable draft.
-                        let reference = doc.title + " · " + doc.selection(model.state)
-                        onFollowUp(String(reflecting: reference))
+                        onFollowUp(doc.title + " · " + doc.selection(model.state))
                     }
                     Button("Reset", systemImage: "arrow.counterclockwise") { model.reset() }
                     Divider()

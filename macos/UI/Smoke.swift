@@ -32,7 +32,7 @@ import SwiftUI
             if steps.contains(where: { ["installUpdate", "restartInterface"].contains($0.string("cmd")) }) {
                 output = root.appendingPathComponent("smoke-before.json")
             }
-            if steps.contains(where: { $0.string("cmd") == "pressQuestion" }) {
+            if steps.contains(where: { ["pressQuestion", "shortcut"].contains($0.string("cmd")) }) {
                 // AppKit routes local mouse events only after the window has a number.
                 window.alphaValue = 0
                 window.orderBack(nil)
@@ -93,6 +93,16 @@ import SwiftUI
                         panel.appearance = window.appearance
                         panel.contentView = host
                         try await Task.sleep(for: .milliseconds(150))
+                        if surface == "activity", step.number("scrollBack") > 0 {
+                            let distance = CGFloat(step.number("scrollBack"))
+                            guard let scroll = views(host).compactMap({ $0 as? NSScrollView }).first(where: {
+                                $0.frame.height > 180 && ($0.documentView?.bounds.height ?? 0) > $0.frame.height + distance
+                            }), let doc = scroll.documentView else { throw Failure("The activity view has no scroll range.") }
+                            let end = doc.bounds.height - scroll.documentVisibleRect.height
+                            scroll.contentView.scroll(to: CGPoint(x: 0, y: doc.isFlipped ? end - distance : distance))
+                            scroll.reflectScrolledClipView(scroll.contentView)
+                            try await Task.sleep(for: .milliseconds(180))
+                        }
                         try capture(panel, file: output)
                     } else {
                         try capture(window, file: output)
@@ -165,6 +175,62 @@ import SwiftUI
                     }
                 case "toggleBrowser":
                     HelixBrowserBroker.shared.toggle()
+                case "shortcut":
+                    let key = step.string("key")
+                    let codes: [String: UInt16] = ["f": 3, "1": 18, "w": 13, ".": 47]
+                    if key == "w" {
+                        guard let web = HelixBrowserBroker.shared.current?.web, web.window === window,
+                              window.makeFirstResponder(web) else { throw Failure("Missing browser focus.") }
+                    }
+                    guard let code = codes[key],
+                          let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code),
+                          NSApp.mainMenu?.performKeyEquivalent(with: event) == true
+                    else { throw Failure("Command-\(key) did not reach its menu action.") }
+                    try await Task.sleep(for: .milliseconds(260))
+                    if key == "f" {
+                        let editor = window.firstResponder as? NSTextView
+                        guard session.sidebar, editor?.isFieldEditor == true else {
+                            throw Failure("Find did not open and focus the search field.")
+                        }
+                    }
+                    if key == "w", !window.isVisible || HelixBrowserBroker.shared.current != nil {
+                        throw Failure("Command-W did not close the only tab while keeping the window.")
+                    }
+                    if HelixBrowserBroker.shared.paused { throw Failure("A shortcut paused manual control.") }
+                case "pasteImage":
+                    guard let id = session.threadID, let view = window.contentView,
+                          let editor = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityLabel() == "Message Astra" }),
+                          let tiff = NSImage(systemSymbolName: "photo", accessibilityDescription: nil)?.tiffRepresentation
+                    else { throw Failure("Missing paste target.") }
+                    let board = NSPasteboard.withUniqueName()
+                    defer { board.releaseGlobally() }
+                    let draft = session.draft(id)
+                    let before = draft.files.count
+                    guard board.setData(tiff, forType: .tiff), editor.readSelection(from: board, type: .tiff)
+                    else { throw Failure("The editor rejected the TIFF paste.") }
+                    while draft.pendingPaste > 0 { try await Task.sleep(for: .milliseconds(15)) }
+                    guard draft.files.count == before + 1, let path = draft.files.last,
+                          NSImage(contentsOfFile: path) != nil
+                    else { throw Failure(session.failure ?? "No pasted image was saved.") }
+                case "wake":
+                    guard let active = session.active else { throw Failure("Expected a waiting task.") }
+                    session.wake(active)
+                case "scrollTranscript":
+                    guard let host = window.contentView, let id = session.threadID,
+                          let scroll = views(host).compactMap({ $0 as? NSScrollView }).first(where: {
+                              $0.frame.width > 400 && $0.frame.height > 180 &&
+                              ($0.documentView?.bounds.height ?? 0) > $0.frame.height + 620
+                          }), let doc = scroll.documentView else { throw Failure("No long transcript.") }
+                    let away = CGFloat(step.number("distance"))
+                    let end = doc.bounds.height - scroll.documentVisibleRect.height
+                    scroll.contentView.scroll(to: CGPoint(x: 0, y: doc.isFlipped ? end - away : away))
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                    try await Task.sleep(for: .milliseconds(350))
+                    let visible = scroll.documentVisibleRect
+                    outcome = ["pinned": session.draft(id).pinned, "height": visible.height,
+                               "gap": doc.isFlipped ? doc.bounds.maxY - visible.maxY : visible.minY]
                 case "sidebarShortcut":
                     let before = session.sidebar
                     let focused = window.firstResponder
@@ -257,7 +323,7 @@ import SwiftUI
                                "events": session.snapshot.rows("events").count,
                                "artifacts": session.snapshot.rows("artifacts").count,
                                "questions": session.questions.count]
-                case "schedule.create", "schedule.update", "schedule.pause", "schedule.resume",
+                case "schedule.create", "schedule.update", "schedule.pause", "schedule.resume", "schedule.run_now", "schedule.delete",
                      "schedule.history", "schedule.cancel", "schedule.get", "schedule.list":
                     if command == "schedule.create" {
                         if args["project"] == nil { args["project"] = session.projects.first?.recordID }
@@ -320,6 +386,7 @@ import SwiftUI
         case .step: response["output"] = row.record.object("data").string("output")
         case .group(let group): response["summary"] = group.title
         case .command(let item, _, _):
+            if step.flag("pin") { session.inspector = .shell(item) }
             response["summary"] = item.label
             response["status"] = item.status
             response["exit"] = item.data["exit_code"]

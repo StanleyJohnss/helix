@@ -2,6 +2,34 @@ import AppKit
 import Combine
 import WebKit
 
+/// WebKit requires an unused path. Write beside the target so a completed
+/// download can replace an existing file with one atomic rename.
+struct BrowserDownloadFile: Sendable {
+    let staging: URL
+    private let destination: URL
+    private let replacing: Bool
+
+    init(confirmedURL: URL) {
+        destination = confirmedURL
+        replacing = FileManager.default.fileExists(atPath: confirmedURL.path)
+        staging = confirmedURL.deletingLastPathComponent()
+            .appendingPathComponent(".helix-\(UUID().uuidString).part")
+    }
+
+    func discard() { _ = unlink(staging.path) }
+
+    func finish() throws {
+        if replacing {
+            guard rename(staging.path, destination.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } else {
+            // Keep a file that appeared after the user chose a new name.
+            try FileManager.default.moveItem(at: staging, to: destination)
+        }
+    }
+}
+
 @MainActor
 final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, Identifiable {
     let id = UUID().uuidString.lowercased()
@@ -9,11 +37,17 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     let web: WKWebView
     private let script: String?
     private let world = WKContentWorld.world(name: "org.helix.desktop.page")
+    #if HELIX_UI_TESTING
+    var openContact: (URL) -> Bool = { _ in false }
+    #else
+    private func openContact(_ url: URL) -> Bool { NSWorkspace.shared.open(url) }
+    #endif
     private var observations: Set<AnyCancellable> = []
     private var navigation = UUID()
     private var picker: NSSavePanel?
-    private var activeDownload: WKDownload?
+    private var activeDownload: (task: WKDownload, file: BrowserDownloadFile)?
     @Published private(set) var transfer = ""
+    weak var addressArea: NSView?
     var isSelected: () -> Bool = { false }
     var newPage: ((WKWebViewConfiguration) -> WKWebView?)?
     var closePopup: (() -> Void)?
@@ -33,6 +67,19 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         if popup == nil {
             config.websiteDataStore = store
             config.preferences.javaScriptCanOpenWindowsAutomatically = false
+            // The delegate cannot distinguish a page-generated click from a
+            // real click. Bind each navigation to its event in an isolated world.
+            let gestures = """
+            window.addEventListener("click", event => {
+                const link = event.composedPath().find(node => node instanceof HTMLAnchorElement);
+                const explicit = event.isTrusted || link === globalThis.__helixSelectedContact;
+                globalThis.__helixSelectedContact = null;
+                globalThis.__helixContact = explicit && link && /^(mailto|tel):$/.test(link.protocol)
+                    ? {href: link.href, event} : null;
+            }, true);
+            """
+            config.userContentController.addUserScript(WKUserScript(source: gestures, injectionTime: .atDocumentStart,
+                                                                     forMainFrameOnly: true, in: world))
         }
         web = WKWebView(frame: CGRect(x: 0, y: 0, width: 900, height: 620), configuration: config)
         super.init()
@@ -57,10 +104,10 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func stop() {
         dismissPicker()
-        if let download = activeDownload {
+        if let (download, file) = activeDownload {
             activeDownload = nil
             transfer = "Download cancelled"
-            download.cancel { _ in }
+            download.cancel { _ in file.discard() }
         }
         web.stopLoading()
     }
@@ -72,8 +119,30 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { decisionHandler(.cancel); return }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "mailto" || scheme == "tel" {
+            decisionHandler(.cancel)
+            guard action.sourceFrame.isMainFrame, action.navigationType == .linkActivated, isSelected() else { return }
+            let page = navigation
+            Task { [weak self] in
+                guard let self, self.navigation == page else { return }
+                let check = """
+                const click = globalThis.__helixContact;
+                globalThis.__helixContact = null;
+                return !!click && click.href === address && !click.event.defaultPrevented;
+                """
+                let matched = try? await webView.callAsyncJavaScript(check, arguments: ["address": url.absoluteString],
+                                                                    in: nil, contentWorld: self.world)
+                guard matched as? Bool == true, self.navigation == page, self.isSelected() else { return }
+                if !self.openContact(url) { self.transfer = "No app could open this link." }
+            }
+            return
+        }
+        if scheme == "javascript", action.navigationType == .linkActivated {
+            decisionHandler(.allow)
+            return
+        }
         if action.targetFrame?.isMainFrame == false {
-            let scheme = url.scheme?.lowercased() ?? ""
             guard ["https", "http", "about", "data", "blob"].contains(scheme) else { decisionHandler(.cancel); return }
         }
         if (action.targetFrame?.isMainFrame != false || action.shouldPerformDownload) && !mayNavigate(url) {
@@ -138,24 +207,35 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         panel.beginSheetModal(for: window) { [weak self] result in
             defer { self?.picker = nil }
             guard let self, result == .OK, self.isSelected(), self.navigation == before, self.web.window === window,
-                  window.isVisible, HelixBrowserSafety.unlocked(), let url = panel.url,
-                  !FileManager.default.fileExists(atPath: url.path) else {
-                self?.transfer = result == .OK ? "Choose a new filename" : "Download cancelled"
+                  window.isVisible, HelixBrowserSafety.unlocked(), let url = panel.url else {
+                self?.transfer = "Download cancelled"
                 completionHandler(nil)
                 return
             }
-            self.activeDownload = download
+            let file = BrowserDownloadFile(confirmedURL: url)
+            self.activeDownload = (download, file)
             self.transfer = "Downloading"
-            completionHandler(url)
+            completionHandler(file.staging)
         }
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        if activeDownload === download { activeDownload = nil; transfer = "Saved" }
+        guard let activeDownload, activeDownload.task === download else { return }
+        self.activeDownload = nil
+        do {
+            try activeDownload.file.finish()
+            transfer = "Saved"
+        } catch {
+            activeDownload.file.discard()
+            transfer = "Couldn’t save the download. " + error.localizedDescription
+        }
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        if activeDownload === download { activeDownload = nil; transfer = "Download failed" }
+        guard let activeDownload, activeDownload.task === download else { return }
+        activeDownload.file.discard()
+        self.activeDownload = nil
+        transfer = "Download failed"
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -213,36 +293,33 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func interact(_ request: [String: Any], lease: String, active: () -> Bool) async throws -> [String: Any] {
-        guard let script else { throw HelixBrowserError("The browser interaction resource is missing. Rebuild Helix.") }
         guard let site = origin, active(), !loading, failure == nil else {
             throw HelixBrowserError("Wait for the intended page to finish loading.")
         }
         let page = navigation
+        func current() -> Bool { active() && page == navigation && site == origin && !loading }
         let action = request["action"] as? String
-        var arguments: [String: Any] = ["lease": lease + page.uuidString, "origin": site]
-        for key in ["dy", "action", "element", "text"] { arguments[key] = request[key] }
-        if action == "snapshot" { arguments["action"] = "safeToCapture" }
-        let source = script + "\nreturn helixPage(request);"
-        func evaluate() async throws -> [String: Any] {
-            guard let result = try await web.callAsyncJavaScript(source, arguments: ["request": arguments],
-                in: nil, contentWorld: world) as? [String: Any], result["ok"] is Bool
-            else { throw HelixBrowserError("The page did not confirm this action.") }
-            return result
+        if action == "snapshot" {
+            // Capture the page as rendered, including WebKit's password masking.
+            let config = WKSnapshotConfiguration()
+            config.rect = try HelixBrowserSafety.crop(for: request, bounds: web.bounds)
+            let image = try await web.takeSnapshot(configuration: config)
+            guard current(), let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                throw HelixBrowserError("The page changed. Check the visible tab.")
+            }
+            let encoded = try await HelixBrowserSafety.png(bitmap, rect: config.rect)
+            guard current() else { throw HelixBrowserError("The page changed.") }
+            return encoded
         }
-        let result = try await evaluate()
+        guard let script else { throw HelixBrowserError("The browser interaction resource is missing. Rebuild Helix.") }
+        var arguments: [String: Any] = ["kind": "webkit", "lease": lease + page.uuidString, "origin": site]
+        for key in ["dy", "action", "element", "text"] { arguments[key] = request[key] }
+        let source = script + "\nreturn helixPage(request);"
+        guard let result = try await web.callAsyncJavaScript(source, arguments: ["request": arguments],
+            in: nil, contentWorld: world) as? [String: Any], result["ok"] is Bool
+        else { throw HelixBrowserError("The page did not confirm this action.") }
         // A successful click can start a navigation. Reads must describe the same document.
-        guard action == "read" || action == "snapshot" else { return result }
-        guard active(), page == navigation, site == origin, !loading else { throw HelixBrowserError("The page changed.") }
-        guard action == "snapshot", result["ok"] as? Bool == true else { return result }
-        let config = WKSnapshotConfiguration()
-        config.rect = try HelixBrowserSafety.crop(for: request, bounds: web.bounds)
-        let image = try await web.takeSnapshot(configuration: config)
-        guard active(), page == navigation, site == origin, !loading,
-              try await evaluate()["ok"] as? Bool == true, active(), page == navigation, site == origin,
-              let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        else { throw HelixBrowserError("The page changed. Check the visible tab.") }
-        let encoded = try await HelixBrowserSafety.png(bitmap, rect: config.rect)
-        guard active(), page == navigation, site == origin else { throw HelixBrowserError("The page changed.") }
-        return encoded
+        if action == "read", !current() { throw HelixBrowserError("The page changed.") }
+        return result
     }
 }

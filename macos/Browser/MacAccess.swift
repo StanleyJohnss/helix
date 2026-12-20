@@ -15,9 +15,9 @@ final class HelixMacAccess: ObservableObject {
         var guidance: String {
             switch self {
             case .unverified:
-                "If Screen Recording is already on, try Check Access before restarting Helix."
+                "Allow Screen Recording in System Settings. If it’s already on, restart Helix."
             case .noWindow:
-                "Bring a window from another app onscreen, then check access again."
+                "Bring the window onscreen and request the snapshot again."
             case .denied:
                 "macOS declined access. Enable Screen Recording for Helix in System Settings. If it’s already on, restart Helix."
             case .failed:
@@ -32,16 +32,7 @@ final class HelixMacAccess: ObservableObject {
 
     static let shared = HelixMacAccess(
         accessibility: { AXIsProcessTrusted() },
-        preflight: { CGPreflightScreenCaptureAccess() },
-        verify: {
-            #if HELIX_UI_TESTING
-            // A fixture UI must never request new system permissions.
-            return false
-            #else
-            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-            return content.windows.contains { isOtherApp($0.owningApplication?.processID) }
-            #endif
-        }
+        preflight: { CGPreflightScreenCaptureAccess() }
     )
 
     static func isOtherApp(_ pid: pid_t?) -> Bool {
@@ -55,14 +46,11 @@ final class HelixMacAccess: ObservableObject {
 
     private let accessibilityProbe: () -> Bool
     private let preflight: () -> Bool
-    private let verify: () async throws -> Bool
     private var lastPreflight: Bool
 
-    init(accessibility: @escaping () -> Bool, preflight: @escaping () -> Bool,
-         verify: @escaping () async throws -> Bool) {
+    init(accessibility: @escaping () -> Bool, preflight: @escaping () -> Bool) {
         accessibilityProbe = accessibility
         self.preflight = preflight
-        self.verify = verify
         self.accessibility = accessibility()
         lastPreflight = preflight()
         capture = lastPreflight ? .allowed : .unverified
@@ -76,7 +64,8 @@ final class HelixMacAccess: ObservableObject {
         let value = preflight()
         if value != lastPreflight {
             lastPreflight = value
-            capture = value ? .allowed : .unverified
+            if value { capture = .allowed }
+            else if capture != .denied { capture = .unverified }
         }
     }
 
@@ -89,22 +78,9 @@ final class HelixMacAccess: ObservableObject {
     }
 
     func openingScreenSettings() {
-        if !lastPreflight && capture == .verified { capture = .unverified }
-    }
-
-    /// Only the user-facing Check Access button may start this probe. No
-    /// pixels are requested. Only a Boolean leaves the enumeration callback.
-    func checkAccess() async {
-        guard !checking else { return }
-        checking = true
-        defer { checking = false }
-        do {
-            let foundOtherWindow = try await verify()
-            refresh()
-            capture = foundOtherWindow ? .verified : (lastPreflight ? .allowed : .noWindow)
-        } catch {
-            recordFailure(error)
-        }
+        // An explicit visit lets a later snapshot retry even if macOS keeps
+        // returning the same cached preflight result. Focus alone never does.
+        if capture == .denied || !lastPreflight { capture = .unverified }
     }
 
     private func recordFailure(_ error: Error) {
@@ -120,18 +96,22 @@ final class HelixMacAccess: ObservableObject {
                 "screen_capture_status": checking ? "checking" : capture.rawValue]
     }
 
-    func requireCapture() throws {
-        refresh()
-        if checking { throw HelixBrowserError("Wait for the access check to finish.") }
-        guard capture.available else {
-            throw HelixBrowserError("Open Helix Settings → Browser & Mac. " + capture.guidance)
-        }
+    private var unavailable: HelixBrowserError {
+        HelixBrowserError("Open Helix Settings → Browser & Mac. " + capture.guidance)
     }
 
-    /// Guard both enumerating the requested window and taking its image.
-    /// A refusal from the actual operation supersedes an earlier positive check.
-    func withCaptureAccess<T>(_ operation: () async throws -> T) async throws -> T {
-        try requireCapture()
+    /// Only an actual snapshot can ask ScreenCaptureKit for windows. Reuse
+    /// that enumeration to recover from stale preflight without a second
+    /// system request. Capturing pixels still requires affirmative evidence.
+    func withCaptureAccess<T>(verifyingWindows: ((T) -> Bool)? = nil,
+                              _ operation: () async throws -> T) async throws -> T {
+        refresh()
+        if checking { throw HelixBrowserError("Wait for the access check to finish.") }
+        guard capture != .denied, capture.available || verifyingWindows != nil else { throw unavailable }
+        let beganWithGrant = lastPreflight
+        let verifying = !capture.available
+        if verifying { checking = true }
+        defer { if verifying { checking = false } }
         let result: T
         do {
             result = try await operation()
@@ -141,7 +121,13 @@ final class HelixMacAccess: ObservableObject {
             recordFailure(error)
             throw HelixBrowserError(capture.guidance)
         }
-        try requireCapture()
+        refresh()
+        if let verifyingWindows, !lastPreflight, !beganWithGrant, capture != .denied {
+            capture = verifyingWindows(result) ? .verified : .noWindow
+        } else if lastPreflight, capture == .failed || capture == .unverified {
+            capture = .allowed
+        }
+        guard capture.available else { throw unavailable }
         return result
     }
 }

@@ -1,14 +1,12 @@
 import SwiftUI
 
-/// Hover previews are in the chat window so they never take focus from the
-/// editor. Clicking or using the keyboard opens the same choices in a popover.
+/// The new-chat strip and the conversation breadcrumb share one picker.
 @MainActor struct HelixProjectBar: View {
     @ObservedObject var session: HelixSession
     @ObservedObject var draft: HelixDraft
     let threadID: String
-    @State private var overTrigger = false
-    @State private var overList = false
-    @State private var preview = false
+    var inHeader = false
+    @State private var hover = false
     @State private var pinned = false
     @FocusState private var focused: Bool
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -17,7 +15,6 @@ import SwiftUI
     private var project: HelixObject? { session.project }
     private var taskID: String? { session.thread?["task_folder"] as? String }
     private var title: String { taskID != nil ? "Task folder" : project?.string("name") ?? "Choose project" }
-    private var hover: Bool { (overTrigger || overList) && available && !pinned && session.dialog == nil }
 
     private var hint: String {
         if taskID != nil { return "Show this task’s files in Finder" }
@@ -27,32 +24,11 @@ import SwiftUI
     }
 
     var body: some View {
-        HStack(spacing: 0) {
+        if inHeader {
+            trigger
+        } else {
             HStack(spacing: 4) {
-                Button {
-                    if let taskID {
-                        guard let folder = HelixLocalFolder.task(taskID), NSWorkspace.shared.open(folder) else {
-                            session.failure = "Couldn’t open this task’s folder."
-                            return
-                        }
-                        return
-                    }
-                    preview = false
-                    pinned = true
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "folder")
-                        Text(title).lineLimit(1).truncationMode(.middle)
-                    }
-                    .font(.system(size: 13, design: .monospaced))
-                    .foregroundStyle(project != nil || taskID != nil || hover || pinned ? Color.helixConversation : Color.helixMuted)
-                    .frame(height: 32)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut("p", modifiers: [.command, .shift])
-                .accessibilityLabel(taskID != nil ? hint : project == nil ? "Choose project" : "Change project, " + title)
-                .popover(isPresented: $pinned, arrowEdge: .bottom) { choices }
+                trigger
                 if project != nil && available {
                     Button {
                         dismiss()
@@ -69,73 +45,101 @@ import SwiftUI
                     .accessibilityLabel("Unlink project")
                     .help("Unlink this chat from the project")
                 }
+                Spacer(minLength: 0)
             }
-            .disabled(!available && taskID == nil)
-            .help(hint)
-            .onHover { overTrigger = $0 }
-            Spacer(minLength: 0)
+            .onHover { hover = $0 }
+            .padding(.horizontal, 15)
+            .frame(height: 40)
+            .background(Color.helixProjectStrip, in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16))
         }
-        .padding(.horizontal, 15)
-        .frame(height: 40)
-        .background(Color.helixProjectStrip, in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16))
-        .overlay(alignment: .bottomLeading) {
-            if preview && available {
-                choices
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13))
-                    .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(Color.helixLine) }
-                    .shadow(color: .black.opacity(0.14), radius: 11, y: 4)
-                    .onHover { overList = $0 }
-                    .onDisappear { overList = false }
-                    .offset(y: -39)
+    }
+
+    private var trigger: some View {
+        Button {
+            if let taskID {
+                guard let folder = HelixLocalFolder.task(taskID), NSWorkspace.shared.open(folder) else {
+                    session.failure = "Couldn’t open this task’s folder."
+                    return
+                }
+                return
             }
+            pinned.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                if !inHeader || project == nil { Image(systemName: "folder") }
+                if !inHeader || project != nil || taskID != nil {
+                    Text(title).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            .font(.system(size: 13))
+            .foregroundStyle(project != nil || taskID != nil || hover || pinned ? Color.helixConversation : Color.helixMuted)
+            .frame(height: 32)
+            .contentShape(Rectangle())
         }
-        .task(id: hover) {
-            let wanted = hover
-            guard wanted != preview else { return }
-            do { try await Task.sleep(for: .milliseconds(wanted ? 220 : 180)) }
-            catch { return }
-            preview = wanted
-        }
+        .buttonStyle(.plain)
+        .keyboardShortcut("p", modifiers: [.command, .shift])
+        .accessibilityLabel(taskID != nil ? hint : project == nil ? "Choose project" : "Project, " + title)
+        .popover(isPresented: $pinned, arrowEdge: inHeader ? .top : .bottom) { choices }
+        .disabled(!available && taskID == nil && !(inHeader && project != nil))
+        .help(inHeader && project != nil ? project?.string("path") ?? hint : hint)
         .onChange(of: available) { _, enabled in if !enabled { dismiss() } }
     }
 
-    private func dismiss() {
-        preview = false
-        pinned = false
-        overList = false
-        overTrigger = false
-    }
+    private func dismiss() { pinned = false }
 
     private var choices: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if !session.projects.isEmpty {
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(session.projects, id: \.recordID) { item in
-                            HelixProjectChoice(item: item, selected: project?.recordID == item.recordID) {
-                                dismiss()
-                                session.assignProject(item.recordID, to: threadID)
-                            }
+            if inHeader, let project {
+                Button("New Chat in Project", systemImage: "square.and.pencil") {
+                    dismiss()
+                    session.newChat(in: project.recordID)
+                }
+                .disabled(!session.connected)
+                Button("Show in Finder", systemImage: "folder") {
+                    dismiss()
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.string("path"))])
+                }
+                if available {
+                    Button("Unlink Project", systemImage: "link") {
+                        dismiss()
+                        session.assignProject(nil, to: threadID)
+                    }
+                    Divider()
+                }
+            }
+            if available { projectChoices }
+        }
+        .buttonStyle(.plain)
+        .padding(inHeader ? 12 : 7)
+        .frame(width: available ? 308 : 188, alignment: .leading)
+    }
+
+    @ViewBuilder private var projectChoices: some View {
+        if !session.projects.isEmpty {
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(session.projects, id: \.recordID) { item in
+                        HelixProjectChoice(item: item, selected: project?.recordID == item.recordID) {
+                            dismiss()
+                            session.assignProject(item.recordID, to: threadID)
                         }
                     }
                 }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(height: min(195, CGFloat(session.projects.count) * 44 - 2))
-                Divider()
             }
-            Button {
-                dismiss()
-                session.dialog = .linkProject(threadID)
-            } label: {
-                Label("New Project…", systemImage: "folder.badge.plus")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 9).frame(height: 29)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: min(195, CGFloat(session.projects.count) * 44 - 2))
+            Divider()
         }
-        .padding(7)
-        .frame(width: 308)
+        Button {
+            dismiss()
+            session.dialog = .linkProject(threadID)
+        } label: {
+            Label("New Project…", systemImage: "folder.badge.plus")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 9).frame(height: 29)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

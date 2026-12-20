@@ -34,6 +34,27 @@ struct HelixOperation: Identifiable {
 
     var isWeb: Bool { data.string("tool") == "web_search" }
 
+    // A pinned command outlives its inline row. Match the latest receipt
+    // by run and event, including when the original is on an earlier page.
+    @MainActor func latest(in session: HelixSession, run: HelixObject) -> Self {
+        let number = event.number("id")
+        let operation = data.string("operation_id")
+        var records = session.snapshot.rows("events").filter { row in
+            guard row.string("run") == run.recordID else { return false }
+            let fields = row.object("data")
+            return row.number("id") == number || (!operation.isEmpty &&
+                (fields.string("operation_id") == operation || fields.string("job") == operation))
+        }
+        if !records.contains(where: { $0.number("id") == number }) { records.insert(event, at: 0) }
+        let latest = HelixRow.activity(records).first { $0.number("id") == number } ?? event
+        return Self(latest, runStatus: run.string("status")) ?? self
+    }
+
+    var commandSummary: String? {
+        guard !isWeb, title == "Shell", !data.string("command").isEmpty else { return nil }
+        return data.string("command").prefix(300).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
     var icon: String {
         switch activity {
         case "web", "find_in_page": return "magnifyingglass"
@@ -71,10 +92,8 @@ struct HelixOperation: Identifiable {
             let scope = activity == "find_in_page" ? "a page" : "the web"
             return (running ? "Searching " : "Searched ") + scope + (query.isEmpty ? "" : " for " + query)
         }
-        if title == "Shell", !data.string("command").isEmpty {
-            let start = data.string("command").prefix(300)
-            let summary = start.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            return (status == "running" ? "Running " : "Ran ") + summary
+        if let commandSummary {
+            return (status == "running" ? "Running " : "Ran ") + commandSummary
         }
         if status == "running" { return event.string("text") }
         switch title {
@@ -153,10 +172,19 @@ struct HelixLogButton: View {
     let title: String
     let open: Bool
     let failed: Bool
+    var command: String?
     let toggle: () -> Void
     @State private var hover = false
     @FocusState private var focused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var label: AttributedString {
+        var label = AttributedString(title)
+        if let command, let range = label.range(of: command, options: [.backwards, .anchored]) {
+            label[range].font = .system(size: type.monoSize, design: .monospaced)
+        }
+        return label
+    }
 
     var body: some View {
         Button(action: toggle) {
@@ -167,8 +195,8 @@ struct HelixLogButton: View {
                 }
                 .frame(width: 16)
                 .accessibilityHidden(true)
-                Text(verbatim: title)
-                    .font(.system(size: type.monoSize, design: .monospaced))
+                Text(label)
+                    .font(type.regular(type.monoSize)).monospacedDigit()
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .padding(.leading, 8)
@@ -180,7 +208,7 @@ struct HelixLogButton: View {
                     .rotationEffect(.degrees(open ? 90 : 0))
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: open)
                     .padding(.leading, 5)
-                    .opacity(hover || open || focused ? 1 : 0)
+                    .opacity(hover || open || focused ? 1 : 0.72)
                 Spacer(minLength: 2)
             }
             .frame(height: max(20, type.monoSize + 6))
@@ -202,17 +230,18 @@ struct HelixLogButton: View {
     let open: Bool
     let nested: Bool
     let last: Bool
+    var readOnly = false
     let toggle: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: operation.isWeb ? 1 : 12) {
             HelixLogButton(icon: operation.icon, title: operation.label, open: open,
-                           failed: operation.status == "failed", toggle: toggle)
+                           failed: operation.status == "failed", command: operation.commandSummary, toggle: toggle)
             if open {
                 if operation.isWeb {
                     HelixSourceGrid(operation: operation)
                 } else {
-                    HelixShell(session: session, operation: operation)
+                    HelixShell(session: session, operation: operation, readOnly: readOnly)
                 }
             }
         }
@@ -233,6 +262,7 @@ struct HelixLogButton: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
     let operation: HelixOperation
+    let readOnly: Bool
     @State private var completeCommand: String?
     @State private var loadIssue: String?
     @State private var hovering = false
@@ -254,13 +284,22 @@ struct HelixLogButton: View {
 
     @State private var more = false
     private var hasDetails: Bool {
-        !data.string("source_id").isEmpty || (operation.status == "running" && !data.string("job").isEmpty)
+        !data.string("source_id").isEmpty || (!readOnly && operation.status == "running" && !data.string("job").isEmpty)
+    }
+
+    private var pinned: Bool {
+        guard case .shell(let current) = session.inspector else { return false }
+        return current.id == operation.id && current.event.string("run") == operation.event.string("run")
+    }
+
+    private func toggleInspector() {
+        session.inspector = pinned ? nil : .shell(operation)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 4) {
-                Text(operation.title)
+                Text(operation.title).font(type.medium(13))
                 Spacer(minLength: 4)
                 Group {
                     if !command.isEmpty {
@@ -280,8 +319,14 @@ struct HelixLogButton: View {
                     }
                 }
                 .opacity(showActions ? 1 : 0)
+                if operation.title == "Shell" {
+                    HelixIconButton(pinned ? "pin.fill" : "pin",
+                                    pinned ? "Unpin Shell" : "Pin Shell in inspector", size: 22,
+                                    action: toggleInspector)
+                        .focused($focusedAction, equals: "pin")
+                }
             }
-            .frame(height: 18)
+            .frame(height: 22)
             .padding(.bottom, 12)
             if !command.isEmpty {
                 HelixLogText(text: command, prompt: operation.title == "Shell", limit: 104)
@@ -296,25 +341,26 @@ struct HelixLogButton: View {
                     .padding(.top, command.isEmpty ? 0 : 3)
             }
             HStack(spacing: 6) {
-                if showActions, data["duration_ms"] is NSNumber {
+                if data["duration_ms"] is NSNumber {
                     Text(elapsed).font(.system(size: 12, design: .monospaced))
+                        .opacity(showActions ? 1 : 0)
                 }
                 Spacer()
                 status
             }
-            .font(.system(size: type.monoSize, design: .monospaced))
+            .font(type.regular(12).monospacedDigit())
             .foregroundStyle(Color.helixMuted)
             .padding(.top, 13)
             if more && hasDetails {
                 VStack(alignment: .leading, spacing: 10) {
-                    HelixStep(session: session, event: operation.event, attachmentsOnly: true)
+                    HelixStep(session: session, event: operation.event, readOnly: readOnly, attachmentsOnly: true)
                 }
                 .font(.body)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 8)
             }
         }
-        .font(.system(size: type.monoSize, design: .monospaced))
+        .font(type.regular(13))
         .foregroundStyle(Color.helixOutput)
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
@@ -322,6 +368,7 @@ struct HelixLogButton: View {
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.helixPanelLine))
         .onHover { hovering = $0 }
         .contextMenu {
+            if operation.title == "Shell" { Button(pinned ? "Unpin Shell" : "Pin Shell in Inspector", action: toggleInspector) }
             if !command.isEmpty { Button("Copy Command") { HelixFormat.copy(command) }.disabled(!full) }
             if !output.isEmpty { Button("Copy Visible Output") { HelixFormat.copy(output) } }
             if hasDetails { Button(more ? "Hide Details" : "Show Details") { more.toggle() } }
@@ -358,11 +405,13 @@ struct HelixLogButton: View {
 }
 
 private struct HelixLogText: View {
+    @Environment(\.helixType) private var type
     let text: String
     let prompt: Bool
     let limit: CGFloat
     private var content: some View {
         Text(verbatim: (prompt ? "$ " : "") + text)
+            .font(.system(size: type.monoSize, design: .monospaced))
             .lineSpacing(3.5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)

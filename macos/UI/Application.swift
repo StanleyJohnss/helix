@@ -43,7 +43,7 @@ enum HelixRestartError: LocalizedError {
     return delegate.exitCode
 }
 
-@MainActor final class HelixDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
+@MainActor final class HelixDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation {
     let session = HelixSession()
     private var main: NSWindow!
     private var settings: NSWindow?
@@ -202,7 +202,24 @@ enum HelixRestartError: LocalizedError {
         if let item { NSStatusBar.system.removeStatusItem(item) }
     }
 
-    func windowDidBecomeKey(_ notification: Notification) { session.markViewed() }
+    // The zoom button is the rightmost traffic light. Its position varies
+    // with the window style and the whole group disappears in full screen.
+    private func measureControls() {
+        var inset: CGFloat = 0
+        if main.isVisible, main.alphaValue > 0, !main.styleMask.contains(.fullScreen),
+           let button = main.standardWindowButton(.zoomButton), !button.isHiddenOrHasHiddenAncestor {
+            inset = ceil(button.convert(button.bounds, to: nil).maxX) + 12
+        }
+        if session.controlsInset != inset { session.controlsInset = inset }
+    }
+
+    func windowDidResize(_ notification: Notification) { measureControls() }
+    func windowDidEnterFullScreen(_ notification: Notification) { measureControls() }
+    func windowDidExitFullScreen(_ notification: Notification) { measureControls() }
+    func windowDidBecomeKey(_ notification: Notification) {
+        measureControls()
+        session.markViewed()
+    }
     func windowDidChangeOcclusionState(_ notification: Notification) { session.markViewed() }
 
     func windowWillClose(_ notification: Notification) {
@@ -237,7 +254,6 @@ enum HelixRestartError: LocalizedError {
     @objc private func settingsAction() { showSettings("chatgpt") }
 
     private func showSettings(_ pane: String) {
-        guard !session.stopped else { showMain(); return }
         if settings == nil {
             let window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 770, height: 570),
@@ -245,12 +261,16 @@ enum HelixRestartError: LocalizedError {
             )
             window.isReleasedWhenClosed = false
             window.title = "Helix Settings"
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
+            window.backgroundColor = NSColor(Color.helixCanvas)
             window.minSize = NSSize(width: 680, height: 510)
             window.center()
             settings = window
         }
         let view = HelixSettings(
             transport: session.transport, initialPane: pane, snapshot: session.snapshot, appearance: session.appearance,
+            serviceStopped: session.$stopped, onStart: { [weak self] in self?.session.start() },
             onChange: { [weak self] in self?.session.reload() },
             onStop: { [weak self] in
                 self?.settings?.close()
@@ -294,7 +314,7 @@ enum HelixRestartError: LocalizedError {
         file.addItem(withTitle: "New Project…", action: #selector(newProject), keyEquivalent: "n")
             .keyEquivalentModifierMask = [.command, .shift]
         file.addItem(.separator())
-        file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        file.addItem(withTitle: "Close", action: #selector(closeWindowOrTab), keyEquivalent: "w").target = self
         let edit = submenu("Edit")
         edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
         edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
@@ -308,6 +328,8 @@ enum HelixRestartError: LocalizedError {
         ] {
             edit.addItem(withTitle: title, action: action, keyEquivalent: key)
         }
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Find Chats", action: #selector(findChats), keyEquivalent: "f").target = self
         let view = submenu("View")
         view.addItem(withTitle: "Toggle Sidebar", action: #selector(toggleSidebar), keyEquivalent: "b").target = self
         let alternate = view.addItem(withTitle: "Toggle Sidebar", action: #selector(toggleSidebar), keyEquivalent: "s")
@@ -315,13 +337,15 @@ enum HelixRestartError: LocalizedError {
         alternate.keyEquivalentModifierMask = [.command, .control]
         alternate.isHidden = true
         alternate.allowsKeyEquivalentWhenHidden = true
+        view.addItem(withTitle: "Chat", action: #selector(showChat), keyEquivalent: "1").target = self
         view.addItem(withTitle: "Scheduled Tasks", action: #selector(scheduled), keyEquivalent: "2")
         view.addItem(withTitle: "Questions", action: #selector(showQuestions), keyEquivalent: "3")
         view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Usage and Activity", action: #selector(showUsage), keyEquivalent: "u")
             .keyEquivalentModifierMask = [.command, .shift]
-        view.addItem(withTitle: "Take Control", action: #selector(takeControl), keyEquivalent: ".")
+        view.addItem(withTitle: "Stop Task", action: #selector(stopTask), keyEquivalent: ".").target = self
+        view.addItem(withTitle: "Take Control", action: #selector(takeControl), keyEquivalent: "").target = self
         view.addItem(.separator())
         let fonts = NSMenu(title: "Chat Font")
         for title in ["Inter", "System"] {
@@ -344,7 +368,7 @@ enum HelixRestartError: LocalizedError {
             }
         }
         let window = submenu("Window")
-        window.addItem(withTitle: "Show Helix", action: #selector(showMain), keyEquivalent: "1")
+        window.addItem(withTitle: "Show Helix", action: #selector(showMain), keyEquivalent: "")
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         NSApp.windowsMenu = window
@@ -456,7 +480,27 @@ enum HelixRestartError: LocalizedError {
         showMain()
         session.inspector = .usage
     }
-    @objc private func takeControl() { HelixBrowserBroker.shared.handoff() }
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(stopTask): return session.connected && session.active != nil
+        case #selector(takeControl): return HelixBrowserBroker.shared.hasControl
+        default: return true
+        }
+    }
+
+    @objc private func closeWindowOrTab() {
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow ?? main else { return }
+        if window === main, HelixBrowserBroker.shared.closeFocusedTab(in: window) { return }
+        window.performClose(nil)
+    }
+
+    @objc private func showChat() { session.showChat() }
+    @objc private func findChats() { session.findChat() }
+    @objc private func stopTask() {
+        guard session.current, let run = session.active else { return }
+        session.stopTask(run)
+    }
+    @objc private func takeControl() { HelixBrowserBroker.shared.handoffIfActive() }
     @objc private func toggleSidebar() { session.openWindow(); session.sidebar.toggle() }
     @objc private func manageService() {
         showMain()

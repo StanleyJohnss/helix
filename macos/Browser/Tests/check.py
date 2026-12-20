@@ -33,10 +33,14 @@ class Fixture(BaseHTTPRequestHandler):
             <input type="file" aria-label="Attachment">
             <div contenteditable aria-label="Note" oninput="this.dataset.edited='1'">Draft</div>
             <button id="check">Check</button><p id="output"></p>
+            <a href="javascript:void(document.getElementById('output').textContent='Link worked')">Action</a>
+            <a href="mailto:contact@example.invalid">Email</a>
+            <a href="tel:+12025550123">Phone</a>
             <a href="OTHER_ORIGIN/linked">Other site</a>
             <a href="/dialog" target="_blank">Popup</a>
             <iframe srcdoc="Embedded content"></iframe>
             <script>
+            if (location.pathname === "/login") document.querySelector('a[href^="mailto:"]').click();
             document.querySelector('#check').onclick = () => {
                 const note = document.querySelector('[contenteditable]');
                 if (document.querySelector('#name').value === 'Ada' && document.querySelector('#city').value === 'Harbor'

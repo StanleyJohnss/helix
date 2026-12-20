@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 struct MacAccessChecks {
     private final class Probe {
+        var trusted = false
         var preflight = false
         var subsequent: [Bool] = []
         var verification: Result<Bool, Error> = .success(true)
@@ -19,6 +20,40 @@ struct MacAccessChecks {
 
     private static func require(_ condition: Bool, _ message: String) throws {
         if !condition { throw HelixBrowserError(message) }
+    }
+
+    private static func screenOnly() async throws {
+        let access = HelixMacAccess(accessibility: { false }, preflight: { true })
+        let bundle = "org.helix.fixture.form.screenonly"
+        let bounds = CGRect(x: 100, y: 50, width: 240, height: 120)
+        func window(_ id: CGWindowID, pid: pid_t = 17, layer: Int = 0) -> [String: Any] {
+            [kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: layer,
+             kCGWindowNumber as String: id, kCGWindowBounds as String: bounds.dictionaryRepresentation]
+        }
+        var windows = [window(1, pid: 42), window(2, layer: 7), window(3), window(4)]
+        var changeWindow = false
+        let control = HelixMacControl(access: access, frontWindow: {
+            HelixMacControl.ScreenWindow.front(bundle: $0, pid: 17, windows: windows)
+        }, captureImage: { selected, rect, active in
+            try require(active() && selected.id == 3 && selected.bundle == bundle, "Wrong capture target")
+            return try await access.withCaptureAccess {
+                let bitmap = CGContext(data: nil, width: Int(rect.width), height: Int(rect.height), bitsPerComponent: 8,
+                                       bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                guard let image = bitmap?.makeImage() else { throw HelixBrowserError("No fixture image") }
+                if changeWindow { windows.remove(at: 2) }
+                return image
+            }
+        })
+        let request: [String: Any] = ["bundle": bundle, "rect": ["x": 5, "y": 7, "width": 40, "height": 30]]
+        let shot = try await control.run("snapshot", request: request, active: { true })
+        try require(!access.accessibility && shot["image_base64"] is String &&
+                    shot["width"] as? Int == 40 && shot["height"] as? Int == 30,
+                    "Screen Recording alone did not allow a snapshot")
+        changeWindow = true
+        let stale = try? await control.run("snapshot", request: request, active: { true })
+        try require(stale == nil, "The window changed during the capture")
+        print("Verified locally — Screen Recording without Accessibility and a simulated window change")
     }
 
     private static func preview(_ access: HelixMacAccess, to url: URL) throws {
@@ -47,11 +82,15 @@ struct MacAccessChecks {
     }
 
     static func main() async throws {
+        try await screenOnly()
         let probe = Probe()
-        let access = HelixMacAccess(accessibility: { true }, preflight: probe.query, verify: {
-            probe.checks += 1
-            return try probe.verification.get()
-        })
+        let access = HelixMacAccess(accessibility: { probe.trusted }, preflight: probe.query)
+        func enumerate() async throws {
+            _ = try await access.withCaptureAccess(verifyingWindows: { (hasOtherWindow: Bool) in hasOtherWindow }) {
+                probe.checks += 1
+                return try probe.verification.get()
+            }
+        }
         let control = HelixMacControl(access: access)
         func status() async throws -> [String: Any] {
             try await control.run("status", request: [:], active: { true })
@@ -61,7 +100,13 @@ struct MacAccessChecks {
                     "A false preflight is inconclusive. Status must not prompt.")
         if CommandLine.arguments.count == 2 { try preview(access, to: URL(fileURLWithPath: CommandLine.arguments[1])) }
 
-        await access.checkAccess()
+        probe.trusted = true
+        await access.refreshAfterActivation(delays: [.zero])
+        var attempted = false
+        do { try await access.withCaptureAccess { attempted = true } } catch is HelixBrowserError {}
+        try require(access.accessibility && !attempted && probe.checks == 0,
+                    "Focus must refresh Accessibility without requesting a snapshot or prompting")
+        try await enumerate()
         let confirmed = try await status()
         let image = try await access.withCaptureAccess { "mock image" }
         try require(confirmed["screen_capture"] as? Bool == true && access.capture == .verified &&
@@ -71,29 +116,38 @@ struct MacAccessChecks {
         do {
             try await access.withCaptureAccess { throw declined }
         } catch is HelixBrowserError {}
-        var attempted = false
+        await access.refreshAfterActivation(delays: [.zero])
+        do { try await enumerate() } catch is HelixBrowserError {}
         do { try await access.withCaptureAccess { attempted = true } } catch is HelixBrowserError {}
         let revoked = try await status()
-        try require(!attempted && revoked["screen_capture"] as? Bool == false && access.capture == .denied,
+        try require(!attempted && probe.checks == 1 && revoked["screen_capture"] as? Bool == false && access.capture == .denied,
                     "A real capture refusal must invalidate earlier evidence")
 
         probe.subsequent = [false, true]
         await access.refreshAfterActivation(delays: [.zero])
         try require(access.capture == .allowed && probe.checks == 1, "A passive retry missed a late grant or prompted")
         probe.verification = .failure(declined)
-        await access.checkAccess()
+        do { try await enumerate() } catch is HelixBrowserError {}
         try require(try await status()["screen_capture_status"] as? String == "denied",
                     "Stale positive preflight overwrote the explicit denial")
         probe.preflight = false
         access.refresh()
-        try require(access.capture == .unverified, "Preflight change was not reflected")
+        try require(access.capture == .denied, "A negative preflight must not reopen a declined request")
+        access.openingScreenSettings()
 
         probe.verification = .success(HelixMacAccess.isOtherApp(getpid()))
-        await access.checkAccess()
+        do { try await enumerate() } catch is HelixBrowserError {}
         try require(!access.capture.available, "A Helix-only result cannot establish other-app access")
         probe.verification = .failure(NSError(domain: "fixture", code: declined.code))
-        await access.checkAccess()
+        do { try await enumerate() } catch is HelixBrowserError {}
         try require(access.capture == .failed, "A service error was reported as a user refusal")
+
+        probe.preflight = true
+        access.refresh()
+        probe.subsequent = [true, false]
+        probe.verification = .success(true)
+        do { try await enumerate() } catch is HelixBrowserError {}
+        try require(!access.capture.available, "Enumeration must not override a grant revoked in flight")
         print("Verified locally — passive refresh, stale preflight, ScreenCaptureKit refusal and recovery")
     }
 }

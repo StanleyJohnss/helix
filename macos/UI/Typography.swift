@@ -22,14 +22,15 @@ struct HelixTypography: Equatable {
     private var inter: Bool { !system && Self.available }
 
     /// Use the same optical size for prose, emphasis and the native editor.
-    /// Weight softening only applies in standard-contrast Retina dark mode.
+    /// In Retina dark mode, soften only emphasis. Keep prose and table cells
+    /// at Inter Regular even at small sizes.
     private func readingFont(_ points: CGFloat, strong: Bool = false, italic: Bool = false) -> NSFont {
         let name = italic ? "InterVariableItalic" : "InterVariable"
         guard inter, let base = NSFont(name: name, size: points) else {
             let font = NSFont.systemFont(ofSize: points, weight: strong ? .semibold : .regular)
             return italic ? NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) : font
         }
-        let weight = strong ? (soften ? 555 : 600) : (soften ? 320 : 400)
+        let weight = strong ? (soften ? 555 : 600) : 400
         let descriptor = base.fontDescriptor.addingAttributes([
             .variation: [
                 NSNumber(value: 0x77676874): NSNumber(value: weight), // wght

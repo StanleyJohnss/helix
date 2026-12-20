@@ -21,9 +21,9 @@ import SwiftUI
                 }
                 switch inspector {
                 case .usage: Text("Usage and activity").font(.headline)
+                case .shell(let operation): Text(operation.title).font(.headline)
                 case .activityList, .activity:
-                    Text(selected?.kind.singular ?? "Activity")
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    Text(selected?.kind.singular ?? "Activity").font(.headline)
                 }
                 Spacer()
                 if inspector.isActivity && !session.activityPinned {
@@ -35,11 +35,12 @@ import SwiftUI
                 }
             }
             .padding(.horizontal, 12)
-            .frame(height: compact ? 32 : 52)
+            .frame(height: compact ? 32 : 48)
             Divider()
-            if inspector.isActivity {
-                activityPanel
-            } else {
+            switch inspector {
+            case .activity, .activityList: activityPanel
+            case .shell(let saved): shell(saved).id(saved.id)
+            case .usage:
                 ScrollView {
                     VStack(alignment: .leading, spacing: 15) {
                         usage
@@ -82,14 +83,10 @@ import SwiftUI
                 Text(HelixFormat.date(item.record.number("started")))
                     .font(.callout).foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 16).padding(.vertical, compact ? 4 : 11)
+            .padding(.horizontal, 16).padding(.vertical, compact ? 4 : 8)
             switch item.kind {
             case .subagent:
-                HelixAgentTranscript(session: session, item: item)
-                if !compact, let run = session.runs.first(where: { $0.recordID == item.run && !$0.string("parent").isEmpty }) {
-                    Divider()
-                    workingFolder(run).frame(maxWidth: .infinity, alignment: .leading).padding(14)
-                }
+                HelixAgentTranscript(session: session, item: item, compact: compact)
             case .command:
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -102,17 +99,28 @@ import SwiftUI
         }
     }
 
-    // A chat may have changed projects since this run completed.
-    private func workingFolder(_ run: HelixObject) -> some View {
-        Button("Show Working Folder") {
-            guard let current = session.runs.first(where: { $0.recordID == run.recordID }),
-                  let folder = HelixLocalFolder.existing(current.string("cwd")) else {
-                session.failure = "This working folder is unavailable."
-                return
+    @ViewBuilder private func shell(_ saved: HelixOperation) -> some View {
+        if session.current, let run = session.runs.first(where: {
+            $0.recordID == saved.event.string("run") && $0.string("thread") == session.threadID
+        }) {
+            let current = saved.latest(in: session, run: run)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text(HelixFormat.date(current.event.number("at"))).lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(current.status.capitalized)
+                    }
+                    .font(.callout.monospacedDigit()).foregroundStyle(Color.helixOutput)
+                    HelixStep(session: session, event: current.event, readOnly: !run.string("parent").isEmpty)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            NSWorkspace.shared.activateFileViewerSelecting([folder])
+        } else {
+            Text("This command is no longer available in this chat.")
+                .foregroundStyle(.secondary).padding(16)
         }
-        .help(run.string("cwd"))
     }
 
     @ViewBuilder private var usage: some View {
@@ -206,6 +214,8 @@ import SwiftUI
     }
 
     @ViewBuilder private var content: some View {
+        let output = data.string("output").isEmpty ? data.string("preview") : data.string("output")
+        let literal = !data.string("command").isEmpty || ["workspace", "bash", "code"].contains(data.string("tool"))
         if data["exit_code"] != nil || data["duration_ms"] != nil {
             HStack {
                 if let duration = data["duration_ms"] as? NSNumber, duration.intValue > 0 {
@@ -225,18 +235,18 @@ import SwiftUI
             } else {
                 HelixOutputBlock(label: "Command", text: command)
             }
-        } else if data.string("output").isEmpty && data.string("error").isEmpty {
+        } else if output.isEmpty && data.string("error").isEmpty {
             if !data.string("op").isEmpty {
-                Text(verbatim: data.string("op")).font(.body.monospaced()).textSelection(.enabled)
+                Text(verbatim: data.string("op")).textSelection(.enabled)
             } else if data.string("tool") == "help" {
                 Text("This older entry has no saved documentation.").foregroundStyle(.secondary)
             } else {
                 Text(verbatim: event.string("text")).textSelection(.enabled)
             }
         }
-        if let output = data["output"] as? String, !output.isEmpty, output != data.string("error") {
+        if !output.isEmpty, output != data.string("error") {
             HelixOutputBlock(label: data.string("tool") == "help" ? "Documentation" : "Output preview",
-                             text: output, documentation: data.string("tool") == "help")
+                             text: output, documentation: data.string("tool") == "help", literal: literal)
         }
         if let error = data["error"] as? String { Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled) }
     }
@@ -385,6 +395,7 @@ private struct HelixOutputBlock: View {
     let label: String
     let text: String
     var documentation = false
+    var literal = true
     @State private var raw = false
     @State private var copied = false
 
@@ -397,7 +408,8 @@ private struct HelixOutputBlock: View {
                 if fields != nil {
                     Button(raw ? "Overview" : "JSON") { raw.toggle() }.buttonStyle(.plain)
                 }
-                HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : "Copy output", size: 22) {
+                let copyLabel = label == "Command" ? "Copy command" : documentation ? "Copy documentation" : "Copy output"
+                HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : copyLabel, size: 22) {
                     HelixFormat.copy(text)
                     copied = true
                 }
@@ -408,7 +420,7 @@ private struct HelixOutputBlock: View {
                     }
                 }
             }
-            .font(.system(size: 12, design: .monospaced))
+            .font(type.medium(12))
             .foregroundStyle(Color.helixOutput)
             ViewThatFits(in: .vertical) {
                 content(fields).fixedSize(horizontal: false, vertical: true)
@@ -426,7 +438,7 @@ private struct HelixOutputBlock: View {
                 ForEach(fields.keys.sorted(), id: \.self) { key in
                     if let value = fields[key] {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(verbatim: key).font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                            Text(verbatim: key).font(type.medium(12.5))
                                 .foregroundStyle(Color.helixConversation)
                             Text(verbatim: description(value)).font(type.regular(13))
                                 .foregroundStyle(Color.helixOutput)
@@ -437,7 +449,8 @@ private struct HelixOutputBlock: View {
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            Text(verbatim: text).font(.system(size: type.monoSize, design: .monospaced))
+            Text(verbatim: text)
+                .font(raw || literal ? .system(size: type.monoSize, design: .monospaced) : type.body)
                 .lineSpacing(3).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }

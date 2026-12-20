@@ -29,19 +29,13 @@ function helixPage(request) {
         /disc|circle|square/.test(getComputedStyle(element).webkitTextSecurity);
     const editor = el => el.hasAttribute("contenteditable") && el.isContentEditable;
     const signature = el => JSON.stringify([el.tagName, el.id, el.type, el.form?.action,
-        el.form?.method, el.name, el.href, el.getAttribute("role"), label(el),
+        el.form?.method, el.name, el.closest("a[href]")?.href, el.getAttribute("role"), label(el),
         el.getAttribute("aria-checked"), el.disabled, el.readOnly, el.checked,
         editor(el) ? el.innerText : typeof el.value === "string" ? el.value.slice(0, 8192) : null]);
     const identity = () => Array.from(crypto.getRandomValues(new Uint8Array(16)))
         .map(n => n.toString(16).padStart(2, "0")).join("");
     const state = globalThis.__helixBindings;
     const action = request.action;
-    if (action === "safeToCapture") {
-        for (const field of document.querySelectorAll("input:not([type=hidden]),textarea,[contenteditable]")) {
-            if (sensitive(field) && !hidden(field)) return fail("This page contains a protected field.");
-        }
-        return {ok: true};
-    }
     if (action === "scroll") {
         if (!Number.isFinite(request.dy)) return fail("Specify the scroll distance.");
         globalThis.__helixBindings = null;
@@ -116,13 +110,23 @@ function helixPage(request) {
     if (action === "click") {
         if (el.matches("input[type=file]") || el.closest("label")?.control?.type === "file")
             return fail("Use upload to let the user choose a file.");
-        const destination = el.closest("a[href]")?.href ||
+        const link = el.closest("a[href]");
+        const destination = link?.href ||
             (["submit", "image"].includes(el.type) && el.form ? (el.getAttribute("formaction") || el.form.action) : "");
         if (destination) {
             let url;
             try { url = new URL(destination, location.href); } catch { return fail("This link is invalid."); }
-            if (!/^https?:$/.test(url.protocol) || url.username || url.password)
-                return fail("This control requires a web address.");
+            if (url.username || url.password) return fail("This link includes credentials.");
+            if (url.protocol === "mailto:" || url.protocol === "tel:") {
+                // Bind the pending click to the selected anchor in the same isolated world.
+                if (link && request.kind === "webkit") {
+                    globalThis.__helixSelectedContact = link;
+                    try { el.click(); } finally { globalThis.__helixSelectedContact = null; }
+                    return {ok: true, clicked: true};
+                }
+            } else if (url.protocol !== "javascript:" && !/^https?:$/.test(url.protocol)) {
+                return fail("Unsupported link.");
+            }
         }
         el.click();
         return {ok: true, clicked: true};

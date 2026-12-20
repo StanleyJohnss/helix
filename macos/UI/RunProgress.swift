@@ -93,17 +93,33 @@ struct HelixElapsed: View {
 }
 
 struct HelixRunClock: View {
+    @Environment(\.helixType) private var type
     let run: HelixObject
     var progress: HelixRunProgress?
 
     var body: some View {
+        content.font(type.regular(13))
+    }
+
+    @ViewBuilder private var content: some View {
         if run.isActive {
             let phase = progress ?? HelixRunProgress.live(run, history: [], question: nil)
             if run.string("status") == "waiting" {
                 let note = run.string("wait_note")
-                Text(verbatim: note.isEmpty ? "Activity" : note)
-                    .multilineTextAlignment(.leading)
-                    .foregroundStyle(Color.helixOutput)
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: note.isEmpty ? "list.bullet" : "clock")
+                        .frame(width: 16).accessibilityHidden(true)
+                    Text(note.isEmpty ? "Activity" : "Waiting")
+                        .font(type.medium(13)).fixedSize()
+                    if !note.isEmpty {
+                        Text("·").accessibilityHidden(true)
+                        Text(verbatim: note)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .foregroundStyle(Color.helixOutput)
+                .accessibilityElement(children: .combine)
             } else {
                 HStack(spacing: 7) {
                     if !["thinking", "model"].contains(run.string("stage")) {

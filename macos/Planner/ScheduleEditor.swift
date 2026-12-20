@@ -18,7 +18,7 @@ struct ScheduleEditor: View {
     var body: some View {
         VStack(spacing: 0) {
             Text(draft.source == nil ? "New scheduled task" : "Edit scheduled task")
-                .font(.system(size: 17, design: .monospaced))
+                .font(type.heading(17))
                 .accessibilityAddTraits(.isHeader)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 24)
@@ -93,9 +93,11 @@ struct ScheduleEditor: View {
             if let gmail = draft.gmail {
                 LabeledContent("Gmail", value: context.mailLabel(gmail))
             }
-            Picker("Mode", selection: $draft.mode) {
+            Picker("Mode", selection: Binding(get: { draft.mode }, set: { mode in
+                if mode == "local" || draft.persistentIssue(in: context) == nil { draft.mode = mode }
+            })) {
                 Text("Local continuation").tag("local")
-                Text("Persistent").tag("persistent")
+                Text("Persistent").tag("persistent").disabled(draft.persistentIssue(in: context) != nil)
             }
         } footer: {
             if draft.project == PlannerContext.taskFolder {
@@ -103,8 +105,9 @@ struct ScheduleEditor: View {
             }
             if draft.mode == "persistent" {
                 Text("Each run requires native Persistent on this profile. It won’t switch modes automatically.")
-            } else if !context.fixture {
-                Text("Each scheduled run uses your ChatGPT plan.")
+            } else {
+                if !context.fixture { Text("Each scheduled run uses your ChatGPT plan.") }
+                if let reason = draft.persistentIssue(in: context) { Text(reason) }
             }
         }
     }

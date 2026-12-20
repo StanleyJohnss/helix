@@ -7,19 +7,24 @@ struct HelixWait {
     let note: String
     let wake: Date?
     let timerOnly: Bool
+    let forAnswer: Bool
+    let canWake: Bool
 
     init(_ data: HelixObject) {
         let condition = data.string("wait_for").split(separator: ":").first
+        let stage = data.string("stage")
         timerOnly = condition == "timer"
+        forAnswer = condition == "answer" || condition == "question" || stage == "wait_answer"
+        canWake = !forAnswer && condition != "interface" && stage != "wait_interface"
         switch condition {
         case "job":
-            reason = data.string("stage") == "wait_file" ? "Waiting for a file" : "Waiting for a command"
+            reason = stage == "wait_file" ? "Waiting for a file" : "Waiting for a command"
         case "child": reason = "Waiting for an agent"
         case "interface": reason = "Waiting for Helix"
         case "answer", "question": reason = "Waiting for an answer"
-        default: reason = data.string("stage") == "wait_answer" ? "Waiting for an answer" : "Waiting"
+        default: reason = forAnswer ? "Waiting for an answer" : "Waiting"
         }
-        note = data.string("wait_note")
+        note = data.string("wait_note").trimmingCharacters(in: .whitespacesAndNewlines)
         let stamp = data.number("wake_at")
         wake = stamp > 0 ? Date(timeIntervalSince1970: Double(stamp)) : nil
     }
@@ -32,8 +37,9 @@ struct HelixWait {
 }
 
 @MainActor struct HelixWorkingStatus: View {
+    @Environment(\.helixType) private var type
+    @ObservedObject var session: HelixSession
     let run: HelixObject
-    let connected: Bool
     let compact: Bool
     @State private var details = false
     @State private var hover = false
@@ -42,68 +48,120 @@ struct HelixWait {
     private var persistent: Bool { run.string("mode") == "persistent" }
     private var waiting: Bool { run.string("status") == "waiting" }
     private var paused: Bool { run.string("status") == "paused" }
-    private var title: String {
-        if !connected { return "Reconnecting" }
+
+    // A question can be open while the parent or a sibling keeps working.
+    // Count only independent work, not an agent waiting for this same reply.
+    private var background: String {
+        let questions = Set(session.pendingQuestions.map { $0.string("run") })
+        let agents = HelixActivityItem.items(.subagent, in: session).filter {
+            $0.active && $0.status != "paused" && !($0.status == "waiting" && questions.contains($0.record.recordID))
+        }.count
+        let commands = HelixActivityItem.items(.command, in: session).filter(\.active).count
+        var labels: [String] = []
+        if agents > 0 { labels.append(agents == 1 ? "1 agent" : "\(agents) agents") }
+        if commands > 0 { labels.append(commands == 1 ? "1 command" : "\(commands) commands") }
+        return labels.joined(separator: " · ")
+    }
+
+    private func title(_ wait: HelixWait, work: String) -> String {
+        if !session.connected { return "Reconnecting" }
         if paused { return "Paused" }
-        if waiting { return HelixWait(run).title }
+        if waiting { return work.isEmpty ? wait.title : work }
         return run.string("status") == "ready" ? "Queued" : "Working"
     }
 
     var body: some View {
         let wait = HelixWait(run)
-        Button { details.toggle() } label: {
-            HStack(spacing: 7) {
-                if persistent {
-                    InfinityLoop(animated: connected && !paused && !reduceMotion, waiting: waiting)
-                        .frame(width: 17, height: 12)
-                        .accessibilityHidden(true)
-                } else {
-                    Image(systemName: "clock").foregroundStyle(Color.helixOutput)
-                }
-                Text(verbatim: title).lineLimit(1).layoutPriority(1)
-                if connected && !paused && (!waiting || wait.wake == nil) {
-                    HelixElapsed(started: run.number("started"))
-                        .foregroundStyle(Color.helixOutput)
-                }
-            }
-            .font(.system(size: 13, design: .monospaced))
-            .foregroundStyle(Color.helixConversation)
-            .padding(.horizontal, 13)
-            .frame(height: compact ? 29 : 34)
-            .background(hover || details ? Color.helixComposer : Color.helixSurface, in: Capsule(style: .circular))
-            .overlay(Capsule(style: .circular).strokeBorder(Color.helixComposerLine))
-            .contentShape(Capsule())
+        let answerOnly = waiting && wait.forAnswer && wait.wake == nil && !session.pendingQuestions.isEmpty
+        let work = answerOnly ? background : ""
+        if !session.connected || !answerOnly || !work.isEmpty {
+            pill(wait, title: title(wait, work: work))
         }
-        .buttonStyle(.plain)
+    }
+
+    private func pill(_ wait: HelixWait, title: String) -> some View {
+        let canWake = session.connected && (paused || (waiting && wait.canWake))
+        let detail = session.connected && waiting && !wait.forAnswer ? wait.note : ""
+        return HStack(spacing: 0) {
+            Button { details.toggle() } label: {
+                HStack(spacing: 7) {
+                    if persistent {
+                        InfinityLoop(animated: session.connected && !paused && !reduceMotion, waiting: waiting)
+                            .frame(width: 17, height: 12)
+                            .accessibilityHidden(true)
+                    } else {
+                        Image(systemName: paused ? "pause.circle" : "clock").foregroundStyle(Color.helixOutput)
+                    }
+                    Text(verbatim: title).lineLimit(1).layoutPriority(1).monospacedDigit()
+                    if !detail.isEmpty {
+                        Text(verbatim: "· " + detail)
+                            .foregroundStyle(Color.helixOutput)
+                            .lineLimit(1)
+                    } else if session.connected && !paused && (!waiting || wait.wake == nil) {
+                        HelixElapsed(started: run.number("started"))
+                            .foregroundStyle(Color.helixOutput)
+                    }
+                }
+                .padding(.leading, 13).padding(.trailing, canWake ? 10 : 13)
+                .frame(height: compact ? 29 : 34)
+                .contentShape(Capsule(style: .circular))
+            }
+            .buttonStyle(.plain)
+            .help(detail.isEmpty ? "Show task status" : detail)
+            .popover(isPresented: $details, arrowEdge: .top) { summary(wait, title: title) }
+            if canWake {
+                Divider().frame(height: 14)
+                Button {
+                    session.wake(run)
+                } label: {
+                    Text("Wake")
+                        .font(type.medium(13))
+                        .foregroundStyle(Color.helixPersistent)
+                        .padding(.leading, 10).padding(.trailing, 13)
+                        .frame(height: compact ? 29 : 34)
+                        .contentShape(Rectangle())
+                }
+                .fixedSize()
+                .buttonStyle(.plain)
+                .disabled(session.working.contains("control-" + run.recordID))
+                .help(paused ? "Resume this task" : "Continue now without stopping background work")
+            }
+        }
+        .font(type.regular(13))
+        .foregroundStyle(Color.helixConversation)
+        .background(hover || details ? Color.helixComposer : Color.helixSurface, in: Capsule(style: .circular))
+        .overlay(Capsule(style: .circular).strokeBorder(Color.helixComposerLine).allowsHitTesting(false))
         .onHover { hover = $0 }
-        .help("Show task status")
-        .popover(isPresented: $details, arrowEdge: .top) {
-            VStack(alignment: .leading, spacing: 11) {
-                Text(title).font(.headline)
-                if connected && waiting {
-                    if !wait.note.isEmpty {
-                        Text(verbatim: wait.note).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    }
-                    if let date = wait.wake {
-                        LabeledContent("Timer", value: date.formatted(date: .abbreviated, time: .standard))
-                        Text("If your Mac is asleep, Helix continues when it’s available.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                    Group {
-                        if run.string("stage") == "wait_answer" {
-                            Text("Reply in the question card. A separate message leaves the question open.")
-                        } else {
-                            Text("Send a message to continue sooner. Running commands keep going.")
-                        }
-                    }
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func summary(_ wait: HelixWait, title: String) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            Text(title).font(type.heading(14))
+            if session.connected && waiting {
+                if !wait.note.isEmpty {
+                    Text(verbatim: wait.note).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }
-                LabeledContent("Started", value: HelixFormat.date(run.number("started")))
-                LabeledContent("Mode", value: persistent ? "Persistent" : "Local continuation")
+                if let date = wait.wake {
+                    LabeledContent("Timer", value: date.formatted(date: .abbreviated, time: .standard))
+                    Text("If your Mac is asleep, Helix continues when it’s available.")
+                        .font(type.regular(12)).foregroundStyle(.secondary)
+                }
+                Group {
+                    if wait.forAnswer {
+                        Text("Reply in the question card. A separate message leaves the question open.")
+                    } else if wait.canWake {
+                        Text(wait.wake == nil ? "Wake or send a message to continue sooner. Running commands keep going."
+                             : "Wake or send a message to end this timer and continue now. Running commands keep going.")
+                    }
+                }
+                .font(type.regular(12)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(16).frame(width: 326)
+            LabeledContent("Started", value: HelixFormat.date(run.number("started")))
+            LabeledContent("Mode", value: persistent ? "Persistent" : "Local continuation")
         }
+        .font(type.regular(13))
+        .padding(16).frame(width: 326)
     }
 }
 

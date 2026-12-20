@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// A child has its own window into the event log. Main chat pagination never
@@ -40,6 +41,7 @@ struct HelixAgentHistory {
 @MainActor struct HelixAgentTranscript: View {
     @ObservedObject var session: HelixSession
     let item: HelixActivityItem
+    var compact = false
 
     @State private var history = HelixAgentHistory()
     @State private var before: Int64?
@@ -47,6 +49,8 @@ struct HelixAgentHistory {
     @State private var failedBefore: Int64?
     @State private var retry = 0
     @State private var away = false
+    @State private var following = true
+    @State private var jump = 0
     @State private var latestPage = 0
 
     private var selected: Bool {
@@ -84,6 +88,7 @@ struct HelixAgentHistory {
             } else {
                 Spacer()
             }
+            footer
         }
         .task(id: revision) { await load(before: nil) }
         .task(id: before) {
@@ -120,9 +125,10 @@ struct HelixAgentHistory {
             let height = area.size.height
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 15) {
+                    LazyVStack(alignment: .leading, spacing: 12) {
                         if history.hasEarlier {
                             Button(before == nil ? "Show earlier messages" : "Loading earlier messages…") {
+                                following = false
                                 before = history.events.first?.number("id")
                             }
                             .buttonStyle(.link)
@@ -133,13 +139,16 @@ struct HelixAgentHistory {
                             Text("No messages yet").foregroundStyle(.secondary)
                         }
                         ForEach(entries, id: \.transcriptID) { event in
-                            HelixAgentMessage(session: session, event: event, item: item)
+                            HelixAgentMessage(session: session, event: event, item: item) { following = false }
                         }
                         Color.clear.frame(height: 1).id("end")
                     }
-                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    .padding(.horizontal, 16).padding(.top, 8)
+                    .background(HelixScrollMonitor(bottomMargin: 8) { pinned in
+                        if following != pinned { following = pinned }
+                    })
                     .onGeometryChange(for: Bool.self, of: { layout in
-                        layout.frame(in: .named("agent-messages")).maxY > height + 36
+                        layout.frame(in: .named("agent-messages")).maxY > height + 8
                     }, action: { away = $0 })
                 }
                 .coordinateSpace(name: "agent-messages")
@@ -149,19 +158,44 @@ struct HelixAgentHistory {
                         proxy.scrollTo(anchor.transcriptID, anchor: .top)
                     }
                 }
-                .onChange(of: latestPage) {
-                    if !away { proxy.scrollTo("end", anchor: .bottom) }
+                // The first page has already arrived when this view appears.
+                // Subsequent pages follow only while the reader stays at the end.
+                .onChange(of: latestPage, initial: true) {
+                    if following { proxy.scrollTo("end", anchor: .bottom) }
                 }
-                .overlay(alignment: .bottom) {
-                    if away {
-                        HelixIconButton("arrow.down", "Jump to latest message") {
-                            proxy.scrollTo("end", anchor: .bottom)
+                .onChange(of: jump) { proxy.scrollTo("end", anchor: .bottom) }
+            }
+        }
+    }
+
+    @ViewBuilder private var footer: some View {
+        let run = session.runs.first { $0.recordID == item.run && !$0.string("parent").isEmpty }
+        if (!compact && run != nil) || away {
+            Divider()
+            HStack(spacing: 8) {
+                if !compact, let run {
+                    Button("Show Working Folder") {
+                        // A chat may have moved to another project since this run.
+                        guard let current = session.runs.first(where: { $0.recordID == run.recordID }),
+                              let folder = HelixLocalFolder.existing(current.string("cwd")) else {
+                            session.failure = "This working folder is unavailable."
+                            return
                         }
-                        .background(.regularMaterial, in: Circle())
-                        .padding(.bottom, 8)
+                        NSWorkspace.shared.activateFileViewerSelecting([folder])
                     }
+                    .help(run.string("cwd"))
+                }
+                Spacer(minLength: 0)
+                if away {
+                    HelixIconButton("arrow.down", "Jump to latest message", size: compact ? 24 : 28) {
+                        following = true
+                        jump += 1
+                    }
+                    .background(Color.helixTint, in: Circle())
                 }
             }
+            .padding(.horizontal, 14)
+            .frame(height: compact ? 30 : 44)
         }
     }
 }
@@ -175,6 +209,7 @@ private extension Dictionary where Key == String, Value == Any {
     @ObservedObject var session: HelixSession
     let event: HelixObject
     let item: HelixActivityItem
+    let onInspect: () -> Void
     @State private var expanded = false
 
     var body: some View {
@@ -184,7 +219,7 @@ private extension Dictionary where Key == String, Value == Any {
         if kind == "activity" && data.string("tool") == "agent" {
             bubble("Assignment", text)
         } else if kind == "user" || kind == "answer" {
-            bubble("You", text)
+            bubble("You", text, copy: true)
         } else if kind == "assistant" || kind == "commentary" {
             HelixMarkdown(text: text, citations: data.rows("citations"),
                           commentary: kind == "commentary", streaming: data.flag("streaming"))
@@ -196,22 +231,34 @@ private extension Dictionary where Key == String, Value == Any {
             }
             let titles = question?.rows("items").map { $0.string("title") }.joined(separator: "\n")
             bubble("Question", titles ?? text)
-        } else if let operation = HelixOperation(event, runStatus: item.status), operation.isWeb {
+        } else if kind == "status", ["waiting", "resume", "timer"].contains(data.string("phase")) {
+            HelixWakeEvent(event: event)
+        } else if let operation = HelixOperation(event, runStatus: item.status) {
             HelixCommandRow(session: session, operation: operation, open: expanded, nested: false,
-                            last: true) { expanded.toggle() }
+                            last: true, readOnly: true, toggle: toggle)
         } else if ["tool", "result", "job"].contains(kind) {
-            let operation = HelixOperation(event, runStatus: item.status)
-            HelixToolRow(session: session, event: event, title: operation?.label ?? text,
-                         expanded: expanded, readOnly: true) { expanded.toggle() }
+            HelixToolRow(session: session, event: event, title: text, expanded: expanded,
+                         readOnly: true, toggle: toggle)
         } else {
             Label(text, systemImage: HelixFormat.icon(event))
                 .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
         }
     }
 
-    private func bubble(_ label: String, _ text: String) -> some View {
+    private func toggle() {
+        onInspect()
+        expanded.toggle()
+    }
+
+    private func bubble(_ label: String, _ text: String, copy: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            HStack {
+                Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                if copy {
+                    Spacer()
+                    HelixMessageCopy(text: text)
+                }
+            }
             Text(verbatim: text).font(type.body).textSelection(.enabled).lineSpacing(type.leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)

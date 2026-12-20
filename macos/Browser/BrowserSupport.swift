@@ -10,6 +10,30 @@ struct HelixBrowserError: LocalizedError {
 }
 
 enum HelixBrowserSafety {
+    /// Only a submitted address-bar entry can start a Google search.
+    static func destination(for entry: String) -> URL? {
+        let input = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else { return nil }
+        if input.prefix(while: { !$0.isWhitespace }).contains("://") {
+            return webURL(input)
+        }
+        // Keep malformed addresses and URLs with credentials out of search.
+        let host = input.prefix { !"/?#".contains($0) }
+        if !host.contains(where: \.isWhitespace),
+           host.contains(".") || host.contains(":") || host.contains("@") ||
+           host.lowercased() == "localhost" || (input.contains("/") && !input.contains(where: \.isWhitespace)) {
+            return webURL("https://" + input)
+        }
+        var parts = URLComponents()
+        parts.scheme = "https"
+        parts.host = "www.google.com"
+        parts.path = "/search"
+        parts.queryItems = [URLQueryItem(name: "q", value: input)]
+        // A literal plus in a query like C++ would otherwise decode as a space.
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return parts.url
+    }
+
     static func webURL(_ string: String) -> URL? {
         guard !string.isEmpty, string.utf8.count <= 8192,
               string.rangeOfCharacter(from: .controlCharacters) == nil,

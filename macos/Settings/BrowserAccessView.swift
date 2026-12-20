@@ -2,6 +2,7 @@ import SwiftUI
 
 @MainActor
 struct BrowserAccessView: View {
+    @ObservedObject var service: SettingsService
     @ObservedObject private var broker = HelixBrowserBroker.shared
     @ObservedObject private var personal = HelixBrowserBroker.shared.personal
     @StateObject private var access = HelixMacAccess.forSettings
@@ -38,10 +39,8 @@ struct BrowserAccessView: View {
                 .disabled(broker.clearing)
             }
         }
-        // Keep both permission states visible, including after Restart Helix.
-        // The panel only performs passive checks until the user chooses Check Access.
         SettingsGroup("Mac control") {
-            HelixMacControlsPanel(access: access)
+            HelixMacControlsPanel(access: access, canRestart: !service.stopped)
         }
         SettingsGroup("Chrome tabs") {
             HelixChromePanel(personal: personal)

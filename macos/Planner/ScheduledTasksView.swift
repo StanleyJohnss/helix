@@ -15,9 +15,12 @@ struct ScheduledTasksView: View {
     @State private var query = PlannerQuery()
     @State private var listPosition: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.helixType) private var type
     @State private var editor: PlannerDraft?
     @State private var cancelling: PlannerSchedule?
+    @State private var deleting: PlannerSchedule?
     @State private var changing = false
+    @State private var visible = false
     @State private var error: String?
     @State private var historyVersion = 0
     @State private var agentStatus = HelixServices.Registration.checking
@@ -51,7 +54,8 @@ struct ScheduledTasksView: View {
                     HStack(spacing: 0) {
                         if task == nil || split {
                             PlannerList(tasks: tasks, context: context, width: listWidth, query: $query,
-                                        selected: $selected, scrollPosition: $listPosition) { createTask }
+                                        selected: $selected, scrollPosition: $listPosition, changing: changing,
+                                        runNow: { change($0, "run_now") }, delete: { deleting = $0 }) { createTask }
                                 .frame(width: listWidth)
                         }
                         if let task {
@@ -71,6 +75,8 @@ struct ScheduledTasksView: View {
             serviceStatus
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
         .task(id: check) {
             agentStatus = HelixServices.agentRegistration
             wakeStatus = HelixServices.wakeRegistration
@@ -102,6 +108,14 @@ struct ScheduledTasksView: View {
             Button("Cancel task", role: .destructive) { change(task, "cancel") }
         } message: { task in
             Text("“\(task.title)” won’t run again. Past chats stay available. Actions already started may still finish.")
+        }
+        .alert("Delete this task?", isPresented: .init(get: { deleting != nil }, set: {
+            if !$0 { deleting = nil }
+        }), presenting: deleting) { task in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete task", role: .destructive) { change(task, "delete") }
+        } message: { task in
+            Text("This permanently removes the schedule and run history for “\(task.title)”. You’ll keep the chats and files.")
         }
         .alert("Couldn’t change the task", isPresented: .init(get: { error != nil }, set: {
             if !$0 { error = nil }
@@ -170,7 +184,7 @@ struct ScheduledTasksView: View {
                     Image(systemName: "plus")
                     Text("Add")
                 }
-                .font(.system(size: 13, design: .monospaced))
+                .font(type.medium(13))
                 .padding(.horizontal, 15)
                 .frame(height: 32)
                 .foregroundStyle(Color.helixCanvas)
@@ -202,6 +216,22 @@ struct ScheduledTasksView: View {
                 }
                 Spacer(minLength: 0)
                 if changing { ProgressView().controlSize(.small) }
+                if task.canRunNow {
+                    Button { change(task, "run_now") } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.fill").font(.system(size: 10))
+                            Text("Run Now").font(type.medium(13))
+                        }
+                        .fixedSize()
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .foregroundStyle(Color.helixCanvas)
+                        .background(Color.helixConversation, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Start a run in a new chat and keep the schedule")
+                }
                 if task.canEdit {
                     let paused = task.status == "paused"
                     Button(paused ? "Resume" : "Pause") { change(task, paused ? "resume" : "pause") }
@@ -213,7 +243,13 @@ struct ScheduledTasksView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if !task.ended {
+                if task.canDelete {
+                    Button(role: .destructive) { deleting = task } label: {
+                        Label("Delete task…", systemImage: "trash")
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                } else if !task.ended {
                     Menu {
                         Button("Cancel task…", role: .destructive) { cancelling = task }
                     } label: {
@@ -239,14 +275,14 @@ struct ScheduledTasksView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(verbatim: task.title)
-                            .font(.system(size: 18, weight: .medium, design: .monospaced))
+                            .font(type.heading(19))
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityAddTraits(.isHeader)
                             .textSelection(.enabled)
                         Label("\(task.timing) · \(task.zone)", systemImage: "calendar")
                             .foregroundStyle(Color.helixOutput)
                         if let next = task.nextDue {
-                            Text("Next run · \(plannerStamp(next, zone: task.zone))").monospacedDigit()
+                            Text("Next run · \(plannerStamp(next, zone: task.zone))")
                         } else if task.ended || task.status == "paused" {
                             Text(task.status.capitalized).fontWeight(.medium)
                         }
@@ -276,13 +312,13 @@ struct ScheduledTasksView: View {
         } else if let reason = task.blocked {
             Label(reason, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
         }
-        if let run = task.activeRun, !task.ended {
+        if let run = task.activeRun {
             VStack(alignment: .leading, spacing: 6) {
                 Button("Open current run") { onRun(run) }
                     .buttonStyle(.link)
                     .foregroundStyle(Color.accentColor)
                 if task.canEdit {
-                    Text("Editing or pausing cancels this run. Actions already started may still finish.")
+                    Text("Changing this task cancels the current run. Actions already started may still finish.")
                         .foregroundStyle(Color.helixOutput)
                 }
             }
@@ -302,7 +338,7 @@ struct ScheduledTasksView: View {
             if !split { field("Workspace", context.projectName(task.project)) }
             if task.project == PlannerContext.taskFolder, let folder = HelixLocalFolder.task(task.id) {
                 GridRow {
-                    Text("Files").font(.system(size: 12, design: .monospaced)).foregroundStyle(Color.helixOutput)
+                    Text("Files").font(type.regular(12)).foregroundStyle(Color.helixOutput)
                     Button("Show in Finder") { NSWorkspace.shared.open(folder) }.buttonStyle(.link)
                 }
             }
@@ -319,7 +355,7 @@ struct ScheduledTasksView: View {
 
     private func field(_ label: String, _ value: String) -> some View {
         GridRow(alignment: .firstTextBaseline) {
-            Text(label).font(.system(size: 12, design: .monospaced)).foregroundStyle(Color.helixOutput).fixedSize()
+            Text(label).font(type.regular(12)).foregroundStyle(Color.helixOutput).fixedSize()
             Text(verbatim: value).fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .combine)
@@ -344,13 +380,23 @@ struct ScheduledTasksView: View {
     private func change(_ task: PlannerSchedule, _ command: String) {
         guard !changing else { return }
         changing = true
+        let selection = selected
         Task {
             defer {
                 changing = false
                 onChange()
             }
             do {
-                _ = try await transport.send("schedule." + command, ["id": task.id, "revision": task.revision])
+                let result = try await transport.send("schedule." + command, ["id": task.id, "revision": task.revision])
+                if command == "run_now" {
+                    guard let run = (result as? PlannerContext.Object)?["run"] as? String else {
+                        error = "Couldn’t confirm the launch. Check run history before trying again."
+                        return
+                    }
+                    if visible && selected == selection { onRun(run) }
+                } else if command == "delete", selected == task.id {
+                    selected = nil
+                }
             } catch {
                 self.error = error.localizedDescription
             }

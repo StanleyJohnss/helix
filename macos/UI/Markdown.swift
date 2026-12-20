@@ -221,7 +221,7 @@ struct HelixCodeBlock: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 4) {
                 Text(verbatim: language.isEmpty ? "Code" : language)
-                    .font(.system(size: 12, design: .monospaced)).lineLimit(1)
+                    .font(.system(size: 12, weight: .medium)).lineLimit(1)
                 Spacer()
                 if overflow {
                     HelixIconButton(wrap ? "arrow.left.and.right" : "return",

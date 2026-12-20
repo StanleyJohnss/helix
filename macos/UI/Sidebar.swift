@@ -24,7 +24,7 @@ struct HelixSidebarContent {
         var pins: [HelixObject] = [], loose: [HelixObject] = []
         for thread in threads {
             // Older versions persisted an empty New Chat before its first send.
-            if thread.flag("empty"), !thread.flag("pinned"), thread.string("title") == "New chat" { continue }
+            if thread.flag("empty"), !thread.flag("pinned"), ["New Chat", "New chat"].contains(thread.string("title")) { continue }
             let project = thread.string("project")
             guard query.isEmpty || matches.contains(project) ||
                     thread.string("title").localizedCaseInsensitiveContains(query) else { continue }
@@ -130,7 +130,7 @@ struct HelixSidebarContent {
                         }
                     }
                 }
-                if !searching || !content.chats.isEmpty {
+                if !content.chats.isEmpty || (!searching && content.projects.isEmpty && content.pinned.isEmpty) {
                     header("Chats", "chats", count: content.chats.count)
                     if !collapsed("chats") {
                         if content.chats.isEmpty { empty("No chats yet") }
@@ -160,7 +160,7 @@ struct HelixSidebarContent {
         return HStack(spacing: 2) {
             Button { toggle(id) } label: {
                 HStack(spacing: 6) {
-                    Text(title).font(.system(size: 13, design: .monospaced))
+                    Text(title).font(.system(size: 13, weight: .medium))
                     Image(systemName: hidden ? "chevron.right" : "chevron.down")
                         .font(.system(size: 9, weight: .semibold))
                     Spacer(minLength: 0)
@@ -207,7 +207,7 @@ struct HelixSidebarContent {
         self.thread = thread
         let id = thread.recordID
         presentation = Presentation(
-            id: id, title: thread.string("title", "New chat"), status: thread.string("status"),
+            id: id, title: thread.string("title", "New Chat"), status: thread.string("status"),
             projectName: projectName, nested: nested, pinned: thread.flag("pinned"),
             selected: id == session.threadID, question: session.preferredQuestion(in: id) != nil,
             unread: session.hasUnreadResult(thread), connected: session.connected,
@@ -245,6 +245,15 @@ struct HelixSidebarContent {
                     .lineLimit(1)
                     .fontWeight(question ? .medium : .regular)
                 Spacer(minLength: 0)
+                if pinned, let project = presentation.projectName {
+                    Text(verbatim: project)
+                        .font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth: 56).fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                        .layoutPriority(1).accessibilityHidden(true)
+                }
                 if question || thread.isActive || unread {
                     HelixThreadIndicator(question: question, status: presentation.status)
                         .frame(width: 12, height: 15)
@@ -343,7 +352,7 @@ private struct HelixThreadIndicator: View {
 
     var body: some View {
         if question {
-            Text("?").font(.system(size: 14, weight: .medium, design: .monospaced))
+            Text("?").font(.system(size: 14, weight: .medium))
                 .foregroundStyle(Color.helixConversation)
         } else if status == "completed" {
             Circle().fill(Color.helixControl.opacity(0.6)).frame(width: 8, height: 8)
