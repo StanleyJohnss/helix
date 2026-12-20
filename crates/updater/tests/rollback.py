@@ -87,6 +87,11 @@ def scenario(folder):
         call(home, "update.check")
         wait_for(lambda: call(home, "snapshot")["update"]["status"] == "ready",
                  "Replacement did not prepare")
+        # A .noindex parent alone still allows Launch Services to pick up
+        # the staged copy as a second application.
+        assert not list(folder.glob(".helix-update-*.noindex/*.app"))
+        [prepared] = folder.glob(".helix-update-*.noindex/Helix.app.noindex")
+        assert info(prepared)["HelixBuild"] == 102
         start = time.monotonic()
         assert call(home, "update.install")["status"] == "installing"
         assert service.wait(timeout=15) == 0

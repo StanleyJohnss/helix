@@ -22,6 +22,10 @@ These checks exercised the named Mac or public network boundary. The two plan re
 - The optimized test app ran a real Bash job that fetched 577 bytes from `https://example.com/?check=1`, checked the content and returned one completion event to the simulated agent. With 4,140 extra descriptors open in the test process the worker launched and closed the inherited control socket. The download process exercised Git, a hidden file, both link types, an exported variable and a custom executable path with whitespace.
 - On this macOS version, both a complete ad hoc app and one missing its login item could report `SMAppService.Status.notFound`. A read-only inspection of fresh test bundles distinguished a valid unconfirmed helper from an incomplete installation. No service was registered.
 
+## Application discovery after updates
+
+Launch Services listed previous production bundles even under hidden `.noindex` parents. [Update staging](../crates/updater/README.md#activation-and-recovery) now uses `Helix.app.noindex` for the inactive side of the atomic swap. A disposable signed fixture verified a successful update with an active job and a draft, checked the backup signature, then separately verified rollback after a failed launch. The archive format and active `Helix.app` path stayed unchanged.
+
 ## Regression checks on the review build
 
 - The previous v5 fixture and the v6 service opened the same temporary database in sequence. All 32 events and seven memory blocks kept their IDs and contents. SQLite integrity and foreign key checks passed. A pending question accepted an answer and the task produced all four native views. The installed database was untouched.
