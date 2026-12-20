@@ -59,11 +59,25 @@ pub fn init(db: &Connection) -> Result<()> {
             zone TEXT NOT NULL,
             run_id TEXT NOT NULL UNIQUE,
             status TEXT NOT NULL,
+            manual INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(schedule_id,revision,latest_due)
         );
         CREATE INDEX IF NOT EXISTS calendar_runs ON calendar_history(schedule_id);",
     )?;
-    atomic(db, migrate_instructions)
+    atomic(db, |db| {
+        let has_manual: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('calendar_history') WHERE name='manual')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_manual {
+            db.execute(
+                "ALTER TABLE calendar_history ADD COLUMN manual INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        migrate_instructions(db)
+    })
 }
 
 // A separate search topic could carry user instructions missing from the
@@ -252,11 +266,16 @@ impl Task {
         Ok(view)
     }
 
-    fn change(&mut self, cmd: &str, args: Value, now: i64) -> Result<()> {
+    fn check_revision(&self, args: &Value) -> Result<()> {
         ensure!(
             args["revision"].as_i64() == Some(self.revision),
             "This task has changed. Reopen it before editing."
         );
+        Ok(())
+    }
+
+    fn change(&mut self, cmd: &str, args: Value, now: i64) -> Result<()> {
+        self.check_revision(&args)?;
         ensure!(
             matches!(self.status, Status::Active | Status::Paused),
             "This task is no longer active."
@@ -337,7 +356,7 @@ impl Task {
 
 fn history(db: &Connection, id: &str, limit: i64, offset: i64) -> Result<Vec<Value>> {
     let mut statement = db.prepare_cached(
-        "SELECT run_id, status, revision, first_due, latest_due, count, actual, zone
+        "SELECT run_id, status, revision, first_due, latest_due, count, actual, zone, manual
          FROM calendar_history WHERE schedule_id = ?1 ORDER BY rowid DESC LIMIT ?2 OFFSET ?3",
     )?;
     let rows = statement.query_map(params![id, limit, offset], |row| {
@@ -353,6 +372,7 @@ fn history(db: &Connection, id: &str, limit: i64, offset: i64) -> Result<Vec<Val
             "actual": actual,
             "late_by": actual - latest_due,
             "zone": row.get::<_, String>(7)?,
+            "manual": row.get::<_, bool>(8)?,
         }))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -397,6 +417,20 @@ pub fn command(db: &Connection, cmd: &str, args: Value, now: i64) -> Result<Valu
                     return Ok(Value::Array(history(db, &task.id, limit, offset)?));
                 }
                 "get" => return task.view(db),
+                "delete" => {
+                    task.check_revision(&args)?;
+                    ensure!(
+                        matches!(task.status, Status::Finished | Status::Cancelled)
+                            && task.active_run.is_none(),
+                        "Only past tasks with no active run can be deleted."
+                    );
+                    db.execute(
+                        "DELETE FROM calendar_history WHERE schedule_id=?1",
+                        [&task.id],
+                    )?;
+                    db.execute("DELETE FROM calendar_tasks WHERE id=?1", [&task.id])?;
+                    return Ok(json!({"id":task.id}));
+                }
                 _ => task.change(cmd, args, now)?,
             }
             task
@@ -491,7 +525,42 @@ impl Task {
             return Ok(None);
         }
 
+        // Keep the pending period outside this savepoint for the next retry.
+        db.execute_batch("SAVEPOINT calendar_launch")?;
+        match self.launch(db, now, Some(period), launch) {
+            Ok(run) => {
+                db.execute_batch("RELEASE calendar_launch")?;
+                Ok(Some(run))
+            }
+            Err(error) => {
+                db.execute_batch("ROLLBACK TO calendar_launch; RELEASE calendar_launch")?;
+                let reason = error
+                    .downcast_ref::<Blocked>()
+                    .map_or("Could not queue this task. Helix will retry.", |blocked| {
+                        blocked.0
+                    });
+                self.blocked = Some(reason.into());
+                Ok(None)
+            }
+        }
+    }
+
+    /// A manual run gets the same queue, ownership and history as a scheduled
+    /// one. Only a real due period can consume an occurrence.
+    fn launch(
+        &mut self,
+        db: &Connection,
+        now: i64,
+        due: Option<Period>,
+        launch: &mut impl FnMut(&Connection, &Value) -> Result<Option<String>>,
+    ) -> Result<String> {
+        let period = due.unwrap_or(Period {
+            first_due: now,
+            latest_due: now,
+            count: 1,
+        });
         let mut job = serde_json::to_value(&self)?;
+        job["manual"] = json!(due.is_none());
         for (key, value) in [
             ("first_due", period.first_due),
             ("latest_due", period.latest_due),
@@ -501,55 +570,55 @@ impl Task {
         ] {
             job[key] = value.into();
         }
-        // A launch is only complete after both the run and its period are saved.
-        // Keep the pending period outside this savepoint for the next retry.
-        db.execute_batch("SAVEPOINT calendar_launch")?;
-        let queued = launch(db, &job).and_then(|run| {
-            if let Some(id) = &run {
-                ensure!(!id.is_empty(), "A queued run needs an identifier.");
-                db.execute(
-                    "INSERT INTO calendar_history(
-                        schedule_id, revision, first_due, latest_due, count, actual, zone, run_id, status
-                    ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'ready')",
-                    params![
-                        self.id,
-                        self.revision,
-                        period.first_due,
-                        period.latest_due,
-                        period.count,
-                        now,
-                        self.config.rule.zone,
-                        id
-                    ],
-                )?;
-            }
-            Ok(run)
-        });
-        let run = match queued {
-            Ok(Some(run)) => {
-                db.execute_batch("RELEASE calendar_launch")?;
-                run
-            }
-            result => {
-                db.execute_batch("ROLLBACK TO calendar_launch; RELEASE calendar_launch")?;
-                let reason = match result {
-                    Err(err) => err
-                        .downcast_ref::<Blocked>()
-                        .map_or("Could not queue this task. Helix will retry.", |blocked| {
-                            blocked.0
-                        }),
-                    Ok(_) => "Waiting for an account or a network connection.",
-                };
-                self.blocked = Some(reason.into());
-                return Ok(None);
-            }
-        };
+        let run = launch(db, &job)?.context(Blocked("Waiting for the required account."))?;
+        ensure!(!run.is_empty(), "A queued run needs an identifier.");
+        db.execute(
+            "INSERT INTO calendar_history(
+                schedule_id, revision, first_due, latest_due, count, actual, zone, run_id, status, manual
+            ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'ready',?9)",
+            params![self.id, self.revision, period.first_due, period.latest_due,
+                    period.count, now, self.config.rule.zone, run, due.is_none()],
+        )?;
         self.active_run = Some(run.clone());
-        self.consumed_through = Some(period.latest_due);
-        self.pending = None;
+        if due.is_some() {
+            self.consumed_through = Some(period.latest_due);
+            self.pending = None;
+        }
         self.blocked = None;
-        Ok(Some(run))
+        Ok(run)
     }
+}
+
+/// Launch immediately without changing the next deadline, wake plan, or paused
+/// state. If the timer is already due, one launch satisfies both requests.
+pub fn run_now(
+    db: &Connection,
+    args: &Value,
+    now: i64,
+    mut launch: impl FnMut(&Connection, &Value) -> Result<Option<String>>,
+) -> Result<String> {
+    atomic(db, |db| {
+        let mut task = Task::load(db, args)?;
+        task.check_revision(args)?;
+        ensure!(task.status != Status::Cancelled, "This task was cancelled.");
+        ensure!(task.active_run.is_none(), "This task is already running.");
+        if task.status == Status::Active {
+            task.collect_due(now)?;
+        }
+        ensure!(
+            task.pending.is_none_or(|period| period.latest_due <= now),
+            "The clock changed. Wait for the scheduled time."
+        );
+        let started: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM calendar_history WHERE schedule_id=?1 AND actual=?2)",
+            params![task.id, now],
+            |row| row.get(0),
+        )?;
+        ensure!(!started, "This task just ran. Check its run history.");
+        let run = task.launch(db, now, task.pending, &mut launch)?;
+        task.save(db)?;
+        Ok(run)
+    })
 }
 
 /// Merge every eligible occurrence into a single period per task. Both closures
@@ -606,7 +675,8 @@ fn owns_task(db: &Connection, run_id: &str, effect_at: Option<i64>) -> Result<bo
     Ok(db.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM calendar_history h JOIN calendar_tasks t ON t.id = h.schedule_id
-            WHERE h.run_id = ?1 AND t.active_run = h.run_id AND t.status = 'active'
+            WHERE h.run_id = ?1 AND t.active_run = h.run_id
+                AND (t.status = 'active' OR (h.manual = 1 AND t.status IN ('paused','finished')))
                 AND t.revision = h.revision AND (
                     ?2 IS NULL OR (t.pending IS NULL AND (t.next_due IS NULL OR t.next_due > ?2))
                 )

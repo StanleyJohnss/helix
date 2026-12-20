@@ -19,10 +19,10 @@ fn owner(db: &Connection, args: &Value) -> Result<Run> {
     Ok(run)
 }
 
-pub fn queue(db: &Connection, args: &Value, id: &str) -> Result<Value> {
+pub fn queue(app: &Service, db: &Connection, args: &Value, id: &str) -> Result<Value> {
     let r = owner(db, args)?;
-    let text = required(args, "text")?;
-    ensure!(text.len() <= 256 * 1024, "Message too long");
+    let text = uploads::text(args)?;
+    let files = uploads::capture(&app.root, &r.cwd, args)?;
     // Carry this marker across several queued messages, so withdrawing the
     // last one can restore a wait even if the first was already withdrawn.
     let woke = r.status == "waiting"
@@ -33,14 +33,17 @@ pub fn queue(db: &Connection, args: &Value, id: &str) -> Result<Value> {
             [&r.id],
             |row| row.get::<_, bool>(0),
         )?;
+    let source = format!("followup:{id}");
     notify(
         db,
         &r.id,
-        &format!("followup:{id}"),
+        &source,
         "followup",
         &json!({"id":id,"run":r.id,"revision":r.revision,"account":r.account,
-            "text":text,"at":now(),"status":"queued","woke":woke}),
+            "text":text,"at":now(),"status":"queued","woke":woke,
+            "files":args["files"].as_array().map(Vec::as_slice).unwrap_or_default()}),
     )?;
+    uploads::stage(db, &r.id, &source, &files)?;
     Ok(json!({"id": id}))
 }
 
@@ -58,12 +61,15 @@ pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
 fn settle(db: &Connection, run: &str, id: &str, status: &str) -> Result<()> {
     ensure!(
         db.execute(
-            "UPDATE inbox SET consumed=1,payload=json_set(payload,'$.status',?1)
+            "UPDATE inbox SET consumed=1,payload=json_remove(json_set(payload,'$.status',?1),'$.files')
              WHERE run=?2 AND source=?3 AND kind='followup' AND consumed=0",
             params![status, run, format!("followup:{id}")],
         )? == 1,
         "This follow-up is no longer queued."
     );
+    if status != "included" {
+        uploads::discard(db, run, &format!("followup:{id}"))?;
+    }
     Ok(())
 }
 
@@ -99,9 +105,26 @@ pub fn retract(db: &Connection, args: &Value) -> Result<Value> {
     Ok(json!({"id":id}))
 }
 
+fn filenames(message: &Value) -> Vec<&str> {
+    message["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| Path::new(s(v)).file_name().and_then(|name| name.to_str()))
+        .collect()
+}
+
 fn undelivered(db: &Connection, run: &str, message: &Value, status: &str) -> Result<()> {
     let id = required(message, "id")?;
-    let text = required(message, "text")?;
+    let text = s(&message["text"]);
+    let files = filenames(message);
+    let mut description = text.to_owned();
+    if !files.is_empty() {
+        if !description.is_empty() {
+            description.push('\n');
+        }
+        description.push_str(&files.join(", "));
+    }
     settle(db, run, id, status)?;
     let reason = if status == "superseded" {
         "Follow-up not included. The task changed."
@@ -112,8 +135,8 @@ fn undelivered(db: &Connection, run: &str, message: &Value, status: &str) -> Res
         db,
         run,
         "error",
-        &format!("{reason}\n\n{text}"),
-        json!({"followup_id":id,"status":status,"text":text}),
+        &format!("{reason}\n\n{description}"),
+        json!({"followup_id":id,"status":status,"text":text,"files":files}),
         Some(&format!("followup:{id}")),
     )
 }
@@ -147,17 +170,16 @@ pub fn include(app: &Service, db: &Connection, r: &Run, row: &Value) -> Result<(
     {
         return undelivered(db, &r.id, message, "superseded");
     }
-    let text = required(message, "text")?;
+    let text = s(&message["text"]);
+    let source_id = uploads::include(app, db, r, &source, text)?;
     settle(db, &r.id, id, "included")?;
-    let source_id = r
-        .history(db, &app.root)
-        .user(&format!("signal:{source}"), text)?;
+    let files = filenames(message);
     event_once(
         db,
         &r.id,
         "user",
         text,
-        json!({"followup_id":id,"status":"included","source_id":source_id}),
+        json!({"followup_id":id,"status":"included","source_id":source_id,"files":files}),
         Some(&source),
     )
 }
@@ -270,6 +292,49 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_attachments_survive_restart_and_retraction_never_enters_memory() -> Result<()> {
+        let (tmp, app, r) = start().await?;
+        let file = r.cwd.join("upload.txt");
+        std::fs::write(&file, "Withdrawn text")?;
+        let mut a = args(&r, "");
+        a["files"] = json!([file, r.cwd]);
+        let queued = commands::handle(&app, "followup.queue", &a, &uuid()).await?;
+        let mut retract = a.clone();
+        retract["id"] = queued["id"].clone();
+        commands::handle(&app, "followup.retract", &retract, &uuid()).await?;
+        for text in ["Before edits", "Other version"] {
+            std::fs::write(&file, text)?;
+            commands::handle(&app, "followup.queue", &a, &uuid()).await?;
+        }
+        std::fs::remove_file(file)?;
+        drop(app);
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        app.transaction(|db| {
+            assert_eq!(list(db, Some(&r.thread))?.len(), 2);
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
+            let request = request(&app, db, &r)?;
+            let sent = request["input"].to_string();
+            assert_eq!(sent.matches("Selected folder on this Mac").count(), 2);
+            assert!(!sent.contains("Withdrawn text"));
+            assert!(sent.contains("Before edits") && sent.contains("Other version"));
+            assert!(find(db, "SELECT path FROM pending_uploads", [])?.is_none());
+            let uploads = rows(
+                db,
+                "SELECT json_quote(id) FROM memory_blocks WHERE kind='file'",
+                [],
+            )?;
+            assert_eq!(uploads.len(), 2);
+            assert!(uploads.iter().all(|id| sent.contains(s(id))));
+            let history = r.context(db, &app.root)?;
+            history.command(json!({"op":"compact"}))?;
+            let rebuilt = json!(history.input()?).to_string();
+            assert!(!rebuilt.contains("Before edits") && !rebuilt.contains("Other version"));
+            assert!(uploads.iter().all(|id| rebuilt.contains(s(id))));
+            Ok(())
+        })
     }
 
     #[tokio::test]

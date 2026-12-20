@@ -10,8 +10,9 @@ pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
           'pinned_at',t.pinned_at,'pinned',json(iif(t.pinned_at IS NULL,'false','true')),
           'standalone',json(iif(t.project IS NULL,'true','false')),
           'task_folder',CASE WHEN t.project IS NULL THEN (
-              SELECT h.schedule_id FROM runs r JOIN calendar_history h ON h.run_id=r.id
-              WHERE r.thread=t.id AND r.scheduled AND r.parent IS NULL LIMIT 1
+              SELECT json_extract(e.data,'$.schedule') FROM runs r JOIN events e ON e.run=r.id
+              WHERE r.thread=t.id AND r.scheduled AND r.parent IS NULL
+                AND e.kind='status' AND json_type(e.data,'$.schedule')='text' LIMIT 1
           ) END,
           'can_assign',json(iif(EXISTS(
               SELECT 1 FROM runs r WHERE r.thread=t.id
@@ -157,8 +158,8 @@ pub fn assign(app: &Service, db: &Connection, args: &Value) -> Result<Value> {
     get(db, id)
 }
 
-// The first run is queued before the calendar writes its history row. On
-// restart and follow-up, resolve the original schedule from that row.
+// After the first enqueue, the chat's own launch event keeps the folder
+// binding even if the owner removes the task from calendar history.
 pub fn workspace(
     db: &Connection,
     root: &Path,

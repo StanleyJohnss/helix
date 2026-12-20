@@ -31,6 +31,97 @@ async fn setup() -> Result<(tempfile::TempDir, App, Run)> {
 }
 
 #[tokio::test]
+async fn cancelling_queued_code_never_ties_up_a_command_slot() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let _busy = app.cpu.acquire_many(3).await?;
+    let cancel = CancellationToken::new();
+    let id = uuid();
+    let work = tools::execute(
+        &app,
+        &r,
+        &id,
+        "workspace",
+        json!({"op":"code","script":"return 1"}),
+        &cancel,
+    );
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        _ = &mut work => bail!("Code started with all CPU slots in use"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let free = app.processes.available_permits();
+    cancel.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(1), work)
+        .await?
+        .unwrap_err();
+    assert_eq!(free, 8);
+    assert!(error.to_string().contains("Cancelled"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_is_available_while_every_command_slot_is_busy() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let _busy = app.processes.acquire_many(8).await?;
+    let catalog = tokio::time::timeout(
+        Duration::from_secs(2),
+        tools::execute(
+            &app,
+            &r,
+            &uuid(),
+            "extensions",
+            json!({"op":"catalog"}),
+            &CancellationToken::new(),
+        ),
+    )
+    .await??;
+    assert!(catalog["servers"].is_array());
+    Ok(())
+}
+
+#[tokio::test]
+async fn wake_applies_once_to_the_displayed_wait() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let timer = json!({"for":null,"seconds":null,"until":chrono::Utc::now().checked_add_signed(chrono::Duration::hours(1)).unwrap().to_rfc3339()});
+    app.transaction(|db| {
+        assert_eq!(waits::register(db, &r, &timer)?["waiting_for"], "timer");
+        waits::enter(db, &r.id, Some("Check the export"))
+    })?;
+    let snap = commands::handle(&app, "snapshot", &json!({"thread":r.thread}), &uuid()).await?;
+    let args = json!({"run":r.id,"account":r.account,"revision":r.revision,"wait_id":snap["runs"][0]["wait_id"]});
+    let id = uuid();
+    commands::handle(&app, "wake", &args, &id).await?;
+    app.transaction(|db| {
+        assert_eq!(Run::get(db, &r.id)?.status, "ready");
+        db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
+        runtime::receive(&app, db, &r)?;
+        let input = json!(r.context(db, &app.root)?.input()?).to_string();
+        assert_eq!(input.matches("early_resume").count(), 1);
+        assert!(input.contains("previous_deadline") && input.contains("call wait again"));
+        assert_eq!(
+            rows(
+                db,
+                "SELECT data FROM events WHERE run=? AND json_extract(data,'$.reason')='wake'",
+                [&r.id]
+            )?
+            .len(),
+            1
+        );
+        waits::register(db, &r, &timer)?;
+        waits::enter(db, &r.id, Some("Next export"))
+    })?;
+    commands::handle(&app, "wake", &args, &id).await?;
+    assert!(
+        commands::handle(&app, "wake", &args, &uuid())
+            .await
+            .is_err()
+    );
+    assert_eq!(Run::get(&app.db.lock(), &r.id)?.status, "waiting");
+    Ok(())
+}
+
+#[tokio::test]
 async fn wait_registration_cannot_lose_an_early_signal_or_accept_it_twice() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     let signal = json!({"ok":true,"job":"one"});
@@ -171,7 +262,7 @@ async fn upgrade_resumes_retired_tool_prompts_without_answering_real_questions()
         let real = ask(
             db,
             &delegated,
-            &json!([{"id":"format","title":"Which report format?"}]),
+            &json!([{"id":"format","title":"Which report format?","options":null}]),
         )?;
         db.execute(
             "UPDATE runs SET status='waiting',wait_for='answer' WHERE id=?",
@@ -265,7 +356,10 @@ async fn a_lost_send_response_keeps_the_requested_scope_and_blocks_redelivery() 
         db.execute("UPDATE runs SET status='running' WHERE id=?", [id])?;
         Run::get(db, id)
     })?;
-    let unresolved = tools::execute(&app, &other, &uuid(), "gmail", args, &token).await?;
+    let mut equivalent = args;
+    equivalent["to"] = json!(["Reader <Reader@example.invalid>"]);
+    equivalent["cc"] = Value::Null;
+    let unresolved = tools::execute(&app, &other, &uuid(), "gmail", equivalent, &token).await?;
     assert_eq!(unresolved["retry_allowed"], false);
     assert!(unresolved["operation_id"].is_null());
     let result = tools::execute(
@@ -652,6 +746,46 @@ async fn standalone_chat_keeps_its_folder_after_detach_and_project_deletion() ->
 }
 
 #[tokio::test]
+async fn a_large_log_has_a_bounded_utf8_preview_and_a_complete_source() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let files = tempfile::tempdir()?;
+    let path = files.path().join("build.log");
+    let original = format!(
+        "Начало 🚀\n{}\nключ=текст\n{}\nПоследняя строка",
+        "я".repeat(90_001),
+        "λ".repeat(90_000)
+    );
+    std::fs::write(&path, &original)?;
+    let args = json!({"thread":uuid(),"text":"Find the error","files":[path]});
+    let created = commands::handle(&app, "chat.start", &args, &uuid()).await?;
+    let db = app.db.lock();
+    let r = Run::get(&db, required(&created, "run")?)?;
+    let memory = r.history(&db, &app.root);
+    let input = memory.input()?;
+    let preview = required(&input[0]["content"][1], "text")?;
+    assert!(
+        preview.len() < 24 * 1024,
+        "Log filled the first request ({} bytes)",
+        preview.len()
+    );
+    let source = find(
+        &db,
+        "SELECT id FROM memory_blocks WHERE run=? AND kind='file'",
+        [&r.id],
+    )?
+    .unwrap();
+    assert!(
+        preview.contains(&source) && preview.contains("source_id") && preview.contains("Начало 🚀")
+    );
+    assert!(preview.contains("Последняя строка") && !preview.contains("ключ=текст"));
+    let excerpt = memory.command(json!({"op":"read","id":source,"start":3,"end":3}))?;
+    assert_eq!(excerpt["text"], "ключ=текст\n");
+    assert_eq!(excerpt["source"]["bytes"], original.len());
+    Ok(())
+}
+
+#[tokio::test]
 async fn first_send_is_atomic_idempotent_and_pins_the_requested_effort() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
@@ -731,5 +865,209 @@ async fn the_current_phase_does_not_describe_a_previous_request_as_thinking() ->
     })?;
     let state = commands::handle(&app, "snapshot", &thread, &uuid()).await?;
     assert_eq!(state["runs"][0]["stage"], "wait_agent");
+    Ok(())
+}
+
+#[tokio::test]
+async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app)?;
+    let id = uuid();
+    let cancel = CancellationToken::new();
+    let action = tools::execute(
+        &app,
+        &r,
+        &id,
+        "screen",
+        json!({"surface":"browser","action":"click","ref":"previous"}),
+        &cancel,
+    );
+    tokio::pin!(action);
+    tokio::select! {
+        biased;
+        _ = &mut action => bail!("Input finished before dispatch"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
+    let dispatch = commands::handle(&app, "broker.next", &json!({}), &uuid()).await?;
+    assert_eq!(
+        find(&app.db.lock(), "SELECT status FROM effects", [])?.as_deref(),
+        Some("executing")
+    );
+    app.broker
+        .reply(&json!({"id":dispatch["id"],"result":{"ok":false,"error":"Element not found"}}))?;
+    assert_eq!(action.await?["ok"], false);
+    assert_eq!(
+        find(&app.db.lock(), "SELECT status FROM effects", [])?.as_deref(),
+        Some("rejected")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn gmail_preflight_refusal_and_reversible_changes_do_not_poison_delivery() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let token = CancellationToken::new();
+    let bad = tools::execute(&app, &r, &uuid(), "gmail", json!({"action":"send"}), &token).await;
+    assert!(bad.is_err());
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
+    let draft = json!({"action":"draft_create","subject":"Report","body":"Synthetic"});
+    let send = json!({"action":"send","to":["test@example.invalid"],"subject":"Report","body":"Synthetic"});
+    for (request, state) in [(&draft, "unknown"), (&send, "rejected")] {
+        app.db.lock().execute(
+            "INSERT INTO effects VALUES(?,?,1,'test@example.invalid',?,?,NULL)",
+            params![uuid(), r.id, request.to_string(), state],
+        )?;
+    }
+    let retry = tools::execute(&app, &r, &uuid(), "gmail", draft, &token).await?;
+    assert_eq!(retry["ok"], true);
+    // A rejected request is safe to try. This fixture loses that new response.
+    let lost = tools::execute(&app, &r, &uuid(), "gmail", send, &token).await;
+    assert!(lost.unwrap_err().to_string().contains("Outcome unknown"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_or_non_utf8_project_guidance_keeps_the_chat_usable() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let file = r.cwd.join("AGENTS.md");
+    for content in [vec![b'A'; 140 * 1024], b"Before\xff After".to_vec()] {
+        std::fs::write(&file, content)?;
+        let instructions = app.transaction(|db| {
+            let chat = commands::new_thread(db, &r.project, "Project")?;
+            let task = commands::new_run(
+                &app,
+                db,
+                &json!({"thread":chat["id"],"text":"Continue"}),
+                false,
+            )?;
+            Ok(Run::get(db, required(&task, "run")?)?.instructions)
+        })?;
+        assert!(instructions.contains("AGENTS.md"));
+        assert!(
+            instructions.starts_with("AAAA")
+                || (instructions.starts_with("Before") && instructions.contains(" After"))
+        );
+        assert!(instructions.len() < 129 * 1024);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_parents_can_inspect_descendant_files_but_siblings_cannot() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let tomorrow = chrono::Utc::now().date_naive() + chrono::Days::new(1);
+    let task = commands::handle(
+        &app,
+        "schedule.create",
+        &json!({
+            "title":"Check builds", "prompt":"Review jobs.", "account":"fixture",
+            "date":tomorrow.to_string(),"time":"09:00","zone":"UTC","repeat":"once"
+        }),
+        &uuid(),
+    )
+    .await?;
+    let started = commands::handle(&app, "schedule.run_now", &task, &uuid()).await?;
+    let running = |id: &str| {
+        app.transaction(|db| {
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [id])?;
+            Run::get(db, id)
+        })
+    };
+    let lead = running(required(&started, "run")?)?;
+    let token = CancellationToken::new();
+    let (left, right, nested) = (uuid(), uuid(), uuid());
+    for id in [&left, &right] {
+        tools::execute(
+            &app,
+            &lead,
+            id,
+            "agent",
+            json!({"task":"Check status.","budget":null}),
+            &token,
+        )
+        .await?;
+    }
+    let a = running(&left)?;
+    let b = running(&right)?;
+    tools::execute(
+        &app,
+        &a,
+        &nested,
+        "agent",
+        json!({"task":"Inspect the screen."}),
+        &token,
+    )
+    .await?;
+    let child = running(&nested)?;
+    let (image, stderr, note) = app.transaction(|db| {
+        let history = child.history(db, &app.root);
+        let image = history.archive_bytes(
+            "snapshot",
+            b"\x89PNG\r\n\x1a\nfixture",
+            "Screen capture",
+            true,
+        )?;
+        let stderr = history.archive_bytes("stderr", b"MCP detail", "MCP stderr", false)?;
+        let note = history.user("private", "Only for this agent.")?;
+        finish(db, &child.id, "completed", None)?;
+        Ok((image, stderr, note))
+    })?;
+    for owner in [&lead, &a] {
+        let read = tools::execute(
+            &app,
+            owner,
+            &uuid(),
+            "memory",
+            json!({"op":"read","source_id":stderr}),
+            &token,
+        )
+        .await?;
+        assert_eq!(read["text"], "MCP detail");
+        let photo = tools::execute(
+            &app,
+            owner,
+            &uuid(),
+            "memory",
+            json!({"op":"image","id":image}),
+            &token,
+        )
+        .await?;
+        assert_eq!(photo["mime_type"], "image/png");
+        assert_eq!(
+            commands::handle(
+                &app,
+                "source",
+                &json!({"run":owner.id,"source_id":image}),
+                &uuid()
+            )
+            .await?,
+            photo
+        );
+        assert!(
+            tools::execute(
+                &app,
+                owner,
+                &uuid(),
+                "memory",
+                json!({"op":"read","id":note}),
+                &token
+            )
+            .await
+            .is_err()
+        );
+    }
+    assert!(
+        tools::execute(
+            &app,
+            &b,
+            &uuid(),
+            "memory",
+            json!({"op":"bytes","id":image}),
+            &token
+        )
+        .await
+        .is_err()
+    );
     Ok(())
 }

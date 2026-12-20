@@ -3,7 +3,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,10 +12,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tempfile::Builder;
+use tempfile::{Builder, NamedTempFile};
 use uuid::Uuid;
 
-use super::Memory;
+use super::{DESCENDANT_FILE, Memory};
 
 const PAGE: usize = 48;
 const EXCERPT_BYTES: u64 = 64 * 1024;
@@ -60,18 +60,145 @@ impl Block {
         })
     }
 
-    fn open(&self, root: &Path) -> Result<File> {
+    /// Stream verification in bounded chunks. Whole-file consumers receive
+    /// the same bytes that were hashed, without a second pass over the file.
+    fn verify(
+        &self,
+        root: &Path,
+        cancelled: &dyn Fn() -> bool,
+        mut destination: impl Write,
+    ) -> Result<File> {
         let path = object_path(root, &self.id)?;
         let mut file =
             private_file(&path).context("Source unavailable. The archive is incomplete.")?;
         let mut digest = Sha256::new();
-        let size = io::copy(&mut file, &mut digest)?;
+        let mut size = 0;
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            ensure!(!cancelled(), "Cancelled");
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+            ensure!(
+                size <= self.bytes,
+                "Source changed. The archive is incomplete."
+            );
+            digest.update(&buffer[..n]);
+            destination.write_all(&buffer[..n])?;
+        }
         ensure!(
             size == self.bytes && format!("{:x}", digest.finalize()) == self.digest,
             "Source changed. The archive is incomplete."
         );
+        Ok(file)
+    }
+
+    fn open(&self, root: &Path, cancelled: &dyn Fn() -> bool) -> Result<File> {
+        let mut file = self.verify(root, cancelled, io::sink())?;
         file.rewind()?;
         Ok(file)
+    }
+}
+
+/// A snapshot of authorized metadata. No database connection, open file or
+/// lock travels with it to the blocking worker.
+pub struct ReadPlan {
+    owner: Owner,
+    request: ReadRequest,
+}
+
+#[derive(PartialEq)]
+struct Owner {
+    root: PathBuf,
+    project: String,
+    thread: String,
+    run: String,
+}
+
+enum ReadRequest {
+    One(Block, Operation),
+    Search {
+        blocks: Vec<Block>,
+        query: String,
+        next: Option<i64>,
+    },
+}
+
+enum Operation {
+    Lines(Excerpt),
+    Bytes { offset: u64, limit: u64 },
+    Image,
+    Command,
+    Source(u64),
+}
+
+/// Read results can only be unwrapped after checking for moves or deletions
+/// that happened while the database was unlocked.
+pub struct ReadResult {
+    owner: Owner,
+    digests: String,
+    value: Value,
+}
+
+impl ReadResult {
+    pub fn finish(self, memory: &Memory<'_>) -> Result<Value> {
+        ensure!(
+            self.owner == memory.owner(),
+            "The source owner changed during the read."
+        );
+        let stale: bool = memory.db.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM json_each(?4) AS scan
+                WHERE NOT EXISTS (SELECT 1 FROM memory_blocks b
+                    WHERE b.id=scan.key AND b.digest=scan.value AND b.project=?1
+                      AND (b.thread=?2 OR b.shared=1 OR {DESCENDANT_FILE})))"
+            ),
+            params![
+                memory.project,
+                memory.thread,
+                memory.descendants,
+                self.digests
+            ],
+            |row| row.get(0),
+        )?;
+        ensure!(!stale, "A source is no longer available. Retry the read.");
+        Ok(self.value)
+    }
+}
+
+impl ReadPlan {
+    /// Use a blocking worker. The caller checks the run revision before
+    /// preparation and again immediately before handing off the result.
+    pub fn execute(self, cancelled: impl Fn() -> bool) -> Result<ReadResult> {
+        ensure!(!cancelled(), "Cancelled");
+        let root = &self.owner.root;
+        let mut digests = serde_json::Map::new();
+        let value = match self.request {
+            ReadRequest::Search {
+                blocks,
+                query,
+                next,
+            } => {
+                let (value, count) = search(root, &blocks, &query, next, &cancelled)?;
+                for block in blocks.into_iter().take(count) {
+                    digests.insert(block.id, Value::String(block.digest));
+                }
+                value
+            }
+            ReadRequest::One(block, op) => {
+                let value = block.read(root, op, &cancelled)?;
+                digests.insert(block.id, Value::String(block.digest));
+                value
+            }
+        };
+        ensure!(!cancelled(), "Cancelled");
+        Ok(ReadResult {
+            owner: self.owner,
+            digests: serde_json::to_string(&digests)?,
+            value,
+        })
     }
 }
 
@@ -297,6 +424,13 @@ impl Memory<'_> {
         blob: Blob<'_>,
         write: impl FnOnce(&mut Writer<'_>) -> Result<()>,
     ) -> Result<String> {
+        if let Some(id) = self.existing(key, &blob)? {
+            return Ok(id);
+        }
+        self.reserve()?.write(write)?.insert(self, key, blob)
+    }
+
+    fn existing(&self, key: &str, blob: &Blob<'_>) -> Result<Option<String>> {
         ensure!(!key.is_empty(), "A stable source key is required.");
         if let Some((id, kind, shared, items)) = self
             .db
@@ -319,20 +453,79 @@ impl Memory<'_> {
                 kind == blob.kind && shared == blob.shared && items == blob.items,
                 "This source key is already in use."
             );
-            return Ok(id);
+            return Ok(Some(id));
         }
 
+        Ok(None)
+    }
+
+    fn owner(&self) -> Owner {
+        Owner {
+            root: self.root.to_owned(),
+            project: self.project.to_owned(),
+            thread: self.thread.to_owned(),
+            run: self.run.to_owned(),
+        }
+    }
+
+    fn reserve(&self) -> Result<FileSlot> {
         let id = Uuid::new_v4().to_string();
-        let dir = directory(self.root, "evidence")?;
-        // The same connection may be inside a larger service transaction.
-        // A zero-byte ticket lets recovery distinguish an interrupted write
-        // from a committed object, without deleting any untracked source.
         let mut files = Builder::new();
         files.prefix(&id).rand_bytes(0);
         let ticket = files.tempfile_in(pending_dir(self.db, self.root)?)?;
-        let mut temp = files.tempfile_in(&dir)?;
+        let temp = files.tempfile_in(directory(self.root, "evidence")?)?;
+        Ok(FileSlot {
+            id,
+            ticket,
+            temp,
+            owner: self.owner(),
+        })
+    }
+
+    /// Reserve the name under the writer lock. The ticket stays locked
+    /// while an unrelated history deletion can run the recovery collector.
+    pub fn reserve_file(&self) -> Result<FileSlot> {
+        let slot = self.reserve()?;
+        slot.ticket.as_file().try_lock()?;
+        Ok(slot)
+    }
+}
+
+/// A detached spool copy owns no database connection. Dropping it before
+/// commit removes both files. A crash leaves the ticket for startup recovery.
+pub struct FileSlot {
+    owner: Owner,
+    id: String,
+    ticket: NamedTempFile,
+    temp: NamedTempFile,
+}
+
+pub struct PreparedFile {
+    slot: FileSlot,
+    size: u64,
+    digest: String,
+    binary: bool,
+}
+
+impl FileSlot {
+    pub fn copy(self, path: &Path) -> Result<PreparedFile> {
+        self.write(|to| {
+            io::copy(&mut snapshot_file(path)?, to)?;
+            Ok(())
+        })
+    }
+
+    pub fn binary(self, bytes: &[u8]) -> Result<PreparedFile> {
+        self.write(|to| {
+            to.binary = true;
+            to.write_all(bytes)?;
+            Ok(())
+        })
+    }
+
+    fn write(mut self, write: impl FnOnce(&mut Writer<'_>) -> Result<()>) -> Result<PreparedFile> {
         let mut writer = Writer {
-            file: temp.as_file_mut(),
+            file: self.temp.as_file_mut(),
             hash: Sha256::new(),
             size: 0,
             binary: false,
@@ -342,21 +535,74 @@ impl Memory<'_> {
         let size = writer.size;
         let binary = writer.binary;
         let digest = format!("{:x}", writer.hash.finalize());
-        temp.as_file()
+        self.temp
+            .as_file()
             .sync_all()
             .context("Could not save evidence. Check available storage.")?;
-        temp.keep()?;
+        Ok(PreparedFile {
+            slot: self,
+            size,
+            binary,
+            digest,
+        })
+    }
+}
+
+impl PreparedFile {
+    pub fn preview(&self) -> Result<String> {
+        preview(self.slot.temp.reopen()?, self.size, self.binary)
+    }
+
+    pub fn finish(
+        self,
+        memory: &Memory<'_>,
+        key: &str,
+        label: &str,
+        shared: bool,
+    ) -> Result<String> {
+        ensure!(!key.is_empty(), "A stable source key is required.");
+        ensure!(
+            self.slot.owner == memory.owner(),
+            "The source owner changed during the copy."
+        );
+        let blob = Blob {
+            kind: "file",
+            label,
+            shared,
+            items: None,
+        };
+        if let Some(id) = memory.existing(key, &blob)? {
+            ensure!(
+                memory.block(&id)?.digest == self.digest,
+                "Source content changed during recovery."
+            );
+            return Ok(id);
+        }
+        self.insert(memory, key, blob)
+    }
+
+    fn insert(self, memory: &Memory<'_>, key: &str, blob: Blob<'_>) -> Result<String> {
+        let Self {
+            slot,
+            size,
+            binary,
+            digest,
+        } = self;
+        let FileSlot {
+            id, ticket, temp, ..
+        } = slot;
+        let (_, path) = temp.keep()?;
         let label: String = blob.label.chars().take(200).collect();
         // Keep the old flag readable. Existing filtered records cannot be restored.
-        let result = self.db.execute(
+        let result = memory.db.execute(
             "INSERT INTO memory_blocks
              (id,project,thread,run,event_key,kind,label,shared,items,bytes,digest,binary,redacted)
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)",
             params![
                 id,
-                self.project,
-                self.thread,
-                self.run,
+                memory.project,
+                memory.thread,
+                memory.run,
                 key,
                 blob.kind,
                 label,
@@ -368,53 +614,138 @@ impl Memory<'_> {
             ],
         );
         if let Err(err) = result {
-            if fs::remove_file(dir.join(&id)).is_err() {
+            if fs::remove_file(path).is_err() {
                 ticket.keep()?;
             }
             return Err(err.into());
         }
-        if !self.db.is_autocommit() {
+        if !memory.db.is_autocommit() {
             ticket.keep()?;
         }
         Ok(id)
     }
+}
 
+impl Memory<'_> {
     fn block(&self, id: &str) -> Result<Block> {
         self.db
             .query_row(
-                "SELECT seq,id,kind,label,run,observed,bytes,digest,shared,binary,redacted
-             FROM memory_blocks WHERE id=? AND project=? AND (thread=? OR shared=1)",
-                params![id, self.project, self.thread],
+                &format!("SELECT seq,id,kind,label,run,observed,bytes,digest,shared,binary,redacted
+             FROM memory_blocks b WHERE project=?1 AND (thread=?2 OR shared=1 OR {DESCENDANT_FILE}) AND id=?4"),
+                params![self.project, self.thread, self.descendants, id],
                 Block::from_row,
             )
             .optional()?
             .context("Unknown or unavailable source.")
     }
 
-    fn page(&self, args: &Value) -> Result<(Vec<Block>, Option<i64>)> {
-        let before = args["before"].as_i64().unwrap_or(i64::MAX);
-        let mut statement = self.db.prepare(
-            "SELECT seq,id,kind,label,run,observed,bytes,digest,shared,binary,redacted
-             FROM memory_blocks WHERE project=? AND (thread=? OR shared=1)
-               AND seq < ? ORDER BY seq DESC LIMIT ?",
-        )?;
-        let mut blocks = statement
-            .query_map(
-                params![self.project, self.thread, before, PAGE + 1],
-                Block::from_row,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let next = if blocks.len() > PAGE {
-            blocks.pop();
-            blocks.last().map(|b| b.seq)
-        } else {
-            None
+    fn plan(&self, request: ReadRequest) -> ReadPlan {
+        ReadPlan {
+            owner: self.owner(),
+            request,
+        }
+    }
+
+    /// The service verifies the command-to-source link in the event log.
+    pub fn prepare_command(&self, id: &str) -> Result<ReadPlan> {
+        let block = self.block(id)?;
+        ensure!(
+            block.run == self.run && block.kind == "file",
+            "Command not found"
+        );
+        Ok(self.plan(ReadRequest::One(block, Operation::Command)))
+    }
+
+    pub fn prepare_source(&self, id: &str, start: u64) -> Result<ReadPlan> {
+        Ok(self.plan(ReadRequest::One(
+            self.block(id)?,
+            Operation::Source(start.max(1)),
+        )))
+    }
+
+    pub fn prepare_read(&self, args: &Value) -> Result<ReadPlan> {
+        if args["op"] == "search" {
+            return self.prepare_search(args);
+        }
+        let id = args["id"]
+            .as_str()
+            .or_else(|| args["source_id"].as_str())
+            .context("Specify a source ID.")?;
+        let op = match args["op"].as_str() {
+            Some("read") => Operation::Lines(serde_json::from_value(json!({
+                "id":id, "start":args["start"], "end":args["end"]
+            }))?),
+            Some("bytes") => Operation::Bytes {
+                offset: args["offset"].as_u64().unwrap_or(0),
+                limit: args["limit"].as_u64().unwrap_or(16_384),
+            },
+            Some("image") => Operation::Image,
+            _ => bail!("Expected a read, bytes, image or search operation."),
         };
+        Ok(self.plan(ReadRequest::One(self.block(id)?, op)))
+    }
+
+    fn prepare_search(&self, args: &Value) -> Result<ReadPlan> {
+        let query = args["query"].as_str().context("Specify a literal query.")?;
+        ensure!(
+            !query.is_empty() && query.len() <= 4096 && !query.contains(['\n', '\r', '\0']),
+            "Search for a single line of up to 4096 bytes."
+        );
+        let (blocks, next) = self.page(args, true)?;
+        Ok(self.plan(ReadRequest::Search {
+            blocks,
+            query: query.into(),
+            next,
+        }))
+    }
+
+    fn page(&self, args: &Value, search: bool) -> Result<(Vec<Block>, Option<i64>)> {
+        const MAX_BYTES: u64 = 128 * 1024 * 1024;
+        let limit = if search { 480 } else { PAGE };
+        let before = args["before"].as_i64().unwrap_or(i64::MAX);
+        // Merge disjoint indexed scans. Shared transcripts of descendants
+        // must appear only once, even when multiple agents used the same project.
+        let mut statement = self.db.prepare_cached(
+            &format!("SELECT seq,id,kind,label,run,observed,bytes,digest,shared,binary,redacted
+             FROM memory_blocks WHERE project=?1 AND thread=?2 AND seq<?4 AND (binary=0 OR ?5)
+             UNION ALL
+             SELECT seq,id,kind,label,run,observed,bytes,digest,shared,binary,redacted
+             FROM memory_blocks WHERE project=?1 AND thread<>?2 AND shared=1 AND seq<?4 AND (binary=0 OR ?5)
+             UNION ALL
+             SELECT seq,id,kind,label,run,observed,bytes,digest,shared,binary,redacted
+             FROM memory_blocks b WHERE project=?1 AND thread<>?2 AND shared=0
+                AND {DESCENDANT_FILE} AND seq<?4 AND (binary=0 OR ?5)
+             ORDER BY seq DESC LIMIT ?6"),
+        )?;
+        let rows = statement.query_map(
+            params![
+                self.project,
+                self.thread,
+                self.descendants,
+                before,
+                !search,
+                limit + 1
+            ],
+            Block::from_row,
+        )?;
+        let mut blocks = Vec::new();
+        let mut next = None;
+        let mut bytes = 0u64;
+        for row in rows {
+            let block = row?;
+            bytes = bytes.saturating_add(block.bytes);
+            // A lone large file must remain searchable on its own page.
+            if blocks.len() == limit || (search && !blocks.is_empty() && bytes > MAX_BYTES) {
+                next = Some(block.seq.saturating_add(1));
+                break;
+            }
+            blocks.push(block);
+        }
         Ok((blocks, next))
     }
 
     pub(super) fn index(&self, args: &Value) -> Result<Value> {
-        let (blocks, next) = self.page(args)?;
+        let (blocks, next) = self.page(args, false)?;
         let memory = self.current()?;
         let choices = self.hideable()?;
         let index: Vec<Value> = blocks
@@ -435,18 +766,109 @@ impl Memory<'_> {
     }
 
     pub(super) fn read_excerpt(&self, excerpt: &Excerpt) -> Result<Value> {
+        self.block(&excerpt.id)?
+            .lines(self.root, excerpt, &|| false)
+    }
+
+    /// Return the saved image bytes and media type for the UI.
+    pub fn image(&self, id: &str) -> Result<Option<Value>> {
+        let block = self.block(id)?;
+        block
+            .binary
+            .then(|| block.image(self.root, &|| false))
+            .transpose()
+    }
+
+    /// The preview may omit the middle of a long output. The archive retains it.
+    pub fn preview(&self, id: &str) -> Result<String> {
+        let block = self.block(id)?;
+        preview(block.open(self.root, &|| false)?, block.bytes, block.binary)
+    }
+}
+
+fn preview(mut file: File, size: u64, binary: bool) -> Result<String> {
+    if binary {
+        return Ok(format!(
+            "Binary output ({size} bytes). Read a byte range instead."
+        ));
+    }
+    let mut bytes = Vec::new();
+    if size > 8192 {
+        (&mut file).take(4096).read_to_end(&mut bytes)?;
+        bytes.extend_from_slice(b"\n[... see archived output ...]\n");
+        file.seek(SeekFrom::End(-4096))?;
+    }
+    file.take(8192).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+struct Interruptible<'a> {
+    file: File,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl Read for Interruptible<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(io::Error::other("Cancelled"));
+        }
+        self.file.read(buffer)
+    }
+}
+
+impl Block {
+    fn read(
+        &self,
+        root: &Path,
+        operation: Operation,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value> {
+        match operation {
+            Operation::Command => {
+                ensure!(self.bytes <= 2 * 1024 * 1024, "Command too large");
+                let mut bytes = Vec::with_capacity(self.bytes as usize);
+                self.verify(root, cancelled, &mut bytes)?;
+                Ok(json!({"text":String::from_utf8(bytes)?}))
+            }
+            Operation::Source(_) if self.binary => self.image(root, cancelled),
+            Operation::Image => {
+                ensure!(self.binary, "This source is text. Use read instead.");
+                self.image(root, cancelled)
+            }
+            Operation::Source(start) => {
+                let excerpt = Excerpt {
+                    id: self.id.clone(),
+                    start: Some(start),
+                    end: None,
+                };
+                let mut result = self.lines(root, &excerpt, cancelled)?;
+                result["offset"] = json!(start);
+                result["source_id"] = json!(self.id);
+                Ok(result)
+            }
+            Operation::Lines(excerpt) => self.lines(root, &excerpt, cancelled),
+            Operation::Bytes { offset, limit } => self.bytes(root, offset, limit, cancelled),
+        }
+    }
+
+    fn lines(&self, root: &Path, excerpt: &Excerpt, cancelled: &dyn Fn() -> bool) -> Result<Value> {
         let start = excerpt.start.unwrap_or(1);
-        let end = excerpt.end.unwrap_or(start.saturating_add(39));
+        let end = excerpt
+            .end
+            .unwrap_or(start.saturating_add(39))
+            .min(start.saturating_add(499));
         ensure!(
-            start > 0 && end >= start && end - start < 500,
-            "Choose 1 to 500 lines, starting at line 1 or later."
+            start > 0 && end >= start,
+            "Choose a range starting at line 1 or later."
         );
-        let block = self.block(&excerpt.id)?;
         ensure!(
-            !block.binary,
+            !self.binary,
             "This source is binary. Use bytes to select a range."
         );
-        let mut reader = BufReader::new(block.open(self.root)?);
+        let mut reader = BufReader::new(Interruptible {
+            file: self.open(root, cancelled)?,
+            cancelled,
+        });
         for _ in 1..start {
             ensure!(
                 reader.skip_until(b'\n')? > 0,
@@ -467,12 +889,8 @@ impl Memory<'_> {
             last = number;
         }
         ensure!(
-            last >= start || (block.bytes == 0 && start == 1),
+            last >= start || (self.bytes == 0 && start == 1),
             "The requested line does not exist."
-        );
-        ensure!(
-            excerpt.end.is_none() || last == end,
-            "The last requested line does not exist."
         );
         let text = String::from_utf8(bytes)
             .context("Invalid UTF-8. Use bytes for an exact byte range.")?;
@@ -481,24 +899,16 @@ impl Memory<'_> {
         } else {
             Some(last + 1)
         };
-        Ok(json!({"source":block.info(),"start":start,"end":last,"text":text,"next":next}))
+        Ok(json!({"source":self.info(),"start":start,"end":last,"text":text,"next":next}))
     }
 
-    /// For the authenticated UI only. Return an inert byte snapshot, never a
-    /// filesystem path or a URL for an external image loader.
-    pub fn image(&self, id: &str) -> Result<Option<Value>> {
-        let block = self.block(id)?;
-        if !block.binary {
-            return Ok(None);
-        }
-        const MAX: u64 = 12 * 1024 * 1024;
-        ensure!(block.bytes <= MAX, "Image exceeds the 12 MiB limit.");
-        let mut bytes = Vec::new();
-        block
-            .open(self.root)?
-            .take(MAX + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 == block.bytes, "Image snapshot changed.");
+    fn image(&self, root: &Path, cancelled: &dyn Fn() -> bool) -> Result<Value> {
+        ensure!(
+            self.bytes <= 12 * 1024 * 1024,
+            "Image exceeds the 12 MiB limit."
+        );
+        let mut bytes = Vec::with_capacity(self.bytes as usize);
+        self.verify(root, cancelled, &mut bytes)?;
         let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             "image/png"
         } else if bytes.starts_with(b"\xff\xd8\xff") {
@@ -510,175 +920,140 @@ impl Memory<'_> {
         } else {
             bail!("This binary source is not a supported image.");
         };
-        Ok(Some(
-            json!({"source_id":id,"image_base64":STANDARD.encode(bytes),"mime_type":mime}),
-        ))
+        Ok(json!({"source_id":self.id,"image_base64":STANDARD.encode(bytes),"mime_type":mime}))
     }
 
-    /// The preview may omit the middle of a long output. The archive retains it.
-    pub fn preview(&self, id: &str) -> Result<String> {
-        let block = self.block(id)?;
-        if block.binary {
-            return Ok(format!(
-                "Binary output ({} bytes). Read a byte range instead.",
-                block.bytes
-            ));
-        }
-        let mut file = block.open(self.root)?;
-        let mut bytes = Vec::new();
-        if block.bytes > 8192 {
-            (&mut file).take(4096).read_to_end(&mut bytes)?;
-            bytes.extend_from_slice(b"\n[... see archived output ...]\n");
-            file.seek(SeekFrom::End(-4096))?;
-        }
-        file.take(8192).read_to_end(&mut bytes)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
-
-    pub(super) fn read_bytes(&self, args: &Value) -> Result<Value> {
-        let id = args["id"].as_str().context("Specify a source ID.")?;
-        let block = self.block(id)?;
-        let offset = args["offset"].as_u64().unwrap_or(0);
-        let limit = args["limit"].as_u64().unwrap_or(16_384);
+    fn bytes(
+        &self,
+        root: &Path,
+        offset: u64,
+        limit: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value> {
         ensure!(
-            (1..=32_768).contains(&limit) && offset <= block.bytes,
+            (1..=32_768).contains(&limit) && offset <= self.bytes,
             "Invalid byte range."
         );
-        let mut file = block.open(self.root)?;
+        let mut file = self.open(root, cancelled)?;
         file.seek(SeekFrom::Start(offset))?;
         let mut bytes = Vec::new();
         file.take(limit).read_to_end(&mut bytes)?;
         let end = offset + bytes.len() as u64;
         Ok(
-            json!({"source":block.info(),"offset":offset,"next":(end<block.bytes).then_some(end),
+            json!({"source":self.info(),"offset":offset,"next":(end<self.bytes).then_some(end),
                   "base64":STANDARD.encode(&bytes)}),
-        )
-    }
-
-    pub(super) fn search(&self, args: &Value) -> Result<Value> {
-        let query = args["query"].as_str().context("Specify a literal query.")?;
-        ensure!(
-            !query.is_empty() && query.len() <= 4096 && !query.contains(['\n', '\r', '\0']),
-            "Search for a single line of up to 4096 bytes."
-        );
-        let mut before = args["before"].as_i64();
-        let mut unavailable = Vec::new();
-        let mut hits = Vec::new();
-        let mut scanned = 0;
-        let mut bytes = 0u64;
-        let mut next = loop {
-            let (blocks, more) = self.page(&json!({"before":before}))?;
-            let mut files = Vec::new();
-            before = more;
-            for block in &blocks {
-                if block.binary {
-                    continue;
-                }
-                if scanned > 0 && bytes.saturating_add(block.bytes) > 128 * 1024 * 1024 {
-                    before = Some(block.seq.saturating_add(1));
-                    break;
-                }
-                scanned += 1;
-                bytes = bytes.saturating_add(block.bytes);
-                if block.open(self.root).is_ok() {
-                    files.push(&block.id);
-                } else {
-                    unavailable.push(block.id.clone());
-                }
-            }
-            if !files.is_empty() {
-                // Pass the pattern on stdin. Explicit, validated filenames prevent
-                // ripgrep from walking unrelated projects or reading its config.
-                let mut child = Command::new(ripgrep()?)
-                    .current_dir(directory(self.root, "evidence")?)
-                    .args([
-                        "--no-config",
-                        "--fixed-strings",
-                        "--text",
-                        "--encoding",
-                        "none",
-                        "--line-number",
-                        "--no-heading",
-                        "--color=never",
-                        "--with-filename",
-                        "--threads=1",
-                        "--max-count=8",
-                        "--max-columns=320",
-                        "--max-columns-preview",
-                        "-f",
-                        "-",
-                        "--",
-                    ])
-                    .args(&files)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .context("Could not launch ripgrep.")?;
-                let written = child.stdin.take().unwrap().write_all(query.as_bytes());
-                let output = child.wait_with_output()?;
-                written?;
-                ensure!(
-                    matches!(output.status.code(), Some(0 | 1)),
-                    "Archive search did not finish."
-                );
-                for line in String::from_utf8_lossy(&output.stdout).lines() {
-                    let mut parts = line.splitn(3, ':');
-                    let id = parts.next().unwrap_or_default();
-                    let number = parts
-                        .next()
-                        .context("Missing search line number.")?
-                        .parse::<u64>()?;
-                    let text = parts.next().context("Missing search preview.")?;
-                    let source = blocks
-                        .iter()
-                        .find(|b| b.id == id)
-                        .context("Unexpected search source.")?;
-                    hits.push((
-                        source.seq,
-                        json!({"id":id,"line":number,"preview":text,"observed":source.observed}),
-                    ));
-                }
-            }
-            if before.is_none()
-                || hits.len() >= 32
-                || scanned >= 480
-                || bytes >= 128 * 1024 * 1024
-                || before != more
-                || unavailable.len() >= 48
-            {
-                break before;
-            }
-        };
-        hits.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
-        if hits.len() > 32 {
-            // Continue at a block boundary to avoid losing matches in a file.
-            let last = hits[31].0;
-            hits.retain(|(seq, _)| *seq >= last);
-            next = Some(last);
-        }
-        let matches: Vec<_> = hits.into_iter().map(|(_, v)| v).collect();
-        Ok(
-            json!({"matches":matches,"next":next,"unavailable":unavailable,"per_file_limit":8,"searched_blocks":scanned}),
         )
     }
 }
 
+fn search(
+    root: &Path,
+    blocks: &[Block],
+    query: &str,
+    mut next: Option<i64>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Value, usize)> {
+    let mut unavailable = Vec::new();
+    let mut hits = Vec::new();
+    let mut scanned = 0;
+    for page in blocks.chunks(PAGE) {
+        let mut files = Vec::new();
+        for block in page {
+            ensure!(!cancelled(), "Cancelled");
+            scanned += 1;
+            if block.verify(root, cancelled, io::sink()).is_ok() {
+                files.push(&block.id);
+            } else {
+                unavailable.push(block.id.clone());
+            }
+        }
+        if !files.is_empty() {
+            let mut command = Command::new(ripgrep()?);
+            command
+                .current_dir(directory(root, "evidence")?)
+                .args([
+                    "--no-config",
+                    "--fixed-strings",
+                    "--text",
+                    "--encoding",
+                    "none",
+                    "--line-number",
+                    "--no-heading",
+                    "--color=never",
+                    "--with-filename",
+                    "--threads=1",
+                    "--max-count=8",
+                    "--max-columns=320",
+                    "--max-columns-preview",
+                    "-f",
+                    "-",
+                    "--",
+                ])
+                .args(&files);
+            let output = crate::search::capture(&mut command, query, cancelled)?;
+            for line in String::from_utf8_lossy(&output).lines() {
+                let mut parts = line.splitn(3, ':');
+                let id = parts.next().unwrap_or_default();
+                let number = parts
+                    .next()
+                    .context("Missing search line number.")?
+                    .parse::<u64>()?;
+                let text = parts.next().context("Missing search preview.")?;
+                let source = page
+                    .iter()
+                    .find(|b| b.id == id)
+                    .context("Unexpected search source.")?;
+                hits.push((
+                    source.seq,
+                    json!({"id":id,"line":number,"preview":text,"observed":source.observed}),
+                ));
+            }
+        }
+        if hits.len() >= 32 || unavailable.len() >= PAGE {
+            if scanned < blocks.len() {
+                next = Some(blocks[scanned - 1].seq);
+            }
+            break;
+        }
+    }
+    hits.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+    if hits.len() > 32 {
+        // Continue at a block boundary to avoid losing matches in a file.
+        let last = hits[31].0;
+        hits.retain(|(seq, _)| *seq >= last);
+        next = Some(last);
+    }
+    let matches: Vec<_> = hits.into_iter().map(|(_, v)| v).collect();
+    Ok((
+        json!({"matches":matches,"next":next,"unavailable":unavailable,"per_file_limit":8,"searched_blocks":scanned}),
+        scanned,
+    ))
+}
+
 fn ripgrep() -> Result<PathBuf> {
     let executable = std::env::current_exe()?;
-    let bundled = executable.with_file_name("rg");
-    if executable
+    let mut directories = Vec::new();
+    if let Some(bundle) = executable
         .parent()
-        .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
-        && bundled.is_file()
+        .filter(|dir| dir.ends_with("Contents/MacOS"))
     {
-        return Ok(bundled);
+        directories.push(bundle.to_owned());
     }
-    let homebrew = PathBuf::from("/opt/homebrew/bin/rg");
-    if homebrew.is_file() {
-        return Ok(homebrew);
+    if let Some(path) = std::env::var_os("PATH") {
+        directories.extend(std::env::split_paths(&path));
     }
-    bail!("Archive search needs the bundled ripgrep executable.")
+    directories.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
+    for directory in directories {
+        let candidate = directory.join("rg");
+        if candidate
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        {
+            // Search runs inside the evidence directory, even for relative PATH entries.
+            return Ok(std::path::absolute(candidate)?);
+        }
+    }
+    bail!("Archive search needs ripgrep. Install rg or add it to PATH.")
 }
 
 /// Settle interrupted writes and committed revocations. Run outside a transaction
@@ -694,11 +1069,31 @@ pub fn collect(db: &Connection, root: &Path) -> Result<()> {
         let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !entry.file_type()?.is_file()
-            || entry.metadata()?.len() != 0
-            || !Uuid::parse_str(&id).is_ok_and(|uuid| uuid.to_string() == id)
-        {
+        if !Uuid::parse_str(&id).is_ok_and(|uuid| uuid.to_string() == id) {
             continue;
+        }
+        let ticket = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(entry.path())
+        {
+            Ok(file) => file,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ELOOP) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = ticket.metadata()?;
+        if !metadata.is_file() || metadata.len() != 0 {
+            continue;
+        }
+        match ticket.try_lock() {
+            Ok(()) => (),
+            Err(fs::TryLockError::WouldBlock) => continue,
+            Err(error) => return Err(error.into()),
         }
         if !exists.query_row([&id], |row| row.get::<_, bool>(0))? {
             unlink(root, &id)?;

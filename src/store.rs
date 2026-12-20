@@ -46,6 +46,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     }
     helix_memory::init(&tx)?;
     helix_calendar::init(&tx)?;
+    uploads::init(&tx)?;
     scratch::init(&tx)?;
     titles::init(&tx)?;
     let archived = recover(&tx, root)?;
@@ -209,7 +210,7 @@ pub fn notify(db: &Connection, run: &str, source: &str, kind: &str, payload: &Va
         params![run, source, kind, payload.to_string()],
     )? == 1
     {
-        db.execute("UPDATE runs SET status='ready' WHERE id=? AND status='waiting' AND (wait_for IS NULL OR wait_for='any' OR wait_for=? OR wait_for=? OR ? IN ('answer','steer','approval','followup'))", params![run, source, kind, kind])?;
+        db.execute("UPDATE runs SET status='ready' WHERE id=? AND status='waiting' AND (wait_for IS NULL OR wait_for='any' OR wait_for=? OR wait_for=? OR ? IN ('answer','steer','approval','followup','wake'))", params![run, source, kind, kind])?;
     }
     Ok(())
 }
@@ -223,7 +224,7 @@ pub fn pending_signal(db: &Connection, run: &str) -> Result<Option<String>> {
         db,
         "SELECT i.kind
          FROM inbox i JOIN runs r ON i.run=r.id WHERE i.run=? AND consumed=0
-        AND (r.wait_for IS NULL OR r.wait_for='any' OR r.wait_for=i.source OR r.wait_for=i.kind OR i.kind IN ('answer','steer','approval','followup'))
+        AND (r.wait_for IS NULL OR r.wait_for='any' OR r.wait_for=i.source OR r.wait_for=i.kind OR i.kind IN ('answer','steer','approval','followup','wake'))
         ORDER BY i.seq LIMIT 1",
         [run],
     )
@@ -280,6 +281,29 @@ impl Run {
         );
         Ok(())
     }
+    /// Follow-ups in the same conversation can reference an earlier agent's
+    /// files. Inside a delegated branch, expose only that branch's descendants.
+    pub fn context<'a>(
+        &'a self,
+        db: &'a Connection,
+        root: &'a Path,
+    ) -> Result<helix_memory::Memory<'a>> {
+        let mut statement = db.prepare_cached(
+            "WITH RECURSIVE descendants(id) AS (
+                SELECT id FROM runs WHERE thread=?1 AND parent IS NOT NULL AND (?2 OR parent=?3)
+                UNION
+                SELECT r.id FROM runs r JOIN descendants d ON r.parent=d.id WHERE NOT ?2 AND r.thread=?1
+             ) SELECT id FROM descendants"
+        )?;
+        let descendants = statement
+            .query_map(
+                params![self.thread, self.parent.is_none(), self.id],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(self.history(db, root).with_descendants(descendants))
+    }
+
     pub fn history<'a>(&'a self, db: &'a Connection, root: &'a Path) -> helix_memory::Memory<'a> {
         // A child's working context is private even when the UI presents it in the parent conversation.
         helix_memory::Memory::new(
@@ -301,7 +325,20 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
     if changed == 0 {
         return Ok(());
     }
+    // A failed owner is already terminal when cancel_tree visits its descendants.
+    // Close its jobs and mark unresolved effects in the same transaction.
+    if matches!(state, "failed" | "cancelled") {
+        db.execute(
+            "UPDATE jobs SET status='cancelled' WHERE run=? AND status IN ('running','queued')",
+            [run],
+        )?;
+        db.execute(
+            "UPDATE effects SET status='unknown' WHERE run=? AND status='executing'",
+            [run],
+        )?;
+    }
     followups::close(db, run, "undelivered")?;
+    db.execute("DELETE FROM pending_uploads WHERE run=?", [run])?;
     db.execute(
         "UPDATE questions SET status='obsolete' WHERE run=? AND status='open'",
         [run],
@@ -352,7 +389,16 @@ pub fn ask(db: &Connection, r: &Run, items: &Value) -> Result<String> {
     for q in questions {
         ensure!(ids.insert(required(q, "id")?), "Duplicate question id");
         required(q, "title")?;
-        if let Some(options) = q.get("options") {
+        if let Some(choice) = q.get("recommended").filter(|v| !v.is_null()) {
+            ensure!(
+                choice.is_string()
+                    && q["options"]
+                        .as_array()
+                        .is_some_and(|options| options.contains(choice)),
+                "Use an exact option for recommended, or omit it"
+            );
+        }
+        if let Some(options) = q.get("options").filter(|v| !v.is_null()) {
             ensure!(
                 options
                     .as_array()

@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 mod activity;
 #[path = "../macos/Artifacts/validate.rs"]
 mod artifact;
+mod availability;
 mod broker;
 mod calendar;
 mod chats;
@@ -35,10 +36,12 @@ mod power;
 mod research;
 mod runtime;
 mod scratch;
+mod sources;
 mod store;
 mod titles;
 mod tools;
 mod updates;
+mod uploads;
 mod waits;
 
 use store::*;
@@ -91,6 +94,8 @@ struct Service {
     models: Semaphore,
     processes: Semaphore,
     cpu: Semaphore,
+    background_processes: Semaphore,
+    background_cpu: Semaphore,
     power_lock: tokio::sync::Mutex<()>,
     fixture: bool,
 }
@@ -149,6 +154,8 @@ impl Service {
             models: Semaphore::new(5),
             processes: Semaphore::new(8),
             cpu: Semaphore::new(3),
+            background_processes: Semaphore::new(32),
+            background_cpu: Semaphore::new(3),
             power_lock: tokio::sync::Mutex::default(),
             fixture,
         });
@@ -211,7 +218,7 @@ impl Service {
 
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
-    // Service children must not inherit a controlling terminal or world-readable defaults.
+    // Keep service data private. User commands set their own creation mask on launch.
     unsafe {
         libc::umask(0o077);
         libc::setsid();

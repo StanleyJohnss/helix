@@ -251,14 +251,7 @@ async fn run(app: &App, owner: &str) -> Result<()> {
         generate(app, &job, attempts.clone()),
     )
     .await;
-    if let Some(provider) = &app.provider {
-        let mut profiles = app.profiles.lock();
-        if profiles["provider"]["account"] == job.account
-            && commands::validate_accounts(&profiles, &json!({"account":job.account})).is_ok()
-        {
-            profiles["provider"] = provider.status();
-        }
-    }
+    availability::refresh_after_request(app);
     let usage = if app.fixture {
         json!({"requests":1,"incomplete":0,"input_tokens":12,"output_tokens":3,"cached_tokens":0,
             "missing_input_tokens":0,"missing_output_tokens":0,"missing_cached_tokens":0})

@@ -14,7 +14,12 @@ pub fn profiles() -> Value {
         "gmail":{"configured":true,"connected":true,"account":"test@example.invalid","access":"modify"}})
 }
 
-pub fn mail(_app: &Service, account: &str, id: &str, request: &Value) -> Result<Value> {
+pub fn mail(
+    account: &str,
+    id: &str,
+    request: &Value,
+    begin_write: impl Fn() -> Result<()>,
+) -> Result<Value> {
     ensure!(
         account == "test@example.invalid",
         "Test mailbox unavailable"
@@ -23,8 +28,22 @@ pub fn mail(_app: &Service, account: &str, id: &str, request: &Value) -> Result<
         "search" => Ok(
             json!({"messages":[{"id":"message-1","subject":"Morning count","snippet":"17 new items"}]}),
         ),
-        "send" => bail!("Fixture lost the reply after accepting {id}"),
-        "modify" | "draft_create" | "trash" => Ok(json!({"id":id, "ok":true})),
+        "send" => {
+            ensure!(
+                request["to"]
+                    .as_array()
+                    .is_some_and(|recipients| !recipients.is_empty()),
+                "Missing recipient."
+            );
+            begin_write()?;
+            Err(helix_gmail::unknown_write(anyhow::anyhow!(
+                "Fixture lost the reply after accepting {id}"
+            )))
+        }
+        "modify" | "draft_create" | "trash" => {
+            begin_write()?;
+            Ok(json!({"id":id, "ok":true}))
+        }
         "reconcile" => Ok(json!({"state":"sent","retry_allowed":false})),
         _ => bail!("Unsupported fixture action"),
     }

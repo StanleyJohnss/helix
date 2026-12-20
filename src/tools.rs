@@ -1,4 +1,5 @@
 use crate::*;
+use helix_gmail::WriteOutcome;
 use std::fs;
 use std::time::Instant;
 
@@ -12,11 +13,11 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("help", "Pass {name} for one tool's fields and constraints."),
         tool(
             "ask",
-            "Nonblocking. {questions:[{id,title,options?:[string]}]}. Put the recommended option first. Wait for the user's answer when a decision is necessary. A receipt or a skipped item (null) conveys no choice or permission.",
+            "Nonblocking. {questions:[{id,title,options?:[string],recommended?:string}]}. Mark a recommendation only when useful. A receipt or a skipped item (null) conveys no choice or permission.",
         ),
         tool(
             "memory",
-            "Read sources or revise context. {op:index|search|read|edit|undo|restore|compact|history|stats}. See help.",
+            "Read sources or revise context. {op:index|search|read|bytes|image|edit|undo|restore|compact|history|stats}. Use id to read files from your agents, including screenshots. See help.",
         ),
         tool(
             "artifact",
@@ -32,8 +33,8 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
     ];
     list.extend([
-        tool("agent", "Delegate parallel work to Astra in the same working directory, with the same tools. {task,budget?:integer}. Coordinate edits to shared files."),
-        tool("workspace", "Run commands with the owner's normal environment, files and network. {op:bash|code|patch|image|wait_file,command?,script?,patch?,path?,background?:bool,timeout_secs?:integer}. For downloads and long jobs use background:true, then wait for job:ID."),
+        tool("agent", "Delegate parallel work to Astra in the same working directory, with the same tools. {task,files?:[path],budget?:integer}. Coordinate edits to shared files."),
+        tool("workspace", "Run commands with the owner's normal environment, files and network. {op:bash|code|patch|image|wait_file,command?,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}. For downloads and long jobs use background:true, then wait for job:ID."),
         tool("research", "Search the web. Write a query for the task. {query,focus?:overview|primary|latest|cross_check}."),
         tool("extensions", "Configured MCP servers (stdio or HTTP) and skills. Start with {op:catalog}."),
         tool("screen", "Work in the Helix browser, the selected Chrome tab or a Mac app. See help for controls."),
@@ -96,6 +97,23 @@ pub async fn execute(
     match name {
         "help" => Ok(match required(&a, "name")? {
             "workspace" => helix_worker::help(),
+            "jobs" => json!({
+                "list":"Pass {} to see recent jobs, their status and results, subagents, open questions and this task's remaining budget.",
+                "input":"Send {job,stdin} to an interactive job. Include a newline when needed. Use {job,eof:true} to close stdin.",
+                "signal":"Use {job,signal} with INT, TERM or KILL to interrupt or stop one of your running jobs.",
+                "wait":"Pass {for:'job:ID'} or {for:'child:ID'} to wait for completion without polling."
+            }),
+            "ask" => json!({
+                "questions":"Send 1 to 12 items with unique id and a clear title in the user's language. Free text is always available.",
+                "options":"Optionally provide up to 16 strings. Set recommended to one exact option only if you recommend it. Nothing is selected automatically.",
+                "example":{"questions":[{"id":"scope","title":"Which period should I cover?","options":["Last week","Last month"],"recommended":"Last week"}]},
+                "reply":"The receipt identifies the pending question. Continue independent work or use wait with {for:'answer'}. A null reply means the user skipped that item."
+            }),
+            "research" => json!({
+                "query":"Write a specific web search query using the task and conversation. Only this query is sent to the search request.",
+                "focus":"Use overview (default), primary for first-party sources, latest for recent changes or cross_check to compare conflicting evidence.",
+                "result":"Inspect output for sources, citations and the answer. Check cited_search before treating the result as verified. Cite supporting links next to the claims."
+            }),
             "wait" => json!({
                 "local_time":chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
                 "persistent_deadline":r.deadline,
@@ -116,7 +134,7 @@ pub async fn execute(
             "screen" => serde_json::from_str(include_str!("../macos/Browser/help.json"))?,
             "extensions" => helix_extensions::help(),
             "agent" => {
-                json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","budget":"Optional positive number of model decisions. Defaults to the parent budget.","results":"Use wait with child:ID. Commands and changes affect the same project immediately."})
+                json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions. Defaults to the parent budget.","results":"Use wait with child:ID. Commands and changes affect the same project immediately."})
             }
             _ => json!(definitions(r)),
         }),
@@ -124,12 +142,15 @@ pub async fn execute(
         "ask" => {
             app.transaction(|db| Ok(json!({"accepted":true,"question":ask(db,r,&a["questions"])?})))
         }
+        "memory" if matches!(s(&a["op"]), "read" | "bytes" | "image" | "search") => {
+            sources::tool(app, r, &a, cancel).await
+        }
         "memory" => app.transaction(|db| {
             r.check(db)?;
             if a["op"] == "stats" {
                 return inference::context_state(db, r, &app.root);
             }
-            r.history(db, &app.root).command(a)
+            r.context(db, &app.root)?.command(a)
         }),
         "artifact" => app.transaction(|db| {
             r.check(db)?;
@@ -170,26 +191,35 @@ pub async fn execute(
             }
         }
         "extensions" => {
-            let _permit = tokio::select! {
-                _ = cancel.cancelled() => bail!("Cancelled"),
-                permit = app.processes.acquire() => permit?,
-            };
             r.check_effect(&app.db.lock())?;
             let spool = app.root.join("spool");
             fs::create_dir_all(&spool)?;
             let path = spool.join(id);
-            let result =
-                helix_extensions::execute_with_stderr(&app.root, &r.cwd, a, cancel.clone(), &path)
-                    .await;
+            let result = helix_extensions::execute_with_slots(
+                &app.root,
+                &r.cwd,
+                a,
+                cancel.clone(),
+                &path,
+                &app.processes,
+            )
+            .await;
             if !path.exists() {
                 return result;
             }
             let mut data = result
                 .unwrap_or_else(|e| json!({"error":clip(&e.to_string(),2048),"operation_id":id}));
             if path.metadata()?.len() > 0 {
+                let slot = r.history(&app.db.lock(), &app.root).reserve_file()?;
+                let stderr = path.clone();
+                let copy = tokio::task::spawn_blocking(move || slot.copy(&stderr)).await??;
                 let source = app.transaction(|db| {
-                    r.history(db, &app.root)
-                        .archive_file(id, &path, "MCP stderr", false)
+                    copy.finish(
+                        &Run::get(db, &r.id)?.history(db, &app.root),
+                        id,
+                        "MCP stderr",
+                        false,
+                    )
                 })?;
                 data["source_id"] = json!(source);
             }
@@ -206,7 +236,7 @@ pub async fn execute(
 fn spawn_child(app: &App, parent: &Run, id: &str, args: &Value) -> Result<Value> {
     let task = required(args, "task")?;
     ensure!(task.len() <= 65536, "Subtask is too large");
-    let budget = match args.get("budget") {
+    let budget = match args.get("budget").filter(|v| !v.is_null()) {
         Some(value) => value
             .as_i64()
             .filter(|n| *n > 0)
@@ -339,14 +369,26 @@ async fn work(
     cancel: &CancellationToken,
     background: bool,
 ) -> Result<Value> {
-    let _permit = tokio::select! {
-        _ = cancel.cancelled() => bail!("Cancelled"),
-        permit = app.processes.acquire() => permit?,
+    // A foreground command may be the only way to complete a long-running
+    // watcher or shell. Never queue it behind those same background jobs.
+    let (processes, cpu) = if background {
+        (&app.background_processes, &app.background_cpu)
+    } else {
+        (&app.processes, &app.cpu)
     };
     let _cpu = if args["op"] == "code" {
-        Some(app.cpu.acquire().await?)
+        Some(tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Cancelled"),
+            permit = cpu.acquire() => permit?,
+        })
     } else {
         None
+    };
+    let _permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => bail!("Cancelled"),
+        permit = processes.acquire() => permit?,
     };
     let notes = app.transaction(|db| {
         if background {
@@ -360,8 +402,8 @@ async fn work(
         } else {
             r.check(db)?;
         }
-        if args["op"] == "bash" || args["op"] == "code" {
-            Ok(Some(r.history(db, &app.root).checkout()?))
+        if !background && matches!(args["op"].as_str(), Some("bash" | "code")) {
+            Ok(Some(r.context(db, &app.root)?.checkout()?))
         } else {
             Ok(None)
         }
@@ -371,7 +413,7 @@ async fn work(
     } else {
         app.worker.clone()
     };
-    let worker = if matches!(args["op"].as_str(), Some("bash" | "code")) {
+    let worker = if helix_worker::needs_scratch(&args) {
         scratch::worker(app, &r.id, &worker)?
     } else {
         worker
@@ -382,21 +424,21 @@ async fn work(
     let result = worker
         .execute(id, &r.cwd, &path, args.clone(), cancel.clone())
         .await;
+    drop(_permit);
+    drop(_cpu);
+    let mut data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
+    let image = args["op"] == "image" && data["ok"] == true;
+    let output = if path.is_file() {
+        Some(sources::spool(app, r, &path, image, &mut data).await?)
+    } else {
+        None
+    };
     let saved = app.transaction(|db| {
         let state = Run::get(db, &r.id)?;
-        let history = r.history(db, &app.root);
-        let mut data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
-        if path.is_file() {
-            if args["op"] == "image" && data["ok"] == true {
-                let bytes = fs::read(&path)?;
-                data["source_id"] = json!(history.archive_bytes(id, &bytes, "Image", true)?);
-                data["image_base64"] = json!(STANDARD.encode(bytes));
-            } else {
-                let shared = !r.scheduled;
-                let source = history.archive_file(id, &path, s(&args["op"]), shared)?;
-                data["source_id"] = json!(source);
-                data["preview"] = json!(history.preview(&source)?);
-            }
+        let history = state.context(db, &app.root)?;
+        if let Some(file) = output {
+            let label = if image { "Image" } else { s(&args["op"]) };
+            data["source_id"] = json!(file.finish(&history, id, label, !image && !r.scheduled)?);
         }
         if let Some(notes) = notes
             && !cancel.is_cancelled()
@@ -419,7 +461,13 @@ async fn work(
     saved
 }
 
-fn intent(db: &Connection, r: &Run, id: &str, account: &str, request: &Value) -> Result<()> {
+pub(super) fn intent(
+    db: &Connection,
+    r: &Run,
+    id: &str,
+    account: &str,
+    request: &Value,
+) -> Result<()> {
     r.check_effect(db)?;
     db.execute(
         "INSERT INTO effects(id,run,revision,account,request,status) VALUES(?,?,?,?,?,'executing')",
@@ -428,65 +476,90 @@ fn intent(db: &Connection, r: &Run, id: &str, account: &str, request: &Value) ->
     Ok(())
 }
 
-fn confirmed(app: &App, r: &Run, id: &str, result: Result<Value>) -> Result<Value> {
-    app.transaction(|db| {
-        let uncertain = result.is_err()
-            || result.as_ref().is_ok_and(|v| {
-                v["outcome_unknown"] == true
-                    || v["outcome_unknown"]
-                        .as_array()
-                        .is_some_and(|items| !items.is_empty())
-            });
+fn confirmed(
+    app: &App,
+    r: &Run,
+    id: &str,
+    outcome: WriteOutcome,
+    result: Result<Value>,
+) -> Result<Value> {
+    let status = match outcome {
+        WriteOutcome::NotStarted => return result,
+        WriteOutcome::Confirmed => "confirmed",
+        WriteOutcome::Rejected => "rejected",
+        WriteOutcome::Partial => "partial",
+        WriteOutcome::Unknown => "unknown",
+    };
+    let uncertain = app.transaction(|db| {
         let confirmation = result.as_ref().ok().map(|v| {
             json!({"id":v["id"],"thread_id":v["thread_id"],"ok":v["ok"],"partial":v["partial"]})
                 .to_string()
         });
-        db.execute(
-            "UPDATE effects SET status=?,confirmation=? WHERE id=?",
-            params![
-                if uncertain { "unknown" } else { "confirmed" },
-                confirmation,
-                id
-            ],
+        let changed = db.execute(
+            "UPDATE effects SET status=?,confirmation=? WHERE id=? AND run=? AND revision=?
+             AND status IN ('executing','unknown')",
+            params![status, confirmation, id, r.id, r.revision],
         )?;
-        if uncertain {
-            event_once(
-                db,
-                &r.id,
-                "error",
-                "Outcome unknown. Check the external result before retrying.",
-                json!({"operation_id":id}),
-                Some(&format!("unknown:{id}")),
-            )?;
+        // An interrupted input may still have been queued locally. Without
+        // dispatch there is no external action to investigate.
+        if changed == 0 || outcome != WriteOutcome::Unknown {
+            return Ok(false);
         }
-        Ok(())
+        event_once(
+            db,
+            &r.id,
+            "error",
+            "Outcome unknown. Check the external result before retrying.",
+            json!({"operation_id":id}),
+            Some(&format!("unknown:{id}")),
+        )?;
+        Ok(true)
     })?;
-    result.map_err(|e| {
-        anyhow::anyhow!("Outcome unknown for {id}. Verify the result before retrying. {e}")
-    })
+    if uncertain {
+        return result
+            .with_context(|| {
+                format!("Outcome unknown for {id}. Verify the result before retrying.")
+            })
+            .map_err(|e| anyhow::anyhow!("{e:#}"));
+    }
+    result
 }
 
-// Recovery may expose the same unfinished delivery to a new request.
-// Never disclose another chat's private operation ID or recipients.
+fn delivery_key(account: &str, mut args: Value) -> String {
+    args["account"] = json!(account);
+    helix_gmail::delivery_key(&args)
+}
+
+// Block duplicate deliveries across recovery, including display-name changes.
+// A label, draft or message can change again in another mail client. Its old
+// outcome stays in history without locking future edits to that mailbox.
 fn blocked_mail(db: &Connection, r: &Run, account: &str, args: &Value) -> Result<Option<Value>> {
-    // Confirmed reversible changes can recur. A label may have been removed
-    // between two requests to apply it, including by another mail client.
-    let delivery = matches!(
-        s(&args["action"]),
-        "send" | "reply" | "forward" | "draft_send"
-    );
-    let prior = rows(
-        db,
-        "SELECT json_array(id,status,run) FROM effects
-        WHERE account=?1 AND request=?2 AND ((?4 AND run=?3) OR status IN ('executing','unknown'))
-        ORDER BY rowid DESC LIMIT 1",
-        params![account, args.to_string(), r.id, delivery],
+    let action = s(&args["action"]);
+    let delivery = matches!(action, "send" | "reply" | "forward" | "draft_send");
+    let key = delivery.then(|| delivery_key(account, args.clone()));
+    let mut statement = db.prepare_cached(
+        "SELECT id,status,run,request FROM effects WHERE account=?1 COLLATE NOCASE
+           AND (status='executing' OR (?2 AND (status='unknown' OR (run=?3 AND status='confirmed'))))
+           AND json_extract(request,'$.action')=?4 ORDER BY rowid DESC"
     )?;
-    Ok(prior.first().map(|row| {
-        let same_owner = row[2] == r.id;
-        json!({"operation_id":same_owner.then_some(&row[0]),"state":row[1],"retry_allowed":false,
-             "note":"An earlier action already has a recorded intent. Verify the original outcome before repeating it."})
-    }))
+    let mut rows = statement.query(params![account, delivery, r.id, action])?;
+    while let Some(row) = rows.next()? {
+        let previous: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        let same = match &key {
+            Some(key) => delivery_key(account, previous) == *key,
+            None => previous == *args,
+        };
+        if same {
+            let same_owner = row.get::<_, String>(2)? == r.id;
+            let operation = same_owner.then(|| row.get::<_, String>(0)).transpose()?;
+            let state: String = row.get(1)?;
+            return Ok(Some(
+                json!({"operation_id":operation,"state":state,"retry_allowed":false,
+                "note":"An earlier action already has a recorded intent. Verify the original outcome before repeating it."}),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 async fn mail(app: &App, r: &Run, id: &str, a: Value, cancel: &CancellationToken) -> Result<Value> {
@@ -502,7 +575,9 @@ async fn mail(app: &App, r: &Run, id: &str, a: Value, cancel: &CancellationToken
             [&r.thread],
         )?;
         ensure!(
-            bound.as_deref().is_none_or(|expected| expected == current),
+            bound
+                .as_deref()
+                .is_none_or(|expected| expected.eq_ignore_ascii_case(current)),
             "Reconnect the Gmail account for this chat or start a new chat."
         );
         db.execute(
@@ -512,37 +587,45 @@ async fn mail(app: &App, r: &Run, id: &str, a: Value, cancel: &CancellationToken
         Ok(current.to_owned())
     })?;
     let account = account.as_str();
-    let mutation = helix_gmail::is_mutation(&a);
-    if mutation {
-        let prior = app.transaction(|db| {
-            if let Some(previous) = blocked_mail(db, r, account, &a)? {
-                return Ok(Some(previous));
-            }
-            intent(db, r, id, account, &a)?;
-            Ok(None)
-        })?;
-        if let Some(previous) = prior {
-            return Ok(previous);
-        }
-    }
     let request = a;
+    let mutation = helix_gmail::is_mutation(&request);
+    if mutation && let Some(previous) = blocked_mail(&app.db.lock(), r, account, &request)? {
+        return Ok(previous);
+    }
+    let begin_write = || {
+        app.transaction(|db| {
+            ensure!(!cancel.is_cancelled(), "Gmail operation cancelled.");
+            // Validate again after the connector's preflight reads and writer lock.
+            let profiles = app.profiles.lock();
+            ensure!(
+                profiles["gmail"]["connected"] == true
+                    && s(&profiles["gmail"]["account"]).eq_ignore_ascii_case(account),
+                "The connected Gmail account changed."
+            );
+            ensure!(
+                blocked_mail(db, r, account, &request)?.is_none(),
+                "A matching Gmail operation was already submitted. Verify its result before retrying."
+            );
+            intent(db, r, id, account, &request)
+        })
+    };
     let result = if let Some(g) = &app.gmail {
-        g.execute(account, id, request.clone(), cancel.clone())
+        g.execute_with_intent(account, id, request.clone(), cancel.clone(), begin_write)
             .await
     } else {
         #[cfg(any(feature = "fixture", test))]
         {
-            fixture::mail(app, account, id, &request)
+            fixture::mail(account, id, &request, begin_write)
         }
         #[cfg(not(any(feature = "fixture", test)))]
         bail!("Gmail unavailable")
     };
     if mutation {
-        return confirmed(app, r, id, result);
+        return confirmed(app, r, id, helix_gmail::write_outcome(&result), result);
     }
     if request["action"] == "reconcile" && result.as_ref().is_ok_and(|v| v["state"] == "sent") {
         app.transaction(|db| {
-            db.execute("UPDATE effects SET status='confirmed',confirmation=? WHERE account=? AND id=? AND status='unknown'", params![json!({"reconciled":true}).to_string(), account, required(&request, "operation_id")?])?;
+            db.execute("UPDATE effects SET status='confirmed',confirmation=? WHERE account=? COLLATE NOCASE AND id=? AND status='unknown' AND json_extract(request,'$.action') IN ('send','reply','forward','draft_send')", params![json!({"reconciled":true}).to_string(), account, required(&request, "operation_id")?])?;
             Ok(())
         })?;
     }
@@ -589,28 +672,22 @@ async fn screen(
         action,
         "type" | "click" | "upload" | "close" | "open" | "key" | "scroll"
     );
-    app.transaction(|db| {
-        if mutating {
-            intent(db, r, id, surface, &a)
-        } else {
-            r.check_effect(db)
-        }
-    })?;
-    let result = app.broker.execute(r, a, cancel, app).await;
+    let result = app
+        .broker
+        .execute(r, a, mutating.then_some(id), cancel, app)
+        .await;
     let mut data = if mutating {
-        confirmed(app, r, id, result)?
+        let outcome = match &result {
+            Ok(data) if data["outcome_unknown"] == true => WriteOutcome::Unknown,
+            Ok(data) if data["ok"] == true => WriteOutcome::Confirmed,
+            Ok(data) if data["ok"] == false => WriteOutcome::Rejected,
+            _ => WriteOutcome::Unknown,
+        };
+        confirmed(app, r, id, outcome, result)?
     } else {
         result?
     };
-    if let Some(encoded) = data["image_base64"].as_str() {
-        let bytes = STANDARD.decode(encoded)?;
-        ensure!(bytes.len() <= 12 * 1024 * 1024, "Image too large");
-        let source = app.transaction(|db| {
-            r.history(db, &app.root)
-                .archive_bytes(id, &bytes, "Screen capture", true)
-        })?;
-        data["source_id"] = json!(source);
-    }
+    sources::screen(app, r, id, &mut data).await?;
     Ok(data)
 }
 
@@ -626,6 +703,7 @@ fn schedule(app: &App, r: &Run, id: &str, args: Value) -> Result<Value> {
             "account":r.account,"gmail":r.gmail
         });
         commands::validate_accounts(&app.profiles.lock(), &request)?;
+        calendar::check_mode(app, db, "create", &request)?;
         intent(db, r, id, &r.account, &request)?;
         let task = helix_calendar::command(db, "create", request, now())?;
         db.execute("UPDATE effects SET status='confirmed',confirmation=? WHERE id=?", params![json!({"schedule":task["id"]}).to_string(), id])?;

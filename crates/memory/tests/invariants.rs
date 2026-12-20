@@ -14,6 +14,59 @@ fn setup() -> Result<(TempDir, Connection)> {
 }
 
 #[test]
+fn excerpt_stops_at_eof_without_inventing_a_final_line() -> Result<()> {
+    let (dir, db) = setup()?;
+    let m = Memory::new(&db, dir.path(), "p", "t", "run");
+    let id = m.archive_bytes("source", b"a\r\nlast", "log", false)?;
+    let excerpt = m.command(json!({"op":"read","id":id,"start":2,"end":1000}))?;
+    assert_eq!(excerpt["text"], "last");
+    assert_eq!(excerpt["end"], 2);
+    assert!(excerpt["next"].is_null());
+    assert!(m.command(json!({"op":"read","id":id,"start":3})).is_err());
+    Ok(())
+}
+
+#[test]
+fn detached_command_checks_cancellation_during_the_read() -> Result<()> {
+    let (dir, db) = setup()?;
+    let memory = Memory::new(&db, dir.path(), "project", "thread", "run");
+    let command = "line π\n".repeat(256 * 1024);
+    let source = memory.archive_bytes("command", command.as_bytes(), "command", false)?;
+    let plan = memory.prepare_command(&source)?;
+    let read = std::thread::spawn(move || plan.execute(|| false))
+        .join()
+        .unwrap()?;
+    assert!(read.finish(&memory)?["text"] == command);
+
+    let polls = std::cell::Cell::new(0);
+    let interrupted = memory.prepare_command(&source)?.execute(|| {
+        polls.set(polls.get() + 1);
+        polls.get() >= 4
+    });
+    assert_eq!(interrupted.err().unwrap().to_string(), "Cancelled");
+    Ok(())
+}
+
+#[test]
+fn null_optional_fields_preserve_the_current_selection() -> Result<()> {
+    let (dir, db) = setup()?;
+    let m = Memory::new(&db, dir.path(), "p", "t", "run");
+    let id = m.user("goal", "Check the result.")?;
+    m.command(json!({"op":"edit","note":"Hypothesis","evidence":[{"id":id}]}))?;
+    m.command(
+        json!({"op":"edit","base":null,"hide":null,"show":null,"note":null,"evidence":null}),
+    )?;
+    m.command(json!({"op":"compact","keep":null}))?;
+    let state = m.command(json!({"op":"index"}))?;
+    assert_eq!(state["note"], "Hypothesis");
+    assert_eq!(state["evidence"][0]["id"], id);
+    let log = m.command(json!({"op":"history","revision":null}))?;
+    assert_eq!(log["revisions"].as_array().unwrap().len(), 3);
+    assert!(m.command(json!({"op":"restore","revision":null})).is_err());
+    Ok(())
+}
+
+#[test]
 fn replay_preserves_actual_roles_and_whole_pairs_across_restart() -> Result<()> {
     let (dir, db) = setup()?;
     let m = Memory::new(&db, dir.path(), "alpha", "a", "run");
@@ -99,9 +152,13 @@ fn only_explicitly_shared_files_are_discoverable_in_the_project() -> Result<()> 
     delete_thread(&db, dir.path(), "a", "thread")?;
     db.execute_batch("ROLLBACK")?;
     assert!(peer.command(json!({"op":"read","id":shared})).is_ok());
+    let pending = peer
+        .prepare_read(&json!({"op":"search","query":"Second line"}))?
+        .execute(|| false)?;
     db.execute_batch("BEGIN")?;
     delete_thread(&db, dir.path(), "a", "thread")?;
     db.execute_batch("COMMIT")?;
+    assert!(pending.finish(&peer).is_err());
     assert!(peer.command(json!({"op":"read","id":shared})).is_err());
     let replay = json!(peer.input()?).to_string();
     assert!(replay.contains("unavailable") && !replay.contains("Second line"));
@@ -109,6 +166,73 @@ fn only_explicitly_shared_files_are_discoverable_in_the_project() -> Result<()> 
     assert_eq!(fs::read_dir(dir.path().join("evidence"))?.count(), 0);
     delete_project(&db, dir.path(), "a")?;
     assert_eq!(peer.input()?, Vec::<Value>::new());
+    Ok(())
+}
+
+#[test]
+fn a_parent_can_reopen_descendant_files_without_replaying_child_context() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (dir, db) = setup()?;
+    let history = |thread, run| Memory::new(&db, dir.path(), "chat:standalone", thread, run);
+    let child = history("agent", "agent");
+    let nested = history("nested", "nested");
+    let private = child.user("goal", "Internal instructions")?;
+    child.command(json!({"op":"edit","note":"Child note"}))?;
+    let log = child.archive_bytes("stderr", b"Parser issue\n", "MCP stderr", false)?;
+    let gif = "R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+    let picture = nested.archive_bytes("screen", &STANDARD.decode(gif)?, "Screen capture", true)?;
+    let parent =
+        history("standalone", "lead").with_descendants(vec!["agent".into(), "nested".into()]);
+    assert_eq!(
+        parent.command(json!({"op":"read","id":log}))?["text"],
+        "Parser issue\n"
+    );
+    let image = parent.command(json!({"op":"image","source_id":picture}))?;
+    assert_eq!(image["mime_type"], "image/gif");
+    assert_eq!(image["image_base64"], gif);
+    assert_eq!(
+        parent
+            .prepare_source(&picture, 1)?
+            .execute(|| false)?
+            .finish(&parent)?,
+        image
+    );
+    assert_eq!(
+        parent.command(json!({"op":"bytes","id":picture}))?["base64"],
+        gif
+    );
+    assert_eq!(
+        parent.command(json!({"op":"search","query":"Parser"}))?["matches"][0]["id"],
+        log
+    );
+    assert_eq!(
+        parent.command(json!({"op":"index"}))?["blocks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(parent.stats()?["blocks"], 2);
+    assert!(parent.command(json!({"op":"read","id":private})).is_err());
+    assert!(parent.input()?.is_empty());
+    parent.command(json!({"op":"edit","evidence":[{"id":log}]}))?;
+    assert!(
+        parent.input()?[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Parser issue")
+    );
+
+    let peer = history("sibling", "sibling");
+    assert!(
+        peer.command(json!({"op":"bytes","id":log,"descendants":["agent"]}))
+            .is_err()
+    );
+    let other = Memory::new(&db, dir.path(), "other", "standalone", "lead")
+        .with_descendants(vec!["agent".into()]);
+    assert!(other.command(json!({"op":"read","id":log})).is_err());
+    let pending = parent.prepare_source(&picture, 1)?.execute(|| false)?;
+    assert!(pending.finish(&history("standalone", "lead")).is_err());
     Ok(())
 }
 
@@ -207,8 +331,16 @@ fn code_in_messages_and_notes_survives_replay_verbatim() -> Result<()> {
 fn rollback_does_not_leave_an_unowned_attachment_after_recovery() -> Result<()> {
     let (dir, db) = setup()?;
     let memory = Memory::new(&db, dir.path(), "project", "chat", "run");
+    let spool = dir.path().join("spool");
+    fs::write(&spool, b"snapshot\n")?;
+    let slot = memory.reserve_file()?;
+    // Another conversation can be deleted while a transcript is copying.
+    collect(&db, dir.path())?;
+    let staged = slot.copy(&spool)?;
+    collect(&db, dir.path())?;
+    assert_eq!(staged.preview()?, "snapshot\n");
     db.execute_batch("BEGIN")?;
-    let id = memory.archive_bytes("attach", b"snapshot\n", "demo.txt", false)?;
+    let id = staged.finish(&memory, "attach", "demo.txt", false)?;
     assert_eq!(memory.preview(&id)?, "snapshot\n");
     db.execute_batch("ROLLBACK")?;
     collect(&db, dir.path())?;

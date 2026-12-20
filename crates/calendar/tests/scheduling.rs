@@ -1,6 +1,6 @@
 use anyhow::Result;
 use helix_calendar::{
-    Wake, command, current, delete_project, init, next_due, reconcile, wake_plan,
+    Wake, command, current, delete_project, init, next_due, reconcile, run_now, wake_plan,
 };
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -29,6 +29,145 @@ fn daily() -> Value {
 fn insert(db: &Connection, id: &str) -> Result<Option<String>> {
     db.execute("INSERT INTO queue VALUES(?1)", [id])?;
     Ok(Some(id.into()))
+}
+
+#[test]
+fn a_manual_run_preserves_the_timer_and_never_overlaps_scheduled_work() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let now = due - 300;
+    let task = command(&db, "create", daily(), now)?;
+    let wake = wake_plan(&db, now)?;
+    assert!(command(&db, "delete", task.clone(), now).is_err());
+    let run = run_now(&db, &task, now, |db, job| {
+        assert_eq!(job["manual"], true);
+        insert(db, "extra")
+    })?;
+    assert!(current(&db, &run, now)?);
+    assert_eq!(next_due(&db)?, Some(due));
+    assert_eq!(wake_plan(&db, now)?, wake);
+    assert!(run_now(&db, &task, now + 1, |_, _| unreachable!()).is_err());
+    assert!(!current(&db, &run, due)?);
+    reconcile(&db, due, |_, _| Ok("running".into()), |_, _| unreachable!())?;
+    let launched = reconcile(
+        &db,
+        due + 7,
+        |_, _| Ok("completed".into()),
+        |db, job| {
+            assert_eq!(job["manual"], false);
+            assert_eq!(job["latest_due"], due);
+            assert_eq!(job["late_by"], 7);
+            insert(db, "regular")
+        },
+    )?;
+    assert_eq!(launched, ["regular"]);
+    assert_eq!(next_due(&db)?, Some(due + DAY));
+    let history = command(&db, "history", task, due + 7)?;
+    assert_eq!(history[0]["manual"], false);
+    assert_eq!(history[1]["manual"], true);
+    Ok(())
+}
+
+#[test]
+fn a_click_at_the_deadline_consumes_the_same_period_as_the_timer() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let task = command(&db, "create", daily(), due)?;
+    let now = due + DAY;
+    // A failed request must leave both missed deadlines intact.
+    assert!(
+        run_now(&db, &task, now, |db, _| {
+            insert(db, "once")?;
+            Ok(None)
+        })
+        .is_err()
+    );
+    assert_eq!(next_due(&db)?, Some(due));
+    run_now(&db, &task, now, |db, job| {
+        assert_eq!(job["manual"], false);
+        assert_eq!(job["count"], 2);
+        insert(db, "once")
+    })?;
+    reconcile(
+        &db,
+        now,
+        |_, _| Ok("completed".into()),
+        |_, _| unreachable!(),
+    )?;
+    assert!(run_now(&db, &task, now, |_, _| unreachable!()).is_err());
+    assert_eq!(next_due(&db)?, Some(now + DAY));
+    Ok(())
+}
+
+#[test]
+fn running_a_paused_or_finished_task_keeps_its_status_and_deletion_waits_for_idle() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let mut once = daily();
+    once["repeat"] = json!("once");
+    let task = command(&db, "create", once, due - 300)?;
+    let paused = command(&db, "pause", task.clone(), due - 300)?;
+    assert!(run_now(&db, &task, due - 200, |_, _| unreachable!()).is_err());
+    run_now(&db, &paused, due - 200, |db, _| insert(db, "paused"))?;
+    assert!(current(&db, "paused", due - 199)?);
+    reconcile(
+        &db,
+        due - 195,
+        |_, _| Ok("completed".into()),
+        |_, _| unreachable!(),
+    )?;
+    assert_eq!(
+        command(&db, "get", paused.clone(), due - 195)?["status"],
+        "paused"
+    );
+    let resumed = command(&db, "resume", paused, due - 100)?;
+    assert_eq!(resumed["next_due"], due);
+    reconcile(&db, due, |_, _| unreachable!(), |db, _| insert(db, "once"))?;
+    reconcile(
+        &db,
+        due + 2,
+        |_, _| Ok("completed".into()),
+        |_, _| unreachable!(),
+    )?;
+    let finished = command(&db, "get", resumed, due + 3)?;
+    assert_eq!(finished["status"], "finished");
+    run_now(&db, &finished, due + 3, |db, _| insert(db, "again"))?;
+    assert!(current(&db, "again", due + 4)?);
+    assert!(command(&db, "delete", finished.clone(), due + 4).is_err());
+    reconcile(
+        &db,
+        due + 5,
+        |_, _| Ok("completed".into()),
+        |_, _| unreachable!(),
+    )?;
+    let after = command(&db, "get", finished, due + 5)?;
+    assert_eq!(after["status"], "finished");
+    assert!(after["next_due"].is_null());
+    assert!(command(&db, "delete", task, due + 5).is_err());
+    command(&db, "delete", after, due + 5)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM calendar_history", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn upgrading_history_keeps_scheduled_runs_and_does_not_requeue_them() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let task = command(&db, "create", daily(), due)?;
+    reconcile(&db, due, |_, _| unreachable!(), |db, _| insert(db, "old"))?;
+    db.execute("ALTER TABLE calendar_history DROP COLUMN manual", [])?;
+    init(&db)?;
+    init(&db)?;
+    assert!(current(&db, "old", due)?);
+    let last = command(&db, "get", task, due)?;
+    assert_eq!(last["last"]["manual"], false);
+    assert_eq!(last["last"]["run_id"], "old");
+    assert_eq!(last["next_due"], due + DAY);
+    Ok(())
 }
 
 #[test]

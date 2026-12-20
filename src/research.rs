@@ -116,14 +116,9 @@ pub async fn search(app: &App, r: &Run, cancel: &CancellationToken, args: &Value
                 json!({"query":query,"cited_search":verified,"output":output})
             }
             Err(e) => {
-                event(
-                    db,
-                    &r.id,
-                    "error",
-                    &format!("Web search unavailable. {e}"),
-                    json!({}),
-                )?;
-                json!({"error":"No verified web search results available."})
+                let message = format!("Web search unavailable. {e}");
+                event(db, &r.id, "error", &message, json!({}))?;
+                json!({"error":message})
             }
         })
     })

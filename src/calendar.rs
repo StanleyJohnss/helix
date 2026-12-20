@@ -5,6 +5,42 @@ use helix_calendar as calendar;
 // creating an entry in Projects or changing the calendar's stored schema.
 pub const TASK_FOLDER: &str = "task-folder";
 
+// A catalog entry alone is not proof that this profile can finish a
+// Persistent turn. Preserve existing schedules when editing other fields.
+pub fn check_mode(app: &App, db: &Connection, op: &str, args: &Value) -> Result<()> {
+    if args["mode"] != "persistent"
+        || (op == "update"
+            && calendar::command(db, "get", args.clone(), now())?["mode"] == "persistent")
+    {
+        return Ok(());
+    }
+    let profiles = app.profiles.lock();
+    let provider = &profiles["provider"];
+    ensure!(
+        provider["account"] == args["account"]
+            && provider["capabilities"]["persistent"] == "Verified"
+            && provider["persistent_available"] != false,
+        "Complete a Persistent chat with this ChatGPT profile before scheduling one."
+    );
+    Ok(())
+}
+
+pub fn run_now(app: &App, db: &Connection, args: &Value) -> Result<Value> {
+    let id = required(args, "id")?;
+    let run = calendar::run_now(db, args, now(), |db, task| {
+        enqueue(app, db, task).map_err(|error| {
+            let message = error.downcast_ref::<calendar::Blocked>().map_or(
+                "Could not start this task. Check the folder and ChatGPT profile.",
+                |blocked| blocked.0,
+            );
+            anyhow::anyhow!(message)
+        })
+    })?;
+    let thread = find(db, "SELECT thread FROM runs WHERE id=?", [&run])?
+        .context("Could not find the chat for this run.")?;
+    Ok(json!({"id":id,"run":run,"thread":thread}))
+}
+
 pub fn retire(db: &Connection, cancel: &mut Vec<String>) -> Result<()> {
     retire_at(db, cancel, now())
 }
@@ -33,20 +69,9 @@ fn retire_at(db: &Connection, cancel: &mut Vec<String>, at: i64) -> Result<()> {
     Ok(())
 }
 
-fn tick(app: &App) -> Result<()> {
-    let at = now();
-    // Avoid probing routing or DNS when only local timers need attention.
-    let due: bool = app.db.lock().query_row(
-        "SELECT EXISTS(SELECT 1 FROM calendar_tasks
-         WHERE status='active' AND (next_due<=? OR pending IS NOT NULL))",
-        [at],
-        |row| row.get(0),
-    )?;
-    let available = app.fixture || (due && reachable());
-    tick_at(app, at, available)
-}
-
-fn tick_at(app: &App, at: i64, available: bool) -> Result<()> {
+// The provider request uses the Mac’s configured network route. A separate
+// reachability check can falsely reject a working VPN or proxy.
+pub(super) fn tick_at(app: &App, at: i64) -> Result<()> {
     let mut cancel = vec![];
     let launched = app.transaction(|db| {
         retire_at(db, &mut cancel, at)?;
@@ -83,7 +108,7 @@ fn tick_at(app: &App, at: i64, available: bool) -> Result<()> {
                 Ok(find(db, "SELECT status FROM runs WHERE id=?", [id])?
                     .unwrap_or_else(|| "cancelled".into()))
             },
-            |db, task| enqueue(app, db, task, available),
+            |db, task| enqueue(app, db, task),
         )
     })?;
     for id in cancel {
@@ -96,10 +121,7 @@ fn tick_at(app: &App, at: i64, available: bool) -> Result<()> {
     Ok(())
 }
 
-fn enqueue(app: &App, db: &Connection, task: &Value, available: bool) -> Result<Option<String>> {
-    if !available {
-        bail!(calendar::Blocked("Waiting for a network connection."));
-    }
+fn enqueue(app: &App, db: &Connection, task: &Value) -> Result<Option<String>> {
     {
         let profiles = app.profiles.lock();
         if let Err(err) = commands::validate_accounts(&profiles, task) {
@@ -128,7 +150,7 @@ fn enqueue(app: &App, db: &Connection, task: &Value, available: bool) -> Result<
                 && (!path.is_dir() || path.canonicalize().ok().as_deref() != Some(path))
             {
                 return Err(err.context(calendar::Blocked(
-                    "Restore access to the original project folder. Helix will retry.",
+                    "Restore access to the original project folder.",
                 )));
             }
             return Err(err);
@@ -138,49 +160,21 @@ fn enqueue(app: &App, db: &Connection, task: &Value, available: bool) -> Result<
     let meta = json!({
         "schedule": task["id"], "revision": task["revision"], "first_due": task["first_due"],
         "latest_due": task["latest_due"], "actual": task["actual"], "late_by": task["late_by"],
-        "count": task["count"], "zone": task["zone"]
+        "count": task["count"], "zone": task["zone"], "manual": task["manual"]
     });
     Run::get(db, id)?
         .history(db, &app.root)
         .signal("schedule", &meta)?;
-    event(
-        db,
-        id,
-        "status",
-        &format!(
+    let label = if task["manual"] == true {
+        "Started manually".to_owned()
+    } else {
+        format!(
             "Scheduled run · {} occurrence(s) · {}s late",
             task["count"], task["late_by"]
-        ),
-        meta,
-    )?;
+        )
+    };
+    event(db, id, "status", &label, meta)?;
     Ok(Some(id.to_owned()))
-}
-
-// System route availability only. HTTPS, account state and quota are checked by the provider.
-#[link(name = "SystemConfiguration", kind = "framework")]
-unsafe extern "C" {
-    fn SCNetworkReachabilityCreateWithName(
-        alloc: *const libc::c_void,
-        host: *const libc::c_char,
-    ) -> *const libc::c_void;
-    fn SCNetworkReachabilityGetFlags(target: *const libc::c_void, flags: *mut u32) -> u8;
-}
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRelease(object: *const libc::c_void);
-}
-fn reachable() -> bool {
-    unsafe {
-        let target =
-            SCNetworkReachabilityCreateWithName(std::ptr::null(), c"api.openai.com".as_ptr());
-        if target.is_null() {
-            return false;
-        }
-        let mut flags = 0u32;
-        let known = SCNetworkReachabilityGetFlags(target, &mut flags) != 0;
-        CFRelease(target);
-        known && flags & 2 != 0
-    }
 }
 
 pub async fn refresh(app: &App) -> Result<Value> {
@@ -228,6 +222,7 @@ fn delay(app: &App, at: i64) -> Result<Duration> {
         .into_iter()
         .chain(timer)
         .chain(prep)
+        .chain(availability::next_reset(app))
         .min()
         .unwrap_or(i64::MAX);
     Ok(Duration::from_secs(
@@ -246,7 +241,8 @@ pub async fn run(app: App) {
         if app.shutdown.is_cancelled() {
             break;
         }
-        if let Err(e) = tick(&app) {
+        availability::refresh_if_due(&app);
+        if let Err(e) = tick_at(&app, now()) {
             app.wake.lock()["error"] = json!(e.to_string());
             app.changed();
         }
@@ -281,6 +277,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_run_records_usage_once_and_deletion_keeps_its_chat_and_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let app = Service::open(root.clone(), true).await?;
+        let mut request = schedule(&json!({"id":TASK_FOLDER}));
+        request["date"] =
+            json!((chrono::Utc::now().date_naive() + chrono::Days::new(1)).to_string());
+        request["prompt"] = json!(r#"fixture:[["Briefing ready."]]"#);
+        let task = commands::handle(&app, "schedule.create", &request, &uuid()).await?;
+        let id = required(&task, "id")?;
+        let args = json!({"id":id,"revision":task["revision"]});
+        let key = uuid();
+        let started = commands::handle(&app, "schedule.run_now", &args, &key).await?;
+        assert_eq!(
+            commands::handle(&app, "schedule.run_now", &args, &key).await?,
+            started
+        );
+        assert!(
+            commands::handle(&app, "schedule.run_now", &args, &uuid())
+                .await
+                .is_err()
+        );
+        let run = Run::get(&app.db.lock(), required(&started, "run")?)?;
+        assert!(run.scheduled);
+        assert_eq!(started["thread"], run.thread);
+        assert_eq!(run.account, "fixture");
+        assert_eq!(run.cwd, root.join("schedules").join(id).join("workspace"));
+        std::fs::write(run.cwd.join("report.txt"), "saved")?;
+
+        // Consume the command notification before dispatch, then wait for the
+        // fixture's final turn to notify the same calendar.
+        tokio::time::timeout(Duration::from_secs(10), app.schedule.notified()).await?;
+        let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+        tokio::time::timeout(Duration::from_secs(10), app.schedule.notified()).await?;
+        app.shutdown.cancel();
+        dispatch.await?;
+        drop(app);
+        let app = Service::open(root, true).await?;
+        tick_at(&app, now())?;
+        let after = commands::handle(&app, "schedule.get", &args, &uuid()).await?;
+        assert_eq!(after["next_due"], task["next_due"]);
+        assert_eq!(after["revision"], task["revision"]);
+        let history = commands::handle(&app, "schedule.history", &args, &uuid()).await?;
+        assert_eq!(history.as_array().unwrap().len(), 1);
+        assert_eq!(history[0]["manual"], true);
+        assert_eq!(history[0]["status"], "completed");
+        assert_eq!(history[0]["result"], "Briefing ready.");
+        assert_eq!(
+            history[0]["usage"],
+            json!({"input":100,"cached":40,"output":22,"missing":0})
+        );
+
+        let cancelled = commands::handle(&app, "schedule.cancel", &args, &uuid()).await?;
+        let args = json!({"id":id,"revision":cancelled["revision"]});
+        assert!(
+            commands::handle(&app, "schedule.run_now", &args, &uuid())
+                .await
+                .is_err()
+        );
+        let key = uuid();
+        let removed = commands::handle(&app, "schedule.delete", &args, &key).await?;
+        assert_eq!(removed, json!({"id":id}));
+        assert_eq!(
+            commands::handle(&app, "schedule.delete", &args, &key).await?,
+            removed
+        );
+        assert!(
+            commands::handle(&app, "schedule.get", &args, &uuid())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            chats::list(&app.db.lock(), Some(&run.thread))?[0]["task_folder"],
+            id
+        );
+        let send = json!({"thread":run.thread,"project":null,"text":"Review the report."});
+        let sent = commands::handle(&app, "send", &send, &uuid()).await?;
+        let follow = Run::get(&app.db.lock(), required(&sent, "run")?)?;
+        assert_eq!(follow.cwd, run.cwd);
+        assert_eq!(
+            std::fs::read_to_string(follow.cwd.join("report.txt"))?,
+            "saved"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn new_persistent_schedules_require_a_verified_profile_without_resetting_old_ones()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        let mut request = schedule(&json!({"id":TASK_FOLDER}));
+        request["date"] =
+            json!((chrono::Utc::now().date_naive() + chrono::Days::new(1)).to_string());
+        request["mode"] = json!("persistent");
+        let error = commands::handle(&app, "schedule.create", &request, &uuid())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Persistent"));
+        app.profiles.lock()["provider"]["capabilities"]["persistent"] = json!("Verified");
+        let mut task = commands::handle(&app, "schedule.create", &request, &uuid()).await?;
+        *app.profiles.lock() = fixture::profiles();
+        task["title"] = json!("Updated title");
+        let updated = commands::handle(&app, "schedule.update", &task, &uuid()).await?;
+        assert_eq!(updated["mode"], "persistent");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_chat_timer_survives_restart_and_resumes_once_at_the_requested_time() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
@@ -312,7 +417,7 @@ mod tests {
 
         let app = Service::open(root, true).await?;
         notify(&app.db.lock(), run, "job:other", "job", &json!({}))?;
-        tick_at(&app, due - 1, true)?;
+        tick_at(&app, due - 1)?;
         let args = json!({"thread":thread});
         let view = commands::handle(&app, "snapshot", &args, &uuid()).await?;
         let current = &view["runs"][0];
@@ -321,8 +426,8 @@ mod tests {
         assert_eq!(current["wait_for"], "timer");
         assert_eq!(current["wait_note"], "Check the report.");
         assert_eq!(current["usage"]["requests"], 1);
-        tick_at(&app, due + 7, true)?;
-        tick_at(&app, due + 8, true)?;
+        tick_at(&app, due + 7)?;
+        tick_at(&app, due + 8)?;
         let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
         tokio::time::timeout(Duration::from_secs(10), app.schedule.notified()).await?;
         app.shutdown.cancel();
@@ -377,7 +482,7 @@ mod tests {
         let due = task["next_due"].as_i64().unwrap();
         let other = commands::handle(&app, "schedule.create", &request, &uuid()).await?;
         app.transaction(|db| finish(db, &owner.id, "completed", None))?;
-        tick_at(&app, due, true)?;
+        tick_at(&app, due)?;
         let latest = |app: &App, key: &str| -> Result<Run> {
             let db = app.db.lock();
             let task = calendar::command(&db, "get", json!({"id":key}), due)?;
@@ -394,7 +499,7 @@ mod tests {
         })?;
         drop(app);
         let app = Service::open(root, true).await?;
-        tick_at(&app, due + 86_400, true)?;
+        tick_at(&app, due + 86_400)?;
         let second = latest(&app, id)?;
         assert_ne!(first.thread, second.thread);
         assert_eq!(
@@ -451,9 +556,9 @@ mod tests {
             Ok((delayed, id.to_owned()))
         })?;
         std::fs::rename(path, &moved)?;
-        tick_at(&app, due, false)?;
+        tick_at(&app, due)?;
         assert_eq!(delay(&app, due + 45)?, Duration::from_secs(10));
-        tick_at(&app, due + 60, true)?;
+        tick_at(&app, due + 60)?;
         let waiting = app.transaction(|db| {
             assert_eq!(Run::get(db, &timer)?.status, "ready");
             assert!(pending(db, &timer)?);
@@ -481,8 +586,8 @@ mod tests {
 
         std::fs::rename(&moved, path)?;
         let late = due + 2 * 86_400 + 17 * 60;
-        tick_at(&app, late, true)?;
-        tick_at(&app, late, true)?;
+        tick_at(&app, late)?;
+        tick_at(&app, late)?;
         let db = app.db.lock();
         let history = calendar::command(&db, "history", delayed, late)?;
         assert_eq!(history.as_array().unwrap().len(), 1);
@@ -510,22 +615,19 @@ mod tests {
         let mut task = schedule(&project);
         task["gmail"] = json!("test@example.invalid");
         let task = calendar::command(&app.db.lock(), "create", task, due)?;
-        tick_at(&app, due, false)?;
-        assert_eq!(delay(&app, due)?, Duration::from_secs(60));
-        let offline = calendar::command(&app.db.lock(), "get", task.clone(), due)?;
-        assert!(s(&offline["blocked"]).contains("network"));
         {
             let mut profiles = app.profiles.lock();
             profiles["provider"]["account"] = json!("other");
             profiles["provider"]["accounts"][0]["id"] = json!("other");
         }
-        tick_at(&app, due + 120, true)?;
+        tick_at(&app, due + 120)?;
+        assert_eq!(delay(&app, due + 120)?, Duration::from_secs(60));
         let blocked = calendar::command(&app.db.lock(), "get", task.clone(), due + 120)?;
         assert!(s(&blocked["blocked"]).contains("ChatGPT"));
         assert!(blocked["last"].is_null());
         *app.profiles.lock() = fixture::profiles();
         app.profiles.lock()["gmail"]["account"] = json!("other@example.invalid");
-        tick_at(&app, due + 180, true)?;
+        tick_at(&app, due + 180)?;
         let run = app.transaction(|db| {
             let id = find(db, "SELECT id FROM runs", [])?.context("Missing scheduled run")?;
             db.execute("UPDATE runs SET status='running' WHERE id=?", [&id])?;

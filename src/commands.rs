@@ -15,6 +15,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         );
         return app.updates.command(app, op).await;
     }
+    availability::refresh_if_due(app);
     if cmd == "snapshot" {
         if app.updates.draining() {
             app.updates.command(app, "poll").await?;
@@ -29,7 +30,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
     match cmd {
         "broker.next" => {
             app.broker.arrived(app)?;
-            return Ok(app.broker.next().await);
+            return Ok(app.broker.next(app).await);
         }
         "broker.reply" => return app.broker.reply(a),
         "wake.refresh" => return calendar::refresh(app).await,
@@ -41,39 +42,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
             tools::control_job(app, run, job, a).await?;
             return Ok(json!({}));
         }
-        "command.full" => {
-            let db = app.db.lock();
-            let run = Run::get(&db, required(a, "run")?)?;
-            let id = required(a, "source_id")?;
-            ensure!(find(&db, "SELECT source_id FROM (SELECT json_extract(data,'$.command_source') source_id FROM events WHERE run=? AND kind='tool') WHERE source_id=? LIMIT 1", params![run.id, id])?.is_some(), "Command not found");
-            let memory = run.history(&db, &app.root);
-            let mut bytes = Vec::new();
-            loop {
-                let page = memory
-                    .command(json!({"op":"bytes","id":id,"offset":bytes.len(),"limit":32768}))?;
-                bytes.extend(STANDARD.decode(s(&page["base64"]))?);
-                ensure!(bytes.len() <= 2 * 1024 * 1024, "Command too large");
-                if page["next"].is_null() {
-                    break;
-                }
-            }
-            return Ok(json!({"text":String::from_utf8(bytes)?}));
-        }
-        "source" => {
-            let db = app.db.lock();
-            let run = Run::get(&db, required(a, "run")?)?;
-            let id = required(a, "source_id")?;
-            let start = a["offset"].as_u64().unwrap_or(1).max(1);
-            if let Some(image) = run.history(&db, &app.root).image(id)? {
-                return Ok(image);
-            }
-            let mut result = run
-                .history(&db, &app.root)
-                .command(json!({"op":"read","id":id,"start":start}))?;
-            result["offset"] = json!(start);
-            result["source_id"] = json!(id);
-            return Ok(result);
-        }
+        "command.full" | "source" => return sources::viewer(app, a, cmd == "command.full").await,
         "run.thread" => {
             return one(
                 &app.db.lock(),
@@ -93,7 +62,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
             let receipt: Value = serde_json::from_str(&v)?;
-            if cmd.starts_with("schedule.") {
+            if cmd.starts_with("schedule.") && !matches!(cmd, "schedule.run_now" | "schedule.delete") {
                 return helix_calendar::command(db, "get", receipt, now());
             }
             return Ok(receipt);
@@ -101,11 +70,11 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         ensure!(find(db, "SELECT id FROM receipts WHERE id=?", [id])?.is_none(), "Command was already used for another action.");
         let result = match cmd {
             "project.create" => new_project(app, db, a)?,
-            "thread.create" => chats::create(db, &a["project"], a["title"].as_str().unwrap_or("New chat"))?,
+            "thread.create" => chats::create(db, &a["project"], a["title"].as_str().unwrap_or("New Chat"))?,
             "chat.start" => {
                 // First send and its thread are one transaction. A rejected
                 // submission leaves the original draft entirely in the UI.
-                chats::insert(db, required(a, "thread")?, &a["project"], "New chat")?;
+                chats::insert(db, required(a, "thread")?, &a["project"], "New Chat")?;
                 new_run(app, db, a, false)?
             }
             "thread.assign" => chats::assign(app, db, a)?,
@@ -113,13 +82,14 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
             "thread.rename" => chats::rename(db, a)?,
             "project.delete" | "thread.delete" => remove(app, db, a, cmd == "project.delete")?,
             "send" => new_run(app, db, a, false)?,
-            "followup.queue" => followups::queue(db, a, id)?,
+            "followup.queue" => followups::queue(app, db, a, id)?,
             "followup.retract" => followups::retract(db, a)?,
             "answer" => {
                 answer(db, a)?;
                 json!({})
             }
-            "steer" | "cancel" | "pause" | "resume" => control(db, cmd, a, id, &mut cancel)?,
+            "wake" => waits::wake(db, a, id)?,
+            "steer" | "cancel" | "pause" | "resume" => control(app, db, cmd, a, id, &mut cancel)?,
             "artifact_state" => {
                 let (id, revision) = (required(a, "artifact_id")?, a["revision"].as_i64().context("Missing revision")?);
                 let manifest = one(db, "SELECT manifest FROM artifacts WHERE id=? AND revision=?", params![id, revision])?;
@@ -135,12 +105,25 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
             }
             _ if cmd.starts_with("schedule.") => {
                 let op = &cmd[9..];
+                let mut task;
+                let a = if op == "create" && a["project"].is_null() {
+                    task = a.clone();
+                    task["project"] = json!(calendar::TASK_FOLDER);
+                    &task
+                } else {
+                    a
+                };
                 if matches!(op, "create" | "update") {
                     let project = required(a, "project")?;
                     ensure!(project == calendar::TASK_FOLDER || find(db, "SELECT id FROM projects WHERE id=?", [project])?.is_some(), "Choose a current project or a task folder");
                     validate_accounts(&app.profiles.lock(), a)?;
+                    calendar::check_mode(app, db, op, a)?;
                 }
-                let mut data = helix_calendar::command(db, op, a.clone(), now())?;
+                let mut data = if op == "run_now" {
+                    calendar::run_now(app, db, a)?
+                } else {
+                    helix_calendar::command(db, op, a.clone(), now())?
+                };
                 if op == "history" {
                     // The thread index narrows the lookup. Later user turns in
                     // that chat are separate roots and do not belong to this run.
@@ -165,7 +148,11 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         };
         if !matches!(cmd, "schedule.list" | "schedule.get" | "schedule.history" | "artifact_state") {
             // Keep idempotency receipts free of prompts, account metadata and removed data.
-            let receipt = if cmd.starts_with("schedule.") || matches!(cmd,"project.create" | "thread.create" | "thread.assign" | "thread.pin") { json!({"id":result["id"]}) } else { result.clone() };
+            let receipt = match cmd {
+                "schedule.create" | "schedule.update" | "schedule.pause" | "schedule.resume" |
+                "schedule.cancel" | "project.create" | "thread.create" | "thread.assign" | "thread.pin" => json!({"id":result["id"]}),
+                _ => result.clone(),
+            };
             db.execute("INSERT INTO receipts VALUES(?,?,?)", params![id, key, receipt.to_string()])?;
         }
         Ok(result)
@@ -173,10 +160,12 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
     for run in cancel {
         app.cancel_tasks(&run);
     }
-    if cmd.ends_with(".delete") {
+    if matches!(cmd, "thread.delete" | "project.delete") {
         helix_memory::collect(&app.db.lock(), &app.root)?;
     }
-    if cmd.starts_with("schedule.") || matches!(cmd, "project.delete" | "cancel" | "resume") {
+    if cmd.starts_with("schedule.")
+        || matches!(cmd, "project.delete" | "cancel" | "resume" | "wake")
+    {
         app.schedule.notify_one();
     }
     app.dispatch.notify_one();
@@ -236,8 +225,15 @@ async fn account(app: &App, kind: &str, op: &str, a: &Value) -> Result<Value> {
     }
     let result = if kind == "provider" {
         let p = app.provider.as_ref().context("ChatGPT is unavailable")?;
+        if op == "status" {
+            availability::refresh_after_request(app);
+            return Ok(app.profiles.lock()["provider"].clone());
+        }
         let result = p.command(op, a.clone()).await;
-        app.profiles.lock()["provider"] = p.status();
+        {
+            let mut profiles = app.profiles.lock();
+            profiles["provider"] = p.status();
+        }
         result
     } else {
         let g = app.gmail.as_ref().context("Gmail is unavailable")?;
@@ -421,69 +417,38 @@ pub fn read_local(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn user_input(r: &Run, db: &Connection, root: &Path, text: &str, files: &[Value]) -> Result<Value> {
-    if files.is_empty() {
-        return Ok(json!({"role":"user","content":text}));
+fn project_guidance(file: &Path) -> String {
+    const PREFIX: usize = 128 * 1024;
+    let read = || -> Result<Vec<u8>> {
+        let path = file.canonicalize()?;
+        helix_worker::check_install_path(&path)?;
+        let input = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        ensure!(input.metadata()?.is_file(), "Not a regular file");
+        let mut data = Vec::new();
+        input.take((PREFIX + 1) as u64).read_to_end(&mut data)?;
+        Ok(data)
+    };
+    if !file.is_file() {
+        return String::new();
     }
-    ensure!(files.len() <= 8, "Attach up to eight files");
-    let mut parts = vec![json!({"type":"input_text","text":text})];
-    let mut total = 0;
-    for (i, path) in files.iter().enumerate() {
-        let path = Path::new(path.as_str().context("Missing attachment")?);
-        ensure!(
-            path.is_absolute(),
-            "Choose an attachment with an absolute path"
-        );
-        let real = path.canonicalize()?;
-        let path = real.as_path();
-        ensure!(
-            !path.starts_with(root) || path.starts_with(&r.cwd),
-            "This attachment is private to the service"
-        );
-        let name = path
-            .file_name()
-            .and_then(|v| v.to_str())
-            .context("Unsupported filename")?;
-        let bytes = read_local(path, 12 * 1024 * 1024)?;
-        total += bytes.len();
-        ensure!(
-            total <= 16 * 1024 * 1024,
-            "Attachments must total 16 MiB or less"
-        );
-        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            "image/png"
-        } else if bytes.starts_with(b"\xff\xd8\xff") {
-            "image/jpeg"
-        } else if bytes.starts_with(b"GIF8") {
-            "image/gif"
-        } else if bytes.get(8..12) == Some(b"WEBP") {
-            "image/webp"
-        } else {
-            ""
-        };
-        if !mime.is_empty() {
-            let source =
-                r.history(db, root)
-                    .archive_bytes(&format!("file:{i}"), &bytes, name, true)?;
-            parts
-                .push(json!({"type":"input_text","text":format!("Image {name}, source {source}")}));
-            parts.push(json!({"type":"input_image","image_url":format!("data:{mime};base64,{}",STANDARD.encode(bytes))}));
-        } else {
-            let content =
-                std::str::from_utf8(&bytes).context("Attach UTF-8 text, PNG, JPEG, GIF or WebP")?;
-            let source =
-                r.history(db, root)
-                    .archive_bytes(&format!("file:{i}"), &bytes, name, false)?;
-            parts.push(json!({"type":"input_text","text":format!("Attachment {name} (source {source}):\n{content}")}));
-        }
+    let Ok(data) = read() else {
+        return "Could not read the project AGENTS.md. Check it in the workspace before making changes.".into();
+    };
+    let prefix = String::from_utf8_lossy(&data[..data.len().min(PREFIX)]);
+    let incomplete = data.len() > PREFIX || matches!(prefix, std::borrow::Cow::Owned(_));
+    let mut text = prefix[..prefix.floor_char_boundary(PREFIX)].to_string();
+    if incomplete {
+        text.push_str("\n\n[The project AGENTS.md was truncated or contains non-UTF-8 bytes. Read the original with workspace before making changes.]");
     }
-    Ok(json!({"role":"user","content":parts}))
+    text
 }
 
 pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Result<Value> {
     let thread = required(a, "thread")?;
-    let text = required(a, "text")?;
-    ensure!(text.len() <= 256 * 1024, "Message exceeds 256 KiB");
+    let text = uploads::text(a)?;
     let account = validate_accounts(&app.profiles.lock(), a)?;
     let scope = one(
         db,
@@ -522,12 +487,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     };
     ensure!(path.is_dir(), "Project folder has moved");
     helix_worker::project_root(&path, &app.root)?;
-    let file = path.join("AGENTS.md");
-    let instructions = if file.is_file() {
-        String::from_utf8(read_local(&file, 128 * 1024)?)?
-    } else {
-        String::new()
-    };
+    let instructions = project_guidance(&path.join("AGENTS.md"));
     let prior = rows(
         db,
         "SELECT json_array(account,status,gmail) FROM runs WHERE thread=? AND parent IS NULL",
@@ -565,8 +525,16 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         VALUES(?,?,?,?,?,?,?,?,'[]','ready',?,2048,?,?)",
         params![id, thread, id, path.to_str().context("Choose a UTF-8 path")?, account, gmail, mode, effort, at, instructions, scheduled],
     )?;
-    let title = if prior.is_empty() && scope[2] == "New chat" {
-        clip(text.trim().lines().next().unwrap_or(text), 85)
+    let files = uploads::capture(&app.root, &path, a)?;
+    let title = if prior.is_empty() && matches!(scope[2].as_str(), Some("New Chat" | "New chat")) {
+        clip(
+            text.trim()
+                .lines()
+                .next()
+                .or_else(|| files.first().map(uploads::Upload::name))
+                .unwrap_or("New Chat"),
+            85,
+        )
     } else {
         s(&scope[2]).to_owned()
     };
@@ -575,9 +543,8 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         params![title, at, thread],
     )?;
     let r = Run::get(db, &id)?;
-    let files = a["files"].as_array().map(Vec::as_slice).unwrap_or_default();
     if text.trim() == "/compact" && files.is_empty() {
-        let result = r.history(db, &app.root).command(json!({"op":"compact"}))?;
+        let result = r.context(db, &app.root)?.command(json!({"op":"compact"}))?;
         event(db, &id, "user", text, json!({}))?;
         event(
             db,
@@ -589,16 +556,20 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         finish(db, &id, "completed", None)?;
         return Ok(json!({"run":id,"thread":thread}));
     }
-    let item = user_input(&r, db, &app.root, text, files)?;
-    let source = r.history(db, &app.root).user_item("initial", &item)?;
+    let source = uploads::record(&r, db, &app.root, "initial", text, &files)?;
     event(
         db,
         &id,
         "user",
         text,
-        json!({"source_id":source,"files":files.iter().filter_map(|v|Path::new(s(v)).file_name().and_then(|v|v.to_str())).collect::<Vec<_>>()}),
+        json!({"source_id":source,"files":files.iter().map(uploads::Upload::name).collect::<Vec<_>>()}),
     )?;
-    if !scheduled && prior.is_empty() && scope[2] == "New chat" && a["auto_title"] == true {
+    if !scheduled
+        && !text.trim().is_empty()
+        && prior.is_empty()
+        && matches!(scope[2].as_str(), Some("New Chat" | "New chat"))
+        && a["auto_title"] == true
+    {
         titles::queue(db, &r, &title)?;
     }
     Ok(json!({"run":id,"thread":thread}))
@@ -616,20 +587,13 @@ pub fn cancel_tree(db: &Connection, run: &str, cancel: &mut Vec<String>) -> Resu
     )? {
         let id = s(&id);
         finish(db, id, "cancelled", None)?;
-        db.execute(
-            "UPDATE jobs SET status='cancelled' WHERE run=? AND status IN ('running','queued')",
-            [id],
-        )?;
-        db.execute(
-            "UPDATE effects SET status='unknown' WHERE run=? AND status='executing'",
-            [id],
-        )?;
         cancel.push(id.to_owned());
     }
     Ok(())
 }
 
 fn control(
+    app: &Service,
     db: &Connection,
     cmd: &str,
     a: &Value,
@@ -684,14 +648,21 @@ fn control(
                     && a.get("account").is_none_or(|v| v == &r.account),
                 "The task changed. Review it before interrupting."
             );
-            let text = required(a, "text")?;
-            ensure!(text.len() <= 256 * 1024, "Message too long");
+            let text = uploads::text(a)?;
+            let files = uploads::capture(&app.root, &r.cwd, a)?;
             invalidate(db, run)?;
             for child in rows(db, "SELECT json_quote(id) FROM runs WHERE parent=?", [run])? {
                 cancel_tree(db, s(&child), cancel)?;
             }
-            event(db, run, "user", text, json!({"correction":true}))?;
+            event(
+                db,
+                run,
+                "user",
+                text,
+                json!({"correction":true,"files":files.iter().map(uploads::Upload::name).collect::<Vec<_>>()}),
+            )?;
             notify(db, run, source, "steer", &json!({"text":text}))?;
+            uploads::stage(db, run, source, &files)?;
             cancel.push(run.to_owned());
             db.execute(
                 "UPDATE runs SET status='ready' WHERE id=? AND status='running'",
@@ -725,6 +696,8 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
         "SELECT json_object('id',id,'thread',thread,'parent',parent,'status',status,'revision',revision,
         'started',started,'ended',ended,'mode',mode,'effort',effort,'account',account,'gmail',gmail,'cwd',cwd,
         'wait_for',CASE WHEN status='waiting' THEN wait_for END,'wake_at',CASE WHEN status='waiting' THEN wake_at END,
+        'wait_id',CASE WHEN status='waiting' THEN (SELECT max(e.id) FROM events e WHERE e.run=runs.id
+            AND e.revision=runs.revision AND e.kind='status' AND json_extract(e.data,'$.phase')='waiting') END,
         'wait_note',CASE WHEN status='waiting' THEN (
             SELECT json_extract(e.data,'$.wait_note') FROM events e WHERE e.run=runs.id AND e.revision=runs.revision
             AND e.kind='status' AND json_extract(e.data,'$.phase')='waiting' ORDER BY e.id DESC LIMIT 1
@@ -757,6 +730,11 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     let page = history::snapshot(&db, thread, &mut after, previous, a["windowed"] == true)?;
     let subagents = activity::subagents(&db, thread)?;
     let followups = followups::list(&db, thread)?;
+    let pending_pastes = rows(
+        &db,
+        "SELECT DISTINCT json_quote(path) FROM pending_uploads WHERE path LIKE '%/draft-images/%/Pasted image.png'",
+        [],
+    )?;
     let background_commands = activity::commands(&db, thread)?;
     let questions = rows(
         &db,
@@ -781,7 +759,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     Ok(
         json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,"has_earlier":after.is_none().then_some(page.earlier),
         "projects":projects,"threads":threads,"thread":thread,"runs":runs,"events":page.events,
-        "subagents":subagents,"background_commands":background_commands,"followups":followups,
+        "subagents":subagents,"background_commands":background_commands,"followups":followups,"pending_pastes":pending_pastes,
         "questions":questions,"artifacts":page.artifacts,"schedules":schedules,"wake":app.wake.lock().clone(),
         "provider":profiles["provider"],"gmail":profiles["gmail"],"bytes":bytes,"fixture":app.fixture}),
     )

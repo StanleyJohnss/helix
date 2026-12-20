@@ -6,14 +6,23 @@
 mod archive;
 mod context;
 mod replay;
+mod search;
 
 use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
-pub use archive::{collect, delete_project, delete_thread, reassign_thread};
+pub use archive::{
+    FileSlot, PreparedFile, ReadPlan, ReadResult, collect, delete_project, delete_thread,
+    reassign_thread,
+};
 pub use context::Checkout;
 use rusqlite::Connection;
 use serde_json::{Value, json};
+
+// Scope queries bind project, thread and the current descendant run IDs in
+// positions 1–3. A child's private thread key equals its own run ID.
+const DESCENDANT_FILE: &str =
+    "(b.kind='file' AND b.thread=b.run AND b.thread IN (SELECT value FROM json_each(?3)))";
 
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("schema.sql"))?;
@@ -26,6 +35,7 @@ pub struct Memory<'a> {
     project: &'a str,
     thread: &'a str,
     run: &'a str,
+    descendants: Option<String>,
 }
 
 impl<'a> Memory<'a> {
@@ -42,7 +52,17 @@ impl<'a> Memory<'a> {
             project,
             thread,
             run,
+            descendants: None,
         }
+    }
+
+    /// Only the caller that resolved the run tree supplies these IDs.
+    /// Rebuild the list before finishing a detached read.
+    #[must_use]
+    pub fn with_descendants(mut self, runs: Vec<String>) -> Self {
+        self.descendants = (!runs.is_empty())
+            .then(|| Value::Array(runs.into_iter().map(Value::String).collect()).to_string());
+        self
     }
 
     /// Only the service may supply these messages. They never enter the editable set.
@@ -107,11 +127,9 @@ impl<'a> Memory<'a> {
     pub fn command(&self, args: Value) -> Result<Value> {
         match args["op"].as_str() {
             Some("index") => self.index(&args),
-            Some("read") => self.read_excerpt(&serde_json::from_value(json!({
-                "id":args["id"],"start":args["start"],"end":args["end"]
-            }))?),
-            Some("bytes") => self.read_bytes(&args),
-            Some("search") => self.search(&args),
+            Some("read" | "bytes" | "image" | "search") => {
+                self.prepare_read(&args)?.execute(|| false)?.finish(self)
+            }
             Some("history") => self.history(&args),
             Some("edit" | "undo" | "restore" | "compact") => self.change(&args),
             Some("stats") => self.stats(),
@@ -137,9 +155,10 @@ fn evidence(label: &str, value: &Value) -> Result<Value> {
 
 pub fn help() -> Value {
     json!({
-        "index":"{op:'index',before?:cursor} lists sources, the current note, revision and selections. Use hideable IDs to omit whole exchanges, job output or upload bodies from future input.",
+        "index":"{op:'index',before?:cursor} lists sources including subagent files, the current note, revision and selections. Use hideable IDs to omit whole exchanges, job output or upload bodies from future input.",
+        "image":"{op:'image',id} opens an archived image or screenshot for visual inspection. Use the source_id returned by a tool or a subagent as id.",
         "stats":"{op:'stats'} reports stored and active byte counts, hidden payloads and the revision.",
-        "read":"{op:'read',id,start?:1,end?:40} exact inclusive lines with original line endings.",
+        "read":"{op:'read',id,start?,end?} exact inclusive lines starting at 1. Defaults to 40 lines. A page stops at EOF or 500 lines. Pass next as start to continue.",
         "bytes":"{op:'bytes',id,offset?:0,limit?:16384} base64 byte range from an archived file.",
         "search":"{op:'search',query,before?:cursor} finds literal text in archived sources. Pass next as before to continue.",
         "edit":"{op:'edit',base?:revision,note?:text,hide?:[id],show?:[id],evidence?:[{id,start?,end?}]} replaces supplied note and ordered evidence. Use hide/show with eligible IDs. Only payloads change for uploads and completed jobs.",

@@ -4,7 +4,10 @@ use crate::*;
 const MAX_WAIT: i64 = 365 * 86_400;
 
 fn wake_time(args: &Value, at: i64) -> Result<Option<i64>> {
-    let due = match (args.get("seconds"), args.get("until")) {
+    let due = match (
+        args.get("seconds").filter(|v| !v.is_null()),
+        args.get("until").filter(|v| !v.is_null()),
+    ) {
         (None, None) => return Ok(None),
         (Some(_), Some(_)) => bail!("Set either seconds or until."),
         (Some(value), None) => {
@@ -58,9 +61,9 @@ pub fn register(db: &Connection, r: &Run, args: &Value) -> Result<Value> {
         r.deadline.is_none_or(|end| due.unwrap_or(at) < end),
         "This wait would exceed the Persistent deadline. Choose an earlier time or explain the limit to the user."
     );
-    let condition = match args.get("for") {
+    let condition = match args.get("for").filter(|v| !v.is_null()) {
         Some(_) => required(args, "for")?,
-        None if args.get("until").is_some() => "timer",
+        None if !args["until"].is_null() => "timer",
         None => "any",
     };
     if condition == "timer" {
@@ -102,32 +105,69 @@ pub fn enter(db: &Connection, run: &str, note: Option<&str>) -> Result<()> {
     event(db, run, "status", title, state)
 }
 
+/// A single run can go to sleep several times in the same revision. Bind the
+/// button to the observed wait, so a delayed click cannot end a later one.
+pub fn wake(db: &Connection, args: &Value, request: &str) -> Result<Value> {
+    let run = Run::get(db, required(args, "run")?)?;
+    let wait = args["wait_id"].as_i64().context("Missing wait ID")?;
+    ensure!(
+        run.parent.is_none()
+            && run.status == "waiting"
+            && args["revision"] == run.revision
+            && args["account"] == run.account
+            && (!run.scheduled || helix_calendar::current(db, &run.id, now())?)
+            && db.query_row(
+                "SELECT coalesce(max(id), 0) = ?3 FROM events WHERE run=?1 AND revision=?2
+                 AND kind='status' AND json_extract(data,'$.phase')='waiting'",
+                params![run.id, run.revision, wait],
+                |row| row.get::<_, bool>(0)
+            )?,
+        "This task is no longer in the same wait."
+    );
+    notify(
+        db,
+        &run.id,
+        &format!("wake:{request}"),
+        "wake",
+        &json!({"wait_id":wait,"actual":now(),"reason":"The user chose Wake. Continue now. Background work may still be in progress."}),
+    )?;
+    Ok(json!({}))
+}
+
 /// Record the wake at intake. A queued message withdrawn before intake can
 /// restore a wait and must never leave a spurious wake in the history.
-pub fn resume(db: &Connection, run: &str, signal: &str) -> Result<()> {
-    let phase = find(
+pub fn resume(db: &Connection, r: &Run, root: &Path, signal: &str) -> Result<()> {
+    let last = rows(
         db,
-        "SELECT json_extract(data,'$.phase') FROM events WHERE run=? AND kind='status'
+        "SELECT json_array(id,json(data)) FROM events WHERE run=? AND kind='status'
          AND json_extract(data,'$.phase') IN ('waiting','resume','timer') ORDER BY id DESC LIMIT 1",
-        [run],
+        [&r.id],
     )?;
-    if phase.as_deref() != Some("waiting") {
+    let Some(wait) = last.first().filter(|wait| wait[1]["phase"] == "waiting") else {
         return Ok(());
-    }
+    };
     let (reason, text) = match signal {
         "job" => ("job", "Resumed after a command finished"),
         "child" => ("child", "Resumed after an agent finished"),
+        "wake" => ("wake", "Resumed early"),
         "followup" | "steer" => ("message", "Resumed after your message"),
         "answer" => ("answer", "Resumed after your answer"),
         "approval" => ("approval", "Resumed after your decision"),
         "interface" => ("interface", "Resumed when Helix reconnected"),
         _ => return Ok(()),
     };
+    let at = now();
+    if let Some(until) = wait[1]["wake_at"].as_i64().filter(|due| *due > at) {
+        r.history(db, root).signal(&format!("early:{}", wait[0]), &json!({
+            "event":"early_resume", "reason":reason, "actual":at, "previous_deadline":until,
+            "timer":"The previous timer ended early. Keep the owner's specified time for external actions unless they changed it. If that time still matters, call wait again with the original deadline."
+        }))?;
+    }
     event(
         db,
-        run,
+        &r.id,
         "status",
         text,
-        json!({"phase":"resume","reason":reason,"actual":now()}),
+        json!({"phase":"resume","reason":reason,"actual":at}),
     )
 }

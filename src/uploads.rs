@@ -1,0 +1,215 @@
+//! Capture files when the owner sends a message. While queued they are not
+//! part of the model's history, even through memory search. Intake archives
+//! exactly those bytes. Folder selections are live references, not uploads.
+use crate::*;
+
+const FILE_LIMIT: u64 = 12 * 1024 * 1024;
+const TOTAL_LIMIT: usize = 16 * 1024 * 1024;
+const PREVIEW: usize = 16 * 1024;
+
+pub fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pending_uploads(
+           run TEXT NOT NULL, source TEXT NOT NULL, position INTEGER NOT NULL,
+           path TEXT NOT NULL, body BLOB,
+           PRIMARY KEY(run,source,position),
+           FOREIGN KEY (run,source) REFERENCES inbox(run,source) ON DELETE CASCADE
+         ) WITHOUT ROWID;",
+    )?;
+    Ok(())
+}
+
+pub struct Upload {
+    path: PathBuf,
+    body: Option<Vec<u8>>,
+}
+
+impl Upload {
+    pub fn name(&self) -> &str {
+        self.path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("/")
+    }
+}
+
+pub fn text(args: &Value) -> Result<&str> {
+    let value = args["text"].as_str().unwrap_or_default();
+    ensure!(
+        !value.trim().is_empty()
+            || args["files"]
+                .as_array()
+                .is_some_and(|files| !files.is_empty()),
+        "Enter a message or add an attachment."
+    );
+    ensure!(value.len() <= 256 * 1024, "Message exceeds 256 KiB");
+    Ok(value)
+}
+
+pub fn capture(root: &Path, cwd: &Path, args: &Value) -> Result<Vec<Upload>> {
+    let Some(files) = args.get("files").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let files = files
+        .as_array()
+        .context("Expected a list of attachments.")?;
+    ensure!(files.len() <= 8, "Attach up to eight items");
+    let mut total = 0;
+    let mut saved = Vec::with_capacity(files.len());
+    for entry in files {
+        let requested = Path::new(entry.as_str().context("Missing attachment")?);
+        ensure!(
+            requested.is_absolute(),
+            "Choose an attachment with an absolute path"
+        );
+        let path = requested
+            .canonicalize()
+            .with_context(|| format!("Could not open {}", requested.display()))?;
+        helix_worker::check_install_path(&path)?;
+        let paste = path
+            .strip_prefix(root.join("draft-images"))
+            .ok()
+            .is_some_and(|p| {
+                p.components().count() == 2
+                    && p.file_name().is_some_and(|name| name == "Pasted image.png")
+                    && p.iter()
+                        .next()
+                        .and_then(|v| v.to_str())
+                        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            });
+        ensure!(
+            !path.starts_with(root) || path.starts_with(cwd) || paste,
+            "This attachment is private to the service"
+        );
+        ensure!(path.to_str().is_some(), "Unsupported filename");
+        let body = if path.is_dir() {
+            None
+        } else {
+            let bytes = commands::read_local(&path, FILE_LIMIT)?;
+            total += bytes.len();
+            ensure!(
+                total <= TOTAL_LIMIT,
+                "Attachments must total 16 MiB or less"
+            );
+            ensure!(
+                mime(&bytes).is_some() || std::str::from_utf8(&bytes).is_ok(),
+                "Attach UTF-8 text, PNG, JPEG, GIF, WebP or a folder."
+            );
+            Some(bytes)
+        };
+        saved.push(Upload { path, body });
+    }
+    Ok(saved)
+}
+
+fn mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn preview(content: &str, id: &str) -> String {
+    if content.len() <= PREVIEW {
+        return content.to_owned();
+    }
+    let begin = content.floor_char_boundary(PREVIEW / 2);
+    let end = content.ceil_char_boundary(content.len() - PREVIEW / 2);
+    format!(
+        "[Preview of {} bytes. Full source_id={id}. Use memory read, search or bytes with this ID.]\n{}\n[… {} bytes omitted …]\n{}",
+        content.len(),
+        &content[..begin],
+        end - begin,
+        &content[end..]
+    )
+}
+
+pub fn record(
+    r: &Run,
+    db: &Connection,
+    root: &Path,
+    key: &str,
+    text: &str,
+    files: &[Upload],
+) -> Result<String> {
+    let memory = r.history(db, root);
+    if files.is_empty() {
+        return memory.user(key, text);
+    }
+    let mut parts = vec![
+        json!({"type":"input_text","text":if text.trim().is_empty() {"Attachments"} else {text}}),
+    ];
+    // Keep upload labels next to their bodies. Replay uses the source ID to
+    // compact and restore an individual body without losing user instructions.
+    for (index, item) in files.iter().enumerate() {
+        let Some(bytes) = &item.body else { continue };
+        let name = item.name();
+        let media = mime(bytes);
+        let source = memory.archive_bytes(
+            &format!("upload:{key}:{index}"),
+            bytes,
+            name,
+            media.is_some(),
+        )?;
+        if let Some(mime) = media {
+            parts
+                .push(json!({"type":"input_text","text":format!("Image {name}, source {source}")}));
+            parts.push(json!({"type":"input_image","image_url":format!("data:{mime};base64,{}",STANDARD.encode(bytes))}));
+        } else {
+            let content = preview(std::str::from_utf8(bytes)?, &source);
+            parts.push(json!({"type":"input_text","text":format!("Attachment {name} (source {source}):\n{content}")}));
+        }
+    }
+    for item in files.iter().filter(|item| item.body.is_none()) {
+        parts.push(json!({"type":"input_text","text":format!("Selected folder on this Mac: {}",item.path.display())}));
+    }
+    memory.user_item(key, &json!({"role":"user","content":parts}))
+}
+
+pub fn stage(db: &Connection, run: &str, source: &str, files: &[Upload]) -> Result<()> {
+    for (index, file) in files.iter().enumerate() {
+        db.execute(
+            "INSERT INTO pending_uploads(run,source,position,path,body) VALUES(?,?,?,?,?)",
+            params![run, source, index, file.path.to_str(), file.body],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn discard(db: &Connection, run: &str, source: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM pending_uploads WHERE run=? AND source=?",
+        [run, source],
+    )?;
+    Ok(())
+}
+
+pub fn include(
+    app: &Service,
+    db: &Connection,
+    r: &Run,
+    source: &str,
+    text: &str,
+) -> Result<String> {
+    let mut statement = db.prepare_cached(
+        "SELECT path,body FROM pending_uploads WHERE run=? AND source=? ORDER BY position",
+    )?;
+    let files = statement
+        .query_map(params![r.id, source], |row| {
+            Ok(Upload {
+                path: PathBuf::from(row.get::<_, String>(0)?),
+                body: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let id = record(r, db, &app.root, &format!("signal:{source}"), text, &files)?;
+    discard(db, &r.id, source)?;
+    Ok(id)
+}

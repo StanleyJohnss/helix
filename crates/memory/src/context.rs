@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{
-    Memory,
+    DESCENDANT_FILE, Memory,
     archive::{Excerpt, directory, private_file},
     evidence,
 };
@@ -103,12 +103,18 @@ impl Memory<'_> {
             // Keep historical pointers visible without auto-selecting a source
             // after ownership changes. Fresh edits still validate every link.
             let mut allowed = self.db.prepare(
-                "SELECT EXISTS(SELECT 1 FROM memory_blocks
-                 WHERE id=? AND project=? AND (thread=? OR (shared=1 AND ?)))",
+                &format!("SELECT EXISTS(SELECT 1 FROM memory_blocks b
+                 WHERE project=?1 AND (thread=?2 OR {DESCENDANT_FILE} OR (shared=1 AND ?5)) AND id=?4)"),
             )?;
             for item in std::mem::take(&mut state.evidence) {
                 if allowed.query_row(
-                    params![item.id, self.project, self.thread, number > boundary],
+                    params![
+                        self.project,
+                        self.thread,
+                        self.descendants,
+                        item.id,
+                        number > boundary
+                    ],
                     |r| r.get::<_, bool>(0),
                 )? {
                     state.evidence.push(item);
@@ -174,7 +180,7 @@ impl Memory<'_> {
 
     pub(super) fn change(&self, args: &Value) -> Result<Value> {
         let current = self.current()?;
-        if let Some(base) = args.get("base") {
+        if let Some(base) = optional(args, "base") {
             ensure!(
                 base.as_i64() == Some(current.number),
                 "Memory changed. Reopen the index first."
@@ -225,13 +231,13 @@ impl Memory<'_> {
                     state.hidden.extend(hide);
                     state.hidden.retain(|id| !show.contains(id));
                 }
-                if let Some(note) = args.get("note") {
+                if let Some(note) = optional(args, "note") {
                     state.note = note
                         .as_str()
                         .context("Write the note as text.")?
                         .to_string();
                 }
-                if let Some(selected) = args.get("evidence") {
+                if let Some(selected) = optional(args, "evidence") {
                     state.evidence = serde_json::from_value(selected.clone())?;
                 }
             }
@@ -302,7 +308,7 @@ impl Memory<'_> {
     }
 
     pub(super) fn history(&self, args: &Value) -> Result<Value> {
-        if let Some(revision) = args.get("revision") {
+        if let Some(revision) = optional(args, "revision") {
             let r = self.version(Some(revision.as_i64().context("Invalid revision.")?))?;
             return Ok(json!({"revision":r.number,"state":r.state,"unavailable":r.unavailable}));
         }
@@ -334,9 +340,9 @@ impl Memory<'_> {
     pub fn stats(&self) -> Result<Value> {
         let rev = self.current()?;
         let mut result = self.db.query_row(
-            "SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(redacted),0)
-             FROM memory_blocks WHERE project=? AND (thread=? OR shared=1)",
-            params![self.project, self.thread],
+            &format!("SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(redacted),0)
+             FROM memory_blocks b WHERE project=?1 AND (thread=?2 OR shared=1 OR {DESCENDANT_FILE})"),
+            params![self.project, self.thread, self.descendants],
             |r| {
                 Ok(json!({
                     "blocks":r.get::<_,u64>(0)?,"archive_bytes":r.get::<_,u64>(1)?,
@@ -470,8 +476,12 @@ impl Memory<'_> {
     }
 }
 
+fn optional<'a>(args: &'a Value, name: &str) -> Option<&'a Value> {
+    args.get(name).filter(|v| !v.is_null())
+}
+
 fn ids(args: &Value, name: &str) -> Result<BTreeSet<String>> {
-    args.get(name)
+    optional(args, name)
         .map(|v| serde_json::from_value(v.clone()))
         .transpose()
         .map(Option::unwrap_or_default)

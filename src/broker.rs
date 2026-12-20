@@ -2,9 +2,20 @@ use crate::*;
 use std::collections::{HashSet, VecDeque};
 use tokio::sync::oneshot;
 
+enum Pending {
+    Cancel(String),
+    Action {
+        id: String,
+        request: Value,
+        revision: i64,
+        operation: Option<String>,
+        token: CancellationToken,
+    },
+}
+
 #[derive(Default)]
 struct Queue {
-    messages: VecDeque<Value>,
+    messages: VecDeque<Pending>,
     owners: HashSet<String>,
     replies: HashMap<String, oneshot::Sender<Value>>,
 }
@@ -45,13 +56,53 @@ impl Broker {
         }
         Ok(())
     }
-    pub async fn next(&self) -> Value {
-        let message = self.ready.notified();
-        if let Some(v) = self.queue.lock().messages.pop_front() {
-            return v;
+    pub async fn next(&self, app: &App) -> Value {
+        let ready = self.ready.notified();
+        if self.queue.lock().messages.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), ready).await;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(2), message).await;
-        self.queue.lock().messages.pop_front().unwrap_or(json!({}))
+        // Match release()'s lock order. Waiting for the input lease or an
+        // interface never creates a durable intent. Only dispatch does.
+        let db = app.db.lock();
+        let mut q = self.queue.lock();
+        match q.messages.pop_front() {
+            None => json!({}),
+            Some(Pending::Cancel(owner)) => json!({"cancel":owner}),
+            Some(Pending::Action {
+                id,
+                request,
+                revision,
+                operation,
+                token,
+            }) => {
+                let start = || -> Result<()> {
+                    ensure!(
+                        !token.is_cancelled() && q.replies.contains_key(&id),
+                        "Input cancelled"
+                    );
+                    let run = Run::get(&db, required(&request, "owner")?)?;
+                    ensure!(run.revision == revision, "The task changed before input.");
+                    if let Some(operation) = operation {
+                        tools::intent(
+                            &db,
+                            &run,
+                            &operation,
+                            required(&request, "surface")?,
+                            &request,
+                        )
+                    } else {
+                        run.check_effect(&db)
+                    }
+                };
+                if let Err(error) = start() {
+                    if let Some(tx) = q.replies.remove(&id) {
+                        let _ = tx.send(json!({"ok":false,"error":error.to_string()}));
+                    }
+                    return json!({});
+                }
+                json!({"id":id,"request":request})
+            }
+        }
     }
     pub fn reply(&self, a: &Value) -> Result<Value> {
         let id = required(a, "id")?;
@@ -63,8 +114,10 @@ impl Broker {
     pub fn release(&self, owner: &str) {
         let mut q = self.queue.lock();
         if q.owners.remove(owner) {
-            q.messages.retain(|m| m["request"]["owner"] != owner);
-            q.messages.push_front(json!({"cancel":owner}));
+            q.messages.retain(
+                |m| !matches!(m, Pending::Action{request, ..} if request["owner"] == owner),
+            );
+            q.messages.push_front(Pending::Cancel(owner.to_owned()));
             self.ready.notify_one();
         }
     }
@@ -72,10 +125,12 @@ impl Broker {
         &self,
         r: &Run,
         mut request: Value,
+        operation: Option<&str>,
         cancel: &CancellationToken,
         app: &App,
     ) -> Result<Value> {
         let _input = tokio::select! {
+            biased;
             _ = cancel.cancelled() => bail!("Cancelled"),
             lease = self.input.lock() => lease,
         };
@@ -87,16 +142,23 @@ impl Broker {
             r.check_effect(&db)?;
             let mut queue = self.queue.lock();
             queue.owners.insert(r.id.clone());
-            queue.messages.push_back(json!({"id":id,"request":request}));
+            queue.messages.push_back(Pending::Action {
+                id: id.clone(),
+                request,
+                revision: r.revision,
+                operation: operation.map(str::to_owned),
+                token: cancel.clone(),
+            });
             queue.replies.insert(id.clone(), tx);
         }
         self.ready.notify_one();
         let result = tokio::select! {
-            _ = cancel.cancelled() => Err(anyhow::anyhow!("Input cancelled")),
+            biased;
             res = tokio::time::timeout(Duration::from_secs(120), rx) => match res {
                 Ok(Ok(reply)) => Ok(reply),
                 _ => Err(anyhow::anyhow!("No visible session confirmed this action. Check the page or app before retrying."))
-            }
+            },
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("Input cancelled")),
         };
         if result.is_err() {
             self.queue.lock().replies.remove(&id);

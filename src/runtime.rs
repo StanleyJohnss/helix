@@ -56,10 +56,12 @@ fn claim(app: &App) -> Result<()> {
                     let run = Run::get(db, &id)?;
                     if run.status == "running" {
                         finish(db, &id, "failed", Some(&message))?;
-                        let mut cancel = vec![];
+                        // Stop the failed owner's workers as well, before a
+                        // late receipt can race the cancellation transaction.
+                        let mut cancel = vec![id.clone()];
                         commands::cancel_tree(db, &id, &mut cancel)?;
-                        for child in cancel {
-                            app.cancel_tasks(&child);
+                        for owner in cancel {
+                            app.cancel_tasks(&owner);
                         }
                     }
                     Ok(())
@@ -103,7 +105,7 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
                 history.user(&key, &format!("Answer to Ask: {}", row["data"]))?;
             }
             "steer" => {
-                history.user(&key, required(&row["data"], "text")?)?;
+                uploads::include(app, db, r, s(&row["source"]), s(&row["data"]["text"]))?;
             }
             _ => {
                 history.signal(&key, &row)?;
@@ -115,7 +117,7 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
         )?;
     }
     if let Some(signal) = wake {
-        waits::resume(db, &r.id, &signal)?;
+        waits::resume(db, r, &app.root, &signal)?;
     }
     db.execute(
         "UPDATE runs SET wait_for=NULL,wake_at=NULL WHERE id=?",
@@ -258,7 +260,7 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
         // and the displayed text when transient call payloads are cleared.
         let topic = (name == "help").then(|| match s(&parsed["name"]) {
             topic @ ("workspace" | "memory" | "gmail" | "schedule" | "artifact" | "screen"
-            | "extensions" | "agent" | "wait") => topic.to_owned(),
+            | "extensions" | "agent" | "wait" | "jobs" | "ask" | "research") => topic.to_owned(),
             _ => "tools".to_owned(),
         });
         let result = tools::execute(app, r, id, name, parsed, cancel).await;
@@ -389,5 +391,103 @@ fn activity(tool: &str, args: &Value) -> &'static str {
             }
         }
         _ => "command",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_child_stops_its_jobs_and_descendants_but_wakes_the_parent() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        let start = commands::handle(
+            &app,
+            "chat.start",
+            &json!({"thread":uuid(),"text":"Check the report."}),
+            &uuid(),
+        )
+        .await?;
+        let parent = required(&start, "run")?;
+        let child = uuid();
+        let nested = uuid();
+        for (owner, id) in [(parent, &child), (child.as_str(), &nested)] {
+            let run = app.transaction(|db| {
+                db.execute("UPDATE runs SET status='running' WHERE id=?", [owner])?;
+                Run::get(db, owner)
+            })?;
+            tools::execute(
+                &app,
+                &run,
+                id,
+                "agent",
+                json!({"task":"Inspect", "budget":1}),
+                &app.shutdown,
+            )
+            .await?;
+        }
+        // Hold the worker receipts back until the failure transaction is visible.
+        // The cancellation tokens are the same ones used by live jobs.
+        let job = |owner: &str| -> Result<CancellationToken> {
+            let id = uuid();
+            let token = app.shutdown.child_token();
+            app.db.lock().execute(
+                "INSERT INTO jobs(id,run,revision,args,status,started) VALUES(?,?,1,'{}','running',?)",
+                params![id,owner,now()],
+            )?;
+            app.jobs
+                .lock()
+                .insert(format!("{owner}:{id}"), token.clone());
+            Ok(token)
+        };
+        let lead_job = job(parent)?;
+        let child_job = job(&child)?;
+        let nested_job = job(&nested)?;
+        app.transaction(|db| {
+            db.execute("UPDATE runs SET status='waiting',wait_for='child' WHERE id=?", [parent])?;
+            db.execute("UPDATE runs SET status='waiting',wait_for='job' WHERE id=?", [&nested])?;
+            db.execute("UPDATE runs SET status='ready',turns=budget WHERE id=?", [&child])?;
+            db.execute(
+                "INSERT INTO effects(id,run,revision,account,request,status) VALUES(?,?,1,'fixture','{}','executing')",
+                params![uuid(),child],
+            )?;
+            Ok(())
+        })?;
+
+        // Run the actual request-budget failure path without dispatching the woken parent.
+        claim(&app)?;
+        tokio::time::timeout(Duration::from_secs(5), app.schedule.notified()).await?;
+        let db = app.db.lock();
+        assert_eq!(Run::get(&db, parent)?.status, "ready");
+        assert_eq!(Run::get(&db, &child)?.status, "failed");
+        assert_eq!(Run::get(&db, &nested)?.status, "cancelled");
+        let signals = rows(
+            &db,
+            "SELECT payload FROM inbox WHERE run=? AND kind='child'",
+            [parent],
+        )?;
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0]["child"], child);
+        assert!(s(&signals[0]["error"]).contains("request budget"));
+        assert!(child_job.is_cancelled() && nested_job.is_cancelled() && !lead_job.is_cancelled());
+        let jobs = rows(
+            &db,
+            "SELECT json_array(run,status) FROM jobs ORDER BY rowid",
+            [],
+        )?;
+        assert_eq!(
+            jobs,
+            [
+                json!([parent, "running"]),
+                json!([child, "cancelled"]),
+                json!([nested, "cancelled"])
+            ]
+        );
+        assert_eq!(
+            find(&db, "SELECT status FROM effects WHERE run=?", [&child])?.as_deref(),
+            Some("unknown")
+        );
+        Ok(())
     }
 }

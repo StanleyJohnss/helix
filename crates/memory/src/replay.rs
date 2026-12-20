@@ -119,7 +119,9 @@ fn uploads(db: &Connection, id: &str, parts: &mut [Value], slots: &mut Slots) ->
         "SELECT f.id,f.label FROM memory_blocks f JOIN memory_blocks u
          ON f.project=u.project AND f.thread=u.thread AND f.run=u.run
          WHERE u.id=? AND f.kind='file' AND f.shared=0 AND f.seq<u.seq
-           AND f.event_key GLOB 'file:[0-9]*' ORDER BY f.seq",
+           AND ((f.event_key GLOB 'file:[0-9]*' AND u.event_key NOT LIKE 'signal:%')
+                OR instr(f.event_key,'upload:' || u.event_key || ':')=1)
+           ORDER BY f.seq",
     )?;
     let mut rows = q.query([id])?;
     let mut pos = 1;
