@@ -10,9 +10,22 @@ use std::{collections::BTreeMap, sync::Mutex};
 const FRESH_FOR: i64 = 15 * 60;
 const MAX_MINUTES: i64 = 366 * 24 * 60;
 const SLOTS: [&str; 2] = ["primary", "secondary"];
+const CLOCK_SKEW: i64 = 5;
+
+/// Only structured provider fields can establish a quota reset. A rejection
+/// may have crossed its own deadline by the time it reaches this Mac.
+pub(crate) fn reset_time(fields: &Value, now: i64) -> Option<i64> {
+    let number = |v: &Value| v.as_i64().or_else(|| v.as_str()?.parse().ok());
+    let reset = number(&fields["resets_at"])
+        .or_else(|| number(&fields["reset_at"]))
+        .or_else(|| now.checked_add(number(&fields["reset_after_seconds"]).filter(|s| *s >= 0)?))?;
+    (reset > 0 && reset.abs_diff(now) <= (MAX_MINUTES * 60 + 60) as u64).then_some(reset)
+}
 
 #[derive(Serialize)]
 struct Window {
+    #[serde(skip)]
+    plan_or_model: bool,
     period: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     window_minutes: Option<i64>,
@@ -21,6 +34,12 @@ struct Window {
     #[serde(skip_serializing_if = "Option::is_none")]
     resets_at: Option<i64>,
     observed_at: i64,
+}
+
+impl Window {
+    fn expires_at(&self) -> i64 {
+        self.resets_at.unwrap_or(self.observed_at + FRESH_FOR)
+    }
 }
 
 /// Each registration session owns its own cache. It is intentionally never
@@ -36,6 +55,7 @@ impl PlanLimits {
         used: f64,
         resets_at: Option<i64>,
         now: i64,
+        plan_or_model: bool,
     ) {
         // Window length and reset are optional. An empty slot can carry a
         // zero placeholder. Reject impossible dates and unbounded durations.
@@ -54,6 +74,7 @@ impl PlanLimits {
             _ => slot,
         };
         let window = Window {
+            plan_or_model,
             period,
             window_minutes: minutes,
             used,
@@ -62,6 +83,17 @@ impl PlanLimits {
             observed_at: now,
         };
         let mut windows = self.0.lock().expect("plan limits");
+        // An additional meter can be useful on its own, but must not overwrite
+        // a current plan or selected-model balance for the same slot or period.
+        if !plan_or_model
+            && windows.iter().any(|(key, other)| {
+                (*key == slot || other.period == period)
+                    && other.plan_or_model
+                    && now < other.expires_at()
+            })
+        {
+            return;
+        }
         // The same period can move between slots on a plan change.
         windows.retain(|_, w| w.period != period);
         windows.insert(slot, window);
@@ -81,19 +113,25 @@ impl PlanLimits {
                 continue;
             };
             let minutes = read("window-minutes").and_then(|s| s.parse().ok());
-            let reset = read("reset-at").and_then(|s| s.parse().ok());
+            let reset = if headers.contains_key(name("reset-at")) {
+                read("reset-at").and_then(|s| s.parse().ok())
+            } else {
+                read("reset-after-seconds").and_then(|s| now.checked_add(s.parse().ok()?))
+            };
             if (minutes.is_none() && headers.contains_key(name("window-minutes")))
-                || (reset.is_none() && headers.contains_key(name("reset-at")))
+                || (reset.is_none()
+                    && (headers.contains_key(name("reset-at"))
+                        || headers.contains_key(name("reset-after-seconds"))))
             {
                 continue;
             }
-            self.observe(slot, minutes, used, reset, now);
+            self.observe(slot, minutes, used, reset, now, true);
         }
     }
 
     /// Accept provider metadata only. Tool arguments and generated content
     /// cannot change what Helix displays as the user's remaining plan.
-    pub fn event(&self, event: &Value) {
+    pub fn event(&self, event: &Value, model: &str) {
         let envelope = match event["type"].as_str() {
             Some("codex.rate_limits" | "rate_limits") => event,
             Some("response.completed" | "response.failed" | "response.incomplete") => {
@@ -105,18 +143,22 @@ impl PlanLimits {
         if !limits.is_object() {
             return;
         }
+        let mut named = false;
+        let mut selected = false;
         for scope in [envelope, limits] {
-            let meter = if scope["metered_limit_name"].is_null() {
-                &scope["limit_name"]
-            } else {
-                &scope["metered_limit_name"]
-            };
-            if !meter.is_null()
-                && !meter
+            for field in ["metered_limit_name", "limit_name"] {
+                if let Some(name) = scope[field]
                     .as_str()
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("codex"))
-            {
-                return;
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    named = true;
+                    selected |= name.eq_ignore_ascii_case("codex")
+                        || name.eq_ignore_ascii_case(model)
+                        || name
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|part| part.eq_ignore_ascii_case("astra"));
+                }
             }
         }
         let now = Utc::now().timestamp();
@@ -126,27 +168,49 @@ impl PlanLimits {
                 continue;
             };
             let minutes = w["window_minutes"].as_i64();
-            let reset = w["reset_at"].as_i64();
+            let reset = reset_time(w, now);
             if (minutes.is_none() && !w["window_minutes"].is_null())
-                || (reset.is_none() && !w["reset_at"].is_null())
+                || (reset.is_none()
+                    && ["reset_at", "resets_at", "reset_after_seconds"]
+                        .iter()
+                        .any(|key| !w[key].is_null()))
             {
                 continue;
             }
-            self.observe(slot, minutes, used, reset, now);
+            self.observe(slot, minutes, used, reset, now, !named || selected);
         }
+    }
+
+    /// Called only after an explicit plan-usage refusal. A nonempty window
+    /// cannot identify the reset time of the limit that blocked the request.
+    pub fn exhausted_until(&self, now: i64) -> Option<i64> {
+        let windows = self.0.lock().expect("plan limits");
+        let mut latest = None;
+        for w in windows.values().filter(|w| {
+            w.plan_or_model
+                && w.remaining == 0.0
+                && w.observed_at <= now + CLOCK_SKEW
+                && now < w.expires_at()
+        }) {
+            let reset = w.resets_at?;
+            latest = Some(reset.max(latest.unwrap_or(reset)));
+        }
+        latest
     }
 
     pub fn snapshot(&self, account: &str, now: i64) -> Value {
         let mut windows = self.0.lock().expect("plan limits");
         // After 15 minutes only a dated, explicitly historical reading is
         // useful. Preserve its original timestamp until the reported reset.
-        windows.retain(|_, w| {
-            now >= w.observed_at && now < w.resets_at.unwrap_or(w.observed_at + FRESH_FOR)
-        });
-        let Some(observed) = windows.values().map(|w| w.observed_at).max() else {
+        windows.retain(|_, w| now < w.expires_at());
+        let visible = windows
+            .values()
+            .filter(|w| w.observed_at <= now + CLOCK_SKEW)
+            .collect::<Vec<_>>();
+        let Some(observed) = visible.iter().map(|w| w.observed_at).max() else {
             return Value::Null;
         };
-        json!({"account":account,"observed_at":observed,"windows":windows.values().collect::<Vec<_>>()})
+        json!({"account":account,"observed_at":observed,"windows":visible})
     }
 }
 
@@ -154,15 +218,52 @@ impl PlanLimits {
 mod tests {
     use super::*;
     #[test]
+    fn relative_resets_survive_a_one_second_clock_correction() {
+        let limits = PlanLimits::default();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-codex-primary-used-percent", "48".parse().unwrap());
+        headers.insert(
+            "x-codex-primary-reset-after-seconds",
+            "150".parse().unwrap(),
+        );
+        limits.headers(&headers);
+        let report = limits.snapshot("fixture", Utc::now().timestamp());
+        let observed = report["observed_at"].as_i64().unwrap();
+        assert_eq!(report["windows"][0]["resets_at"], observed + 150);
+        assert_eq!(limits.snapshot("fixture", observed - 1), report);
+        assert_eq!(limits.snapshot("fixture", observed), report);
+        assert!(limits.snapshot("fixture", observed + 150).is_null());
+    }
+
+    #[test]
+    fn a_named_astra_event_can_update_the_default_headers() {
+        let limits = PlanLimits::default();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-codex-primary-used-percent", "35".parse().unwrap());
+        headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+        limits.headers(&headers);
+        limits.event(
+            &json!({"type":"codex.rate_limits","limit_name":"GPT-6.3 Astra","rate_limits":{
+            "metered_limit_name":"astra","primary":{"used_percent":41,"window_minutes":300}}}),
+            "gpt-6.3-astra",
+        );
+        let report = limits.snapshot("fixture", Utc::now().timestamp());
+        assert_eq!(report["windows"][0]["remaining"], 59.0);
+    }
+
+    #[test]
     fn report_optional_window_lengths_without_inventing_a_period() {
         let limits = PlanLimits::default();
         let mut headers = HeaderMap::new();
         headers.insert("x-codex-primary-used-percent", "35".parse().unwrap());
         headers.insert("x-codex-primary-window-minutes", "60".parse().unwrap());
         limits.headers(&headers);
-        limits.event(&json!({"type":"codex.rate_limits","rate_limits":{
-            "secondary":{"used_percent":8.5}
-        }}));
+        limits.event(
+            &json!({"type":"codex.rate_limits","rate_limits":{
+                "secondary":{"used_percent":8.5}
+            }}),
+            "gpt-6.3-astra",
+        );
         let report = limits.snapshot("fixture", Utc::now().timestamp());
         let windows = &report["windows"];
         assert_eq!(windows[0]["period"], "primary");
@@ -179,10 +280,17 @@ mod tests {
     fn reset_and_age_expire_each_window_independently() {
         let limits = PlanLimits::default();
         let now = 1_800_000_000;
-        limits.observe("primary", Some(300), 0.0, Some(now + 70), now);
-        limits.observe("secondary", Some(10_080), 99.0, Some(now + 2_000), now + 20);
-        limits.observe("primary", Some(43_200), 100.01, None, now);
-        limits.observe("primary", Some(i64::MAX), 40.0, None, now);
+        limits.observe("primary", Some(300), 0.0, Some(now + 70), now, true);
+        limits.observe(
+            "secondary",
+            Some(10_080),
+            99.0,
+            Some(now + 2_000),
+            now + 20,
+            true,
+        );
+        limits.observe("primary", Some(43_200), 100.01, None, now, true);
+        limits.observe("primary", Some(i64::MAX), 40.0, None, now, true);
         let first = limits.snapshot("fixture", now + 20);
         assert_eq!(first["windows"].as_array().unwrap().len(), 2);
         assert_eq!(first["windows"][0]["remaining"], 100.0);

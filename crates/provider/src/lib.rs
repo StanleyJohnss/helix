@@ -106,17 +106,15 @@ impl Provider {
                 drop(_guard);
                 self.refresh_models(&account).await?;
             }
-            "models" => self.catalog(&state.selected(&args)?, true).await?,
+            "models" => {
+                self.catalog(&state.selected(&args)?, chat::Catalog::CheckAgain)
+                    .await?
+            }
             "acknowledge" => state.acknowledge()?,
             "resume" => {
                 let account = state.selected(&args)?;
                 account.check_plan()?;
-                state.update(&account, |a| {
-                    a.usage_limited = false;
-                    if a.notice.as_deref() == Some(state::LIMIT) {
-                        a.notice = None;
-                    }
-                })?;
+                state.update(&account, Account::resume_usage)?;
             }
             "logout" => {
                 let account = state.selected(&args)?;
@@ -243,7 +241,7 @@ impl Provider {
             account.capabilities = state::Capabilities::default();
             account.persistent_reason = None;
         }
-        account.usage_limited = false;
+        account.resume_usage();
         account.pending_removal = false;
         account.session = Arc::default();
         account.notice = (!enabled)
@@ -255,12 +253,14 @@ impl Provider {
     async fn refresh_models(&self, account: &Account) -> Result<()> {
         if account.connected
             && account.plan_enabled
-            && let Err(err) = self.catalog(account, true).await
+            && let Err(err) = self.catalog(account, chat::Catalog::Refresh).await
         {
             // A temporary catalog outage does not invalidate an OAuth grant.
-            self.0
-                .state
-                .update(account, |a| a.notice = Some(err.to_string()))?;
+            self.0.state.update(account, |a| {
+                if !a.usage_limited {
+                    a.notice = Some(err.to_string());
+                }
+            })?;
         }
         Ok(())
     }
@@ -271,7 +271,7 @@ impl Provider {
             a.connected = false;
             a.plan_enabled = false;
             a.pending_removal = true;
-            a.usage_limited = false;
+            a.resume_usage();
             a.models.clear();
             a.capabilities = state::Capabilities::default();
             a.persistent_reason = None;
@@ -312,6 +312,14 @@ impl Provider {
     }
 
     async fn credentials(&self, account: &Account) -> Result<Credentials> {
+        self.credentials_after(account, None).await
+    }
+
+    async fn credentials_after(
+        &self,
+        account: &Account,
+        rejected: Option<Credentials>,
+    ) -> Result<Credentials> {
         let provider = self.clone();
         let account = account.clone();
         // Never interrupt an in-flight rotation between grant consumption and
@@ -337,7 +345,13 @@ impl Provider {
             let renew_early = now + 60 >= old.expires_at
                 && now >= old.earliest_refresh_at
                 && !old.refresh_token.is_empty();
-            if now < old.expires_at && !renew_early {
+            // A concurrent caller may already have rotated the rejected pair
+            // while we waited for the per-registration refresh lock.
+            let rejected_here = rejected.is_some_and(|previous| {
+                old.access_token == previous.access_token
+                    && old.refresh_token == previous.refresh_token
+            });
+            if now < old.expires_at && !renew_early && !rejected_here {
                 return Ok(old);
             }
             let new = match provider.0.http.refresh(&account, &old).await {

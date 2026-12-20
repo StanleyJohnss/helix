@@ -540,7 +540,7 @@ async fn limit_during_a_stream_pauses_the_account_across_restart() -> Result<()>
     server.events(&[
         json!({"type":"response.output_text.delta","delta":"Привет"}),
         json!({"type":"response.failed","response":{
-            "error":{"code":"subscription_sharing_usage_limit_exceeded","message":"private-input"},
+            "error":{"code":"subscription_sharing_usage_limit_exceeded","message":"Plan limit reached. test-refresh"},
             "usage":{"input_tokens":17,"output_tokens":3,"input_tokens_details":{"cached_tokens":0}}
         }}),
     ]);
@@ -556,9 +556,9 @@ async fn limit_during_a_stream_pauses_the_account_across_restart() -> Result<()>
         )
         .await
         .unwrap_err();
-    assert!(
-        err.to_string().contains(state::USAGE_URL) && !err.to_string().contains("private-input")
-    );
+    assert!(err.to_string().contains(state::USAGE_URL));
+    assert!(err.to_string().contains("Plan limit reached."));
+    assert!(!err.to_string().contains(&credentials().refresh_token));
     assert_eq!(rx.recv().await.unwrap()["delta"], "Привет");
     assert_eq!(rx.recv().await.unwrap()["type"], "response.failed");
     assert_eq!(
@@ -575,6 +575,259 @@ async fn limit_during_a_stream_pauses_the_account_across_restart() -> Result<()>
     assert_eq!(reopened.status()["usage_limited"], true);
     assert!(run(&reopened, &account, json!({"input":[]})).await.is_err());
     assert_eq!(server.calls.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn quota_uses_the_exhausted_window_and_remembers_its_reset_across_restart() -> Result<()> {
+    let (root, server, provider, account) = fixture().await?;
+    let reset = Utc::now().timestamp() + 300;
+    server.models();
+    server.events(&[
+        json!({"type":"rate_limits","metered_limit_name":"gpt-6.3-astra","rate_limits":{
+            "primary":{"used_percent":100,"window_minutes":300,"reset_at":reset},
+            "secondary":{"used_percent":70,"window_minutes":10080,"reset_at":reset+1200}
+        }}),
+        json!({"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}}),
+    ]);
+    assert!(run(&provider, &account, json!({"input":[]})).await.is_err());
+    let status = provider.status();
+    assert_eq!(status["usage_resets_at"], reset);
+    assert_eq!(status["accounts"][0]["usage_resets_at"], reset);
+    let vault = provider.0.vault.clone();
+    drop(provider);
+    let reopened = Provider::open(root.path(), server.http(), vault)?;
+    assert_eq!(reopened.status()["usage_limited"], true);
+    assert_eq!(reopened.status()["usage_resets_at"], reset);
+    let after = reopened.0.state.status_at(reset);
+    assert_eq!(after["usage_limited"], false);
+    assert_eq!(after["accounts"][0]["usage_limited"], false);
+    assert!(after["usage_resets_at"].is_null() && after["notice"].is_null());
+    // Reading a slightly earlier wall clock cannot bring back a cleared pause.
+    assert_eq!(reopened.status()["usage_limited"], false);
+    server.models();
+    server.complete(json!([]), Value::Null);
+    run(&reopened, &account, json!({"input":[]})).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_successful_check_again_clears_quota_and_web_refusal() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    server.push(
+        403,
+        json!({"error":{"code":"subscription_sharing_unsupported_capability"}}),
+    );
+    let web = json!({"input":[],"tools":[{"type":"web_search"}]});
+    assert!(run(&provider, &account, web).await.is_err());
+    assert_eq!(
+        provider.status()["capabilities"]["web_search"],
+        "Unavailable"
+    );
+    server.push(
+        429,
+        json!({"error":{"code":"subscription_sharing_usage_limit_exceeded"}}),
+    );
+    assert!(run(&provider, &account, json!({"input":[]})).await.is_err());
+    server.push(200, json!({"wrong":"catalog"}));
+    assert!(provider.command("models", json!({})).await.is_err());
+    assert_eq!(provider.status()["usage_limited"], true);
+    server.models();
+    let checked = provider.command("models", json!({})).await?;
+    assert_eq!(checked["usage_limited"], false);
+    assert!(checked["notice"].is_null());
+    assert_eq!(checked["capabilities"]["web_search"], "Not tested");
+    assert_eq!(server.calls.lock().unwrap().len(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_catalog_quota_error_with_an_elapsed_reset_does_not_block_inference() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.push(
+        429,
+        json!({"error":{
+            "code":"subscription_sharing_usage_limit_exceeded",
+            "resets_at":Utc::now().timestamp()-1
+        }}),
+    );
+    assert!(provider.command("models", json!({})).await.is_err());
+    assert_eq!(provider.status()["usage_limited"], false);
+    server.models();
+    server.complete(json!([]), Value::Null);
+    run(&provider, &account, json!({"input":[]})).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_check_again_does_not_erase_a_confirmed_reset() -> Result<()> {
+    let (_root, server, provider, _account) = fixture().await?;
+    let reset = Utc::now().timestamp() + 300;
+    server.push(
+        429,
+        json!({"error":{
+            "code":"subscription_sharing_usage_limit_exceeded","resets_at":reset
+        }}),
+    );
+    server.push_headers(
+        429,
+        json!({"error":{"code":"subscription_sharing_usage_limit_exceeded"}}),
+        "Retry-After: 45\r\n".into(),
+    );
+    for _ in 0..2 {
+        assert!(provider.command("models", json!({})).await.is_err());
+        assert_eq!(provider.status()["usage_resets_at"], reset);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_admission_failures_do_not_disable_persistent() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    for status in [500, 502, 504] {
+        server.push(
+            status,
+            json!({"error":{"code":"server_error","message":"Clock unavailable."}}),
+        );
+    }
+    let err = run(&provider, &account, persistent_request())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        provider.status()["capabilities"]["persistent"],
+        "Not tested"
+    );
+    assert!(err.to_string().contains("HTTP 504"));
+    assert_eq!(provider.status()["usage"]["requests"], 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nonquota_throttling_and_structured_503_can_retry_before_streaming() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    server.push(429, json!({"error":{"code":"rate_limit_exceeded"}}));
+    server.push(503, json!({"error":{"code":"server_error"}}));
+    server.complete(json!([]), Value::Null);
+    run(&provider, &account, json!({"input":[]})).await?;
+    assert_eq!(provider.status()["usage_limited"], false);
+    assert_eq!(provider.status()["usage"]["requests"], 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_replay_after_the_first_stream_event_even_without_text() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    server.events(&[
+        json!({"type":"response.created","response":{"output":[]}}),
+        json!({"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_unavailable"}}}),
+    ]);
+    server.complete(json!([]), Value::Null);
+    assert!(run(&provider, &account, json!({"input":[]})).await.is_err());
+    assert_eq!(provider.status()["usage"]["requests"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_http_failure_reporting_usage_is_charged_once_and_never_replayed() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    server.push(
+        500,
+        json!({
+            "error":{"code":"server_error"},
+            "usage":{"input_tokens":17,"output_tokens":1}
+        }),
+    );
+    server.complete(json!([]), Value::Null);
+    assert!(run(&provider, &account, json!({"input":[]})).await.is_err());
+    let status = provider.status();
+    assert_eq!(status["usage"]["requests"], 1);
+    assert_eq!(status["usage"]["input_tokens"], 17);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_rejections_of_the_same_live_token_share_the_rotation() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.push(
+        200,
+        json!({"access_token":"another-access","refresh_token":"another-refresh",
+        "token_type":"Bearer","expires_in":3600}),
+    );
+    let (a, b) = tokio::join!(
+        provider.credentials_after(&account, Some(credentials())),
+        provider.credentials_after(&account, Some(credentials()))
+    );
+    assert!(a?.access_token == "another-access" && b?.refresh_token == "another-refresh");
+    assert_eq!(server.calls.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_live_tokens_rotate_once_per_operation_before_expiry() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    let rejected = json!({"error":{"code":"invalid_token"}});
+    server.push(401, &rejected);
+    server.push(
+        200,
+        json!({"access_token":"a2","refresh_token":"r2","token_type":"Bearer","expires_in":3600}),
+    );
+    server.models();
+    server.push(401, &rejected);
+    server.push(
+        200,
+        json!({"access_token":"a3","refresh_token":"r3","token_type":"Bearer","expires_in":3600}),
+    );
+    server.push(401, &rejected);
+    let err = run(&provider, &account, json!({"input":[]}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("HTTP 401"));
+    assert_eq!(provider.status()["usage"]["requests"], 2);
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert!(calls[1].fields()["refresh_token"] == "test-refresh");
+    assert!(calls[2].auth == "Bearer a2" && calls[3].auth == "Bearer a2");
+    assert!(calls[4].fields()["refresh_token"] == "r2" && calls[5].auth == "Bearer a3");
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_errors_include_provider_explanations_without_helix_tokens() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    let reason = format!("{} Use an input array.", "Ошибка. ".repeat(75));
+    server.push(
+        400,
+        json!({"detail":{
+            "message": format!("{reason} Authorization: Bearer test-access"),
+            "param": "test-identity", "code":"invalid_request_error"
+        }}),
+    );
+    let error = run(&provider, &account, json!({"input":[]}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&reason));
+    assert!(!error.contains("test-access") && !error.contains("test-identity"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_errors_explain_the_underlying_cause_without_the_request_url() -> Result<()> {
+    let (_root, server, provider, _account) = fixture().await?;
+    drop(server);
+    let err = provider
+        .command("models", json!({}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("os error 2"), "{err}");
+    assert!(!err.contains("fixture.invalid"));
     Ok(())
 }
 
@@ -765,6 +1018,43 @@ async fn no_visible_astra_skips_all_generation() -> Result<()> {
     assert!(provider.status()["model"].is_null());
     assert_eq!(attempts.snapshot()["requests"], 0);
     assert_eq!(server.calls.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_diagnostics_include_a_reason_for_admission_and_stream_errors() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    let query = json!({"input":[],"tools":[{"type":"web_search"}]});
+    server.push(
+        400,
+        json!({"error":{
+            "code":"invalid_request_error","param":"tools[0]",
+            "message":"Web search is disabled for this workspace. Authorization: Bearer private"
+        }}),
+    );
+    let err = run(&provider, &account, query.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("HTTP 400")
+            && err.contains("invalid_request_error")
+            && err.contains("tools[0]")
+    );
+    assert!(err.contains("Web search is disabled for this workspace."));
+    assert!(!err.contains("private") && !err.contains("Authorization"));
+
+    server.events(&[json!({"type":"response.failed","response":{"error":{
+        "code":"server_error","param":credentials().access_token,
+        "message":"Search backend unavailable. https://example.invalid/?token=hidden"
+    }}})]);
+    let err = run(&provider, &account, query)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("server_error") && err.contains("Search backend unavailable."));
+    assert!(!err.contains("hidden") && !err.contains(&credentials().access_token));
     Ok(())
 }
 

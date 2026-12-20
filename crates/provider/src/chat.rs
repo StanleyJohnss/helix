@@ -1,8 +1,8 @@
 use crate::{
     Attempts, Provider,
-    limits::PlanLimits,
-    net::{SHORT, backoff, decode, identifier},
-    state::{Account, Availability, Capabilities, LIMIT, Model},
+    limits::{PlanLimits, reset_time},
+    net::{SHORT, backoff, body_bytes, decode, diagnostic, identifier, network_error},
+    state::{Account, Availability, Capabilities, Credentials, LIMIT, Model},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -273,8 +273,8 @@ fn cited_search(response: &Value) -> bool {
             })
 }
 
-/// Only safe identifiers leave this boundary. Arbitrary admission error text
-/// can include user input and must never appear in event logs.
+/// Preserve provider explanations for chat and search while keeping OAuth
+/// credentials and request URLs out of the displayed error.
 #[derive(Debug)]
 struct Failure {
     code: String,
@@ -283,33 +283,57 @@ struct Failure {
     shape: &'static str,
     rejects_native: bool,
     request_id: Option<String>,
+    reason: Option<String>,
+    reset: Option<i64>,
+    before_work: bool,
 }
 
 impl Failure {
-    fn parse(body: &Value, status: u16, request_id: Option<String>, default: &'static str) -> Self {
+    fn parse(
+        body: &Value,
+        status: u16,
+        request_id: Option<String>,
+        default: &'static str,
+        credentials: &Credentials,
+    ) -> Self {
         let (shape, error) = if body.get("error").is_some() {
             ("error", &body["error"])
-        } else if body.get("detail").is_some() {
-            ("detail", body)
+        } else if let Some(detail) = body.get("detail") {
+            ("detail", if detail.is_object() { detail } else { body })
         } else {
             (default, body)
         };
+        let secrets = [
+            credentials.access_token.as_str(),
+            credentials.refresh_token.as_str(),
+            credentials.id_token.as_str(),
+        ];
+        let safe = |field: &str| !secrets.iter().any(|s| !s.is_empty() && field.contains(s));
         let code = identifier(
             error["code"]
                 .as_str()
                 .or_else(|| error["reason"].as_str())
+                .or_else(|| error["type"].as_str())
                 .or_else(|| error.as_str()),
         )
+        .filter(|id| safe(id))
         .unwrap_or(default)
         .to_owned();
-        // A direct-route rejection may arrive as a detail string. Retain
-        // only the capability classification, never untrusted error prose.
-        let detail = error["message"]
+        let message = error["message"]
             .as_str()
+            .or_else(|| body["message"].as_str())
             .or_else(|| error["detail"].as_str())
+            .or_else(|| body["detail"].as_str())
+            .or_else(|| error["reason"].as_str())
             .or_else(|| error.as_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+            .unwrap_or_default();
+        let detail = message.to_ascii_lowercase();
+        let reason = diagnostic(message, &secrets);
+        let reason = (!reason.is_empty() && reason != code).then_some(reason);
+        let now = Utc::now().timestamp();
+        let reset = reset_time(error, now)
+            .or_else(|| reset_time(&error["details"], now))
+            .or_else(|| reset_time(body, now));
         let rejects_native = (detail.contains("clock") || detail.contains("persistent"))
             && (code == UNSUPPORTED
                 || [
@@ -327,15 +351,20 @@ impl Failure {
         Self {
             code,
             rejects_native,
-            param: identifier(error["param"].as_str()).map(String::from),
+            param: identifier(error["param"].as_str())
+                .filter(|s| safe(s))
+                .map(String::from),
             status,
             shape,
-            request_id,
+            request_id: request_id.filter(|id| safe(id)),
+            reason,
+            reset,
+            before_work: false,
         }
     }
 
     fn native_refusal(&self, body: &Value) -> bool {
-        if self.code == EXCEEDED || self.temporary() {
+        if !self.can_reject_capability() {
             return false;
         }
         if self.rejects_native {
@@ -370,16 +399,41 @@ impl Failure {
             .is_some_and(|i| body["tools"][i]["type"] == "clock")
     }
 
-    fn temporary(&self) -> bool {
+    fn quota(&self) -> bool {
         matches!(
-            &*self.code,
-            "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable"
-        ) || self.status == 503 && self.code == "admission"
+            self.code.as_str(),
+            EXCEEDED | "insufficient_quota" | "usage_limit_reached"
+        )
+    }
+
+    fn temporary(&self) -> bool {
+        if self.quota() {
+            return false;
+        }
+        matches!(self.status, 429 | 500 | 502 | 503 | 504)
+            || matches!(
+                self.code.as_str(),
+                "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable"
+            )
+    }
+
+    fn can_reject_capability(&self) -> bool {
+        matches!(self.status, 200 | 400 | 403 | 422)
+            && !self.quota()
+            && !self.temporary()
+            && !matches!(
+                self.code.as_str(),
+                "server_error" | "rate_limit_exceeded" | "temporarily_unavailable"
+            )
     }
 
     fn guidance(&self) -> &'static str {
         match &*self.code {
             EXCEEDED => LIMIT,
+            _ if self.temporary() && self.status == 429 => {
+                "ChatGPT is receiving too many requests. Try again shortly."
+            }
+            _ if self.temporary() => "ChatGPT is temporarily unavailable. Try again later.",
             UNSUPPORTED => {
                 "The ChatGPT plan route rejected a capability. Check available modes and tools."
             }
@@ -393,9 +447,6 @@ impl Failure {
                 "The selected ChatGPT plan route is unsupported."
             }
             "response.incomplete" => "ChatGPT did not complete the response.",
-            _ if self.temporary() => {
-                "ChatGPT plan usage is temporarily unavailable. Try again later."
-            }
             _ if self.status == 401 => "ChatGPT could not verify sign-in or plan access.",
             _ if self.status == 403 => {
                 "The workspace or serving policy blocked this ChatGPT request."
@@ -421,7 +472,11 @@ impl std::fmt::Display for Failure {
         if let Some(id) = &self.request_id {
             write!(f, ", request {id}")?;
         }
-        write!(f, ")")
+        write!(f, ")")?;
+        if let Some(reason) = &self.reason {
+            write!(f, " {reason}")?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for Failure {}
@@ -436,17 +491,33 @@ fn request_id(response: &Response) -> Option<String> {
     .map(String::from)
 }
 
-async fn admission(response: Response) -> Failure {
+async fn admission(response: Response, credentials: &Credentials) -> (Failure, Value) {
     let status = response.status().as_u16();
     let id = request_id(&response);
-    let body: Value = decode(response).await.unwrap_or_default();
-    Failure::parse(&body, status, id, "admission")
+    let bytes = body_bytes(response).await;
+    let complete = bytes.is_ok();
+    let body = match bytes {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(error) => Value::String(error.to_string()),
+    };
+    let payload = body
+        .get("response")
+        .filter(|v| v.is_object())
+        .unwrap_or(&body);
+    let usage = payload.get("usage").unwrap_or(&body["usage"]).clone();
+    let mut failure = Failure::parse(payload, status, id, "admission", credentials);
+    // An HTTP failure can still carry a response or billed usage. In that
+    // case count the work and return the error without a second generation.
+    failure.before_work =
+        complete && body["response"].is_null() && usage.is_null() && output(payload).is_empty();
+    (failure, usage)
 }
 
 struct Terminal {
     event: Value,
     failure: Option<Failure>,
-    emitted: bool,
+    usage: Value,
 }
 
 async fn send(events: &Sender<Value>, event: Value) -> Result<()> {
@@ -460,22 +531,29 @@ async fn consume(
     response: Response,
     events: &Sender<Value>,
     limits: &PlanLimits,
+    credentials: &Credentials,
+    model: &str,
 ) -> Result<Terminal> {
     limits.headers(response.headers());
     let id = request_id(&response);
     let status = response.status().as_u16();
     if !response.status().is_success() {
+        let (failure, usage) = admission(response, credentials).await;
         return Ok(Terminal {
             event: Value::Null,
-            failure: Some(admission(response).await),
-            emitted: false,
+            failure: Some(failure),
+            usage,
         });
     }
     let mut stream = response.bytes_stream().eventsource();
-    let mut emitted = false;
     while let Some(frame) = stream.next().await {
         let data = frame
-            .map_err(|_| anyhow!("ChatGPT event stream interrupted."))?
+            .map_err(|error| match error {
+                eventsource_stream::EventStreamError::Transport(e) => {
+                    network_error("ChatGPT event stream interrupted.", e)
+                }
+                _ => anyhow!("Invalid ChatGPT event stream encoding."),
+            })?
             .data;
         if data.trim() == "[DONE]" {
             break;
@@ -485,7 +563,7 @@ async fn consume(
         let kind = event["type"]
             .as_str()
             .context("ChatGPT event type missing.")?;
-        limits.event(&event);
+        limits.event(&event, model);
         let failure = match kind {
             "response.completed" => {
                 ensure!(
@@ -502,49 +580,91 @@ async fn consume(
                 status,
                 id,
                 "response.failed",
+                credentials,
             )),
             "response.incomplete" => Some(Failure::parse(
                 &event["response"]["incomplete_details"],
                 status,
                 id,
                 "response.incomplete",
+                credentials,
             )),
-            "error" => Some(Failure::parse(&event, status, id, "error")),
+            "error" => Some(Failure::parse(&event, status, id, "error", credentials)),
             _ => {
-                if !matches!(
-                    kind,
-                    "response.created"
-                        | "response.in_progress"
-                        | "response.queued"
-                        | "codex.rate_limits"
-                        | "rate_limits"
-                ) {
-                    emitted = true;
-                }
                 send(events, event).await?;
                 continue;
             }
         };
+        let usage = event["response"]["usage"].clone();
         return Ok(Terminal {
             event,
             failure,
-            emitted,
+            usage,
         });
     }
     bail!("ChatGPT stream interrupted before response.completed.")
 }
 
+#[derive(PartialEq)]
+pub(super) enum Catalog {
+    IfStale,
+    Refresh,
+    CheckAgain,
+}
+
+#[derive(Default)]
+struct AdmissionRetries {
+    transient: u32,
+    renewed: bool,
+}
+
+impl AdmissionRetries {
+    /// Only an HTTP refusal before streaming can be retried. Keep the
+    /// renewable-session recovery separate from the temporary refusal budget.
+    async fn retry(
+        &mut self,
+        provider: &Provider,
+        account: &Account,
+        error: &Failure,
+        previous: Credentials,
+    ) -> Result<Option<Credentials>> {
+        if !error.before_work {
+            return Ok(None);
+        }
+        if error.status == 401 {
+            if self.renewed || previous.refresh_token.is_empty() || error.quota() {
+                return Ok(None);
+            }
+            self.renewed = true;
+            return provider
+                .credentials_after(account, Some(previous))
+                .await
+                .map(Some)
+                .map_err(|cause| anyhow!("{error} {cause}"));
+        }
+        if !error.temporary() || self.transient >= 2 {
+            return Ok(None);
+        }
+        backoff(self.transient).await;
+        self.transient += 1;
+        provider.credentials(account).await.map(Some)
+    }
+}
+
 impl Provider {
-    pub(super) async fn catalog(&self, account: &Account, force: bool) -> Result<()> {
+    pub(super) async fn catalog(&self, account: &Account, refresh: Catalog) -> Result<()> {
         let mut last = account.session.catalog.lock().await;
         self.current(account)?;
-        if !force && last.is_some_and(|time| time.elapsed() < Duration::from_secs(900)) {
+        if refresh == Catalog::IfStale
+            && last.is_some_and(|time| time.elapsed() < Duration::from_secs(900))
+        {
             return Ok(());
         }
         *last = None;
-        let credentials = self.credentials(account).await?;
+        let mut credentials = self.credentials(account).await?;
+        let mut retries = AdmissionRetries::default();
         let http = &self.0.http;
-        for attempt in 0..3 {
+        loop {
             self.current(account)?;
             let response = http
                 .client
@@ -553,19 +673,18 @@ impl Provider {
                 .timeout(SHORT)
                 .send()
                 .await
-                .map_err(|_| anyhow!("ChatGPT model catalog is unreachable."))?;
+                .map_err(|e| network_error("ChatGPT model catalog is unreachable.", e))?;
             account.session.limits.headers(response.headers());
             if !response.status().is_success() {
-                let error = admission(response).await;
-                if error.temporary() && attempt < 2 {
-                    backoff(attempt).await;
+                let (error, _) = admission(response, &credentials).await;
+                if let Some(next) = retries.retry(self, account, &error, credentials).await? {
+                    credentials = next;
                     continue;
                 }
                 if error.code == EXCEEDED {
-                    self.0.state.update(account, |a| {
-                        a.usage_limited = true;
-                        a.notice = Some(LIMIT.into());
-                    })?;
+                    self.0
+                        .state
+                        .update(account, |a| a.pause_usage(error.reset))?;
                 }
                 return Err(error.into());
             }
@@ -580,11 +699,19 @@ impl Provider {
                 if a.model() != previous.as_deref() {
                     a.capabilities = Capabilities::default();
                     a.persistent_reason = None;
-                } else if force && matches!(a.capabilities.persistent, Availability::Unavailable) {
-                    // After a plan or workspace change an explicit catalog
-                    // refresh permits a fresh attempt on the next real task.
-                    a.capabilities.persistent = Availability::NotTested;
-                    a.persistent_reason = None;
+                } else if refresh != Catalog::IfStale {
+                    // A catalog refresh allows a fresh attempt. Only an
+                    // actual response can verify support for these features.
+                    if matches!(a.capabilities.persistent, Availability::Unavailable) {
+                        a.capabilities.persistent = Availability::NotTested;
+                        a.persistent_reason = None;
+                    }
+                    if matches!(a.capabilities.web_search, Availability::Unavailable) {
+                        a.capabilities.web_search = Availability::NotTested;
+                    }
+                }
+                if refresh == Catalog::CheckAgain {
+                    a.resume_usage();
                 }
                 if a.model().is_none() {
                     a.capabilities.chat = Availability::Unavailable;
@@ -596,7 +723,6 @@ impl Provider {
             *last = Some(Instant::now());
             return Ok(());
         }
-        unreachable!()
     }
 
     pub(super) async fn stream(
@@ -623,7 +749,7 @@ impl Provider {
         attempts: &Attempts,
     ) -> Result<Value> {
         self.current(account)?.check_inference()?;
-        self.catalog(account, false).await?;
+        self.catalog(account, Catalog::IfStale).await?;
         let current = self.current(account)?;
         let slug = current.model().context(NO_ASTRA)?;
         let body = prepare(request, slug)?;
@@ -646,8 +772,9 @@ impl Provider {
             .as_array()
             .is_some_and(|t| t.iter().any(|x| x["type"] == "web_search"));
         let http = &self.0.http;
-        for attempt in 0..3 {
-            let credentials = self.credentials(account).await?;
+        let mut credentials = self.credentials(account).await?;
+        let mut retries = AdmissionRetries::default();
+        loop {
             let request = http
                 .client
                 .post(format!("{}/responses", http.resource))
@@ -663,15 +790,23 @@ impl Provider {
                 .state
                 .start_attempt(account, slug, &body["reasoning"])?;
             attempts.begin();
-            let response = request.send().await.map_err(|_| {
-                anyhow!("ChatGPT could not start a response. Check your connection.")
-            })?;
-            let mut terminal = consume(response, events, &account.session.limits).await?;
+            let response = request
+                .send()
+                .await
+                .map_err(|e| network_error("ChatGPT could not start a response.", e))?;
+            let mut terminal = consume(
+                response,
+                events,
+                &account.session.limits,
+                &credentials,
+                slug,
+            )
+            .await?;
             let response = &terminal.event["response"];
-            attempts.settle(&response["usage"]);
+            attempts.settle(&terminal.usage);
             let mode_error = check_mode(&body, &terminal, prior);
             self.0.state.update(account, |a| {
-                a.usage.settle(&response["usage"]);
+                a.usage.settle(&terminal.usage);
                 if !a.connected || a.model() != Some(slug) {
                     return;
                 }
@@ -682,9 +817,12 @@ impl Provider {
                     }
                 } else if let Some(error) = &terminal.failure {
                     if error.code == EXCEEDED {
-                        a.usage_limited = true;
-                        a.notice = Some(LIMIT.into());
-                    } else if error.code == UNSUPPORTED && web && !persistent {
+                        a.pause_usage(error.reset);
+                    } else if error.can_reject_capability()
+                        && error.code == UNSUPPORTED
+                        && web
+                        && !persistent
+                    {
                         a.capabilities.web_search = Availability::Unavailable;
                     }
                 } else {
@@ -712,25 +850,17 @@ impl Provider {
                 bail!("{reason}");
             }
             if let Some(error) = terminal.failure {
-                // Retry only an explicit temporary refusal, before any output,
-                // usage or local function can have affected the caller.
-                if error.temporary()
-                    && attempt < 2
-                    && !terminal.emitted
-                    && response["usage"].is_null()
-                    && output(response).is_empty()
-                {
-                    backoff(attempt).await;
-                    continue;
-                }
                 if !terminal.event.is_null() {
                     send(events, terminal.event).await?;
+                } else if let Some(next) = retries.retry(self, account, &error, credentials).await?
+                {
+                    credentials = next;
+                    continue;
                 }
                 return Err(error.into());
             }
             send(events, terminal.event.clone()).await?;
             return Ok(terminal.event["response"].take());
         }
-        unreachable!()
     }
 }

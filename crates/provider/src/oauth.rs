@@ -1,4 +1,4 @@
-use crate::net::{Http, ISSUER, RESOURCE, SHORT, backoff, decode, identifier};
+use crate::net::{Http, ISSUER, RESOURCE, SHORT, backoff, decode, identifier, network_error};
 use crate::state::{Account, Credentials};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -375,9 +375,7 @@ impl Http {
             .timeout(SHORT)
             .send()
             .await
-            .map_err(|_| {
-                anyhow!("ChatGPT authorization service is unreachable. Try again later.")
-            })?;
+            .map_err(|e| network_error("ChatGPT authorization service is unreachable.", e))?;
         let status = response.status().as_u16();
         if status != 200 {
             let value: Value = decode(response).await.unwrap_or_default();
@@ -386,6 +384,13 @@ impl Http {
                     .as_str()
                     .or_else(|| value["error"]["code"].as_str()),
             )
+            .filter(|code| {
+                !body.iter().any(|(field, value)| {
+                    matches!(*field, "refresh_token" | "code" | "code_verifier")
+                        && !value.is_empty()
+                        && code.contains(value)
+                })
+            })
             .unwrap_or("unknown_error")
             .to_owned();
             return Err(OAuthError { code, status }.into());
@@ -407,7 +412,7 @@ impl Http {
             .timeout(SHORT)
             .send()
             .await
-            .map_err(|_| anyhow!("ChatGPT signing keys are unavailable."))?;
+            .map_err(|e| network_error("ChatGPT signing keys are unavailable.", e))?;
         ensure!(
             response.status().is_success(),
             "Cannot load ChatGPT signing keys."

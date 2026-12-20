@@ -173,6 +173,8 @@ pub(crate) struct Account {
     pub connected: bool,
     pub plan_enabled: bool,
     pub usage_limited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage_resets_at: Option<i64>,
     pub pending_removal: bool,
     pub models: Vec<Model>,
     pub capabilities: Capabilities,
@@ -195,6 +197,7 @@ impl Account {
             connected: false,
             plan_enabled: false,
             usage_limited: false,
+            usage_resets_at: None,
             pending_removal: false,
             models: vec![],
             capabilities: Capabilities::default(),
@@ -251,8 +254,32 @@ impl Account {
 
     pub fn check_inference(&self) -> Result<()> {
         self.check_plan()?;
-        ensure!(!self.usage_limited, LIMIT);
+        ensure!(!self.paused_at(chrono::Utc::now().timestamp()), LIMIT);
         Ok(())
+    }
+
+    fn paused_at(&self, now: i64) -> bool {
+        self.usage_limited && self.usage_resets_at.is_none_or(|deadline| now < deadline)
+    }
+
+    pub fn pause_usage(&mut self, reset: Option<i64>) {
+        self.usage_limited = true;
+        // A second refusal (including a failed Check again) can omit a
+        // deadline already supplied by the first one.
+        self.usage_resets_at = reset.or(self.usage_resets_at).or_else(|| {
+            self.session
+                .limits
+                .exhausted_until(chrono::Utc::now().timestamp())
+        });
+        self.notice = Some(LIMIT.into());
+    }
+
+    pub fn resume_usage(&mut self) {
+        self.usage_limited = false;
+        self.usage_resets_at = None;
+        if self.notice.as_deref() == Some(LIMIT) {
+            self.notice = None;
+        }
     }
 
     fn public(&self) -> Value {
@@ -264,6 +291,7 @@ impl Account {
             "connected": self.connected && !self.session.end.is_cancelled(),
             "plan_enabled":self.plan_enabled,
             "usage_limited":self.usage_limited,
+            "usage_resets_at":self.usage_resets_at,
             "pending_removal":self.pending_removal,
         })
     }
@@ -278,6 +306,14 @@ struct Registry {
 }
 
 impl Registry {
+    fn expire_usage_pauses(&mut self, now: i64) {
+        for account in &mut self.accounts {
+            if account.usage_limited && !account.paused_at(now) {
+                account.resume_usage();
+            }
+        }
+    }
+
     fn account(&self, id: &str) -> Result<&Account> {
         self.accounts
             .iter()
@@ -364,6 +400,7 @@ impl State {
     fn transaction(&self, change: impl FnOnce(&mut Registry) -> Result<()>) -> Result<()> {
         let mut registry = self.registry.lock().expect("ChatGPT state");
         let mut next = registry.clone();
+        next.expire_usage_pauses(chrono::Utc::now().timestamp());
         change(&mut next)?;
         Self::persist(&self.path, &next)?;
         *registry = next;
@@ -455,7 +492,14 @@ impl State {
     }
 
     pub fn status(&self) -> Value {
-        let registry = self.registry.lock().expect("ChatGPT state");
+        self.status_at(chrono::Utc::now().timestamp())
+    }
+
+    pub(crate) fn status_at(&self, now: i64) -> Value {
+        let mut registry = self.registry.lock().expect("ChatGPT state");
+        // A status read stays local. The next ordinary write persists the
+        // cleared flag. Until then the saved deadline survives any restart.
+        registry.expire_usage_pauses(now);
         let current = registry
             .active
             .as_deref()
@@ -463,7 +507,8 @@ impl State {
         let mut value = current.map_or_else(
             || {
                 json!({
-                    "connected":false, "plan_enabled":false, "usage_limited":false, "pending_removal":false, "label":null, "display_name":null
+                    "connected":false, "plan_enabled":false, "usage_limited":false, "usage_resets_at":null,
+                    "pending_removal":false, "label":null, "display_name":null
                 })
             },
             Account::public,
@@ -492,11 +537,7 @@ impl State {
         value["effort_levels"] = json!(efforts);
         value["persistent_available"] = json!(connected.and_then(Account::persistent_available));
         value["persistent_reason"] = json!(connected.and_then(|a| a.persistent_reason.as_deref()));
-        value["limits"] = connected.map_or(Value::Null, |a| {
-            a.session
-                .limits
-                .snapshot(&a.id, chrono::Utc::now().timestamp())
-        });
+        value["limits"] = connected.map_or(Value::Null, |a| a.session.limits.snapshot(&a.id, now));
         value["capabilities"] = json!(
             current
                 .map(|a| &a.capabilities)
