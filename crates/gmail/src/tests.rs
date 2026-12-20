@@ -19,18 +19,32 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
-    pub fn reply(&self, request: reqwest::Request) -> Result<Value> {
+    pub fn reply(&self, request: reqwest::Request) -> Result<api::Reply> {
         assert!(request.headers().contains_key("Authorization"));
+        let batch = request
+            .url()
+            .as_str()
+            .starts_with("https://gmail.googleapis.com/batch");
         let path = request
             .url()
             .as_str()
-            .strip_prefix("https://gmail.googleapis.com/gmail/v1/users/me/")
+            .strip_prefix(if batch {
+                "https://gmail.googleapis.com/"
+            } else {
+                "https://gmail.googleapis.com/gmail/v1/users/me/"
+            })
             .unwrap();
         let route = format!("{} /{} ", request.method(), path);
         let body = request
             .body()
             .and_then(|v| v.as_bytes())
-            .map(|b| serde_json::from_slice(b).unwrap())
+            .map(|b| {
+                if batch {
+                    json!(std::str::from_utf8(b).unwrap())
+                } else {
+                    serde_json::from_slice(b).unwrap()
+                }
+            })
             .unwrap_or(Value::Null);
         self.calls.lock().unwrap().push((route, body));
         let (status, reply) = self
@@ -39,13 +53,21 @@ impl Fixture {
             .unwrap()
             .pop_front()
             .expect("unexpected Gmail request");
-        match status {
-            0 => bail!("Lost response"),
-            200 => Ok(reply),
-            other => {
-                Err(crate::api::Rejected(reqwest::StatusCode::from_u16(other).unwrap()).into())
-            }
+        ensure!(status != 0, "Lost response");
+        let mut response = api::Reply {
+            status: reqwest::StatusCode::from_u16(status)?,
+            content_type: "application/json".into(),
+            body: if status == 204 {
+                vec![]
+            } else {
+                serde_json::to_vec(&reply)?
+            },
+        };
+        if batch && status == 200 {
+            response.content_type = "multipart/mixed; boundary=reply_fixture".into();
+            response.body = reply.as_str().unwrap().as_bytes().to_vec();
         }
+        Ok(response)
     }
 }
 
@@ -59,9 +81,34 @@ async fn exercise(
         responses: SyncMutex::new(responses.into()),
     };
     let http = Client::new();
-    let mut api = Api::new(&http, "fixture");
+    let owner = CancellationToken::new();
+    let run = CancellationToken::new();
+    let started = std::sync::atomic::AtomicBool::new(false);
+    let begin = || {
+        assert!(!started.swap(true, std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            fixture
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(route, _)| route.starts_with("GET "))
+        );
+        Ok(())
+    };
+    let write = write::WriteIntent::new(&begin);
+    let mut api = Api::new(&http, "fixture").guarded(&owner, &run, &write, Arc::default());
     api.fixture = Some(&fixture);
-    let result = api.perform(ACCOUNT, access, "op", &args).await;
+    let result = write.finish(api.perform(ACCOUNT, access, "op", &args).await);
+    assert_eq!(
+        started.load(std::sync::atomic::Ordering::SeqCst),
+        fixture
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(route, _)| !route.starts_with("GET "))
+    );
     assert!(
         fixture.responses.into_inner().unwrap().is_empty(),
         "Missing request, got {result:?}"
@@ -74,6 +121,28 @@ fn parsed(body: &Value) -> mail_parser::Message<'static> {
         .decode(body["raw"].as_str().unwrap())
         .unwrap();
     MessageParser::default().parse_owned(raw).unwrap()
+}
+
+#[tokio::test]
+async fn gmail_diagnostics_distinguish_permission_errors_from_quota_failures() {
+    let (result, _) = exercise(
+        Access::Readonly,
+        json!({"action":"search","q":"private subject"}),
+        vec![(403, json!({"error":{
+            "message":"User-rate limit exceeded. https://example.invalid/help?project=42 Retry later. https://example.invalid/?access_token=hidden Authorization: Bearer private",
+            "errors":[{"reason":"userRateLimitExceeded"}]
+        }}))],
+    )
+    .await;
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("HTTP 403") && message.contains("userRateLimitExceeded"));
+    assert!(message.contains("User-rate limit exceeded."));
+    assert!(message.contains("https://example.invalid/help?project=42 Retry later."));
+    assert!(
+        !message.contains("hidden")
+            && !message.contains("private")
+            && !message.contains("Authorization")
+    );
 }
 
 #[tokio::test]
@@ -100,7 +169,8 @@ async fn read_selected_thread_and_attachment_without_fetching_remote_content() {
     let (page, calls) = exercise(
         Access::Readonly,
         json!({
-            "action":"search","kind":"threads","q":"is:unread","page_token":"p"
+            "action":"search","kind":"threads","q":"is:unread","page_token":"p",
+            "max_results":null,"label_ids":null
         }),
         vec![(200, json!({"threads":[{"id":"t"}],"nextPageToken":"next"}))],
     )
@@ -118,13 +188,33 @@ async fn read_selected_thread_and_attachment_without_fetching_remote_content() {
     let message = &thread["messages"][0];
     assert!(message["body"].as_str().unwrap().contains("Plain sample"));
     assert!(!message["body"].as_str().unwrap().contains("<img"));
-    let (attachment, calls) = exercise(Access::Readonly, json!({
-        "action":"attachment","id":message["id"],"attachment_id":message["attachments"][0]["attachment_id"]
-    }), vec![(200,payload),(200,json!({"data":URL_SAFE_NO_PAD.encode("hello")}))]).await;
+    let fixture = Fixture {
+        calls: Default::default(),
+        responses: SyncMutex::new(
+            vec![
+                (200, payload),
+                (200, json!({"data":URL_SAFE_NO_PAD.encode("hello")})),
+            ]
+            .into(),
+        ),
+    };
+    let http = Client::new();
+    let mut api = Api::new(&http, "fixture");
+    api.fixture = Some(&fixture);
+    let mut args = json!({
+        "action":"attachment","id":message["id"],"attachment_id":message["attachments"][0]["attachment_id"],
+        "offset":null,"limit":2
+    });
+    let file = api.attachment(&args).await.unwrap();
+    args["offset"] = file["next_offset"].clone();
+    args["limit"] = Value::Null;
+    let rest = api.attachment(&args).await.unwrap();
+    let calls = fixture.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
     assert!(calls[1].0.starts_with("GET /messages/m/attachments/a "));
-    let file = attachment.unwrap();
     assert!(!file["filename"].as_str().unwrap().contains('/'));
-    assert_eq!(file["text"], "hello");
+    assert_eq!(file["text"], "he");
+    assert_eq!(rest["text"], "llo");
 }
 
 #[tokio::test]
@@ -146,8 +236,11 @@ async fn drafts_use_immutable_versions_and_do_not_send_changes_to_an_unreviewed_
     assert_eq!(edit.unwrap()["version"], "v2");
     let mut second = response("v2");
     second["message"]["raw"] = calls[1].1["message"]["raw"].clone();
-    let send = json!({"action":"draft_send","id":"d","version":"v2","to":[TARGET]});
+    let send = json!({"action":"draft_send","id":"d","version":"v2",
+        "to":["Example Person <Recipient@EXAMPLE.invalid>"], "body":null,"attachments":null,
+        "from":null, "cc":null, "bcc":null});
     let (stale, _) = exercise(Access::Compose, send.clone(), vec![(200, first)]).await;
+    assert_eq!(write_outcome(&stale), WriteOutcome::NotStarted);
     assert!(stale.unwrap_err().to_string().contains("Draft changed"));
     let mut other = send.clone();
     other["to"] = json!(["unreviewed@example.invalid"]);
@@ -167,12 +260,46 @@ async fn drafts_use_immutable_versions_and_do_not_send_changes_to_an_unreviewed_
     assert_eq!(sent.unwrap()["state"], "sent");
     assert!(calls[1].0.starts_with("POST /drafts/send "));
     let raw = parsed(&calls[1].1["message"]);
+    assert_eq!(
+        raw.to().unwrap().first().unwrap().name(),
+        Some("Example Person")
+    );
     assert_eq!(raw.subject(), Some("Report α"));
     assert_eq!(raw.body_text(0).unwrap().trim(), "second");
     assert_eq!(
         raw.attachments().next().unwrap().decoded().as_ref(),
         &[0, 1, 2, 3]
     );
+}
+
+#[tokio::test]
+async fn web_draft_without_from_uses_the_connected_sender() {
+    let raw = format!("To: {TARGET}\r\nSubject: Note\r\nContent-Type: text/plain\r\n\r\nReady");
+    let draft = |raw: &str| json!({"id":"d","message":{"id":"v","threadId":"t","raw":URL_SAFE_NO_PAD.encode(raw)}});
+    let send = json!({"action":"draft_send","id":"d","version":"v","to":[TARGET]});
+    let (mismatch, _) = exercise(
+        Access::Compose,
+        send.clone(),
+        vec![(200, draft(&format!("From: other@example.invalid\r\n{raw}")))],
+    )
+    .await;
+    assert_eq!(write_outcome(&mismatch), WriteOutcome::NotStarted);
+    let (result, calls) = exercise(
+        Access::Compose,
+        send,
+        vec![
+            (200, draft(&raw)),
+            (200, json!({"id":"sent","threadId":"t"})),
+        ],
+    )
+    .await;
+    assert_eq!(write_outcome(&result), WriteOutcome::Confirmed);
+    let message = parsed(&calls[1].1["message"]);
+    assert_eq!(
+        message.from().unwrap().first().unwrap().address(),
+        Some(ACCOUNT)
+    );
+    assert_eq!(message.body_text(0).unwrap().trim(), "Ready");
 }
 
 #[tokio::test]
@@ -232,15 +359,51 @@ async fn replies_keep_the_chain_and_forwards_include_the_original_files() {
 }
 
 #[tokio::test]
+async fn the_same_http_rejection_only_starts_a_write_after_sender_validation() {
+    let mail = json!({
+        "action":"send", "to":[TARGET], "from":"First Last <Team@EXAMPLE.invalid>",
+        "subject":"Note", "body":"Message", "attachments":null, "reply_to_id":null,
+    });
+    let failure = (403, json!({"error":{"message":"Denied"}}));
+    let (before, _) = exercise(Access::Compose, mail.clone(), vec![failure.clone()]).await;
+    assert_eq!(write_outcome(&before), WriteOutcome::NotStarted);
+    let aliases = (
+        200,
+        json!({"sendAs":[{"sendAsEmail":"team@example.invalid","verificationStatus":"accepted"}]}),
+    );
+    let (after, calls) = exercise(Access::Compose, mail, vec![aliases, failure]).await;
+    assert_eq!(write_outcome(&after), WriteOutcome::Rejected);
+    assert_eq!(calls.len(), 2);
+    let sent = parsed(&calls[1].1);
+    assert_eq!(
+        sent.from().unwrap().first().unwrap().name(),
+        Some("First Last")
+    );
+}
+
+#[test]
+fn delivery_comparison_preserves_roles_and_content() {
+    let saved = json!({"action":"send","account":ACCOUNT,"to":[TARGET,"a@b.com"],"subject":"Q2","body":"One\ntwo",
+        "attachments":[{"filename":"a.txt","data_base64":"YTE="}]});
+    let mut retry = json!({"action":"send","from":"Owner <OWNER@example.invalid>","to":["Name <A@B.COM>","Recipient@EXAMPLE.invalid"],
+        "cc":[], "bcc":null, "subject":"Q2","body":"One\ntwo",
+        "attachments":[{"mime":null,"filename":"a.txt","data_base64":"YTE="}]});
+    let key = delivery_key(&saved);
+    assert_eq!(key, delivery_key(&retry));
+    retry["body"] = json!("One two");
+    assert_ne!(key, delivery_key(&retry));
+    retry["body"] = saved["body"].clone();
+    retry["cc"] = retry["to"].take();
+    assert_ne!(key, delivery_key(&retry));
+}
+
+#[tokio::test]
 async fn lost_send_response_is_reconciled_without_posting_again() {
     let send = json!({"action":"send","to":[TARGET],"subject":"approved","body":"sample"});
     let (outcome, calls) = exercise(Access::Compose, send, vec![(0, Value::Null)]).await;
-    assert!(
-        outcome
-            .unwrap_err()
-            .to_string()
-            .starts_with("Outcome unknown")
-    );
+    assert_eq!(write_outcome(&outcome), WriteOutcome::Unknown);
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.starts_with("Outcome unknown") && error.contains("Lost response"));
     let message = parsed(&calls[0].1);
     let reference = format!("<{}>", message.message_id().unwrap());
     let check = json!({"action":"reconcile","operation_id":"op","draft_id":"d","thread_id":"t"});
@@ -277,20 +440,26 @@ async fn mailbox_organization_uses_a_frozen_selection_and_reports_partial_comple
         json!({
             "action":"modify","ids":["m1","m2"],"add":[label.unwrap()["id"]],"remove":["STARRED"]
         }),
-        vec![(200, json!({"id":"m1"})), (404, json!({}))],
+        vec![(204, Value::Null)],
     )
     .await;
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.starts_with("POST /messages/batchModify "));
     assert_eq!(calls[0].1["addLabelIds"], json!(["Label_1"]));
+    assert_eq!(calls[0].1["ids"], json!(["m1", "m2"]));
     let result = result.unwrap();
-    assert_eq!(result["completed"], json!(["m1"]));
-    assert_eq!(result["failed"][0]["id"], "m2");
-    let (_, archive) = exercise(
+    assert_eq!(result["batch_accepted"], json!(["m1", "m2"]));
+    let (result, archive) = exercise(
         Access::Modify,
-        json!({"action":"archive","ids":["m1"]}),
-        vec![(200, json!({"id":"m1"}))],
+        json!({"action":"archive","kind":null,"ids":["m1","m2","m3"],"q":null}),
+        vec![(204, Value::Null)],
     )
     .await;
-    assert_eq!(archive[0].1, json!({"removeLabelIds":["INBOX"]}));
+    assert_eq!(
+        archive[0].1,
+        json!({"ids":["m1","m2","m3"],"removeLabelIds":["INBOX"]})
+    );
+    assert_eq!(write_outcome(&result), WriteOutcome::Confirmed);
     let (_, trash) = exercise(
         Access::Modify,
         json!({"action":"trash","ids":["m1"]}),
@@ -298,6 +467,85 @@ async fn mailbox_organization_uses_a_frozen_selection_and_reports_partial_comple
     )
     .await;
     assert!(trash[0].0.starts_with("POST /messages/m1/trash?fields=id "));
+}
+
+fn multipart(items: &[(u16, Value)]) -> (u16, Value) {
+    let mut body = String::new();
+    for (i, (status, value)) in items.iter().enumerate().rev() {
+        body += &format!(
+            "--reply_fixture\r\nContent-Type: application/http\r\nContent-ID: <response-item{i}@helix.invalid>\r\n\r\nHTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\n\r\n{value}\r\n"
+        );
+    }
+    body += "--reply_fixture--\r\n";
+    (200, json!(body))
+}
+
+#[tokio::test]
+async fn mixed_batch_preserves_individual_receipts_and_stops_after_an_uncertain_chunk() {
+    let ids = (0..51).map(|i| format!("m{i}")).collect::<Vec<_>>();
+    let mut items = ids
+        .iter()
+        .take(50)
+        .map(|id| (200, json!({"id":id})))
+        .collect::<Vec<_>>();
+    items[1] = (404, json!({}));
+    items[2] = (
+        503,
+        json!({"error":{"message":"Temporary backend error. fixture"}}),
+    );
+    let (result, calls) = exercise(
+        Access::Modify,
+        json!({"action":"trash","ids":ids}),
+        vec![multipart(&items)],
+    )
+    .await;
+    assert_eq!(calls.len(), 1);
+    let body = calls[0].1.as_str().unwrap();
+    assert_eq!(body.matches("/trash?fields=id").count(), 50);
+    assert_eq!(write_outcome(&result), WriteOutcome::Unknown);
+    let partial = result.unwrap();
+    assert_eq!(partial["completed"].as_array().unwrap().len(), 48);
+    assert_eq!(partial["failed"][0]["id"], "m1");
+    assert_eq!(calls[0].0, "POST /batch/gmail/v1 ");
+    assert_eq!(partial["outcome_unknown"], json!(["m2"]));
+    assert_eq!(partial["not_attempted"], json!(["m50"]));
+    let diagnostic = partial["outcome_error"].as_str().unwrap();
+    assert!(diagnostic.contains("HTTP 503") && !diagnostic.contains("fixture"));
+
+    // Unidentified errors cannot be assigned to specific messages by position.
+    let mut anonymous = multipart(&[(200, json!({"id":"a"})), (404, json!({}))]);
+    anonymous.1 = json!(
+        anonymous
+            .1
+            .as_str()
+            .unwrap()
+            .replace("Content-ID:", "X-Unrelated:")
+    );
+    let (result, _) = exercise(
+        Access::Modify,
+        json!({"action":"trash","ids":["a","b"]}),
+        vec![anonymous],
+    )
+    .await;
+    assert_eq!(result.unwrap()["outcome_unknown"], json!(["a", "b"]));
+
+    items[2] = (200, json!({"id":"m2"}));
+    let (result, calls) = exercise(
+        Access::Modify,
+        json!({"action":"archive","kind":"threads","ids":ids}),
+        vec![multipart(&items), multipart(&[(200, json!({"id":"m50"}))])],
+    )
+    .await;
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1]
+            .1
+            .as_str()
+            .unwrap()
+            .contains("/threads/m50/modify?fields=id")
+    );
+    assert_eq!(write_outcome(&result), WriteOutcome::Partial);
+    assert_eq!(result.unwrap()["completed"].as_array().unwrap().len(), 50);
 }
 
 #[tokio::test]
@@ -312,12 +560,16 @@ async fn stale_account_and_scope_never_enable_a_write() {
     }
     let change = json!({"action":"trash","ids":["m1"]});
     for account in [ACCOUNT, "other@example.invalid"] {
-        assert!(
-            gmail
-                .execute(account, "op", change.clone(), CancellationToken::new())
-                .await
-                .is_err()
-        );
+        let result = gmail
+            .execute_with_intent(
+                account,
+                "op",
+                change.clone(),
+                CancellationToken::new(),
+                || panic!("Recorded intent for an invalid account or scope"),
+            )
+            .await;
+        assert_eq!(write_outcome(&result), WriteOutcome::NotStarted);
     }
     let state = gmail.state.lock().await;
     assert!(state.validate_logout(None).is_err());
@@ -327,4 +579,42 @@ async fn stale_account_and_scope_never_enable_a_write() {
             .is_err()
     );
     assert!(!state.generation.is_cancelled());
+}
+
+#[tokio::test]
+async fn a_failed_intent_stops_the_request_before_transport() {
+    let gmail = Gmail::new(Path::new("/fixture")).unwrap();
+    {
+        let mut state = gmail.state.lock().await;
+        state.loaded = true;
+        state.credentials.session = Some(serde_json::from_value(json!({
+            "account":ACCOUNT,"access":"modify","token":"test","refresh":"test","expires":u64::MAX,
+        })).unwrap());
+    }
+    for recipient in [
+        "One <one@example.invalid>, two@example.invalid",
+        "bad\r\nBcc: someone <test@example.invalid>",
+    ] {
+        let result = gmail
+            .execute_with_intent(
+                ACCOUNT,
+                "op",
+                json!({"action":"send", "to":[recipient],"subject":"Note","body":"Message"}),
+                CancellationToken::new(),
+                || panic!("Recorded intent for an ambiguous recipient"),
+            )
+            .await;
+        assert_eq!(write_outcome(&result), WriteOutcome::NotStarted);
+    }
+    let result = gmail
+        .execute_with_intent(
+            &ACCOUNT.to_ascii_uppercase(),
+            "op",
+            json!({"account":null, "action":"archive", "ids":["a","b"]}),
+            CancellationToken::new(),
+            || bail!("Revision changed"),
+        )
+        .await;
+    assert_eq!(write_outcome(&result), WriteOutcome::NotStarted);
+    assert_eq!(result.unwrap_err().to_string(), "Revision changed");
 }

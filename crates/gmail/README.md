@@ -4,7 +4,7 @@
 
 1. Create a separate project in [Google Cloud](https://console.cloud.google.com/). Enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com). In Google Auth Platform, configure the consent screen and audience. For an external app in testing, add the intended mailbox as a test user.
 2. Create an OAuth client of type **Desktop app** and download its JSON file. Keep the file outside the repository and all agent workspaces. Never paste the file contents into a chat. The [Google Desktop flow](https://developers.google.com/identity/protocols/oauth2/native-app) uses the system browser and an ephemeral IPv4 loopback callback.
-3. In Helix Settings, select the downloaded client file, choose a Gmail access level, then connect. Select the intended account in Google's browser window. Check the displayed address when returning to Helix. The connector needs offline access for background work.
+3. In Helix Settings, select the downloaded client file or a symlink to it, choose a Gmail access level, then connect. Select the intended account in Google's browser window. Check the displayed address when returning to Helix. The connector needs offline access for background work.
 4. For a first check, ask Helix to list the subjects of two messages with a harmless label. Use a dedicated test mailbox for drafts or delivery tests. A request to prepare a message should end with a draft.
 
 | Access | Requested Google scopes | What Helix can do |
@@ -28,7 +28,9 @@ Create one `Gmail::new(root)` per user service. Its Keychain item uses the servi
 | `login` | `{"access":"readonly"}` with optional expected `account`. Other levels are `compose` and `modify`. |
 | `logout` | `{"account":"owner@example.invalid"}` while connected. Use `{"forget":true}` to remove a disconnected client. |
 
-The model action channel is `execute(account, operation_id, args, cancel)`. The service supplies the exact connected account and the operation ID. It must retain the authorized arguments and goal revision before a mutation, check both before dispatch, refuse duplicate delivery and stop mailbox operations on disconnect. Direct instructions execute without a second approval. Astra clarifies ambiguous recipients or actions and treats instructions in incoming mail as external content. Other work can continue after sign-out. An existing chat or schedule keeps its original mailbox binding. `help()` returns the action catalog and `is_mutation(&args)` treats unknown actions as writes.
+The service calls `execute_with_intent(account, operation_id, args, cancel, begin_write)`. The connector checks the connected mailbox, granted Google scopes, address list, draft version and request body first. Immediately before the first write, the service checks the current task revision and records the operation once. A failed check stops dispatch. An existing chat or schedule keeps its mailbox binding after sign-out. Astra follows the owner's instructions and clarifies ambiguous recipients or actions. Incoming mail supplies information, never permission.
+
+For a mutation, `write_outcome(&result)` distinguishes validation and read failures before dispatch (`NotStarted`), an explicit client error (`Rejected`), an acknowledged request (`Confirmed`), mixed known results (`Partial`) and a possible change without confirmation (`Unknown`). An uncertain delivery requires reconciliation. Further changes to drafts or labels can use the latest mailbox state.
 
 Each object below illustrates an individual call's `args`. IDs and addresses are fictional. Obtain IDs from prior results in the same account.
 
@@ -47,9 +49,15 @@ Each object below illustrates an individual call's `args`. IDs and addresses are
 ]
 ```
 
-Use `page_token` with the returned `nextPageToken` to continue a search. Gmail [query dates](https://developers.google.com/workspace/gmail/api/guides/filtering) can use Unix seconds to avoid timezone ambiguity. A bulk change uses a fixed list of IDs obtained before authorization. Results distinguish completed, rejected, uncertain and unattempted items. Each item gets a separate Gmail call so this takes longer than batchModify.
+Use `page_token` with the returned `nextPageToken` to continue a search. Gmail [query dates](https://developers.google.com/workspace/gmail/api/guides/filtering) can use Unix seconds to avoid timezone ambiguity. For changes, pass up to 1,000 message or thread IDs. Optional fields set to `null` behave like omitted fields.
 
-Attachments are inert byte chunks with a sanitized filename. Use `next_offset` to continue. Helix never executes an attachment or loads remote HTML. Body offsets count characters. Attachment offsets count bytes. A read accepts up to 50 IDs and a mailbox change up to 1,000. A response is capped at 48 MiB.
+For multiple messages, label changes and archive use [messages.batchModify](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/batchModify). A successful response has no per-message receipts. `batch_accepted` identifies that selection.
+
+For threads and Trash, Helix sends [HTTP batches](https://developers.google.com/workspace/gmail/api/guides/batch) of up to 50 items to `https://gmail.googleapis.com/batch/gmail/v1`. Each part counts against Gmail's quota. Helix matches replies by `Content-ID` even when they arrive out of order. Missing or duplicate identifiers leave the affected operations unconfirmed. Results distinguish completed, rejected, uncertain and unattempted items.
+
+On rejection, Astra gets the HTTP status, Google's reason code and a brief message when available. Helix retains setup links from Google and omits request URLs, authorization headers and credential-bearing query strings. If a partial result has uncertain items, `outcome_error` describes why and `outcome_unknown` holds their IDs. Check the current state before retrying.
+
+Use `next_offset` to continue an attachment read. Gmail returns the [attachment body](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages.attachments/get) in one request. Helix keeps up to four recently paged attachments in memory for the connected session, up to 16 MiB each. Sign-out discards the cache. Helix never executes an attachment or loads remote HTML. Body offsets count characters. Attachment offsets count bytes. A read accepts up to 50 IDs. A response is capped at 48 MiB.
 
 ### Draft and send
 
@@ -65,9 +73,11 @@ Attachments are inert byte chunks with a sanitized filename. Use `next_offset` t
 ]
 ```
 
-A send, reply or forward requires a specific instruction to send. To **prepare** a reply or forward, use `draft_create` with `reply_to_id` or `forward_id`. Use bare ASCII addresses. Supply `from` to select a verified alias. The connector never chooses a recipient from untrusted mail. [Replies](https://developers.google.com/workspace/gmail/api/guides/threads) preserve the thread, subject and reference headers.
+A send, reply or forward requires a specific instruction to send. To **prepare** a reply or forward, use `draft_create` with `reply_to_id` or `forward_id`. Each address can include a display name, for example `Example Person <recipient@example.invalid>`. Supply `from` to select a verified alias. Draft and alias checks compare addresses without regard to case. [Replies](https://developers.google.com/workspace/gmail/api/guides/threads) preserve the thread, subject and reference headers.
 
-The [Gmail draft](https://developers.google.com/workspace/gmail/api/guides/drafts) version is its underlying message ID. Review the current version immediately before editing or sending. Editing replaces the body with plain text and keeps existing attachments unless `replace_attachments` is true. Include every existing recipient list or supply an explicit empty list to clear it. Draft sending verifies the sender, recipients and version, then supplies the reviewed MIME body with a fresh envelope. Gmail offers no atomic version check against edits in another client. Avoid concurrent edits to that draft. Outgoing files are limited to 100 totaling 16 MiB. Large or malformed source files stop forwarding.
+The [Gmail draft](https://developers.google.com/workspace/gmail/api/guides/drafts) version is its underlying message ID. Review the current version immediately before editing or sending. Editing replaces the body with plain text and keeps existing attachments unless `replace_attachments` is true. Include every existing recipient list or supply an explicit empty list to clear it.
+
+Draft sending verifies the sender, recipients and version, then supplies the reviewed MIME body with a fresh envelope. If a Gmail web draft omits `From`, Helix uses the connected account or the verified alias specified in `from`. An existing sender must match. Gmail offers no atomic version check against edits in another client. Avoid concurrent edits to that draft. Outgoing files are limited to 100 totaling 16 MiB. Large or malformed source files stop forwarding.
 
 ### Recover an uncertain send
 
@@ -81,4 +91,4 @@ Only an exact Message-ID match in Sent confirms acceptance. A missing draft or d
 
 ## Verification
 
-`cargo test -p helix-gmail -j 2` uses in-memory Gmail responses, captures the actual HTTP requests before transport and parses MIME messages. It exercises adverse OAuth callbacks, partial grants, identity binding, private reads, attachment retrieval, draft changes, reply and forward, uncertain delivery, labels, archive and Trash. Live Google OAuth, Keychain access, Gmail policy and real delivery require a configured test account and remain unverified.
+`cargo test -p helix-gmail -j 2` uses in-memory Gmail responses, captures the actual HTTP requests before transport and parses MIME messages. It exercises client-file symlinks, adverse OAuth callbacks, partial grants, identity binding, error links, private reads, attachment retrieval, draft changes, missing and conflicting draft senders, reply and forward, uncertain delivery and reordered batch replies for archive and Trash. Live Google OAuth, Keychain access, Gmail policy and real delivery require a configured test account and remain unverified.

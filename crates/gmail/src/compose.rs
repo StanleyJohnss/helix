@@ -1,21 +1,22 @@
-//! Outgoing mail is always constructed for the approved recipients. A reply's
+//! Outgoing mail is always constructed for the specified recipients. A reply's
 //! recipients are never inferred from untrusted From or Reply-To headers.
 use crate::{
     api::{Api, Rejected, link},
     id,
     mail::{Attachment, MAX_ATTACHMENT, decode, filename, header, mime_type},
-    mailbox, required, strings,
+    mailbox, optional, required, strings,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use mail_builder::MessageBuilder;
+use mail_builder::{MessageBuilder, headers::address::Address};
 use mail_parser::{Message, MessageParser};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 const MAX_RAW: usize = 32 * 1024 * 1024;
 const MAX_FILES: usize = 100;
@@ -29,23 +30,97 @@ fn message_id(account: &str, operation_id: &str) -> String {
     format!("hx.{}@helix.invalid", URL_SAFE_NO_PAD.encode(digest))
 }
 
+/// Compare delivery intents within a single mailbox, including records
+/// created before display names and optional null fields were supported.
+/// Keep recipient roles separate and never rewrite the actual MIME envelope.
+pub fn delivery_key(args: &Value) -> String {
+    let address = |v: &Value| match v.as_str().and_then(|s| mailbox(s).ok()) {
+        Some(email) => email.to_ascii_lowercase(),
+        None => v.to_string(),
+    };
+    let recipients = |key: &str| {
+        let mut list: Vec<_> = args[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(address)
+            .collect();
+        list.sort_unstable();
+        list.dedup();
+        list
+    };
+    let attachments: Vec<_> = args["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|file| {
+            file.as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, v)| !v.is_null())
+                .collect::<BTreeMap<_, _>>()
+        })
+        .collect();
+    let action = &args["action"];
+    let fields = (
+        action,
+        address(optional(args, "from").unwrap_or(&args["account"])),
+        recipients("to"),
+        recipients("cc"),
+        recipients("bcc"),
+        (action != "send").then_some(&args["id"]),
+        (action == "draft_send").then_some(&args["version"]),
+        (action == "send").then_some(&args["subject"]),
+        &args["body"],
+        attachments,
+    );
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &fields).expect("Serializing Gmail JSON into a digest");
+    format!("{:x}", digest.finalize())
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(transparent)]
+struct Recipient<'a> {
+    email: &'a str,
+    #[serde(skip)]
+    name: Option<&'a str>,
+}
+
+impl<'a> Recipient<'a> {
+    fn parse(value: &'a str) -> Result<Self> {
+        let email = mailbox(value)?;
+        let name = value
+            .split_once('<')
+            .map(|(name, _)| name.trim().trim_matches('"'))
+            .filter(|name| !name.is_empty());
+        Ok(Self { email, name })
+    }
+}
+
+impl<'a> From<Recipient<'a>> for Address<'a> {
+    fn from(recipient: Recipient<'a>) -> Self {
+        Self::new_address(recipient.name, recipient.email)
+    }
+}
+
 struct Envelope<'a> {
-    from: &'a str,
-    to: Vec<&'a str>,
-    cc: Vec<&'a str>,
-    bcc: Vec<&'a str>,
+    from: Recipient<'a>,
+    to: Vec<Recipient<'a>>,
+    cc: Vec<Recipient<'a>>,
+    bcc: Vec<Recipient<'a>>,
 }
 
 impl<'a> Envelope<'a> {
     fn new(account: &'a str, args: &'a Value, draft: bool) -> Result<Self> {
-        let from = match args.get("from") {
-            Some(_) => mailbox(required(args, "from")?)?,
+        let from = Recipient::parse(match optional(args, "from") {
+            Some(_) => required(args, "from")?,
             None => account,
-        };
+        })?;
         let addresses = |key| {
             strings(args, key)?
                 .into_iter()
-                .map(mailbox)
+                .map(Recipient::parse)
                 .collect::<Result<Vec<_>>>()
         };
         let result = Self {
@@ -74,20 +149,31 @@ impl<'a> Envelope<'a> {
         builder
     }
 
-    fn verify(&self, draft: &Message<'_>) -> Result<()> {
-        for (key, stored, approved) in [
+    fn verify(&self, draft: &Message<'_>, allow_missing_from: bool) -> Result<()> {
+        for (key, stored, expected) in [
             ("From", draft.from(), &[self.from][..]),
             ("To", draft.to(), &self.to),
             ("Cc", draft.cc(), &self.cc),
             ("Bcc", draft.bcc(), &self.bcc),
         ] {
+            // Gmail's web composer may defer From until send. The outgoing
+            // message must still carry the account or a verified alias.
+            let count = draft.headers().all(key).count();
+            if allow_missing_from && key == "From" && count == 0 {
+                continue;
+            }
             let current = stored
                 .into_iter()
                 .flat_map(|list| list.mailboxes())
                 .map(|address| address.address().context("Invalid draft recipient."))
                 .collect::<Result<Vec<_>>>()?;
             ensure!(
-                draft.headers().all(key).count() <= 1 && current == approved,
+                count <= 1
+                    && current.len() == expected.len()
+                    && current
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b.email)),
                 "Draft sender or recipients changed. Review the draft again."
             );
         }
@@ -196,14 +282,14 @@ fn serialize(builder: MessageBuilder<'_>, body: String, files: Vec<Attachment>) 
 }
 
 /// Send the reviewed bytes, not whichever message might occupy the draft ID
-/// later. Rebuild the envelope from the approved addresses. Only MIME headers
+/// later. Rebuild the envelope from the requested addresses. Only MIME headers
 /// and body bytes are copied from the source.
 fn reviewed_draft(
     envelope: &Envelope<'_>,
     identifier: String,
     original: &Message<'_>,
 ) -> Result<Vec<u8>> {
-    envelope.verify(original)?;
+    envelope.verify(original, true)?;
     let builder = thread_headers(envelope.begin(identifier), original, false)?
         .subject(subject(original.subject().unwrap_or_default())?);
     let mut body = vec![];
@@ -278,9 +364,9 @@ impl Api<'_> {
             response["id"] == selected,
             "Gmail selected a different source."
         );
-        let message = if let Some(approved) = version {
+        let message = if let Some(expected) = version {
             ensure!(
-                response["message"]["id"] == approved,
+                response["message"]["id"] == expected,
                 "Draft changed. Review the current version."
             );
             &response["message"]
@@ -295,13 +381,13 @@ impl Api<'_> {
     }
 
     async fn attachments(&self, args: &Value, files: &mut Vec<Attachment>) -> Result<()> {
-        let Some(values) = args.get("attachments") else {
+        let Some(values) = optional(args, "attachments") else {
             return Ok(());
         };
         for value in values.as_array().context("Pass attachments as a list.")? {
-            let file = if value.get("message_id").is_some() {
+            let file = if !value["message_id"].is_null() {
                 ensure!(
-                    value.get("data_base64").is_none(),
+                    value["data_base64"].is_null(),
                     "Choose one attachment source."
                 );
                 self.load_attachment(
@@ -337,12 +423,15 @@ impl Api<'_> {
     ) -> Result<Value> {
         let draft = matches!(action, "draft_create" | "draft_update");
         let envelope = Envelope::new(account, args, draft)?;
-        if !envelope.from.eq_ignore_ascii_case(account) {
+        if !envelope.from.email.eq_ignore_ascii_case(account) {
             let aliases = self.aliases().await?;
             ensure!(
-                aliases["aliases"].as_array().is_some_and(|rows| rows
-                    .iter()
-                    .any(|row| row["verified"] == true && row["email"] == envelope.from)),
+                aliases["aliases"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row["verified"] == true
+                        && row["email"]
+                            .as_str()
+                            .is_some_and(|email| email.eq_ignore_ascii_case(envelope.from.email)))),
                 "Choose a verified Gmail sender."
             );
         }
@@ -359,7 +448,7 @@ impl Api<'_> {
                     "forward_id"
                 ]
                 .iter()
-                .all(|k| args.get(k).is_none()),
+                .all(|k| args[*k].is_null()),
                 "Apply changes with draft_update, then use draft_send with the saved version."
             );
             let selected = id(required(args, "id")?)?;
@@ -392,7 +481,7 @@ impl Api<'_> {
             };
             ensure!(
                 action == "draft_create"
-                    || (args.get("reply_to_id").is_none() && args.get("forward_id").is_none()),
+                    || (args["reply_to_id"].is_null() && args["forward_id"].is_null()),
                 "Use reply_to_id or forward_id only when creating a draft."
             );
             ensure!(
@@ -427,7 +516,7 @@ impl Api<'_> {
                         ("bcc", source.bcc().is_some()),
                     ] {
                         ensure!(
-                            !present || args.get(name).is_some(),
+                            !present || !args[name].is_null(),
                             "Include the existing {name} recipients or an explicit empty list."
                         );
                     }
@@ -456,7 +545,7 @@ impl Api<'_> {
         let parsed = MessageParser::default()
             .parse(&raw)
             .context("Could not verify outgoing message.")?;
-        envelope.verify(&parsed)?;
+        envelope.verify(&parsed, false)?;
         ensure!(
             parsed.attachments().count() <= MAX_FILES
                 && parsed
@@ -496,18 +585,7 @@ impl Api<'_> {
             }
             _ => bail!("Unknown Gmail compose action."),
         };
-        let response = self.fetch(request).await.map_err(|error| {
-            if error
-                .downcast_ref::<Rejected>()
-                .is_some_and(|e| e.0.is_client_error())
-            {
-                error
-            } else {
-                anyhow!(
-                    "Outcome unknown. Check Gmail before any further action. Do not send again."
-                )
-            }
-        })?;
+        let response = self.fetch(request).await?;
         let item = if draft {
             &response["message"]
         } else {
@@ -515,7 +593,7 @@ impl Api<'_> {
         };
         ensure!(
             response["id"].is_string() && item["id"].is_string(),
-            "Outcome unknown. Gmail did not confirm a message ID."
+            "Gmail did not confirm a message ID."
         );
         result["id"] = response["id"].clone();
         if draft {
@@ -587,11 +665,11 @@ impl Api<'_> {
                 Ok(v) => json!({"state":"present", "version":v["message"]["id"]}),
                 Err(e)
                     if e.downcast_ref::<Rejected>()
-                        .is_some_and(|r| r.0 == StatusCode::NOT_FOUND) =>
+                        .is_some_and(|r| r.status == StatusCode::NOT_FOUND) =>
                 {
                     json!({"state":"absent"})
                 }
-                Err(_) => json!({"state":"unknown"}),
+                Err(e) => json!({"state":"unknown","error":e.to_string()}),
             };
         }
         Ok(state)

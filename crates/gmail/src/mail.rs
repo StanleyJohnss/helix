@@ -11,6 +11,8 @@ use base64::{
 };
 use mail_parser::html_to_text;
 use serde_json::{Value, json};
+use std::{collections::VecDeque, sync::Arc};
+use tokio::sync::{Mutex, OnceCell};
 
 pub(crate) const MAX_ATTACHMENT: usize = 16 * 1024 * 1024;
 
@@ -18,6 +20,36 @@ pub(crate) struct Attachment {
     pub filename: String,
     pub mime: String,
     pub data: Vec<u8>,
+}
+
+struct CachedFile {
+    message: String,
+    attachment: String,
+    file: Arc<OnceCell<Attachment>>,
+}
+
+/// Retain up to four recently paged attachments per connected session.
+/// A new login gets a new cache, even when Gmail reuses an attachment ID.
+#[derive(Default)]
+pub(crate) struct AttachmentCache(Mutex<VecDeque<CachedFile>>);
+
+impl AttachmentCache {
+    async fn entry(&self, message: &str, attachment: &str) -> Arc<OnceCell<Attachment>> {
+        let mut cache = self.0.lock().await;
+        let entry = cache
+            .iter()
+            .position(|item| item.message == message && item.attachment == attachment)
+            .and_then(|index| cache.remove(index))
+            .unwrap_or_else(|| CachedFile {
+                message: message.to_owned(),
+                attachment: attachment.to_owned(),
+                file: Arc::default(),
+            });
+        let file = entry.file.clone();
+        cache.push_front(entry);
+        cache.truncate(4);
+        file
+    }
 }
 
 pub(crate) fn filename(value: &str) -> String {
@@ -197,8 +229,11 @@ impl Api<'_> {
     }
 
     pub async fn attachment(&self, args: &Value) -> Result<Value> {
-        let file = self
-            .load_attachment(required(args, "id")?, required(args, "attachment_id")?)
+        let message = id(required(args, "id")?)?;
+        let aid = required(args, "attachment_id")?;
+        let entry = self.attachments.entry(message, aid).await;
+        let file = entry
+            .get_or_try_init(|| self.load_attachment(message, aid))
             .await?;
         let size = file.data.len();
         let offset = number(args, "offset", 0, 0, size)?;

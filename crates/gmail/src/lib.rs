@@ -1,9 +1,13 @@
 //! Gmail service connector. The UI owns connection commands. The coordinator
-//! binds tool calls to an approved account, decision revision and operation ID.
+//! binds tool calls to the connected account, task revision and operation ID.
 mod api;
 mod auth;
 mod compose;
 mod mail;
+mod write;
+
+pub use compose::delivery_key;
+pub use write::{WriteOutcome, unknown_write, write_outcome};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use api::Api;
@@ -19,6 +23,7 @@ struct State {
     loaded: bool,
     credentials: Credentials,
     generation: CancellationToken,
+    attachments: Arc<mail::AttachmentCache>,
 }
 
 impl State {
@@ -86,6 +91,7 @@ impl Gmail {
             state.credentials = credentials;
             if reset {
                 state.generation = CancellationToken::new();
+                state.attachments = Arc::default();
             }
             Ok(state.credentials.status())
         })
@@ -171,7 +177,7 @@ impl Gmail {
             .as_ref()
             .context("Gmail is disconnected.")?;
         ensure!(
-            account == session.account,
+            account.eq_ignore_ascii_case(&session.account),
             "The requested Gmail account is not connected."
         );
         if !session.expires_soon() {
@@ -196,26 +202,50 @@ impl Gmail {
         args: Value,
         cancel: CancellationToken,
     ) -> Result<Value> {
+        self.execute_with_intent(account, operation_id, args, cancel, || Ok(()))
+            .await
+    }
+
+    /// Invoke the coordinator synchronously after preflight, immediately
+    /// before the first mutation. A failed callback prevents dispatch.
+    pub async fn execute_with_intent(
+        &self,
+        account: &str,
+        operation_id: &str,
+        args: Value,
+        cancel: CancellationToken,
+        begin_write: impl Fn() -> Result<()> + Send + Sync,
+    ) -> Result<Value> {
         ensure!(
             !operation_id.is_empty(),
             "A Gmail operation ID is required."
         );
         ensure!(
-            args.get("account").is_none_or(|a| a == account),
+            optional(&args, "account")
+                .is_none_or(|a| a.as_str().is_some_and(|v| v.eq_ignore_ascii_case(account))),
             "Wrong Gmail account."
         );
-        let owner = self.state().await?.generation.clone();
-        tokio::select! {
+        let (owner, attachments) = {
+            let state = self.state().await?;
+            (state.generation.clone(), state.attachments.clone())
+        };
+        let (_write, session) = tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("Gmail operation cancelled."),
             _ = owner.cancelled() => bail!("Gmail disconnected."),
             result = async {
-                let _write = if is_mutation(&args) { Some(self.writing.lock().await) } else { None };
+                let write = if is_mutation(&args) { Some(self.writing.lock().await) } else { None };
                 let session = self.session(account, &owner).await?;
-                let api = Api::new(&self.http, &session.token).guarded(&owner, &cancel);
-                api.perform(account, session.access, operation_id, &args).await
-            } => result,
-        }
+                Ok::<_, anyhow::Error>((write, session))
+            } => result?,
+        };
+        let intent = write::WriteIntent::new(&begin_write);
+        let api =
+            Api::new(&self.http, &session.token).guarded(&owner, &cancel, &intent, attachments);
+        intent.finish(
+            api.perform(&session.account, session.access, operation_id, &args)
+                .await,
+        )
     }
 
     pub fn is_mutation(args: &Value) -> bool {
@@ -260,7 +290,7 @@ pub fn help() -> Value {
             "reconcile": "operation_id of an uncertain send, thread_id?, draft_id?. Missing results never authorize a retry."
         },
         "compose": {
-            "fields": "to[], cc?[], bcc?[], from? (verified alias), subject, body (plain text), attachments?[] of {message_id, attachment_id} or {filename, data_base64, mime?}. Use bare email addresses.",
+            "fields": "to[], cc?[], bcc?[], from? (verified alias), subject, body (plain text), attachments?[] of {message_id, attachment_id} or {filename, data_base64, mime?}. Use one address or Name <address> per entry.",
             "draft_create": "Compose fields. Optional reply_to_id or forward_id.",
             "draft_update": "id, version and replacement compose fields. Existing attachments are retained unless replace_attachments=true.",
             "draft_send": "id, version, to[], cc?[], bcc?[], from?. Use the current draft version and matching recipients.",
@@ -275,10 +305,23 @@ pub fn help() -> Value {
     })
 }
 
-/// Restrict outgoing headers to individual unambiguous ASCII addr-specs. Names,
-/// groups, comments and quoted local parts are not accepted as authorization.
+/// Each array entry must resolve to one recipient. The MIME writer encodes
+/// display names independently from the validated address.
 fn mailbox(value: &str) -> Result<&str> {
-    let invalid = || anyhow!("Use one bare email address per recipient.");
+    let invalid = || anyhow!("Use one email address or Name <address> per recipient.");
+    ensure!(!value.contains(char::is_control), invalid());
+    let value = value.trim();
+    let value = if let Some((name, rest)) = value.split_once('<') {
+        let name = name.trim();
+        let quoted = name.starts_with('"') && name.ends_with('"') && name.len() >= 2;
+        ensure!(
+            !name.contains(['>', '@']) && (quoted || !name.contains([',', ';', ':'])),
+            invalid()
+        );
+        rest.strip_suffix('>').ok_or_else(invalid)?.trim()
+    } else {
+        value
+    };
     let (local, domain) = value.split_once('@').ok_or_else(invalid)?;
     ensure!(
         value.len() <= 254
@@ -319,8 +362,12 @@ fn id(value: &str) -> Result<&str> {
     Ok(value)
 }
 
+fn optional<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
+    args.get(key).filter(|v| !v.is_null())
+}
+
 fn strings<'a>(args: &'a Value, key: &str) -> Result<Vec<&'a str>> {
-    let Some(list) = args.get(key) else {
+    let Some(list) = optional(args, key) else {
         return Ok(vec![]);
     };
     list.as_array()

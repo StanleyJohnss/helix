@@ -16,6 +16,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     process::Command,
+    task::JoinSet,
     time::timeout,
 };
 
@@ -127,7 +128,7 @@ pub(crate) async fn import(path: &Path) -> Result<Desktop> {
         path.is_absolute(),
         "Choose a Google Desktop OAuth JSON file."
     );
-    let metadata = tokio::fs::symlink_metadata(path)
+    let metadata = tokio::fs::metadata(path)
         .await
         .map_err(|_| anyhow!("The selected OAuth client file is unavailable."))?;
     ensure!(
@@ -202,21 +203,54 @@ fn callback_code(request: &str, host: &str, state: &str) -> Result<String> {
         .ok_or_else(invalid)
 }
 
-async fn receive(mut socket: TcpStream, host: &str, state: &str) -> Result<String> {
+async fn receive(mut socket: TcpStream) -> Option<(TcpStream, String)> {
     let mut request = Vec::new();
     let mut buf = [0; 1024];
     loop {
-        let n = socket.read(&mut buf).await?;
-        ensure!(
-            n != 0 && request.len() + n <= 16384,
-            "Invalid Google sign-in callback."
-        );
+        let n = socket.read(&mut buf).await.ok()?;
+        if n == 0 || request.len() + n > 16384 {
+            return None;
+        }
         request.extend_from_slice(&buf[..n]);
-        if request.windows(4).any(|w| w == b"\r\n\r\n") {
+        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            request.truncate(end + 4);
             break;
         }
     }
-    let code = callback_code(std::str::from_utf8(&request)?, host, state);
+    if !request.starts_with(b"GET /?") {
+        let _ = socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return None;
+    }
+    Some((socket, String::from_utf8(request).ok()?))
+}
+
+async fn callback(listener: TcpListener, host: &str, state: &str) -> Result<String> {
+    // A browser may keep a speculative connection idle while sending the
+    // redirect on another socket. Dropping the attempt cancels all reads.
+    let wait = async move {
+        let mut reads = JoinSet::new();
+        loop {
+            tokio::select! {
+                result = reads.join_next(), if !reads.is_empty() => {
+                    if let Some(Ok(Ok(Some(request)))) = result {
+                        return Ok::<_, std::io::Error>(request);
+                    }
+                }
+                accepted = listener.accept() => {
+                    let (socket, peer) = accepted?;
+                    if peer.ip().is_loopback() {
+                        reads.spawn(timeout(Duration::from_secs(5), receive(socket)));
+                    }
+                }
+            }
+        }
+    };
+    let (mut socket, request) = timeout(Duration::from_secs(180), wait)
+        .await
+        .context("Google sign-in timed out. Try again.")??;
+    let code = callback_code(&request, host, state);
     let (status, message) = if code.is_ok() {
         ("200 OK", "Return to Helix to finish connecting Gmail.")
     } else {
@@ -229,7 +263,11 @@ async fn receive(mut socket: TcpStream, host: &str, state: &str) -> Result<Strin
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
         message.len()
     );
-    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = timeout(
+        Duration::from_secs(5),
+        socket.write_all(response.as_bytes()),
+    )
+    .await;
     code
 }
 
@@ -271,13 +309,7 @@ pub(crate) async fn login(
         opened.success(),
         "Could not open Google sign-in in your browser."
     );
-    let (socket, _) = timeout(Duration::from_secs(180), listener.accept())
-        .await
-        .context("Google sign-in timed out. Try again.")??;
-    drop(listener);
-    let code = timeout(Duration::from_secs(5), receive(socket, &host, &state))
-        .await
-        .context("Google sign-in callback timed out.")??;
+    let code = callback(listener, &host, &state).await?;
     exchange(
         desktop,
         http,
@@ -403,6 +435,47 @@ async fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn import_accepts_a_link_to_a_desktop_client_file() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("helix-mail-{}", random()?));
+        std::fs::create_dir(&dir)?;
+        let file = dir.join("client.json");
+        let link = dir.join("link.json");
+        std::fs::write(&file, br#"{"installed":{"client_id":"test.apps.googleusercontent.com","client_secret":"synthetic"}}"#)?;
+        std::os::unix::fs::symlink("client.json", &link)?;
+        let result = import(&link).await;
+        std::fs::remove_dir_all(dir)?;
+        assert!(result.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_preconnect_and_favicon_do_not_consume_the_callback() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let host = listener.local_addr()?.to_string();
+        let browser = async {
+            let _idle = TcpStream::connect(&host).await?;
+            for (path, status) in [
+                ("/favicon.ico", "HTTP/1.1 404"),
+                ("/?state=expected&code=accepted", "HTTP/1.1 200"),
+            ] {
+                let mut socket = TcpStream::connect(&host).await?;
+                let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+                socket.write_all(request.as_bytes()).await?;
+                let mut response = String::new();
+                socket.read_to_string(&mut response).await?;
+                assert!(response.starts_with(status));
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (code, ()) = timeout(Duration::from_secs(2), async {
+            tokio::try_join!(callback(listener, &host, "expected"), browser)
+        })
+        .await??;
+        assert!(code == "accepted");
+        Ok(())
+    }
 
     #[test]
     fn callback_is_bound_to_the_pending_attempt_even_on_denial() {

@@ -1,33 +1,118 @@
-//! Authenticated Gmail REST operations. Query text and response bodies are
-//! deliberately excluded from transport errors.
-use crate::{Access, access_for, id, mail, required, strings};
-#[cfg(not(test))]
-use anyhow::anyhow;
-use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
+//! Authenticated Gmail REST operations. Keep diagnostics separate from request
+//! URLs, authorization headers and raw response bodies.
+use crate::{Access, access_for, id, mail, optional, required, strings, write::WriteIntent};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use reqwest::{Client, Method, Request, RequestBuilder, StatusCode, Url};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+mod batch;
 
 const BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me/";
 const MAX_RESPONSE: usize = 48 * 1024 * 1024;
+
+pub(crate) struct Reply {
+    pub status: StatusCode,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
 
 pub(crate) struct Api<'a> {
     http: &'a Client,
     token: &'a str,
     guards: Option<(&'a CancellationToken, &'a CancellationToken)>,
+    intent: Option<&'a WriteIntent<'a>>,
+    pub attachments: Arc<mail::AttachmentCache>,
     #[cfg(test)]
     pub fixture: Option<&'a crate::tests::Fixture>,
 }
 
 #[derive(Debug)]
-pub(crate) struct Rejected(pub StatusCode);
+pub(crate) struct Rejected {
+    pub status: StatusCode,
+    detail: String,
+}
+
+impl Rejected {
+    fn new(status: StatusCode, body: &Value, token: &str) -> Self {
+        let error = body.get("error").unwrap_or(body);
+        // Google reports both quota and permission failures as HTTP 403.
+        // Prefer a specific reason to the more general status name.
+        let reason = [
+            &error["errors"][0]["reason"],
+            &error["details"][0]["reason"],
+            &error["reason"],
+            &error["status"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+                && !s.contains(token)
+        });
+        let message = error["message"]
+            .as_str()
+            .or_else(|| error["errors"][0]["message"].as_str())
+            .unwrap_or_default();
+        let lower = message.to_ascii_lowercase();
+        let end = ["authorization:", "bearer "]
+            .iter()
+            .filter_map(|key| lower.find(key))
+            .min()
+            .unwrap_or(message.len());
+        // Preserve Google's project-specific setup links and the instructions
+        // that follow. A URL carrying credentials keeps only its base path.
+        let mut message = message[..end]
+            .split_whitespace()
+            .map(|word| {
+                if let Some((base, query)) = word.split_once(['?', '#'])
+                    && query
+                        .split(['&', '#'])
+                        .filter_map(|p| p.split_once('='))
+                        .any(|(key, _)| {
+                            matches!(
+                                key.to_ascii_lowercase().as_str(),
+                                "token"
+                                    | "access_token"
+                                    | "refresh_token"
+                                    | "id_token"
+                                    | "code"
+                                    | "client_secret"
+                                    | "key"
+                            )
+                        })
+                {
+                    return base;
+                }
+                word
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(token, "[redacted]");
+        message.truncate(message.floor_char_boundary(512));
+        let detail = match reason {
+            Some(code) if !message.is_empty() => format!("{code} · {message}"),
+            Some(code) => code.to_owned(),
+            None => message,
+        };
+        Self { status, detail }
+    }
+}
 
 impl std::error::Error for Rejected {}
 impl fmt::Display for Rejected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
+        write!(f, "Gmail HTTP {}. ", self.status)?;
+        if !self.detail.is_empty() {
+            return f.write_str(&self.detail);
+        }
+        match self.status {
             StatusCode::UNAUTHORIZED => {
                 f.write_str("Gmail authorization expired. Reconnect the account.")
             }
@@ -36,7 +121,7 @@ impl fmt::Display for Rejected {
             }
             StatusCode::NOT_FOUND => f.write_str("The Gmail item was not found."),
             StatusCode::TOO_MANY_REQUESTS => f.write_str("Gmail rate limit reached."),
-            other => write!(f, "Gmail returned HTTP {other}."),
+            _ => f.write_str("The request failed."),
         }
     }
 }
@@ -47,26 +132,63 @@ impl<'a> Api<'a> {
             http,
             token,
             guards: None,
+            intent: None,
+            attachments: Arc::default(),
             #[cfg(test)]
             fixture: None,
         }
     }
 
-    pub fn guarded(mut self, owner: &'a CancellationToken, run: &'a CancellationToken) -> Self {
+    pub fn guarded(
+        mut self,
+        owner: &'a CancellationToken,
+        run: &'a CancellationToken,
+        intent: &'a WriteIntent<'a>,
+        attachments: Arc<mail::AttachmentCache>,
+    ) -> Self {
         self.guards = Some((owner, run));
+        self.intent = Some(intent);
+        self.attachments = attachments;
         self
     }
 
-    pub async fn fetch(&self, request: RequestBuilder) -> Result<Value> {
-        // A cancellation can arrive while a large MIME message is being built.
-        // Check again at each dispatch, including each item of a bulk change.
-        if let Some((owner, run)) = self.guards {
+    async fn dispatch(&self, request: RequestBuilder) -> Result<Reply> {
+        let request = request
+            .build()
+            .map_err(|_| anyhow!("Could not build the Gmail request."))?;
+        let reply = if let Some((owner, run)) = self.guards {
             ensure!(
                 !owner.is_cancelled() && !run.is_cancelled(),
                 "Gmail operation cancelled."
             );
+            if request.method() != Method::GET {
+                self.intent
+                    .context("Gmail write intent missing.")?
+                    .begin()?;
+            }
+            tokio::select! {
+                biased;
+                _ = owner.cancelled() => bail!("Gmail disconnected."),
+                _ = run.cancelled() => bail!("Gmail operation cancelled."),
+                result = self.transport(request) => result?,
+            }
+        } else {
+            ensure!(
+                request.method() == Method::GET,
+                "Gmail write intent missing."
+            );
+            self.transport(request).await?
+        };
+        if !reply.status.is_success() {
+            let body = serde_json::from_slice(&reply.body).unwrap_or_default();
+            return Err(Rejected::new(reply.status, &body, self.token).into());
         }
-        self.transport(request).await
+        Ok(reply)
+    }
+
+    pub async fn fetch(&self, request: RequestBuilder) -> Result<Value> {
+        let reply = self.dispatch(request).await?;
+        serde_json::from_slice(&reply.body).map_err(|_| anyhow!("Unreadable Gmail response."))
     }
 
     pub fn request(&self, method: Method, path: &str) -> RequestBuilder {
@@ -76,21 +198,46 @@ impl<'a> Api<'a> {
     }
 
     #[cfg(test)]
-    async fn transport(&self, request: RequestBuilder) -> Result<Value> {
+    async fn transport(&self, request: Request) -> Result<Reply> {
         self.fixture
             .expect("test attempted a live Gmail request")
-            .reply(request.build()?)
+            .reply(request)
     }
 
     #[cfg(not(test))]
-    async fn transport(&self, request: RequestBuilder) -> Result<Value> {
-        let mut response = request
-            .send()
-            .await
-            .map_err(|_| anyhow!("Gmail did not confirm the request."))?;
-        if !response.status().is_success() {
-            return Err(Rejected(response.status()).into());
-        }
+    async fn transport(&self, request: Request) -> Result<Reply> {
+        let response = self.http.execute(request).await.map_err(|e| {
+            if e.is_timeout() {
+                anyhow!("Gmail request timed out.")
+            } else if e.is_connect() {
+                anyhow!("Could not connect to Gmail.")
+            } else {
+                anyhow!("Gmail request failed. {}", e.without_url())
+            }
+        })?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        // A malformed or interrupted error body must not erase the HTTP
+        // rejection. Mutation recovery depends on keeping its status.
+        let body = if status.is_success() {
+            Self::body(response, MAX_RESPONSE).await?
+        } else {
+            Self::body(response, 64 * 1024).await.unwrap_or_default()
+        };
+        Ok(Reply {
+            status,
+            content_type,
+            body,
+        })
+    }
+
+    #[cfg(not(test))]
+    async fn body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -98,12 +245,12 @@ impl<'a> Api<'a> {
             .map_err(|_| anyhow!("Gmail response interrupted."))?
         {
             ensure!(
-                bytes.len() + chunk.len() <= MAX_RESPONSE,
+                bytes.len() + chunk.len() <= limit,
                 "Gmail response exceeded the size limit."
             );
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).map_err(|_| anyhow!("Unreadable Gmail response."))
+        Ok(bytes)
     }
 
     pub async fn get(&self, path: &str) -> Result<Value> {
@@ -188,7 +335,7 @@ impl<'a> Api<'a> {
         };
         let n = number(args, "max_results", 50, 1, 500)?;
         let mut request = self.request(Method::GET, path).query(&[("maxResults", n)]);
-        if let Some(q) = args.get("q") {
+        if let Some(q) = optional(args, "q") {
             let query = q.as_str().context("Use a text Gmail query.")?;
             request = request.query(&[("q", query)]);
         }
@@ -219,9 +366,9 @@ impl<'a> Api<'a> {
     }
 
     async fn read(&self, account: &str, action: &str, args: &Value) -> Result<Value> {
-        let one = args.get("id").is_some();
+        let one = !args["id"].is_null();
         let ids = if one {
-            ensure!(args.get("ids").is_none(), "Choose id or ids.");
+            ensure!(args["ids"].is_null(), "Choose id or ids.");
             vec![id(required(args, "id")?)?]
         } else {
             selection(args, 50)?
@@ -265,7 +412,7 @@ impl<'a> Api<'a> {
 
     async fn label_change(&self, action: &str, args: &Value) -> Result<Value> {
         let mut body = json!({});
-        if args.get("color").is_some() || action == "label_color" {
+        if !args["color"].is_null() || action == "label_color" {
             let color = &args["color"];
             let hex = |key| -> Result<&str> {
                 let text = required(color, key)?;
@@ -291,82 +438,10 @@ impl<'a> Api<'a> {
         };
         self.fetch(request.json(&body)).await
     }
-
-    async fn bulk(&self, action: &str, args: &Value) -> Result<Value> {
-        let ids = selection(args, 1000)?;
-        let kind = kind(args)?;
-        ensure!(
-            args.get("q").is_none(),
-            "Use search first, then pass the matching message or thread IDs without q."
-        );
-        let (route, body) = match action {
-            "trash" => ("trash", None),
-            "archive" => ("modify", Some(json!({"removeLabelIds":["INBOX"]}))),
-            _ => {
-                let add = strings(args, "add")?;
-                let remove = strings(args, "remove")?;
-                ensure!(
-                    !add.is_empty() || !remove.is_empty(),
-                    "Select labels to add or remove."
-                );
-                ensure!(
-                    add.len() <= 100 && remove.len() <= 100,
-                    "Select at most 100 labels per change."
-                );
-                for label in add.iter().chain(&remove) {
-                    id(label)?;
-                }
-                ensure!(
-                    add.iter().all(|label| !remove.contains(label)),
-                    "Conflicting label changes."
-                );
-                (
-                    "modify",
-                    Some(json!({"addLabelIds":add, "removeLabelIds":remove})),
-                )
-            }
-        };
-        // A batchModify success has no per-item results. Use the individual
-        // endpoint against the frozen selection to report partial completion.
-        let mut done = vec![];
-        let mut failed = vec![];
-        let mut unknown = vec![];
-        let mut pending = ids.iter().copied();
-        for item in &mut pending {
-            let mut request = self
-                .request(Method::POST, &format!("{kind}/{item}/{route}"))
-                .query(&[("fields", "id")]);
-            if let Some(body) = &body {
-                request = request.json(body);
-            }
-            match self.fetch(request).await {
-                Ok(reply) if reply["id"] == item => done.push(item),
-                Err(e)
-                    if e.downcast_ref::<Rejected>()
-                        .is_some_and(|s| s.0.is_client_error()) =>
-                {
-                    failed.push(json!({"id":item, "error":e.to_string()}));
-                    if e.downcast_ref::<Rejected>()
-                        .is_some_and(|s| matches!(s.0.as_u16(), 401 | 403 | 429))
-                    {
-                        break;
-                    }
-                }
-                _ => {
-                    unknown.push(item);
-                    break;
-                }
-            }
-        }
-        Ok(json!({
-            "completed":done, "failed":failed, "outcome_unknown":unknown, "not_attempted":pending.collect::<Vec<_>>(),
-            "partial":done.len()!=ids.len(),
-        }))
-    }
 }
 
 fn kind(args: &Value) -> Result<&'static str> {
-    match args.get("kind") {
+    match optional(args, "kind") {
         Some(v) if v == "threads" => Ok("threads"),
         Some(v) if v != "messages" => bail!("Choose messages or threads."),
         _ => Ok("messages"),
@@ -393,7 +468,7 @@ pub(crate) fn number(
     min: usize,
     max: usize,
 ) -> Result<usize> {
-    let Some(value) = args.get(key) else {
+    let Some(value) = optional(args, key) else {
         return Ok(default);
     };
     let number: usize = value
