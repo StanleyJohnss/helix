@@ -169,7 +169,12 @@ def workload(home, threads):
 def launch(home, name, **extra):
     env = dict(HELIX_HOME=str(home), HELIX_FIXTURE="1", HOME=str(home),
                PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="en_US.UTF-8", **extra)
-    return subprocess.Popen([BUNDLE / "Contents/MacOS" / name], cwd=home, env=env,
+    args = [BUNDLE / "Contents/MacOS" / name]
+    if name == "Helix" and extra.get("HELIX_UI_CHECK_AX") == "1":
+        # AppKit can prompt to reopen a crashed fixture's windows even with a
+        # fresh HOME. The UI check restores its own per-test checkpoint.
+        args.extend(["-ApplePersistenceIgnoreState", "YES"])
+    return subprocess.Popen(args, cwd=home, env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
 
 

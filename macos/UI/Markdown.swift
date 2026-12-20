@@ -36,12 +36,12 @@ private struct MarkdownAnswer: View, Equatable {
     var body: some View {
         let blocks = stream.blocks(text, sources: sources, streaming: streaming)
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(blocks.indices, id: \.self) { index in
-                // Keep completed tables, selections and code scroll positions
-                // intact while new text arrives at the end of the message.
-                let block = blocks[index]
-                let previous = index > 0 ? blocks[index - 1] : nil
-                MarkdownSection(block: block, previous: previous, type: type, commentary: commentary).equatable()
+            ForEach(groups(blocks)) { group in
+                if group.hosted {
+                    MarkdownTextGroup(sections: group.sections)
+                } else {
+                    group.sections[0].equatable()
+                }
             }
             let canCopy = showsCopyButton && !blocks.isEmpty && !commentary && !streaming
             if canCopy || !sources.isEmpty {
@@ -51,6 +51,74 @@ private struct MarkdownAnswer: View, Equatable {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
+    }
+
+    private struct SectionGroup: Identifiable {
+        let id: Int
+        let hosted: Bool
+        var sections: [MarkdownSection]
+    }
+
+    // A long list can create hundreds of native text-selection responders.
+    // Group the overflow so a pointer hit test need only visit the group
+    // under the cursor. Keep the leading page and interactive blocks inline.
+    // Only extend the last run so streaming preserves IDs and selections.
+    private func groups(_ blocks: [MarkdownBlock]) -> [SectionGroup] {
+        var groups: [SectionGroup] = []
+        for (index, block) in blocks.enumerated() {
+            let previous = index > 0 ? blocks[index - 1] : nil
+            let section = MarkdownSection(block: block, previous: previous, type: type, commentary: commentary)
+            let hosted: Bool
+            switch block.kind {
+            case .code, .table: hosted = false
+            default: hosted = index >= 24
+            }
+            if hosted, let last = groups.indices.last, groups[last].hosted, groups[last].sections.count < 48 {
+                groups[last].sections.append(section)
+            } else {
+                groups.append(SectionGroup(id: index, hosted: hosted, sections: [section]))
+            }
+        }
+        return groups
+    }
+}
+
+/// An independent hit-test tree with the original SwiftUI text, links
+/// and selection. Size from the actual width, without lazy height estimates.
+private struct MarkdownTextGroup: NSViewControllerRepresentable {
+    let sections: [MarkdownSection]
+
+    struct Content: View {
+        let sections: [MarkdownSection]
+        let environment: EnvironmentValues
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(sections.indices, id: \.self) { sections[$0].equatable() }
+            }
+            .textSelection(.enabled)
+            .environment(\.self, environment)
+        }
+    }
+
+    func makeNSViewController(context: Context) -> NSHostingController<Content> {
+        let host = NSHostingController(rootView: Content(sections: sections, environment: context.environment))
+        host.sizingOptions = []
+        host.safeAreaRegions = []
+        if #available(macOS 26.0, *) {
+            host.view.layer?.preferredDynamicRange = .standard
+        }
+        return host
+    }
+
+    func updateNSViewController(_ host: NSHostingController<Content>, context: Context) {
+        host.rootView = Content(sections: sections, environment: context.environment)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsViewController host: NSHostingController<Content>,
+                      context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
+        return host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
     }
 }
 

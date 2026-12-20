@@ -318,13 +318,16 @@ struct HelixRow: Identifiable {
 
     private var conversation: some View {
         let rows = HelixRow.make(session, expanded: expanded)
+        // A single tall answer can dwarf its prompt. Re-estimating the prompt
+        // as it leaves a lazy stack changes the scroll range mid-gesture.
+        // Keep large histories and offscreen interactive pages lazy.
+        let lazy = rows.count > 64 || session.hasEarlier || !session.snapshot.rows("artifacts").isEmpty
         return GeometryReader { size in
             let height = size.size.height
-            let jumpSpace: CGFloat = away && height >= 104 ? 42 : 0
             let firstRow = rows.first?.id
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 13) {
+                    transcriptStack(lazy: lazy) {
                         if session.hasEarlier {
                             Button {
                                 Task { await session.prependActivity() }
@@ -358,7 +361,7 @@ struct HelixRow: Identifiable {
                     .padding(.horizontal, 29)
                     .padding(.top, 12)
                     .frame(maxWidth: .infinity)
-                    .background(HelixScrollMonitor(expectedHeight: height - jumpSpace) { [weak draft = draft] pinned in
+                    .background(HelixScrollMonitor(expectedHeight: height) { [weak draft = draft] pinned in
                         draft?.pinned = pinned
                     })
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { _ in
@@ -375,6 +378,10 @@ struct HelixRow: Identifiable {
                     })
                 }
                 .helixCleanScroll()
+                // Keep the opaque canvas fixed to the full viewport, outside
+                // the moving message column and separate from the composer.
+                .background(Color.helixCanvas)
+                .clipped()
                 .coordinateSpace(name: "chat")
                 .onAppear {
                     let row = session.locating ?? (draft.pinned ? nil : draft.visibleRow)
@@ -405,9 +412,10 @@ struct HelixRow: Identifiable {
                     if draft.pinned { proxy.scrollTo("tail", anchor: .bottom) }
                     else if let row = draft.visibleRow, old.width != new.width { proxy.scrollTo(row, anchor: .top) }
                 }
-                .padding(.bottom, jumpSpace)
                 .overlay(alignment: .bottom) {
                     if away && height >= 104 {
+                        // Keep the button clear of text without resizing the clip view.
+                        Color.helixCanvas.frame(height: 42).accessibilityHidden(true)
                         HelixIconButton("arrow.down", "Jump to latest", size: 30, circular: true) {
                             seeking = nil
                             draft.pinned = true
@@ -420,6 +428,15 @@ struct HelixRow: Identifiable {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func transcriptStack<Content: View>(lazy: Bool, @ViewBuilder content: () -> Content) -> some View {
+        if lazy {
+            LazyVStack(alignment: .leading, spacing: 13, content: content)
+        } else {
+            VStack(alignment: .leading, spacing: 13, content: content)
         }
     }
 
@@ -743,13 +760,14 @@ struct HelixScrollMonitor: NSViewRepresentable {
                 guard let previous, previous.size == visible.size, size == document.bounds.size,
                       previous.minY != visible.minY else { return }
                 let towardEnd = document.isFlipped ? visible.minY > previous.minY : visible.minY < previous.minY
-                // An explicit jump can trigger lazy measurement immediately.
-                // Stop following before that measurement scrolls back to the
-                // bottom. If a resize is pending, wait for the actual viewport.
+                // A small upward step must release the tail before a new height
+                // estimate arrives. Only use the larger margin on the way back.
+                let margin: CGFloat = towardEnd ? bottomMargin : 1
+                // If a resize is pending, wait for the actual viewport.
                 if let expectedHeight, abs(visible.height - expectedHeight) < 1,
                    abs(bounds.height - document.bounds.height) < 1 {
                     let gap = isFlipped ? bounds.maxY - visibleRect.maxY : visibleRect.minY
-                    if towardEnd == (gap <= bottomMargin) {
+                    if towardEnd == (gap <= margin) {
                         onScroll?(towardEnd)
                         return
                     }
@@ -762,7 +780,7 @@ struct HelixScrollMonitor: NSViewRepresentable {
                     let viewport = self.visibleRect
                     guard abs(viewport.height - visible.height) < 1 else { return }
                     let gap = self.isFlipped ? self.bounds.maxY - viewport.maxY : viewport.minY
-                    let atEnd = gap <= self.bottomMargin
+                    let atEnd = gap <= margin
                     if towardEnd == atEnd { self.onScroll?(atEnd) }
                 }
                 return

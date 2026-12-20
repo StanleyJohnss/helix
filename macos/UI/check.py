@@ -160,6 +160,9 @@ def scenario(home):
     # Grow only this isolated database between interface launches. An open
     # decision behind the first page must survive a restart and paging.
     with sqlite3.connect(home / "history.sqlite3") as db:
+        # The other chat has a single answer taller than the viewport.
+        response = "## Summary\n\n" + "- One item in a long response.\n" * 94 + "\n~~~text\nExample\n~~~"
+        db.execute("UPDATE events SET text=? WHERE run=? AND kind='assistant'", (response, first[7]["run"]))
         db.executemany(
             "INSERT INTO events(run,kind,at,revision,text,data,source) "
             "VALUES(?, 'commentary', CAST(strftime('%s','now') AS INTEGER), 1, ?, '{}', NULL)",
@@ -186,6 +189,8 @@ def scenario(home):
     above, bottom = [row for row in second if "gap" in row]
     assert not above["pinned"] and above["gap"] > 60, above
     assert bottom["pinned"] and bottom["gap"] <= 60, bottom
+    # Showing the jump button must not resize the scrolling surface mid-gesture.
+    assert abs(above["height"] - bottom["height"]) < 1, (above, bottom)
     assert restored["healthy"] and not (home / "ui-restart.json").exists()
     assert restored["thread"] == before["thread"] and restored["question"] == before["question"]
     assert "Anything to highlight?" in restored["labels"]
@@ -203,6 +208,16 @@ def scenario(home):
     assert len(chat["artifacts"]) == 4 and chat["questions"][0]["status"] == "answered"
     assert chat["questions"][0]["answers"] == {"range": "Last 30 days", "focus": None}
     print("Passed restart state, paging, service health, answer and skip delivery")
+    # A small upward movement used to trigger a new height estimate and
+    # snap back to the end. Scroll in both directions before returning.
+    distances = (0, 22, 430, 90, 0)
+    scroll = interface(home, [{"cmd": "show", "title": "Draft"}] + [
+        {"cmd": "scrollTranscript", "distance": distance} for distance in distances
+    ])
+    for distance, frame in zip(distances, scroll[1:-1]):
+        assert abs(frame["gap"] - distance) < 1, (distance, frame)
+    assert not scroll[2]["pinned"] and scroll[-2]["pinned"]
+    print("Passed small and large scrolls through a long answer")
     stop_during_question(home)
     tool_history(home, first[0])
     job_history(home, first[0])
