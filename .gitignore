@@ -1,5 +1,6 @@
-# Historic sources are tracked. Keep local extras out of the active project.
+# Keep local archives and task worktrees out of Git.
 /archive/
+/.claude/worktrees/
 
 # Rust and macOS build outputs
 /target/

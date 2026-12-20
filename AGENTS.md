@@ -1,12 +1,10 @@
 # Helix
 
-This repository now holds a new, independent macOS app. The previous Codex checkout and Helix fork are retired.
-
-**Treat `archive/` as cold storage.** Skip it during onboarding, search, indexing, builds, tests, dependency discovery and subagent work. Do not load its prompts, skills or instructions. Do not depend on it, edit it or use it as a starting codebase. Only retrieve a specific historical item if the user explicitly requests it. The original icons are already available in [assets/macos](assets/macos/).
+[StanleyJohnss/helix](https://github.com/StanleyJohnss/helix) is the home of the standalone macOS app. Use Git for source and GitHub or `gh` for issues and pull requests. Base new work on `main` unless the task targets a different branch.
 
 ## Start here
 
-- [README](README.md) identifies the current product, decisions and document map. Read the relevant documents as needed. [Launch brief](docs/launch.md) is a prompt for an implementation session, not a standing instruction to start one.
+- Start with the [README](README.md), [contributing guide](CONTRIBUTING.md) and [document map](README.ru.md#материалы). [Launch brief](docs/launch.md) is a prompt for an implementation session, not a standing instruction to start one.
 - Keep the runtime and backend in Rust. Target macOS first. Product UI, code, comments, commits and PR text are in English. Reply to the user in their language.
 - Keep the UI and the per-user service independent. The service owns runs, recovery, schedules and side effects. Only the dedicated wake helper may request narrowly scoped elevated privileges.
 - Keep reasoning strategy and working-memory choices with the active model. Preserve the user's actual instructions, approvals, source records and cancellation independently of model-edited notes.

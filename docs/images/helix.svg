@@ -1,0 +1,189 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="624" viewBox="0 0 1000 624" role="img" aria-labelledby="title description">
+  <title id="title">Helix on macOS</title>
+  <desc id="description">Illustration of a conversation in the fictional Orbit project. A chart of twelve builds shows median startup time dropping from 1.8 to 1.2 seconds with the cache fix in build 124.</desc>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="0.8">
+      <stop stop-color="#acbff9"/>
+      <stop offset=".45" stop-color="#a3d5f9"/>
+      <stop offset="1" stop-color="#78c3d0"/>
+    </linearGradient>
+    <linearGradient id="dusk" x1="0" y1="0" x2="1" y2=".1">
+      <stop stop-color="#737cdb"/>
+      <stop offset=".52" stop-color="#afbcff"/>
+      <stop offset="1" stop-color="#bbfff2"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="1" x2=".8" y2="0">
+      <stop stop-color="#c3bcff"/>
+      <stop offset=".48" stop-color="#438dd5"/>
+      <stop offset="1" stop-color="#77d6d6"/>
+    </linearGradient>
+    <linearGradient id="plot" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#65beff" stop-opacity=".3"/>
+      <stop offset="1" stop-color="#65beff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="faster" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#60dfcf" stop-opacity=".23"/>
+      <stop offset="1" stop-color="#60dfcf" stop-opacity=".02"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="1000" height="624" rx="24"/></clipPath>
+    <filter id="shadow" x="-.1" y="-.1" width="1.2" height="1.2">
+      <feGaussianBlur stdDeviation="12"/>
+    </filter>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; fill: #d5deeb }
+      .nav { font-size: 15.5px }
+      .small { font-size: 14px; fill: #a6b6c6 }
+      .label { font-size: 13px; fill: #99aec1 }
+      .bold { font-weight: 600 }
+      .line { fill: none; stroke: #a4b7c8; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
+    </style>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <rect width="1000" height="624" fill="url(#sky)"/>
+    <path d="M0 0H722C494 141 156 -4 0 243Z" fill="url(#dusk)"/>
+    <path d="M0 0H386C211 41 45 24 0 107Z" fill="#e5e1ff" opacity=".53"/>
+    <path d="M0 329C233 476 640 268 1000 32V624H0Z" fill="url(#wave)"/>
+    <path d="M158 624C466 548 829 544 1000 268V624Z" fill="url(#dusk)"/>
+    <path d="M654 624C856 612 955 556 1000 495V624Z" fill="#89dce4"/>
+    <rect x="30" y="40" width="940" height="564" rx="20" fill="#112c57" opacity=".52" filter="url(#shadow)"/>
+  </g>
+
+  <g transform="translate(30 30)">
+    <rect width="940" height="564" rx="19" fill="#011627" stroke="#0d273a" stroke-width="2"/>
+    <path d="M19 0H222V564H19Q0 564 0 545V19Q0 0 19 0Z" fill="#081d2d"/>
+    <path d="M222 0V564" stroke="#22394a"/>
+    <rect x=".5" y=".5" width="939" height="563" rx="18.5" fill="none" stroke="#fff" stroke-opacity=".15"/>
+
+    <!-- macOS window controls and Helix sidebar -->
+    <circle cx="21" cy="21" r="6.4" fill="#ff5f57"/>
+    <circle cx="42" cy="21" r="6.4" fill="#febc2e"/>
+    <circle cx="63" cy="21" r="6.4" fill="#28c840"/>
+    <g transform="translate(14 43) scale(.81)">
+      <path fill="#d5deeb" d="M7.5 8.2C8.3 .9 17.8 -1.5 22 4.5C28.4 2.4 33.3 8.2 31.8 14.5C37.4 18.8 35 27.7 28 28.6C26.4 35 18.4 37 14 32.1C7.8 34.1 1.9 28.2 3.8 22C-1.2 17.7 1 9.5 7.5 8.2Z"/>
+      <rect x="13.1" y="12.6" width="4.25" height="6.7" rx="2.1" fill="#081d2d"/>
+      <rect x="20.6" y="12.6" width="4.25" height="6.7" rx="2.1" fill="#081d2d"/>
+    </g>
+    <text x="50" y="65" font-size="22" font-weight="700">Helix</text>
+    <g class="line">
+      <rect x="149" y="50" width="17" height="14" rx="3"/>
+      <path d="M155 50V64"/>
+      <circle cx="193" cy="56" r="6.5"/>
+      <path d="M198 61L203 66"/>
+    </g>
+    <g class="line" stroke="#d5deeb">
+      <path d="M25 98H20Q17 98 17 101V110Q17 113 20 113H29Q32 113 32 110V105M24 106L24.5 103.5L32.5 95.5Q33.5 94.5 34.5 95.5T34.5 97.5L26.5 105.5Z"/>
+      <rect x="17" y="133" width="17" height="16" rx="3"/>
+      <path d="M17 138H34M21 131V135M30 131V135M21 142H22M25 142H26M29 142H30M21 146H22M25 146H26"/>
+    </g>
+    <text class="nav" x="44" y="110">New Chat</text>
+    <text class="nav" x="44" y="146">Scheduled Tasks</text>
+    <text class="small" x="170" y="109">⌘N</text>
+
+    <text class="small bold" x="18" y="191">Pinned</text>
+    <path class="line" d="M79 184L83 188L87 184"/>
+    <text class="nav" x="18" y="222">Morning brief</text>
+    <circle cx="195" cy="217" r="5" fill="none" stroke="#405566" stroke-width="2"/>
+    <path d="M195 212A5 5 0 1 1 191 220" class="line"/>
+
+    <text class="small bold" x="18" y="266">Projects</text>
+    <path class="line" d="M91 259L95 263L99 259M196 267H188Q186 267 186 265V256Q186 254 188 254H192L195 257H201Q203 257 203 259V261M201 263V271M197 267H205"/>
+    <path class="line" d="M19 291Q19 289 21 289H26L29 292H35Q37 292 37 294V301Q37 303 35 303H21Q19 303 19 301ZM19 294H36M195 290V302M189 296H201"/>
+    <text class="nav bold" x="47" y="301">Orbit</text>
+    <rect x="10" y="313" width="202" height="34" rx="8" fill="#1f3240"/>
+    <text class="nav" x="47" y="335">Startup benchmark</text>
+    <text class="nav" x="47" y="369">Release notes</text>
+
+    <text class="small bold" x="18" y="411">Chats</text>
+    <path class="line" d="M68 404L72 408L76 404"/>
+    <text class="nav" x="18" y="442">Weekend hike</text>
+    <text class="nav" x="18" y="476">Plan a photo walk</text>
+    <path d="M14 504H208" stroke="#283c4c"/>
+    <circle cx="29" cy="532" r="13" fill="#334b5d"/>
+    <text x="29" y="536" font-size="11" text-anchor="middle" font-weight="600">AL</text>
+    <text class="nav" x="51" y="537">Alex</text>
+    <g transform="translate(195 532)" class="line">
+      <path d="M-1.7 -9H1.7L2.4 -6.5L4.5 -5.3L7 -6L9 -2.8L7 -1V1L9 2.8L7 6L4.5 5.3L2.4 6.5L1.7 9H-1.7L-2.4 6.5L-4.5 5.3L-7 6L-9 2.8L-7 1V-1L-9 -2.8L-7 -6L-4.5 -5.3L-2.4 -6.5Z"/>
+      <circle r="3.2"/>
+    </g>
+
+    <!-- Conversation -->
+    <text class="nav" x="244" y="34">Orbit</text>
+    <path d="M291 25L295 29L291 33" class="line"/>
+    <text class="nav bold" x="307" y="34">Startup benchmark</text>
+    <g class="line">
+      <circle cx="871" cy="28" r="9"/>
+      <path d="M867 25H867.2M870 25H875M867 28H867.2M870 28H875M867 31H867.2M870 31H875"/>
+      <rect x="901" y="21" width="18" height="14" rx="3"/>
+      <path d="M913 21V35"/>
+    </g>
+
+    <rect x="503" y="57" width="407" height="46" rx="22" fill="#0f2233"/>
+    <text x="706.5" y="86" font-size="17.5" text-anchor="middle">Did caching cut startup time below 1.5 s?</text>
+    <text class="small" x="253" y="135">Worked for 24s</text>
+    <path d="M370 126L374 130L370 134" class="line"/>
+    <text x="253" y="172" font-size="18">Yes. Median startup time fell from <tspan font-weight="700" fill="#f2f7ff">1.8 s to 1.2 s</tspan> in build 124.</text>
+
+    <!-- Inline HTML chart using fictional project data -->
+    <g transform="translate(252 194)">
+      <rect width="658" height="232" rx="15" fill="#071c2c" stroke="#2a4153"/>
+      <path d="M25 19L19 25L25 31M40 19L46 25L40 31M35 17L30 33" class="line"/>
+      <text class="bold" x="56" y="31" font-size="17">Cold starts by build</text>
+      <circle cx="596" cy="26" r="9" class="line"/>
+      <path d="M592 26H592.1M596 26H596.1M600 26H600.1" fill="none" stroke="#a4b7c8" stroke-width="2.5" stroke-linecap="round"/>
+      <path d="M623 24V18H629M623 18L629 24M638 27V33H632M638 33L632 27" class="line"/>
+      <text class="small" x="19" y="58">Each point shows the median of 30 launches.</text>
+      <path d="M72 86H633M72 186H633" stroke="#233b4d"/>
+      <path d="M72 136H633" stroke="#718d9f" stroke-dasharray="5 5"/>
+      <g text-anchor="end">
+        <text x="57" y="91" class="label">2.0 s</text>
+        <text x="57" y="141" class="label">1.5 s</text>
+        <text x="57" y="191" class="label">1.0 s</text>
+      </g>
+      <path d="M72 100L123 115L174 94L225 108L276 99L327 106L378 166V186H72Z" fill="url(#plot)"/>
+      <path d="M378 166L429 161L480 174L531 169L582 176L633 170V186H378Z" fill="url(#faster)"/>
+      <path d="M72 100L123 115L174 94L225 108L276 99L327 106L378 166" stroke="#72baff" fill="none" stroke-width="3.2" stroke-linejoin="round"/>
+      <path d="M378 166L429 161L480 174L531 169L582 176L633 170" stroke="#5ee1cb" fill="none" stroke-width="3.2" stroke-linejoin="round"/>
+      <g fill="#72baff">
+        <circle cx="72" cy="100" r="4"/><circle cx="123" cy="115" r="4"/>
+        <circle cx="174" cy="94" r="4"/><circle cx="225" cy="108" r="4"/>
+        <circle cx="276" cy="99" r="4"/><circle cx="327" cy="106" r="4"/>
+      </g>
+      <g fill="#5ee1cb">
+        <circle cx="378" cy="166" r="11" opacity=".18"/><circle cx="378" cy="166" r="5.5" stroke="#071c2c" stroke-width="2"/>
+        <circle cx="429" cy="161" r="4"/><circle cx="480" cy="174" r="4"/>
+        <circle cx="531" cy="169" r="4"/><circle cx="582" cy="176" r="4"/><circle cx="633" cy="170" r="4"/>
+      </g>
+      <path d="M378 118V155" stroke="#5ee1cb" stroke-width="1.5"/>
+      <rect x="351" y="92" width="147" height="28" rx="8" fill="#113b40"/>
+      <text x="424.5" y="111" text-anchor="middle" font-size="14" font-weight="600" style="fill:#75edda">Cache fix · 1.2 s</text>
+      <g text-anchor="middle">
+        <text x="72" y="210" class="label">118</text>
+        <text x="123" y="210" class="label">119</text>
+        <text x="174" y="210" class="label">120</text>
+        <text x="225" y="210" class="label">121</text>
+        <text x="276" y="210" class="label">122</text>
+        <text x="327" y="210" class="label">123</text>
+        <text x="378" y="210" class="label bold" style="fill:#75edda">124</text>
+        <text x="429" y="210" class="label">125</text>
+        <text x="480" y="210" class="label">126</text>
+        <text x="531" y="210" class="label">127</text>
+        <text x="582" y="210" class="label">128</text>
+        <text x="633" y="210" class="label">129</text>
+      </g>
+    </g>
+
+    <!-- Composer -->
+    <g transform="translate(252 451)">
+      <rect width="658" height="92" rx="22" fill="#182d3e" stroke="#304556"/>
+      <text x="18" y="31" font-size="17" style="fill:#a1b3c4">Message Helix</text>
+      <path d="M25 59V75M17 67H33" stroke="#d5deeb" stroke-linecap="round" stroke-width="1.8"/>
+      <circle cx="385" cy="67" r="7.5" fill="none" stroke="#506474" stroke-width="2.5"/>
+      <path d="M385 59.5A7.5 7.5 0 0 1 392.2 69" stroke="#d5deeb" fill="none" stroke-width="2.5" stroke-linecap="round"/>
+      <text x="407" y="72" font-size="15">GPT-6.3 Astra</text>
+      <text x="521" y="72" font-size="15" style="fill:#e4c8f4">Persistent</text>
+      <circle cx="631" cy="66" r="16" fill="#a4b6c5"/>
+      <path d="M631 73V59M625 65L631 59L637 65" fill="none" stroke="#011627" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </g>
+</svg>
