@@ -16,3 +16,9 @@ Start with the [source build](README.md#build-from-source) on a Mac. Each develo
 - For documentation, check the rendered page, links and commands. Describe what you actually verified and where you used fixtures.
 
 A normal build from an installed checkout can stage an update for that Mac. Keep test builds separate. Publishing a release or deploying changes requires the owner’s explicit approval.
+
+## Before the first public release
+
+- **Source.** If the owner decides to make the repository public, review every branch and its history for private data. Decide on licensing for the code and original artwork. Keep the [Inter font license](assets/macos/Fonts/Inter-OFL.txt) with the fonts.
+- **Mac app.** Build from a clean clone. Verify [signing](desktop/README.md#signing-and-background-work), notarization, installation, [updates and rollback](crates/updater/README.md#isolated-verification) on the intended distribution channel. Record the hardware and account checks in the [verification log](docs/progress.md).
+- **GitHub.** Update the README with the verified download and supported macOS versions. If the repository is public, use [this 1280 × 640 image](docs/images/social-preview.png) for the [GitHub social preview](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview).
