@@ -145,6 +145,11 @@ impl PlanLimits {
         }
         let mut named = false;
         let mut selected = false;
+        let astra = |label: &str| {
+            label
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|part| part.eq_ignore_ascii_case("astra"))
+        };
         for scope in [envelope, limits] {
             for field in ["metered_limit_name", "limit_name"] {
                 if let Some(name) = scope[field]
@@ -154,10 +159,8 @@ impl PlanLimits {
                 {
                     named = true;
                     selected |= name.eq_ignore_ascii_case("codex")
-                        || name.eq_ignore_ascii_case(model)
-                        || name
-                            .split(|c: char| !c.is_ascii_alphanumeric())
-                            .any(|part| part.eq_ignore_ascii_case("astra"));
+                        || name.replace(' ', "-").eq_ignore_ascii_case(model)
+                        || (astra(model) && astra(name));
                 }
             }
         }
@@ -246,6 +249,13 @@ mod tests {
             &json!({"type":"codex.rate_limits","limit_name":"GPT-6.3 Astra","rate_limits":{
             "metered_limit_name":"astra","primary":{"used_percent":41,"window_minutes":300}}}),
             "gpt-6.3-astra",
+        );
+        let report = limits.snapshot("fixture", Utc::now().timestamp());
+        assert_eq!(report["windows"][0]["remaining"], 59.0);
+        limits.event(
+            &json!({"type":"codex.rate_limits","limit_name":"GPT-6.3 Astra","rate_limits":{
+            "primary":{"used_percent":99,"window_minutes":300}}}),
+            "fixture-mini",
         );
         let report = limits.snapshot("fixture", Utc::now().timestamp());
         assert_eq!(report["windows"][0]["remaining"], 59.0);

@@ -8,19 +8,26 @@ pub const TASK_FOLDER: &str = "task-folder";
 // A catalog entry alone is not proof that this profile can finish a
 // Persistent turn. Preserve existing schedules when editing other fields.
 pub fn check_mode(app: &App, db: &Connection, op: &str, args: &Value) -> Result<()> {
-    if args["mode"] != "persistent"
-        || (op == "update"
-            && calendar::command(db, "get", args.clone(), now())?["mode"] == "persistent")
+    // A partial edit inherits the saved selection just as calendar::command
+    // does, even when the foreground chat now uses another model.
+    let saved = if op == "update" {
+        calendar::command(db, "get", args.clone(), now())?
+    } else {
+        Value::Null
+    };
+    let mut selection = json!({});
+    for key in ["account", "model", "mode", "effort"] {
+        selection[key] = args.get(key).unwrap_or(&saved[key]).clone();
+    }
+    let (_, model) = commands::validate_accounts(app, &selection)?;
+    if selection["mode"] != "persistent"
+        || (saved["mode"] == "persistent" && saved["model"] == selection["model"])
     {
         return Ok(());
     }
-    let profiles = app.profiles.lock();
-    let provider = &profiles["provider"];
     ensure!(
-        provider["account"] == args["account"]
-            && provider["capabilities"]["persistent"] == "Verified"
-            && provider["persistent_available"] != false,
-        "Complete a Persistent chat with this ChatGPT profile before scheduling one."
+        model["capabilities"]["persistent"] == "Verified",
+        "Complete a Persistent chat with this model and ChatGPT profile before scheduling one."
     );
     Ok(())
 }
@@ -122,12 +129,9 @@ pub(super) fn tick_at(app: &App, at: i64) -> Result<()> {
 }
 
 fn enqueue(app: &App, db: &Connection, task: &Value) -> Result<Option<String>> {
-    {
-        let profiles = app.profiles.lock();
-        if let Err(err) = commands::validate_accounts(&profiles, task) {
-            let reason = "Check this task’s ChatGPT profile, plan usage and model availability.";
-            return Err(err.context(calendar::Blocked(reason)));
-        }
+    if let Err(err) = commands::validate_accounts(app, task) {
+        let reason = "Check this task’s ChatGPT profile, plan usage and model availability.";
+        return Err(err.context(calendar::Blocked(reason)));
     }
     let project = required(task, "project")?;
     let mut args = task.clone();
@@ -376,7 +380,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("Persistent"));
-        app.profiles.lock()["provider"]["capabilities"]["persistent"] = json!("Verified");
+        app.profiles.lock()["provider"]["models"][0]["capabilities"]["persistent"] =
+            json!("Verified");
         let mut task = commands::handle(&app, "schedule.create", &request, &uuid()).await?;
         *app.profiles.lock() = fixture::profiles();
         task["title"] = json!("Updated title");
@@ -453,7 +458,8 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
         let app = Service::open(root.clone(), true).await?;
-        let message = json!({"thread":uuid(),"text":"Prepare a daily briefing."});
+        let message = json!({"thread":uuid(),"text":"Prepare a daily briefing.",
+            "model":"fixture-mini","effort":"minimal"});
         let sent = commands::handle(&app, "chat.start", &message, &uuid()).await?;
         let owner = app.transaction(|db| {
             let run = required(&sent, "run")?;
@@ -490,6 +496,9 @@ mod tests {
         };
         let first = latest(&app, id)?;
         let separate = latest(&app, required(&other, "id")?)?;
+        assert_eq!(first.model.as_deref(), Some("fixture-mini"));
+        assert_eq!(first.effort.as_deref(), Some("minimal"));
+        assert_eq!(separate.model.as_deref(), Some("gpt-6.3-astra"));
         assert_ne!(first.cwd, owner.cwd);
         assert_ne!(first.cwd, separate.cwd);
         std::fs::write(first.cwd.join("yesterday.txt"), "saved")?;
@@ -501,6 +510,8 @@ mod tests {
         let app = Service::open(root, true).await?;
         tick_at(&app, due + 86_400)?;
         let second = latest(&app, id)?;
+        assert_eq!(second.model, first.model);
+        assert_eq!(second.effort, first.effort);
         assert_ne!(first.thread, second.thread);
         assert_eq!(
             std::fs::read_to_string(second.cwd.join("yesterday.txt"))?,
@@ -511,10 +522,9 @@ mod tests {
         assert!(view[0]["project"].is_null());
         let send = json!({"thread":first.thread,"project":null,"text":"Show the report."});
         let follow = commands::handle(&app, "send", &send, &uuid()).await?;
-        assert_eq!(
-            Run::get(&app.db.lock(), required(&follow, "run")?)?.cwd,
-            first.cwd
-        );
+        let follow = Run::get(&app.db.lock(), required(&follow, "run")?)?;
+        assert_eq!(follow.cwd, first.cwd);
+        assert_eq!(follow.model, first.model);
         Ok(())
     }
 

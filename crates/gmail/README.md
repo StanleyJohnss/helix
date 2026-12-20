@@ -3,19 +3,25 @@
 ## Connect a mailbox on this Mac
 
 1. Create a separate project in [Google Cloud](https://console.cloud.google.com/). Enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com). In Google Auth Platform, configure the consent screen and audience. For an external app in testing, add the intended mailbox as a test user.
-2. Create an OAuth client of type **Desktop app** and download its JSON file. Keep the file outside the repository and all agent workspaces. Never paste the file contents into a chat. The [Google Desktop flow](https://developers.google.com/identity/protocols/oauth2/native-app) uses the system browser and an ephemeral IPv4 loopback callback.
-3. In Helix Settings, select the downloaded client file or a symlink to it, choose a Gmail access level, then connect. Select the intended account in Google's browser window. Check the displayed address when returning to Helix. The connector needs offline access for background work.
+2. Create an OAuth client of type **Desktop app**. In **Settings → Gmail**, paste the client ID and the secret if your client requires one, or use **Import JSON…** with the downloaded desktop client file. A symlink works. Keep the file outside the repository and all agent workspaces. Never paste credentials into a chat. Helix saves imported details in Keychain immediately and entered details after a successful sign-in.
+3. Review **Access**. New connections default to **Manage mail**. Optionally enter an email address to require that account. Click **Connect Gmail** and select the intended account in Google's browser window. The [Google Desktop flow](https://developers.google.com/identity/protocols/oauth2/native-app) uses PKCE and an ephemeral IPv4 loopback callback. Check the displayed address when returning to Helix. The connector needs offline access for background work.
 4. For a first check, ask Helix to list the subjects of two messages with a harmless label. Use a dedicated test mailbox for drafts or delivery tests. A request to prepare a message should end with a draft.
 
 | Access | Requested Google scopes | What Helix can do |
 | --- | --- | --- |
 | Read only | `gmail.readonly` | Read mail, drafts, attachments, labels and sender aliases. |
-| Compose | `gmail.readonly` and `gmail.compose` | Also create and update drafts **and send mail**. |
-| Modify | `gmail.modify` | Also manage labels, archive messages and move mail to Trash. |
+| Drafts and sending | `gmail.readonly` and `gmail.compose` | Also create and update drafts **and send mail**. |
+| Manage mail | `gmail.modify` | Also manage labels, archive messages and move mail to Trash. |
 
 Google may require additional review or organization approval for [restricted scopes](https://developers.google.com/workspace/gmail/api/auth/scopes). A partial grant does not establish the selected connection. The connector never requests permanent deletion.
 
-Only one Google account is active at a time. Disconnect before changing the account, client or permission level. Disconnect cancels active operations, removes local tokens and requests Google revocation. It keeps the imported client in macOS Keychain until you remove the client. If revocation is unconfirmed, check [Google Account connections](https://myaccount.google.com/connections). Use a dedicated Google project because revocation may affect grants for the same project. The original JSON file remains in its original location.
+To change access, choose a new level and click **Update access**. Google asks for consent for the same mailbox. Until authorization succeeds, chats and schedules keep the current access. Helix checks the returned scopes, address and offline grant before replacing the session. It lets a write in progress finish, drops old local tokens and clears cached attachments. **Sign in again** renews the same level.
+
+Only one Google account is active at a time. Disconnect before changing the account or desktop client. Disconnect cancels active operations, removes local tokens and requests [Google revocation](https://developers.google.com/identity/protocols/oauth2/native-app#tokenrevoke). Revocation can invalidate every grant for the same Google project, including a replacement session. Helix therefore requests it on disconnect only. Changing the level limits Helix’s actions but may leave older grants at Google. Check [Google Account connections](https://myaccount.google.com/connections) if needed. The saved client stays in macOS Keychain until you remove it. The original JSON file remains in its original location.
+
+## Personal builds
+
+Set `HELIX_GOOGLE_CLIENT_ID` when running `scripts/build.sh` to prefill a public desktop client ID on this Mac. The build stores it in `HelixGoogleClientID` in the signed app’s `Info.plist`. Anyone with the app or a staged update can read it. Omit the variable when distributing builds. Fixtures ignore it. Never include a secret or token in build settings. Enter a required secret once in Settings. You can override the bundled ID by entering a different ID or importing JSON. An existing Keychain client takes priority on subsequent launches and updates.
 
 ## Service interface
 
@@ -24,8 +30,8 @@ Create one `Gmail::new(root)` per user service. Its Keychain item uses the servi
 | Command | Arguments |
 | --- | --- |
 | `status` | `{}` returns `configured`, `connected`, `account` and `access`. This reads local state. |
-| `config` | `{"path":"/absolute/path/to/google-desktop.json"}` |
-| `login` | `{"access":"readonly"}` with optional expected `account`. Other levels are `compose` and `modify`. |
+| `config` | Supply an absolute `path` to a Google Desktop JSON file or a `client_id` and optional `client_secret` while disconnected. |
+| `login` | Supply `access` (`readonly`, `compose` or `modify`). On first sign-in, an expected `account` and the client fields from `config` are optional if a client is saved. While connected, pass the current `account` and omit client fields to renew or change access. |
 | `logout` | `{"account":"owner@example.invalid"}` while connected. Use `{"forget":true}` to remove a disconnected client. |
 
 The service calls `execute_with_intent(account, operation_id, args, cancel, begin_write)`. The connector checks the connected mailbox, granted Google scopes, address list, draft version and request body first. Immediately before the first write, the service checks the current task revision and records the operation once. A failed check stops dispatch. An existing chat or schedule keeps its mailbox binding after sign-out. Astra follows the owner's instructions and clarifies ambiguous recipients or actions. Incoming mail supplies information, never permission.

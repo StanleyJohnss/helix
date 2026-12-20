@@ -84,6 +84,10 @@ struct HelixOperation: Identifiable {
         if isWeb {
             let action = data.object("action")
             let query = data.string("query", action.string("query", action.string("pattern")))
+            if status == "cancelled" || status == "failed" {
+                let outcome = status == "cancelled" ? "Web search interrupted" : "Web search failed"
+                return query.isEmpty ? outcome : outcome + " · " + query
+            }
             let running = status == "running"
             if activity == "open_page" {
                 let target = data.rows("sources").first?.string("title") ?? data.string("url", "a source")
@@ -111,25 +115,34 @@ struct HelixOperationGroup {
     let icon: String
     let title: String
     let failed: Bool
+    let running: Bool
     let open: Bool
 
     init(first: HelixOperation, operations: [HelixOperation], choices: [String: Bool]) {
         id = "group-" + first.id
         icon = first.icon
         failed = operations.contains { $0.status == "failed" }
+        let liveCount = operations.lazy.filter { $0.status == "running" }.count
+        running = liveCount > 0
         open = choices[id] ?? operations.contains { choices[$0.id] == true }
         var order: [String] = [], counts: [String: Int] = [:]
         for operation in operations {
             if counts[operation.activity] == nil { order.append(operation.activity) }
             counts[operation.activity, default: 0] += 1
         }
-        let running = operations.contains { !$0.isWeb && $0.status == "running" }
+        if running {
+            // A group can contain both finished and active work.
+            let category: String
+            if order == ["web"] { category = "web searches" }
+            else if order == ["command"] { category = "commands" }
+            else { category = "actions" }
+            title = "\(operations.count) \(category) · \(liveCount) running"
+            return
+        }
         let summary = order.map { kind -> String in
             let count = counts[kind] ?? 1
             switch kind {
-            case "web":
-                let verb = operations.contains { $0.isWeb && $0.status == "running" } ? "searching" : "searched"
-                return verb + " the web" + (count == 1 ? "" : " \(count) times")
+            case "web": return "searched the web" + (count == 1 ? "" : " \(count) times")
             case "open_page": return count == 1 ? "opened a page" : "opened \(count) pages"
             case "find_in_page": return count == 1 ? "searched a page" : "searched pages \(count) times"
             case "read": return count == 1 ? "read a file" : "read \(count) files"
@@ -137,10 +150,7 @@ struct HelixOperationGroup {
             case "edit": return count == 1 ? "applied a patch" : "applied \(count) patches"
             case "image": return count == 1 ? "viewed an image" : "viewed \(count) images"
             case "wait": return count == 1 ? "watched a file" : "watched \(count) files"
-
-            default:
-                let verb = running ? "running" : "ran"
-                return count == 1 ? "\(verb) a command" : "\(verb) \(count) commands"
+            default: return count == 1 ? "ran a command" : "ran \(count) commands"
             }
         }.joined(separator: ", ")
         title = summary.prefix(1).uppercased() + summary.dropFirst()
@@ -172,6 +182,7 @@ struct HelixLogButton: View {
     let title: String
     let open: Bool
     let failed: Bool
+    var active = false
     var command: String?
     let toggle: () -> Void
     @State private var hover = false
@@ -199,6 +210,7 @@ struct HelixLogButton: View {
                     .font(type.regular(type.monoSize)).monospacedDigit()
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .helixShimmer(active)
                     .padding(.leading, 8)
                 if failed {
                     Image(systemName: "exclamationmark.circle").foregroundStyle(.orange).padding(.leading, 5)
@@ -212,14 +224,14 @@ struct HelixLogButton: View {
                 Spacer(minLength: 2)
             }
             .frame(height: max(20, type.monoSize + 6))
-            .foregroundStyle(hover || focused ? Color.helixConversation : .helixMuted)
+            .foregroundStyle(hover || focused ? Color.helixConversation : active ? .helixOutput : .helixMuted)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focused($focused)
         .onHover { hover = $0 }
         .accessibilityLabel(title)
-        .accessibilityValue((open ? "Expanded" : "Collapsed") + (failed ? ", failed" : ""))
+        .accessibilityValue((open ? "Expanded" : "Collapsed") + (active ? ", running" : "") + (failed ? ", failed" : ""))
         .accessibilityHint(open ? "Collapse details" : "Expand details")
     }
 }
@@ -236,7 +248,8 @@ struct HelixLogButton: View {
     var body: some View {
         VStack(alignment: .leading, spacing: operation.isWeb ? 1 : 12) {
             HelixLogButton(icon: operation.icon, title: operation.label, open: open,
-                           failed: operation.status == "failed", command: operation.commandSummary, toggle: toggle)
+                           failed: operation.status == "failed", active: operation.status == "running",
+                           command: operation.commandSummary, toggle: toggle)
             if open {
                 if operation.isWeb {
                     HelixSourceGrid(operation: operation)
@@ -397,7 +410,7 @@ struct HelixLogButton: View {
             if let code = data["exit_code"] as? NSNumber {
                 Text("✕ Exit " + code.stringValue).foregroundStyle(.red)
             } else { Text("✕ Failed").foregroundStyle(.red) }
-        case "running": Text("Running")
+        case "running": Text("Running").helixShimmer()
         case "cancelled": Text("Cancelled")
         default: Text("Outcome unknown")
         }

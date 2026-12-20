@@ -571,14 +571,68 @@ async fn stale_account_and_scope_never_enable_a_write() {
             .await;
         assert_eq!(write_outcome(&result), WriteOutcome::NotStarted);
     }
-    let state = gmail.state.lock().await;
-    assert!(state.validate_logout(None).is_err());
-    assert!(
-        state
-            .validate_logout(Some("other@example.invalid"))
-            .is_err()
-    );
-    assert!(!state.generation.is_cancelled());
+    assert!(!gmail.state.lock().await.generation.is_cancelled());
+}
+
+#[tokio::test]
+async fn changing_access_cannot_switch_mailboxes_or_clear_the_existing_grant() {
+    let gmail = Gmail::new(Path::new("/fixture")).unwrap();
+    let owner = {
+        let mut state = gmail.state.lock().await;
+        state.loaded = true;
+        state.credentials.session = Some(serde_json::from_value(json!({
+            "account":ACCOUNT,"access":"readonly","token":"test","refresh":"test","expires":u64::MAX,
+        })).unwrap());
+        state.generation.clone()
+    };
+    for cmd in ["login", "logout"] {
+        for expected in [Value::Null, json!("other@example.invalid")] {
+            let result = gmail
+                .command(cmd, json!({"account":expected, "access":"modify"}))
+                .await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("account has changed")
+            );
+        }
+    }
+    let status = gmail.command("status", json!({})).await.unwrap();
+    assert_eq!(status["access"], "readonly");
+    assert_eq!(status["account"], ACCOUNT);
+    assert!(!owner.is_cancelled());
+}
+
+#[tokio::test]
+async fn a_new_grant_retires_the_previous_scope_and_attachment_cache() -> Result<()> {
+    let gmail = Gmail::new(Path::new("/fixture"))?;
+    let mut state = gmail.state.lock().await;
+    state.loaded = true;
+    let grant = |access: &str| {
+        serde_json::from_value(json!({"session":{
+            "account":ACCOUNT,"access":access,"token":"test","refresh":"test","expires":u64::MAX
+        }}))
+    };
+    state.install(grant("modify")?, true);
+    let old = state.generation.clone();
+    let attachments = state.attachments.clone();
+    state.install(grant("readonly")?, true);
+    assert!(old.is_cancelled() && !state.generation.is_cancelled());
+    assert!(!Arc::ptr_eq(&state.attachments, &attachments));
+    drop(state);
+
+    let result = gmail
+        .execute_with_intent(
+            ACCOUNT,
+            "op",
+            json!({"action":"trash","ids":["m1"]}),
+            CancellationToken::new(),
+            || panic!("Used the previous grant after changing access"),
+        )
+        .await;
+    assert_eq!(write_outcome(&result), WriteOutcome::NotStarted);
+    Ok(())
 }
 
 #[tokio::test]

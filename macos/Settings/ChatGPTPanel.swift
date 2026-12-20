@@ -12,10 +12,15 @@ struct PlanStatus: Decodable {
         let pending_removal: Bool?
     }
 
+    struct Model: Decodable {
+        let display_name: String
+    }
+
     let connected, plan_enabled, usage_limited: Bool
     let pending_removal: Bool?
     let account, display_name, model, notice: String?
     let accounts: [Account]
+    let models: [Model]?
     let persistent_available: Bool?
     let capabilities: Capabilities?
     let usage_resets_at: Int64?
@@ -27,17 +32,25 @@ struct PlanStatus: Decodable {
     }
 
     var availabilityIssue: (title: String, detail: String)? {
-        guard model != nil else { return ("Astra is unavailable", "Check this account’s model access.") }
+        guard model != nil else {
+            return ("Astra is unavailable", models?.isEmpty == false
+                ? "Choose another model in the chat." : "Check this account’s model access.")
+        }
         switch (persistent_available == false, capabilities?.web_search == "Unavailable") {
         case (true, true):
-            return ("Persistent and web search are unavailable", "Choose a fixed effort for local continuation.")
+            return ("Astra can’t use Persistent or web search", "Choose a fixed effort to continue without search.")
         case (true, false):
-            return ("Persistent is unavailable", "Choose a fixed effort for local continuation.")
+            return ("Persistent is unavailable for Astra", "Choose a fixed effort to continue.")
         case (false, true):
-            return ("Web search is unavailable", "You can still chat without web search.")
+            return ("Web search is unavailable for Astra", "You can still chat without web search.")
         default:
             return nil
         }
+    }
+
+    var modelSummary: String {
+        guard let models, !models.isEmpty else { return "ChatGPT plan" }
+        return models.count == 1 ? models[0].display_name : "\(models.count) models available"
     }
 
     @MainActor var accountName: String? {
@@ -82,7 +95,7 @@ struct ChatGPTPanel: View {
                 if let name = status.accountName {
                     Text(name).fontWeight(.medium)
                 }
-                Text("Sign in to use Astra with your ChatGPT plan or credits.")
+                Text("Sign in to use your ChatGPT plan or credits.")
                 login(status.account)
             }
             if !status.accounts.isEmpty {
@@ -137,7 +150,7 @@ struct ChatGPTPanel: View {
                     VStack(alignment: .leading) { usageActions(id) }
                 }
             } else {
-                SettingsRow(status.model == nil ? "ChatGPT plan" : "GPT-6.3 Astra",
+                SettingsRow(status.modelSummary,
                             detail: "Requests use your ChatGPT plan or credits.") {
                     Button(action: HelixFormat.manageUsage) {
                         HStack(spacing: 5) {

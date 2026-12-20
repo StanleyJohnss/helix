@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
                 result.check_returncode()
                 if form.wait(timeout=5) != 0:
                     raise RuntimeError("Unexpected final state of the AX fixture")
-                print("Verified live — Accessibility on the isolated form, secure field, window change and handoff")
+                print("Verified live — app focus, Accessibility on the isolated form, window change, wheel target and handoff")
         finally:
             if form.poll() is None:
                 form.terminate()

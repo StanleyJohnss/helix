@@ -18,12 +18,11 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     private let script: String?
     @Published private(set) var isPresented = false
     private var generation = UUID()
-    @Published private var executing: (owner: String, surface: String, passive: Bool)?
+    @Published private var executing: (owner: String, surface: String, action: String, passive: Bool)?
     private var ownedSurface: String?
     @Published private(set) var owner: String?
     @Published private(set) var paused = false
     @Published private(set) var clearing = false
-    @Published private(set) var state = "You’re in control"
     @Published private(set) var tabs: [HelixWebTab] = []
     @Published private(set) var current: HelixWebTab?
 
@@ -37,6 +36,13 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         return owner
     }
     var hasControl: Bool { controlOwner != nil }
+
+    var state: String {
+        if paused { return "Control paused" }
+        if executing?.surface == "browser" && executing?.action == "open" { return "Opening a page" }
+        guard let activeSurface else { return "You’re in control" }
+        return activeSurface == "mac" ? "Using Mac controls" : "Using the browser"
+    }
 
     private override convenience init() {
         #if HELIX_UI_TESTING
@@ -118,7 +124,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         }
         tab.newPage = { [weak self, weak tab] config in
             guard let self, let tab, self.visible(tab), !self.clearing else { return nil }
-            let child = self.add(nil, owner: tab.owner == self.owner ? self.owner : nil, popup: config)
+            let child = self.add(nil, owner: tab.owner == self.controlOwner ? tab.owner : nil, popup: config)
             return child.web
         }
         if popup != nil {
@@ -191,13 +197,11 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         stopTabs(owner: controller)
         suspendInput()
         paused = true
-        state = "Control paused"
         return true
     }
 
     func resume() {
         paused = false
-        state = "You’re in control"
     }
 
     // A hidden window invalidates outstanding handles. Only a manual
@@ -209,10 +213,13 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         // Only an in-flight reply needs to be interrupted. An idle Chrome
         // attachment belongs to the user and can serve the next request.
         if executing?.surface == "personal" { personal.disconnect() }
+        // A script can open a popup, changing the selected tab while it runs.
+        if let executing, executing.action == "js" {
+            for tab in tabs where tab.owner == executing.owner { tab.cancelJavaScript() }
+        }
         executing = nil
         ownedSurface = nil
         owner = nil
-        state = "You’re in control"
     }
 
     func cancel(owner: String) {
@@ -254,7 +261,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         let passive = action == "status" || action == "tabs"
         if !passive, owner != caller { suspendInput() }
         let lease = generation
-        executing = (caller, surface, passive)
+        executing = (caller, surface, action, passive)
         defer { if generation == lease { executing = nil } }
         let active = { [weak self] in
             !Task.isCancelled && self?.generation == lease && HelixBrowserSafety.unlocked()
@@ -277,12 +284,12 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             } else if result["ok"] as? Bool == true, !passive {
                 owner = caller
                 ownedSurface = surface
-                state = surface == "mac" ? "Using Mac controls" : "Using the browser"
             }
             return result
         } catch {
             return ["ok": false, "error": (error as? HelixBrowserError)?.message ?? "The app or page did not confirm this action.",
-                    "outcome_unknown": !(error is HelixBrowserError) && ["click", "type", "key", "scroll", "upload"].contains(action)]
+                    "outcome_unknown": !(error is HelixBrowserError) &&
+                        ["click", "type", "key", "scroll", "upload", "activate", "focus", "js"].contains(action)]
         }
     }
 
@@ -299,7 +306,6 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             let tab = add(nil, owner: caller)
             owner = caller
             ownedSurface = "browser"
-            state = "Opening a page"
             do {
                 try await reveal(tab, active: active)
             } catch {
@@ -331,13 +337,13 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             return ["ok": true, "loading": tab.loading, "selected": current === tab, "visible": visible(tab),
                     "file_status": tab.transfer, "origin": tab.origin ?? ""]
         }
-        guard ["read", "type", "click", "snapshot", "scroll", "upload"].contains(action)
+        guard ["read", "type", "key", "js", "click", "snapshot", "scroll", "upload"].contains(action)
             else { throw HelixBrowserError("Unsupported browser action.") }
         guard visible(tab) else { throw HelixBrowserError("Select the intended tab in the Helix browser panel first.") }
         var result = try await tab.interact(request, lease: generation.uuidString) {
             active() && visible(tab)
         }
-        if result["ok"] as? Bool == true, action == "read" || action == "snapshot" {
+        if result["ok"] as? Bool == true, action == "read" || action == "snapshot" || action == "js" {
             guard visible(tab) else { throw HelixBrowserError("The page changed.") }
             result["origin"] = tab.origin ?? ""
             result["tab"] = tab.id

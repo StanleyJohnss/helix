@@ -171,18 +171,18 @@ def feed_url():
 
 def compile_helpers(item):
     """Cache each signed helper group with its exact resources and compiler inputs."""
-    name, cache = item
+    name, (cache, args) = item
     if not cache.exists():
         cache.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".build.", suffix=".noindex", dir=cache.parent) as scratch:
             app = Path(scratch) / "Helix.app"
             (app / "Contents/MacOS").mkdir(parents=True)
-            run(ROOT / "macos" / name / "build.sh", app)
+            run(ROOT / "macos" / name / "build.sh", app, *args)
             (app / "Contents").rename(cache)
     return cache
 
 
-def helpers(build):
+def helpers(build, local_wake):
     sdk = subprocess.check_output(["xcrun", "--show-sdk-path"]).decode().strip()
     swift = subprocess.check_output(["xcrun", "swiftc", "--version"], stderr=subprocess.STDOUT).decode().strip()
     result = {}
@@ -192,8 +192,9 @@ def helpers(build):
     }.items():
         source = ROOT / "macos" / name
         files = [source / "build.sh"] + sorted(p for g in patterns for p in source.glob(g) if p.is_file())
-        tag = fingerprint(files, IDENTITY, sdk, swift, os.environ["MACOSX_DEPLOYMENT_TARGET"])
-        result[name] = build.parent / "helix-helpers" / name / tag
+        args = ["--local-wake"] if name == "System" and local_wake else []
+        tag = fingerprint(files, IDENTITY, sdk, swift, os.environ["MACOSX_DEPLOYMENT_TARGET"], args)
+        result[name] = (build.parent / "helix-helpers" / name / tag, args)
     return result
 
 
@@ -256,6 +257,11 @@ def package(build, tools, out, private, fixture, requested, installed_copy):
         info["HelixUpdateFeed"] = address
     else:
         info["HelixUserUpdateDirectory"] = USER_FEED
+    # The client ID is public. Secrets and mailbox credentials stay in Keychain.
+    if not fixture and (client_id := os.environ.get("HELIX_GOOGLE_CLIENT_ID", "").strip()):
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+\.apps\.googleusercontent\.com", client_id):
+            raise ValueError("HELIX_GOOGLE_CLIENT_ID must be a Google desktop client ID.")
+        info["HelixGoogleClientID"] = client_id
     if installed_copy:
         owned_folder(out)
         if (ROOT / "dist/Helix.app").exists() or (ROOT / "dist/Helix.app").is_symlink():
@@ -280,9 +286,12 @@ def package(build, tools, out, private, fixture, requested, installed_copy):
                      for f in ("InterVariable.ttf", "InterVariable-Italic.ttf", "Inter-OFL.txt"))
     resources.append(tools / "ripgrep-15.2.0.txt")
     binaries = [build / n for n in ("Helix", "helix-service", "helix-update", "helix-worker")] + [tools / "bin/rg"]
-    components = helpers(build)
+    local_wake = not fixture and IDENTITY == "-"
+    if local_wake:
+        info["HelixLocalWake"] = True
+    components = helpers(build, local_wake)
     digest = fingerprint([Path(__file__), ROOT / "scripts/build.sh"] + resources + binaries,
-                         info, IDENTITY, [dir.name for dir in components.values()])
+                         info, IDENTITY, [cache.name for cache, _ in components.values()])
     installed = int(old.get("HelixBuild", 0))
     pending = pending_inputs(private, feed, installed)
     if not requested and not pending and old.get("HelixInputs") == digest:

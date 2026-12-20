@@ -8,7 +8,7 @@ const INSTRUCTIONS: &str = "Name this conversation in the language of the first 
 
 pub fn init(db: &Connection) -> Result<()> {
     // Only the ID and a guard for the local fallback are buffered. Invalidation
-    // survives a rename followed by a rename back while Astra is responding.
+    // survives a rename followed by a rename back while the model is responding.
     db.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS title_intents(
             run TEXT PRIMARY KEY, thread TEXT UNIQUE NOT NULL, fallback TEXT NOT NULL
@@ -71,43 +71,40 @@ struct Job {
     id: String,
     run: String,
     account: String,
+    model: String,
     started: i64,
     input: String,
 }
 
 impl Job {
     fn body(&self) -> Value {
-        json!({"instructions":INSTRUCTIONS, "reasoning":{"effort":"low"},
+        json!({"model":self.model,"instructions":INSTRUCTIONS, "reasoning":{"effort":"low"},
             "input":[{"role":"user","content":self.input}]})
     }
 }
 
-fn connected(app: &Service, account: &str) -> bool {
-    let profiles = app.profiles.lock();
-    profiles["provider"]["account"] == account
-        && profiles["provider"]["effort_levels"]
-            .as_array()
-            .is_none_or(|levels| levels.iter().any(|level| level == "low"))
-        && commands::validate_accounts(&profiles, &json!({"account":account})).is_ok()
+fn connected(app: &Service, account: &str, model: &str) -> bool {
+    commands::validate_accounts(app, &json!({"model":model,"effort":"low"}))
+        .is_ok_and(|(active, _)| active == account)
 }
 
 fn reserve(app: &Service, db: &Connection, run: &str) -> Result<Option<Job>> {
     // Bound only the length of the first message. Code, paths and line breaks
     // stay intact. History, instructions and attachments are never expanded.
-    let row: Option<(String, String, String, String)> = db.query_row(
-        "SELECT r.account,t.title,q.fallback,
+    let row: Option<(String, String, String, String, String)> = db.query_row(
+        "SELECT r.account,r.model,t.title,q.fallback,
             (SELECT substr(text,1,1024) FROM events WHERE run=r.id AND kind='user' ORDER BY id LIMIT 1)
          FROM title_intents q JOIN runs r ON r.id=q.run JOIN threads t ON t.id=r.thread
-         WHERE q.run=? AND r.thread=q.thread AND r.parent IS NULL AND r.scheduled=0 AND r.revision=1
+         WHERE q.run=? AND r.thread=q.thread AND r.parent IS NULL AND r.scheduled=0 AND r.revision=1 AND r.model IS NOT NULL
            AND r.status IN ('running','waiting','completed')
            AND NOT EXISTS(SELECT 1 FROM requests WHERE run=r.id AND kind='title')",
         [run],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     ).optional()?;
-    let Some((account, title, expected, input)) = row else {
+    let Some((account, model, title, expected, input)) = row else {
         return Ok(None);
     };
-    if input.trim().is_empty() || digest(title) != expected || !connected(app, &account) {
+    if input.trim().is_empty() || digest(title) != expected || !connected(app, &account, &model) {
         db.execute("DELETE FROM title_intents WHERE run=?", [run])?;
         return Ok(None);
     };
@@ -121,6 +118,7 @@ fn reserve(app: &Service, db: &Connection, run: &str) -> Result<Option<Job>> {
         id,
         run: run.to_owned(),
         account,
+        model,
         started,
         input,
     }))
@@ -217,7 +215,7 @@ async fn generate(app: &App, job: &Job, attempts: helix_provider::Attempts) -> R
                 if current != cursor {
                     cursor = current;
                     let valid = find(&app.db.lock(), "SELECT run FROM title_intents WHERE run=?", [&job.run])?;
-                    ensure!(valid.is_some() && connected(app, &job.account), "Title no longer needed");
+                    ensure!(valid.is_some() && connected(app, &job.account, &job.model), "Title no longer needed");
                 }
             }
             result = &mut stream => return result,
@@ -267,7 +265,7 @@ async fn run(app: &App, owner: &str) -> Result<()> {
         } else {
             "failed"
         };
-        let allowed = status == "completed" && connected(app, &job.account);
+        let allowed = status == "completed" && connected(app, &job.account, &job.model);
         settle(
             db,
             &job,
@@ -362,7 +360,7 @@ mod tests {
         let job = app.transaction(|db| reserve(&app, db, &r.id))?.unwrap();
         assert_eq!(
             job.body(),
-            json!({"instructions":INSTRUCTIONS,
+            json!({"model":"gpt-6.3-astra","instructions":INSTRUCTIONS,
             "reasoning":{"effort":"low"},"input":[{"role":"user","content":INITIAL_MESSAGE}]})
         );
         assert!(app.transaction(|db| reserve(&app, db, &r.id))?.is_none());

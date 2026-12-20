@@ -1,6 +1,16 @@
 // A dedicated, disposable foreground app. The AX check never selects another app.
 import AppKit
 
+private final class ScrollTarget: NSView {
+    var received = false
+
+    override func scrollWheel(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        received = abs(point.x - bounds.midX) < 1 && abs(point.y - bounds.midY) < 1 &&
+            event.scrollingDeltaY == -48 && event.scrollingDeltaX == 12
+    }
+}
+
 @main
 @MainActor
 final class FixtureForm: NSObject, NSApplicationDelegate {
@@ -11,6 +21,7 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
     private let protected = NSSecureTextField(string: "fixture-hidden-value")
     private let second = NSTextField(string: "Second window")
     private let keyboard = NSTextField(string: "Replace me")
+    private let target = ScrollTarget(frame: NSRect(x: 18, y: 23, width: 264, height: 44))
     private let scratch = URL(fileURLWithPath: CommandLine.arguments[1])
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -21,15 +32,16 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = bar
         main = makeWindow([name, city, protected])
         other = makeWindow([second, keyboard])
+        other.contentView?.addSubview(target)
         // Plenty of real accessibility entries to exercise large-window capture.
         for i in 0..<340 {
             let label = NSTextField(labelWithString: "Row \(i)")
             label.frame = NSRect(x: 18 + i % 200, y: 4 + i / 200, width: 1, height: 1)
             other.contentView?.addSubview(label)
         }
-        main.makeKeyAndOrderFront(nil)
+        main.orderBack(nil)
         main.makeFirstResponder(name)
-        NSApp.activate(ignoringOtherApps: true)
+        try? Data().write(to: scratch.appendingPathComponent("ready"))
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { exit(1) }
         checkSwap()
     }
@@ -57,7 +69,7 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
 
     private func verify() {
         if FileManager.default.fileExists(atPath: scratch.appendingPathComponent("done").path) {
-            exit(name.stringValue == "Ada" && city.stringValue == "Harbor" &&
+            exit(target.received && name.stringValue == "Ada" && city.stringValue == "Harbor" &&
                  protected.stringValue == "fixture-hidden-value" && second.stringValue == "Second window" &&
                  keyboard.stringValue == "Résumé · 日本語" ? 0 : 1)
         } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.verify() } }

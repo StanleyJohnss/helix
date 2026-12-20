@@ -21,6 +21,7 @@ pub struct Wire {
     protocol: Option<&'static str>,
     cancel: CancellationToken,
     deadline: Option<Instant>,
+    reusable: bool,
 }
 
 enum Transport {
@@ -91,7 +92,17 @@ impl Wire {
             protocol: Some(MODERN),
             cancel,
             deadline,
+            reusable: true,
         }
+    }
+
+    pub fn begin(&mut self, cancel: CancellationToken, seconds: Option<u64>) {
+        self.cancel = cancel;
+        self.deadline = deadline(seconds);
+    }
+
+    pub fn reusable(&self) -> bool {
+        self.reusable
     }
 
     pub async fn close(&mut self) {
@@ -206,6 +217,9 @@ impl Wire {
             deadline = Some(deadline.map_or(probe, |at| at.min(probe)));
         }
         let cancel = self.cancel.clone();
+        // Never put a wire with a partial write or an outstanding reply back
+        // into the pool. A matched JSON-RPC error is a complete reply.
+        self.reusable = false;
         let cancelled = tokio::select! {
             biased;
             _ = cancel.cancelled() => true,
@@ -213,7 +227,13 @@ impl Wire {
             result = async {
                 self.send(&request, schema).await?;
                 self.receive().await
-            } => return result,
+            } => {
+                if let Transport::Http(http) = &mut self.transport {
+                    http.end_response();
+                }
+                self.reusable = result.is_ok();
+                return result;
+            },
         };
         if method == "server/discover" && !cancelled {
             // Queue initialize without cancelling a slow-starting server.

@@ -83,6 +83,18 @@ struct MacAccessChecks {
 
     static func main() async throws {
         try await screenOnly()
+        let settings = Probe()
+        let afterGrant = HelixMacAccess(accessibility: { false }, preflight: settings.query, verifyWindows: {
+            settings.checks += 1
+            return try settings.verification.get()
+        })
+        await afterGrant.refreshAfterActivation(delays: [.zero])
+        try require(settings.checks == 0, "Ordinary focus requested Screen Recording")
+        afterGrant.openingScreenSettings()
+        await afterGrant.refreshAfterActivation(delays: [.zero])
+        await afterGrant.refreshAfterActivation(delays: [.zero])
+        try require(settings.checks == 1 && afterGrant.status()["screen_capture"] as? Bool == true,
+                    "Returning from System Settings lost a grant because preflight was stale")
         let probe = Probe()
         let access = HelixMacAccess(accessibility: { probe.trusted }, preflight: probe.query)
         func enumerate() async throws {

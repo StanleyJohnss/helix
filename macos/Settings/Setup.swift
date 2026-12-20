@@ -98,7 +98,7 @@ struct HelixSetupView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Set up Helix")
                         .font(.system(size: 21, weight: .semibold)).accessibilityAddTraits(.isHeader)
-                    Text("Astra uses your ChatGPT plan or credits.").foregroundStyle(.secondary)
+                    Text("Helix uses your ChatGPT plan or credits.").foregroundStyle(.secondary)
                 }
             }
             if service.stopped {
@@ -211,7 +211,7 @@ struct HelixSetupView: View {
         if login == .enabled { return "Starts at login" }
         if wake == .enabled { return "Wake enabled" }
         if login != .off { return login.rawValue }
-        return wake == .developerID ? "Off" : wake.rawValue
+        return wake.rawValue
     }
 
     private func refreshPermissions() {

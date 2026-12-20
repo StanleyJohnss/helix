@@ -26,6 +26,25 @@ pub async fn tool(app: &App, r: &Run, args: &Value, cancel: &CancellationToken) 
     result.finish(&r.context(&db, &app.root)?)
 }
 
+/// Read-only UI projection, never a general memory tool dispatch.
+pub fn memory_history(app: &App, args: &Value) -> Result<Value> {
+    let db = app.db.lock();
+    let r = Run::get(&db, required(args, "run")?)?;
+    ensure!(r.thread == required(args, "thread")?, "The chat changed.");
+    let memory = r.history(&db, &app.root);
+    let mut result = if args["revision"].is_null() {
+        memory.command(json!({"op":"history","before":args["before"]}))?
+    } else {
+        let revision = args["revision"]
+            .as_i64()
+            .context("Invalid memory version.")?;
+        json!({"revision":revision,"note":memory.note(revision)?})
+    };
+    result["thread"] = json!(r.thread);
+    result["run"] = json!(r.id);
+    Ok(result)
+}
+
 pub async fn viewer(app: &App, args: &Value, command: bool) -> Result<Value> {
     let run = required(args, "run")?;
     let id = required(args, "source_id")?;

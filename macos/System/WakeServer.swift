@@ -32,14 +32,16 @@ private final class Session: NSObject, WakeProtocol {
 
 final class WakeServer: NSObject, NSXPCListenerDelegate {
     let queue: WakeQueue
+    private let owner: uid_t?
 
-    init(queue: WakeQueue) {
+    init(queue: WakeQueue, owner: uid_t? = nil) {
         self.queue = queue
+        self.owner = owner
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         let uid = connection.effectiveUserIdentifier
-        guard uid != 0, uid < uid_t.max - 1 else { return false }
+        guard uid != 0, uid < uid_t.max - 1, owner == nil || owner == uid else { return false }
         connection.exportedInterface = NSXPCInterface(with: WakeProtocol.self)
         connection.exportedObject = Session(uid: uid, queue: queue)
         connection.activate()

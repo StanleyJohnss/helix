@@ -1,83 +1,126 @@
 import SwiftUI
 
-/// A display label describes an observed service state. Tool input, raw event
-/// text and model-internal events never become a live status.
+/// Service stages decide whether work is in flight. A model-supplied title
+/// can describe an action without displaying its command or output here.
 struct HelixRunProgress {
     let label: String
-    let icon: String
+    var detail = ""
 
-    init(_ label: String, _ icon: String) {
-        self.label = label
-        self.icon = icon
+    static func live(_ run: HelixObject, history: @autoclosure () -> [HelixObject], background: String = "") -> Self {
+        let stage = run.string("stage")
+        if ["command", "tool", "agent", "search"].contains(stage) {
+            return Self(label: "Working", detail: action(run, history: history()))
+        }
+        if !background.isEmpty { return Self(label: "Working", detail: background) }
+        if stage == "streaming" {
+            let message = history().last {
+                $0.string("run") == run.recordID && ["assistant", "commentary"].contains($0.string("kind"))
+                    && $0.object("data").flag("streaming")
+            }
+            return Self(label: message?.string("kind") == "commentary" ? "Writing an update" : "Writing a reply")
+        }
+        // Includes queueing, request preparation and the first-token gap.
+        return Self(label: "Thinking")
     }
 
-    static func live(_ run: HelixObject, history: [HelixObject], question: HelixObject?) -> Self {
+    // Code Mode can call more tools. A nested receipt returns the display
+    // to the enclosing action. Unrelated activity must not replace its title.
+    private static func action(_ run: HelixObject, history: [HelixObject]) -> String {
         let stage = run.string("stage")
-        if run.string("status") == "paused" { return Self("Paused", "pause.circle") }
-        if run.string("status") == "waiting" {
-            switch stage {
-            case "wait_answer": return Self("Waiting for your answer", "questionmark.bubble")
-            case "wait_job": return Self("Waiting for a command", "terminal")
-            case "wait_agent": return Self("Waiting for an agent", "person.2")
-            case "wait_file": return Self("Waiting for a file", "doc")
-            case "wait_interface": return Self("Waiting for the Helix window", "macwindow")
-            case "wait_timer": return Self("Waiting for the timer", "timer")
-            default:
-                if question != nil {
-                    return Self("Waiting for your answer", "questionmark.bubble")
+        var finished = Set<String>()
+        var search: String?
+        for event in history.reversed() where event.string("run") == run.recordID {
+            let data = event.object("data")
+            let operation = data.string("operation_id")
+            switch event.string("kind") {
+            case "result": finished.insert(operation)
+            case "activity" where stage == "search" && data.string("tool") == "web_search":
+                if search == nil && data.string("status") == "running" { search = data.string("activity") }
+            case "tool" where data.string("status") == "running" && !finished.contains(operation):
+                let tool = data.string("tool")
+                if stage == "search" && tool != "research" { continue }
+                let title = data.string("title").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !title.isEmpty { return title }
+                switch tool {
+                case "workspace":
+                    switch data.string("activity") {
+                    case "read": return "Reading a file"
+                    case "search": return "Searching files"
+                    default: return event.string("text", "Running a command")
+                    }
+                case "screen": return event.string("text") == "Mac app" ? "Using a Mac app" : "Using the browser"
+                case "memory": return "Using saved context"
+                case "gmail": return "Using Gmail"
+                case "research": break
+                default: return event.string("text", "Using a tool")
                 }
-                return Self("Waiting for an event", "clock")
-            }
-        }
-        if run.string("status") == "ready" || stage == "queued" { return Self("Queued", "clock") }
-        if stage == "thinking" { return Self("Thinking", "sparkles") }
-        let latest = history.last {
-            $0.string("run") == run.recordID && ["assistant", "commentary", "tool", "activity"].contains($0.string("kind"))
-        }
-        let data = latest?.object("data") ?? [:]
-        if stage == "streaming" || (data.flag("streaming") && ["model", "search", ""].contains(stage)) {
-            return latest?.string("kind") == "commentary" ? Self("Writing an update", "text.bubble")
-                                                         : Self("Writing a reply", "text.bubble")
-        }
-        if stage == "search" || data.string("tool") == "web_search" && data.string("status") == "running" {
-            switch data.string("activity") {
-            case "open_page": return Self("Opening a web page", "globe")
-            case "find_in_page": return Self("Searching a web page", "magnifyingglass")
-            default: return Self("Searching the web", "magnifyingglass")
-            }
-        }
-        switch stage {
-        case "model": return Self("Waiting for Astra", "ellipsis.bubble")
-        case "preparing": return Self("Preparing the request", "doc.text")
-        case "agent": return Self("Starting an agent", "person.2")
-        default: break
-        }
-        if data.string("status") == "running" {
-            switch data.string("tool") {
-            case "workspace":
-                switch data.string("activity") {
-                case "read": return Self("Reading a file", "doc.text")
-                case "edit": return Self("Editing a file", "pencil")
-                case "image": return Self("Inspecting an image", "photo")
-                case "search": return Self("Searching files", "magnifyingglass")
-                case "wait": return Self("Waiting for a file", "clock")
-                default: return Self("Running a command", "terminal")
-                }
-            case "gmail": return Self("Using Gmail", "envelope")
-            case "screen": return Self("Using an app", "macwindow")
-            case "memory": return Self("Using saved context", "doc.text")
-            case "artifact": return Self("Creating an interactive view", "chart.xyaxis.line")
-            case "extensions": return Self("Using an extension", "puzzlepiece.extension")
-            case "jobs": return Self("Checking background work", "list.bullet")
-            case "agent": return Self("Starting an agent", "person.2")
-            case "schedule": return Self("Preparing a schedule", "calendar")
-            case "help": return Self("Checking tool details", "doc.text")
             default: break
             }
         }
-        if stage == "command" { return Self("Running a command", "terminal") }
-        if stage == "tool" { return Self("Using a tool", "wrench") }
-        return Self("Task in progress", "circle.dotted")
+        switch stage {
+        case "search":
+            switch search {
+            case "open_page": return "Opening a web page"
+            case "find_in_page": return "Searching a web page"
+            default: return "Searching the web"
+            }
+        case "agent": return "Starting an agent"
+        case "command": return "Running a command"
+        default: return "Using a tool"
+        }
+    }
+}
+
+/// Only the glyphs shimmer. Keep disclosure targets, elapsed time, selection
+/// and layout independent of the animation, even during a streaming update.
+extension View {
+    func helixShimmer(_ active: Bool = true) -> some View {
+        modifier(HelixShimmer(active: active))
+    }
+}
+
+private struct HelixShimmer: ViewModifier {
+    let active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
+    @State private var sweep = false
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if active && !reduceMotion && contrast == .standard {
+                GeometryReader { geometry in
+                    let width = min(150, max(54, geometry.size.width * 0.66))
+                    let shine = scheme == .dark ? Color.white : Color.black
+                    LinearGradient(colors: [.clear, shine.opacity(0.28), shine, shine.opacity(0.28), .clear],
+                                   startPoint: .bottomLeading, endPoint: .topTrailing)
+                        .frame(width: width)
+                        .offset(x: sweep ? geometry.size.width : -width)
+                        .animation(.linear(duration: 1.85).repeatForever(autoreverses: false), value: sweep)
+                        .onAppear { sweep = true }
+                        .onDisappear { sweep = false }
+                }
+                .mask(content.foregroundStyle(.white))
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+struct HelixLiveLabel: View {
+    let progress: HelixRunProgress
+    var active = true
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(verbatim: progress.label).lineLimit(1).layoutPriority(1)
+            if !progress.detail.isEmpty {
+                Text(verbatim: "· " + progress.detail).lineLimit(1).help(progress.detail)
+            }
+        }
+        .foregroundStyle(Color.helixOutput)
+        .helixShimmer(active)
     }
 }
 
@@ -102,73 +145,21 @@ struct HelixRunClock: View {
     }
 
     @ViewBuilder private var content: some View {
-        if run.isActive {
-            let phase = progress ?? HelixRunProgress.live(run, history: [], question: nil)
-            if run.string("status") == "waiting" {
-                let note = run.string("wait_note")
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Image(systemName: note.isEmpty ? "list.bullet" : "clock")
-                        .frame(width: 16).accessibilityHidden(true)
-                    Text(note.isEmpty ? "Activity" : "Waiting")
-                        .font(type.medium(13)).fixedSize()
-                    if !note.isEmpty {
-                        Text("·").accessibilityHidden(true)
-                        Text(verbatim: note)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .foregroundStyle(Color.helixOutput)
-                .accessibilityElement(children: .combine)
-            } else {
-                HStack(spacing: 7) {
-                    if !["thinking", "model"].contains(run.string("stage")) {
-                        Image(systemName: phase.icon).frame(width: 16).accessibilityHidden(true)
-                    }
-                    HelixLiveLabel(label: phase.label, active: run.string("status") == "running")
-                    if run.string("mode") != "persistent" {
-                        Text("·")
-                        HelixElapsed(started: run.number("started"))
-                    }
-                }
-                .accessibilityElement(children: .combine)
+        if let progress {
+            HStack(spacing: 7) {
+                HelixLiveLabel(progress: progress)
+                Text("·").accessibilityHidden(true)
+                HelixElapsed(started: run.number("started"))
             }
+            .accessibilityElement(children: .combine)
+        } else if run.isActive {
+            // Persistent runs and waits have a single clock in the composer.
+            Label("Activity", systemImage: "list.bullet")
         } else {
             let status = run.string("status")
             let label = status == "failed" ? "Failed after" : status == "cancelled" ? "Stopped after" : "Worked for"
             Text("\(label) \(HelixFormat.elapsed(run.number("ended") - run.number("started")))")
                 .monospacedDigit()
         }
-    }
-}
-
-/// Keep the animation in the label. In particular, elapsed time and streaming
-/// updates shouldn't animate layout or the surrounding disclosure controls.
-private struct HelixLiveLabel: View {
-    let label: String
-    let active: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var sweep = false
-
-    var body: some View {
-        Text(label)
-            .overlay {
-                if active && !reduceMotion && contrast == .standard {
-                    GeometryReader { size in
-                        let width = min(size.size.width, 88)
-                        LinearGradient(colors: [.clear, .helixConversation, .clear],
-                                       startPoint: .leading, endPoint: .trailing)
-                            .frame(width: width)
-                            .offset(x: sweep ? size.size.width : -width)
-                            .animation(.linear(duration: 2.25).repeatForever(autoreverses: false), value: sweep)
-                            .onAppear { sweep = true }
-                            .onDisappear { sweep = false }
-                    }
-                    .mask(Text(label))
-                    .accessibilityHidden(true)
-                    .allowsHitTesting(false)
-                }
-            }
     }
 }

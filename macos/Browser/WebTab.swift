@@ -44,6 +44,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     #endif
     private var observations: Set<AnyCancellable> = []
     private var navigation = UUID()
+    private var bindings = UUID()
+    private var pendingScript: String?
     private var picker: NSSavePanel?
     private var activeDownload: (task: WKDownload, file: BrowserDownloadFile)?
     @Published private(set) var transfer = ""
@@ -59,6 +61,15 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     @Published private(set) var forward = false
 
     var origin: String? { HelixBrowserSafety.origin(web.url) }
+
+    // WebKit resends unhandled keys to NSApp. Swallow only our own exact
+    // events so a page shortcut cannot edit the draft or operate a Helix menu.
+    private static let pageKeys = NSHashTable<NSEvent>(options: [.weakMemory, .objectPointerPersonality])
+    private static let keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) {
+        isPageKey($0) ? nil : $0
+    }
+
+    static func isPageKey(_ event: NSEvent) -> Bool { pageKeys.contains(event) }
 
     init(store: WKWebsiteDataStore, owner: String?, script: String?, popup: WKWebViewConfiguration? = nil) {
         self.owner = owner
@@ -104,6 +115,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func stop() {
         dismissPicker()
+        cancelJavaScript()
         if let (download, file) = activeDownload {
             activeDownload = nil
             transfer = "Download cancelled"
@@ -292,6 +304,84 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
     }
 
+    private func keys(_ request: [String: Any]) throws -> (down: NSEvent, up: NSEvent) {
+        let key = try HelixMacEvents.key(request)
+        let failure = HelixBrowserError("The browser couldn’t create that keystroke.")
+        guard let window = web.window, Self.keyMonitor != nil,
+              let event = CGEvent(keyboardEventSource: nil, virtualKey: key.code, keyDown: true) else { throw failure }
+        event.flags = key.flags
+        // Keep a named letter stable when another keyboard layout is active.
+        if key.name.count == 1 && key.name.first?.isLetter == true {
+            let text = key.flags.contains(.maskShift) ? key.name.uppercased() : key.name
+            event.keyboardSetUnicodeString(stringLength: text.utf16.count, unicodeString: Array(text.utf16))
+        }
+        guard let native = NSEvent(cgEvent: event), let text = native.characters,
+              let base = native.charactersIgnoringModifiers else { throw failure }
+        func make(_ type: NSEvent.EventType) throws -> NSEvent {
+            guard let result = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: native.modifierFlags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: text, charactersIgnoringModifiers: base, isARepeat: false, keyCode: key.code) else { throw failure }
+            return result
+        }
+        return try (make(.keyDown), make(.keyUp))
+    }
+
+    func cancelJavaScript() {
+        guard let pendingScript else { return }
+        self.pendingScript = nil
+        web.callAsyncJavaScript("window.dispatchEvent(new Event(cancelEvent))",
+                                arguments: ["cancelEvent": pendingScript], in: nil, in: .page,
+                                completionHandler: nil)
+    }
+
+    private func javaScript(_ request: [String: Any], site: String, current: () -> Bool) async throws -> [String: Any] {
+        guard let body = request["script"] as? String, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw HelixBrowserError("Supply a JavaScript function body in script. Use return for the result.")
+        }
+        // Page scripts can change any control. Invalidate the isolated DOM
+        // adapter's handles without giving page code access to the adapter.
+        bindings = UUID()
+        let id = UUID().uuidString
+        pendingScript = id
+        defer { if pendingScript == id { pendingScript = nil } }
+        let source = """
+        if (location.origin !== expectedOrigin) throw new Error("The selected page changed.");
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        window.addEventListener(cancelEvent, cancel, {once: true});
+        try {
+            const cancelled = new Promise((_, reject) => controller.signal.addEventListener(
+                'abort', () => reject(new Error('Control ended.')), {once: true}));
+            const operation = (async (args, signal) => {
+                \(body)
+            })(args, controller.signal);
+            const value = await Promise.race([operation, cancelled]);
+            return JSON.stringify({ok: true, value: value ?? null});
+        } catch (error) {
+            return JSON.stringify({ok: false, error: String(error)});
+        } finally {
+            window.removeEventListener(cancelEvent, cancel);
+        }
+        """
+        func uncertain(_ error: String) -> [String: Any] {
+            ["ok": false, "outcome_unknown": true, "error": error]
+        }
+        let arguments: [String: Any] = ["args": request["args"] ?? NSNull(), "expectedOrigin": site, "cancelEvent": id]
+        do {
+            let result = try await web.callAsyncJavaScript(source, arguments: arguments, in: nil, contentWorld: .page)
+            guard current(), pendingScript == id else { return uncertain("The page changed. Check the result before retrying.") }
+            guard let json = result as? String, json.utf8.count <= HelixBrowserSafety.payloadBytes,
+                  let object = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
+                return uncertain("Return a smaller JSON value from the script.")
+            }
+            guard object["ok"] as? Bool == true else { return uncertain(object["error"] as? String ?? "JavaScript failed.") }
+            return ["ok": true, "result": object["value"] ?? NSNull()]
+        } catch {
+            let message = (error as NSError).userInfo["WKJavaScriptExceptionMessage"] as? String
+            return uncertain(message ?? error.localizedDescription)
+        }
+    }
+
     func interact(_ request: [String: Any], lease: String, active: () -> Bool) async throws -> [String: Any] {
         guard let site = origin, active(), !loading, failure == nil else {
             throw HelixBrowserError("Wait for the intended page to finish loading.")
@@ -299,6 +389,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         let page = navigation
         func current() -> Bool { active() && page == navigation && site == origin && !loading }
         let action = request["action"] as? String
+        if action == "js" { return try await javaScript(request, site: site, current: current) }
         if action == "snapshot" {
             // Capture the page as rendered, including WebKit's password masking.
             let config = WKSnapshotConfiguration()
@@ -312,7 +403,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             return encoded
         }
         guard let script else { throw HelixBrowserError("The browser interaction resource is missing. Rebuild Helix.") }
-        var arguments: [String: Any] = ["kind": "webkit", "lease": lease + page.uuidString, "origin": site]
+        let key = action == "key" ? try keys(request) : nil
+        var arguments: [String: Any] = ["kind": "webkit", "lease": lease + page.uuidString + bindings.uuidString, "origin": site]
         for key in ["dy", "action", "element", "text"] { arguments[key] = request[key] }
         let source = script + "\nreturn helixPage(request);"
         guard let result = try await web.callAsyncJavaScript(source, arguments: ["request": arguments],
@@ -320,6 +412,13 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         else { throw HelixBrowserError("The page did not confirm this action.") }
         // A successful click can start a navigation. Reads must describe the same document.
         if action == "read", !current() { throw HelixBrowserError("The page changed.") }
+        if let key, result["ok"] as? Bool == true {
+            guard current(), key.down.window === web.window else { throw HelixBrowserError("The page changed.") }
+            Self.pageKeys.add(key.down)
+            web.keyDown(with: key.down)
+            web.keyUp(with: key.up)
+            return ["ok": true, "posted": true]
+        }
         return result
     }
 }

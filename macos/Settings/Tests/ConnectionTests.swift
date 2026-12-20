@@ -8,6 +8,7 @@ final class Transport {
     var serviceChecks = 0
     var starting = false
     var login: CheckedContinuation<Void, Error>?
+    var instructions = "Original instructions"
 
     func serviceRunning() async -> Bool {
         serviceChecks += 1
@@ -23,6 +24,12 @@ final class Transport {
                     "accounts": [], "models": [], "capabilities": [:]] as [String: Any]
         case "gmail.status":
             return ["configured": true, "connected": false]
+        case "instructions.get":
+            return ["text": instructions]
+        case "instructions.set":
+            guard !stopped else { throw CocoaError(.fileWriteUnknown) }
+            instructions = args["text"] as! String
+            return ["text": instructions]
         case "wake.refresh":
             return [:]
         case "gmail.login":
@@ -47,6 +54,7 @@ struct ConnectionTests {
         localNames()
         switchAccountPanes()
         stoppedSettings()
+        instructionsDraft()
         backgroundRegistration()
         usageReset()
         cancelSignIn()
@@ -155,6 +163,8 @@ struct ConnectionTests {
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
         host.rootView = settings("background")
         until { transport.serviceChecks > 0 }
+        host.rootView = settings("instructions")
+        host.layoutSubtreeIfNeeded()
         precondition(transport.sent.isEmpty && transport.stopped)
         host.rootView = settings("gmail")
         host.layoutSubtreeIfNeeded()
@@ -162,6 +172,27 @@ struct ConnectionTests {
         until { transport.sent.contains("gmail.status") }
         precondition(transport.sent == ["gmail.status"])
         window.close()
+    }
+
+    static func instructionsDraft() {
+        let transport = Transport()
+        let session = InstructionsSession(transport)
+        session.load()
+        until { !session.pending }
+        precondition(session.draft == transport.instructions)
+        let text = "Keep line breaks.\n\n  Ask before deleting.\n"
+        session.draft = text
+        transport.stopped = true
+        session.save()
+        until { !session.pending }
+        precondition(session.error != nil && session.changed && session.draft == text)
+        transport.stopped = false
+        session.load()
+        session.save()
+        session.draft += "One more rule."
+        until { !session.pending }
+        precondition(transport.instructions == text && session.saved == text)
+        precondition(session.changed && session.draft == text + "One more rule.")
     }
 
     /// Reflect the state macOS accepted, even after a registration request

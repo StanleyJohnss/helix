@@ -233,7 +233,7 @@ struct BrowserChecks {
             return
         }
         try require(!String(describing: initial).contains("sensitive-fixture"), "A protected value escaped")
-        let form = try await action("snapshot")
+        let form = try await action("snapshot", extra: ["rect": NSNull()])
         try require(form["image_base64"] is String, "A visible masked password field blocked the screenshot")
         let link = try await handle("Action")
         let clickedAction = try await action("click", extra: ["element": link])
@@ -341,6 +341,46 @@ struct BrowserChecks {
                     "A redirect must expose the destination site")
         try require(await attached(broker.current), "The browser escaped the main window")
         let target = ["tab": first["tab"] as! String]
+        func scriptResult(_ script: String, args: [String: Any] = [:]) async throws -> Any {
+            let value = await run("js", ["tab": target["tab"]!, "script": script, "args": args])
+            guard value["ok"] as? Bool == true, let result = value["result"] else {
+                throw HelixBrowserError(value["error"] as? String ?? "Browser script failed")
+            }
+            return result
+        }
+        let draft = await run("read", target)
+        guard let fields = draft["elements"] as? [[String: Any]],
+              let initial = fields.first(where: { $0["label"] as? String == "Name" })?["id"] as? String else {
+            throw HelixBrowserError("Missing fixture field")
+        }
+        let page = try await scriptResult("""
+            window.keySeen = new Promise(resolve => document.addEventListener('keydown',
+                event => resolve(event.key + ':' + event.isTrusted), {once: true}));
+            return await Promise.resolve(document.querySelector(args.selector).value);
+            """, args: ["selector": "#city"])
+        try require(page as? String == "Harbor", "The async script did not receive its arguments")
+        let stale = await run("key", target.merging(["key": "enter", "element": initial]) { old, _ in old })
+        try require(stale["ok"] as? Bool == false, "JavaScript left stale page handles usable")
+        guard let web = broker.current?.web, window.makeFirstResponder(web) else {
+            throw HelixBrowserError("Browser key target is unavailable")
+        }
+        let escaped = await run("key", ["tab": target["tab"]!, "key": "escape",
+                                        "modifiers": NSNull(), "element": NSNull()])
+        let seen = try await scriptResult("return Promise.race([window.keySeen, new Promise(r => setTimeout(r, 1000))]);")
+        try require(escaped["posted"] as? Bool == true && seen as? String == "Escape:true" && !broker.paused,
+                    "A page key reached the Helix handoff shortcut or missed the page")
+        let fresh = await run("read", target)["elements"] as? [[String: Any]]
+        guard let name = fresh?.first(where: { $0["label"] as? String == "Name" })?["id"] as? String else {
+            throw HelixBrowserError("No field for the browser focus check")
+        }
+        let tabKey = await run("key", target.merging(["key": "tab", "element": name]) { old, _ in old })
+        let next = try await scriptResult("return document.activeElement.id;")
+        try require(tabKey["posted"] as? Bool == true && next as? String == "city",
+                    "Tab did not move focus from the requested field")
+        let failed = await run("js", target.merging(["script": "throw new Error('fixture failed');"]) { old, _ in old })
+        try require(failed["outcome_unknown"] as? Bool == true &&
+                    (failed["error"] as? String)?.contains("fixture failed") == true,
+                    "An exception after script dispatch was reported as a rejected action")
         let visible = await run("read", target)
         try require(visible["ok"] as? Bool == true, "The visible tab did not load")
         guard let controls = visible["elements"] as? [[String: Any]],
@@ -417,6 +457,25 @@ struct BrowserChecks {
         try require(broker.paused && broker.owner == nil, "Clicking in the web view did not return manual control")
         try require(await run("select", target)["ok"] as? Bool == false, "Manual takeover did not stop tab changes")
         broker.resume()
+        let waiting = Task {
+            await run("js", target.merging(["script": """
+                window.abortState = "running";
+                signal.addEventListener("abort", () => { window.abortState = "stopped"; });
+                await new Promise(() => {});
+                """]) { first, _ in first })
+        }
+        for _ in 0..<80 {
+            if try await tab.web.evaluateJavaScript("window.abortState") as? String == "running" { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(broker.hasControl && broker.owner == nil && broker.state == "Using the browser",
+                    "Settings missed an in-flight script before the first successful action")
+        broker.handoff()
+        let interrupted = await waiting.value
+        let abortState = try await tab.web.evaluateJavaScript("window.abortState") as? String
+        try require(interrupted["outcome_unknown"] as? Bool == true && abortState == "stopped",
+                    "A handoff left a browser script waiting")
+        broker.resume()
         window.orderOut(nil)
         let hidden = await run("open", ["url": root + "/hidden"])
         try require(hidden["ok"] as? Bool == false && broker.current?.web.url == nil && !broker.paused,
@@ -424,7 +483,7 @@ struct BrowserChecks {
         try require(!requestedActivation, "An agent tried to bring Helix to the front")
         await broker.clearProfile()
         try require(broker.tabs.isEmpty && broker.current == nil && !broker.isPresented, "Clearing left browser tabs behind")
-        print("Verified live — right browser panel, two tabs, caller isolation, hiding and manual control")
+        print("Verified live — native keys, async page scripts, cancellation, tab ownership and manual control")
     }
 
     @MainActor
@@ -437,7 +496,7 @@ struct BrowserChecks {
         let scratch = URL(fileURLWithPath: CommandLine.arguments[3])
         let pid = pid_t(CommandLine.arguments[4])!
         for _ in 0..<100 {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { break }
+            if FileManager.default.fileExists(atPath: scratch.appendingPathComponent("ready").path) { break }
             try await Task.sleep(for: .milliseconds(50))
         }
         guard bundle.hasPrefix("org.helix.fixture.form."), let fixture = NSRunningApplication(processIdentifier: pid),
@@ -445,6 +504,9 @@ struct BrowserChecks {
               fixture.bundleURL?.resolvingSymlinksInPath() == scratch.appendingPathComponent("Form.app").resolvingSymlinksInPath()
         else { throw HelixBrowserError("Unexpected fixture identity") }
         let broker = HelixBrowserBroker.shared
+        let focusedApp = await broker.execute(["owner": "fixture", "surface": "mac", "bundle": bundle, "action": "focus"])
+        try require(focusedApp["pid"] as? pid_t == pid && focusedApp["active"] as? Bool == true,
+                    focusedApp["error"] as? String ?? "The form did not take focus")
         func run(_ action: String, _ extra: [String: Any] = [:]) async throws -> [String: Any] {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, !fixture.isTerminated
                 else { throw HelixBrowserError("Dedicated test window is not active") }
@@ -482,11 +544,15 @@ struct BrowserChecks {
         }
         let read = try await run("read")
         guard let rows = read["elements"] as? [[String: Any]],
+              let height = read["window_height"] as? CGFloat,
               let field = rows.first(where: { $0["value"] as? String == "Replace me" }),
               let x = field["x"], let y = field["y"] else {
             throw HelixBrowserError("The second field has no click coordinates.")
         }
-        try require(try await run("click", ["x": x, "y": y])["ok"] as? Bool == true, "Coordinate click failed")
+        let wheel = try await run("scroll", ["x": 150, "y": height - 45, "dx": -12, "dy": 48, "element": NSNull()])
+        try require(wheel["posted"] as? Bool == true, wheel["error"] as? String ?? "Wheel event failed")
+        let click = try await run("click", ["x": x, "y": y, "element": NSNull(), "modifiers": NSNull()])
+        try require(click["ok"] as? Bool == true, "Coordinate click with null options failed")
         try await Task.sleep(for: .milliseconds(100))
         let focused = try await run("read")["elements"] as? [[String: Any]]
         try require(focused?.contains(where: { $0["value"] as? String == "Replace me" &&

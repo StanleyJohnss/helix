@@ -2,6 +2,8 @@
 mod launch;
 pub use launch::{check_install_path, project_root, user_command, user_env};
 
+mod bridge;
+pub use bridge::{CodeTools, ToolReply};
 mod capture;
 mod process;
 mod scratch;
@@ -150,6 +152,19 @@ impl Worker {
         args: Value,
         cancel: CancellationToken,
     ) -> Result<Value> {
+        self.execute_with_tools(job_id, cwd, output, args, cancel, None)
+            .await
+    }
+
+    pub async fn execute_with_tools(
+        &self,
+        job_id: &str,
+        cwd: &Path,
+        output: &Path,
+        args: Value,
+        cancel: CancellationToken,
+        tools: Option<&mut dyn CodeTools>,
+    ) -> Result<Value> {
         ensure!(!job_id.is_empty(), "Missing job ID");
         ensure!(!cancel.is_cancelled(), "Job cancelled before launch");
         let root = launch::workspace(cwd, self.private.as_deref())?;
@@ -235,6 +250,10 @@ impl Worker {
             cmd.env("HELIX_SCRATCH", scratch.path());
         }
         cmd.arg(op).arg(std::process::id().to_string());
+        let bridge = tools
+            .filter(|_| op == "code")
+            .map(|tools| bridge::Bridge::connect(&mut cmd, tools))
+            .transpose()?;
         let file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -244,6 +263,14 @@ impl Worker {
             .context("Cannot create private worker output")?;
         ensure!(!cancel.is_cancelled(), "Job cancelled before launch");
         let mut group = process::Group::spawn(&self.jobs, job_id, cmd, interactive, payload)?;
+        let callbacks = cancel.child_token();
+        let _cancel_on_drop = callbacks.clone().drop_guard();
+        let relay = async {
+            if let Some(bridge) = bridge {
+                // Peer disconnects are expected on script exit and signals.
+                let _ = bridge.serve(callbacks.clone()).await;
+            }
+        };
         let stdout = group.child.stdout.take().context("Missing stdout")?;
         let stderr = group.child.stderr.take().context("Missing stderr")?;
         let (finish_capture, stopped) = oneshot::channel();
@@ -256,8 +283,9 @@ impl Worker {
             }
         };
         let exit = group.exited();
-        tokio::pin!(exit, deadline);
+        tokio::pin!(exit, deadline, relay);
         let mut collected = None;
+        let mut closed = false;
         let reason = loop {
             tokio::select! {
                 biased;
@@ -265,9 +293,15 @@ impl Worker {
                 _ = &mut deadline => break Some("timeout"),
                 finished = &mut exit => { finished??; break None; }
                 result = &mut capture, if collected.is_none() => collected = Some(result?),
+                () = &mut relay, if !closed => closed = true,
             }
         };
+        callbacks.cancel();
         let status = group.finish().await?;
+        // Let the service record any in-flight effect's final disposition.
+        if !closed {
+            relay.await;
+        }
         let _ = finish_capture.send(());
         let recorded = match collected {
             Some(data) => data,
@@ -338,7 +372,9 @@ pub fn help() -> Value {
     json!({
         "bash": {"op":"bash", "command":"Bash script, -e and pipefail", "stdin":"optional",
                  "interactive":"true to keep stdin open", "timeout_secs":"optional positive seconds, omitted for no timeout"},
-        "code": {"op":"code", "script":"JavaScript function body. bash(command) returns combined output, patch(unifiedDiff) edits one file. Both throw on error. print(value) or return a value. Use bash() for network requests, project commands or Node.js. Optional timeout_secs applies to the whole script."},
+        "code": {"op":"code", "script":"JavaScript async function body. bash(command) returns combined output, patch(unifiedDiff) edits one file. tool(name, args = {}) calls any Helix function synchronously and returns its JSON result. Exceptions stop the script unless caught. For an uncertain action use error.operation_id to reconcile it before retrying. Check result fields such as ok and retry_allowed before continuing. print(value) or return a value. Optional timeout_secs applies to the whole script.",
+                 "example":"const stats = tool('memory', {op:'stats'}); return {stats, jobs:tool('jobs')}",
+                 "wait":"In foreground code, tool('wait', args) returns immediately and registers a chat wait after the turn. In background code it blocks only that script and returns resumed_by and optional source. An answer signal conveys no choice or permission."},
         "patch": {"op":"patch", "patch":"Unified diff for one UTF-8 project file, --- a/path and +++ b/path. Exact context required."},
         "image": {"op":"image", "path":"PNG, JPEG, GIF or WebP path up to 12 MiB."},
         "wait_file": {"op":"wait_file", "path":"Wait for a regular file to appear and remain stable for 250 ms", "timeout_secs":"optional positive seconds"},

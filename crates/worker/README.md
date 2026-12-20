@@ -1,13 +1,13 @@
 # Local tools on macOS
 
-The Rust service calls `Worker::with_private_root`, then `execute`. The service owns durable jobs, recovery, output history and cancellation. The model supplies only tool arguments. The service supplies the job ID, canonical project path, a fresh private spool path and a cancellation token. Install the `helix-worker` binary next to the service. The packaged app also puts its independent copy of `rg` there.
+The Rust service calls `Worker::with_private_root`, then `execute_with_tools`. The service owns durable jobs, recovery, output history and cancellation. The model supplies only tool arguments. The service supplies the job ID, canonical project path, a fresh private spool path, a cancellation token and the Code Mode tool dispatcher. Standalone worker callers can still use `execute` for local operations. Install the `helix-worker` binary next to the service. The packaged app also puts its independent copy of `rg` there.
 
 ## Operations
 
 | Operation | Arguments and behavior |
 |---|---|
 | `bash` | `command`, optional `stdin` and `interactive`. Helix finds Bash on `PATH` and starts it with `-e -o pipefail` in the project. Send later input through `jobs` with `job`, `stdin` and optional `eof`. `signal` accepts `INT`, `TERM` or `KILL`. Stdin is a pipe. |
-| `code` | `script` is a JavaScript async function body in QuickJS. `bash(command)` returns combined text. `patch(diff)` returns an edit summary. Failures throw and stop dependent statements unless the script catches them. Use `print(value)` or `return`. Call network clients, Node.js or other installed programs through `bash()`. |
+| `code` | `script` is a JavaScript async function body in QuickJS. `bash(command)` returns combined text. `patch(diff)` returns an edit summary. `tool(name, args)` calls a Helix tool in the same run. Use `print(value)` or `return`. Call network clients, Node.js or other installed programs through `bash()`. |
 | `patch` | `patch` is a unified diff for one existing UTF-8 project file. Supply `--- a/path` and `+++ b/path`. Each hunk must still match at its old location. Atomic replacement follows a symbolic link to its target and preserves basic permission bits. Other hard links keep the original file. Extended attributes and ACLs may change. |
 | `image` | `path` names a PNG, JPEG, WebP or GIF up to 12 MiB. Decode under limits before returning the original bytes, dimensions and MIME type. |
 | `wait_file` | `path` names a regular file. The file and its parent directory can appear after registration. Two matching observations 250 ms apart report readiness. A writer that pauses longer can appear finished. Prefer a final rename by the producer. |
@@ -26,6 +26,32 @@ For a temporary project containing `sample.txt` with one line `old`, compare a p
 ```
 
 A failed check leaves any already completed edit in place. Read back the result before deciding whether to retry.
+
+## Helix tools in Code Mode
+
+`tool(name, args = {})` runs one Helix function synchronously and returns its JSON result. Pass the same arguments as in a direct call, including an optional `status` for the activity feed. Use `tool("help", {name: "screen"})` for a tool's fields. To work on several tasks at once, start background jobs or agents and keep their IDs.
+
+```js
+const stats = tool("memory", {op: "stats"});
+const catalog = tool("extensions", {op: "catalog"});
+return {
+  cached: stats.last_request.cached_tokens,
+  jobs: tool("jobs").jobs,
+  servers: catalog.servers
+};
+```
+
+The service checks the current task, revision and accounts before dispatch. Each call appears in activity and has its own operation ID. The model receives what the script prints or returns. A dispatch failure or a failed `bash()` or `patch()` throws. Check structured results such as `ok: false`, `retry_allowed: false` and `error` before taking another action. If a call reports an unknown outcome, use `error.operation_id` to check the original operation before retrying. A later exception cannot undo a completed action.
+
+In a foreground script, `tool("wait", {for: "job:" + id})` returns a receipt immediately and schedules the chat's wait at the end of the turn. Return the receipt when the script has finished its other work. In a background script, the same call suspends that script until the requested event or deadline. It reports `resumed_by` and, for an event, `source`. The script follows events from its launch in order. The chat keeps its own wait and inbox. A notification about an answer conveys no choice or permission.
+
+If a background `screen` call reports `executed: false` and `waiting_for: "interface"`, use `tool("wait", {for: "interface"})` to wait for the Helix window to reconnect. Check the target again before sending input.
+
+QuickJS and the service exchange JSON on a private socket pair. The worker keeps the channel out of shell subprocesses. A suspended script releases its process and CPU slots while the service handles its call, including nested Code Mode. Stop and timeout propagate through outstanding calls. Jobs launched with `background: true` belong to the run and receive their own job IDs.
+
+Use `bash()` to inspect edits staged in the current `$HELIX_CONTEXT_DIR` before the script returns. `tool("memory", args)` works directly with saved versions. Changing both in one script can leave the checkout out of date. In that case the final `memory_error` reports the conflict and the saved version stays intact.
+
+## Downloads
 
 For a long download, use an ordinary command. Query parameters and redirects follow the HTTP client's rules.
 
@@ -62,4 +88,4 @@ The project picker and patch helper exclude the app, update channel and service 
 
 ## Verification
 
-Run `cargo test -p helix-worker` and `cargo clippy -p helix-worker --all-targets -- -D warnings` on macOS. The tests use temporary projects and real processes. They cover Bash and Git, Code Mode downloading from a local redirect with query parameters, patching linked files, scratch sharing, descriptor handling, process cancellation, standalone chats and direct installation path checks in a temporary app layout.
+Run `cargo test -p helix-worker` and `cargo clippy -p helix-worker --all-targets -- -D warnings` on macOS. The tests use temporary projects and real processes. They cover Bash and Git, Code Mode downloading from a local redirect with query parameters, patching linked files, scratch sharing, descriptor handling, process cancellation, standalone chats and direct installation path checks in a temporary app layout. After `scripts/build.sh --fixture`, run `/usr/bin/python3 -B scripts/recovery.py` for service callbacks, nested cancellation, background waits and the simulated lost Gmail receipt.

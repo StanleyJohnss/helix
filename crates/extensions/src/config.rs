@@ -128,23 +128,13 @@ impl Directory {
     pub fn catalog(&self) -> Result<Value> {
         let mut skills = vec![];
         let mut issues = vec![];
-        let dir = self.base.join("skills");
-        if check_directory(&dir)? {
-            let entries = fs::read_dir(&dir)?.filter(|entry| {
-                !entry
-                    .as_ref()
-                    .is_ok_and(|e| e.file_name().as_encoded_bytes().starts_with(b"."))
-            });
-            for entry in entries {
-                let name = entry?.file_name().to_string_lossy().into_owned();
-                match self.load(&name) {
-                    Ok(Some((metadata, _))) => skills.push(metadata),
-                    Ok(None) => (),
-                    Err(error) => issues.push(format!("skills/{name}/SKILL.md: {error:#}")),
-                }
+        for (name, (source, dir)) in self.skill_paths()? {
+            match self.load(&name, source, &dir) {
+                Ok(Some((metadata, _))) => skills.push(metadata),
+                Ok(None) => (),
+                Err(error) => issues.push(format!("{source}/{name}/SKILL.md: {error:#}")),
             }
         }
-        skills.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         let mut servers = Vec::new();
         for (name, server) in self.servers(&mut issues) {
             servers.push(json!({
@@ -207,14 +197,30 @@ impl Directory {
         })
     }
 
-    fn load(&self, name: &str) -> Result<Option<(Value, String)>> {
+    // Resolve the same override for catalog entries, instructions and resources.
+    fn skill_paths(&self) -> Result<BTreeMap<String, (&'static str, PathBuf)>> {
+        let mut paths = BTreeMap::new();
+        for (source, parent) in [
+            ("user/skills", self.base.join("skills")),
+            ("project/.helix/skills", self.cwd.join(".helix/skills")),
+        ] {
+            if !check_directory(&parent)? {
+                continue;
+            }
+            for entry in fs::read_dir(parent)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with('.') {
+                    paths.insert(name, (source, entry.path()));
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    fn load(&self, name: &str, source: &str, dir: &Path) -> Result<Option<(Value, String)>> {
         ensure!(valid_skill_name(name), "Invalid skill name");
-        let parent = self.base.join("skills");
-        let dir = parent.join(name);
-        ensure!(
-            check_directory(&parent)? && check_directory(&dir)?,
-            "Skill is unavailable"
-        );
+        ensure!(check_directory(dir)?, "Skill is unavailable");
         let text = read(&dir.join("SKILL.md"))?;
         let normalized = text.replace("\r\n", "\n");
         let header = normalized
@@ -239,18 +245,29 @@ impl Directory {
         if project.is_some_and(|p| Path::new(p) != self.cwd) {
             return Ok(None);
         }
+        let local = source == "project/.helix/skills";
+        // The same SKILL.md in two directories can refer to different resources.
+        let version = if local {
+            digest(&serde_json::to_vec(&(dir, &text))?)
+        } else {
+            digest(text.as_bytes())
+        };
         let metadata = json!({
-            "name":name, "description":skill.description, "source":"user/skills",
-            "scope":if project.is_some() { "current project" } else { "all projects" },
-            "version":digest(text.as_bytes()),
+            "name":name, "description":skill.description, "source":source,
+            "scope":if local || project.is_some() { "current project" } else { "all projects" },
+            "version":version,
             "release":skill.metadata.get("version").map(|s| s.chars().take(128).collect::<String>())
         });
         Ok(Some((metadata, text)))
     }
 
     pub fn skill(&self, name: &str, version: &str, path: Option<&str>) -> Result<Value> {
+        let (source, mut dir) = self
+            .skill_paths()?
+            .remove(name)
+            .context("Skill is unavailable")?;
         let (mut result, text) = self
-            .load(name)?
+            .load(name, source, &dir)?
             .context("Skill is unavailable in this project")?;
         ensure!(
             result["version"] == version,
@@ -260,7 +277,6 @@ impl Directory {
         let content = if path == "SKILL.md" {
             text
         } else {
-            let mut dir = self.base.join("skills").join(name);
             let parts: Vec<_> = path.split('/').collect();
             ensure!(
                 (2..=8).contains(&parts.len())

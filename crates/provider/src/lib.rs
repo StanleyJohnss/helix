@@ -65,6 +65,14 @@ impl Provider {
         self.0.state.status()
     }
 
+    /// Scheduled and running work can belong to a different registration
+    /// from the one currently displayed in Settings.
+    pub fn model_status(&self, account: &str, model: Option<&str>) -> Result<Value> {
+        let account = self.0.state.get(account)?;
+        account.check_plan()?;
+        Ok(account.resolve_model(model)?.public())
+    }
+
     pub async fn command(&self, cmd: &str, args: Value) -> Result<Value> {
         let state = &self.0.state;
         match cmd {

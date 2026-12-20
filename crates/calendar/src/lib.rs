@@ -138,6 +138,8 @@ enum Mode {
 struct Config {
     project: String,
     account: String,
+    model: Option<String>,
+    effort: Option<String>,
     title: String,
     prompt: String,
     #[serde(flatten)]
@@ -385,6 +387,7 @@ pub fn command(db: &Connection, cmd: &str, args: Value, now: i64) -> Result<Valu
         if cmd == "list" {
             let scope = |key: &str| -> Result<Option<&str>> {
                 args.get(key)
+                    .filter(|value| !value.is_null())
                     .map(|value| {
                         value
                             .as_str()

@@ -201,6 +201,7 @@ private struct BrowserWebContainer: NSViewRepresentable {
                 guard let broker, let tab, broker.isPresented, broker.current === tab, broker.hasControl,
                       let window = tab.web.window, event.window === window else { return event }
                 if event.type == .keyDown {
+                    if HelixWebTab.isPageKey(event) { return nil }
                     guard !event.modifierFlags.contains(.command), broker.hasBrowserFocus(in: window) else { return event }
                     if event.keyCode == 53 {
                         return broker.handoffBrowserIfActive() ? nil : event

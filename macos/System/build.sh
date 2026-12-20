@@ -1,8 +1,9 @@
 #!/bin/bash
-# Embed only. SMAppService registration is a separate user action in Settings.
+# Embed only. Registration is a separate user action in Settings.
 set -euo pipefail
-if [[ $# != 1 || "$1" != *.app || ! -d "$1/Contents/MacOS" ]]; then
-    echo "Usage: macos/System/build.sh path/to/Helix.app" >&2
+if [[ $# -lt 1 || $# -gt 2 || "$1" != *.app || ! -d "$1/Contents/MacOS" ||
+      ( $# == 2 && ( "$2" != --local-wake || "${HELIX_SIGN_IDENTITY:--}" != - ) ) ]]; then
+    echo "Usage: macos/System/build.sh path/to/Helix.app [--local-wake]" >&2
     exit 2
 fi
 contents="$(cd "$1/Contents" && pwd)"
@@ -21,5 +22,10 @@ compile() {
     codesign --force --sign "$identity" --options runtime --identifier "org.helix.desktop.$role" "$file"
     codesign --verify --strict "$file"
 }
-compile helix-wake wake-client WakeClient.swift
-compile helix-waked wake WakeQueue.swift WakeServer.swift WakeDaemon.swift
+if [[ ${2:-} == --local-wake ]]; then
+    compile helix-wake wake-client -D HELIX_LOCAL_WAKE WakeAuthorize.swift WakeClient.swift
+    compile helix-waked wake -D HELIX_LOCAL_WAKE WakeInstall.swift WakeQueue.swift WakeServer.swift WakeDaemon.swift
+else
+    compile helix-wake wake-client WakeClient.swift
+    compile helix-waked wake WakeQueue.swift WakeServer.swift WakeDaemon.swift
+fi

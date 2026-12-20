@@ -1,11 +1,19 @@
 import Foundation
 
-/// Only these four data models can be rendered. No field is a URL, script or command.
+/// Each revision contains either a self-contained web page or native data.
 struct Artifact {
-    enum Kind: String { case chart, diagram, simulation, mockup }
+    enum Kind: String { case html, chart, diagram, simulation, mockup }
 
     enum Content {
-        case chart(Chart), diagram(Diagram), simulation(Simulation), mockup(Mockup)
+        case html(Page), chart(Chart), diagram(Diagram), simulation(Simulation), mockup(Mockup)
+    }
+
+    struct Page {
+        static let manifestLimit = 4 * 1024 * 1024
+        static let stateLimit = 128 * 1024
+        let html: String
+        let css: String
+        let js: String
     }
 
     struct Chart {
@@ -86,6 +94,8 @@ struct Artifact {
         var tick = 0
         var action: Int?
         var fields: [String] = []
+        var pageJSON = Data("{}".utf8)
+        var pageSelection = ""
     }
 
     let id: String
@@ -106,14 +116,19 @@ struct Artifact {
         let manifest = try AValue(envelope["manifest"]).object(metadata.union(["type", "title", "description", "data"]))
         id = try AValue(envelope["artifact_id"]).text(128)
         revision = try AValue(envelope["revision"]).integer(1...Int(Int32.max))
-        manifestJSON = try AValue.encoded(manifest, limit: 128 * 1024)
         title = try manifest.text("title", 128)
         description = try manifest.text("description", 2048)
         guard let kind = Kind(rawValue: try manifest.text("type", 16)) else { throw Invalid.manifest }
         self.kind = kind
+        manifestJSON = try AValue.encoded(manifest, limit: kind == .html ? Page.manifestLimit : 128 * 1024)
         let data = AValue(manifest["data"])
         var state = State()
         switch kind {
+        case .html:
+            let d = try data.object(["html", "css", "js"])
+            content = try .html(Page(html: d.text("html", Page.manifestLimit),
+                                     css: d.optional("css", Page.manifestLimit),
+                                     js: d.optional("js", Page.manifestLimit)))
         case .chart:
             let d = try data.object(["labels", "series", "unit", "xAxis", "yAxis"])
             let labels = try d.array("labels", 1...512).map { try $0.text(80) }
@@ -191,8 +206,9 @@ struct Artifact {
         }
         initial = state
         // Earlier local records omitted the service-generated metadata.
-        if !metadata.isDisjoint(with: manifest.keys) {
-            guard manifest["entrypoint"] as? String == "native." + kind.rawValue,
+        if kind == .html || !metadata.isDisjoint(with: manifest.keys) {
+            let entrypoint = kind == .html ? "webkit.html" : "native." + kind.rawValue
+            guard manifest["entrypoint"] as? String == entrypoint,
                   (manifest["resources"] as? [Any])?.isEmpty == true,
                   (try? AValue(manifest["state_version"]).integer(1...1)) == 1,
                   manifest["exports"] as? [String] == formats.map(\.rawValue) else { throw Invalid.manifest }
@@ -201,10 +217,15 @@ struct Artifact {
 
     func restore(_ raw: [String: Any]) throws -> State {
         guard !raw.isEmpty else { return initial }
-        _ = try AValue.encoded(raw, limit: 8192)
+        _ = try AValue.encoded(raw, limit: kind == .html ? Page.stateLimit : 8192)
         guard (try? AValue(raw["version"]).integer(1...1)) == 1 else { throw Invalid.state }
         var result = initial
         switch content {
+        case .html:
+            _ = try AValue(raw).object(["version", "value", "selection"])
+            guard let value = raw["value"] as? [String: Any] else { throw Invalid.state }
+            result.pageJSON = try AValue.encoded(value, limit: Page.stateLimit)
+            result.pageSelection = try raw.optional("selection", 512)
         case .chart(let chart):
             _ = try AValue(raw).object(["version", "series", "start", "end", "index"])
             result.series = try AValue(raw["series"]).integer(0...(chart.series.count - 1))
@@ -232,6 +253,9 @@ struct Artifact {
     func dictionary(_ s: State) -> [String: Any] {
         var value: [String: Any] = ["version": 1]
         switch content {
+        case .html:
+            value["value"] = try? JSONSerialization.jsonObject(with: s.pageJSON)
+            if !s.pageSelection.isEmpty { value["selection"] = s.pageSelection }
         case .chart:
             value["series"] = s.series
             value["start"] = s.start
@@ -250,7 +274,8 @@ struct Artifact {
     }
 
     func shareable(_ s: State) -> State {
-        // Edits to mockup fields stay in local view state, including for image exports.
+        // An arbitrary page may mix editable fields and selections in the same object.
+        if kind == .html { return initial }
         var copy = s
         copy.fields = initial.fields
         return copy
@@ -258,6 +283,7 @@ struct Artifact {
 
     func selection(_ state: State) -> String {
         switch content {
+        case .html: return state.pageSelection
         case .chart(let chart):
             let series = chart.series[state.series]
             let period = "\(chart.labels[state.start]) – \(chart.labels[state.end])"
@@ -324,7 +350,7 @@ private extension Dictionary where Key == String, Value == Any {
     }
 
     func optional(_ name: String, _ max: Int, _ fallback: String = "") throws -> String {
-        self[name] == nil ? fallback : try text(name, max, empty: true)
+        self[name] == nil || self[name] is NSNull ? fallback : try text(name, max, empty: true)
     }
 
     func requiredNumber(_ name: String) throws -> Double { try AValue(self[name]).number() }

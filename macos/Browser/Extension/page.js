@@ -92,6 +92,10 @@ function helixPage(request) {
             elements, truncated, y: window.scrollY};
     }
     globalThis.__helixBindings = null;
+    if (action === "key" && request.kind === "webkit" && request.element == null) {
+        // The native key pair goes to the control that already has focus.
+        return {ok: true};
+    }
     const saved = state?.handles.get(request.element);
     if (!saved || state.lease !== request.lease || state.href !== location.href ||
         performance.now() - state.created > 120000) {
@@ -107,6 +111,11 @@ function helixPage(request) {
     const y = (Math.max(r.top, 0) + Math.min(r.bottom, innerHeight)) / 2;
     const hit = document.elementFromPoint(x, y);
     if (!hit || !el.contains(hit) || !usable()) return fail("The control is covered or out of view.");
+    if (action === "key" && request.kind === "webkit") {
+        el.focus({preventScroll: true});
+        return document.activeElement === el && usable()
+            ? {ok: true} : fail("The control did not take focus. Read the tab again.");
+    }
     if (action === "click") {
         if (el.matches("input[type=file]") || el.closest("label")?.control?.type === "file")
             return fail("Use upload to let the user choose a file.");

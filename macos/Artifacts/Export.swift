@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
 
 enum ArtifactFormat: String {
     case html, png, svg, csv
@@ -29,27 +30,29 @@ extension Artifact {
         switch content {
         case .chart, .simulation: [.html, .png, .svg, .csv]
         case .diagram: [.html, .png, .svg]
-        case .mockup: [.html, .png]
+        case .mockup, .html: [.html, .png]
         }
     }
 
     @MainActor
-    func save(_ format: ArtifactFormat, _ state: State) throws {
+    func save(_ format: ArtifactFormat, _ state: State, web: WKWebView?) async throws {
         let panel = NSSavePanel()
         panel.title = "Export \(format.label)"
         panel.allowedContentTypes = [format.contentType]
         panel.nameFieldStringValue = "Helix-\(kind.rawValue).\(format.rawValue)"
         panel.message = switch (kind, format) {
+        case (.html, .html): "Save the original interactive page. Your local edits stay in Helix."
+        case (.html, .png): "Save an image of the visible preview, including your edits."
         case (.mockup, _): "The preview includes the original sample values. Your edits stay in Helix."
         case (_, .html): "The interactive file includes all the data in this view, including unselected values."
         default: "Save the current selection."
         }
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        try exported(format, state).write(to: url, options: .atomic)
+        try await exported(format, state, web: web).write(to: url, options: .atomic)
     }
 
     @MainActor
-    func exported(_ format: ArtifactFormat, _ viewState: State) throws -> Data {
+    func exported(_ format: ArtifactFormat, _ viewState: State, web: WKWebView? = nil) async throws -> Data {
         guard formats.contains(format) else { throw Invalid.manifest }
         let state = shareable(viewState)
         switch format {
@@ -57,6 +60,14 @@ extension Artifact {
         case .html: return try Data(html(state).utf8)
         case .svg: return Data(snapshot(state).svg(title: title, description: description).utf8)
         case .png:
+            if kind == .html {
+                guard let web else { throw Invalid.manifest }
+                let image = try await web.takeSnapshot(configuration: nil)
+                guard let data = image.tiffRepresentation,
+                      let bytes = NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:])
+                else { throw Invalid.manifest }
+                return bytes
+            }
             let drawing = snapshot(state)
             let renderer = ImageRenderer(content: ArtifactGraphic(drawing: drawing)
                 .background(.white).environment(\.colorScheme, .light))
@@ -92,6 +103,7 @@ extension Artifact {
     private func snapshot(_ state: State) -> ArtifactDrawing {
         let width: CGFloat = 900
         let height: CGFloat = switch content {
+        case .html: 0 // Page exports use the live WebKit snapshot.
         case .chart, .simulation: 528
         case .diagram(let g): 560 + CGFloat((g.nodes.count + 1) / 2) * 28
         case .mockup(let m): 218 + CGFloat(m.fields.count + m.actions.count) * 41
@@ -104,6 +116,7 @@ extension Artifact {
         page.label(margin, 112, selection(state), span, 15, .left, .accent, bold: true)
         let rect = CGRect(x: margin, y: 148, width: span, height: 345)
         switch content {
+        case .html: break
         case .chart(let chart):
             page.plot(ArtifactPlot(chart: chart, state: state), in: rect)
         case .simulation(let sim):

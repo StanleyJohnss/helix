@@ -47,6 +47,8 @@ def standalone(home):
         {"cmd": "inspect"},
         {"cmd": "newChat"},
         {"cmd": "editor", "expect": ""},
+        {"cmd": "compose", "draft": True, "mode": "persistent"},
+        {"cmd": "compose", "draft": True, "model": "fixture-mini"},
         {"cmd": "inspect"},
         {"cmd": "editor", "text": "Try the local workspace.", "submit": True},
         {"cmd": "wait", "status": "completed"},
@@ -61,8 +63,10 @@ def standalone(home):
     assert started["title"] == "Fixture chat title" and started["effort"] == "xhigh"
     assert call(home, "snapshot", thread=started["thread"])["runs"][0]["effort"] == "xhigh"
     assert other["standalone"] and other["thread"] != linked["thread"] and other["attachments"] == 0
+    assert other["model"] == "fixture-mini" and other["effort"] == ""
     assert not other["private_folder"] and other["chats"] == 1
     assert finished["standalone"] and finished["private_folder"] and finished["thread"] == other["thread"]
+    assert call(home, "snapshot", thread=finished["thread"])["runs"][0]["model"] == "fixture-mini"
     assert not finished["unread"], "An open chat should not gain a completion dot"
     workspace = home / "chats" / finished["thread"] / "workspace"
     assert workspace.is_dir() and not workspace.is_symlink()
@@ -199,9 +203,27 @@ def scenario(home):
     assert len(chat["artifacts"]) == 4 and chat["questions"][0]["status"] == "answered"
     assert chat["questions"][0]["answers"] == {"range": "Last 30 days", "focus": None}
     print("Passed restart state, paging, service health, answer and skip delivery")
+    stop_during_question(home)
     tool_history(home, first[0])
     job_history(home, first[0])
     agent_history(home, first[0])
+
+
+def stop_during_question(home):
+    rows = interface(home, [
+        {"cmd": "newChat"},
+        {"cmd": "compose", "text": "Morning briefing", "mode": "persistent"},
+        {"cmd": "wait", "status": "waiting"},
+        {"cmd": "inspect"},
+        {"cmd": "pressQuestion", "control": "stop"},
+        {"cmd": "wait", "status": "cancelled"},
+    ])
+    before = rows[3]
+    assert before["pending"] == 1 and not before["editor"]
+    chat = call(home, "snapshot", thread=before["thread"])
+    assert chat["questions"][0]["status"] == "obsolete"
+    assert not any(item["kind"] == "answer" for item in chat["events"])
+    print("Passed Stop with an open question and no implicit answer")
 
 
 def tool_history(home, project):
@@ -222,13 +244,14 @@ def tool_history(home, project):
 
 def agent_history(home, project):
     thread = call(home, "thread.create", project=project["id"], title="Startup review")["id"]
-    call(home, "send", thread=thread, text="Check the five startup times with another agent.", effort="high")
+    call(home, "send", thread=thread, text="Check the five startup times with another agent.",
+         model="fixture-mini", effort="high")
     wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][0]["status"] == "completed",
              "The sample did not finish")
     snapshot = call(home, "snapshot", thread=thread)
     [agent] = snapshot["subagents"]
     assert agent["status"] == "completed" and "659 ms" in agent["summary"]
-    assert all(item["effort"] == "high" for item in snapshot["runs"])
+    assert all(item["effort"] == "high" and item["model"] == "fixture-mini" for item in snapshot["runs"])
     view = {"cmd": "inspect"}
     draft = "I’m still writing."
     result = interface(home, [
@@ -238,6 +261,8 @@ def agent_history(home, project):
         {"cmd": "toggleBrowser"}, {"cmd": "editor", "expect": draft},
         {"cmd": "newChat"}, view])
     before, panel, transcript, browser, empty = [row for row in result if "activity" in row]
+    assert panel["model"] == "fixture-mini" and panel["effort"] == "high"
+    assert empty["model"] == "gpt-6.3-astra"
     assert thread in before["unread"] and thread not in panel["unread"] and thread not in empty["unread"]
     assert panel["activity"] and panel["editor_focused"] and transcript["editor_focused"]
     assert not panel["inspector"] and not transcript["inspector"] and browser["inspector"]
@@ -254,6 +279,7 @@ def job_history(home, project):
         {"name": "workspace", "args": {"op": "bash", "command": "exit 23"}},
         {"name": "workspace", "args": {
             "op": "bash", "background": True, "timeout_secs": 30,
+            "status": "Checking the job history",
             "command": "while test ! -f finish; do sleep 0.1; done; printf 'done'"}},
         {"name": "wait", "args": {"for": "job"}},
     ], ["Finished"]])
@@ -262,9 +288,11 @@ def job_history(home, project):
     group = {"cmd": "history", "level": "group"}
     operation = {"cmd": "history", "level": "command", "index": 1}
     pending = interface(home, [show, {"cmd": "wait", "status": "waiting"}, group, operation])
+    assert pending[-3]["summary"] == "2 commands · 1 running"
     assert pending[-2]["status"] == "running"
     [live] = call(home, "snapshot", thread=thread)["background_commands"]
     assert live["controllable"] and live["event"]["data"]["job"] == live["id"]
+    assert live["event"]["data"]["title"] == "Checking the job history"
     assert live["title"].startswith("while test") and not live["interactive"]
     (Path(project["path"]) / "finish").touch()
     done = interface(home, [show, {"cmd": "wait", "status": "completed"},

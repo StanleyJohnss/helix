@@ -1,10 +1,24 @@
+import AppKit
 import SwiftUI
+
+enum HelixTheme: String, CaseIterable {
+    case system, light, dark
+
+    var appearance: NSAppearance? {
+        switch self {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
+}
 
 /// The View menu and Settings edit the same in-process chat preferences.
 /// The application owns persistence, including isolation of fixture builds.
 @MainActor
 final class HelixAppearance: ObservableObject {
     @Published var typography = HelixTypography()
+    @Published var theme = HelixTheme.system
 }
 
 @MainActor
@@ -22,6 +36,17 @@ struct AppearancePanel: View {
 
     var body: some View {
         let type = preview
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Theme").font(.headline).accessibilityAddTraits(.isHeader)
+            HStack(spacing: 14) {
+                ForEach(HelixTheme.allCases, id: \.self) { theme in
+                    ThemeChoice(theme: theme, selected: appearance.theme == theme) {
+                        appearance.theme = theme
+                    }
+                }
+            }
+        }
+
         SettingsGroup("Chat text") {
             SettingsRow("Font") {
                 if HelixTypography.available {
@@ -54,7 +79,7 @@ struct AppearancePanel: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Preview").font(.headline).accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 18) {
-                Text("Can I resize text in chat?")
+                Text("How do I change the text size?")
                     .padding(.horizontal, 14).padding(.vertical, 9)
                     .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 15))
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -65,7 +90,71 @@ struct AppearancePanel: View {
             .lineSpacing(type.leading)
             .foregroundStyle(Color.helixConversation)
             .padding(20)
-            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.helixLine))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.helixLine))
+        }
+    }
+}
+
+private struct ThemeChoice: View {
+    let theme: HelixTheme
+    let selected: Bool
+    let select: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: select) {
+            VStack(spacing: 7) {
+                preview
+                    .environment(\.colorScheme, theme == .dark ? .dark : .light)
+                    .overlay {
+                        if theme == .system {
+                            preview.environment(\.colorScheme, .dark)
+                                .mask { HStack(spacing: 0) { Color.clear; Color.black } }
+                        }
+                    }
+                    .frame(height: 76)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(selected ? Color.accentColor : Color.primary.opacity(hovering ? 0.3 : 0.14),
+                                          lineWidth: selected ? 2 : 1)
+                    }
+                    .accessibilityHidden(true)
+                Text(theme.rawValue.capitalized).fontWeight(selected ? .medium : .regular)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var preview: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 3) {
+                    ForEach(0..<3) { _ in Circle().frame(width: 4, height: 4) }
+                }
+                Capsule().frame(height: 4)
+                Capsule().frame(width: 17, height: 4)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(Color.primary.opacity(0.22))
+            .padding(9).frame(width: 42)
+            .background(Color.helixSidebar)
+            VStack(alignment: .leading, spacing: 5) {
+                Capsule().fill(Color.primary.opacity(0.12))
+                    .frame(width: 42, height: 10).frame(maxWidth: .infinity, alignment: .trailing)
+                Capsule().fill(Color.primary.opacity(0.33)).frame(height: 4)
+                Capsule().fill(Color.primary.opacity(0.33)).frame(width: 37, height: 4)
+                Spacer(minLength: 0)
+                Capsule().fill(Color.helixComposer)
+                    .overlay(Capsule().strokeBorder(Color.helixLine))
+                    .overlay(alignment: .trailing) { Circle().padding(3) }
+                    .frame(height: 14)
+            }
+            .padding(11)
+            .background(Color.helixCanvas)
         }
     }
 }

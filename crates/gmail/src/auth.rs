@@ -58,7 +58,55 @@ impl Access {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Desktop {
     client_id: String,
+    // Keep the Keychain record readable by earlier Helix builds.
+    #[serde(default)]
     client_secret: String,
+}
+
+impl Desktop {
+    fn validated(mut self) -> Result<Self> {
+        self.client_id = self.client_id.trim().to_owned();
+        self.client_secret = self.client_secret.trim().to_owned();
+        let name = self
+            .client_id
+            .strip_suffix(".apps.googleusercontent.com")
+            .unwrap_or_default();
+        ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
+            "Enter the client ID for a Google Desktop app."
+        );
+        Ok(self)
+    }
+
+    pub async fn from_settings(args: &Value) -> Result<Self> {
+        if let Some(path) = crate::optional(args, "path") {
+            ensure!(
+                args["client_id"].is_null() && args["client_secret"].is_null(),
+                "Choose a JSON file or enter your desktop client details."
+            );
+            return import(Path::new(
+                path.as_str()
+                    .context("Choose a Google Desktop OAuth JSON file.")?,
+            ))
+            .await;
+        }
+        let client_id = args["client_id"]
+            .as_str()
+            .context("Enter your Google desktop client ID.")?;
+        let client_secret = match &args["client_secret"] {
+            Value::Null => String::new(),
+            Value::String(value) => value.clone(),
+            _ => bail!("Enter a valid Google desktop client secret."),
+        };
+        Self {
+            client_id: client_id.to_owned(),
+            client_secret,
+        }
+        .validated()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -122,7 +170,7 @@ impl Vault {
     }
 }
 
-pub(crate) async fn import(path: &Path) -> Result<Desktop> {
+async fn import(path: &Path) -> Result<Desktop> {
     const MAX: u64 = 64 * 1024;
     ensure!(
         path.is_absolute(),
@@ -151,17 +199,8 @@ pub(crate) async fn import(path: &Path) -> Result<Desktop> {
     }
     let File { installed } = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow!("Choose the original JSON for a Google Desktop app OAuth client."))?;
-    ensure!(
-        installed.client_id.ends_with(".apps.googleusercontent.com")
-            && installed
-                .client_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            && !installed.client_secret.is_empty(),
-        "Invalid Google Desktop OAuth client."
-    );
     // Ignore any endpoints in the user-provided file.
-    Ok(installed)
+    installed.validated()
 }
 
 fn random() -> Result<String> {
@@ -290,7 +329,14 @@ pub(crate) async fn login(
         .append_pair("response_type", "code")
         .append_pair("scope", &access.scopes().join(" "))
         .append_pair("access_type", "offline")
-        .append_pair("prompt", "consent select_account")
+        .append_pair(
+            "prompt",
+            if expected.is_some() {
+                "consent"
+            } else {
+                "consent select_account"
+            },
+        )
         .append_pair("code_challenge_method", "S256")
         .append_pair("code_challenge", &challenge)
         .append_pair("state", &state);
@@ -372,17 +418,21 @@ async fn exchange(
 ) -> Result<Session> {
     let mut parameters = fields.to_vec();
     parameters.push(("client_id", &desktop.client_id));
-    parameters.push(("client_secret", &desktop.client_secret));
+    if !desktop.client_secret.is_empty() {
+        parameters.push(("client_secret", &desktop.client_secret));
+    }
     let response = http
         .post(TOKEN_URL)
         .form(&parameters)
         .send()
         .await
         .map_err(|_| anyhow!("Could not reach Google sign-in."))?;
-    ensure!(
-        response.status().is_success(),
-        "Google rejected the credentials. Reconnect Gmail."
-    );
+    if !response.status().is_success() {
+        if previous.is_some() {
+            bail!("Google couldn’t refresh the connection. Sign in to Gmail again.");
+        }
+        bail!("Google rejected sign-in. Check the desktop client ID and secret, then try again.");
+    }
     #[derive(Deserialize)]
     struct Tokens {
         access_token: String,
@@ -437,6 +487,33 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn pasted_and_bundled_clients_stay_out_of_account_status() -> Result<()> {
+        let id = "test.apps.googleusercontent.com";
+        for secret in [Value::Null, json!("synthetic")] {
+            let desktop = Desktop::from_settings(&json!({
+                "client_id":format!(" {id}\n"), "client_secret":secret, "access":"modify"
+            }))
+            .await?;
+            assert!(
+                desktop.client_id == id
+                    && desktop.client_secret == secret.as_str().unwrap_or_default()
+            );
+            let credentials = Credentials {
+                desktop: Some(desktop),
+                session: None,
+            };
+            let stored: Credentials = serde_json::from_slice(&serde_json::to_vec(&credentials)?)?;
+            assert!(
+                stored.status()
+                    == json!({
+                        "configured":true,"connected":false,"account":null,"access":null
+                    })
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn import_accepts_a_link_to_a_desktop_client_file() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("helix-mail-{}", random()?));
         std::fs::create_dir(&dir)?;
@@ -444,7 +521,7 @@ mod tests {
         let link = dir.join("link.json");
         std::fs::write(&file, br#"{"installed":{"client_id":"test.apps.googleusercontent.com","client_secret":"synthetic"}}"#)?;
         std::os::unix::fs::symlink("client.json", &link)?;
-        let result = import(&link).await;
+        let result = Desktop::from_settings(&json!({"path":link})).await;
         std::fs::remove_dir_all(dir)?;
         assert!(result.is_ok());
         Ok(())

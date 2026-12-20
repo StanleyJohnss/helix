@@ -67,7 +67,6 @@ fn claim(app: &App) -> Result<()> {
                     Ok(())
                 });
             }
-            app.active.lock().remove(&id);
             if find(&app.db.lock(), "SELECT status FROM runs WHERE id=?", [&id])
                 .ok()
                 .flatten()
@@ -75,6 +74,8 @@ fn claim(app: &App) -> Result<()> {
             {
                 app.cancel_tasks(&id);
             }
+            // Keep deletion from removing the run before its sessions are released.
+            app.active.lock().remove(&id);
             app.dispatch.notify_one();
             app.schedule.notify_one();
         });
@@ -226,43 +227,17 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
                 "UPDATE calls SET status='executing',started=? WHERE id=?",
                 params![now_ms, id],
             )?;
-            let command = parsed["command"]
-                .as_str()
-                .or(parsed["script"].as_str())
-                .or(parsed["patch"].as_str())
-                .map(str::to_owned);
-            let command_ref = if let Some(text) = command.as_ref().filter(|text| text.len() > 16384)
-            {
-                Some(r.history(db, &app.root).archive_bytes(
-                    &format!("command:{id}"),
-                    text.as_bytes(),
-                    "Command",
-                    false,
-                )?)
-            } else {
-                None
-            };
-            let summary = command.as_deref().map(|v| clip(v, 16384));
-            event(
-                db,
-                &r.id,
-                "tool",
-                tools::title(name, &parsed),
-                json!({"tool":name,"command":summary,"command_source":command_ref,"operation_id":id,
-                    "op":parsed["op"],"activity":activity(name,&parsed),"status":"running"}),
-            )?;
+            tool_started(db, r, &app.root, id, name, &parsed)?;
             Ok(true)
         })?;
         if !active {
             continue;
         }
-        // Help returns built-in documentation. Keep just the recognized topic
-        // and the displayed text when transient call payloads are cleared.
-        let topic = (name == "help").then(|| match s(&parsed["name"]) {
-            topic @ ("workspace" | "memory" | "gmail" | "schedule" | "artifact" | "screen"
-            | "extensions" | "agent" | "wait" | "jobs" | "ask" | "research") => topic.to_owned(),
-            _ => "tools".to_owned(),
-        });
+        let details = if name == "help" {
+            parsed.clone()
+        } else {
+            Value::Null
+        };
         let result = tools::execute(app, r, id, name, parsed, cancel).await;
         let data = match result {
             Ok(value) => value,
@@ -280,41 +255,16 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
                 "UPDATE calls SET status=?,result=? WHERE id=?",
                 params![status, data.to_string(), id],
             )?;
-            let preview = if (topic.is_some() || name == "extensions") && status == "done" {
-                Some(clip(&serde_json::to_string_pretty(&data)?, 16384))
-            } else {
-                data["preview"]
-                    .as_str()
-                    .or(data["error"].as_str())
-                    .map(|v| clip(v, 16384))
-            };
-            let label = if status == "error" {
-                "Tool error"
-            } else if data["ok"] == false {
-                "Command failed"
-            } else {
-                "Result"
-            };
-            let outcome = if cancel.is_cancelled() || data["stop_reason"] == "cancelled" {
-                "cancelled"
-            } else if status == "error" || data["ok"] == false {
-                "failed"
-            } else if data["status"] == "queued" {
-                "running"
-            } else {
-                "success"
-            };
-            let mut receipt = json!({
-                "tool":name, "status":outcome, "error":data["error"],
-                "duration_ms":(chrono::Utc::now().timestamp_millis()-now_ms).max(0),
-                "source_id":data["source_id"], "job":data["job"], "operation_id":id,
-                "output":preview, "exit_code":data["exit_code"]
-            });
-            if let Some(topic) = topic {
-                receipt["topic"] = json!(topic);
-            }
-            event(db, &r.id, "result", label, receipt)?;
-            Ok(())
+            let elapsed = (chrono::Utc::now().timestamp_millis() - now_ms).max(0);
+            tool_finished(
+                db,
+                r,
+                id,
+                (name, &details),
+                &data,
+                elapsed,
+                cancel.is_cancelled(),
+            )
         })?;
     }
     if cancel.is_cancelled() {
@@ -328,7 +278,7 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
         for row in rows(db, "SELECT json_array(call_id,json(result),name) FROM calls WHERE turn=? ORDER BY rowid", [turn])? {
             let result = &row[1];
             ensure!(!result.is_null(), "Missing tool result");
-            if row[2] == "wait" && result["waiting_for"].is_string() {
+            if matches!(s(&row[2]), "wait" | "workspace") && result["waiting_for"].is_string() {
                 wait_note = result["wait_note"].as_str().map(str::to_owned);
             }
             let output = if result["image_base64"].is_string() {
@@ -359,6 +309,93 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
         }
         Ok(false)
     })
+}
+
+// Model calls and Code Mode callbacks share the same timeline records.
+pub(crate) fn tool_started(
+    db: &Connection,
+    r: &Run,
+    root: &Path,
+    id: &str,
+    name: &str,
+    parsed: &Value,
+) -> Result<()> {
+    let command = parsed["command"]
+        .as_str()
+        .or(parsed["script"].as_str())
+        .or(parsed["patch"].as_str());
+    let command_ref = if let Some(text) = command.filter(|text| text.len() > 16384) {
+        Some(r.history(db, root).archive_bytes(
+            &format!("command:{id}"),
+            text.as_bytes(),
+            "Command",
+            false,
+        )?)
+    } else {
+        None
+    };
+    let summary = command.map(|v| clip(v, 16384));
+    event(
+        db,
+        &r.id,
+        "tool",
+        tools::title(name, parsed),
+        json!({"tool":name,"command":summary,"command_source":command_ref,"operation_id":id,
+            "title":tools::status(parsed),"op":parsed["op"],"activity":activity(name,parsed),"status":"running"}),
+    )
+}
+
+pub(crate) fn tool_finished(
+    db: &Connection,
+    r: &Run,
+    id: &str,
+    (name, parsed): (&str, &Value),
+    data: &Value,
+    elapsed_ms: i64,
+    cancelled: bool,
+) -> Result<()> {
+    let failed = data.get("error").is_some();
+    // Help returns built-in documentation. Keep just the recognized topic
+    // and the displayed text when transient call payloads are cleared.
+    let topic = (name == "help").then(|| match s(&parsed["name"]) {
+        topic @ ("workspace" | "memory" | "gmail" | "schedule" | "artifact" | "screen"
+        | "extensions" | "agent" | "wait" | "jobs" | "ask" | "research") => topic.to_owned(),
+        _ => "tools".to_owned(),
+    });
+    let preview = if (topic.is_some() || name == "extensions") && !failed {
+        Some(clip(&serde_json::to_string_pretty(&data)?, 16384))
+    } else {
+        data["preview"]
+            .as_str()
+            .or(data["error"].as_str())
+            .map(|v| clip(v, 16384))
+    };
+    let label = if failed {
+        "Tool error"
+    } else if data["ok"] == false {
+        "Command failed"
+    } else {
+        "Result"
+    };
+    let outcome = if cancelled || data["stop_reason"] == "cancelled" {
+        "cancelled"
+    } else if failed || data["ok"] == false {
+        "failed"
+    } else if data["status"] == "queued" {
+        "running"
+    } else {
+        "success"
+    };
+    let mut receipt = json!({
+        "tool":name, "status":outcome, "error":data["error"],
+        "duration_ms":elapsed_ms,
+        "source_id":data["source_id"], "job":data["job"], "operation_id":id,
+        "output":preview, "exit_code":data["exit_code"]
+    });
+    if let Some(topic) = topic {
+        receipt["topic"] = json!(topic);
+    }
+    event(db, &r.id, "result", label, receipt)
 }
 
 // This label is presentation metadata only.

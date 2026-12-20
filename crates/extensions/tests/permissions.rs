@@ -5,9 +5,13 @@ use std::{
 };
 
 use anyhow::Result;
-use helix_extensions::{catalog, execute, execute_with_stderr};
+use helix_extensions::{Pool, catalog, execute, execute_with_stderr};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::{
+    sync::Semaphore,
+    time::{Duration, timeout},
+};
 use tokio_util::sync::CancellationToken;
 
 struct Fixture {
@@ -129,6 +133,111 @@ async fn linked_skill_resources_respect_the_selected_project_and_version() -> Re
             .to_string()
             .contains("changed")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_project_skill_overrides_the_user_copy_and_keeps_its_own_resources() -> Result<()> {
+    let f = Fixture::new("normal")?;
+    let instructions = include_str!("fixtures/check-report/SKILL.md");
+    fs::write(
+        f.root.join("extensions/skills/check-report/SKILL.md"),
+        instructions,
+    )?;
+    let user = catalog(&f.root, &f.project)?["skills"][0].clone();
+    let dir = f.project.join(".helix/skills/check-report");
+    fs::create_dir_all(dir.join("references"))?;
+    // Identical text can point to different resources in the two folders.
+    fs::write(dir.join("SKILL.md"), instructions)?;
+    fs::write(dir.join("references/checklist.md"), "Project checklist")?;
+    let listing = catalog(&f.root, &f.project)?;
+    let skills = listing["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0]["source"], "project/.helix/skills");
+    assert_eq!(skills[0]["scope"], "current project");
+    assert_eq!(catalog(&f.root, &f.other)?["skills"][0], user);
+    let mut request = json!({
+        "op":"skill","name":"check-report","version":user["version"],
+        "path":"references/checklist.md"
+    });
+    assert!(f.run(request.clone()).await.is_err());
+    request["version"] = skills[0]["version"].clone();
+    assert_eq!(f.run(request).await?["text"], "Project checklist");
+    Ok(())
+}
+
+#[tokio::test]
+async fn null_arguments_call_a_tool_without_parameters() -> Result<()> {
+    let f = Fixture::new("normal")?;
+    let call = json!({"op":"call","server":"test","tool":"status","arguments":null});
+    assert_eq!(f.run(call).await?["ok"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stdio_state_belongs_to_one_run_and_configuration_but_stderr_to_one_call() -> Result<()> {
+    let f = Fixture::new("session")?;
+    let mut pool = Pool::default();
+    let slots = Semaphore::new(1);
+    let call = json!({"op":"call","server":"test","tool":"status"});
+    for (id, run, expected) in [(1, "a", "1"), (2, "b", "1"), (3, "a", "2"), (4, "a", "1")] {
+        if id == 4 {
+            fs::write(
+                f.project.join(".mcp.json"),
+                serde_json::to_vec(&json!({
+                    "mcpServers":{"test":{"command":f.executable,"args":["session"]}}
+                }))?,
+            )?;
+        }
+        let log = f.root.join(format!("stderr-{id}"));
+        let result = pool
+            .for_run(run, &f.root, &f.project)
+            .execute(call.clone(), CancellationToken::new(), &log, &slots)
+            .await?;
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(result["text"], json!([expected]));
+        assert_eq!(result["stderr"], format!("Call {expected}\n"));
+        assert_eq!(result["stderr"], fs::read_to_string(log)?);
+    }
+    pool.release("a");
+    pool.shutdown().await;
+    assert_eq!(
+        fs::read_to_string(f.project.join("closed.txt"))?,
+        "closed\n".repeat(3)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn releasing_a_run_interrupts_a_busy_server_without_replaying_the_call() -> Result<()> {
+    let f = Fixture::new("suspend")?;
+    let mut pool = Pool::default();
+    let sessions = pool.for_run("run", &f.root, &f.project);
+    let slots = Semaphore::new(2);
+    let log = f.root.join("stderr");
+    let queued_log = f.root.join("queued");
+    let marker = f.project.join("calls.txt");
+    let call = json!({"op":"call","server":"test","tool":"status"});
+    let operation = sessions.execute(call.clone(), CancellationToken::new(), &log, &slots);
+    let queued = sessions.execute(call, CancellationToken::new(), &queued_log, &slots);
+    let stop = async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(slots.available_permits(), 1);
+        pool.release("run");
+        pool.shutdown().await;
+    };
+    let (result, waiting, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(biased; operation, queued, stop)
+    })
+    .await?;
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    assert!(waiting.unwrap_err().to_string().contains("cancelled"));
+    assert!(!queued_log.exists());
+    assert_eq!(slots.available_permits(), 2);
+    assert_eq!(fs::read_to_string(marker)?, "called\n");
+    assert_eq!(fs::read_to_string(log)?, "Waiting for input\n");
     Ok(())
 }
 

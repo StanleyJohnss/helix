@@ -33,7 +33,7 @@ enum HelixReply: Codable, Equatable {
     }
 }
 
-private extension View {
+extension View {
     @MainActor func questionControl(_ id: String) -> some View {
         #if HELIX_UI_TESTING
         onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { HelixSmoke.questionControls[id] = $0 }
@@ -172,7 +172,7 @@ private extension View {
 
     private func card(_ item: HelixObject, draft: HelixDraft) -> some View {
         let border = RoundedRectangle(cornerRadius: 20, style: .continuous)
-        return VStack(alignment: .leading, spacing: 11) {
+        return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
                 Label {
                     if items.count > 1 { Text("Question \(page + 1) of \(items.count)") }
@@ -204,8 +204,8 @@ private extension View {
                 .questionControl("collapse")
             }
             .foregroundStyle(Color.helixOutput)
-            .padding(.horizontal, 9).padding(.top, 7)
-            .padding(.bottom, answerHeight < 100 ? 0 : 6)
+            .padding(.horizontal, 9).padding(.top, 3)
+            .padding(.bottom, answerHeight < 100 ? 0 : 2)
 
             // Measure the prompt in the same layout pass as the composer.
             // A short question never reserves space for a long scrolling form.

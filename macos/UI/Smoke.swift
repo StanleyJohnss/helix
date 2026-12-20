@@ -69,22 +69,26 @@ import SwiftUI
                     try await Task.sleep(for: .milliseconds(350))
                     let output = root.appendingPathComponent(name + ".png")
                     let surface = step.string("surface")
-                    if ["usage", "activity", "effort", "setup", "chatgpt", "background", "browser", "gmail", "appearance"].contains(surface) {
+                    let settings = ["chatgpt", "background", "browser", "gmail", "appearance", "instructions"].contains(surface)
+                    if settings || ["usage", "activity", "effort", "setup"].contains(surface) {
                         let view = Group {
                             if surface == "setup" {
                                 HelixSetupView(transport: session.transport,
                                     plan: SettingsSession("provider", session.transport, {}, initial: session.provider),
                                     mail: SettingsSession("gmail", session.transport, {}, initial: session.gmail),
                                     firstRun: true) { _ in }
-                            } else if ["chatgpt", "background", "browser", "gmail", "appearance"].contains(surface) {
+                            } else if settings {
                                 HelixSettings(transport: session.transport, initialPane: surface, snapshot: session.snapshot, appearance: session.appearance,
-                                              onChange: {}, onStop: {}).frame(width: 768, height: 560)
+                                              onChange: {}, onStop: {})
+                                    .frame(width: HelixSettings.initialSize.width, height: HelixSettings.initialSize.height)
                             } else if surface == "effort" {
-                                HelixEffortPicker(provider: session.provider, selection: .constant(step.string("effort", "persistent")))
+                                HelixEffortPicker(model: session.selectedModel, models: session.provider.rows("models"),
+                                                  selection: .constant(step.string("effort", "persistent")),
+                                                  chooseModel: session.selectModel)
                             } else if surface == "activity" {
                                 HelixActivityPopover(session: session)
                             } else {
-                                HelixUsageControl(provider: session.provider).details
+                                HelixUsageControl(session: session).details
                             }
                         }.background(Color(nsColor: .windowBackgroundColor))
                         let host = NSHostingView(rootView: view)
@@ -201,7 +205,7 @@ import SwiftUI
                     if HelixBrowserBroker.shared.paused { throw Failure("A shortcut paused manual control.") }
                 case "pasteImage":
                     guard let id = session.threadID, let view = window.contentView,
-                          let editor = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityLabel() == "Message Astra" }),
+                          let editor = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityLabel() == "Message Helix" }),
                           let tiff = NSImage(systemSymbolName: "photo", accessibilityDescription: nil)?.tiffRepresentation
                     else { throw Failure("Missing paste target.") }
                     let board = NSPasteboard.withUniqueName()
@@ -271,6 +275,10 @@ import SwiftUI
                     case "questions": session.show(.questions)
                     case "scheduled": session.show(.scheduled)
                     case "usage": session.inspector = .usage
+                    case "memory":
+                        let version = step.number("revision")
+                        session.inspector = .memory(version > 0 ? .version(version) : .current)
+                    case "memoryHistory": session.inspector = .memory(.history)
                     case "activity": session.showActivity()
                     case "pinActivity": session.activityPinned = true
                     case "subagent", "command":
@@ -294,6 +302,7 @@ import SwiftUI
                     guard let id = session.threadID else { throw Failure("Select a chat before composing.") }
                     let draft = session.draft(id)
                     draft.text = step.string("text")
+                    if let model = step["model"] as? String { session.selectModel(model) }
                     if let effort = step["effort"] as? String { draft.effort = effort }
                     if step.string("mode") == "persistent" { draft.effort = "persistent" }
                     if step.flag("draft"), step.flag("attach") {
@@ -434,7 +443,7 @@ import SwiftUI
         }
         visit(view, depth: 0)
         let menus = NSApp.mainMenu?.items.flatMap { $0.submenu?.items.compactMap(\.title) ?? [] } ?? []
-        let editor = views(view).compactMap { $0 as? NSTextView }.first { $0.accessibilityLabel() == "Message Astra" }
+        let editor = views(view).compactMap { $0 as? NSTextView }.first { $0.accessibilityLabel() == "Message Helix" }
         let draft = session.threadID.map { session.draft($0) }
         let rows = HelixRow.make(session, expanded: draft?.expanded ?? [:])
         let events = session.snapshot.rows("events")
@@ -472,6 +481,7 @@ import SwiftUI
         report["editor_inter"] = editor?.font?.familyName == "Inter Variable"
         report["followups"] = session.followups.count
         report["effort"] = draft?.effort ?? ""
+        report["model"] = session.selectedModel.string("slug")
         report["stage"] = session.active?.string("stage") ?? ""
         report["activity"] = session.activityPresented
         report["inspector"] = session.shownPanel != nil
@@ -494,7 +504,7 @@ import SwiftUI
     private static func editor(_ session: HelixSession, _ window: NSWindow, _ step: HelixObject) async throws -> HelixObject {
         try await Task.sleep(for: .milliseconds(200))
         guard let id = session.threadID, let view = window.contentView,
-              let text = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityLabel() == "Message Astra" })
+              let text = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityLabel() == "Message Helix" })
         else { throw Failure("Message editor is missing.") }
         let draft = session.draft(id)
         if step.flag("focus"), !window.makeFirstResponder(text) { throw Failure("Could not focus the editor.") }

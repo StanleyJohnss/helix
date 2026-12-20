@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tempfile::{Builder, NamedTempFile};
 use uuid::Uuid;
 
-use super::{DESCENDANT_FILE, Memory};
+use super::{FAMILY_BLOCK, Memory};
 
 const PAGE: usize = 48;
 const EXCERPT_BYTES: u64 = 64 * 1024;
@@ -26,6 +26,7 @@ struct Block {
     id: String,
     kind: String,
     label: String,
+    thread: String,
     run: String,
     observed: i64,
     bytes: u64,
@@ -42,6 +43,7 @@ impl Block {
             id: r.get("id")?,
             kind: r.get("kind")?,
             label: r.get("label")?,
+            thread: r.get("thread")?,
             run: r.get("run")?,
             observed: r.get("observed")?,
             bytes: r.get("bytes")?,
@@ -54,7 +56,7 @@ impl Block {
 
     fn info(&self) -> Value {
         json!({
-            "id":self.id,"kind":self.kind,"label":self.label,"run":self.run,
+            "id":self.id,"kind":self.kind,"label":self.label,"thread":self.thread,"run":self.run,
             "observed":self.observed,"bytes":self.bytes,"shared":self.shared,
             "binary":self.binary,"redacted":self.redacted
         })
@@ -122,6 +124,7 @@ enum ReadRequest {
     Search {
         blocks: Vec<Block>,
         query: String,
+        regex: bool,
         next: Option<i64>,
     },
 }
@@ -153,14 +156,9 @@ impl ReadResult {
                 "SELECT EXISTS(SELECT 1 FROM json_each(?4) AS scan
                 WHERE NOT EXISTS (SELECT 1 FROM memory_blocks b
                     WHERE b.id=scan.key AND b.digest=scan.value AND b.project=?1
-                      AND (b.thread=?2 OR b.shared=1 OR {DESCENDANT_FILE})))"
+                      AND (b.thread=?2 OR b.shared=1 OR {FAMILY_BLOCK})))"
             ),
-            params![
-                memory.project,
-                memory.thread,
-                memory.descendants,
-                self.digests
-            ],
+            params![memory.project, memory.thread, memory.family, self.digests],
             |row| row.get(0),
         )?;
         ensure!(!stale, "A source is no longer available. Retry the read.");
@@ -179,9 +177,10 @@ impl ReadPlan {
             ReadRequest::Search {
                 blocks,
                 query,
+                regex,
                 next,
             } => {
-                let (value, count) = search(root, &blocks, &query, next, &cancelled)?;
+                let (value, count) = search(root, &blocks, &query, regex, next, &cancelled)?;
                 for block in blocks.into_iter().take(count) {
                     digests.insert(block.id, Value::String(block.digest));
                 }
@@ -346,7 +345,9 @@ impl Memory<'_> {
         let blob = Blob {
             kind,
             label: kind,
-            shared: false,
+            // A child uses its run ID as a private thread key. Project peers
+            // can look up a lead's text, never another chat's replay items.
+            shared: !self.project.starts_with("chat:") && self.thread != self.run,
             items: Some(serde_json::to_string(items)?),
         };
         let id = self.save(key, blob, |file| {
@@ -357,6 +358,31 @@ impl Memory<'_> {
             super::replay::register(self.db, &id)?;
         }
         Ok(id)
+    }
+
+    /// Archive the research report independently of the caller's tool exchange.
+    /// This also makes a delegated research result addressable by its source ID.
+    pub fn research(
+        &self,
+        key: &str,
+        query: &str,
+        cited: bool,
+        output: &[Value],
+    ) -> Result<String> {
+        let blob = Blob {
+            kind: "file",
+            label: "Web research",
+            shared: !self.project.starts_with("chat:"),
+            items: None,
+        };
+        self.save(key, blob, |to| {
+            writeln!(
+                to,
+                "Query: {query}\nCompleted search with citations: {cited}"
+            )?;
+            to.write_all(&searchable(output))?;
+            Ok(())
+        })
     }
 
     /// Copy a completed transcript from a service-owned path. Only a trusted
@@ -630,9 +656,9 @@ impl Memory<'_> {
     fn block(&self, id: &str) -> Result<Block> {
         self.db
             .query_row(
-                &format!("SELECT seq,id,kind,label,run,observed,bytes,digest,shared,binary,redacted
-             FROM memory_blocks b WHERE project=?1 AND (thread=?2 OR shared=1 OR {DESCENDANT_FILE}) AND id=?4"),
-                params![self.project, self.thread, self.descendants, id],
+                &format!("SELECT seq,id,kind,label,thread,run,observed,bytes,digest,shared,binary,redacted
+             FROM memory_blocks b WHERE project=?1 AND (thread=?2 OR shared=1 OR {FAMILY_BLOCK}) AND id=?4"),
+                params![self.project, self.thread, self.family, id],
                 Block::from_row,
             )
             .optional()?
@@ -686,7 +712,12 @@ impl Memory<'_> {
     }
 
     fn prepare_search(&self, args: &Value) -> Result<ReadPlan> {
-        let query = args["query"].as_str().context("Specify a literal query.")?;
+        let query = args["query"].as_str().context("Specify a search query.")?;
+        let regex = match &args["regex"] {
+            Value::Null => false,
+            Value::Bool(enabled) => *enabled,
+            _ => bail!("Use true or false for regex."),
+        };
         ensure!(
             !query.is_empty() && query.len() <= 4096 && !query.contains(['\n', '\r', '\0']),
             "Search for a single line of up to 4096 bytes."
@@ -695,6 +726,7 @@ impl Memory<'_> {
         Ok(self.plan(ReadRequest::Search {
             blocks,
             query: query.into(),
+            regex,
             next,
         }))
     }
@@ -703,25 +735,24 @@ impl Memory<'_> {
         const MAX_BYTES: u64 = 128 * 1024 * 1024;
         let limit = if search { 480 } else { PAGE };
         let before = args["before"].as_i64().unwrap_or(i64::MAX);
-        // Merge disjoint indexed scans. Shared transcripts of descendants
-        // must appear only once, even when multiple agents used the same project.
+        // Merge disjoint scans. A shared source from a relative must appear only once.
         let mut statement = self.db.prepare_cached(
-            &format!("SELECT seq,id,kind,label,run,observed,bytes,digest,shared,binary,redacted
+            &format!("SELECT seq,id,kind,label,thread,run,observed,bytes,digest,shared,binary,redacted
              FROM memory_blocks WHERE project=?1 AND thread=?2 AND seq<?4 AND (binary=0 OR ?5)
              UNION ALL
-             SELECT seq,id,kind,label,run,observed,bytes,digest,shared,binary,redacted
+             SELECT seq,id,kind,label,thread,run,observed,bytes,digest,shared,binary,redacted
              FROM memory_blocks WHERE project=?1 AND thread<>?2 AND shared=1 AND seq<?4 AND (binary=0 OR ?5)
              UNION ALL
-             SELECT seq,id,kind,label,run,observed,bytes,digest,shared,binary,redacted
+             SELECT seq,id,kind,label,thread,run,observed,bytes,digest,shared,binary,redacted
              FROM memory_blocks b WHERE project=?1 AND thread<>?2 AND shared=0
-                AND {DESCENDANT_FILE} AND seq<?4 AND (binary=0 OR ?5)
+                AND {FAMILY_BLOCK} AND seq<?4 AND (binary=0 OR ?5)
              ORDER BY seq DESC LIMIT ?6"),
         )?;
         let rows = statement.query_map(
             params![
                 self.project,
                 self.thread,
-                self.descendants,
+                self.family,
                 before,
                 !search,
                 limit + 1
@@ -950,6 +981,7 @@ fn search(
     root: &Path,
     blocks: &[Block],
     query: &str,
+    regex: bool,
     mut next: Option<i64>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Value, usize)> {
@@ -969,11 +1001,13 @@ fn search(
         }
         if !files.is_empty() {
             let mut command = Command::new(ripgrep()?);
+            if !regex {
+                command.arg("--fixed-strings");
+            }
             command
                 .current_dir(directory(root, "evidence")?)
                 .args([
                     "--no-config",
-                    "--fixed-strings",
                     "--text",
                     "--encoding",
                     "none",
@@ -1005,7 +1039,8 @@ fn search(
                     .context("Unexpected search source.")?;
                 hits.push((
                     source.seq,
-                    json!({"id":id,"line":number,"preview":text,"observed":source.observed}),
+                    json!({"id":id,"line":number,"preview":text,"observed":source.observed,
+                        "thread":source.thread,"run":source.run,"kind":source.kind,"label":source.label}),
                 ));
             }
         }

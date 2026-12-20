@@ -32,20 +32,21 @@ struct HelixMacControlsPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             permission("Accessibility", status: access.accessibility ? "Allowed" : "Not allowed",
                        allowed: access.accessibility, destination: "Privacy_Accessibility")
-            Text("Allow clicks and typing. Enter passwords yourself.")
+            Text("Let Helix read controls, click, scroll and type.")
                 .font(.callout).foregroundStyle(.secondary)
-            Divider()
+            Divider().padding(.vertical, 4)
             permission("Screen Recording", status: captureLabel,
                        allowed: access.capture.available, destination: "Privacy_ScreenCapture")
-            Text("Helix checks permissions when you return. A requested snapshot can also confirm access.")
+            Text(captureDetail)
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if !access.checking && !access.capture.available {
-                if access.capture != .unverified {
-                    Text(access.capture.guidance).fixedSize(horizontal: false, vertical: true)
-                }
-                if canRestart {
-                    Button("Restart Helix", action: restart)
-                        .help("Restart if macOS hasn’t applied a new permission.")
+                HStack(spacing: 10) {
+                    Button("Verify Access") { Task { await access.verifyScreenRecording() } }
+                        .help("Check whether macOS can list other apps’ windows. macOS may ask for permission.")
+                    if canRestart {
+                        Button("Restart Helix", action: restart)
+                            .help("Restart if macOS hasn’t applied a new permission.")
+                    }
                 }
             }
         }
@@ -55,6 +56,15 @@ struct HelixMacControlsPanel: View {
                 activation = UUID()
             }
         .task(id: activation) { await access.refreshAfterActivation() }
+    }
+
+    private var captureDetail: String {
+        if access.checking { return "Checking access with macOS…" }
+        if access.capture.available { return "Helix can take snapshots of other apps’ windows." }
+        if access.capture == .unverified {
+            return "Already enabled? Verify access without taking a snapshot. macOS may ask for permission."
+        }
+        return access.capture.guidance
     }
 
     private var captureLabel: String {
@@ -79,8 +89,7 @@ struct HelixMacControlsPanel: View {
         let settings = Button {
             #if !HELIX_UI_TESTING
             guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(destination)") else { return }
-            if destination == "Privacy_ScreenCapture" { access.openingScreenSettings() }
-            NSWorkspace.shared.open(url)
+            if NSWorkspace.shared.open(url), destination == "Privacy_ScreenCapture" { access.openingScreenSettings() }
             #endif
         } label: {
             Text(allowed ? "Manage…" : "Open Settings…").frame(minWidth: 96)

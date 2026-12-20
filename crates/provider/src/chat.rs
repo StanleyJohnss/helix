@@ -2,7 +2,7 @@ use crate::{
     Attempts, Provider,
     limits::{PlanLimits, reset_time},
     net::{SHORT, backoff, body_bytes, decode, diagnostic, identifier, network_error},
-    state::{Account, Availability, Capabilities, Credentials, LIMIT, Model},
+    state::{Account, Availability, Capabilities, Credentials, LIMIT, Model, NO_ASTRA},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -14,18 +14,22 @@ use std::time::Duration;
 use tokio::{sync::mpsc::Sender, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-const ASTRA: &str = "gpt-6.3-astra";
-const NO_ASTRA: &str = "GPT-6.3 Astra is unavailable for this ChatGPT account. Check your workspace or refresh the model list.";
 const UNSUPPORTED: &str = "subscription_sharing_unsupported_capability";
 const EXCEEDED: &str = "subscription_sharing_usage_limit_exceeded";
+const SOURCES: &str = "web_search_call.action.sources";
 
 fn models(body: &Value) -> Result<Vec<Model>> {
-    body["models"]
+    let mut seen = std::collections::HashSet::new();
+    Ok(body["models"]
         .as_array()
         .context("Missing ChatGPT model catalog.")?
         .iter()
         .filter(|m| m["visibility"] == "list")
-        .map(|m| {
+        .filter_map(|m| {
+            let slug = m["slug"].as_str().filter(|s| !s.trim().is_empty())?;
+            if !seen.insert(slug) {
+                return None;
+            }
             // Catalogs may expose the fixed levels as strings or presets.
             // Only retain mode metadata, never provider-supplied instructions.
             let mut advertises_persistent = m["default_reasoning_level"] == "persistent";
@@ -48,29 +52,26 @@ fn models(body: &Value) -> Result<Vec<Model>> {
                 .as_str()
                 .filter(|level| Model::EFFORTS.contains(level))
                 .map(str::to_owned);
-            Ok(Model {
+            Some(Model {
                 effort_levels,
                 default_effort,
                 advertises_persistent,
-                slug: m["slug"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .context("Missing model ID.")?
-                    .into(),
+                supports_persistent: m["supports_persistent"].as_bool(),
+                context_window: m["context_window"].as_u64().filter(|n| *n > 0),
+                capabilities: Capabilities::default(),
+                persistent_reason: None,
+                slug: slug.into(),
                 display_name: m["display_name"]
                     .as_str()
-                    .context("Missing model name.")?
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(slug)
                     .into(),
             })
         })
-        .collect()
+        .collect())
 }
 
-fn prepare(mut body: Value, slug: &str) -> Result<Value> {
-    ensure!(
-        body.get("model").is_none_or(|m| m == slug || m == ASTRA),
-        "Only GPT-6.3 Astra can be used in Helix."
-    );
+fn prepare(mut body: Value, model: &Model) -> Result<Value> {
     let input = body["input"]
         .as_array()
         .context("ChatGPT needs a complete input array.")?;
@@ -110,12 +111,13 @@ fn prepare(mut body: Value, slug: &str) -> Result<Value> {
         );
     }
     // Use the same catalog choice for routing and self-identification, on every request.
-    let model = identifier(Some(slug)).context("Unexpected Astra catalog identifier.")?;
+    let name = &model.display_name;
+    let slug = &model.slug;
     let role = body["instructions"]
         .as_str()
         .unwrap_or("Follow the user's instructions.");
     body["instructions"] = json!(format!(
-        "You are OpenAI GPT-6.3 Astra (model ID {model}), running in Helix, an independent macOS app connected through the user's ChatGPT plan. {role}"
+        "You are OpenAI {name} (model ID {slug}), running in Helix, an independent macOS app connected through the user's ChatGPT plan. {role}"
     ));
     body["model"] = json!(slug);
     body["store"] = json!(false);
@@ -179,6 +181,55 @@ fn output(response: &Value) -> &[Value] {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
+}
+
+fn has_tool(body: &Value, name: &str) -> bool {
+    body["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| t["type"] == name))
+}
+
+#[derive(Clone, Copy)]
+enum OptionalFeature {
+    Summary,
+    Search,
+    Sources,
+}
+
+impl OptionalFeature {
+    // A dedicated research request would be useless without search. Only a
+    // regular agent turn has a local tool namespace it can continue with.
+    fn omit(self, body: &mut Value) -> bool {
+        match self {
+            Self::Summary => {
+                if body["reasoning"]["summary"] != "auto" {
+                    return false;
+                }
+                let reasoning = body["reasoning"].as_object_mut().unwrap();
+                reasoning.remove("summary");
+                if reasoning.is_empty() {
+                    body.as_object_mut().unwrap().remove("reasoning");
+                }
+            }
+            Self::Search => {
+                if !has_tool(body, "namespace") || !has_tool(body, "web_search") {
+                    return false;
+                }
+                body["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|t| t["type"] != "web_search");
+                Self::Sources.omit(body);
+            }
+            Self::Sources => {
+                let include = body["include"].as_array_mut().unwrap();
+                let count = include.len();
+                include.retain(|v| v != SOURCES);
+                return count != include.len();
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -363,11 +414,86 @@ impl Failure {
         }
     }
 
+    fn optional_refusal(&self, body: &Value) -> Option<OptionalFeature> {
+        if !self.can_reject_capability() {
+            return None;
+        }
+        let field = self.param.as_deref().unwrap_or_default();
+        let detail = self
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let unsupported = matches!(
+            self.code.as_str(),
+            UNSUPPORTED
+                | "unsupported_value"
+                | "unsupported_parameter"
+                | "unsupported_tool"
+                | "unknown_parameter"
+        ) || [
+            "not supported",
+            "unsupported",
+            "not available",
+            "not allowed",
+            "disabled",
+            "not enabled",
+            "unknown parameter",
+        ]
+        .iter()
+        .any(|hint| detail.contains(hint));
+        if !unsupported {
+            return None;
+        }
+        if body["reasoning"]["summary"] == "auto"
+            && (field == "reasoning.summary"
+                || (field == "reasoning" && body["reasoning"].as_object()?.len() == 1)
+                || detail.contains("reasoning.summary")
+                || detail.contains("reasoning summaries"))
+        {
+            return Some(OptionalFeature::Summary);
+        }
+        if detail.contains(SOURCES)
+            || self
+                .indexed_field("include")
+                .is_some_and(|i| body["include"][i] == SOURCES)
+        {
+            return body["include"]
+                .as_array()?
+                .iter()
+                .any(|v| v == SOURCES)
+                .then_some(OptionalFeature::Sources);
+        }
+        if has_tool(body, "web_search")
+            && (self.tool_field(body) == Some("web_search")
+                || field == "web_search"
+                || detail.contains("web_search")
+                || detail.contains("web search")
+                || (self.code == UNSUPPORTED
+                    && field.is_empty()
+                    && body["tools"].as_array()?.len() == 1))
+        {
+            return Some(OptionalFeature::Search);
+        }
+        None
+    }
+
     fn native_refusal(&self, body: &Value) -> bool {
         if !self.can_reject_capability() {
             return false;
         }
-        if self.rejects_native {
+        if let Some(tool) = self.tool_field(body) {
+            return tool == "clock"
+                && (self.rejects_native
+                    || matches!(
+                        self.code.as_str(),
+                        UNSUPPORTED
+                            | "unsupported_value"
+                            | "unsupported_parameter"
+                            | "unsupported_tool"
+                    ));
+        }
+        if self.rejects_native && self.optional_refusal(body).is_none() {
             return true;
         }
         let Some(param) = self.param.as_deref() else {
@@ -381,22 +507,22 @@ impl Failure {
         {
             return false;
         }
-        if param.starts_with("reasoning.experimental.persistent")
+        param.starts_with("reasoning.experimental.persistent")
             || matches!(param, "reasoning" | "reasoning.experimental" | "clock")
-        {
-            return true;
-        }
-        // A rejection of an unrelated local tool does not rule out the clock.
-        let idx = param
-            .strip_prefix("tools[")
+    }
+
+    fn tool_field<'a>(&self, body: &'a Value) -> Option<&'a str> {
+        body["tools"][self.indexed_field("tools")?]["type"].as_str()
+    }
+
+    fn indexed_field(&self, name: &str) -> Option<usize> {
+        let suffix = self.param.as_deref()?.strip_prefix(name)?;
+        suffix
+            .strip_prefix('[')
             .and_then(|s| s.split_once(']').map(|x| x.0))
-            .or_else(|| {
-                param
-                    .strip_prefix("tools.")
-                    .and_then(|s| s.split('.').next())
-            });
-        idx.and_then(|s| s.parse::<usize>().ok())
-            .is_some_and(|i| body["tools"][i]["type"] == "clock")
+            .or_else(|| suffix.strip_prefix('.').and_then(|s| s.split('.').next()))?
+            .parse()
+            .ok()
     }
 
     fn quota(&self) -> bool {
@@ -546,6 +672,7 @@ async fn consume(
         });
     }
     let mut stream = response.bytes_stream().eventsource();
+    let mut completed = std::collections::BTreeMap::new();
     while let Some(frame) = stream.next().await {
         let data = frame
             .map_err(|error| match error {
@@ -558,7 +685,7 @@ async fn consume(
         if data.trim() == "[DONE]" {
             break;
         }
-        let event: Value =
+        let mut event: Value =
             serde_json::from_str(&data).map_err(|_| anyhow!("Malformed ChatGPT stream event."))?;
         let kind = event["type"]
             .as_str()
@@ -573,6 +700,15 @@ async fn consume(
                             .is_none_or(|s| s == "completed"),
                     "Invalid ChatGPT completion."
                 );
+                // SIWC can finish with an empty output array. Only trust
+                // completed items, and never dispatch a partially received call.
+                if output(&event["response"]).is_empty() && !completed.is_empty() {
+                    ensure!(
+                        completed.keys().copied().eq(0..completed.len() as u64),
+                        "ChatGPT omitted a response item."
+                    );
+                    event["response"]["output"] = Value::Array(completed.into_values().collect());
+                }
                 None
             }
             "response.failed" => Some(Failure::parse(
@@ -591,6 +727,16 @@ async fn consume(
             )),
             "error" => Some(Failure::parse(&event, status, id, "error", credentials)),
             _ => {
+                if kind == "response.output_item.done" {
+                    let index = event["output_index"]
+                        .as_u64()
+                        .context("Missing response item index.")?;
+                    ensure!(
+                        event["item"]["type"].is_string()
+                            && completed.insert(index, event["item"].clone()).is_none(),
+                        "Invalid or duplicate ChatGPT response item."
+                    );
+                }
                 send(events, event).await?;
                 continue;
             }
@@ -688,33 +834,45 @@ impl Provider {
                 }
                 return Err(error.into());
             }
-            let visible = models(&decode(response).await?)?;
+            let mut visible = models(&decode(response).await?)?;
             self.current(account)?;
             self.0.state.update(account, |a| {
                 if a.display_name.is_none() {
                     a.display_name = credentials.saved_display_name(a);
                 }
-                let previous = a.model().map(str::to_owned);
-                a.models = visible;
-                if a.model() != previous.as_deref() {
-                    a.capabilities = Capabilities::default();
-                    a.persistent_reason = None;
-                } else if refresh != Catalog::IfStale {
+                for model in &mut visible {
+                    let Some(previous) = a.models.iter().find(|m| m.slug == model.slug) else {
+                        continue;
+                    };
+                    model.capabilities = previous.capabilities.clone();
+                    model.persistent_reason = previous.persistent_reason.clone();
+                    if refresh == Catalog::IfStale {
+                        continue;
+                    }
                     // A catalog refresh allows a fresh attempt. Only an
                     // actual response can verify support for these features.
-                    if matches!(a.capabilities.persistent, Availability::Unavailable) {
-                        a.capabilities.persistent = Availability::NotTested;
-                        a.persistent_reason = None;
+                    if matches!(model.capabilities.persistent, Availability::Unavailable) {
+                        model.capabilities.persistent = Availability::NotTested;
+                        model.persistent_reason = None;
                     }
-                    if matches!(a.capabilities.web_search, Availability::Unavailable) {
-                        a.capabilities.web_search = Availability::NotTested;
+                    if matches!(model.capabilities.web_search, Availability::Unavailable) {
+                        model.capabilities.web_search = Availability::NotTested;
+                    }
+                    if matches!(model.capabilities.search_sources, Availability::Unavailable) {
+                        model.capabilities.search_sources = Availability::NotTested;
+                    }
+                    if matches!(
+                        model.capabilities.reasoning_summary,
+                        Availability::Unavailable
+                    ) {
+                        model.capabilities.reasoning_summary = Availability::NotTested;
                     }
                 }
+                a.models = visible;
                 if refresh == Catalog::CheckAgain {
                     a.resume_usage();
                 }
                 if a.model().is_none() {
-                    a.capabilities.chat = Availability::Unavailable;
                     a.notice = Some(NO_ASTRA.into());
                 } else if !a.usage_limited {
                     a.notice = None;
@@ -751,8 +909,25 @@ impl Provider {
         self.current(account)?.check_inference()?;
         self.catalog(account, Catalog::IfStale).await?;
         let current = self.current(account)?;
-        let slug = current.model().context(NO_ASTRA)?;
-        let body = prepare(request, slug)?;
+        let selected = match request.get("model") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_str().context("Invalid ChatGPT model.")?),
+        };
+        let model = current.resolve_model(selected)?;
+        let slug = model.slug.as_str();
+        let mut body = prepare(request, model)?;
+        if matches!(
+            model.capabilities.reasoning_summary,
+            Availability::Unavailable
+        ) {
+            OptionalFeature::Summary.omit(&mut body);
+        }
+        if matches!(model.capabilities.web_search, Availability::Unavailable) {
+            OptionalFeature::Search.omit(&mut body);
+        }
+        if matches!(model.capabilities.search_sources, Availability::Unavailable) {
+            OptionalFeature::Sources.omit(&mut body);
+        }
         let persistent = body.pointer("/reasoning/experimental/persistent").is_some();
         let prior = if persistent {
             body["input"]
@@ -768,9 +943,6 @@ impl Provider {
         } else {
             None
         };
-        let web = body["tools"]
-            .as_array()
-            .is_some_and(|t| t.iter().any(|x| x["type"] == "web_search"));
         let http = &self.0.http;
         let mut credentials = self.credentials(account).await?;
         let mut retries = AdmissionRetries::default();
@@ -805,36 +977,67 @@ impl Provider {
             let response = &terminal.event["response"];
             attempts.settle(&terminal.usage);
             let mode_error = check_mode(&body, &terminal, prior);
+            let rejected = terminal
+                .failure
+                .as_ref()
+                .and_then(|error| error.optional_refusal(&body));
             self.0.state.update(account, |a| {
                 a.usage.settle(&terminal.usage);
-                if !a.connected || a.model() != Some(slug) {
+                if !a.connected {
                     return;
                 }
+                if let Some(error) = &terminal.failure
+                    && error.code == EXCEEDED
+                {
+                    a.pause_usage(error.reset);
+                    return;
+                }
+                let Some(model) = a.models.iter_mut().find(|m| m.slug == slug) else {
+                    return;
+                };
                 if let Some(error) = mode_error {
                     if let ModeError::Unavailable(reason) = error {
-                        a.capabilities.persistent = Availability::Unavailable;
-                        a.persistent_reason = Some(reason.into());
+                        model.capabilities.persistent = Availability::Unavailable;
+                        model.persistent_reason = Some(reason.into());
                     }
-                } else if let Some(error) = &terminal.failure {
-                    if error.code == EXCEEDED {
-                        a.pause_usage(error.reset);
-                    } else if error.can_reject_capability()
-                        && error.code == UNSUPPORTED
-                        && web
-                        && !persistent
-                    {
-                        a.capabilities.web_search = Availability::Unavailable;
+                } else if terminal.failure.is_some() {
+                    match rejected {
+                        Some(OptionalFeature::Search) => {
+                            model.capabilities.web_search = Availability::Unavailable
+                        }
+                        Some(OptionalFeature::Summary) => {
+                            model.capabilities.reasoning_summary = Availability::Unavailable
+                        }
+                        Some(OptionalFeature::Sources) => {
+                            model.capabilities.search_sources = Availability::Unavailable
+                        }
+                        None => {}
                     }
                 } else {
                     if persistent {
-                        a.capabilities.persistent = Availability::Verified;
-                        a.persistent_reason = None;
+                        model.capabilities.persistent = Availability::Verified;
+                        model.persistent_reason = None;
                     }
                     if !text(response).is_empty() {
-                        a.capabilities.chat = Availability::Verified;
+                        model.capabilities.chat = Availability::Verified;
                     }
-                    if web && cited_search(response) {
-                        a.capabilities.web_search = Availability::Verified;
+                    if has_tool(&body, "web_search") && cited_search(response) {
+                        model.capabilities.web_search = Availability::Verified;
+                    }
+                    if output(response).iter().any(|item| {
+                        item["type"] == "web_search_call" && item["action"]["sources"].is_array()
+                    }) {
+                        model.capabilities.search_sources = Availability::Verified;
+                    }
+                    if output(response).iter().any(|item| {
+                        item["type"] == "reasoning"
+                            && item["summary"].as_array().is_some_and(|a| {
+                                a.iter().any(|part| {
+                                    part["type"] == "summary_text" && part["text"].is_string()
+                                })
+                            })
+                    }) {
+                        model.capabilities.reasoning_summary = Availability::Verified;
                     }
                 }
             })?;
@@ -852,6 +1055,10 @@ impl Provider {
             if let Some(error) = terminal.failure {
                 if !terminal.event.is_null() {
                     send(events, terminal.event).await?;
+                } else if error.before_work
+                    && rejected.is_some_and(|feature| feature.omit(&mut body))
+                {
+                    continue;
                 } else if let Some(next) = retries.retry(self, account, &error, credentials).await?
                 {
                     credentials = next;

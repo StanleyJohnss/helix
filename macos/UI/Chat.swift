@@ -3,7 +3,7 @@ import SwiftUI
 
 struct HelixRow: Identifiable {
     enum Kind {
-        case user, step, note, answer, research, question, artifact, error, wake
+        case user, step, note, summary, answer, research, question, artifact, error, wake
         case header(HelixRunProgress?, disclosure: Bool)
         case agent(HelixActivityItem)
         case group(HelixOperationGroup)
@@ -13,7 +13,6 @@ struct HelixRow: Identifiable {
     let kind: Kind
     let record: HelixObject
     let owner: String
-    var timedRun: HelixObject?
 
     @MainActor
     func toggle(session: HelixSession, draft: HelixDraft, open: Bool? = nil) {
@@ -214,6 +213,8 @@ struct HelixRow: Identifiable {
                     if let match = objects.first(where: { $0.string("artifact_id") == artifact }) {
                         add(.artifact, "artifact-" + artifact, match)
                     }
+                case "summary" where isRoot:
+                    if !event.string("text").isEmpty { add(.summary, key, event, detail: true) }
                 case "commentary" where isRoot:
                     if data.flag("public_research") && !data.rows("citations").isEmpty {
                         add(.research, key, event)
@@ -226,10 +227,6 @@ struct HelixRow: Identifiable {
                     } else if data["schedule"] != nil || event.string("text") == "This scheduled run was superseded." {
                         add(.step, key, event, detail: true)
                     }
-                case "tool" where isRoot && run.isActive && data.string("status") == "running":
-                    // A pending call with no standalone control is already
-                    // described by the live status. Keep its eventual result.
-                    break
                 case "tool", "job", "activity", "result", "assistant", "commentary", "answer":
                     add(.step, key, event, detail: true)
                 default: break
@@ -245,45 +242,18 @@ struct HelixRow: Identifiable {
             if !run.string("error").isEmpty && !history.contains(where: { $0.string("kind") == "error" && $0.string("run") == id }) {
                 add(.error, "failure-" + id, ["text": run.string("error")])
             }
-            if run.isActive {
-                if let last = rows.last, last.owner == id, last.showsCurrentOperation(run, history: history) {
-                    rows[rows.endIndex - 1].timedRun = run
-                } else {
-                    let pending = session.pendingQuestions.first { root($0.string("run")) == id }
-                    let live = HelixRunProgress.live(run, history: history, question: pending)
-                    let hasWaitNote = run.string("stage") != "wait_answer" && !run.string("wait_note").isEmpty
-                    if run.string("status") != "waiting" || disclosure || hasWaitNote {
-                        add(.header(live, disclosure: disclosure), "run-" + id, run)
-                    }
-                }
+            if run.isActive && !HelixWorkingStatus.isPresented(for: run) {
+                let progress = HelixRunProgress.live(run, history: events[id] ?? [],
+                                                    background: HelixWorkingStatus.background(in: session))
+                add(.header(progress, disclosure: disclosure), "run-" + id, run)
             } else if disclosure || ["failed", "cancelled"].contains(run.string("status")) {
-                // A simple reply has nothing to reveal. Completed work belongs
-                // at the start of its details, just before the final reply.
+                // Keep the disclosure near the details when the live clock
+                // is above the composer or the task has finished.
                 let header = HelixRow(id: "run-" + id, kind: .header(nil, disclosure: disclosure), record: run, owner: id)
                 rows.insert(header, at: start)
             }
         }
         return rows
-    }
-
-    /// A foreground command or search already names the current action.
-    /// A background command must not take over the model's clock.
-    private func showsCurrentOperation(_ run: HelixObject, history: [HelixObject]) -> Bool {
-        guard run.string("status") == "running", record.string("run") == owner else { return false }
-        let operation: HelixObject
-        switch kind {
-        case .command(let item, _, _) where item.status == "running": operation = item.data
-        case .group(let group) where !group.open:
-            guard let event = history.last(where: { $0.string("run") == owner }) else { return false }
-            operation = event.object("data")
-        default: return false
-        }
-        guard operation.string("status") == "running", operation.string("job").isEmpty else { return false }
-        switch operation.string("tool") {
-        case "workspace": return ["command", "tool", ""].contains(run.string("stage"))
-        case "web_search": return ["search", "model", ""].contains(run.string("stage"))
-        default: return false
-        }
     }
 }
 
@@ -333,7 +303,7 @@ struct HelixRow: Identifiable {
         VStack(spacing: 13) {
             HelixMark(size: 57)
             Text("What are we working on?").font(type.heading(24))
-            if !session.canStart {
+            if !session.canStart && !session.needsModelSelection {
                 Button(session.provider.flag("connected") ? "Review ChatGPT plan…" : "Sign in with ChatGPT…") {
                     session.openSettings("chatgpt")
                 }
@@ -373,7 +343,7 @@ struct HelixRow: Identifiable {
                             .frame(maxWidth: .infinity)
                         }
                         ForEach(rows) { row in
-                            timeline(row)
+                            render(row)
                                 .id(row.id)
                                 .onGeometryChange(for: Bool.self, of: { proxy in
                                     let frame = proxy.frame(in: .named("chat"))
@@ -457,8 +427,7 @@ struct HelixRow: Identifiable {
         // land on its prompt without requesting every earlier page.
         guard target.hasPrefix("run-") else { return nil }
         let owner = String(target.dropFirst(4))
-        return rows.first(where: { $0.timedRun?.recordID == owner })?.id
-            ?? rows.first(where: { $0.owner == owner })?.id
+        return rows.first(where: { $0.owner == owner })?.id
     }
 
     private func locate(_ row: String, in rows: [HelixRow], with proxy: ScrollViewProxy) {
@@ -504,32 +473,6 @@ struct HelixRow: Identifiable {
         return item.string("text", item.string("kind").capitalized)
     }
 
-    @ViewBuilder private func timeline(_ row: HelixRow) -> some View {
-        if let run = row.timedRun {
-            HStack(alignment: .top, spacing: 8) {
-                render(row)
-                Button {
-                    let header = HelixRow(id: "run-" + row.owner, kind: .header(nil, disclosure: true),
-                                          record: run, owner: row.owner)
-                    header.toggle(session: session, draft: draft, open: false)
-                } label: {
-                    HStack(spacing: 6) {
-                        if run.string("mode") != "persistent" {
-                            HelixElapsed(started: run.number("started"))
-                        }
-                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
-                    }
-                    .frame(height: 20)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .accessibilityHint("Hide activity")
-                .help("Hide activity")
-            }
-        } else { render(row) }
-    }
-
     @ViewBuilder private func render(_ row: HelixRow) -> some View {
         let item = row.record
         let child = item.string("run") != row.owner
@@ -560,6 +503,7 @@ struct HelixRow: Identifiable {
         case .wake:
             HelixWakeEvent(event: item)
         case .agent(let agent):
+            let detail = agent.progress?.detail ?? ""
             Button {
                 draft.expanded[row.owner] = true
                 session.showActivity(agent)
@@ -568,7 +512,9 @@ struct HelixRow: Identifiable {
                     HelixAgentMark(id: agent.id)
                     Text(verbatim: agent.title).lineLimit(1).foregroundStyle(Color.helixConversation)
                     Spacer(minLength: 8)
-                    Label(agent.state.text, systemImage: agent.state.symbol).font(.callout)
+                    Label(detail.isEmpty ? agent.state.text : detail, systemImage: agent.state.symbol)
+                        .font(.callout).lineLimit(1)
+                        .helixShimmer(agent.running)
                     Image(systemName: "chevron.right").font(.caption)
                 }
                 .contentShape(Rectangle())
@@ -577,9 +523,10 @@ struct HelixRow: Identifiable {
             .foregroundStyle(.secondary)
             .help("View agent activity")
             .accessibilityLabel("Agent · " + agent.title)
-            .accessibilityValue(agent.state.text)
+            .accessibilityValue(detail.isEmpty ? agent.state.text : agent.state.text + ", " + detail)
         case .group(let group):
-            HelixLogButton(icon: group.icon, title: prefix(child, item) + group.title, open: group.open, failed: group.failed) {
+            HelixLogButton(icon: group.icon, title: prefix(child, item) + group.title, open: group.open,
+                           failed: group.failed, active: group.running) {
                 row.toggle(session: session, draft: draft)
             }
         case .command(let operation, let nested, let last):
@@ -592,6 +539,8 @@ struct HelixRow: Identifiable {
                          expanded: expanded[row.id] == true) {
                 row.toggle(session: session, draft: draft)
             }
+        case .summary:
+            HelixReasoningSummary(event: item)
         case .note, .answer:
             let data = item.object("data")
             HelixMarkdown(text: item.string("text"), citations: data.rows("citations"),
@@ -683,6 +632,33 @@ struct HelixMessageCopy: View {
             guard copied else { return }
             try? await Task.sleep(for: .seconds(1.5))
             copied = false
+        }
+    }
+}
+
+/// A provider's public summary may open with a bold heading or just prose.
+/// The disclosure follows the original event as its streaming text grows.
+struct HelixReasoningSummary: View {
+    let event: HelixObject
+    var onInspect: () -> Void = {}
+    @State private var expanded = false
+
+    var body: some View {
+        let text = event.string("text")
+        let data = event.object("data")
+        let streaming = data.flag("streaming")
+        let line = text.split(maxSplits: 1, whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
+        let heading = HelixMarkdown.parse(line, streaming: streaming).first?.text ?? line
+        VStack(alignment: .leading, spacing: 7) {
+            HelixLogButton(icon: "sparkles", title: expanded || heading.isEmpty ? "Reasoning summary" : heading,
+                           open: expanded, failed: data.flag("interrupted"), active: streaming) {
+                onInspect()
+                expanded.toggle()
+            }
+            if expanded {
+                HelixMarkdown(text: text, citations: [], commentary: true, streaming: streaming)
+                    .padding(.leading, 24)
+            }
         }
     }
 }

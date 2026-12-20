@@ -40,6 +40,24 @@ private enum WakeClient {
             watch()
             return
         }
+        #if HELIX_LOCAL_WAKE
+        let installation = LocalWake(owner: getuid())
+        let endpoint = WakeEndpoint.local(installation)
+        if args == ["enable"] || args == ["disable"] {
+            guard HelixIdentity.launched(by: HelixIdentity.app, endpoint: endpoint) else {
+                finish(.unavailable("Change Mac wake in Helix Settings."))
+            }
+            finish(WakeAuthorization.change(enabled: args == ["enable"], installation: installation))
+        }
+        guard FileManager.default.fileExists(atPath: installation.plist.path) else {
+            finish(.unavailable("To wake this Mac, turn on Wake this Mac in Background settings."))
+        }
+        #else
+        guard let team = HelixIdentity.team(for: HelixIdentity.client) else {
+            finish(.unavailable("Waking this Mac requires a notarized Helix build signed with Developer ID."))
+        }
+        let endpoint = WakeEndpoint.developerID(team)
+        #endif
         let request: WakeRequest
         if args == ["status"] {
             request = .inspect
@@ -51,13 +69,10 @@ private enum WakeClient {
         } else {
             finish(.failure("Invalid wake command."))
         }
-        guard let team = HelixIdentity.team(for: HelixIdentity.client) else {
-            finish(.unavailable("Waking this Mac requires a notarized Helix build signed with Developer ID."))
-        }
-        guard HelixIdentity.launchedByService(team: team) else {
+        guard HelixIdentity.launched(by: HelixIdentity.service, endpoint: endpoint) else {
             finish(.unavailable("Only the signed Helix service can submit wake requests."))
         }
-        finish(await WakeXPC.call(request, team: team))
+        finish(await WakeXPC.call(request, endpoint: endpoint))
     }
 
     private static func finish(_ reply: WakeReply) -> Never {

@@ -29,9 +29,13 @@ struct HelixWait {
         wake = stamp > 0 ? Date(timeIntervalSince1970: Double(stamp)) : nil
     }
 
+    var wakeTime: String? {
+        guard let wake else { return nil }
+        return wake.formatted(date: Calendar.current.isDateInToday(wake) ? .omitted : .abbreviated, time: .shortened)
+    }
+
     var title: String {
-        guard let wake else { return reason }
-        let time = wake.formatted(date: Calendar.current.isDateInToday(wake) ? .omitted : .abbreviated, time: .shortened)
+        guard let time = wakeTime else { return reason }
         return timerOnly ? "Resumes at " + time : reason + " · until " + time
     }
 }
@@ -49,39 +53,45 @@ struct HelixWait {
     private var waiting: Bool { run.string("status") == "waiting" }
     private var paused: Bool { run.string("status") == "paused" }
 
-    // A question can be open while the parent or a sibling keeps working.
-    // Count only independent work, not an agent waiting for this same reply.
-    private var background: String {
-        let questions = Set(session.pendingQuestions.map { $0.string("run") })
-        let agents = HelixActivityItem.items(.subagent, in: session).filter {
-            $0.active && $0.status != "paused" && !($0.status == "waiting" && questions.contains($0.record.recordID))
-        }.count
-        let commands = HelixActivityItem.items(.command, in: session).filter(\.active).count
+    static func isPresented(for run: HelixObject) -> Bool {
+        run.string("mode") == "persistent" || ["waiting", "paused"].contains(run.string("status"))
+    }
+
+    // The activity list includes queued jobs and agents waiting for an answer.
+    // Only actually running work should turn a model or Ask wait into Working.
+    static func background(in session: HelixSession) -> String {
+        let agents = session.snapshot.rows("subagents").filter { $0.string("status") == "running" }
+        let commands = session.snapshot.rows("background_commands").filter { $0.string("status") == "running" }
+        if agents.count + commands.count == 1, let item = agents.first ?? commands.first {
+            let title = item.object("event").object("data").string("title")
+            if !title.isEmpty { return title }
+        }
         var labels: [String] = []
-        if agents > 0 { labels.append(agents == 1 ? "1 agent" : "\(agents) agents") }
-        if commands > 0 { labels.append(commands == 1 ? "1 command" : "\(commands) commands") }
+        if !agents.isEmpty { labels.append(agents.count == 1 ? "1 agent" : "\(agents.count) agents") }
+        if !commands.isEmpty { labels.append(commands.count == 1 ? "1 command" : "\(commands.count) commands") }
         return labels.joined(separator: " · ")
     }
 
-    private func title(_ wait: HelixWait, work: String) -> String {
-        if !session.connected { return "Reconnecting" }
-        if paused { return "Paused" }
-        if waiting { return work.isEmpty ? wait.title : work }
-        return run.string("status") == "ready" ? "Queued" : "Working"
+    private func status(_ wait: HelixWait) -> (progress: HelixRunProgress, active: Bool)? {
+        if !session.connected { return (.init(label: "Reconnecting"), false) }
+        if paused { return (.init(label: "Paused"), false) }
+        let work = Self.background(in: session)
+        if waiting && (work.isEmpty || wait.timerOnly || run.string("stage") == "wait_interface") {
+            if wait.forAnswer && wait.wake == nil && !session.pendingQuestions.isEmpty { return nil }
+            return (.init(label: wait.title, detail: wait.note), false)
+        }
+        return (.live(run, history: session.snapshot.rows("events"), background: work), true)
     }
 
     var body: some View {
         let wait = HelixWait(run)
-        let answerOnly = waiting && wait.forAnswer && wait.wake == nil && !session.pendingQuestions.isEmpty
-        let work = answerOnly ? background : ""
-        if !session.connected || !answerOnly || !work.isEmpty {
-            pill(wait, title: title(wait, work: work))
+        if let status = status(wait) {
+            pill(wait, progress: status.progress, active: status.active)
         }
     }
 
-    private func pill(_ wait: HelixWait, title: String) -> some View {
+    private func pill(_ wait: HelixWait, progress: HelixRunProgress, active: Bool) -> some View {
         let canWake = session.connected && (paused || (waiting && wait.canWake))
-        let detail = session.connected && waiting && !wait.forAnswer ? wait.note : ""
         return HStack(spacing: 0) {
             Button { details.toggle() } label: {
                 HStack(spacing: 7) {
@@ -92,12 +102,12 @@ struct HelixWait {
                     } else {
                         Image(systemName: paused ? "pause.circle" : "clock").foregroundStyle(Color.helixOutput)
                     }
-                    Text(verbatim: title).lineLimit(1).layoutPriority(1).monospacedDigit()
-                    if !detail.isEmpty {
-                        Text(verbatim: "· " + detail)
-                            .foregroundStyle(Color.helixOutput)
-                            .lineLimit(1)
-                    } else if session.connected && !paused && (!waiting || wait.wake == nil) {
+                    HelixLiveLabel(progress: progress, active: active)
+                        .monospacedDigit()
+                    if active, let time = wait.wakeTime {
+                        Text(verbatim: "· until " + time).fixedSize().foregroundStyle(Color.helixOutput)
+                    } else if active || (session.connected && waiting && wait.wake == nil && progress.detail.isEmpty) {
+                        Text("·").accessibilityHidden(true).foregroundStyle(Color.helixControl)
                         HelixElapsed(started: run.number("started"))
                             .foregroundStyle(Color.helixOutput)
                     }
@@ -107,8 +117,8 @@ struct HelixWait {
                 .contentShape(Capsule(style: .circular))
             }
             .buttonStyle(.plain)
-            .help(detail.isEmpty ? "Show task status" : detail)
-            .popover(isPresented: $details, arrowEdge: .top) { summary(wait, title: title) }
+            .help(progress.detail.isEmpty ? "Show task status" : progress.detail)
+            .popover(isPresented: $details, arrowEdge: .top) { summary(wait, progress: progress) }
             if canWake {
                 Divider().frame(height: 14)
                 Button {
@@ -134,9 +144,12 @@ struct HelixWait {
         .onHover { hover = $0 }
     }
 
-    private func summary(_ wait: HelixWait, title: String) -> some View {
+    private func summary(_ wait: HelixWait, progress: HelixRunProgress) -> some View {
         VStack(alignment: .leading, spacing: 11) {
-            Text(title).font(type.heading(14))
+            Text(verbatim: progress.label).font(type.heading(14))
+            if !progress.detail.isEmpty && (!waiting || progress.detail != wait.note) {
+                Text(verbatim: progress.detail).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
             if session.connected && waiting {
                 if !wait.note.isEmpty {
                     Text(verbatim: wait.note).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)

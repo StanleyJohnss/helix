@@ -1,5 +1,6 @@
 //! In-chat waits belong to a run and never register a device wake or a new task.
 use crate::*;
+use rusqlite::OptionalExtension;
 
 const MAX_WAIT: i64 = 365 * 86_400;
 
@@ -40,21 +41,27 @@ fn wake_time(args: &Value, at: i64) -> Result<Option<i64>> {
 /// Their results cannot wake this revision. An early completion in the current
 /// inbox, on the other hand, counts even after its job has left the live set.
 pub fn outstanding(db: &Connection, r: &Run, condition: &str) -> Result<bool> {
+    matching_work(db, r, condition, None)
+}
+
+fn matching_work(db: &Connection, r: &Run, condition: &str, after: Option<i64>) -> Result<bool> {
     Ok(db.query_row(
         "WITH work(kind,source) AS (
-            SELECT 'job','job:'||id FROM jobs WHERE run=?1 AND revision=?2 AND status IN ('queued','running')
+            SELECT 'job','job:'||id FROM jobs WHERE run=?1 AND revision=?2 AND status IN ('queued','running') AND id IS NOT ?5
             UNION ALL SELECT 'child','child:'||id FROM runs WHERE parent=?1 AND status IN ('ready','running','paused','waiting')
             UNION ALL SELECT 'answer','question:'||id FROM questions WHERE run=?1 AND revision=?2 AND status='open'
-            UNION ALL SELECT kind,source FROM inbox WHERE run=?1 AND NOT consumed
+            UNION ALL SELECT 'interface','interface:'||operation FROM interface_waits WHERE run=?1 AND revision=?2 AND ?5 IS NOT NULL
+            UNION ALL SELECT kind,source FROM inbox WHERE run=?1 AND ((?4 IS NULL AND NOT consumed) OR seq>?4)
          ) SELECT EXISTS(SELECT 1 FROM work WHERE ?3='any' OR ?3=source OR ?3=kind
                         OR (?3='answer' AND kind='approval'))",
-        params![r.id, r.revision, condition],
+        params![r.id, r.revision, condition, after, r.job],
         |row| row.get(0),
     )?)
 }
 
-pub fn register(db: &Connection, r: &Run, args: &Value) -> Result<Value> {
+fn plan(db: &Connection, r: &Run, args: &Value, after: Option<i64>) -> Result<Value> {
     r.check(db)?;
+    ensure!(args.is_object(), "Tool arguments must be a JSON object");
     let at = now();
     let due = wake_time(args, at)?;
     ensure!(
@@ -70,19 +77,83 @@ pub fn register(db: &Connection, r: &Run, args: &Value) -> Result<Value> {
         ensure!(due.is_some(), "Specify seconds or until for a timer.");
     } else if due.is_none() || !matches!(condition, "any" | "job" | "child" | "answer") {
         ensure!(
-            outstanding(db, r, condition)?,
+            matching_work(db, r, condition, after)?,
             "No matching outstanding work. Use jobs to inspect completed work."
         );
     }
-    db.execute(
-        "UPDATE runs SET wait_for=?,wake_at=? WHERE id=?",
-        params![condition, due, r.id],
-    )?;
     let note = args["note"].as_str().and_then(|text| {
         let visible = text.split_whitespace().collect::<Vec<_>>().join(" ");
         (!visible.is_empty()).then(|| clip(&visible, 512))
     });
     Ok(json!({"waiting_for":condition,"until":due,"wait_note":note}))
+}
+
+pub fn register(db: &Connection, r: &Run, args: &Value) -> Result<Value> {
+    let wait = plan(db, r, args, None)?;
+    db.execute(
+        "UPDATE runs SET wait_for=?,wake_at=? WHERE id=?",
+        params![wait["waiting_for"].as_str(), wait["until"].as_i64(), r.id],
+    )?;
+    Ok(wait)
+}
+
+/// A background script can wait independently of the model. Its own cursor
+/// advances through notifications without touching the chat's inbox state.
+pub async fn background(
+    app: &App,
+    run: &Run,
+    args: &Value,
+    cursor: &mut i64,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let mut wait = plan(&app.db.lock(), run, args, Some(*cursor))?;
+    let due = wait["until"].as_i64();
+    let timer = wait["waiting_for"] == "timer";
+    let mut clock = app.power.subscribe();
+    loop {
+        // Subscribe before reading so a commit during the check cannot get lost.
+        let changed = app.job_events.notified();
+        // Inbox timers belong to the foreground chat and can expire earlier.
+        let incoming = if timer {
+            None
+        } else {
+            let db = app.db.lock();
+            run.check(&db)?;
+            db.query_row(
+                "SELECT seq,kind,source FROM inbox WHERE run=?1 AND seq>?2
+                 AND (?3='any' OR ?3=kind OR ?3=source OR (?3='answer' AND kind='approval'))
+                 ORDER BY seq LIMIT 1",
+                params![run.id, *cursor, wait["waiting_for"].as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        };
+        if let Some((seq, kind, source)) = incoming {
+            *cursor = seq;
+            wait["resumed_by"] = json!(kind);
+            wait["source"] = json!(source);
+            return Ok(wait);
+        }
+        let at = now();
+        if due.is_some_and(|t| t <= at) {
+            run.check(&app.db.lock())?;
+            wait["resumed_by"] = json!("timer");
+            return Ok(wait);
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Cancelled"),
+            _ = changed, if !timer => {},
+            _ = clock.changed() => {},
+            _ = tokio::time::sleep(Duration::from_secs(due.unwrap_or(at).abs_diff(at))), if due.is_some() => {},
+        }
+    }
 }
 
 /// Only a committed transition to waiting belongs in the timeline. An event

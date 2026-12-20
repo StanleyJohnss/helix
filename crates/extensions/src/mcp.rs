@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{File, OpenOptions},
+    io::Write,
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
     time::Duration,
@@ -57,22 +58,124 @@ impl Drop for ServerProcess {
     }
 }
 
-pub async fn run(
+pub(super) struct Session {
+    configuration: String,
+    wire: Wire,
+    identity: Value,
+    process: Option<ServerProcess>,
+    diagnostics: Option<Diagnostics>,
+}
+
+impl Session {
+    pub(super) async fn close(mut self, graceful: bool) -> Result<()> {
+        self.wire.close().await;
+        drop(self.wire); // EOF asks a well-behaved stdio server to stop.
+        if let Some(process) = self.process {
+            process.finish(graceful).await?;
+        }
+        Ok(())
+    }
+
+    fn current(&mut self, configuration: &str) -> bool {
+        self.configuration == configuration
+            && self
+                .process
+                .as_mut()
+                .is_none_or(|p| matches!(p.0.try_wait(), Ok(None)))
+    }
+}
+
+pub(super) async fn run(
     dir: &Directory,
     server: &Server,
     request: Request,
     cancel: CancellationToken,
     stderr: Option<&Path>,
+    mut slot: Option<&mut Option<Session>>,
 ) -> Result<Value> {
+    let configuration = server.version()?;
+    let spool = match (stderr, &server.command) {
+        (Some(path), Some(_)) => Some(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?,
+        ),
+        _ => None,
+    };
+    // Taking ownership also keeps a dropped future from returning a
+    // half-read response to a later request.
+    let mut previous = slot.as_deref_mut().and_then(Option::take);
+    if let Some(stale) = previous.take_if(|s| !s.current(&configuration)) {
+        stale.close(true).await?;
+    }
+    let mut session = if let Some(mut session) = previous {
+        session.wire.begin(cancel.clone(), server.timeout_secs);
+        session
+    } else {
+        let mut diagnostics = server
+            .command
+            .as_ref()
+            .map(|_| Diagnostics::new())
+            .transpose()?;
+        let connected = connect(dir, server, cancel.clone(), diagnostics.as_ref()).await;
+        let (wire, identity, process) = match connected {
+            Ok(connected) => connected,
+            Err(error) => return attach_diagnostics(&mut diagnostics, spool, Err(error)).await,
+        };
+        Session {
+            configuration,
+            wire,
+            identity,
+            process,
+            diagnostics,
+        }
+    };
+    let result = dispatch(
+        &mut session.wire,
+        &session.configuration,
+        request,
+        &session.identity,
+    )
+    .await;
+    let mut diagnostics = session.diagnostics.take();
+    if let Some(slot) = slot
+        && session.wire.reusable()
+        && !cancel.is_cancelled()
+    {
+        let result = attach_diagnostics(&mut diagnostics, spool, result).await;
+        session.diagnostics = diagnostics;
+        *slot = Some(session);
+        return result;
+    }
+    session
+        .close(result.is_ok() && !cancel.is_cancelled())
+        .await?;
+    let result = if cancel.is_cancelled() {
+        Err(anyhow!("MCP request cancelled"))
+    } else {
+        result
+    };
+    attach_diagnostics(&mut diagnostics, spool, result).await
+}
+
+async fn connect(
+    dir: &Directory,
+    server: &Server,
+    cancel: CancellationToken,
+    diagnostics: Option<&Diagnostics>,
+) -> Result<(Wire, Value, Option<ServerProcess>)> {
     if let Some(url) = &server.url {
         let http = Http::new(url, &server.headers).await?;
         let mut wire = Wire::http(http, server.timeout_secs, cancel);
-        let result = match wire.discover().await {
-            Ok(identity) => dispatch(&mut wire, server, request, identity).await,
-            Err(error) => Err(error),
+        return match wire.discover().await {
+            Ok(identity) => Ok((wire, identity, None)),
+            Err(error) => {
+                wire.close().await;
+                Err(error)
+            }
         };
-        wire.close().await;
-        return result;
     }
 
     let command = expand(server.command.as_deref().context("Missing MCP command")?).await?;
@@ -87,24 +190,13 @@ pub async fn run(
     for (key, value) in &server.env {
         cmd.env(key, expand(value).await?);
     }
-    ensure!(!cancel.is_cancelled(), "MCP request cancelled");
-    // GUI launches have no terminal. Spool directly to disk so a verbose MCP
-    // server cannot block stdout on a full pipe or fill the service's memory.
-    let diagnostics = match stderr {
-        Some(path) => OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?,
-        None => tempfile::tempfile()?,
-    };
+    let diagnostics = diagnostics.context("Missing MCP diagnostics file")?;
     let deadline = deadline(server.timeout_secs);
     let mut initialize_first = false;
-    let result = loop {
+    loop {
         ensure!(!cancel.is_cancelled(), "MCP request cancelled");
         let process = cmd
-            .stderr(diagnostics.try_clone()?)
+            .stderr(diagnostics.file.try_clone()?)
             .spawn()
             .map_err(|e| anyhow!("MCP server unavailable: {e}"))?;
         let mut process = ServerProcess(process);
@@ -118,7 +210,7 @@ pub async fn run(
         };
         // A strict server may quit on any method before initialize. Start
         // fresh once, before dispatching a tool, with the same time budget.
-        let result = match handshake {
+        match handshake {
             Err(error)
                 if !initialize_first
                     && error.is::<std::io::Error>()
@@ -129,27 +221,64 @@ pub async fn run(
                 initialize_first = true;
                 continue;
             }
-            Err(error) => Err(error),
-            Ok(identity) => dispatch(&mut wire, server, request, identity).await,
-        };
-        drop(wire);
-        process
-            .finish(result.is_ok() && !cancel.is_cancelled())
-            .await?;
-        break result;
-    };
-    ensure!(!cancel.is_cancelled(), "MCP request cancelled");
-    attach_diagnostics(result, &diagnostics)
+            Err(error) => {
+                drop(wire);
+                process.finish(false).await?;
+                return Err(error);
+            }
+            Ok(identity) => return Ok((wire, identity, Some(process))),
+        }
+    }
 }
 
-fn attach_diagnostics(result: Result<Value>, diagnostics: &File) -> Result<Value> {
-    let length = diagnostics.metadata()?.len();
+// Keep stderr off the protocol pipe. Each operation archives only new bytes.
+// Positional reads leave the server's shared write offset alone.
+struct Diagnostics {
+    file: File,
+    offset: u64,
+}
+
+impl Diagnostics {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            file: tempfile::tempfile()?,
+            offset: 0,
+        })
+    }
+}
+
+async fn attach_diagnostics(
+    diagnostics: &mut Option<Diagnostics>,
+    spool: Option<File>,
+    result: Result<Value>,
+) -> Result<Value> {
+    let Some(diagnostics) = diagnostics else {
+        return result;
+    };
+    let end = diagnostics.file.metadata()?.len();
+    let start = std::mem::replace(&mut diagnostics.offset, end);
+    let length = end.saturating_sub(start);
     if length == 0 {
         return result;
     }
+    if let Some(mut spool) = spool {
+        let file = diagnostics.file.try_clone()?;
+        tokio::task::spawn_blocking(move || {
+            let mut buffer = [0u8; 64 * 1024];
+            let mut offset = start;
+            while offset < end {
+                let size = (end - offset).min(buffer.len() as u64) as usize;
+                file.read_exact_at(&mut buffer[..size], offset)?;
+                spool.write_all(&buffer[..size])?;
+                offset += size as u64;
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await??;
+    }
     let size = length.min(if result.is_ok() { 8192 } else { 1500 });
     let mut tail = vec![0; size as usize];
-    diagnostics.read_exact_at(&mut tail, length - size)?;
+    diagnostics.file.read_exact_at(&mut tail, end - size)?;
     let text = String::from_utf8_lossy(&tail);
     let mut value = result.map_err(|e| anyhow!("{e}\n{text}"))?;
     value["stderr"] = json!(text);
@@ -159,14 +288,13 @@ fn attach_diagnostics(result: Result<Value>, diagnostics: &File) -> Result<Value
 
 async fn dispatch(
     wire: &mut Wire,
-    server: &Server,
+    configuration: &str,
     request: Request,
-    identity: Value,
+    identity: &Value,
 ) -> Result<Value> {
-    let configuration = server.version()?;
     let tools = list(wire).await?;
     let summary = |tool: &Value| -> Result<Value> {
-        let version = digest(&serde_json::to_vec(&(&configuration, &identity, tool))?);
+        let version = digest(&serde_json::to_vec(&(configuration, identity, tool))?);
         Ok(json!({
             "name":tool["name"],"description":tool["description"],
             "annotations":tool["annotations"], "version":version
@@ -185,7 +313,7 @@ async fn dispatch(
         .context("MCP tool is no longer available")?;
     let mut selected = summary(tool)?;
     selected["server"] = json!(server_name);
-    selected["source"] = identity;
+    selected["source"] = identity.clone();
     let Request::Call {
         version, arguments, ..
     } = &request
@@ -203,6 +331,8 @@ async fn dispatch(
         );
     }
     let schema = &tool["inputSchema"];
+    let empty = json!({});
+    let arguments = arguments.as_ref().unwrap_or(&empty);
     ensure!(
         arguments.is_object() && validator(schema)?.is_valid(arguments),
         "MCP arguments do not match the tool schema"

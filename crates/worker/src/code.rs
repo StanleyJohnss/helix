@@ -1,12 +1,45 @@
-use anyhow::{Result, anyhow, ensure};
-use rquickjs::{CatchResultExt, Context, Ctx, Exception, Function, Promise, Runtime};
+use anyhow::{Context as _, Result, anyhow, ensure};
+use rquickjs::{
+    CatchResultExt, Context, Ctx, Exception, Function, Promise, Runtime, function::MutFn,
+};
 use std::{
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::{fd::FromRawFd, unix::net::UnixStream},
     process::Stdio,
 };
 
+fn channel() -> Result<Option<BufReader<UnixStream>>> {
+    let Some(fd) = std::env::args().nth(3) else {
+        return Ok(None);
+    };
+    let fd = fd.parse::<i32>()?;
+    ensure!(fd > 2, "Invalid Code Mode socket");
+    // SAFETY: the supervisor hands this worker a dedicated socket. Restore
+    // close-on-exec before any script can launch a shell.
+    unsafe {
+        if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Some(BufReader::new(UnixStream::from_raw_fd(fd))))
+    }
+}
+
+fn call(socket: Option<&mut BufReader<UnixStream>>, request: &str) -> Result<String> {
+    let socket = socket.context("Code Mode has no Helix service connection")?;
+    ensure!(!request.contains('\n'), "Invalid tool request");
+    socket.get_mut().write_all(request.as_bytes())?;
+    socket.get_mut().write_all(b"\n")?;
+    let mut response = String::new();
+    ensure!(
+        socket.read_line(&mut response)? > 0,
+        "Helix tool disconnected"
+    );
+    Ok(response)
+}
+
 // QuickJS and its nested Bash commands run in the same worker process group.
 pub fn run(source: &str) -> Result<()> {
+    let mut socket = channel()?;
     let runtime = Runtime::new()?;
     let context = Context::full(&runtime)?;
     context.with(|ctx| -> Result<()> {
@@ -18,8 +51,18 @@ pub fn run(source: &str) -> Result<()> {
             })?;
             globals.set(name, operation)?;
         }
+        let dispatch = Function::new(ctx.clone(), MutFn::new(move |context: Ctx<'_>, request: String| {
+            call(socket.as_mut(), &request).map_err(|e| Exception::throw_message(&context, &format!("{e:#}")))
+        }))?;
+        globals.set("dispatchTool", dispatch)?;
         globals.set("writeLine", Function::new(ctx.clone(), |line: String| println!("{line}"))?)?;
         ctx.eval::<(), _>(r#"
+            globalThis.tool = (dispatch => (name, args = {}) => {
+                const [ok, result, operation_id] = JSON.parse(dispatch(JSON.stringify([name, args ?? {}])));
+                if (!ok) throw Object.assign(new Error(result), {operation_id});
+                return result;
+            })(dispatchTool);
+            delete globalThis.dispatchTool;
             globalThis.print = (...items) => writeLine(items.map(x =>
                 typeof x === 'string' ? x : JSON.stringify(x) ?? String(x)).join(' '));
             globalThis.console = { log: print, warn: print, error: print };

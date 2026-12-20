@@ -15,9 +15,9 @@ final class HelixMacAccess: ObservableObject {
         var guidance: String {
             switch self {
             case .unverified:
-                "Allow Screen Recording in System Settings. If it’s already on, restart Helix."
+                "Allow Screen Recording in System Settings or choose Verify Access if it’s already on."
             case .noWindow:
-                "Bring the window onscreen and request the snapshot again."
+                "Bring another app’s window onscreen and try again."
             case .denied:
                 "macOS declined access. Enable Screen Recording for Helix in System Settings. If it’s already on, restart Helix."
             case .failed:
@@ -32,8 +32,20 @@ final class HelixMacAccess: ObservableObject {
 
     static let shared = HelixMacAccess(
         accessibility: { AXIsProcessTrusted() },
-        preflight: { CGPreflightScreenCaptureAccess() }
+        preflight: { CGPreflightScreenCaptureAccess() },
+        verifyWindows: {
+            #if HELIX_UI_TESTING
+            return false
+            #else
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            return hasOtherWindow(content)
+            #endif
+        }
     )
+
+    static func hasOtherWindow(_ content: SCShareableContent) -> Bool {
+        content.windows.contains { isOtherApp($0.owningApplication?.processID) }
+    }
 
     static func isOtherApp(_ pid: pid_t?) -> Bool {
         guard let pid else { return false }
@@ -46,11 +58,15 @@ final class HelixMacAccess: ObservableObject {
 
     private let accessibilityProbe: () -> Bool
     private let preflight: () -> Bool
+    private let verifyWindows: () async throws -> Bool
     private var lastPreflight: Bool
+    private var verifyOnReturn = false
 
-    init(accessibility: @escaping () -> Bool, preflight: @escaping () -> Bool) {
+    init(accessibility: @escaping () -> Bool, preflight: @escaping () -> Bool,
+         verifyWindows: @escaping () async throws -> Bool = { false }) {
         accessibilityProbe = accessibility
         self.preflight = preflight
+        self.verifyWindows = verifyWindows
         self.accessibility = accessibility()
         lastPreflight = preflight()
         capture = lastPreflight ? .allowed : .unverified
@@ -71,6 +87,10 @@ final class HelixMacAccess: ObservableObject {
 
     func refreshAfterActivation(delays: [Duration] = [.milliseconds(350), .seconds(1), .seconds(2)]) async {
         refresh()
+        if verifyOnReturn {
+            verifyOnReturn = false
+            await verifyScreenRecording()
+        }
         for delay in delays {
             do { try await Task.sleep(for: delay) } catch { return }
             refresh()
@@ -78,9 +98,18 @@ final class HelixMacAccess: ObservableObject {
     }
 
     func openingScreenSettings() {
-        // An explicit visit lets a later snapshot retry even if macOS keeps
-        // returning the same cached preflight result. Focus alone never does.
+        // Never trigger a system prompt on ordinary focus or status requests.
+        // Only a visit to Screen Recording starts a one-time check on return.
+        verifyOnReturn = capture != .allowed
         if capture == .denied || !lastPreflight { capture = .unverified }
+    }
+
+    func verifyScreenRecording() async {
+        refresh()
+        guard !checking, !capture.available else { return }
+        if capture == .denied { capture = .unverified }
+        // Only the Boolean leaves this check. No image or window list is retained.
+        _ = try? await withCaptureAccess(verifyingWindows: { $0 }, verifyWindows)
     }
 
     private func recordFailure(_ error: Error) {
@@ -100,9 +129,8 @@ final class HelixMacAccess: ObservableObject {
         HelixBrowserError("Open Helix Settings → Browser & Mac. " + capture.guidance)
     }
 
-    /// Only an actual snapshot can ask ScreenCaptureKit for windows. Reuse
-    /// that enumeration to recover from stale preflight without a second
-    /// system request. Capturing pixels still requires affirmative evidence.
+    /// Settings verification and actual snapshots both use ScreenCaptureKit
+    /// to recover from stale preflight. Capturing pixels still requires a grant.
     func withCaptureAccess<T>(verifyingWindows: ((T) -> Bool)? = nil,
                               _ operation: () async throws -> T) async throws -> T {
         refresh()

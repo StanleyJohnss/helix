@@ -55,6 +55,7 @@ enum HelixRestartError: LocalizedError {
     private var statusSignature: [String] = []
     private var chatFonts: NSMenu?
     private var appearanceChanges: AnyCancellable?
+    private var themeChanges: AnyCancellable?
     var exitCode: Int32 = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -81,7 +82,14 @@ enum HelixRestartError: LocalizedError {
         let points = defaults.integer(forKey: "ChatTextSize")
         if HelixTypography.sizes.contains(points) { session.typography.size = CGFloat(points) }
         session.typography.system = defaults.bool(forKey: "SystemChatFont")
+        session.appearance.theme = HelixTheme(rawValue: defaults.string(forKey: "HelixTheme") ?? "") ?? .system
         #endif
+        themeChanges = session.appearance.$theme.removeDuplicates().sink { theme in
+            NSApp.appearance = theme.appearance
+            #if !HELIX_UI_TESTING
+            UserDefaults.standard.set(theme.rawValue, forKey: "HelixTheme")
+            #endif
+        }
         NSApp.mainMenu = mainMenu()
         appearanceChanges = session.appearance.$typography.removeDuplicates().dropFirst().sink { [weak self] type in
             guard let self else { return }
@@ -256,7 +264,7 @@ enum HelixRestartError: LocalizedError {
     private func showSettings(_ pane: String) {
         if settings == nil {
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 770, height: 570),
+                contentRect: NSRect(origin: .zero, size: HelixSettings.initialSize),
                 styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false
             )
             window.isReleasedWhenClosed = false
@@ -344,6 +352,7 @@ enum HelixRestartError: LocalizedError {
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Usage and Activity", action: #selector(showUsage), keyEquivalent: "u")
             .keyEquivalentModifierMask = [.command, .shift]
+        view.addItem(withTitle: "Working Memory", action: #selector(showMemory), keyEquivalent: "").target = self
         view.addItem(withTitle: "Stop Task", action: #selector(stopTask), keyEquivalent: ".").target = self
         view.addItem(withTitle: "Take Control", action: #selector(takeControl), keyEquivalent: "").target = self
         view.addItem(.separator())
@@ -480,8 +489,14 @@ enum HelixRestartError: LocalizedError {
         showMain()
         session.inspector = .usage
     }
+    @objc private func showMemory() {
+        guard session.current else { return }
+        showMain()
+        session.inspector = .memory(.current)
+    }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
+        case #selector(showMemory): return session.current
         case #selector(stopTask): return session.connected && session.active != nil
         case #selector(takeControl): return HelixBrowserBroker.shared.hasControl
         default: return true

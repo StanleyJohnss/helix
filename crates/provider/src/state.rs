@@ -17,6 +17,7 @@ use uuid::Uuid;
 use zeroize::ZeroizeOnDrop;
 
 pub(crate) const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
+pub(crate) const NO_ASTRA: &str = "GPT-6.3 Astra is unavailable for this ChatGPT account. Choose another model or refresh the model list.";
 pub(crate) const PERMISSION: &str = "chatgpt.tokens.use.direct";
 pub(crate) const LIMIT: &str = "ChatGPT usage limit reached. Manage usage at https://chatgpt.com/settings/usage and resume when ready.";
 
@@ -120,7 +121,11 @@ pub(crate) enum Availability {
 pub(crate) struct Capabilities {
     pub chat: Availability,
     pub web_search: Availability,
+    #[serde(default)]
+    pub search_sources: Availability,
     pub persistent: Availability,
+    #[serde(default)]
+    pub reasoning_summary: Availability,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -133,24 +138,85 @@ pub(crate) struct Model {
     pub default_effort: Option<String>,
     #[serde(default)]
     pub advertises_persistent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_persistent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub capabilities: Capabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_reason: Option<String>,
 }
 
 impl Model {
-    pub const EFFORTS: [&'static str; 5] = ["low", "medium", "high", "xhigh", "max"];
+    pub const EFFORTS: [&'static str; 7] =
+        ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
     fn efforts(&self) -> Vec<&'static str> {
         Self::EFFORTS
             .into_iter()
-            .filter(|effort| {
-                self.effort_levels
-                    .as_ref()
-                    .is_none_or(|levels| levels.iter().any(|level| level == effort))
+            .filter(|effort| match &self.effort_levels {
+                Some(levels) => levels.iter().any(|level| level == effort),
+                // Old Astra registrations predate effort metadata. Other models
+                // may have no reasoning setting at all. Leave them on Default.
+                None => {
+                    self.default_effort.as_deref() == Some(*effort)
+                        || (self.is_astra() && !matches!(*effort, "none" | "minimal"))
+                }
             })
             .collect()
     }
 
     fn is_astra(&self) -> bool {
         self.slug == "gpt-6.3-astra" || self.display_name.eq_ignore_ascii_case("GPT-6.3 Astra")
+    }
+
+    fn persistent_available(&self) -> Option<bool> {
+        if self.supports_persistent == Some(false) {
+            return Some(false);
+        }
+        match self.capabilities.persistent {
+            Availability::Verified => Some(true),
+            Availability::Unavailable => Some(false),
+            Availability::NotTested => self.supports_persistent.or_else(|| {
+                if self.advertises_persistent {
+                    Some(true)
+                } else if !self.is_astra() && self.effort_levels.is_some() {
+                    Some(false)
+                } else {
+                    None
+                }
+            }),
+        }
+    }
+
+    fn check_reasoning(&self, reasoning: &Value) -> Result<()> {
+        if let Some(effort) = reasoning.get("effort") {
+            ensure!(
+                self.efforts().iter().any(|s| effort == s),
+                "The selected model does not offer that reasoning effort. Choose an available effort."
+            );
+        }
+        if reasoning.pointer("/experimental/persistent").is_some()
+            && self.persistent_available() == Some(false)
+        {
+            return Err(anyhow!("{}", self.persistent_reason.as_deref().unwrap_or("Native Persistent is unavailable for this model. Choose a fixed effort or refresh the catalog.")));
+        }
+        Ok(())
+    }
+
+    pub fn public(&self) -> Value {
+        let efforts = self.efforts();
+        let default = self
+            .default_effort
+            .as_deref()
+            .filter(|level| efforts.contains(level));
+        json!({
+            "slug":self.slug,"display_name":self.display_name,
+            "effort_levels":efforts,"default_effort":default,
+            "context_window":self.context_window,"capabilities":self.capabilities,
+            "persistent_available":self.persistent_available(),"persistent_reason":self.persistent_reason
+        })
     }
 }
 
@@ -177,6 +243,9 @@ pub(crate) struct Account {
     usage_resets_at: Option<i64>,
     pub pending_removal: bool,
     pub models: Vec<Model>,
+    // Earlier versions saved Astra's capabilities on the account. Keep the
+    // projection readable during rollback as well as on the first upgrade.
+    #[serde(default)]
     pub capabilities: Capabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_reason: Option<String>,
@@ -216,28 +285,12 @@ impl Account {
         self.astra().map(|m| m.slug.as_str())
     }
 
-    fn persistent_available(&self) -> Option<bool> {
-        match self.capabilities.persistent {
-            Availability::Verified => Some(true),
-            Availability::Unavailable => Some(false),
-            Availability::NotTested => self.astra()?.advertises_persistent.then_some(true),
+    pub fn resolve_model(&self, slug: Option<&str>) -> Result<&Model> {
+        match slug {
+            None => self.astra().context(NO_ASTRA),
+            Some(slug) => self.models.iter().find(|m| m.slug == slug)
+                .context("The selected model is unavailable for this ChatGPT account. Choose another model or refresh the model list."),
         }
-    }
-
-    fn check_reasoning(&self, reasoning: &Value) -> Result<()> {
-        if let Some(effort) = reasoning.get("effort") {
-            ensure!(
-                self.astra()
-                    .is_some_and(|m| m.efforts().iter().any(|s| effort == s)),
-                "This ChatGPT account does not offer that reasoning effort for Astra. Choose an available effort."
-            );
-        }
-        if reasoning.pointer("/experimental/persistent").is_some()
-            && self.persistent_available() == Some(false)
-        {
-            return Err(anyhow!("{}", self.persistent_reason.as_deref().unwrap_or("Native Persistent is unavailable. Choose a fixed effort or refresh the catalog.")));
-        }
-        Ok(())
     }
 
     pub fn check_plan(&self) -> Result<()> {
@@ -360,7 +413,7 @@ impl State {
             .try_lock()
             .context("Another Helix service owns this ChatGPT session.")?;
         let path = dir.join("registrations.json");
-        let registry: Registry = match File::open(&path) {
+        let mut registry: Registry = match File::open(&path) {
             Ok(file) => {
                 serde_json::from_reader(file).context("Cannot read saved ChatGPT registrations.")?
             }
@@ -381,6 +434,12 @@ impl State {
                 && Uuid::parse_str(&registry.host_id)?.get_version_num() == 4,
             "Invalid ChatGPT host registration."
         );
+        for account in &mut registry.accounts {
+            if let Some(model) = account.models.iter_mut().find(|m| m.is_astra()) {
+                model.capabilities = account.capabilities.clone();
+                model.persistent_reason = account.persistent_reason.clone();
+            }
+        }
         Ok(Self {
             _lease: lease,
             path,
@@ -443,7 +502,13 @@ impl State {
 
     pub fn update(&self, account: &Account, change: impl FnOnce(&mut Account)) -> Result<()> {
         self.transaction(|r| {
-            change(r.same_session(account)?);
+            let a = r.same_session(account)?;
+            change(a);
+            a.capabilities = a
+                .astra()
+                .map(|m| m.capabilities.clone())
+                .unwrap_or_default();
+            a.persistent_reason = a.astra().and_then(|m| m.persistent_reason.clone());
             Ok(())
         })
     }
@@ -452,11 +517,7 @@ impl State {
         self.transaction(|r| {
             let a = r.same_session(account)?;
             a.check_inference()?;
-            ensure!(
-                a.model() == Some(slug),
-                "ChatGPT model availability has changed."
-            );
-            a.check_reasoning(reasoning)?;
+            a.resolve_model(Some(slug))?.check_reasoning(reasoning)?;
             a.usage.begin();
             Ok(())
         })
@@ -524,7 +585,10 @@ impl State {
         value["usage_url"] = json!(USAGE_URL);
         value["welcome"] =
             json!(!registry.acknowledged && current.is_some_and(|a| a.check_plan().is_ok()));
-        value["models"] = current.map_or_else(|| json!([]), |a| json!(a.models));
+        value["models"] = current.map_or_else(
+            || json!([]),
+            |a| Value::Array(a.models.iter().map(Model::public).collect()),
+        );
         value["model"] = json!(current.and_then(Account::model));
         let connected = current.filter(|a| a.check_plan().is_ok());
         let model = connected.and_then(Account::astra);
@@ -535,7 +599,7 @@ impl State {
                 .filter(|effort| efforts.contains(effort))
         );
         value["effort_levels"] = json!(efforts);
-        value["persistent_available"] = json!(connected.and_then(Account::persistent_available));
+        value["persistent_available"] = json!(model.and_then(Model::persistent_available));
         value["persistent_reason"] = json!(connected.and_then(|a| a.persistent_reason.as_deref()));
         value["limits"] = connected.map_or(Value::Null, |a| a.session.limits.snapshot(&a.id, now));
         value["capabilities"] = json!(

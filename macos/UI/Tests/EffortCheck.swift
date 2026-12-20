@@ -9,13 +9,13 @@ import SwiftUI
         NSApp.setActivationPolicy(.prohibited)
         let levels = ["low", "medium", "high", "xhigh", "max"]
         // A new account has no Persistent verdict until a request confirms it.
-        let provider: HelixObject = [
-            "account": "sample", "connected": true, "plan_enabled": true,
+        let model: HelixObject = [
+            "slug": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra",
             "effort_levels": levels, "default_effort": "high"
         ]
         func sizes(_ effort: String) -> [NSSize] {
-            let label = HelixEffortLabel(effort: effort, presented: true)
-            let picker = HelixEffortPicker(provider: provider, selection: .constant(effort))
+            let label = HelixEffortLabel(model: model.string("display_name"), effort: effort, presented: true)
+            let picker = HelixEffortPicker(model: model, models: [model], selection: .constant(effort)) { _ in }
             return [NSHostingView(rootView: label).fittingSize, NSHostingView(rootView: picker).fittingSize]
         }
         let initial = sizes("")

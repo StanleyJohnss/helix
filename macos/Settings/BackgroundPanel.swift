@@ -9,10 +9,12 @@ final class BackgroundControls: ObservableObject {
         case login, wake
         var id: String { rawValue }
         var title: String { self == .login ? "Start at macOS login" : "Wake this Mac" }
-        var consequence: String {
+        @MainActor var consequence: String {
             switch self {
             case .login: "Running tasks may stop. After you log in to your Mac, open Helix to resume scheduled tasks."
-            case .wake: "Helix will cancel scheduled wakes for everyone on this Mac. Tasks can still run while the Mac is awake."
+            case .wake: HelixServices.localWake
+                ? "Helix will cancel your next wake and remove the local helper. macOS will ask for administrator approval."
+                : "Helix will cancel your scheduled wakes. Tasks can still run while the Mac is awake."
             }
         }
     }
@@ -141,7 +143,7 @@ struct BackgroundPanel: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: onStop == nil ? 14 : 22) {
+        VStack(alignment: .leading, spacing: onStop == nil ? 14 : 24) {
             if let onStop {
                 SettingsGroup("Helix service") { sessionStatus(onStop) }
                 SettingsGroup("Scheduled tasks") { services }
@@ -191,19 +193,18 @@ struct BackgroundPanel: View {
 
     @ViewBuilder private func sessionStatus(_ stop: @escaping () -> Void) -> some View {
         if service.stopped {
-            service.startRow("Start it to run tasks and change startup settings.")
+            service.startRow("Start the service to run tasks and change startup settings.", title: "Stopped")
         } else if let running {
             if running {
-                HStack(spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityHidden(true)
-                    SettingsRow("Running in this session") {
-                        Button("Stop Helix Service…", role: .destructive, action: stop)
+                    SettingsRow("Running in this session",
+                                detail: "You can quit the interface. Tasks keep running until you log out of macOS.") {
+                        Button("Stop Service…", role: .destructive, action: stop)
                     }
                 }
-                Text("You can quit the interface. Tasks keep running until you log out of macOS.")
-                    .font(.callout).foregroundStyle(.secondary)
             } else {
-                SettingsRow("Can’t reach Helix Service") {
+                SettingsRow("Can’t reach the service") {
                     Button("Try again") { check += 1 }
                 }
             }
@@ -216,7 +217,9 @@ struct BackgroundPanel: View {
         SettingsRow(feature.title, detail: detail(for: feature, status: status)) {
             HStack(spacing: 10) {
                 if controls.pending == feature { ProgressView().controlSize(.small) }
-                if status == .approval {
+                if status == .repair {
+                    Button("Remove Helper…") { disabling = feature }
+                } else if status == .approval {
                     Button("Cancel Request…") { disabling = feature }
                 }
                 Toggle(feature.title, isOn: Binding(
@@ -241,8 +244,9 @@ struct BackgroundPanel: View {
         case (_, .unavailable): "macOS can’t change this setting right now."
         case (_, .fixture): "Unavailable in this test session."
         case (.login, _): "Resume scheduled tasks when you log in, without opening Helix."
-        case (.wake, .developerID): "This copy of Helix can only run tasks when your Mac is awake."
+        case (.wake, .repair): "Remove the incomplete helper, then turn on Mac wake again."
         case (.wake, .enabled): "Choose which tasks can wake your Mac in Scheduled Tasks. The screen stays locked."
+        case (.wake, _) where HelixServices.localWake: "Install a local helper so scheduled tasks can wake this Mac. Requires administrator approval."
         case (.wake, _): "Let scheduled tasks wake your Mac. An administrator must approve this change."
         }
     }

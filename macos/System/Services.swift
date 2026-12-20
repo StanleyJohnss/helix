@@ -12,12 +12,12 @@ enum HelixServices {
         case approval = "Needs approval"
         case unconfirmed = "Unconfirmed"
         case incomplete = "Incomplete app"
-        case developerID = "Off in this build"
+        case repair = "Needs repair"
         case unavailable = "Unavailable"
         case fixture = "Test mode"
 
         var canEnable: Bool { self == .off || self == .unconfirmed }
-        var registered: Bool { self == .enabled || self == .approval }
+        var registered: Bool { self == .enabled || self == .approval || self == .repair }
 
         static func resolve(_ status: SMAppService.Status, embedded: @autoclosure () -> Bool) -> Self {
             switch status {
@@ -36,6 +36,7 @@ enum HelixServices {
     static var wakeEnabled: Bool { wakeRegistration == .enabled }
 
     #if HELIX_UI_TESTING
+    static let localWake = false
     static let agentRegistration = Registration.fixture
     static let wakeRegistration = Registration.fixture
 
@@ -52,13 +53,31 @@ enum HelixServices {
     private static var agent: SMAppService { .agent(plistName: HelixIdentity.service + ".plist") }
     private static var wake: SMAppService { .daemon(plistName: HelixIdentity.daemon + ".plist") }
     private static let team = HelixIdentity.team(for: HelixIdentity.app)
+    static let localWake = team == nil && Bundle.main.object(forInfoDictionaryKey: "HelixLocalWake") as? Bool == true
 
     static var agentRegistration: Registration {
         .resolve(agent.status, embedded: embedded("LaunchAgents", HelixIdentity.service, "helix-service"))
     }
 
     static var wakeRegistration: Registration {
-        guard team != nil else { return .developerID }
+        if localWake {
+            let job = LocalWake(owner: getuid())
+            let binary = FileManager.default.fileExists(atPath: job.daemon.path)
+            let plist = FileManager.default.fileExists(atPath: job.plist.path)
+            guard binary || plist else {
+                return embedded("LaunchDaemons", HelixIdentity.daemon, "helix-waked") ? .off : .incomplete
+            }
+            guard binary && plist && FileManager.default.isExecutableFile(atPath: job.daemon.path) else { return .repair }
+            switch SMAppService.statusForLegacyPlist(at: job.plist) {
+            case .requiresApproval: return .approval
+            case .enabled: return .enabled
+            default:
+                // The legacy registry can lag launchd. Files alone are
+                // insufficient evidence that the job was bootstrapped.
+                return (try? job.launchctl(.status)) == 0 ? .enabled : .repair
+            }
+        }
+        guard team != nil else { return .unavailable }
         return .resolve(wake.status, embedded: embedded("LaunchDaemons", HelixIdentity.daemon, "helix-waked"))
     }
 
@@ -89,13 +108,37 @@ enum HelixServices {
     }
 
     static func setWake(_ enabled: Bool) async throws {
+        if localWake {
+            let client = Bundle.main.bundleURL.appending(path: "Contents/MacOS/helix-wake")
+            let reply: WakeReply = try await Task.detached {
+                let process = Process()
+                let output = Pipe()
+                process.executableURL = client
+                process.arguments = [enabled ? "enable" : "disable"]
+                process.standardInput = FileHandle.nullDevice
+                process.standardOutput = output
+                process.standardError = FileHandle.nullDevice
+                try process.run()
+                let data = try output.fileHandleForReading.readToEnd()
+                process.waitUntilExit()
+                guard let data, let result = try? JSONDecoder().decode(WakeReply.self, from: data),
+                      result.ok == (process.terminationStatus == 0) else {
+                    return .failure("Couldn’t confirm the change to the local wake helper.")
+                }
+                return result
+            }.value
+            guard reply.ok, reply.status == "clear" else {
+                throw Failure(reply.error ?? "Couldn’t change the local wake helper.")
+            }
+            return
+        }
         guard let team else {
             if !enabled { return }
             throw Failure("Waking this Mac requires a notarized Helix build signed with Developer ID.")
         }
         if !enabled {
             if wake.status == .enabled {
-                let reply = await WakeXPC.call(.cancel(retiring: true), team: team)
+                let reply = await WakeXPC.call(.cancel(retiring: true), endpoint: .developerID(team))
                 guard reply.ok, reply.status == "clear" else {
                     throw Failure(reply.error ?? "Could not confirm cancellation. The wake helper is still registered.")
                 }

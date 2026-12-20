@@ -4,13 +4,20 @@ use tokio::sync::mpsc;
 
 pub fn profiles() -> Value {
     let account = json!({"id":"fixture","label":"Local test account","connected":true,"plan_enabled":true,"usage_limited":false});
+    let capabilities =
+        json!({"chat":"Not tested","web_search":"Not tested","persistent":"Not tested"});
+    let levels = ["low", "medium", "high", "xhigh", "max"];
     json!({"provider":{"account":"fixture","label":"Local test account","connected":true,"plan_enabled":true,
         "limits":{"account":"fixture","observed_at":now(),"windows":[
             {"period":"fiveHours","remaining":73,"used":27,"resets_at":now()+11340,"observed_at":now()},
             {"period":"weekly","remaining":84,"used":16,"resets_at":now()+190800,"observed_at":now()}]},
-        "effort_levels":["low","medium","high","xhigh","max"],"default_effort":"high","persistent_available":true,
-        "usage_limited":false,"accounts":[account],"model":"gpt-6.3-astra","models":[{"slug":"gpt-6.3-astra","display_name":"Astra fixture"}],
-        "capabilities":{"chat":"Not tested","web_search":"Not tested","persistent":"Not tested"}},
+        "effort_levels":levels,"default_effort":"high","persistent_available":true,
+        "usage_limited":false,"accounts":[account],"model":"gpt-6.3-astra","models":[
+            {"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","effort_levels":levels,
+             "default_effort":"high","persistent_available":true,"capabilities":capabilities},
+            {"slug":"fixture-mini","display_name":"Fixture Mini","effort_levels":["minimal","low","high"],
+             "default_effort":"low","persistent_available":false,"context_window":128000,"capabilities":capabilities}],
+        "capabilities":capabilities},
         "gmail":{"configured":true,"connected":true,"account":"test@example.invalid","access":"modify"}})
 }
 
@@ -223,6 +230,11 @@ pub async fn response(
         for item in sequence[r.turns as usize].as_array().into_iter().flatten() {
             if let Some(text) = item.as_str() {
                 output.push(message(text, "final_answer"));
+            } else if matches!(
+                s(&item["type"]),
+                "message" | "reasoning" | "web_search_call"
+            ) {
+                output.push(item.clone());
             } else {
                 output.push(call(required(item, "name")?, item["args"].clone()));
             }
@@ -294,7 +306,20 @@ pub async fn response(
         sender
             .send(json!({"type":"response.output_item.added","output_index":i,"item":item}))
             .await?;
-        if let Some(text) = item["content"][0]["text"].as_str() {
+        if item["type"] == "reasoning" {
+            for (index, part) in item["summary"].as_array().into_iter().flatten().enumerate() {
+                if part["type"] != "summary_text" {
+                    continue;
+                }
+                for word in s(&part["text"]).split_inclusive(' ') {
+                    sender
+                        .send(json!({"type":"response.reasoning_summary_text.delta",
+                        "output_index":i,"summary_index":index,"delta":word}))
+                        .await?;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }
+        } else if let Some(text) = item["content"][0]["text"].as_str() {
             for word in text.split_inclusive(' ') {
                 sender
                     .send(
@@ -304,6 +329,9 @@ pub async fn response(
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         }
+        sender
+            .send(json!({"type":"response.output_item.done","output_index":i,"item":item}))
+            .await?;
     }
     Ok(
         json!({"output":output,"usage":{"input_tokens":100,"output_tokens":22,"input_tokens_details":{"cached_tokens":40}}}),

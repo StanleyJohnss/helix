@@ -56,6 +56,80 @@ def until(home, thread, status, condition=lambda snapshot: True, timeout=12):
     return call(home, "snapshot", thread=thread)
 
 
+def code_callbacks(home, project):
+    # Hold the script until its owner has entered the wait. A fixture send
+    # records the intent, then loses the reply. The second call must not send.
+    script = """
+        bash("while [[ ! -f release-code ]]; do sleep 0.02; done");
+        const message = {action:'send', to:['reader@example.invalid'],
+                         subject:'Fixture', body:'Test Code Mode'};
+        let original;
+        try { tool('gmail', message) } catch (error) {
+            if (!error.message.includes('Outcome unknown')) throw error;
+            original = error.operation_id;
+        }
+        const repeat = tool('gmail', message);
+        if (!original || repeat.operation_id !== original) throw new Error('Lost operation ID');
+        return repeat;
+    """
+    thread, run = scripted(home, project["id"], [
+        tool("workspace", op="code", script=script, background=True),
+        tool("wait", **{"for": "job"})], ["Recorded"])
+    until(home, thread, "waiting")
+    Path(project["path"], "release-code").touch()
+    result = until(home, thread, "completed")
+    [reply] = [e["data"] for e in result["events"]
+               if e["kind"] == "job" and e["data"].get("status") == "success"]
+    blocked = json.loads(reply["output"])
+    assert blocked["retry_allowed"] is False and blocked["state"] == "unknown"
+    with closing(sqlite3.connect(home / "history.sqlite3")) as db:
+        assert db.execute("SELECT id, status FROM effects WHERE run=?", [run]).fetchall() == [
+            (blocked["operation_id"], "unknown")]
+    print("Background Code Mode preserved the original mailbox intent and blocked redelivery")
+
+    # More nested scripts than CPU slots must still reach the innermost
+    # command, and cancellation must propagate all the way down the stack.
+    script = """return tool('workspace', {op:'bash', command:'touch code-started; exec sleep 60'})"""
+    for _ in range(3):
+        script = "return tool('workspace', {op:'code', script:" + json.dumps(script) + "})"
+    thread, run = scripted(home, project["id"], [tool("workspace", op="code", script=script)])
+    wait_for(lambda: Path(project["path"], "code-started").exists(), "Nested command never ran", 8)
+    call(home, "cancel", run=run)
+    until(home, thread, "cancelled", lambda snap: sum(
+        e["kind"] == "result" and e["data"].get("status") == "cancelled"
+        for e in snap["events"]) == 5)
+    print("Cancelling nested Code Mode stopped every command")
+
+    # A script can watch a job and then wait for another one. The first event
+    # stays in the chat's inbox and must not satisfy both script waits.
+    script = """
+        const watch = tool('workspace', {op:'wait_file', path:'code-signal'});
+        const source = 'job:' + watch.job;
+        if (tool('wait', {for:source}).source !== source) throw new Error('Wrong event');
+        return tool('wait', {for:'job', seconds:600});
+    """
+    thread, run = scripted(home, project["id"], [
+        tool("workspace", op="code", script=script, background=True),
+        tool("wait", **{"for": "timer", "seconds": 600})])
+
+    def waits(count):
+        return until(home, thread, "waiting", lambda snap: sum(
+            e["kind"] == "tool" and e["data"]["tool"] == "wait"
+            for e in snap["events"]) == count)["runs"][0]
+
+    owner = waits(2)
+    Path(project["path"], "code-signal").touch()
+    pending = waits(3)
+    assert pending["wait_for"] == "timer" and owner["wait_id"] == pending["wait_id"]
+    with closing(sqlite3.connect(home / "history.sqlite3")) as db:
+        assert db.execute("SELECT kind,consumed FROM inbox WHERE run=?", [run]).fetchall() == [("job", 0)]
+    call(home, "cancel", run=run)
+    until(home, thread, "cancelled", lambda snap: any(
+        e["kind"] == "job" and e["data"].get("status") == "cancelled"
+        for e in snap["events"]))
+    print("A background script observed its own event without changing the chat's wait")
+
+
 def scenario(home):
     database = home / "history.sqlite3"
     with service(home):
@@ -124,6 +198,7 @@ def scenario(home):
         results = [e["data"] for e in result["events"] if e["kind"] == "result"]
         assert len(results) == 2 and all("42" in (r["output"] or "") and r["exit_code"] == 0 for r in results)
         print("Bundled Code Mode edited and checked a file, bundled rg found the saved value")
+        code_callbacks(home, project)
 
 
 if __name__ == "__main__":

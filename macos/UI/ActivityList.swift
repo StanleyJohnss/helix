@@ -14,11 +14,13 @@ struct HelixActivityItem: Identifiable {
     let kind: Kind
     let record: HelixObject
     let thread: String
+    private(set) var progress: HelixRunProgress?
 
     var id: String { record.recordID }
     var run: String { record.string("run", id) }
     var event: HelixObject { record.object("event") }
     var status: String { record.string("status") }
+    var running: Bool { status == "running" }
     var active: Bool { Self.isActive(record) }
     static func isActive(_ row: HelixObject) -> Bool { row.isActive || row.string("status") == "queued" }
     var title: String {
@@ -29,7 +31,14 @@ struct HelixActivityItem: Identifiable {
     @MainActor static func items(_ kind: Kind, in session: HelixSession) -> [Self] {
         guard session.current, !session.composingNewChat, let thread = session.threadID else { return [] }
         // The service returns active items first, then recent results.
-        return session.snapshot.rows(kind.rawValue).map { Self(kind: kind, record: $0, thread: thread) }
+        return session.snapshot.rows(kind.rawValue).map { Self(kind: kind, record: $0, thread: thread).updated(in: session) }
+    }
+
+    @MainActor private func updated(in session: HelixSession) -> Self {
+        guard kind == .subagent, running, let task = session.runs.last(where: { $0.recordID == run }) else { return self }
+        var item = self
+        item.progress = .live(task, history: session.snapshot.rows("events"))
+        return item
     }
 
     @MainActor func latest(in session: HelixSession) -> Self? {
@@ -37,7 +46,7 @@ struct HelixActivityItem: Identifiable {
         if let current = session.snapshot.rows(kind.rawValue).first(where: {
             $0.recordID == id && $0.string("run", id) == run
         }) {
-            return Self(kind: kind, record: current, thread: thread)
+            return Self(kind: kind, record: current, thread: thread).updated(in: session)
         }
         // A reader may still be looking at an agent when newer completions
         // push it out of the recent list. Keep it only while the chat owns it.
@@ -50,7 +59,7 @@ struct HelixActivityItem: Identifiable {
     var state: (text: String, symbol: String, color: Color) {
         switch status {
         case "ready", "queued": ("Queued", "clock", .helixOutput)
-        case "running": ("Running", "circle.dotted", .accentColor)
+        case "running": (progress?.label ?? "Running", "circle.dotted", .accentColor)
         case "waiting": ("Waiting", "hourglass", .orange)
         case "paused": ("Paused", "pause.circle", .orange)
         case "completed": ("Done", "checkmark.circle", .green)
@@ -275,7 +284,11 @@ private struct HelixActivityRow: View {
                         .lineLimit(1)
                     HStack(spacing: 5) {
                         Image(systemName: state.symbol).foregroundStyle(state.color)
-                        Text(state.text)
+                        if let progress = item.progress {
+                            HelixLiveLabel(progress: progress)
+                        } else {
+                            Text(state.text).helixShimmer(item.running)
+                        }
                         if item.active && item.record.number("started") > 0 {
                             Text("·").accessibilityHidden(true)
                             HelixElapsed(started: item.record.number("started"))

@@ -993,13 +993,15 @@ async fn interrupted_or_incomplete_responses_never_verify_chat() -> Result<()> {
 }
 
 #[tokio::test]
-async fn no_visible_astra_skips_all_generation() -> Result<()> {
+async fn no_visible_astra_requires_an_explicit_visible_choice() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
     server.push(
         200,
         json!({"models":[
             {"visibility":"hide","slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra"},
-            {"visibility":"list","slug":"other","display_name":"Other"}
+            {"visibility":"list","slug":"other","display_name":"Other",
+             "supported_reasoning_levels":["none","minimal","medium"],
+             "default_reasoning_level":"medium","context_window":64000}
         ]}),
     );
     let attempts = Attempts::default();
@@ -1017,7 +1019,36 @@ async fn no_visible_astra_skips_all_generation() -> Result<()> {
     assert!(err.to_string().contains("unavailable"));
     assert!(provider.status()["model"].is_null());
     assert_eq!(attempts.snapshot()["requests"], 0);
+    for rejected in [
+        json!({"input":[],"model":"gpt-6.3-astra"}),
+        json!({"input":[],"model":"other","reasoning":{"effort":"high"}}),
+    ] {
+        assert!(run(&provider, &account, rejected).await.is_err());
+    }
     assert_eq!(server.calls.lock().unwrap().len(), 1);
+    server.complete(json!([]), Value::Null);
+    run(
+        &provider,
+        &account,
+        json!({"input":[],"model":"other","reasoning":{"effort":"minimal"}}),
+    )
+    .await?;
+    let status = provider.status();
+    let model = &status["models"][0];
+    assert_eq!(model["context_window"], 64000);
+    assert_eq!(model["effort_levels"], json!(["none", "minimal", "medium"]));
+    assert_eq!(model["default_effort"], "medium");
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    let request = calls[1].json();
+    assert_eq!(request["model"], "other");
+    assert_eq!(request["reasoning"]["effort"], "minimal");
+    assert!(
+        request["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Other (model ID other)")
+    );
     Ok(())
 }
 
@@ -1238,12 +1269,26 @@ async fn persistent_is_attempted_without_a_probe_and_never_silently_substituted(
     assert_eq!(status["persistent_available"], false);
     assert_eq!(status["capabilities"]["persistent"], "Unavailable");
     assert_eq!(status["usage"]["input_tokens"], 4);
+    assert!(provider.model_status(&account.id, Some("other"))?["persistent_available"].is_null());
     assert!(
         run(&provider, &account, persistent_request())
             .await
             .is_err()
     );
     assert_eq!(server.calls.lock().unwrap().len(), 2);
+    let mut other = persistent_request();
+    other["model"] = json!("other");
+    let deadline = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    server.complete(
+        json!([{"type":"reasoning_deadline","deadline":deadline}]),
+        Value::Null,
+    );
+    run(&provider, &account, other).await?;
+    assert_eq!(
+        provider.model_status(&account.id, Some("other"))?["capabilities"]["persistent"],
+        "Verified"
+    );
+    assert_eq!(provider.status()["persistent_available"], false);
     Ok(())
 }
 
@@ -1309,5 +1354,86 @@ async fn plan_windows_only_follow_their_own_session_and_authentic_metadata() -> 
         .await?;
     assert!(logged_out["limits"].is_null());
     assert!(provider.read(&other).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sparse_completion_retains_finished_items_in_output_order() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    let search = json!({"type":"web_search_call","status":"completed","action":{"type":"search","query":"RFC 9110"}});
+    let message = json!({"type":"message","content":[{"text":"HTTP Semantics","annotations":[{"type":"url_citation","url":"https://www.rfc-editor.org/rfc/rfc9110"}]}]});
+    server.events(&[
+        json!({"type":"response.output_item.done","output_index":1,"item":message}),
+        json!({"type":"response.output_item.done","output_index":0,"item":search}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+    ]);
+    let response = run(
+        &provider,
+        &account,
+        json!({"input":[],"tools":[{"type":"web_search"}]}),
+    )
+    .await?;
+    assert_eq!(response["output"], json!([search, message]));
+    assert_eq!(provider.status()["capabilities"]["web_search"], "Verified");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsupported_optional_fields_retry_only_before_work_without_changing_the_selected_mode()
+-> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    server.push(
+        400,
+        json!({"error":{"code":"unsupported_parameter","param":"reasoning.summary"}}),
+    );
+    server.push(403,json!({"error":{"code":"subscription_sharing_unsupported_capability","param":"tools[0].type","message":"Web search is not enabled."}}));
+    let output = json!([{"type":"message","content":[{"text":"Done"}]}]);
+    server.complete(output.clone(), Value::Null);
+    server.complete(output, Value::Null);
+    let body = json!({"input":[],"reasoning":{"summary":"auto","effort":"high"},
+        "tools":[{"type":"function","name":"jobs"},{"type":"web_search"}],
+        "include":["web_search_call.action.sources"]});
+    run(&provider, &account, body.clone()).await?;
+    run(&provider, &account, body).await?;
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[1].json()["reasoning"]["summary"], "auto");
+    assert_eq!(calls[2].json()["tools"][0]["type"], "web_search");
+    for call in &calls[3..] {
+        let request = call.json();
+        assert_eq!(request["tools"][0]["type"], "namespace");
+        assert_eq!(request["reasoning"], json!({"effort":"high"}));
+        assert_eq!(request["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(request["model"], "server-astra");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejecting_the_search_source_list_does_not_disable_web_search() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    server.push(
+        400,
+        json!({"error":{"code":"unsupported_value","param":"include[0]",
+        "message":"web_search_call.action.sources is not supported"}}),
+    );
+    server.complete(json!([
+        {"type":"web_search_call","status":"completed"},
+        {"type":"message","content":[{"text":"A reference","annotations":[{"type":"url_citation","url":"https://example.org/"}]}]}
+    ]), Value::Null);
+    run(
+        &provider,
+        &account,
+        json!({"input":[],"tools":[{"type":"web_search"},{"type":"function","name":"jobs"}],
+        "include":["web_search_call.action.sources"]}),
+    )
+    .await?;
+    let request = server.calls.lock().unwrap().last().unwrap().json();
+    assert_eq!(request["tools"][0]["type"], "web_search");
+    assert_eq!(request["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(provider.status()["capabilities"]["web_search"], "Verified");
     Ok(())
 }

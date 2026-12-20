@@ -9,7 +9,7 @@ struct BrowserAccessView: View {
     @State private var confirmClear = false
 
     var body: some View {
-        if broker.paused || broker.owner != nil {
+        if broker.paused || broker.hasControl {
             SettingsRow(broker.state) {
                 if broker.paused {
                     Button("Resume Control") { broker.resume() }
@@ -19,7 +19,7 @@ struct BrowserAccessView: View {
             }
         }
         SettingsGroup("Helix Browser") {
-            SettingsRow("Separate profile", detail: "Astra can use sites you sign in to here. Chrome keeps its own data.") {
+            SettingsRow("Separate profile", detail: "Helix can use sites you sign in to here. Chrome keeps its own data.") {
                 HStack(spacing: 10) {
                     Button("Open Browser") { broker.showBrowser() }
                     Menu {

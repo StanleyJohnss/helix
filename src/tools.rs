@@ -3,9 +3,13 @@ use helix_gmail::WriteOutcome;
 use std::fs;
 use std::time::Instant;
 
+mod code;
+
 fn tool(name: &str, description: &str) -> Value {
     json!({"type":"function","name":name,"description":description,"strict":false,
-        "parameters":{"type":"object","properties":{},"additionalProperties":true}})
+        "parameters":{"type":"object","properties":{
+            "status":{"type":"string","description":"Optional short progress phrase for the user, e.g. Checking the chat layout. Describe the action, without private details."}
+        },"additionalProperties":true}})
 }
 
 pub fn definitions(r: &Run) -> Vec<Value> {
@@ -17,11 +21,11 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool(
             "memory",
-            "Read sources or revise context. {op:index|search|read|bytes|image|edit|undo|restore|compact|history|stats}. Use id to read files from your agents, including screenshots. See help.",
+            "Read sources or revise context. {op:index|search|read|bytes|image|edit|undo|restore|compact|history|stats}. Search project chats, research, parent sources and agent files with {query,regex?:true}. Read by id. Stats include token usage, cache share and ongoing work. See help.",
         ),
         tool(
             "artifact",
-            "Place an interactive chart, diagram, simulation or mockup inline. See help for manifest.",
+            "Create an interactive reply. {type:html,title,description,data:{html,css?,js?}} runs self-contained HTML/CSS/JS/SVG inline. See help for saved state and native chart, diagram, simulation and mockup options.",
         ),
         tool(
             "wait",
@@ -33,11 +37,11 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
     ];
     list.extend([
-        tool("agent", "Delegate parallel work to Astra in the same working directory, with the same tools. {task,files?:[path],budget?:integer}. Coordinate edits to shared files."),
-        tool("workspace", "Run commands with the owner's normal environment, files and network. {op:bash|code|patch|image|wait_file,command?,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}. For downloads and long jobs use background:true, then wait for job:ID."),
+        tool("agent", "Delegate parallel work to the same model in the same working directory, with the same tools. {task,files?:[path],budget?:integer}. Coordinate edits to shared files."),
+        tool("workspace", "Run commands with the owner's normal environment, files and network. {op:bash|code|patch|image|wait_file,command?,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}. In code scripts, use bash(command), patch(diff), tool(name,args) for Helix tools, and print(value) or return. For downloads and long jobs use background:true, then wait for job:ID."),
         tool("research", "Search the web. Write a query for the task. {query,focus?:overview|primary|latest|cross_check}."),
-        tool("extensions", "Configured MCP servers (stdio or HTTP) and skills. Start with {op:catalog}."),
-        tool("screen", "Work in the Helix browser, the selected Chrome tab or a Mac app. See help for controls."),
+        tool("extensions", "User and project skills (.helix/skills) and MCP servers (stdio or HTTP). Start with {op:catalog}. Each server keeps its session in this run."),
+        tool("screen", "Work in the Helix browser (including key and async js), the selected Chrome tab or a Mac app (focus or activate by bundle, scroll at x and y). See help for controls."),
         tool("gmail", "Use the connected Gmail account for the task. See help. Perform requested changes directly. Check uncertain outcomes before retrying."),
     ]);
     let destination = if r.standalone() {
@@ -47,6 +51,15 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     };
     list.push(tool("schedule", &format!("Create a scheduled task when requested. Include the prompt for each future run. {destination} See help.")));
     list
+}
+
+pub fn status(args: &Value) -> Option<String> {
+    args["status"]
+        .as_str()?
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| clip(line, 240))
 }
 
 pub fn title(name: &str, a: &Value) -> &'static str {
@@ -85,11 +98,16 @@ pub async fn execute(
     r: &Run,
     id: &str,
     name: &str,
-    a: Value,
+    mut a: Value,
     cancel: &CancellationToken,
 ) -> Result<Value> {
     r.check(&app.db.lock())?;
-    ensure!(a.is_object(), "Tool arguments must be a JSON object");
+    // The timeline consumes this optional metadata. Never forward it to
+    // strict argument decoders, MCP servers or external actions.
+    let progress = status(&a);
+    a.as_object_mut()
+        .context("Tool arguments must be a JSON object")?
+        .remove("status");
     ensure!(
         definitions(r).iter().any(|t| t["name"] == name),
         "Tool unavailable in this task"
@@ -110,7 +128,7 @@ pub async fn execute(
                 "reply":"The receipt identifies the pending question. Continue independent work or use wait with {for:'answer'}. A null reply means the user skipped that item."
             }),
             "research" => json!({
-                "query":"Write a specific web search query using the task and conversation. Only this query is sent to the search request.",
+                "query":"Write a specific web search query using the task and conversation. The separate research request includes this query and the owner's standing instructions. It does not replay chat history.",
                 "focus":"Use overview (default), primary for first-party sources, latest for recent changes or cross_check to compare conflicting evidence.",
                 "result":"Inspect output for sources, citations and the answer. Check cited_search before treating the result as verified. Cite supporting links next to the claims."
             }),
@@ -125,7 +143,7 @@ pub async fn execute(
             "memory" => helix_memory::help(),
             "gmail" => helix_gmail::help(),
             "schedule" => {
-                json!({"fields":"{title,prompt,date:YYYY-MM-DD,time:HH:MM,zone:IANA,repeat:once|daily|weekdays|weekly,wake?:bool}. Uses the current account and mode. Each run starts in a new chat. Set wake only if the owner wants the Mac to wake up.",
+                json!({"fields":"{title,prompt,date:YYYY-MM-DD,time:HH:MM,zone:IANA,repeat:once|daily|weekdays|weekly,wake?:bool}. Uses the current account, model and effort. Each run starts in a new chat. Set wake only if the owner wants the Mac to wake up.",
                        "local_time":chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
                        "local_zone":helix_calendar::local_zone(),
                        "workspace":if r.standalone() { "A separate task folder shared by this schedule's runs. Include all instructions needed for a fresh start." } else { "The current project folder." }})
@@ -181,7 +199,7 @@ pub async fn execute(
                 "turns_left":r.budget-r.turns,"deadline":r.deadline,"now":now()
             }))
         }
-        "agent" => spawn_child(app, r, id, &a),
+        "agent" => spawn_child(app, r, id, &a, progress),
         "workspace" => {
             if a["background"] == true || a["op"] == "wait_file" || a["interactive"] == true {
                 ensure!(a["op"] != "image", "View images in the foreground");
@@ -191,19 +209,20 @@ pub async fn execute(
             }
         }
         "extensions" => {
-            r.check_effect(&app.db.lock())?;
+            let sessions = {
+                let db = app.db.lock();
+                r.check_effect(&db)?;
+                app.extensions.lock().for_run(&r.id, &app.root, &r.cwd)
+            };
             let spool = app.root.join("spool");
             fs::create_dir_all(&spool)?;
             let path = spool.join(id);
-            let result = helix_extensions::execute_with_slots(
-                &app.root,
-                &r.cwd,
-                a,
-                cancel.clone(),
-                &path,
-                &app.processes,
-            )
-            .await;
+            let slots = if r.job.is_some() {
+                &app.background_processes
+            } else {
+                &app.processes
+            };
+            let result = sessions.execute(a, cancel.clone(), &path, slots).await;
             if !path.exists() {
                 return result;
             }
@@ -233,7 +252,13 @@ pub async fn execute(
     }
 }
 
-fn spawn_child(app: &App, parent: &Run, id: &str, args: &Value) -> Result<Value> {
+fn spawn_child(
+    app: &App,
+    parent: &Run,
+    id: &str,
+    args: &Value,
+    progress: Option<String>,
+) -> Result<Value> {
     let task = required(args, "task")?;
     ensure!(task.len() <= 65536, "Subtask is too large");
     let budget = match args.get("budget").filter(|v| !v.is_null()) {
@@ -250,13 +275,13 @@ fn spawn_child(app: &App, parent: &Run, id: &str, args: &Value) -> Result<Value>
     let result = app.transaction(|db| {
         parent.check(db)?;
         db.execute(
-            "INSERT INTO runs(id,thread,parent,root_run,cwd,account,gmail,mode,effort,grants,status,started,budget,instructions,scheduled)
-             SELECT ?1,thread,id,root_run,cwd,account,gmail,mode,effort,'[]','ready',?2,?3,instructions,scheduled FROM runs WHERE id=?4",
+            "INSERT INTO runs(id,thread,parent,root_run,cwd,account,gmail,mode,effort,model,context_window,grants,status,started,budget,instructions,scheduled)
+             SELECT ?1,thread,id,root_run,cwd,account,gmail,mode,effort,model,context_window,'[]','ready',?2,?3,instructions,scheduled FROM runs WHERE id=?4",
             params![id, now(), budget, parent.id],
         )?;
         let child = Run::get(db, id)?;
         child.history(db, &app.root).assignment(&parent.id, task, files)?;
-        event(db, id, "activity", task, json!({"tool":"agent","parent":parent.id}))?;
+        event(db, id, "activity", task, json!({"tool":"agent","parent":parent.id,"title":progress}))?;
         Ok(json!({"child":id,"budget":budget,"workspace":"shared"}))
     })?;
     app.dispatch.notify_one();
@@ -369,27 +394,7 @@ async fn work(
     cancel: &CancellationToken,
     background: bool,
 ) -> Result<Value> {
-    // A foreground command may be the only way to complete a long-running
-    // watcher or shell. Never queue it behind those same background jobs.
-    let (processes, cpu) = if background {
-        (&app.background_processes, &app.background_cpu)
-    } else {
-        (&app.processes, &app.cpu)
-    };
-    let _cpu = if args["op"] == "code" {
-        Some(tokio::select! {
-            biased;
-            _ = cancel.cancelled() => bail!("Cancelled"),
-            permit = cpu.acquire() => permit?,
-        })
-    } else {
-        None
-    };
-    let _permit = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => bail!("Cancelled"),
-        permit = processes.acquire() => permit?,
-    };
+    let mut job = code::Job::start(app, r, id, background, args["op"] == "code", cancel).await?;
     let notes = app.transaction(|db| {
         if background {
             let state = Run::get(db, &r.id)?;
@@ -402,7 +407,7 @@ async fn work(
         } else {
             r.check(db)?;
         }
-        if !background && matches!(args["op"].as_str(), Some("bash" | "code")) {
+        if !background && r.job.is_none() && matches!(args["op"].as_str(), Some("bash" | "code")) {
             Ok(Some(r.context(db, &app.root)?.checkout()?))
         } else {
             Ok(None)
@@ -422,11 +427,17 @@ async fn work(
     fs::create_dir_all(&spool)?;
     let path = spool.join(id);
     let result = worker
-        .execute(id, &r.cwd, &path, args.clone(), cancel.clone())
+        .execute_with_tools(
+            id,
+            &r.cwd,
+            &path,
+            args.clone(),
+            cancel.clone(),
+            Some(&mut job),
+        )
         .await;
-    drop(_permit);
-    drop(_cpu);
     let mut data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
+    job.finish(&mut data);
     let image = args["op"] == "image" && data["ok"] == true;
     let output = if path.is_file() {
         Some(sources::spool(app, r, &path, image, &mut data).await?)
@@ -651,6 +662,14 @@ async fn screen(
             if app.broker.available() {
                 return Ok(false);
             }
+            if r.job.is_some() {
+                // Share the reconnect signal without replacing the chat's wait.
+                db.execute(
+                    "INSERT OR IGNORE INTO interface_waits VALUES(?,?,?)",
+                    params![r.id, r.revision, id],
+                )?;
+                return Ok(true);
+            }
             db.execute(
                 "INSERT OR REPLACE INTO interface_waits VALUES(?,?,?)",
                 params![r.id, r.revision, id],
@@ -670,7 +689,16 @@ async fn screen(
     }
     let mutating = matches!(
         action,
-        "type" | "click" | "upload" | "close" | "open" | "key" | "scroll"
+        "type"
+            | "click"
+            | "upload"
+            | "close"
+            | "open"
+            | "key"
+            | "scroll"
+            | "activate"
+            | "focus"
+            | "js"
     );
     let result = app
         .broker
@@ -698,11 +726,10 @@ fn schedule(app: &App, r: &Run, id: &str, args: Value) -> Result<Value> {
         let request = json!({
             "title":required(&args,"title")?,"prompt":required(&args,"prompt")?,"zone":required(&args,"zone")?,
             "time":required(&args,"time")?,"date":required(&args,"date")?,"repeat":required(&args,"repeat")?,
-            "wake":args["wake"]==true,"mode":r.mode,
+            "wake":args["wake"]==true,"mode":r.mode,"model":r.model,"effort":r.effort,
             "project":if r.standalone() { calendar::TASK_FOLDER } else { &r.project },
             "account":r.account,"gmail":r.gmail
         });
-        commands::validate_accounts(&app.profiles.lock(), &request)?;
         calendar::check_mode(app, db, "create", &request)?;
         intent(db, r, id, &r.account, &request)?;
         let task = helix_calendar::command(db, "create", request, now())?;

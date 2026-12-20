@@ -50,7 +50,7 @@ On the development Mac (arm64, macOS 27.0.1), three warm `scripts/build.sh --fix
 
 ## Signing and background work
 
-Local builds use ad hoc signatures with the hardened runtime. After a rebuild macOS may ask to confirm access to the service's Keychain entries. To sign the entire bundle with your team, set `HELIX_SIGN_IDENTITY` to your installed Developer ID Application identity and rebuild. Signing does not notarize, distribute or install anything. It does not enable launch at login or schedule a system wake. See the [system helper notes](../macos/System/README.md) before enabling either. Ad hoc builds disable privileged wake requests.
+Local builds use ad hoc signatures with the hardened runtime. After a rebuild macOS may ask to confirm access to the service's Keychain entries. To sign the entire bundle with your team, set `HELIX_SIGN_IDENTITY` to your installed Developer ID Application identity and rebuild. Signing does not notarize, distribute or install anything. It does not enable launch at login or schedule a system wake. See the [system helper notes](../macos/System/README.md) before enabling either. A personal ad hoc build can install its own wake helper from Background settings with administrator approval. A fixture build has no local installer.
 
 Verify an installed bundle without starting the interface or service with
 

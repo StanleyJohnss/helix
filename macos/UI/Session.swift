@@ -5,10 +5,15 @@ enum HelixPage: Equatable {
     case home, scheduled, questions, chat(String)
 }
 
+enum HelixMemoryPage: Equatable {
+    case current, history, version(Int64)
+}
+
 enum HelixInspector {
     case activity(HelixActivityItem)
     case activityList
     case usage
+    case memory(HelixMemoryPage)
     case shell(HelixOperation)
 
     var isActivityDetail: Bool {
@@ -19,7 +24,7 @@ enum HelixInspector {
     var isActivity: Bool {
         switch self {
         case .activityList, .activity: true
-        case .usage, .shell: false
+        case .usage, .memory, .shell: false
         }
     }
 }
@@ -41,7 +46,9 @@ enum HelixDialog: Identifiable {
     @Published var files: [String] = []
     @Published var pendingPaste = 0
     @Published var foldedRequests = Set<String>()
+    @Published var model = ""
     @Published var effort = ""
+    fileprivate var selectionLoaded = false
     var mode: String { effort == "persistent" ? "persistent" : "local" }
     @Published var sending = false
     @Published var focus = 0
@@ -177,24 +184,61 @@ enum HelixDialog: Identifiable {
     var followups: [HelixObject] { current && !composingNewChat ? snapshot.rows("followups") : [] }
     var active: HelixObject? { runs.last { $0.isActive && $0.string("parent").isEmpty } }
     var connected: Bool { !snapshot.isEmpty && !stopped && offline == nil }
-    var hasModel: Bool { fixture || (provider.flag("connected") && !provider.string("model").isEmpty) }
+    var selectedModel: HelixObject {
+        let choice = active?.string("model") ?? threadID.flatMap { drafts[$0]?.model } ?? ""
+        let slug = choice.isEmpty ? provider.string("model", "gpt-6.3-astra") : choice
+        if let row = provider.rows("models").first(where: { $0.string("slug") == slug }) {
+            return row
+        }
+        // Keep the original selection visible if a catalog refresh removed it.
+        // Only the user can switch to another model.
+        return ["slug": slug, "display_name": slug == "gpt-6.3-astra" ? "GPT-6.3 Astra" : slug,
+                "effort_levels": [String](), "persistent_available": false, "unavailable": true]
+    }
+
+    func selectModel(_ slug: String) {
+        guard let id = threadID, current, active == nil, !otherAccount,
+              let model = provider.rows("models").first(where: { $0.string("slug") == slug }) else { return }
+        let draft = draft(id)
+        guard !draft.sending, slug != selectedModel.string("slug") else { return }
+        let supported = draft.mode == "persistent"
+            ? model["persistent_available"] as? Bool != false
+            : model.strings("effort_levels").contains(draft.effort)
+        if !supported { draft.effort = "" }
+        draft.model = slug
+    }
+
+    var hasModel: Bool { provider.flag("connected") && !selectedModel.flag("unavailable") }
+    var needsModelSelection: Bool {
+        !otherAccount && !hasModel && provider.flag("connected") && provider.flag("plan_enabled")
+            && !provider.flag("usage_limited") && !provider.rows("models").isEmpty
+    }
     var boundAccount: String? {
         runs.first { $0.string("parent").isEmpty }?["account"] as? String
     }
     var otherAccount: Bool { boundAccount.map { $0 != provider.string("account") } ?? false }
     var canStart: Bool {
-        fixture || (!otherAccount && hasModel && provider.flag("plan_enabled") && !provider.flag("usage_limited"))
+        !otherAccount && hasModel && provider.flag("plan_enabled") && !provider.flag("usage_limited")
     }
     var starting: Bool { snapshot.isEmpty && offline == nil && !stopped }
 
     func draft(_ id: String) -> HelixDraft {
         if let saved = drafts[id] { return saved }
         let draft = HelixDraft()
-        if id == threadID, let last = runs.last(where: { $0.string("parent").isEmpty }) {
-            draft.effort = last.string("mode") == "persistent" ? "persistent" : last.string("effort")
-        }
+        if id == threadID, current { loadSelection(draft) }
         drafts[id] = draft
         return draft
+    }
+
+    // The title bar or a pending question can create the draft before this
+    // chat's first snapshot. Later polls must preserve deliberate edits.
+    private func loadSelection(_ draft: HelixDraft) {
+        guard !draft.selectionLoaded else { return }
+        draft.selectionLoaded = true
+        if let last = runs.last(where: { $0.string("parent").isEmpty }) {
+            draft.model = last.string("model")
+            draft.effort = last.string("mode") == "persistent" ? "persistent" : last.string("effort")
+        }
     }
 
     func start() {
@@ -450,6 +494,7 @@ enum HelixDialog: Identifiable {
                 page = .home
             }
         }
+        if current, let id = threadID, let draft = drafts[id] { loadSelection(draft) }
         collectPastes()
         markViewed()
         refreshMenu()
@@ -680,11 +725,16 @@ enum HelixDialog: Identifiable {
                 "account": active.string("account")
             ])
         } else {
-            guard canStart else { openSettings("chatgpt"); return }
+            guard canStart else {
+                if needsModelSelection { failure = "Choose an available model next to the message field." }
+                else { openSettings("chatgpt") }
+                return
+            }
             guard let thread else { return }
+            let model = selectedModel.string("slug")
             var args: HelixObject = [
                 "thread": id, "project": thread["project"] ?? NSNull(), "text": text, "mode": draft.mode,
-                "files": files
+                "model": model, "files": files
             ]
             if draft.mode == "local" && !draft.effort.isEmpty { args["effort"] = draft.effort }
             let initial = composingNewChat
@@ -692,6 +742,7 @@ enum HelixDialog: Identifiable {
             if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
             if let connectedMailbox { args["gmail"] = connectedMailbox }
             _ = try await transport.send(initial ? "chat.start" : "send", args)
+            draft.model = model
             if initial, threadID == id { try? id.write(to: selectionFile, atomically: true, encoding: .utf8) }
         }
         if draft.text == text { draft.text = "" }
@@ -875,7 +926,8 @@ extension HelixSession {
             saved[id] = HelixRestartState.Draft(
                 text: draft.text, files: draft.files, mode: draft.mode,
                 row: draft.pinned ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
-                effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String
+                effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String,
+                model: draft.selectionLoaded ? draft.model : nil
             )
         }
         let pending = Set(questions.map(\.recordID))
@@ -903,6 +955,8 @@ extension HelixSession {
                 let draft = draft(id)
                 draft.text = item.restoredText
                 draft.files = item.files
+                draft.model = item.model ?? ""
+                draft.selectionLoaded = item.model != nil || item.unsent == true || !(item.effort ?? "").isEmpty
                 draft.effort = item.effort ?? (item.mode == "persistent" ? "persistent" : "")
                 draft.expanded = item.expanded
                 draft.questionID = item.question

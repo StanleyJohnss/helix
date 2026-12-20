@@ -169,8 +169,9 @@ mod tests {
         let profiles = app.profiles.lock();
         assert_eq!(profiles["provider"]["account"], "fixture");
         assert!(profiles["provider"]["notice"].is_null());
+        drop(profiles);
         for id in ["fixture", "other"] {
-            assert!(commands::validate_accounts(&profiles, &json!({"account":id})).is_err());
+            assert!(commands::validate_accounts(&app, &json!({"account":id})).is_err());
         }
         Ok(())
     }

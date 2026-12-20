@@ -8,6 +8,7 @@ enum Pending {
         id: String,
         request: Value,
         revision: i64,
+        job: Option<String>,
         operation: Option<String>,
         token: CancellationToken,
     },
@@ -72,6 +73,7 @@ impl Broker {
                 id,
                 request,
                 revision,
+                job,
                 operation,
                 token,
             }) => {
@@ -80,7 +82,8 @@ impl Broker {
                         !token.is_cancelled() && q.replies.contains_key(&id),
                         "Input cancelled"
                     );
-                    let run = Run::get(&db, required(&request, "owner")?)?;
+                    let mut run = Run::get(&db, required(&request, "owner")?)?;
+                    run.job = job;
                     ensure!(run.revision == revision, "The task changed before input.");
                     if let Some(operation) = operation {
                         tools::intent(
@@ -146,6 +149,7 @@ impl Broker {
                 id: id.clone(),
                 request,
                 revision: r.revision,
+                job: r.job.clone(),
                 operation: operation.map(str::to_owned),
                 token: cancel.clone(),
             });

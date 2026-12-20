@@ -27,7 +27,7 @@ impl Startup {
 pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(version <= 5, "This database needs a newer Helix version");
+    ensure!(version <= 6, "This database needs a newer Helix version");
     let mut tx = db.transaction()?;
     if version == 0 {
         tx.execute_batch(include_str!("schema.sql"))?;
@@ -44,7 +44,13 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     if version < 5 {
         tx.execute_batch(include_str!("migration_005.sql"))?;
     }
+    if version < 6 {
+        tx.execute_batch(include_str!("migration_006.sql"))?;
+    }
     helix_memory::init(&tx)?;
+    if (1..6).contains(&version) {
+        tx.execute_batch(include_str!("migration_006_archive.sql"))?;
+    }
     helix_calendar::init(&tx)?;
     uploads::init(&tx)?;
     scratch::init(&tx)?;
@@ -91,13 +97,12 @@ fn upgrade_active_tasks(db: &Connection, root: &Path) -> Result<()> {
 fn recover(tx: &Connection, root: &Path) -> Result<Vec<PathBuf>> {
     let mut archived = vec![];
     upgrade_active_tasks(tx, root)?;
+    inference::interrupt(tx, None, None)?;
     tx.execute_batch(
         "UPDATE runs SET status='ready' WHERE status='running';
         UPDATE runs SET missing=missing+(SELECT count(*) FROM requests q WHERE q.run=runs.id AND q.status='pending')
           WHERE id IN (SELECT run FROM requests WHERE status='pending');
         UPDATE requests SET status='interrupted',stage=NULL WHERE status='pending';
-        UPDATE events SET kind='commentary',data=json_object('interrupted',1)
-          WHERE kind IN ('commentary','assistant') AND json_extract(data,'$.streaming')=1;
         UPDATE effects SET status='unknown' WHERE status='executing';
         UPDATE calls SET status='unknown',result=json_object('operation_id',id,'error','Outcome unknown after interruption. Inspect the saved result before continuing. Do not repeat the operation.') WHERE status='executing';",
     )?;
@@ -167,6 +172,23 @@ fn recover(tx: &Connection, root: &Path) -> Result<Vec<PathBuf>> {
             notify(tx, run, &format!("job:{id}"), "job", &data)?;
         }
     }
+    // Code Mode callbacks have no provider turn to consume an interruption.
+    // Close their timeline rows here. Workspace output was recovered above.
+    tx.execute(
+        "INSERT INTO events(run,kind,at,revision,text,data,source)
+         SELECT run,'result',?1,revision,'Tool interrupted',
+                json_set(result,'$.tool',name,'$.status','failed','$.incomplete',json('true')),
+                'partial:'||id
+         FROM calls WHERE status='unknown' AND result IS NOT NULL
+           AND turn GLOB 'code:*' AND name<>'workspace'
+         ON CONFLICT(run,source) DO NOTHING",
+        [now()],
+    )?;
+    tx.execute(
+        "UPDATE calls SET args='{}',result=NULL
+         WHERE status='unknown' AND result IS NOT NULL AND turn GLOB 'code:*'",
+        [],
+    )?;
     Ok(archived)
 }
 
@@ -187,6 +209,15 @@ pub fn one(db: &Connection, sql: &str, args: impl Params) -> Result<Value> {
 }
 pub fn find(db: &Connection, sql: &str, args: impl Params) -> Result<Option<String>> {
     Ok(db.query_row(sql, args, |r| r.get(0)).optional()?)
+}
+
+pub fn owner_instructions(db: &Connection) -> Result<String> {
+    Ok(find(
+        db,
+        "SELECT text FROM owner_instructions WHERE singleton=1",
+        [],
+    )?
+    .unwrap_or_default())
 }
 
 pub fn event(db: &Connection, run: &str, kind: &str, text: &str, data: Value) -> Result<()> {
@@ -239,6 +270,8 @@ pub struct Run {
     pub parent: Option<String>,
     pub cwd: PathBuf,
     pub account: String,
+    pub model: Option<String>,
+    pub context_window: Option<u64>,
     pub gmail: Option<String>,
     pub mode: String,
     pub effort: Option<String>,
@@ -249,6 +282,9 @@ pub struct Run {
     pub turns: i64,
     pub budget: i64,
     pub scheduled: bool,
+    // Supplied only by the service for an executing background script.
+    #[serde(skip)]
+    pub job: Option<String>,
 }
 
 impl Run {
@@ -256,7 +292,8 @@ impl Run {
         Ok(serde_json::from_value(one(
             db,
             "SELECT json_object('id',r.id,'thread',r.thread,'project',coalesce(t.project,'chat:'||t.id),'root_run',r.root_run,
-        'parent',r.parent,'cwd',r.cwd,'account',r.account,'gmail',r.gmail,'mode',r.mode,'effort',r.effort,'status',r.status,
+        'parent',r.parent,'cwd',r.cwd,'account',r.account,'model',r.model,'context_window',r.context_window,
+        'gmail',r.gmail,'mode',r.mode,'effort',r.effort,'status',r.status,
         'revision',r.revision,'deadline',r.deadline,'instructions',r.instructions,'turns',r.turns,'budget',r.budget,'scheduled',json(if(r.scheduled,'true','false')))
          FROM runs r JOIN threads t ON r.thread=t.id WHERE r.id=?",
             [id],
@@ -266,7 +303,19 @@ impl Run {
         self.project.starts_with("chat:")
     }
     pub fn check(&self, db: &Connection) -> Result<()> {
-        ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM runs r JOIN runs owner ON r.root_run=owner.id WHERE r.id=? AND r.revision=? AND r.status='running' AND owner.status IN ('running','ready','waiting'))", params![self.id, self.revision], |r| r.get::<_, bool>(0))?, "Task is no longer current");
+        ensure!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs r JOIN runs owner ON r.root_run=owner.id
+                 WHERE r.id=?1 AND r.revision=?2 AND owner.status IN ('running','ready','waiting')
+                   AND ((?3 IS NULL AND r.status='running')
+                     OR (r.status IN ('running','waiting','ready') AND EXISTS(
+                        SELECT 1 FROM jobs j WHERE j.id=?3 AND j.run=r.id
+                          AND j.revision=r.revision AND j.status='running'))))",
+                params![self.id, self.revision, self.job],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "Task is no longer current"
+        );
         ensure!(
             !self.scheduled || helix_calendar::assigned(db, &self.root_run)?,
             "Schedule changed"
@@ -281,8 +330,8 @@ impl Run {
         );
         Ok(())
     }
-    /// Follow-ups in the same conversation can reference an earlier agent's
-    /// files. Inside a delegated branch, expose only that branch's descendants.
+    /// Follow-ups can refer to earlier agents' files. A child can also look up
+    /// its ancestors' sources, without replaying their histories or a sibling's.
     pub fn context<'a>(
         &'a self,
         db: &'a Connection,
@@ -301,7 +350,23 @@ impl Run {
                 |row| row.get(0),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(self.history(db, root).with_descendants(descendants))
+        let ancestors = if let Some(parent) = self.parent.as_deref() {
+            let mut statement = db.prepare_cached(
+                "WITH RECURSIVE ancestors(id,parent) AS (
+                    SELECT id,parent FROM runs WHERE thread=?1 AND id=?2
+                    UNION
+                    SELECT r.id,r.parent FROM runs r JOIN ancestors a ON r.id=a.parent WHERE r.thread=?1
+                 ) SELECT CASE WHEN parent IS NULL THEN ?1 ELSE id END,id FROM ancestors",
+            )?;
+            statement
+                .query_map(params![self.thread, parent], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            vec![]
+        };
+        Ok(self.history(db, root).with_family(descendants, ancestors))
     }
 
     pub fn history<'a>(&'a self, db: &'a Connection, root: &'a Path) -> helix_memory::Memory<'a> {
@@ -328,6 +393,7 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
     // A failed owner is already terminal when cancel_tree visits its descendants.
     // Close its jobs and mark unresolved effects in the same transaction.
     if matches!(state, "failed" | "cancelled") {
+        inference::interrupt(db, Some(run), None)?;
         db.execute(
             "UPDATE jobs SET status='cancelled' WHERE run=? AND status IN ('running','queued')",
             [run],
@@ -368,6 +434,7 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
 }
 
 pub fn invalidate(db: &Connection, run: &str) -> Result<()> {
+    inference::interrupt(db, Some(run), None)?;
     followups::close(db, run, "superseded")?;
     db.execute("UPDATE runs SET revision=revision+1 WHERE id=?", [run])?;
     db.execute(

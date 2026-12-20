@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS memory_blocks (
     kind TEXT NOT NULL CHECK(kind IN ('user','signal','exchange','file')),
     observed INTEGER NOT NULL DEFAULT (unixepoch()),
     label TEXT NOT NULL,
-    shared INTEGER NOT NULL CHECK(shared=0 OR (shared=1 AND kind='file')),
+    shared INTEGER NOT NULL DEFAULT 0 CHECK(shared IN (0,1)),
     items TEXT,
     bytes INTEGER NOT NULL,
     digest TEXT NOT NULL,

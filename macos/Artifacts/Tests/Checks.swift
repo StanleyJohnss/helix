@@ -69,6 +69,11 @@ private final class OfflineCheck: NSObject, WKScriptMessageHandler, WKNavigation
         let isolated = false;
         try { void top.document.body; } catch { isolated = true; }
         if (!isolated) return 'The preview can access its parent';
+        if (q('#custom')) {
+          if (q('output').textContent !== '0') return 'An exported page contains private state';
+          q('button').click();
+          return q('output').textContent === '1' ? 'ok' : 'The custom page did not run';
+        }
         if (q('a,img,form,video,embed,object,script[src],iframe')) return 'A literal became markup';
         if (document.body.textContent.includes('PRIVATE_EDIT')) return 'A private edit escaped';
         const description = q('h1').textContent;
@@ -195,6 +200,7 @@ private struct Checks {
         altered["manifest"] = manifest
         guard (try? Artifact(altered)) == nil else { throw CheckFailure(message: "Unexpected resource accepted") }
         let destination = CommandLine.arguments.dropFirst().first.map { URL(filePath: $0) }
+        try await checkCustomPage(destination)
         for kind in ["chart", "diagram", "simulation", "mockup"] {
             let encoded = try JSONSerialization.data(withJSONObject: fixture(kind))
             let envelope = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
@@ -205,12 +211,61 @@ private struct Checks {
                 throw CheckFailure(message: "Incompatible state was restored")
             }
             for format in doc.formats {
-                let bytes = try doc.exported(format, current)
+                let bytes = try await doc.exported(format, current)
                 if let destination { try bytes.write(to: destination.appending(path: kind + "." + format.rawValue)) }
                 try await checkOutput(bytes, format: format, kind: kind)
             }
             print("Verified \(kind) · \(doc.formats.map(\.rawValue).joined(separator: ", "))")
         }
+    }
+
+    static func checkCustomPage(_ destination: URL?) async throws {
+        let source = [
+            "html": "<main id='custom'><svg width='20' height='20'><circle cx='10' cy='10' r='8'/></svg> <button>Count</button> <output></output></main>",
+            "css": "main{height:120px}main.tall{height:184px}circle{fill:#558ae1}",
+            "js": """
+            let count = helixArtifact.state.count ?? 0;
+            const output = document.querySelector('output'), button = document.querySelector('button');
+            output.textContent = count;
+            button.onclick = () => {
+              if (window.webkit?.messageHandlers?.preview) throw Error('Native handler exposed');
+              output.textContent = ++count;
+              document.querySelector('main').classList.add('tall');
+              helixArtifact.save({count}, count + ' clicks');
+            };
+            addEventListener('message', e => { if (e.source === parent && e.data === 'test') button.click() });
+            """
+        ]
+        let manifest: [String: Any] = [
+            "type": "html", "title": "Counter", "description": "Count local clicks.", "data": source,
+            "entrypoint": "webkit.html", "resources": [], "state_version": 1, "exports": ["html", "png"]
+        ]
+        let doc = try Artifact(["artifact_id": "web", "revision": 1, "manifest": manifest])
+        let state = try doc.restore(["version": 1, "value": ["count": 40]])
+        guard let browser = ArtifactBrowser(document: doc, state: state) else {
+            throw CheckFailure(message: "Missing custom page")
+        }
+        var update: Artifact.State?
+        browser.onState = { update = $0 }
+        let deadline = ContinuousClock.now + .seconds(8)
+        while browser.loading, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        guard browser.height == 120 else { throw CheckFailure(message: "Custom page did not load") }
+        _ = try await browser.web.evaluateJavaScript("document.querySelector('iframe').contentWindow.postMessage('test','*')")
+        while (update == nil || browser.height != 184), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard browser.issue == nil, browser.height == 184, let update,
+              update == (try doc.restore(["version": 1, "value": ["count": 41], "selection": "41 clicks"])),
+              try doc.restore(doc.dictionary(update)) == update else {
+            throw CheckFailure(message: "The isolated page could not restore or save its own state")
+        }
+        for format in doc.formats {
+            let data = try await doc.exported(format, update, web: browser.web)
+            if let destination { try data.write(to: destination.appending(path: "custom." + format.rawValue)) }
+            if format == .html { try await OfflineCheck().verify(data) }
+            else if NSBitmapImageRep(data: data) == nil { throw CheckFailure(message: "No WebKit snapshot") }
+        }
+        print("Verified custom HTML · WebKit isolation, saved state, live resizing, private export and PNG")
     }
 
     // A small change on top of a large value used to round every tick to 105.

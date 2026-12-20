@@ -96,6 +96,42 @@ final class HelixMacControl {
         return app.processIdentifier
     }
 
+    private func activate(_ bundle: String, launch: Bool, active: () -> Bool) async throws -> [String: Any] {
+        guard active() else { throw CancellationError() }
+        guard bundle != Bundle.main.bundleIdentifier else {
+            throw HelixBrowserError("Choose the bundle identifier of another app.")
+        }
+        reset()
+        let application: NSRunningApplication
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+        if let app = running.first(where: { $0.isActive }) ?? running.first {
+            application = app
+            if !app.isActive {
+                guard active() else { throw CancellationError() }
+                guard app.activate(options: []) else { throw HelixBrowserError("macOS declined the focus request.") }
+            }
+        } else {
+            guard launch else { throw HelixBrowserError("The app isn’t running. Use activate to open it.") }
+            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle),
+                  Bundle(url: url)?.bundleIdentifier == bundle else {
+                throw HelixBrowserError("No installed app matches that bundle identifier.")
+            }
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            guard active() else { throw CancellationError() }
+            application = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+        }
+        // An accepted request does not guarantee foreground ownership.
+        for _ in 0..<80 {
+            guard active(), !application.isTerminated else { break }
+            if application.isFinishedLaunching && Self.foregroundPID(bundle) == application.processIdentifier {
+                return ["ok": true, "bundle": bundle, "pid": application.processIdentifier, "active": true]
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        return ["ok": false, "outcome_unknown": true, "error": "The app didn’t take focus. Check status before sending input."]
+    }
+
     private static func foregroundWindow(_ bundle: String) -> ScreenWindow? {
         guard let pid = foregroundPID(bundle),
               let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
@@ -210,7 +246,8 @@ final class HelixMacControl {
             let bounds = try frame(of: focus.window)
             try events.click(point(request, in: bounds), in: bounds, request: request)
         case "scroll":
-            throw HelixBrowserError("Choose a scroll area from read and supply its element ID.")
+            let bounds = try frame(of: focus.window)
+            try events.scroll(point(request, in: bounds), in: bounds, request: request)
         case "key":
             try events.press(request)
         case "type":
@@ -249,6 +286,9 @@ final class HelixMacControl {
             return status
         }
         guard let bundle = request["bundle"] as? String, !bundle.isEmpty else { throw HelixBrowserError("Specify the app bundle identifier.") }
+        if action == "activate" || action == "focus" {
+            return try await activate(bundle, launch: action == "activate", active: active)
+        }
         if action == "snapshot" {
             selections.removeAll()
             return try await snapshot(bundle, request: request, active: active)
@@ -257,7 +297,7 @@ final class HelixMacControl {
         let selected = (request["element"] as? String).flatMap { selections[$0] }
         selections.removeAll()
         if action == "read" { return try await scan(focus, active: active) }
-        if request["element"] == nil {
+        if request.screenOption("element") == nil {
             return try await directInput(action, request: request, focus: focus, active: active)
         }
         guard let selected, selected.focus == focus, let entry = field(selected.element), !entry.protected, entry.enabled,
@@ -268,7 +308,7 @@ final class HelixMacControl {
         let status: AXError
         switch action {
         case "click":
-            let custom = request["button"] != nil || request["count"] != nil || request["modifiers"] != nil
+            let custom = ["button", "count", "modifiers"].contains { request.screenOption($0) != nil }
             status = custom ? .actionUnsupported : AXUIElementPerformAction(element, kAXPressAction as CFString)
             if status == .actionUnsupported || status == .notImplemented {
                 let box = try frame(of: element)
@@ -336,9 +376,7 @@ final class HelixMacControl {
         // A fixture must pass the passive check before enumerating real windows.
         verify = nil
         #else
-        verify = { content in
-            content.windows.contains { HelixMacAccess.isOtherApp($0.owningApplication?.processID) }
-        }
+        verify = HelixMacAccess.hasOtherWindow
         #endif
         let content = try await access.withCaptureAccess(verifyingWindows: verify) {
             try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)

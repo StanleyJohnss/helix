@@ -1,7 +1,7 @@
 //! Service-level invariants across the SQLite, actor, and account boundaries.
 use super::*;
 
-async fn setup() -> Result<(tempfile::TempDir, App, Run)> {
+pub(super) async fn setup() -> Result<(tempfile::TempDir, App, Run)> {
     let tmp = tempfile::tempdir()?;
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
     let project =
@@ -28,6 +28,41 @@ async fn setup() -> Result<(tempfile::TempDir, App, Run)> {
         Run::get(db, s(&run["run"]))
     })?;
     Ok((tmp, app, r))
+}
+
+#[tokio::test]
+async fn manual_compaction_revises_only_the_displayed_context_once() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    app.transaction(|db| {
+        run.history(db, &app.root).exchange(
+            "prior",
+            &[json!({"role":"assistant","content":"Prior reply"})],
+            &[],
+        )?;
+        Ok(())
+    })?;
+    let args = json!({"thread":run.thread, "run":run.id, "base":0});
+    let key = uuid();
+    let result = commands::handle(&app, "context.compact", &args, &key).await?;
+    assert_eq!(result["revision"], 1);
+    assert_eq!(
+        commands::handle(&app, "context.compact", &args, &key).await?,
+        result
+    );
+    assert!(
+        commands::handle(&app, "context.compact", &args, &uuid())
+            .await
+            .is_err()
+    );
+    app.transaction(|db| {
+        run.check(db)?;
+        let memory = run.context(db, &app.root)?;
+        let input = json!(memory.input()?).to_string();
+        assert!(input.contains("Prepare a report") && !input.contains("Prior reply"));
+        memory.command(json!({"op":"undo"}))?;
+        assert!(json!(memory.input()?).to_string().contains("Prior reply"));
+        Ok(())
+    })
 }
 
 #[tokio::test]
@@ -77,6 +112,36 @@ async fn catalog_is_available_while_every_command_slot_is_busy() -> Result<()> {
     )
     .await??;
     assert!(catalog["servers"].is_array());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_chat_timer_cannot_release_a_later_background_script_timer() -> Result<()> {
+    let (_tmp, app, mut run) = setup().await?;
+    run.job = Some(uuid());
+    app.transaction(|db| {
+        db.execute(
+            "INSERT INTO jobs(id,run,revision,args,status,started) VALUES(?,?,1,'{}','running',?)",
+            params![run.job, run.id, now()],
+        )?;
+        notify(db, &run.id, "timer:earlier", "timer", &json!({}))
+    })?;
+    let mut cursor = 0;
+    let cancel = CancellationToken::new();
+    let args = json!({"for":"timer","seconds":600});
+    let wait = waits::background(&app, &run, &args, &mut cursor, &cancel);
+    tokio::pin!(wait);
+    tokio::select! {
+        biased;
+        _ = &mut wait => bail!("An unrelated timer released the script early"),
+        _ = tokio::task::yield_now() => {},
+    }
+    cancel.cancel();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), wait)
+            .await?
+            .is_err()
+    );
     Ok(())
 }
 
@@ -387,6 +452,7 @@ async fn crash_at_dispatch_preserves_the_intent_and_does_not_replay_the_call() -
         db.execute("INSERT INTO effects VALUES('operation',?,1,'test@example.invalid','{}','executing',NULL)", [&r.id])?;
         db.execute("INSERT INTO turns VALUES(?,?,1,?)", params![turn, r.id, json!([{"type":"function_call","name":"gmail","arguments":"{}","call_id":"c"}]).to_string()])?;
         db.execute("INSERT INTO calls(id,run,turn,call_id,name,args,revision,status) VALUES('operation',?,?,'c','gmail','{}',1,'executing')", params![r.id, turn])?;
+        db.execute("INSERT INTO calls(id,run,turn,call_id,name,args,revision,status) VALUES('callback',?,'code:job','code:callback','research','{}',1,'executing')", [&r.id])?;
         Ok(())
     })?;
     drop(app);
@@ -398,9 +464,16 @@ async fn crash_at_dispatch_preserves_the_intent_and_does_not_replay_the_call() -
         Some("unknown")
     );
     assert_eq!(
-        find(&db, "SELECT status FROM calls", [])?.as_deref(),
+        find(&db, "SELECT status FROM calls WHERE id='operation'", [])?.as_deref(),
         Some("unknown")
     );
+    let interrupted = one(
+        &db,
+        "SELECT data FROM events WHERE source='partial:callback' AND kind='result'",
+        [],
+    )?;
+    assert_eq!(interrupted["operation_id"], "callback");
+    assert_eq!(interrupted["status"], "failed");
     assert_eq!(
         rows(&db, "SELECT data FROM events WHERE kind='error'", [])?.len(),
         1
@@ -436,6 +509,72 @@ async fn revoked_project_sources_are_not_reused_by_a_new_project() -> Result<()>
             .is_err()
     );
     assert!(find(&db, "SELECT id FROM memory_blocks WHERE id=?", [source])?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reading_old_memory_does_not_change_the_current_notes_or_cross_chats() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    let other = app.transaction(|db| {
+        let memory = run.history(db, &app.root);
+        memory.command(json!({"op":"edit","note":"First measurement"}))?;
+        memory.command(json!({"op":"edit","note":"Corrected measurement"}))?;
+        chats::create(db, &json!(run.project), "Another chat")
+    })?;
+    let mut args = json!({"thread":run.thread,"run":run.id});
+    let page = commands::handle(&app, "memory.history", &args, &uuid()).await?;
+    assert_eq!(page["revisions"][0]["revision"], 2);
+    assert!(!page.to_string().contains("measurement"));
+    args["revision"] = json!(1);
+    let saved = commands::handle(&app, "memory.history", &args, &uuid()).await?;
+    assert_eq!(saved["note"], "First measurement");
+    args["thread"] = other["id"].clone();
+    assert!(
+        commands::handle(&app, "memory.history", &args, &uuid())
+            .await
+            .is_err()
+    );
+    let db = app.db.lock();
+    let index = run.history(&db, &app.root).command(json!({"op":"index"}))?;
+    assert_eq!(index["revision"], 2);
+    assert_eq!(index["note"], "Corrected measurement");
+    Ok(())
+}
+
+#[tokio::test]
+async fn context_usage_excludes_research_and_preserves_unknown_cache() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    app.transaction(|db| {
+        for (kind, input, cached) in [("model", 80, 60), ("search", 30, 0), ("title", 12, 0)] {
+            db.execute(
+                "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached,output)
+                 VALUES(?,?,1,?,0,'completed',?,?,7)",
+                params![uuid(), run.id, kind, input, cached],
+            )?;
+        }
+        db.execute(
+            "INSERT INTO jobs(id,run,revision,args,status,started)
+             VALUES('active',?1,1,'{}','running',0),('old',?1,1,'{}','completed',0)",
+            [&run.id],
+        )?;
+        Ok(())
+    })?;
+    let stats = inference::context_state(&app.db.lock(), &run, &app.root)?;
+    let last = &stats["last_request"];
+    assert_eq!(last["input_tokens"], 80);
+    assert_eq!(last["cached_tokens"], 60);
+    assert_eq!(last["cache_share"], 0.75);
+    assert_eq!(last["output_tokens"], 7);
+    assert!(stats["elapsed_seconds"].is_u64());
+    assert_eq!(stats["active_jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(stats["active_jobs"][0]["id"], "active");
+    let view = commands::handle(&app, "snapshot", &json!({"thread":run.thread}), &uuid()).await?;
+    assert_eq!(&view["context_state"]["last_request"], last);
+    app.db
+        .lock()
+        .execute("UPDATE requests SET cached=NULL WHERE kind='model'", [])?;
+    let unknown = inference::context_state(&app.db.lock(), &run, &app.root)?;
+    assert!(unknown["last_request"]["cache_share"].is_null());
     Ok(())
 }
 
@@ -487,6 +626,22 @@ async fn migration_preserves_saved_sources_and_reconnects_after_stream_edits() -
     )?;
     let source = helix_memory::Memory::new(&tx, &root, &p, &t, &id)
         .user("initial", "Keep my API unchanged")?;
+    // Version 1 through 5 only allowed files to be shared. Keep both kinds
+    // of record and the original message's replay metadata through upgrade.
+    tx.execute_batch(
+        "DROP INDEX memory_public;
+         ALTER TABLE memory_blocks DROP COLUMN shared;
+         ALTER TABLE memory_blocks ADD COLUMN shared INTEGER NOT NULL DEFAULT 0
+            CHECK(shared=0 OR (shared=1 AND kind='file'));",
+    )?;
+    let log = root.join("build.log");
+    std::fs::write(&log, "Successfully built.")?;
+    let prior_file = helix_memory::Memory::new(&tx, &root, &p, &t, &id).archive_file(
+        "command",
+        &log,
+        "build.log",
+        true,
+    )?;
     event(
         &tx,
         &id,
@@ -497,6 +652,12 @@ async fn migration_preserves_saved_sources_and_reconnects_after_stream_edits() -
     tx.commit()?;
     drop(db);
     let app = Service::open(root, true).await?;
+    {
+        let db = app.db.lock();
+        let peer = helix_memory::Memory::new(&db, &app.root, &p, "other", "reviewer");
+        assert_eq!(peer.preview(&source)?, "Keep my API unchanged");
+        assert_eq!(peer.preview(&prior_file)?, "Successfully built.");
+    }
     let view = commands::handle(&app, "snapshot", &json!({"thread":t}), &uuid()).await?;
     assert_eq!(view["events"][0]["data"]["source_id"], source);
     assert_eq!(view["runs"][0]["usage"]["requests"], 0);
@@ -575,6 +736,42 @@ async fn partial_transcript_recovered_after_service_loss_is_never_marked_success
 }
 
 #[test]
+fn catalog_upgrade_preserves_a_saved_astra_effort_and_its_run_history() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = Connection::open_in_memory()?;
+    for migration in [
+        include_str!("schema.sql"),
+        include_str!("migration_002.sql"),
+        include_str!("migration_003.sql"),
+        include_str!("migration_004.sql"),
+        include_str!("migration_005.sql"),
+    ] {
+        db.execute_batch(migration)?;
+    }
+    db.execute_batch(
+        "INSERT INTO threads(id,title,updated) VALUES('t','Prior task',0);
+         INSERT INTO runs(id,thread,root_run,cwd,account,mode,grants,status,started,budget,instructions,effort)
+         VALUES('r','t','r','/example','fixture','local','[]','completed',0,1,'','xhigh');
+         INSERT INTO requests(id,run,revision,kind,started_ms,status,input)
+         VALUES('q','r',1,'model',0,'completed',120);",
+    )?;
+    let startup = store::init(&mut db, tmp.path())?;
+    startup.commit(&db, tmp.path())?;
+    let row = Run::get(&db, "r")?;
+    assert!(row.model.is_none());
+    assert_eq!(row.effort.as_deref(), Some("xhigh"));
+    assert_eq!(
+        one(
+            &db,
+            "SELECT json_array(run,input) FROM requests WHERE id='q'",
+            []
+        )?,
+        json!(["r", 120])
+    );
+    Ok(())
+}
+
+#[test]
 fn failed_update_before_window_health_does_not_commit_a_new_schema() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let file = tmp.path().join("history.sqlite3");
@@ -586,7 +783,7 @@ fn failed_update_before_window_health_does_not_commit_a_new_schema() -> Result<(
     let _startup = store::init(&mut db, tmp.path())?;
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        5
+        6
     );
     drop(db);
     let restored = Connection::open(file)?;
@@ -662,6 +859,36 @@ async fn revised_task_can_search_with_a_new_query_right_away() -> Result<()> {
     assert_eq!(result["query"], args["query"]);
     assert!(rows(&app.db.lock(), "SELECT json_quote(id) FROM questions", [])?.is_empty());
     assert_eq!(result["cited_search"], true);
+    let peer = app.transaction(|db| {
+        let chat = chats::create(db, &json!(r.project), "Separate research")?;
+        let run = commands::new_run(
+            &app,
+            db,
+            &json!({"thread":chat["id"],"text":"Find the earlier result."}),
+            false,
+        )?;
+        db.execute(
+            "UPDATE runs SET status='running' WHERE id=?",
+            [s(&run["run"])],
+        )?;
+        Run::get(db, s(&run["run"]))
+    })?;
+    let hits = sources::tool(
+        &app,
+        &peer,
+        &json!({"op":"search","query":"HTTP status 403"}),
+        &token,
+    )
+    .await?;
+    assert_eq!(hits["matches"][0]["id"], required(&result, "source_id")?);
+    let detail = sources::tool(
+        &app,
+        &peer,
+        &json!({"op":"read","source_id":result["source_id"]}),
+        &token,
+    )
+    .await?;
+    assert!(s(&detail["text"]).contains("https://example.org/"));
     Ok(())
 }
 
@@ -786,7 +1013,7 @@ async fn a_large_log_has_a_bounded_utf8_preview_and_a_complete_source() -> Resul
 }
 
 #[tokio::test]
-async fn first_send_is_atomic_idempotent_and_pins_the_requested_effort() -> Result<()> {
+async fn first_send_is_atomic_idempotent_and_pins_the_requested_model_and_effort() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
     let thread = uuid();
@@ -807,15 +1034,22 @@ async fn first_send_is_atomic_idempotent_and_pins_the_requested_effort() -> Resu
     );
     assert!(chats::list(&app.db.lock(), None)?.is_empty());
     args["mode"] = json!("local");
+    args["model"] = json!("removed-model");
+    assert!(
+        commands::handle(&app, "chat.start", &args, &uuid())
+            .await
+            .is_err()
+    );
+    args["model"] = json!("fixture-mini");
     // A restored draft can name a level which disappeared from the catalog.
-    app.profiles.lock()["provider"]["effort_levels"] = json!(["low"]);
+    app.profiles.lock()["provider"]["models"][1]["effort_levels"] = json!(["low"]);
     assert!(
         commands::handle(&app, "chat.start", &args, &uuid())
             .await
             .is_err()
     );
     assert!(chats::list(&app.db.lock(), None)?.is_empty());
-    app.profiles.lock()["provider"]["effort_levels"] = json!(["low", "high"]);
+    app.profiles.lock()["provider"]["models"][1]["effort_levels"] = json!(["low", "high"]);
     let key = uuid();
     let first = commands::handle(&app, "chat.start", &args, &key).await?;
     assert_eq!(
@@ -827,13 +1061,32 @@ async fn first_send_is_atomic_idempotent_and_pins_the_requested_effort() -> Resu
             .await
             .is_err()
     );
+    let run = required(&first, "run")?;
+    let owner = app.transaction(|db| {
+        db.execute("UPDATE runs SET status='running' WHERE id=?", [run])?;
+        Run::get(db, run)
+    })?;
+    let child = uuid();
+    tools::execute(
+        &app,
+        &owner,
+        &child,
+        "agent",
+        json!({"task":"Check one note."}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    drop(app);
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
     let db = app.db.lock();
-    let r = Run::get(&db, required(&first, "run")?)?;
-    assert_eq!(r.thread, thread);
-    assert_eq!(
-        inference::request(&r, &db, &app)?["reasoning"],
-        json!({"effort":"high"})
-    );
+    for id in [run, &child] {
+        let r = Run::get(&db, id)?;
+        assert_eq!(r.thread, thread);
+        assert_eq!(r.context_window, Some(128000));
+        let request = inference::request(&r, &db, &app)?;
+        assert_eq!(request["model"], "fixture-mini");
+        assert_eq!(request["reasoning"]["effort"], "high");
+    }
     assert_eq!(chats::list(&db, None)?.len(), 1);
     Ok(())
 }
@@ -848,13 +1101,13 @@ async fn the_current_phase_does_not_describe_a_previous_request_as_thinking() ->
         Ok(())
     })?;
     let state = commands::handle(&app, "snapshot", &thread, &uuid()).await?;
-    assert_eq!(state["runs"][0]["stage"], "model");
+    assert_eq!(state["runs"][0]["stage"], "thinking");
     app.transaction(|db| {
-        db.execute("UPDATE requests SET stage='thinking' WHERE id=?", [&turn])?;
+        db.execute("UPDATE requests SET stage='search' WHERE id=?", [&turn])?;
         Ok(())
     })?;
     let state = commands::handle(&app, "snapshot", &thread, &uuid()).await?;
-    assert_eq!(state["runs"][0]["stage"], "thinking");
+    assert_eq!(state["runs"][0]["stage"], "search");
     app.transaction(|db| {
         db.execute("UPDATE requests SET status='completed' WHERE id=?", [&turn])?;
         db.execute(
@@ -1000,6 +1253,28 @@ async fn scheduled_parents_can_inspect_descendant_files_but_siblings_cannot() ->
     )
     .await?;
     let child = running(&nested)?;
+    let original = app.transaction(|db| {
+        lead.history(db, &app.root)
+            .archive_bytes("invoice", b"Invoice 851", "invoice.txt", false)
+    })?;
+    for reader in [&a, &child] {
+        let hits = sources::tool(
+            &app,
+            reader,
+            &json!({"op":"search","query":"Invoice"}),
+            &token,
+        )
+        .await?;
+        assert_eq!(hits["matches"][0]["id"], original);
+        let detail =
+            sources::tool(&app, reader, &json!({"op":"read","id":original}), &token).await?;
+        assert_eq!(detail["text"], "Invoice 851");
+        let db = app.db.lock();
+        let context = reader.context(&db, &app.root)?;
+        assert!(!json!(context.input()?).to_string().contains("Invoice 851"));
+        context.command(json!({"op":"edit","evidence":[{"id":original}]}))?;
+        assert!(json!(context.input()?).to_string().contains("Invoice 851"));
+    }
     let (image, stderr, note) = app.transaction(|db| {
         let history = child.history(db, &app.root);
         let image = history.archive_bytes(
@@ -1069,5 +1344,39 @@ async fn scheduled_parents_can_inspect_descendant_files_but_siblings_cannot() ->
         .await
         .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_owner_guidance_survives_restart_and_does_not_enter_shared_memory_or_receipts()
+-> Result<()> {
+    let (tmp, app, run) = setup().await?;
+    let name = "Check before deleting.\nPreserve the original text.";
+    let key = uuid();
+    let args = json!({"text":name});
+    let stored = commands::handle(&app, "instructions.set", &args, &key).await?;
+    assert_eq!(stored, args);
+    drop(app);
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let read = commands::handle(&app, "instructions.get", &json!({}), &uuid()).await?;
+    assert_eq!(read, args);
+    {
+        let db = app.db.lock();
+        let body = inference::request(&run, &db, &app)?;
+        assert!(s(&body["instructions"]).contains(name));
+        assert!(!body["input"].to_string().contains("Check before deleting"));
+        assert!(
+            !find(&db, "SELECT response FROM receipts WHERE id=?", [&key])?
+                .unwrap()
+                .contains("Check before deleting")
+        );
+    }
+    let empty = json!({"text":""});
+    commands::handle(&app, "instructions.set", &empty, &uuid()).await?;
+    assert_eq!(
+        commands::handle(&app, "instructions.set", &args, &key).await?,
+        empty
+    );
+    assert!(!s(&inference::request(&run, &app.db.lock(), &app)?["instructions"]).contains(name));
     Ok(())
 }

@@ -6,15 +6,15 @@ const RECENT: usize = 20;
 const TRANSCRIPT_EVENTS: usize = 64;
 const TRANSCRIPT_BYTES: usize = 1024 * 1024;
 
-/// Report only observable phases of the current revision. In particular, a
-/// long request or a pending title generation is never evidence of reasoning.
+/// Thinking includes time to first token. Title requests have no visible stage.
 pub fn stage(db: &Connection, run: &Value) -> Result<Option<String>> {
     let sql = match s(&run["status"]) {
         "ready" => return Ok(Some("queued".into())),
         "paused" => return Ok(Some("paused".into())),
         "running" =>
             "SELECT coalesce(
-                (SELECT coalesce(stage,kind) FROM requests WHERE run=?1 AND revision=?2
+                (SELECT coalesce(stage,CASE kind WHEN 'model' THEN 'thinking' ELSE kind END)
+                 FROM requests WHERE run=?1 AND revision=?2
                  AND status='pending' AND kind IN ('search','model') ORDER BY rowid DESC LIMIT 1),
                 (SELECT CASE name WHEN 'agent' THEN 'agent' WHEN 'workspace' THEN 'command'
                         WHEN 'research' THEN 'search' ELSE 'tool' END
@@ -62,7 +62,7 @@ pub fn subagents(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
                  SELECT substr(text,1,1025) FROM events WHERE run=r.id AND kind='assistant'
                  ORDER BY id DESC LIMIT 1)),
              'event',json_object('id',e.id,'run',r.id,'at',r.started,'kind','activity',
-                 'text',substr(e.text,1,2049),'data',json_object('tool','agent','parent',r.parent)))
+                 'text',substr(e.text,1,2049),'data',json_object('tool','agent','parent',r.parent,'title',json_extract(e.data,'$.title'))))
          FROM picked p JOIN runs r ON r.rowid=p.entry
          LEFT JOIN events e ON e.id=(
              SELECT id FROM events WHERE run=r.id AND kind='activity'
@@ -105,7 +105,7 @@ pub fn transcript(db: &Connection, args: &Value) -> Result<Value> {
         "SELECT json_object('id',id,'run',run,'at',at,'kind',kind,'text',text,'data',json(data))
          FROM events WHERE run=?1 AND id<?2 AND kind IN (
              'activity','user','commentary','assistant','tool','result','job','ask',
-             'answer','status','artifact','error'
+             'answer','status','artifact','error','summary'
          ) ORDER BY id DESC LIMIT ?3",
     )?;
     let mut rows = statement.query(params![
@@ -149,6 +149,7 @@ pub fn commands(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
                 'text',coalesce(e.text,'Background command'),
                 'data',json_object('job',j.id,'operation_id',j.id,'tool','workspace',
                     'op',coalesce(json_extract(e.data,'$.op'),json_extract(j.args,'$.op'),json_extract(j.result,'$.op')),
+                    'title',json_extract(e.data,'$.title'),
                     'command',json_extract(e.data,'$.command'),
                     'command_source',json_extract(e.data,'$.command_source'),
                     'output',substr(coalesce(json_extract(j.result,'$.preview'),json_extract(j.result,'$.output')),1,1024),

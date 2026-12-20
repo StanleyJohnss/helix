@@ -2,9 +2,12 @@ import CryptoKit
 import Foundation
 
 extension Artifact {
-    /// Only this fixed, hashed script runs. Model data is base64-encoded JSON
-    /// and is only ever assigned to text nodes or control values.
     func html(_ state: State) throws -> String {
+        if case .html(let page) = content {
+            return page.document(title: title, state: shareable(state))
+        }
+        // Native templates run only the fixed, hashed renderer. Their data
+        // is base64-encoded JSON and assigned to text nodes or control values.
         let renderer = Self.offlineRenderer
         let hash = Data(SHA256.hash(data: Data(renderer.utf8))).base64EncodedString()
         let policy = "default-src 'none'; script-src 'sha256-\(hash)'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'"

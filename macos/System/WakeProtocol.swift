@@ -34,6 +34,83 @@ enum WakeRequest: Sendable {
     case cancel(retiring: Bool)
 }
 
+/// A personal build uses a separate launchd job and IOKit namespace per login.
+/// Its registration has no executable path or job name supplied by a caller.
+struct LocalWake: Sendable {
+    static let namespace = "local"
+    let owner: uid_t
+    var label: String { "\(HelixIdentity.daemon).\(Self.namespace).\(owner)" }
+    #if HELIX_UI_TESTING
+    var library = URL(fileURLWithPath: "/dev/null")
+    #else
+    private let library = URL(fileURLWithPath: "/Library")
+    #endif
+    var daemon: URL { library.appending(path: "PrivilegedHelperTools/" + label) }
+    var plist: URL { library.appending(path: "LaunchDaemons/" + label + ".plist") }
+
+    enum Action { case status, bootstrap, bootout }
+
+    func arguments(for action: Action) -> [String] {
+        switch action {
+        case .status: ["print", "system/" + label]
+        case .bootstrap: ["bootstrap", "system", plist.path]
+        case .bootout: ["bootout", "system/" + label]
+        }
+    }
+
+    func launchctl(_ action: Action) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments(for: action)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+
+    #if HELIX_LOCAL_WAKE
+    /// Verify the local app and preserve the exact identity of its nested
+    /// helper across the administrator prompt. Never persist a build hash.
+    static func verifiedCode(_ file: URL, role: String) -> Data? {
+        var code: SecStaticCode?
+        var information: CFDictionary?
+        let strict = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode)
+        guard SecStaticCodeCreateWithPath(file as CFURL, [], &code) == errSecSuccess, let code,
+              SecStaticCodeCheckValidity(code, strict, nil) == errSecSuccess,
+              SecCodeCopySigningInformation(code, [], &information) == errSecSuccess,
+              let info = information as? [String: Any],
+              info[kSecCodeInfoIdentifier as String] as? String == role,
+              let flags = info[kSecCodeInfoFlags as String] as? UInt32,
+              flags & SecCodeSignatureFlags.adhoc.rawValue != 0
+        else { return nil }
+        return info[kSecCodeInfoUnique as String] as? Data
+    }
+    #endif
+}
+
+enum WakeEndpoint: Sendable {
+    case developerID(String)
+    case local(LocalWake)
+
+    var name: String {
+        switch self {
+        case .developerID: HelixIdentity.daemon
+        case .local(let service): service.label
+        }
+    }
+
+    func requirement(roles: [String]) -> String {
+        switch self {
+        case .developerID(let team): HelixIdentity.requirement(team: team, roles: roles)
+        // Ad hoc signatures don't establish authorship. The local daemon
+        // authenticates the login UID using XPC. Clients use system launchd.
+        case .local: HelixIdentity.identifiers(roles)
+        }
+    }
+}
+
 enum HelixIdentity {
     static let app = "org.helix.desktop"
     static let service = app + ".service"
@@ -57,13 +134,16 @@ enum HelixIdentity {
         return team
     }
 
+    static func identifiers(_ roles: [String]) -> String {
+        roles.map { "identifier \"\($0)\"" }.joined(separator: " or ")
+    }
+
     static func requirement(team: String, roles: [String]) -> String {
-        let allowed = roles.map { "identifier \"\($0)\"" }.joined(separator: " or ")
         // Developer ID Application only. Development builds can allow debugger attachment.
         return """
         anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
         and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
-        and certificate leaf[subject.OU] = "\(team)" and (\(allowed)) \
+        and certificate leaf[subject.OU] = "\(team)" and (\(identifiers(roles))) \
         and !(entitlement["com.apple.security.get-task-allow"] exists)
         """
     }
@@ -76,13 +156,13 @@ enum HelixIdentity {
     }
 
     // A copied, legitimately signed CLI must not become a public proxy for the daemon.
-    static func launchedByService(team: String) -> Bool {
+    static func launched(by role: String, endpoint: WakeEndpoint) -> Bool {
         let parent = getppid()
         var code: SecCode?
         let attributes = [kSecGuestAttributePid as String: parent] as CFDictionary
         guard parent > 1,
               SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess,
-              let code, valid(code, requirement: requirement(team: team, roles: [service]))
+              let code, valid(code, requirement: endpoint.requirement(roles: [role]))
         else { return false }
         return getppid() == parent
     }
@@ -95,12 +175,12 @@ enum WakeXPC {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<WakeReply, Never>?
 
-        init(_ continuation: CheckedContinuation<WakeReply, Never>, team: String) {
+        init(_ continuation: CheckedContinuation<WakeReply, Never>, endpoint: WakeEndpoint) {
             self.continuation = continuation
-            connection = NSXPCConnection(machServiceName: HelixIdentity.daemon, options: .privileged)
+            connection = NSXPCConnection(machServiceName: endpoint.name, options: .privileged)
             connection.remoteObjectInterface = NSXPCInterface(with: WakeProtocol.self)
             connection.setCodeSigningRequirement(
-                HelixIdentity.requirement(team: team, roles: [HelixIdentity.daemon])
+                endpoint.requirement(roles: [HelixIdentity.daemon])
             )
         }
 
@@ -115,9 +195,9 @@ enum WakeXPC {
         }
     }
 
-    static func call(_ request: WakeRequest, team: String) async -> WakeReply {
+    static func call(_ request: WakeRequest, endpoint: WakeEndpoint) async -> WakeReply {
         await withCheckedContinuation { continuation in
-            let call = Completion(continuation, team: team)
+            let call = Completion(continuation, endpoint: endpoint)
             let offline = WakeReply.unavailable("The wake helper is unavailable. Check Login Items in System Settings.")
             call.connection.invalidationHandler = { call.finish(offline) }
             call.connection.interruptionHandler = { call.finish(.failure("The wake helper disconnected. Check the wake request again.")) }

@@ -24,14 +24,16 @@ struct HelixWebSource: Identifiable {
 }
 
 struct HelixSourceGrid: View {
+    @Environment(\.helixType) private var type
     let operation: HelixOperation
 
     var body: some View {
         let sources = HelixWebSource.links(operation.data)
         if sources.isEmpty {
-            Text(operation.status == "running" ? "Searching…" : "No source links returned.")
-                .font(.system(size: 12, design: .monospaced))
+            Text(operation.status == "running" ? "Waiting for sources…" : "No source links returned.")
+                .font(type.regular(12))
                 .foregroundStyle(Color.helixMuted)
+                .helixShimmer(operation.status == "running")
                 .padding(.leading, 24)
         } else {
             LazyVGrid(
@@ -47,6 +49,7 @@ struct HelixSourceGrid: View {
 }
 
 private struct HelixSourceChip: View {
+    @Environment(\.helixType) private var type
     let source: HelixWebSource
     @State private var hover = false
     @FocusState private var focus: Bool
@@ -80,7 +83,7 @@ private struct HelixSourceChip: View {
                     Image(systemName: "globe").font(.system(size: 10)).frame(width: 18, height: 18)
                 }
                 Text(verbatim: source.title)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(type.regular(12))
                     .lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
             }

@@ -9,7 +9,18 @@ struct HelixBrowserError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+extension Dictionary where Key == String, Value == Any {
+    // An optional tool field can be absent or encoded as JSON null.
+    func screenOption(_ key: String) -> Any? {
+        guard let value = self[key], !(value is NSNull) else { return nil }
+        return value
+    }
+}
+
 enum HelixBrowserSafety {
+    // The broker's 16 MiB JSON frame also carries the operation ID, tab and result metadata.
+    static let payloadBytes = 16 * 1024 * 1024 - 4096
+
     /// Only a submitted address-bar entry can start a Google search.
     static func destination(for entry: String) -> URL? {
         let input = entry.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -66,7 +77,7 @@ enum HelixBrowserSafety {
     }
 
     static func crop(for request: [String: Any], bounds: CGRect) throws -> CGRect {
-        guard let raw = request["rect"] else { return bounds }
+        guard let raw = request.screenOption("rect") else { return bounds }
         guard let rect = raw as? [String: NSNumber], let x = rect["x"], let y = rect["y"],
               let w = rect["width"], let h = rect["height"] else { throw HelixBrowserError("Specify a valid snapshot area.") }
         let result = CGRect(x: x.doubleValue, y: y.doubleValue, width: w.doubleValue, height: h.doubleValue)
@@ -84,9 +95,8 @@ enum HelixBrowserSafety {
     }
 
     private static func encode(_ original: CGImage) throws -> (Int, Int, String) {
-        // Transport sends base64 without escaped slashes. Reserve space for
-        // the request ID, tab, dimensions and other JSON fields in its 16 MiB frame.
-        let available = (16 * 1024 * 1024 - 4096) / 4 * 3
+        // Transport sends base64 without escaping slashes.
+        let available = payloadBytes / 4 * 3
         let failure = HelixBrowserError("The snapshot couldn’t be encoded. Try a smaller area.")
         var image = original
         while true {

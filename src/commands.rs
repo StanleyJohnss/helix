@@ -35,7 +35,9 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         "broker.reply" => return app.broker.reply(a),
         "wake.refresh" => return calendar::refresh(app).await,
         "stop" => return Ok(json!({})),
+        "instructions.get" => return Ok(json!({"text":owner_instructions(&app.db.lock())?})),
         "history.before" => return history::before(&app.db.lock(), a),
+        "memory.history" => return sources::memory_history(app, a),
         "activity.transcript" => return activity::transcript(&app.db.lock(), a),
         "job.control" => {
             let (run, job) = (required(a, "run")?, required(a, "job")?);
@@ -61,6 +63,9 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
     let value = app.transaction(|db| {
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
+            if cmd == "instructions.set" {
+                return Ok(json!({"text":owner_instructions(db)?}));
+            }
             let receipt: Value = serde_json::from_str(&v)?;
             if cmd.starts_with("schedule.") && !matches!(cmd, "schedule.run_now" | "schedule.delete") {
                 return helix_calendar::command(db, "get", receipt, now());
@@ -69,6 +74,16 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         }
         ensure!(find(db, "SELECT id FROM receipts WHERE id=?", [id])?.is_none(), "Command was already used for another action.");
         let result = match cmd {
+            "instructions.set" => {
+                let text = a["text"].as_str().context("Expected instruction text.")?;
+                if text.is_empty() {
+                    db.execute("DELETE FROM owner_instructions", [])?;
+                } else {
+                    db.execute("INSERT INTO owner_instructions VALUES(1,?)
+                        ON CONFLICT(singleton) DO UPDATE SET text=excluded.text", [text])?;
+                }
+                json!({"text":text})
+            }
             "project.create" => new_project(app, db, a)?,
             "thread.create" => chats::create(db, &a["project"], a["title"].as_str().unwrap_or("New Chat"))?,
             "chat.start" => {
@@ -82,6 +97,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
             "thread.rename" => chats::rename(db, a)?,
             "project.delete" | "thread.delete" => remove(app, db, a, cmd == "project.delete")?,
             "send" => new_run(app, db, a, false)?,
+            "context.compact" => compact_context(app, db, a)?,
             "followup.queue" => followups::queue(app, db, a, id)?,
             "followup.retract" => followups::retract(db, a)?,
             "answer" => {
@@ -116,7 +132,6 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
                 if matches!(op, "create" | "update") {
                     let project = required(a, "project")?;
                     ensure!(project == calendar::TASK_FOLDER || find(db, "SELECT id FROM projects WHERE id=?", [project])?.is_some(), "Choose a current project or a task folder");
-                    validate_accounts(&app.profiles.lock(), a)?;
                     calendar::check_mode(app, db, op, a)?;
                 }
                 let mut data = if op == "run_now" {
@@ -149,6 +164,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         if !matches!(cmd, "schedule.list" | "schedule.get" | "schedule.history" | "artifact_state") {
             // Keep idempotency receipts free of prompts, account metadata and removed data.
             let receipt = match cmd {
+                "instructions.set" => json!({}),
                 "schedule.create" | "schedule.update" | "schedule.pause" | "schedule.resume" |
                 "schedule.cancel" | "project.create" | "thread.create" | "thread.assign" | "thread.pin" => json!({"id":result["id"]}),
                 _ => result.clone(),
@@ -270,7 +286,8 @@ async fn account(app: &App, kind: &str, op: &str, a: &Value) -> Result<Value> {
     result
 }
 
-pub fn validate_accounts(profiles: &Value, a: &Value) -> Result<String> {
+pub fn validate_accounts(app: &Service, a: &Value) -> Result<(String, Value)> {
+    let profiles = app.profiles.lock();
     let provider = &profiles["provider"];
     let account = a["account"].as_str().unwrap_or(s(&provider["account"]));
     ensure!(
@@ -283,27 +300,46 @@ pub fn validate_accounts(profiles: &Value, a: &Value) -> Result<String> {
                     && p["usage_limited"] != true)),
         "Connect a ChatGPT account with plan usage available."
     );
-    if account == provider["account"] {
+    let requested = match a.get("model") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_str().context("Invalid ChatGPT model.")?),
+    };
+    let model = if account == provider["account"] {
+        let slug = requested
+            .or_else(|| provider["model"].as_str())
+            .context("GPT-6.3 Astra is unavailable. Choose a model from this account’s catalog.")?;
+        provider["models"]
+            .as_array()
+            .and_then(|models| models.iter().find(|m| m["slug"] == slug))
+            .context("This model is no longer available. Choose another model before sending.")?
+            .clone()
+    } else {
+        // Background tasks retain their own registration when the user
+        // switches the active profile in the interface.
+        app.provider
+            .as_ref()
+            .context("ChatGPT is unavailable.")?
+            .model_status(account, requested)?
+    };
+    if a["mode"] == "persistent" {
         ensure!(
-            provider["model"].is_string(),
-            "GPT-6.3 Astra is not available in this account’s catalog."
+            a["effort"].is_null(),
+            "Choose one fixed effort or Persistent."
         );
-        if a["mode"] == "persistent" {
-            ensure!(
-                provider["persistent_available"] != false
-                    && provider["capabilities"]["persistent"] != "Unavailable",
-                "Persistent is unavailable for this account. Choose a different reasoning effort."
-            );
-        } else if let Some(level) = a["effort"].as_str() {
-            ensure!(
-                provider["effort_levels"]
-                    .as_array()
-                    .is_some_and(|levels| levels.iter().any(|v| v == level)),
-                "This effort is no longer available. Choose another level before sending."
-            );
-        }
+        ensure!(
+            model["persistent_available"] != false
+                && model["capabilities"]["persistent"] != "Unavailable",
+            "Persistent is unavailable for this model. Choose a different reasoning effort."
+        );
+    } else if !a["effort"].is_null() {
+        ensure!(
+            model["effort_levels"]
+                .as_array()
+                .is_some_and(|levels| levels.contains(&a["effort"])),
+            "This effort is unavailable for the selected model. Choose another level before sending."
+        );
     }
-    Ok(account.to_owned())
+    Ok((account.to_owned(), model))
 }
 
 fn new_project(app: &Service, db: &Connection, a: &Value) -> Result<Value> {
@@ -446,27 +482,61 @@ fn project_guidance(file: &Path) -> String {
     text
 }
 
+// Only change replay for the next request. An existing request, tool, wait
+// or queued message stays with its owner, even during a long-running task.
+fn compact_context(app: &Service, db: &Connection, args: &Value) -> Result<Value> {
+    let id = required(args, "run")?;
+    let base = args["base"].as_i64().context("Missing context revision.")?;
+    let latest = find(
+        db,
+        "SELECT id FROM runs WHERE thread=? AND parent IS NULL ORDER BY rowid DESC LIMIT 1",
+        [required(args, "thread")?],
+    )?;
+    ensure!(
+        latest.as_deref() == Some(id),
+        "The chat has changed. Reopen the context window and try again."
+    );
+    let result = Run::get(db, id)?
+        .context(db, &app.root)?
+        .command(json!({"op":"compact","base":base}))?;
+    event(
+        db,
+        id,
+        "activity",
+        "Compacted context",
+        json!({"tool":"memory","op":"compact","revision":result["revision"]}),
+    )?;
+    Ok(json!({"revision":result["revision"],"prefix_changed":result["prefix_changed"]}))
+}
+
 pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Result<Value> {
     let thread = required(a, "thread")?;
     let text = uploads::text(a)?;
-    let account = validate_accounts(&app.profiles.lock(), a)?;
+    let prior = rows(
+        db,
+        "SELECT json_array(account,status,gmail,model) FROM runs WHERE thread=? AND parent IS NULL ORDER BY rowid",
+        [thread],
+    )?;
+    // A follow-up without a model keeps the last explicit choice. Only a
+    // new chat or a legacy Astra conversation can use the profile default.
+    let inherited;
+    let selection = if a["model"].is_null()
+        && let Some(last) = prior.last()
+    {
+        inherited =
+            json!({"account":a["account"],"model":last[3],"mode":a["mode"],"effort":a["effort"]});
+        &inherited
+    } else {
+        a
+    };
+    let (account, model) = validate_accounts(app, selection)?;
     let scope = one(
         db,
         "SELECT json_array(t.project,p.path,t.title) FROM threads t LEFT JOIN projects p ON p.id=t.project WHERE t.id=?",
         [thread],
     )?;
     let mode = a["mode"].as_str().unwrap_or("local");
-    let effort = match a.get("effort") {
-        None | Some(Value::Null) => None,
-        Some(value) => {
-            let level = value.as_str().context("Invalid reasoning effort")?;
-            ensure!(
-                mode == "local" && matches!(level, "low" | "medium" | "high" | "xhigh" | "max"),
-                "Choose one fixed effort or Persistent."
-            );
-            Some(level)
-        }
-    };
+    let effort = a["effort"].as_str();
     ensure!(
         matches!(mode, "persistent" | "local"),
         "Choose Local or Persistent"
@@ -488,11 +558,6 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     ensure!(path.is_dir(), "Project folder has moved");
     helix_worker::project_root(&path, &app.root)?;
     let instructions = project_guidance(&path.join("AGENTS.md"));
-    let prior = rows(
-        db,
-        "SELECT json_array(account,status,gmail) FROM runs WHERE thread=? AND parent IS NULL",
-        [thread],
-    )?;
     for p in &prior {
         ensure!(
             p[0] == account,
@@ -521,9 +586,10 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     let id = uuid();
     let at = now();
     db.execute(
-        "INSERT INTO runs(id,thread,root_run,cwd,account,gmail,mode,effort,grants,status,started,budget,instructions,scheduled)
-        VALUES(?,?,?,?,?,?,?,?,'[]','ready',?,2048,?,?)",
-        params![id, thread, id, path.to_str().context("Choose a UTF-8 path")?, account, gmail, mode, effort, at, instructions, scheduled],
+        "INSERT INTO runs(id,thread,root_run,cwd,account,gmail,mode,effort,model,context_window,grants,status,started,budget,instructions,scheduled)
+        VALUES(?,?,?,?,?,?,?,?,?,?,'[]','ready',?,2048,?,?)",
+        params![id, thread, id, path.to_str().context("Choose a UTF-8 path")?, account, gmail, mode, effort,
+            required(&model,"slug")?, model["context_window"].as_i64(), at, instructions, scheduled],
     )?;
     let files = uploads::capture(&app.root, &path, a)?;
     let title = if prior.is_empty() && matches!(scope[2].as_str(), Some("New Chat" | "New chat")) {
@@ -694,6 +760,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     let mut runs = rows(
         &db,
         "SELECT json_object('id',id,'thread',thread,'parent',parent,'status',status,'revision',revision,
+        'model',model,'context_window',context_window,
         'started',started,'ended',ended,'mode',mode,'effort',effort,'account',account,'gmail',gmail,'cwd',cwd,
         'wait_for',CASE WHEN status='waiting' THEN wait_for END,'wake_at',CASE WHEN status='waiting' THEN wake_at END,
         'wait_id',CASE WHEN status='waiting' THEN (SELECT max(e.id) FROM events e WHERE e.run=runs.id
@@ -708,7 +775,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     )?;
     let mut metrics = db.prepare_cached(
         "SELECT coalesce(sum(attempts),0),coalesce(sum(duration_ms),0),
-        (SELECT input FROM requests WHERE run=?1 AND kind!='title' AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1)
+        (SELECT input FROM requests WHERE run=?1 AND kind='model' AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1)
         FROM requests WHERE run=?1",
     )?;
     for run in &mut runs {
@@ -723,6 +790,28 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
         run["usage"]["duration_ms"] = json!(duration);
         run["usage"]["last_input"] = json!(last);
     }
+    let context = if let Some(root) = runs.iter().rev().find(|r| r["parent"].is_null()) {
+        // While a follow-up is starting, keep showing the last measured input
+        // with that request's own model and window. Edits have no token meter.
+        let measured = runs
+            .iter()
+            .rev()
+            .find(|r| r["parent"].is_null() && r["usage"]["last_input"].is_u64())
+            .unwrap_or(root);
+        let last = inference::last_request(
+            &db,
+            s(&measured["id"]),
+            measured["model"].as_str(),
+            measured["context_window"].as_u64(),
+        )?;
+        let revision: i64 = db.query_row(
+            "SELECT coalesce(max(revision),0) FROM memory_revisions
+             WHERE thread=?1 AND project=(SELECT coalesce(project,'chat:'||id) FROM threads WHERE id=?1)",
+            [thread], |row| row.get(0))?;
+        json!({"run":root["id"],"revision":revision,"last_request":last})
+    } else {
+        Value::Null
+    };
     let previous = a["cursor"].as_i64().unwrap_or_default();
     let mut after = a["after_event"].as_i64().filter(|n| {
         *n > 0 && thread == a["thread"].as_str() && (app.instance..cursor).contains(&previous)
@@ -759,6 +848,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     Ok(
         json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,"has_earlier":after.is_none().then_some(page.earlier),
         "projects":projects,"threads":threads,"thread":thread,"runs":runs,"events":page.events,
+        "context_state":context,
         "subagents":subagents,"background_commands":background_commands,"followups":followups,"pending_pastes":pending_pastes,
         "questions":questions,"artifacts":page.artifacts,"schedules":schedules,"wake":app.wake.lock().clone(),
         "provider":profiles["provider"],"gmail":profiles["gmail"],"bytes":bytes,"fixture":app.fixture}),

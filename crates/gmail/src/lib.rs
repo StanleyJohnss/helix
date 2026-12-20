@@ -27,7 +27,7 @@ struct State {
 }
 
 impl State {
-    fn validate_logout(&self, expected: Option<&str>) -> Result<()> {
+    fn validate_account(&self, expected: Option<&str>) -> Result<()> {
         if let Some(session) = &self.credentials.session {
             ensure!(
                 expected.is_some_and(|account| account.eq_ignore_ascii_case(&session.account)),
@@ -35,6 +35,16 @@ impl State {
             );
         }
         Ok(())
+    }
+
+    fn install(&mut self, credentials: Credentials, reset: bool) {
+        self.credentials = credentials;
+        if reset {
+            // A late refresh from the previous grant must not restore its scopes.
+            self.generation.cancel();
+            self.generation = CancellationToken::new();
+            self.attachments = Arc::default();
+        }
     }
 }
 
@@ -88,11 +98,7 @@ impl Gmail {
         let vault = self.vault.clone();
         tokio::task::spawn_blocking(move || {
             vault.save(&credentials)?;
-            state.credentials = credentials;
-            if reset {
-                state.generation = CancellationToken::new();
-                state.attachments = Arc::default();
-            }
+            state.install(credentials, reset);
             Ok(state.credentials.status())
         })
         .await?
@@ -107,12 +113,12 @@ impl Gmail {
         if cmd == "logout" {
             {
                 let state = self.state().await?;
-                state.validate_logout(account)?;
+                state.validate_account(account)?;
                 state.generation.cancel();
             }
             let _change = self.admin.lock().await;
             let state = self.state().await?;
-            state.validate_logout(account)?;
+            state.validate_account(account)?;
             let mut credentials = state.credentials.clone();
             let old = credentials.session.take();
             if args["forget"] == true {
@@ -130,43 +136,54 @@ impl Gmail {
             }
             return Ok(result);
         }
+        ensure!(
+            matches!(cmd, "config" | "login"),
+            "Unknown Gmail connection command."
+        );
         let _change = self
             .admin
             .try_lock()
             .map_err(|_| anyhow!("A Gmail connection change is already in progress."))?;
         let state = self.state().await?;
+        let new_client = cmd == "config"
+            || ["path", "client_id", "client_secret"]
+                .iter()
+                .any(|key| !args[*key].is_null());
+        let replacing = state.credentials.session.is_some();
         ensure!(
-            state.credentials.session.is_none(),
-            "Disconnect Gmail before changing the account or access level."
+            !replacing || !new_client,
+            "Disconnect Gmail to replace the Google desktop client."
         );
+        state.validate_account(account)?;
         let mut credentials = state.credentials.clone();
         let generation = state.generation.clone();
         drop(state);
-        match cmd {
-            "config" => {
-                let path = args["path"]
-                    .as_str()
-                    .context("Choose your Google Desktop OAuth JSON file.")?;
-                credentials.desktop = Some(auth::import(Path::new(path)).await?);
-            }
-            "login" => {
-                let access: Access = serde_json::from_value(args["access"].clone())
-                    .map_err(|_| anyhow!("Choose read-only, compose or modify access."))?;
-                let desktop = credentials
-                    .desktop
-                    .as_ref()
-                    .context("Import your Google Desktop OAuth client first.")?;
-                credentials.session = Some(tokio::select! {
-                    biased;
-                    _ = generation.cancelled() => bail!("Gmail sign-in cancelled."),
-                    session = auth::login(desktop, &self.http, access, account) => session?,
-                });
-            }
-            _ => bail!("Unknown Gmail connection command."),
+        if new_client {
+            credentials.desktop = Some(auth::Desktop::from_settings(&args).await?);
         }
+        if cmd == "login" {
+            let access: Access = serde_json::from_value(args["access"].clone())
+                .map_err(|_| anyhow!("Choose a Gmail access level."))?;
+            let desktop = credentials
+                .desktop
+                .as_ref()
+                .context("Set up your Google desktop client first.")?;
+            credentials.session = Some(tokio::select! {
+                biased;
+                _ = generation.cancelled() => bail!("Gmail sign-in cancelled."),
+                session = auth::login(desktop, &self.http, access, account) => session?,
+            });
+        }
+        // Let an in-flight send finish before rotating the grant. Keep the old
+        // session live until Google has verified both mailbox and permissions.
+        let _write = if replacing {
+            Some(self.writing.lock().await)
+        } else {
+            None
+        };
         let state = self.state().await?;
         ensure!(!generation.is_cancelled(), "Gmail connection cancelled.");
-        self.save(state, credentials, false).await
+        self.save(state, credentials, cmd == "login").await
     }
 
     async fn session(&self, account: &str, owner: &CancellationToken) -> Result<Session> {

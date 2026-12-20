@@ -5,6 +5,8 @@ struct PlannerSchedule: Identifiable, Decodable {
     let revision: Int64
     let project: String
     let account: String
+    let model: String?
+    let effort: String?
     let title: String
     let prompt: String
     let date: String
@@ -196,6 +198,7 @@ struct PlannerDraft: Identifiable {
     let id = UUID()
     let source: PlannerSchedule?
     let account: String
+    let model: String?
     var project: String
     var title: String
     var prompt: String
@@ -217,6 +220,7 @@ struct PlannerDraft: Identifiable {
     init(context: PlannerContext, source: PlannerSchedule? = nil, now: Date = Date()) {
         self.source = source
         account = source?.account ?? context.account
+        model = source == nil ? context.provider["model"] as? String : source?.model
         project = source?.project ?? context.selectedProject
         title = source?.title ?? ""
         prompt = source?.prompt ?? ""
@@ -256,6 +260,9 @@ struct PlannerDraft: Identifiable {
             fields["id"] = source.id
             fields["revision"] = source.revision
         }
+        if let model { fields["model"] = model }
+        if mode == "persistent" { fields["effort"] = NSNull() }
+        else if let effort = source?.effort { fields["effort"] = effort }
         fields["gmail"] = gmail.map { $0 as Any } ?? NSNull()
         return fields
     }
@@ -264,13 +271,23 @@ struct PlannerDraft: Identifiable {
         guard context.account == account else {
             return "Switch to this task’s ChatGPT profile to check Persistent support."
         }
-        let capabilities = context.provider["capabilities"] as? PlannerContext.Object
+        let selected: PlannerContext.Object
+        if let model {
+            let models = context.provider["models"] as? [PlannerContext.Object] ?? []
+            guard let entry = models.first(where: { $0["slug"] as? String == model }) else {
+                return "This task’s model is unavailable. Refresh the model list in Settings."
+            }
+            selected = entry
+        } else {
+            selected = context.provider
+        }
+        let capabilities = selected["capabilities"] as? PlannerContext.Object
         let support = capabilities?["persistent"] as? String
-        if support == "Unavailable" || context.provider["persistent_available"] as? Bool == false {
-            return "Persistent is unavailable on this profile."
+        if support == "Unavailable" || selected["persistent_available"] as? Bool == false {
+            return "Persistent is unavailable for this model."
         }
         guard support == "Verified" else {
-            return "Complete a Persistent chat with this profile to enable it for new tasks."
+            return "Complete a Persistent chat with this model and profile before scheduling one."
         }
         return nil
     }

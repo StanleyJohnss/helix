@@ -1,13 +1,15 @@
-//! User skills and MCP servers configured for the current working directory.
+//! User and project skills and MCP servers for the current working directory.
 
 mod config;
 mod http;
 mod mcp;
+mod pool;
 mod wire;
 
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+pub use pool::{Pool, RunSessions};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -21,7 +23,9 @@ pub fn help() -> Value {
             {"op":"schema","server":"server name","tool":"tool name"},
             {"op":"call","server":"server name","tool":"tool name","version":"optional tool version from tools or schema","arguments":{}}
         ],
-        "scope":"User skills and project or user MCP servers over stdio or HTTP. Tools may write files or perform external actions. Follow the user's instructions."
+        "skills":"A project skill in .helix/skills overrides the user skill with the same name. Omit path to read SKILL.md.",
+        "sessions":"Calls to each server in this run share a session, including calls from Code Mode. Other runs and agents have their own sessions. Check the outcome of interrupted calls before retrying.",
+        "scope":"User and project skills and MCP servers over stdio or HTTP. Tools may write files or perform external actions. Follow the user's instructions."
     })
 }
 
@@ -50,23 +54,18 @@ enum Request {
         server: String,
         tool: String,
         version: Option<String>,
-        #[serde(default = "empty_arguments")]
-        arguments: Value,
+        arguments: Option<Value>,
     },
 }
 
-fn empty_arguments() -> Value {
-    json!({})
-}
-
-/// A fresh connection per operation. Never replay a cancelled or failed call.
+/// Standalone one-shot request. The service uses [Pool] to retain run state.
 pub async fn execute(
     root: &Path,
     cwd: &Path,
     args: Value,
     cancel: CancellationToken,
 ) -> Result<Value> {
-    request(root, cwd, args, cancel, None, None).await
+    request(root, cwd, args, cancel, None, None, None).await
 }
 
 /// Save stderr from a local server in the caller's output spool. Only a stdio
@@ -78,7 +77,7 @@ pub async fn execute_with_stderr(
     cancel: CancellationToken,
     stderr: &Path,
 ) -> Result<Value> {
-    request(root, cwd, args, cancel, Some(stderr), None).await
+    request(root, cwd, args, cancel, Some(stderr), None, None).await
 }
 
 /// Charge a process slot only after resolving the requested transport.
@@ -90,7 +89,7 @@ pub async fn execute_with_slots(
     stderr: &Path,
     slots: &tokio::sync::Semaphore,
 ) -> Result<Value> {
-    request(root, cwd, args, cancel, Some(stderr), Some(slots)).await
+    request(root, cwd, args, cancel, Some(stderr), Some(slots), None).await
 }
 
 async fn request(
@@ -100,11 +99,27 @@ async fn request(
     cancel: CancellationToken,
     stderr: Option<&Path>,
     slots: Option<&tokio::sync::Semaphore>,
+    sessions: Option<&RunSessions>,
 ) -> Result<Value> {
     ensure!(!cancel.is_cancelled(), "Extension request cancelled");
     let request: Request = serde_json::from_value(args).map_err(|_| {
         anyhow::anyhow!("Invalid extension request. Check the operation and fields.")
     })?;
+    // Serialize calls only to the same server. Resolve configuration after
+    // waiting so a queued call cannot restore an old endpoint or credentials.
+    let mut session = match (&request, sessions) {
+        (
+            Request::Tools { server }
+            | Request::Schema { server, .. }
+            | Request::Call { server, .. },
+            Some(sessions),
+        ) => Some(tokio::select! {
+            biased;
+            _ = cancel.cancelled() => anyhow::bail!("Extension request cancelled"),
+            slot = sessions.acquire(server) => slot,
+        }),
+        _ => None,
+    };
     let root = root.to_owned();
     let cwd = cwd.to_owned();
     let preparation = tokio::task::spawn_blocking(move || {
@@ -129,11 +144,17 @@ async fn request(
     let prepared = tokio::select! {
         biased;
         _ = cancel.cancelled() => anyhow::bail!("Extension request cancelled"),
-        result = preparation => result.context("Could not load extensions")??,
+        result = preparation => result.context("Could not load extensions")?,
     };
     match prepared {
-        Prepared::Local(value) => Ok(value),
-        Prepared::Mcp(directory, server, request) => {
+        Err(error) => {
+            if let Some(previous) = session.as_deref_mut().and_then(Option::take) {
+                previous.close(true).await?;
+            }
+            Err(error)
+        }
+        Ok(Prepared::Local(value)) => Ok(value),
+        Ok(Prepared::Mcp(directory, server, request)) => {
             let _slot = match slots {
                 Some(slots) if server.command.is_some() => Some(tokio::select! {
                     biased;
@@ -142,7 +163,15 @@ async fn request(
                 }),
                 _ => None,
             };
-            mcp::run(&directory, &server, request, cancel, stderr).await
+            mcp::run(
+                &directory,
+                &server,
+                request,
+                cancel,
+                stderr,
+                session.as_deref_mut(),
+            )
+            .await
         }
     }
 }

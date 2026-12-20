@@ -223,6 +223,8 @@ private extension Dictionary where Key == String, Value == Any {
         } else if kind == "assistant" || kind == "commentary" {
             HelixMarkdown(text: text, citations: data.rows("citations"),
                           commentary: kind == "commentary", streaming: data.flag("streaming"))
+        } else if kind == "summary" {
+            HelixReasoningSummary(event: event, onInspect: onInspect)
         } else if kind == "error" {
             Text(verbatim: text).foregroundStyle(.red).textSelection(.enabled)
         } else if kind == "ask" {

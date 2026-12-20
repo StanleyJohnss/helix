@@ -9,8 +9,8 @@ import Carbon.HIToolbox
     private let source = CGEventSource(stateID: .privateState)
     private let eventError = HelixBrowserError("macOS couldn’t create an input event.")
 
-    private func flags(_ request: [String: Any]) throws -> CGEventFlags {
-        guard let raw = request["modifiers"] else { return [] }
+    private static func flags(_ request: [String: Any]) throws -> CGEventFlags {
+        guard let raw = request.screenOption("modifiers") else { return [] }
         guard let names = raw as? [String] else { throw HelixBrowserError("Supply a list of modifiers.") }
         var flags: CGEventFlags = []
         for name in names {
@@ -47,11 +47,16 @@ import Carbon.HIToolbox
         "f7": kVK_F7, "f8": kVK_F8, "f9": kVK_F9, "f10": kVK_F10, "f11": kVK_F11, "f12": kVK_F12
     ]
 
-    func press(_ request: [String: Any]) throws {
-        guard let name = request["key"] as? String, let code = Self.keyCodes[name.lowercased()] else {
+    static func key(_ request: [String: Any]) throws -> (name: String, code: CGKeyCode, flags: CGEventFlags) {
+        guard let name = (request["key"] as? String)?.lowercased(), let code = keyCodes[name] else {
             throw HelixBrowserError("Supply a key name. Use type for text.")
         }
-        try keyboard(code: CGKeyCode(code), flags: flags(request), text: [])
+        return (name, CGKeyCode(code), try flags(request))
+    }
+
+    func press(_ request: [String: Any]) throws {
+        let key = try Self.key(request)
+        try keyboard(code: key.code, flags: key.flags, text: [])
     }
 
     func insert(_ text: String) throws {
@@ -84,13 +89,48 @@ import Carbon.HIToolbox
         return id
     }
 
-    /// Quartz delivers a plain mouse event posted to a PID with window number
-    /// zero. Use an AppKit event to encode the destination window, then post
-    /// the resulting CGEvent to that process only.
-    func click(_ point: CGPoint, in frame: CGRect, request: [String: Any]) throws {
+    /// Plain pointer events posted to a PID arrive with window number zero.
+    /// Bind the event to the intended window before sending it to the process.
+    private func pointer(_ point: CGPoint, in frame: CGRect) throws -> (id: Int, location: CGPoint) {
         guard let screen = NSScreen.screens.first else { throw eventError }
         let id = try windowNumber(in: frame)
-        let flags = try flags(request)
+        // NSEvent flips Y against the primary display for a remote window.
+        return (id, CGPoint(x: point.x - frame.minX, y: screen.frame.maxY - (point.y - frame.minY)))
+    }
+
+    func scroll(_ point: CGPoint, in frame: CGRect, request: [String: Any]) throws {
+        let (id, location) = try pointer(point, in: frame)
+        func delta(_ axis: String) throws -> Int32 {
+            guard let value = request.screenOption(axis) else { return 0 }
+            // The tool's positive directions are down and right. Quartz uses up and left.
+            guard let amount = value as? NSNumber, CFGetTypeID(amount) != CFBooleanGetTypeID(),
+                  let delta = Int32(exactly: -amount.doubleValue.rounded()) else {
+                throw HelixBrowserError("Specify the scroll distance in points.")
+            }
+            return delta
+        }
+        let dy = try delta("dy"), dx = try delta("dx")
+        guard dy != 0 || dx != 0 else { throw HelixBrowserError("Supply a nonzero dy or dx to scroll.") }
+        guard let wheel = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+                                  wheel1: dy, wheel2: dx, wheel3: 0),
+              let event = NSEvent.mouseEvent(with: .mouseMoved, location: location, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: id, context: nil,
+                eventNumber: 0, clickCount: 0, pressure: 0)?.cgEvent?.copy() else { throw eventError }
+        // AppKit has no window-targeted wheel constructor. Keep the window and
+        // position on the template and copy the Quartz wheel's point and line deltas.
+        event.type = .scrollWheel
+        event.flags = try Self.flags(request)
+        for field in [CGEventField.scrollWheelEventIsContinuous, .scrollWheelEventDeltaAxis1,
+                      .scrollWheelEventDeltaAxis2, .scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2,
+                      .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis2] {
+            event.setIntegerValueField(field, value: wheel.getIntegerValueField(field))
+        }
+        event.postToPid(pid)
+    }
+
+    func click(_ point: CGPoint, in frame: CGRect, request: [String: Any]) throws {
+        let (id, location) = try pointer(point, in: frame)
+        let flags = try Self.flags(request)
         let right: Bool
         switch request["button"] as? String ?? "left" {
         case "left": right = false
@@ -99,9 +139,6 @@ import Carbon.HIToolbox
         }
         let count = request["count"] as? Int ?? 1
         guard (1...3).contains(count) else { throw HelixBrowserError("Specify a single, double or triple click.") }
-        // NSEvent flips Y against the primary display when the window lives
-        // in another process. The receiving window needs a top-left offset.
-        let location = CGPoint(x: point.x - frame.minX, y: screen.frame.maxY - (point.y - frame.minY))
         func event(_ type: NSEvent.EventType, n: Int) throws -> CGEvent {
             guard let result = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: id, context: nil,

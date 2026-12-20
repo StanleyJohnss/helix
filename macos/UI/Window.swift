@@ -22,7 +22,9 @@ struct HelixWindow: View {
         GeometryReader { proxy in
             let compact = proxy.size.width < 735
             let docked = !compact && session.sidebar
-            let available = proxy.size.width - (docked ? 234 : 0)
+            // Let the sidebar narrow before a pinned inspector has to overlay the chat.
+            let sidebarWidth = min(257, max(234, proxy.size.width - 840))
+            let available = proxy.size.width - (docked ? sidebarWidth : 0)
             let wide = available >= 840
             let panel = session.shownPanel
             let inChat = !wide && panel?.isActivity == true && !browser.isPresented
@@ -64,10 +66,10 @@ struct HelixWindow: View {
                         .overlay(alignment: .leading) { Color.helixLine.frame(width: 1) }
                 }
             }
-            .padding(.leading, docked ? 234 : 0)
+            .padding(.leading, docked ? sidebarWidth : 0)
             .overlay(alignment: .leading) {
                 if compact && session.sidebar { dim { session.sidebar = false } }
-                if session.sidebar { sidebar.transition(.move(edge: .leading)) }
+                if session.sidebar { sidebar(width: sidebarWidth).transition(.move(edge: .leading)) }
             }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: session.sidebar)
             .onChange(of: compact, initial: true) { _, value in
@@ -127,11 +129,11 @@ struct HelixWindow: View {
             .offset(x: -3)
     }
 
-    private var sidebar: some View {
+    private func sidebar(width: CGFloat) -> some View {
         HelixSidebar(session: session)
             .font(typography.regular(13))
             .foregroundStyle(Color.helixConversation)
-            .frame(width: 234)
+            .frame(width: width)
             .background(Color.helixSidebar)
             .overlay(alignment: .trailing) { Color.helixLine.frame(width: 1) }
     }
@@ -296,7 +298,7 @@ private struct HelixDragRegion: NSViewRepresentable {
                 Button("New Chat") { session.newChat() }
                     .buttonStyle(.borderedProminent)
                     .disabled(!session.connected || session.working.contains("newChat"))
-                if !session.canStart {
+                if !session.canStart && !session.needsModelSelection {
                     Button(session.provider.flag("connected") ? "Review ChatGPT Plan" : "Sign in with ChatGPT…") {
                         session.openSettings("chatgpt")
                     }
@@ -307,13 +309,34 @@ private struct HelixDragRegion: NSViewRepresentable {
             if session.fixture {
                 Label("Isolated test session", systemImage: "testtube.2").foregroundStyle(.secondary)
             } else if !session.provider.flag("connected") {
-                Text("Astra uses your ChatGPT plan. Chat history stays on this Mac.")
+                Text("Helix uses your ChatGPT plan. Chat history stays on this Mac.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 30).padding(.bottom, 52)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// The mascot from helixTemplate@2x, drawn on the same 36-unit grid.
+/// The sidebar is larger than the menu-bar bitmap, including on Retina.
+private struct HelixMascot: Shape {
+    func path(in rect: CGRect) -> Path {
+        var mark = Path()
+        mark.move(to: CGPoint(x: 7.5, y: 8.2))
+        mark.addCurve(to: CGPoint(x: 22, y: 4.5), control1: CGPoint(x: 8.3, y: 0.9), control2: CGPoint(x: 17.8, y: -1.5))
+        mark.addCurve(to: CGPoint(x: 31.8, y: 14.5), control1: CGPoint(x: 28.4, y: 2.4), control2: CGPoint(x: 33.3, y: 8.2))
+        mark.addCurve(to: CGPoint(x: 28, y: 28.6), control1: CGPoint(x: 37.4, y: 18.8), control2: CGPoint(x: 35, y: 27.7))
+        mark.addCurve(to: CGPoint(x: 14, y: 32.1), control1: CGPoint(x: 26.4, y: 35), control2: CGPoint(x: 18.4, y: 37))
+        mark.addCurve(to: CGPoint(x: 3.8, y: 22), control1: CGPoint(x: 7.8, y: 34.1), control2: CGPoint(x: 1.9, y: 28.2))
+        mark.addCurve(to: CGPoint(x: 7.5, y: 8.2), control1: CGPoint(x: -1.2, y: 17.7), control2: CGPoint(x: 1, y: 9.5))
+        mark.closeSubpath()
+        for x: CGFloat in [13.1, 20.6] {
+            mark.addRoundedRect(in: CGRect(x: x, y: 12.6, width: 4.25, height: 6.7), cornerSize: CGSize(width: 2.1, height: 2.1))
+        }
+        return mark.applying(CGAffineTransform(translationX: rect.minX, y: rect.minY)
+            .scaledBy(x: rect.width / 36, y: rect.height / 36))
     }
 }
 
@@ -325,27 +348,35 @@ private struct HelixDragRegion: NSViewRepresentable {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                HStack(spacing: 5) {
-                    if let mark = HelixMark.template {
-                        Image(nsImage: mark).renderingMode(.template)
-                            .frame(width: 18, height: 18)
-                            .accessibilityHidden(true)
-                    }
-                    Text("Helix").font(.system(size: 14, weight: .semibold, design: .rounded))
+            HStack(spacing: 7) {
+                HStack(spacing: 7) {
+                    HelixMascot()
+                        .fill(style: FillStyle(eoFill: true))
+                        .frame(width: 26, height: 26)
+                        .accessibilityHidden(true)
+                    Text("Helix")
+                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                        .tracking(0.15)
+                        .offset(y: 1)
+                        .accessibilityAddTraits(.isHeader)
                 }
-                .fixedSize()
                 .foregroundStyle(Color.helixConversation)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, max(0, session.controlsInset - 10))
+                .frame(height: 32)
                 .allowsHitTesting(false)
+                Spacer(minLength: 0)
+                HelixIconButton("sidebar.left", "Hide Sidebar (⌘B)") { session.sidebar = false }
                 HelixIconButton("magnifyingglass", "Find chats") {
                     searching.toggle()
                     if searching { focused = true } else { filter = "" }
                 }
-                HelixIconButton("sidebar.left", "Hide Sidebar (⌘B)") { session.sidebar = false }
             }
-            .frame(height: 52)
+            .foregroundStyle(Color.helixControl)
+            .imageScale(.small)
+            .padding(.leading, 1.5)
+            .padding(.trailing, -2)
+            // Leave the native window controls and their drag strip clear.
+            .padding(.top, session.controlsInset > 0 ? 40 : 16)
+            .padding(.bottom, 14)
             .background(HelixDragRegion())
             if searching {
                 TextField("Find chats", text: $filter)
@@ -407,8 +438,8 @@ private struct HelixNavRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                Image(systemName: icon).frame(width: 17)
-                Text(title).lineLimit(1)
+                Image(systemName: icon).frame(width: 16)
+                Text(title).font(.system(size: 14)).lineLimit(1)
                 Spacer(minLength: 2)
                 if !hint.isEmpty {
                     Text(hint)
@@ -416,7 +447,7 @@ private struct HelixNavRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .padding(.leading, 9)
+            .padding(.leading, 2.5)
             .padding(.trailing, 10)
             .frame(height: 33)
             .background(selected ? Color.primary.opacity(0.092) : hovering ? .helixTint : Color.clear,

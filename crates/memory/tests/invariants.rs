@@ -123,6 +123,50 @@ fn replay_preserves_actual_roles_and_whole_pairs_across_restart() -> Result<()> 
 }
 
 #[test]
+fn project_conversations_are_searchable_without_replaying_or_editing_other_chats() -> Result<()> {
+    let (dir, db) = setup()?;
+    let first = Memory::new(&db, dir.path(), "project", "first", "lead");
+    let other = Memory::new(&db, dir.path(), "project", "other", "review");
+    let foreign = Memory::new(&db, dir.path(), "elsewhere", "other", "review");
+    let prompt = first.user("goal", "Check item 942.")?;
+    let reply = first.exchange(
+        "reply",
+        &[json!({"role":"assistant","content":"Item 942 costs $8."})],
+        &[],
+    )?;
+    first.command(json!({"op":"edit","note":"Private note.","hide":[reply]}))?;
+    let pattern = json!({"op":"search","query":"(?i)item [0-9]+","regex":true});
+    let hits = other.command(pattern.clone())?;
+    assert_eq!(hits["matches"][0]["id"], reply);
+    assert_eq!(hits["matches"][1]["id"], prompt);
+    assert_eq!(hits["matches"][1]["thread"], "first");
+    assert!(other.input()?.is_empty());
+    assert!(other.command(json!({"op":"edit","hide":[reply]})).is_err());
+    assert_eq!(other.command(json!({"op":"index"}))?["note"], "");
+    assert_eq!(foreign.command(pattern.clone())?["matches"], json!([]));
+    let pending = other.prepare_read(&pattern)?.execute(|| false)?;
+    helix_memory::reassign_thread(&db, "project", "elsewhere", "first")?;
+    init(&db)?;
+    assert!(pending.finish(&other).is_err());
+    assert_eq!(foreign.command(pattern)?["matches"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn regex_is_opt_in_and_invalid_patterns_report_an_error() -> Result<()> {
+    let (dir, db) = setup()?;
+    let chat = Memory::new(&db, dir.path(), "chat:a", "a", "task");
+    chat.user("goal", "Version 2.03")?;
+    let mut search = json!({"op":"search","query":"^Version [0-9]+[.][0-9]+$","regex":null});
+    assert_eq!(chat.command(search.clone())?["matches"], json!([]));
+    search["regex"] = json!(true);
+    assert_eq!(chat.command(search.clone())?["matches"][0]["line"], 1);
+    search["query"] = json!("[");
+    assert!(chat.command(search).is_err());
+    Ok(())
+}
+
+#[test]
 fn only_explicitly_shared_files_are_discoverable_in_the_project() -> Result<()> {
     let (dir, db) = setup()?;
     let src = dir.path().join("worker.log");

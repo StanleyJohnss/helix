@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{
-    DESCENDANT_FILE, Memory,
+    FAMILY_BLOCK, Memory,
     archive::{Excerpt, directory, private_file},
     evidence,
 };
@@ -48,6 +48,30 @@ struct Selection {
 
 fn summary(count: usize) -> Value {
     json!({"count":count,"edit_with":"memory"})
+}
+
+/// A missing provider counter is unknown. Cached input is already counted
+/// in input tokens and must not be subtracted from window occupancy.
+pub fn request_budget(
+    context_window: Option<u64>,
+    input: Option<u64>,
+    cached: Option<u64>,
+    output: Option<u64>,
+    reserve: u64,
+) -> Value {
+    let remaining = context_window
+        .zip(input)
+        .map(|(size, used)| size.saturating_sub(used));
+    let cache_share = input
+        .zip(cached)
+        .filter(|(total, cached)| *total > 0 && cached <= total)
+        .map(|(total, cached)| cached as f64 / total as f64);
+    json!({
+        "input_tokens":input,"cached_tokens":cached,"cache_share":cache_share,
+        "output_tokens":output,"context_window":context_window,
+        "remaining":remaining,"reserve":context_window.map(|_|reserve),
+        "near_limit":remaining.map(|tokens|tokens<=reserve)
+    })
 }
 
 /// Dedicated, disposable work area. Neither the database nor archive is mounted.
@@ -104,14 +128,14 @@ impl Memory<'_> {
             // after ownership changes. Fresh edits still validate every link.
             let mut allowed = self.db.prepare(
                 &format!("SELECT EXISTS(SELECT 1 FROM memory_blocks b
-                 WHERE project=?1 AND (thread=?2 OR {DESCENDANT_FILE} OR (shared=1 AND ?5)) AND id=?4)"),
+                 WHERE project=?1 AND (thread=?2 OR {FAMILY_BLOCK} OR (shared=1 AND ?5)) AND id=?4)"),
             )?;
             for item in std::mem::take(&mut state.evidence) {
                 if allowed.query_row(
                     params![
                         self.project,
                         self.thread,
-                        self.descendants,
+                        self.family,
                         item.id,
                         number > boundary
                     ],
@@ -336,13 +360,29 @@ impl Memory<'_> {
         Ok(json!({"revisions":revisions,"next":next}))
     }
 
+    /// The inspector only needs the note, even for revisions hiding thousands
+    /// of exchanges. Do not load or transmit the selection or its excerpts.
+    pub fn note(&self, revision: i64) -> Result<String> {
+        self.db
+            .query_row(
+                "SELECT json_extract(state,'$.note') FROM memory_revisions
+             WHERE project=? AND thread=? AND revision=?",
+                params![self.project, self.thread, revision],
+                |row| row.get(0),
+            )
+            .optional()?
+            .context("This memory version is no longer available.")
+    }
+
     /// Counts stored payload bytes, not a token estimate or provider quota.
     pub fn stats(&self) -> Result<Value> {
         let rev = self.current()?;
         let mut result = self.db.query_row(
-            &format!("SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(redacted),0)
-             FROM memory_blocks b WHERE project=?1 AND (thread=?2 OR shared=1 OR {DESCENDANT_FILE})"),
-            params![self.project, self.thread, self.descendants],
+            &format!(
+                "SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(redacted),0)
+             FROM memory_blocks b WHERE project=?1 AND (thread=?2 OR shared=1 OR {FAMILY_BLOCK})"
+            ),
+            params![self.project, self.thread, self.family],
             |r| {
                 Ok(json!({
                     "blocks":r.get::<_,u64>(0)?,"archive_bytes":r.get::<_,u64>(1)?,
@@ -377,12 +417,13 @@ impl Memory<'_> {
         reserve: u64,
     ) -> Result<Value> {
         let mut state = self.stats()?;
-        let remaining = context_window.saturating_sub(last_input_tokens);
-        state["last_request"] = json!({
-            "input_tokens":last_input_tokens,"context_window":context_window,
-            "remaining":remaining,"reserve":reserve,
-            "near_limit":remaining<=reserve
-        });
+        state["last_request"] = request_budget(
+            Some(context_window),
+            Some(last_input_tokens),
+            None,
+            None,
+            reserve,
+        );
         Ok(state)
     }
 

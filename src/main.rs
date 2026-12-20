@@ -84,6 +84,7 @@ struct Service {
     profiles: Mutex<Value>,
     login: Mutex<HashMap<String, CancellationToken>>,
     worker: helix_worker::Worker,
+    extensions: Mutex<helix_extensions::Pool>,
     power: power::Power,
     wake: Mutex<Value>,
     broker: broker::Broker,
@@ -91,6 +92,7 @@ struct Service {
     jobs: Mutex<HashMap<String, CancellationToken>>,
     schedule: Notify,
     dispatch: Notify,
+    job_events: Notify,
     models: Semaphore,
     processes: Semaphore,
     cpu: Semaphore,
@@ -144,6 +146,7 @@ impl Service {
             profiles: Mutex::new(profiles),
             login: Mutex::default(),
             worker,
+            extensions: Mutex::default(),
             power,
             wake: Mutex::new(json!({"ok":false,"status":"unavailable"})),
             broker: broker::Broker::default(),
@@ -151,6 +154,7 @@ impl Service {
             jobs: Mutex::default(),
             schedule: Notify::new(),
             dispatch: Notify::new(),
+            job_events: Notify::new(),
             models: Semaphore::new(5),
             processes: Semaphore::new(8),
             cpu: Semaphore::new(3),
@@ -184,6 +188,7 @@ impl Service {
     }
     fn changed(&self) {
         self.cursor.fetch_add(1, Ordering::Release);
+        self.job_events.notify_waiters();
     }
     fn transaction<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let mut db = self.db.lock();
@@ -207,6 +212,7 @@ impl Service {
             token.cancel();
         }
         self.broker.release(run);
+        self.extensions.lock().release(run);
         let jobs = self.jobs.lock();
         for (key, job) in jobs.iter() {
             if key.starts_with(&format!("{run}:")) {
@@ -261,6 +267,8 @@ async fn main() -> Result<()> {
         while !app.active.lock().is_empty() || !app.jobs.lock().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let extensions = std::mem::take(&mut *app.extensions.lock());
+        extensions.shutdown().await;
     })
     .await;
     Ok(())

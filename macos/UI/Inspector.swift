@@ -21,6 +21,7 @@ import SwiftUI
                 }
                 switch inspector {
                 case .usage: Text("Usage and activity").font(.headline)
+                case .memory: Text("Working memory").font(.headline)
                 case .shell(let operation): Text(operation.title).font(.headline)
                 case .activityList, .activity:
                     Text(selected?.kind.singular ?? "Activity").font(.headline)
@@ -40,6 +41,9 @@ import SwiftUI
             switch inspector {
             case .activity, .activityList: activityPanel
             case .shell(let saved): shell(saved).id(saved.id)
+            case .memory(let page):
+                HelixMemoryInspector(session: session, page: page)
+                    .id(session.threadID)
             case .usage:
                 ScrollView {
                     VStack(alignment: .leading, spacing: 15) {
@@ -78,7 +82,11 @@ import SwiftUI
         return VStack(spacing: 0) {
             HStack {
                 Image(systemName: state.symbol).foregroundStyle(state.color)
-                Text(state.text).fontWeight(.medium)
+                if let progress = item.progress {
+                    HelixLiveLabel(progress: progress).fontWeight(.medium)
+                } else {
+                    Text(state.text).fontWeight(.medium).helixShimmer(item.running)
+                }
                 Spacer(minLength: 4)
                 Text(HelixFormat.date(item.record.number("started")))
                     .font(.callout).foregroundStyle(.secondary)
@@ -109,7 +117,7 @@ import SwiftUI
                     HStack {
                         Text(HelixFormat.date(current.event.number("at"))).lineLimit(1)
                         Spacer(minLength: 4)
-                        Text(current.status.capitalized)
+                        Text(current.status.capitalized).helixShimmer(current.status == "running")
                     }
                     .font(.callout.monospacedDigit()).foregroundStyle(Color.helixOutput)
                     HelixStep(session: session, event: current.event, readOnly: !run.string("parent").isEmpty)
@@ -156,6 +164,23 @@ import SwiftUI
                 .font(.callout).foregroundStyle(.secondary)
         }
         Divider()
+        Button {
+            session.inspector = .memory(.current)
+        } label: {
+            HStack(spacing: 8) {
+                Label("Working memory", systemImage: "doc.text")
+                Spacer()
+                let version = session.snapshot.object("context_state").number("revision")
+                if !runs.isEmpty, version > 0 {
+                    Text("Version \(version)").foregroundStyle(.secondary)
+                }
+                Image(systemName: "chevron.right").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Open memory.md and its version history")
+        Divider()
         LabeledContent("Local history", value: ByteCountFormatter.string(
             fromByteCount: session.snapshot.number("bytes"), countStyle: .file
         ))
@@ -168,14 +193,20 @@ import SwiftUI
                     Text(run.string("parent").isEmpty ? "Task" : "Agent · " + run.recordID.prefix(8))
                         .fontWeight(.medium)
                     Spacer()
-                    Text(run.string("status").capitalized).foregroundStyle(.secondary)
+                    if ["ready", "running"].contains(run.string("status")) {
+                        let work = run.string("parent").isEmpty ? HelixWorkingStatus.background(in: session) : ""
+                        let progress = HelixRunProgress.live(run, history: session.snapshot.rows("events"), background: work)
+                        Text(progress.label).foregroundStyle(.secondary).helixShimmer()
+                    } else {
+                        Text(run.string("status").capitalized).foregroundStyle(.secondary)
+                    }
                 }
                 Text(HelixFormat.date(run.number("started"))).font(.callout)
                 Text(run.string("mode") == "persistent" ? "Persistent" : "Local continuation")
                 if let account = run["gmail"] as? String { Text(account).textSelection(.enabled) }
                 let counters = run.object("usage")
                 if let last = counters["last_input"] as? NSNumber {
-                    Text("Last request · \(last.int64Value.formatted()) input tokens").font(.callout)
+                    Text("Last model request · \(last.int64Value.formatted()) input tokens").font(.callout)
                 }
                 Text("\(counters.number("input")) in · \(counters.number("cached")) cached · \(counters.number("output")) out")
                     .font(.caption)
@@ -363,18 +394,30 @@ import SwiftUI
     var readOnly = false
     let toggle: () -> Void
 
+    private var effectiveStatus: String {
+        let reported = event.object("data").string("status")
+        guard reported == "running" else { return reported }
+        guard let owner = session.runs.last(where: { $0.recordID == event.string("run") }) else { return "unknown" }
+        switch owner.string("status") {
+        case "cancelled", "failed": return owner.string("status")
+        case "completed": return "unknown"
+        default: return reported
+        }
+    }
+
     var body: some View {
         let data = event.object("data")
-        let status = data.string("status")
+        let status = effectiveStatus
+        let running = status == "running"
         VStack(alignment: .leading, spacing: 9) {
-            HelixLogButton(icon: HelixFormat.icon(event), title: title, open: expanded,
-                           failed: status == "failed", toggle: toggle)
+            HelixLogButton(icon: HelixFormat.icon(event), title: readOnly && running ? data.string("title", title) : title,
+                           open: expanded, failed: status == "failed", active: running, toggle: toggle)
             if expanded {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Text(HelixFormat.date(event.number("at")))
                         Spacer(minLength: 0)
-                        if !status.isEmpty { Text(status.capitalized) }
+                        if !status.isEmpty { Text(status.capitalized).helixShimmer(running) }
                     }
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(Color.helixOutput)

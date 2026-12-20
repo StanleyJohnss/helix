@@ -3,6 +3,26 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension HelixUsageControl {
+    init(session: HelixSession) {
+        let context = session.current && !session.composingNewChat ? session.snapshot.object("context_state") : [:]
+        var compact: Compaction?
+        if let thread = session.threadID, let run = context["run"] as? String,
+           let base = context["revision"] as? NSNumber, session.connected, !session.assigningProject {
+            compact = {
+                let result = try await session.transport.send("context.compact", [
+                    "thread": thread, "run": run, "base": base
+                ])
+                session.reload()
+                return (result as? HelixObject)?.flag("prefix_changed") == true
+            }
+        }
+        self.init(provider: session.otherAccount ? [:] : session.provider,
+                  context: context, compact: compact,
+                  showMemory: compact == nil ? nil : { session.inspector = .memory(.current) })
+    }
+}
+
 @MainActor
 struct HelixComposer: View {
     @Environment(\.helixType) private var type
@@ -17,17 +37,21 @@ struct HelixComposer: View {
     @State private var writingMessage = false
 
     private var active: HelixObject? { session.active }
+    private var modelName: String {
+        let model = session.selectedModel
+        return model.string("display_name", model.string("slug", "Choose model"))
+    }
     private var selectedEffort: String {
+        let fallback = session.selectedModel.string("default_effort")
         if let active {
             if active.string("mode") == "persistent" { return "persistent" }
-            return active.string("effort", session.provider.string("default_effort"))
+            return active.string("effort", fallback)
         }
-        return draft.effort.isEmpty ? session.provider.string("default_effort") : draft.effort
+        return draft.effort.isEmpty ? fallback : draft.effort
     }
     private var hasMessage: Bool {
         !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.files.isEmpty
     }
-    private var stopButton: Bool { active != nil && !hasMessage && draft.pendingPaste == 0 }
     private var canSend: Bool {
         !draft.sending && draft.pendingPaste == 0 && !session.assigningProject && session.connected
             && hasMessage && (active != nil || session.canStart)
@@ -46,11 +70,12 @@ struct HelixComposer: View {
     }
 
     private var accountStatus: String {
+        if session.needsModelSelection { return "Choose an available model…" }
         if session.fixture { return "" }
         if !session.provider.flag("connected") { return "Sign in with ChatGPT…" }
         if session.provider.flag("usage_limited") { return "Plan limit reached" }
         if !session.provider.flag("plan_enabled") { return "Review ChatGPT plan" }
-        if !session.hasModel { return "Astra unavailable" }
+        if !session.hasModel { return "Check available models…" }
         return ""
     }
 
@@ -72,7 +97,7 @@ struct HelixComposer: View {
         let answering = question.map { !readingDetail && !collapsed($0.recordID).wrappedValue } ?? false
         let tight = availableHeight < 460
         let extra = (session.otherAccount ? 30.0 : 0) + (session.followups.isEmpty ? 0 : queueHeight + 8)
-        let answerHeight = min(320, max(58, availableHeight - extra - 250))
+        let answerHeight = min(248, max(58, availableHeight - extra - 288))
         let editor = min(editorHeight, max(type.size + 8, availableHeight - extra - (question == nil ? 270 : 360)))
         VStack(spacing: 8) {
             if !session.followups.isEmpty { queuedMessages }
@@ -84,9 +109,13 @@ struct HelixComposer: View {
                     Button("Review Accounts") { session.openSettings("chatgpt") }.buttonStyle(.link)
                 }
             }
-            if let active, active.string("mode") == "persistent" || ["waiting", "paused"].contains(active.string("status")) {
+            if let active, HelixWorkingStatus.isPresented(for: active) {
                 HelixWorkingStatus(session: session, run: active, compact: tight)
                     .id(active.recordID)
+            } else if active == nil && draft.sending {
+                HelixLiveLabel(progress: .init(label: "Thinking")).font(type.regular(13))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
             }
             if let question {
                 let child = session.runs.first { $0.recordID == question.string("run") }?.string("parent") ?? ""
@@ -101,12 +130,15 @@ struct HelixComposer: View {
                     .padding(.bottom, -8)
                     .zIndex(1)
             }
-            if !answering { messageField(height: editor, tight: tight) }
+            messageField(height: editor, tight: tight, answering: answering)
             if !accountStatus.isEmpty && !session.otherAccount && !session.provider.flag("usage_limited") {
-                Button(accountStatus) { session.openSettings("chatgpt") }
-                    .buttonStyle(.link).font(.callout)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 5)
+                Button(accountStatus) {
+                    if session.needsModelSelection { showModel = true }
+                    else { session.openSettings("chatgpt") }
+                }
+                .buttonStyle(.link).font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 5)
             }
         }
         .frame(maxWidth: 736)
@@ -126,30 +158,34 @@ struct HelixComposer: View {
         }
     }
 
-    private func messageField(height: CGFloat, tight: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if !draft.files.isEmpty || draft.pendingPaste > 0 { fileBar }
-            ZStack(alignment: .topLeading) {
-                if draft.text.isEmpty {
-                    Text(placeholder)
-                        .font(type.body)
-                        .foregroundStyle(Color.helixPlaceholder)
-                        .allowsHitTesting(false)
+    private func messageField(height: CGFloat, tight: Bool, answering: Bool) -> some View {
+        let border = RoundedRectangle(cornerRadius: 21, style: answering ? .circular : .continuous)
+        return VStack(alignment: .leading, spacing: 6) {
+            if !answering {
+                if !draft.files.isEmpty || draft.pendingPaste > 0 { fileBar }
+                ZStack(alignment: .topLeading) {
+                    if draft.text.isEmpty {
+                        Text(placeholder)
+                            .font(type.body)
+                            .foregroundStyle(Color.helixPlaceholder)
+                            .allowsHitTesting(false)
+                    }
+                    HelixMessageEditor(draft: draft, height: $editorHeight, writing: $writingMessage,
+                                       attach: attach, paste: { session.attachPaste($0, to: draft) }) { submit() }
+                        .frame(height: height)
                 }
-                HelixMessageEditor(draft: draft, height: $editorHeight, writing: $writingMessage,
-                                   attach: attach, paste: { session.attachPaste($0, to: draft) }) { submit() }
-                    .frame(height: height)
+                .padding(.horizontal, 4)
             }
-            .padding(.horizontal, 4)
-            controls
+            controls(answering: answering)
         }
         .disabled(draft.sending)
-        .padding(.horizontal, 8).padding(.top, tight ? 10 : 16).padding(.bottom, 8)
-        .background(Color.helixComposer, in: RoundedRectangle(cornerRadius: 21, style: .continuous))
+        .padding(.horizontal, 8).padding(.top, answering ? 7 : tight ? 10 : 16).padding(.bottom, 8)
+        .background(Color.helixComposer, in: border)
         .shadow(color: .black.opacity(0.05), radius: 7, y: 2)
         .overlay {
-            RoundedRectangle(cornerRadius: 21, style: .continuous)
-                .strokeBorder(hoveringFiles ? Color.accentColor : Color.helixComposerLine, lineWidth: hoveringFiles ? 2 : 0.75)
+            border.strokeBorder(hoveringFiles ? Color.accentColor : Color.helixComposerLine,
+                                lineWidth: hoveringFiles ? 2 : 0.75)
+                .allowsHitTesting(false)
         }
         .dropDestination(for: URL.self) { urls, _ in
             guard !draft.sending, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
@@ -164,8 +200,12 @@ struct HelixComposer: View {
         draft.attach(urls)
     }
 
-    private var controls: some View {
-        HStack(spacing: 0) {
+    private func controls(answering: Bool) -> some View {
+        // An answer has its own Send button. Never offer to send an unseen
+        // draft, even if the user expanded Ask while writing a follow-up.
+        let stopButton = answering || (active != nil && !hasMessage && draft.pendingPaste == 0)
+        let canChange = active == nil && !session.otherAccount
+        return HStack(spacing: 0) {
             HelixIconButton("plus", "Attach files or folders", size: 28) {
                 let panel = NSOpenPanel()
                 panel.canChooseDirectories = true
@@ -177,24 +217,23 @@ struct HelixComposer: View {
 
             Spacer(minLength: 4)
 
-            if !session.otherAccount {
-                HelixUsageControl(provider: session.provider)
-                    .padding(.trailing, 12)
-            }
+            HelixUsageControl(session: session)
+                .padding(.trailing, 9)
 
             Button { showModel = true } label: {
-                HelixEffortLabel(effort: selectedEffort, presented: showModel)
+                HelixEffortLabel(model: modelName, effort: selectedEffort, presented: showModel)
             }
             .buttonStyle(.plain)
-            .fixedSize()
-            .help(active == nil ? "Choose reasoning effort" : "Reasoning effort is fixed for the current task.")
-            .accessibilityLabel("Reasoning effort")
-            .accessibilityValue(HelixEffortPicker.label(selectedEffort))
+            .help(canChange ? "Choose a model and reasoning effort" : "Model and effort are fixed for this task.")
+            .accessibilityLabel("Model and reasoning effort")
+            .accessibilityValue(modelName + ", " + HelixEffortPicker.label(selectedEffort))
             .popover(isPresented: $showModel, arrowEdge: .top) {
-                HelixEffortPicker(provider: session.provider, selection: Binding(
-                    get: { active == nil ? draft.effort : selectedEffort },
-                    set: { if active == nil { draft.effort = $0 } }
-                ), canChange: active == nil)
+                HelixEffortPicker(
+                    model: session.selectedModel, models: session.provider.rows("models"),
+                    selection: Binding(get: { active == nil ? draft.effort : selectedEffort },
+                                       set: { if active == nil { draft.effort = $0 } }),
+                    canChange: canChange, chooseModel: session.selectModel
+                )
             }
 
             Spacer().frame(width: 15)
@@ -217,6 +256,7 @@ struct HelixComposer: View {
                 .disabled(session.working.contains("control-" + run.recordID) || !session.connected)
                 .help("Stop task")
                 .accessibilityLabel("Stop task")
+                .questionControl("stop")
                 .padding(.trailing, stopButton ? 0 : 7)
             }
             if !stopButton {
@@ -423,7 +463,7 @@ private struct HelixMessageEditor: NSViewRepresentable {
         text.textColor = NSColor(Color.helixConversation)
         text.insertionPointColor = NSColor(Color.helixConversation)
         text.string = draft.text
-        text.setAccessibilityLabel("Message Astra")
+        text.setAccessibilityLabel("Message Helix")
         text.delegate = context.coordinator
         return scroll
     }

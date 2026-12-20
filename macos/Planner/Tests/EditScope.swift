@@ -9,7 +9,8 @@ struct EditScope {
             "id": "briefing", "revision": 3, "title": "Briefing", "prompt": "Review mail.",
             "project": "work", "account": "original", "gmail": "a@example.invalid",
             "date": "2027-03-28", "time": "02:30", "zone": "Europe/Berlin", "repeat": "daily",
-            "wake": false, "mode": "local", "status": "active"
+            "wake": false, "mode": "local", "status": "active",
+            "model": "fixture-mini", "effort": "minimal"
         ]
         let task = try plannerDecode(PlannerSchedule.self, fields)
         var snapshot: [String: Any] = [
@@ -30,6 +31,7 @@ struct EditScope {
         guard draft.ready(in: context),
               values["id"] as? String == task.id, values["revision"] as? Int64 == task.revision,
               values["project"] as? String == task.project, values["account"] as? String == task.account,
+              values["model"] as? String == task.model, values["effort"] as? String == task.effort,
               values["gmail"] as? String == task.gmail, values["date"] as? String == task.date,
               values["time"] as? String == task.time, values["zone"] as? String == task.zone else {
             print("The update lost its original scope or wall time.")
@@ -56,6 +58,7 @@ struct EditScope {
             exit(1)
         }
         fields["mode"] = "persistent"
+        fields.removeValue(forKey: "effort")
         let saved = PlannerDraft(context: untested, source: try plannerDecode(PlannerSchedule.self, fields))
         guard saved.mode == "persistent", saved.ready(in: untested) else {
             print("An existing Persistent task lost its mode or could no longer be edited.")

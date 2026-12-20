@@ -464,13 +464,17 @@ fn runtime_uses_the_same_timezone_rules_as_macos() -> Result<()> {
 }
 
 #[test]
-fn an_invalid_scope_must_never_expand_to_every_project() -> Result<()> {
+fn only_missing_or_null_list_filters_can_expand_the_scope() -> Result<()> {
     let db = database()?;
     let now = at("2026-12-21T08:00:00Z");
     command(&db, "create", daily(), now)?;
-    assert!(command(&db, "list", json!({"project":null}), now).is_err());
     assert_eq!(
-        command(&db, "list", json!({"account":"two"}), now)?,
+        command(&db, "list", json!({"project":null,"account":null}), now)?,
+        command(&db, "list", json!({}), now)?
+    );
+    assert!(command(&db, "list", json!({"project":false}), now).is_err());
+    assert_eq!(
+        command(&db, "list", json!({"project":null,"account":"two"}), now)?,
         json!([])
     );
     Ok(())

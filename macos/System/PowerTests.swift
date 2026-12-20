@@ -32,14 +32,17 @@ private enum PowerTests {
     static let time = Date(timeIntervalSince1970: 500)
 
     static func main() async throws {
+        precondition(geteuid() != 0, "Run the fixtures as a normal login user")
         requireDeveloperID()
         verifyOwnership()
         verifyFailedTransition()
         verifyRemoval()
         verifyUntrustedClient()
+        verifyUntrustedClient(localOwner: geteuid() + 1)
         try verifyAnonymousXPC()
+        try verifyLocalInstall(URL(fileURLWithPath: CommandLine.arguments[1]))
         try await verifyTestSettings()
-        print("Wake queue, cancellation, ownership, XPC and fixture settings passed.")
+        print("Wake queue, cancellation, local installation, ownership, XPC and fixture settings passed.")
     }
 
     private static func requireDeveloperID() {
@@ -99,13 +102,12 @@ private enum PowerTests {
         precondition(fixture.stored.isEmpty)
     }
 
-    private static func verifyUntrustedClient() {
+    private static func verifyUntrustedClient(localOwner: uid_t? = nil) {
         let fixture = Fixture()
         let listener = NSXPCListener.anonymous()
-        let delegate = WakeServer(queue: WakeQueue(system: fixture, team: team))
-        listener.setConnectionCodeSigningRequirement(
-            HelixIdentity.requirement(team: team, roles: [HelixIdentity.client, HelixIdentity.app])
-        )
+        let delegate = WakeServer(queue: WakeQueue(system: fixture, team: team), owner: localOwner)
+        let endpoint = localOwner.map { WakeEndpoint.local(LocalWake(owner: $0)) } ?? .developerID(team)
+        listener.setConnectionCodeSigningRequirement(endpoint.requirement(roles: [HelixIdentity.client]))
         listener.delegate = delegate
         listener.activate()
         defer { listener.invalidate() }
@@ -126,7 +128,9 @@ private enum PowerTests {
     private static func verifyAnonymousXPC() throws {
         let fixture = Fixture()
         let listener = NSXPCListener.anonymous()
-        let delegate = WakeServer(queue: WakeQueue(system: fixture, team: team))
+        let delegate = WakeServer(queue: WakeQueue(system: fixture, team: team), owner: geteuid())
+        let endpoint = WakeEndpoint.local(LocalWake(owner: geteuid()))
+        listener.setConnectionCodeSigningRequirement(endpoint.requirement(roles: [HelixIdentity.client]))
         listener.delegate = delegate
         listener.activate()
         defer { listener.invalidate() }
@@ -148,6 +152,71 @@ private enum PowerTests {
             let cancelled = try JSONDecoder().decode(WakeReply.self, from: response)
             precondition(cancelled.ok && fixture.stored.isEmpty)
         }
+    }
+
+    @MainActor private static func verifyLocalInstall(_ app: URL) throws {
+        let image = app.appending(path: "Contents/MacOS/helix-waked")
+        let library = app.deletingLastPathComponent().appending(path: "Library")
+        let job = LocalWake(owner: geteuid(), library: library)
+        try FileManager.default.createDirectory(at: job.plist.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        // Exercise the full-sized, signed image through Standard Additions.
+        // No administrator request, no daemon execution, no system directory.
+        guard let command = WakeAuthorization.command(app: app, enabled: true, installation: job),
+              let finalLine = command.lastIndex(of: "\n") else { fatalError("Invalid local app signature") }
+        let stage = command[..<finalLine].replacingOccurrences(of: "/private/var/root/", with: #""${TMPDIR:-/private/tmp}"/"#)
+        let script = NSAppleScript(source: """
+            on authorize(setupCommand)
+                return do shell script setupCommand
+            end authorize
+            """)!
+        var error: NSDictionary?
+        let result = script.executeAppleEvent(WakeAuthorization.event(stage + "\necho verified"), error: &error)
+        precondition(result.stringValue == "verified", "Wake helper staging failed (\(error?[NSAppleScript.errorNumber] ?? 0))")
+
+        let fixture = Fixture()
+        let queue = WakeQueue(system: fixture, team: LocalWake.namespace)
+        var loaded = false
+        var deny = true
+        let registration = WakeInstall(job: job, queue: queue) { action in
+            let args = job.arguments(for: action)
+            if args == ["print", "system/" + job.label] { return loaded ? 0 : 113 }
+            if args == ["bootstrap", "system", job.plist.path] {
+                if deny { return 5 }
+                loaded = true
+            } else {
+                precondition(args == ["bootout", "system/" + job.label])
+                loaded = false
+            }
+            return 0
+        }
+        do {
+            try registration.install(image: image)
+            fatalError("Registration succeeded despite launchd rejection")
+        } catch is PowerError {}
+        precondition(!FileManager.default.fileExists(atPath: job.daemon.path))
+        precondition(!FileManager.default.fileExists(atPath: job.plist.path))
+        deny = false
+        try registration.install(image: image)
+        let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: job.plist), format: nil)
+        let args = (plist as? NSDictionary)?["ProgramArguments"] as? [String]
+        precondition(loaded && args == [job.daemon.path, "serve", String(job.owner)])
+        precondition(queue.perform(.reconcile(request, 4_102_444_800), uid: job.owner).ok)
+        fixture.rejectCancellation = true
+        do {
+            try registration.remove()
+            fatalError("Removed the helper after cancellation failed")
+        } catch is PowerError {}
+        precondition(loaded && fixture.stored.count == 1)
+        fixture.rejectCancellation = false
+        try registration.remove()
+        precondition(!loaded && fixture.stored.isEmpty && !FileManager.default.fileExists(atPath: job.plist.path))
+        try FileManager.default.createSymbolicLink(at: job.daemon, withDestinationURL: image)
+        do {
+            try registration.install(image: image)
+            fatalError("Ignored a conflicting helper path")
+        } catch is PowerError {}
+        precondition(!loaded && FileManager.default.isExecutableFile(atPath: image.path))
     }
 
     @MainActor private static func verifyTestSettings() async throws {

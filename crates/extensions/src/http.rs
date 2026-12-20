@@ -1,4 +1,4 @@
-//! Request-scoped MCP Streamable HTTP. The session ID is used only by legacy
+//! Run-scoped MCP Streamable HTTP. The session ID is used only by legacy
 //! servers and never appears in catalog metadata or the agent's result.
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -171,8 +171,13 @@ impl Http {
         }
     }
 
-    pub async fn close(&mut self, version: Option<&str>) {
+    // A legacy session lives across calls, individual SSE responses do not.
+    pub fn end_response(&mut self) {
         self.incoming = None;
+    }
+
+    pub async fn close(&mut self, version: Option<&str>) {
+        self.end_response();
         if let (Some(id), Some(version)) = (self.session.take(), version) {
             let _ = self
                 .client

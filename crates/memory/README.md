@@ -1,6 +1,8 @@
 # Helix memory
 
-The service calls `init` in its schema transaction, then `collect` after commit and after deletions. Each `Memory` identifies a project, conversation and run. Subagents work in the same directory as the parent and have their own context. Project chats can search shared command transcripts. A parent can also read files produced by its descendants, including scheduled output, screenshots and MCP stderr. A child's messages, notes and provider exchanges remain in its own context.
+The service calls `init` in its schema transaction, then `collect` after commit and after deletions. Each `Memory` identifies a project, conversation and run. Chats in the same project can search each other’s archived messages, events, tool exchanges, shared command transcripts and research. The search scope is the project, including chats in it started with another account. A standalone chat has its own scope.
+
+Search returns the text as recorded, including quoted tool output and any text attachment previews in messages. Files marked private, such as original uploads, retain their own visibility. Each chat and subagent keeps its own notes, revisions and model input. Another conversation’s text enters the current request only when the agent retrieves or quotes it. The `research` tool also saves the query, result and citations under a separate `source_id`, including when delegated.
 
 ## Provider input
 
@@ -13,14 +15,20 @@ On first open, Helix indexes earlier messages and job events in SQLite. It recor
 | Operation | Input and effect |
 | --- | --- |
 | `index` | List accessible blocks, sizes, observation times, run IDs, selection, note and revision. Pass `next` as `before` to continue. |
-| `search` | Supply a literal single-line `query`. Helix looks for executable `rg` in the app bundle, then on the service's `PATH`, then in `/opt/homebrew/bin` and `/usr/local/bin`. Searches explicit, authorized text files. Returns at most eight matches per file with line numbers and a continuation cursor for older blocks. |
+| `search` | Supply a single-line `query`. Matches literal text by default. Add `"regex":true` to use ripgrep regular expressions. Returns up to eight matches per file with source, thread, run and line numbers. Pass `next` as `before` for older blocks. |
 | `read` | Supply `id` and optional inclusive, one-based `start` and `end`. Defaults to 40 lines. A page stops at EOF or 500 lines and must fit in 64 KiB. The response includes the actual last line and a `next` cursor when more lines exist. |
 | `bytes` | Supply `id`, byte `offset` and optional `limit` up to 32 KiB for a base64 range, including binary attachments. |
 | `image` | Supply an image or screenshot `id` to show the archived image to Astra. The service returns its source ID, MIME type and image bytes. |
 | `edit` | Supply an optional `base` revision, `hide` and `show` eligible IDs, replacement `note` and ordered `evidence` objects with `id`, `start` and `end`. Select excerpts across permitted sources. |
 | `history`, `undo`, `restore` | Inspect the revision log or a chosen `revision`. Undo or restore saves a new revision. |
 | `compact` | On request, omit eligible payloads except `keep` IDs. Retain user instructions, event metadata, notes, selected source references and originals. This local fallback does not call a summarizer. |
-| `stats` | Count accessible archive bytes, active history bytes and hidden payloads. These byte counts do not estimate token usage. |
+| `stats` | Count archive bytes, active history bytes and hidden payloads. The service adds `last_request`, `run_usage`, `elapsed_seconds`, `active_jobs` and `active_agents`. |
+
+For example, `{"op":"search","query":"(?i)latency [0-9]+ ms","regex":true}` looks across the accessible archive. Inspect a match with `{"op":"read","id":"…","start":12,"end":18}`.
+
+`last_request` measures the last reported model input in this run. It includes `input_tokens`, `cached_tokens`, `cache_share` (a fraction of input), `output_tokens`, the window size and its source. Missing readings are null. `run_usage` counts all reported tokens for this run, including separate research and title calls. `missing` flags incomplete totals. The window warning leaves up to 65,536 tokens or one eighth of the window, whichever is smaller. It does not initiate compaction. The local archive size is independent of token counts and plan limits.
+
+Open **View → Working Memory** to read `memory.md` or switch to its Markdown source. **Version history** opens earlier versions without changing the model’s context.
 
 The `read`, `bytes` and `image` operations also accept `source_id` in place of `id`. Optional tool fields accept `null` as an omitted value. To clear an existing note, supply an empty string. To clear the evidence selection, supply an empty array.
 
@@ -28,13 +36,15 @@ A requested edit validates the entire selection before publication. The service 
 
 ## Reading during a run
 
-The service passes the current descendant run IDs through `Memory::with_descendants`. Resolve them from the stored task tree for each read and again before delivery. The model supplies only source IDs. The extra scope covers file records in the same project or standalone conversation whose run and thread key both match a descendant. Private files of siblings and unrelated chats stay outside that scope.
+The service passes descendant and ancestor run IDs through `Memory::with_family`. It resolves them from the stored task tree for each read and again before delivery. A parent can read files produced by its descendants, including scheduled output, screenshots and MCP stderr. Children can search and read sources from ancestor runs in the same conversation. They cannot edit another agent’s memory or read a sibling’s private sources. Search uses the archived text representation. Encrypted reasoning stays in provider replay.
 
 Resolve the current owner and call `prepare_read`, `prepare_source` or `prepare_command` while holding the database lock. These methods fetch metadata only. Release the lock, run `ReadPlan::execute` on a blocking worker with the caller's cancellation check, then reacquire the lock and check the run again. `ReadResult::finish` verifies that each scanned source remains accessible. A full command is read and verified in one pass.
 
-Search considers up to 480 text sources or 128 MiB at a time. A larger single file gets its own page. Each batch of up to 48 files uses a separate `rg` process with a 30-second timeout. Cancellation or timeout stops the process group and reaps the child. File verification and search run without the database lock.
+Helix looks for `rg` in the app bundle, then on the service’s `PATH`, then in `/opt/homebrew/bin` and `/usr/local/bin`. Search considers up to 480 text sources or 128 MiB at a time. A larger single file gets its own page. Each batch of up to 48 files uses a separate `rg` process with a 30-second timeout. Cancellation or timeout stops the process group and reaps the child. File verification and search run without the database lock.
 
 ## Storage and recovery
+
+The [version 6 service migration](../../src/migration_006_archive.sql) retains existing source IDs and file sharing. It indexes earlier lead chat records for cross-chat search when the run’s workspace matches the current project and there is no recorded move boundary. The upgrade rewrites the archive metadata table inside the startup transaction. Large histories can take longer to open and temporarily need extra disk space.
 
 The private app data directory holds file-backed evidence, SQLite replay data and revisions, and per-command working copies. Snapshot uploads with `archive_bytes`. For a running service, call `reserve_file` under the writer lock, move the slot to a blocking thread for `copy` or `binary`, then attach it with `finish` inside the result transaction. `preview` reads the staged head and tail. A locked recovery ticket protects the copy during collection. Keep the original spool until commit. The synchronous `archive_file` path remains available for startup recovery. Linked input files are copied from their regular file targets. Use `image` to reopen a PNG, JPEG, GIF or WebP snapshot up to 12 MiB. A SHA-256 check detects damage to stored files.
 
@@ -44,7 +54,7 @@ A database-specific staging ticket covers writes inside a larger service transac
 
 ## Moving a conversation
 
-The service calls `reassign_thread` for the completed chat and each child in one transaction. Standalone conversations use `chat:<thread_uuid>` as the group's scope. A move preserves the chat's messages, notes, attachments, saved views and original source IDs. Previously shared outputs lose project-wide visibility. Moving back leaves those files private to the owner and its ancestors. An existing chat at the destination with the same thread key blocks the move.
+The service calls `reassign_thread` for the completed chat and each child in one transaction. Standalone conversations use `chat:<thread_uuid>` as the group's scope. A move preserves the chat's messages, notes, attachments, saved views and original source IDs. Previously shared sources lose project-wide visibility even if the chat moves back. Subsequent messages in a linked chat enter the new project’s archive. An existing chat at the destination with the same thread key blocks the move.
 
 A revision boundary records which selections predate the move. The original revisions keep the IDs of external sources for provenance. The memory index and revision details list retired links under `unavailable`. Restoring an earlier revision recovers its notes, hidden payloads and local excerpts. It cannot restore the old project's access or reactivate external selections, even after a return to that project. Use a new edit to select a source that the current workspace permits. Other chats that referenced a moved file can still revise their own notes. Existing quotations in actual messages or notes stay with the chat that recorded them.
 

@@ -19,11 +19,17 @@ struct ArtifactView: View {
         Group {
             if let doc = model.document {
                 panel(doc, large: false)
+                    .onChange(of: expanded) { _, showing in model.browser?.showExpanded(showing) }
                     .sheet(isPresented: $expanded) {
-                        panel(doc, large: true)
+                        let panel = panel(doc, large: true)
                             .frame(minWidth: 460, idealWidth: 880, maxWidth: .infinity,
                                    minHeight: 360, idealHeight: 650, maxHeight: .infinity)
                             .background(Color(nsColor: .windowBackgroundColor))
+                        if #available(macOS 15, *), doc.kind == .html {
+                            panel.presentationSizing(.fitted)
+                        } else {
+                            panel
+                        }
                     }
             } else {
                 fallback
@@ -41,9 +47,13 @@ struct ArtifactView: View {
                 Text(verbatim: doc.title).font(.headline).lineLimit(3).help(doc.title).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Menu {
-                    Button("Add selection to chat", systemImage: "text.bubble") {
+                    let selection = doc.selection(model.state)
+                    Button(selection.isEmpty ? "Add title to chat" : "Add selection to chat", systemImage: "text.bubble") {
                         expanded = false
-                        onFollowUp(doc.title + " · " + doc.selection(model.state))
+                        onFollowUp(selection.isEmpty ? doc.title : doc.title + " · " + selection)
+                    }
+                    if doc.kind == .html {
+                        Button("Reload preview", systemImage: "arrow.clockwise") { model.reloadPage() }
                     }
                     Button("Reset", systemImage: "arrow.counterclockwise") { model.reset() }
                     Divider()
@@ -65,10 +75,10 @@ struct ArtifactView: View {
                     .buttonStyle(.plain).accessibilityLabel("Expand").help("Expand")
                 }
             }
-            if large {
+            if large && doc.kind != .html {
                 ScrollView { content(doc, large: true) }
             } else {
-                content(doc, large: false)
+                content(doc, large: large)
             }
         }
         .padding(large ? 24 : 15)
@@ -78,9 +88,9 @@ struct ArtifactView: View {
     private func content(_ doc: Artifact, large: Bool) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(verbatim: doc.description)
-                .font(.callout).foregroundStyle(.secondary).lineLimit(large ? nil : 3)
+                .font(.callout).foregroundStyle(.secondary).lineLimit(large && doc.kind != .html ? nil : 3)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                .accessibilityLabel(doc.description)
+                .accessibilityLabel(doc.description).help(doc.description)
             if let warning = model.warning {
                 Label(warning, systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(.secondary)
@@ -107,6 +117,7 @@ struct ArtifactView: View {
 private extension Artifact.Kind {
     var icon: String {
         switch self {
+        case .html: "chevron.left.forwardslash.chevron.right"
         case .chart: "chart.xyaxis.line"
         case .diagram: "point.3.connected.trianglepath.dotted"
         case .simulation: "slider.horizontal.3"
@@ -119,6 +130,7 @@ private extension Artifact.Kind {
 private final class ArtifactController: ObservableObject {
     @Published private(set) var document: Artifact?
     @Published private(set) var state = Artifact.State()
+    @Published private(set) var browser: ArtifactBrowser?
     @Published private(set) var playing = false
     @Published private(set) var warning: String?
     private var playback: Task<Void, Never>?
@@ -142,6 +154,17 @@ private final class ArtifactController: ObservableObject {
             warning = "The saved selection is incompatible. Showing the initial view."
         }
         stored = state
+        reloadPage()
+    }
+
+    func reloadPage() {
+        guard let doc = document, let next = ArtifactBrowser(document: doc, state: state) else { return }
+        next.showExpanded(browser?.showingExpanded == true)
+        browser?.onState = nil
+        next.onState = { [weak self] state in
+            self?.update(delayed: true) { $0 = state }
+        }
+        browser = next
     }
 
     func update(delayed: Bool = false, _ edit: (inout Artifact.State) -> Void) {
@@ -205,14 +228,17 @@ private final class ArtifactController: ObservableObject {
         let repair = warning != nil && state == doc.initial
         warning = nil
         update { $0 = doc.initial }
+        reloadPage()
         if repair { save(doc.dictionary(state)) }
     }
 
     func export(_ format: ArtifactFormat) {
         guard let doc = document else { return }
         pause()
-        do { try doc.save(format, state) }
-        catch { warning = "Helix couldn’t save the file. Check the destination and available space." }
+        Task {
+            do { try await doc.save(format, state, web: browser?.web) }
+            catch { warning = "Helix couldn’t export the preview. Check the destination and available space." }
+        }
     }
 }
 
@@ -224,6 +250,10 @@ private struct ArtifactBody: View {
 
     var body: some View {
         switch doc.content {
+        case .html:
+            if let browser = model.browser {
+                ArtifactWebPreview(browser: browser, large: large, retry: model.reloadPage)
+            }
         case .chart(let chart): chartControls(chart)
         case .diagram(let graph): graphControls(graph)
         case .simulation(let sim): simulationControls(sim)
@@ -470,7 +500,7 @@ private struct ArtifactBody: View {
         case .chart(let chart): drawing.plot(ArtifactPlot(chart: chart, state: s), in: rect)
         case .simulation(let sim): drawing.plot(ArtifactPlot(simulation: sim, state: s), in: rect)
         case .diagram(let graph): drawing.graph(graph, selected: s.node, in: rect)
-        case .mockup: break
+        case .mockup, .html: break
         }
         return drawing
     }

@@ -1,11 +1,12 @@
 use std::fs;
 
 use anyhow::{Context, Result, ensure};
-use helix_extensions::execute;
+use helix_extensions::Pool;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
+    sync::Semaphore,
     time::{Duration, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -33,16 +34,32 @@ async fn round_trip(legacy: bool) -> Result<()> {
     )?;
 
     let client = async {
-        let output = execute(
-            &root,
-            &cwd,
-            json!({
-                "op":"call","server":"local","tool":"save","arguments":{"name":"Каталог"}
-            }),
-            CancellationToken::new(),
-        )
-        .await?;
+        let mut pool = Pool::default();
+        let sessions = pool.for_run("run", &root, &cwd);
+        // HTTP never waits for a local process slot.
+        let slots = Semaphore::new(0);
+        let log = root.join("unused");
+        let schema = sessions
+            .execute(
+                json!({"op":"schema", "server":"local", "tool":"save"}),
+                CancellationToken::new(),
+                &log,
+                &slots,
+            )
+            .await?;
+        let output = sessions
+            .execute(
+                json!({
+                    "op":"call","server":"local","tool":"save","version":schema["version"],
+                    "arguments":{"name":"Каталог"}
+                }),
+                CancellationToken::new(),
+                &log,
+                &slots,
+            )
+            .await?;
         ensure!(output["text"] == json!(["Saved"]));
+        pool.shutdown().await;
         Ok::<_, anyhow::Error>(())
     };
     let server = async {
@@ -50,7 +67,7 @@ async fn round_trip(legacy: bool) -> Result<()> {
         if legacy {
             steps.extend(["initialize", "notifications/initialized"]);
         }
-        steps.extend(["tools/list", "tools/call"]);
+        steps.extend(["tools/list", "tools/list", "tools/call"]);
         if legacy {
             steps.push("delete");
         }

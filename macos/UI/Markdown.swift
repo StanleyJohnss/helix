@@ -8,12 +8,13 @@ struct HelixMarkdown: View {
     let citations: [HelixObject]
     var commentary = false
     var streaming = false
+    var showsCopyButton = true
 
     var body: some View {
         // Activity clocks and unrelated streams can update the surrounding
         // chat many times per second. Only parse when this answer changes.
         MarkdownAnswer(text: text, sources: citations.enumerated().compactMap(MarkdownSource.init),
-                       commentary: commentary, streaming: streaming, type: type)
+                       commentary: commentary, streaming: streaming, showsCopyButton: showsCopyButton, type: type)
             .equatable()
     }
 }
@@ -24,11 +25,12 @@ private struct MarkdownAnswer: View, Equatable {
     let sources: [MarkdownSource]
     let commentary: Bool
     let streaming: Bool
+    let showsCopyButton: Bool
     let type: HelixTypography
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.text == rhs.text && lhs.sources == rhs.sources && lhs.commentary == rhs.commentary &&
-        lhs.streaming == rhs.streaming && lhs.type == rhs.type
+        lhs.streaming == rhs.streaming && lhs.showsCopyButton == rhs.showsCopyButton && lhs.type == rhs.type
     }
 
     var body: some View {
@@ -39,9 +41,9 @@ private struct MarkdownAnswer: View, Equatable {
                 // intact while new text arrives at the end of the message.
                 let block = blocks[index]
                 let previous = index > 0 ? blocks[index - 1] : nil
-                MarkdownSection(block: block, previous: previous, type: type).equatable()
+                MarkdownSection(block: block, previous: previous, type: type, commentary: commentary).equatable()
             }
-            let canCopy = !blocks.isEmpty && !commentary && !streaming
+            let canCopy = showsCopyButton && !blocks.isEmpty && !commentary && !streaming
             if canCopy || !sources.isEmpty {
                 MarkdownActions(text: canCopy ? text : nil, sources: sources)
                     .padding(.top, 8)
@@ -55,12 +57,14 @@ private struct MarkdownAnswer: View, Equatable {
 private struct MarkdownSection: View, Equatable {
     let block: MarkdownBlock
     let type: HelixTypography
+    let commentary: Bool
     let gap: CGFloat
     let continuedQuotes: Int
 
-    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography) {
+    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, commentary: Bool) {
         self.block = block
         self.type = type
+        self.commentary = commentary
         guard let previous else { gap = 0; continuedQuotes = 0; return }
         let quotes = zip(block.nesting.quoteIDs.reversed(), previous.nesting.quoteIDs.reversed())
         continuedQuotes = quotes.prefix(while: { $0 == $1 }).count
@@ -111,18 +115,22 @@ private struct MarkdownSection: View, Equatable {
         }
     }
 
+    private var ink: Color {
+        commentary ? .helixOutput.opacity(0.86) : .helixConversation
+    }
+
     @ViewBuilder private var content: some View {
         switch block.kind {
         case .paragraph:
             Text(type.styled(block.content, at: type.size))
                 .font(type.body).lineSpacing(type.leading)
-                .foregroundStyle(block.nesting.quoteIDs.isEmpty ? Color.helixConversation : .helixOutput)
+                .foregroundStyle(commentary || block.nesting.quoteIDs.isEmpty ? ink : .helixOutput)
                 .fixedSize(horizontal: false, vertical: true)
         case .heading(let level):
             let size = type.size + [6, 4, 2, 1, 0, 0][min(5, max(0, level - 1))]
             Text(type.styled(block.content, at: size))
                 .font(type.heading(size)).lineSpacing(3)
-                .foregroundStyle(Color.helixConversation)
+                .foregroundStyle(ink)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
         case .table(let table):
@@ -238,7 +246,7 @@ struct HelixCodeBlock: View {
     }
 }
 
-private struct HelixCopyButton: View {
+struct HelixCopyButton: View {
     let text: String
     let label: String
     @State private var copied = false
