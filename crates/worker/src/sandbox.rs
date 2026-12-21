@@ -374,13 +374,30 @@ pub(crate) fn command(
             &[cargo.join("credentials"), cargo.join("credentials.toml")],
         );
     }
+    // Later rules win, so these override any toolchain folder above.
+    let secrets: Vec<PathBuf> = home
+        .iter()
+        .flat_map(|home| HOME_SECRETS.iter().map(move |s| home.join(s)))
+        .collect();
+    profile.rule("deny file-read* file-write*", "subpath", &secrets);
+    // The service keeps chat workspaces, scratch folders and notes under
+    // ~/Library/Application Support, so grant the job's own folders again.
+    // Only the granted subfolders reopen; the rest of a secret folder, such
+    // as the service database, stays denied.
+    let mut own_read = write.clone();
+    own_read.extend(grants.notes.map(canonical));
+    profile.rule("allow file-read*", "subpath", &own_read);
+    profile.rule("allow file-write*", "subpath", &write);
+    // Deny again every secret that is not a parent of a grant, in case a
+    // grant contains one.
+    let inside: Vec<PathBuf> = secrets
+        .iter()
+        .filter(|s| !own_read.iter().any(|g| g.starts_with(s)))
+        .cloned()
+        .collect();
+    profile.rule("deny file-read* file-write*", "subpath", &inside);
     // Git hooks run later in the owner's own unconfined git commands.
     profile.rule("deny file-write*", "subpath", &[root.join(".git/hooks")]);
-    // Later rules win, so these override any toolchain folder above.
-    if let Some(home) = &home {
-        let secrets: Vec<PathBuf> = HOME_SECRETS.iter().map(|s| home.join(s)).collect();
-        profile.rule("deny file-read* file-write*", "subpath", &secrets);
-    }
     if policy.network {
         profile.text.push_str(NETWORK);
     } else {

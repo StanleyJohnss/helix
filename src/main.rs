@@ -90,6 +90,8 @@ struct Service {
     broker: broker::Broker,
     active: Mutex<HashMap<String, CancellationToken>>,
     jobs: Mutex<HashMap<String, CancellationToken>>,
+    /// Foreground workspace calls running without the sandbox, by call id.
+    unconfined: Mutex<HashMap<String, CancellationToken>>,
     schedule: Notify,
     dispatch: Notify,
     job_events: Notify,
@@ -155,6 +157,7 @@ impl Service {
             broker: broker::Broker::default(),
             active: Mutex::default(),
             jobs: Mutex::default(),
+            unconfined: Mutex::default(),
             schedule: Notify::new(),
             dispatch: Notify::new(),
             job_events: Notify::new(),

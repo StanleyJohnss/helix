@@ -38,7 +38,11 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     ];
     list.extend([
         tool("agent", "Delegate parallel work to the same model in the same working directory, with the same tools. {task,files?:[path],budget?:integer}. Coordinate edits to shared files."),
-        tool("workspace", "Run commands with the owner's normal environment, files and network. {op:bash|code|patch|image|wait_file,command?,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}. In code scripts, use bash(command), patch(diff), tool(name,args) for Helix tools, and print(value) or return. For downloads and long jobs use background:true, then wait for job:ID."),
+        tool("workspace", &format!("{} {{op:bash|code|patch|image|wait_file,command?,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}}. In code scripts, use bash(command), patch(diff), tool(name,args) for Helix tools, and print(value) or return. For downloads and long jobs use background:true, then wait for job:ID.", if r.protected {
+            "Run commands in a sandbox: the project folder, a private HOME and TMPDIR, no network and no access to the owner's other files."
+        } else {
+            "Run commands with the owner's normal environment, files and network."
+        })),
     ]);
     // Protected mode keeps tools that reach the web, mail, other apps or future
     // runs out of the request until permissions exist for them.
@@ -108,7 +112,22 @@ pub async fn execute(
     mut a: Value,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    r.check(&app.db.lock())?;
+    let fresh;
+    let r = {
+        let db = app.db.lock();
+        r.check(&db)?;
+        // The owner may enable protected mode while a turn is running. Use
+        // the current setting so the remaining calls of that turn obey it.
+        if !r.protected && protected_mode(&db)? {
+            fresh = Run {
+                protected: true,
+                ..r.clone()
+            };
+            &fresh
+        } else {
+            r
+        }
+    };
     // The timeline consumes this optional metadata. Never forward it to
     // strict argument decoders, MCP servers or external actions.
     let progress = status(&a);
@@ -159,7 +178,7 @@ pub async fn execute(
             "screen" => serde_json::from_str(include_str!("../macos/Browser/help.json"))?,
             "extensions" => helix_extensions::help(),
             "agent" => {
-                json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions. Defaults to the parent budget.","results":"Use wait with child:ID. Commands and changes affect the same project immediately."})
+                json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results.","results":"Use wait with child:ID. Commands and changes affect the same project immediately."})
             }
             _ => json!(definitions(r)),
         }),
@@ -452,9 +471,28 @@ async fn work(
     } else {
         worker
     };
+    // Register before reading the setting: enabling protected mode commits
+    // first and then cancels every registered call, so an unconfined call
+    // either sees the new setting or is stopped.
+    struct Unregister<'a>(&'a App, &'a str);
+    impl Drop for Unregister<'_> {
+        fn drop(&mut self) {
+            self.0.unconfined.lock().remove(self.1);
+        }
+    }
+    let call_cancel = cancel.child_token();
+    app.unconfined
+        .lock()
+        .insert(id.to_owned(), call_cancel.clone());
+    let _unregister = Unregister(app, id);
+    let protected = r.protected || protected_mode(&app.db.lock())?;
+    if protected {
+        app.unconfined.lock().remove(id);
+    }
+    let cancel = &call_cancel;
     // Protected mode confines every job. Turning it off restores the owner's
     // full file, network and environment access.
-    let worker = if r.protected {
+    let worker = if protected {
         worker.with_sandbox(Some(helix_worker::Sandbox::default()))
     } else {
         worker.with_sandbox(None)
@@ -472,6 +510,7 @@ async fn work(
             Some(&mut job),
         )
         .await;
+    app.unconfined.lock().remove(id);
     let mut data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
     job.finish(&mut data);
     let image = args["op"] == "image" && data["ok"] == true;

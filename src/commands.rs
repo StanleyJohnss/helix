@@ -191,6 +191,9 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         for job in app.jobs.lock().values() {
             job.cancel();
         }
+        for call in app.unconfined.lock().values() {
+            call.cancel();
+        }
         let runs: Vec<String> = app.active.lock().keys().cloned().collect();
         for run in runs {
             app.extensions.lock().release(&run);
@@ -476,19 +479,21 @@ pub fn read_local(path: &Path, limit: u64) -> Result<Vec<u8>> {
 
 fn project_guidance(file: &Path) -> String {
     const PREFIX: usize = 128 * 1024;
+    // Project files are writable by confined jobs, and this read runs in
+    // the unconfined service. Refuse a symlinked AGENTS.md so a job cannot
+    // point it at a secret and have the service send it to the model.
     let read = || -> Result<Vec<u8>> {
-        let path = file.canonicalize()?;
-        helix_worker::check_install_path(&path)?;
         let input = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)?;
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(file)?;
         ensure!(input.metadata()?.is_file(), "Not a regular file");
+        helix_worker::check_install_path(&file.canonicalize()?)?;
         let mut data = Vec::new();
         input.take((PREFIX + 1) as u64).read_to_end(&mut data)?;
         Ok(data)
     };
-    if !file.is_file() {
+    if fs::symlink_metadata(file).is_err() {
         return String::new();
     }
     let Ok(data) = read() else {

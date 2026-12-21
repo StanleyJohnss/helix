@@ -596,3 +596,40 @@ async fn patch_rejects_symlinks_that_leave_the_project() -> Result<()> {
     assert_eq!(fs::read_to_string(outside_dir.join("file"))?, "original\n");
     Ok(())
 }
+
+#[tokio::test]
+async fn sandboxed_jobs_use_a_store_in_application_support_but_not_its_database() -> Result<()> {
+    // The installed service keeps chat workspaces under Application Support,
+    // which the sandbox otherwise denies as a secret folder.
+    let support = std::env::home_dir()
+        .expect("home")
+        .join("Library/Application Support");
+    let dir = tempfile::Builder::new()
+        .prefix("helix-sandbox-test-")
+        .tempdir_in(&support)?;
+    let store = dir.path().canonicalize()?;
+    let root = store.join("chats/f880601a-b527-4211-a971-8a1caa3aeb3a/workspace");
+    fs::create_dir_all(&root)?;
+    let database = store.join("helix.db");
+    fs::write(&database, "private")?;
+    let worker = Worker::with_private_root(&store)?;
+    let result = worker
+        .execute(
+            "log",
+            &root,
+            &store.join("log"),
+            json!({"op":"bash","command":format!(r#"
+        echo ok > inside && cat inside
+        if cat '{db}' 2>/dev/null; then echo db-open; else echo db-blocked; fi
+        if ln '{db}' linked 2>/dev/null && cat linked 2>/dev/null; then echo link-open; else echo link-blocked; fi
+    "#, db = database.display())}),
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(
+        result["preview"], "ok\ndb-blocked\nlink-blocked\n",
+        "{result}"
+    );
+    Ok(())
+}
