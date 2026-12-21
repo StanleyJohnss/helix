@@ -47,12 +47,16 @@ h3{font-size:20px;margin:36px 0 12px;letter-spacing:-.01em}
 </head>
 <body>
 <div class="wrap">
-<h1>Three directions for Helix. Recommended: C, Ledger.</h1>
+<h1>Instrument is the direction. Pick its signal colour.</h1>
 <p class="lede">Each mockup is a working window: send a message, open the run log (<b>⌘E</b>), jump anywhere (<b>⌘K</b>), switch model and effort, stop a run (<b>esc</b>), and open the second screen (<b>⌘2</b>). All motion stays under 220 ms with ease-out curves, animates only transform, opacity and row height, and uses no blur. The conversation and tasks are sample content.</p>
 
 <div class="grid" id="grid"></div>
 
 <div class="rec">
+<h2>Where Instrument stands</h2>
+<p>Night shift and Ledger are kept below for the record only. Instrument now has graphite chrome, ink primary actions and one signal colour for live state, the cursor and the context gauge. Switch Phosphor, Lime and Ink with the dots in its header or from ⌘K. Phosphor is the default: a cool instrument green-blue that no current AI app uses.</p>
+</div>
+<div class="rec" style="display:none">
 <h2>Why Ledger</h2>
 <p>It is the only one of the three that could not be mistaken for any current AI app. Codex, ChatGPT and Claude all use soft dark or warm surfaces, rounded bubbles and blurred popovers; Ledger uses paper, black rules, ultramarine and hard offset shadows, which also cost nothing to render. Hover feedback is instant (0 ms), which is what makes a tool you touch all day feel fast. The ruled run log reads like a report, so long agent runs stay scannable. Take Instrument's numbered mono log as Ledger's compact density, and keep Night shift's calm spacing in mind for the empty state.</p>
 <p>Risks: the hard shadow and big user-message type need restraint in the native build, and the ultramarine needs a contrast check on small text in dark mode.</p>
@@ -75,13 +79,13 @@ h3{font-size:20px;margin:36px 0 12px;letter-spacing:-.01em}
 {
 const D = [
   { id: 'a-instrument.html', name: 'A · Instrument', mood: 'Precise, dense, light aluminium',
-    logo: '<svg viewBox="0 0 24 24"><rect width="24" height="24" rx="5" fill="#111214"/><path d="M8 4c0 4 8 4 8 8s-8 4-8 8" fill="none" stroke="#f7f7f8" stroke-width="2.2" stroke-linecap="round"/><path d="M16 4c0 4-8 4-8 8s8 4 8 8" fill="none" stroke="#ff4f00" stroke-width="2.2" stroke-linecap="round"/></svg>',
-    sw: ['#e9eaec', '#f7f7f8', '#111214', '#ff4f00'],
-    type: 'Geist 13.5 px, Geist Mono for logs, times and effort',
-    motion: '<code>60 / 110 / 150 ms</code>, <code>cubic-bezier(.2,.8,.2,1)</code>',
+    logo: '<svg viewBox="0 0 24 24"><rect width="24" height="24" rx="5" fill="#111214"/><path d="M8 4c0 4 8 4 8 8s-8 4-8 8" fill="none" stroke="#f7f7f8" stroke-width="2.2" stroke-linecap="round"/><path d="M16 4c0 4-8 4-8 8s8 4 8 8" fill="none" stroke="#3ee0bd" stroke-width="2.2" stroke-linecap="round"/></svg>',
+    sw: ['#f0f1f3', '#fafafb', '#16171a', '#007960', '#3ee0bd', '#c4ef4a'],
+    type: 'Geist 14 px; Geist Mono only for commands, times and figures',
+    motion: 'Hover is instant; popovers and log reveal <code>120 ms</code>, <code>cubic-bezier(.16,1,.3,1)</code>',
     secondary: 'Schedules',
-    logoText: 'Strand: two strokes cross twice, one in the pointer orange.',
-    why: 'A measuring tool for agent runs. Everything that changes state is orange; everything else is grey. The run log is a numbered table in mono with exit codes, so a long run reads like instrument output. Densest of the three, closest to Linear and Raycast. Risk: the orange sits near Claude’s coral, and the genre is familiar.' },
+    logoText: 'Strand: two strokes cross twice, the second in the signal colour.',
+    why: 'Chosen. A measuring tool for agent runs: graphite chrome, ink buttons, and one signal colour only where something is live. The run log is a numbered readout with exit codes, the context is a tick gauge, every shortcut is a keycap. Refined with Impeccable and Unslop, then reviewed and improved by GPT-6.3 Astra.' },
   { id: 'b-night-shift.html', name: 'B · Night shift', mood: 'Calm, spacious, works while you sleep',
     logo: '<svg viewBox="0 0 24 24"><rect width="24" height="24" rx="7" fill="#1a0f1f"/><g fill="none" stroke="#ff8fa3" stroke-width="1.8"><ellipse cx="7.5" cy="12" rx="2.6" ry="7" transform="rotate(18 7.5 12)" opacity=".45"/><ellipse cx="12" cy="12" rx="2.6" ry="7" transform="rotate(18 12 12)" opacity=".7"/><ellipse cx="16.5" cy="12" rx="2.6" ry="7" transform="rotate(18 16.5 12)"/></g></svg>',
     sw: ['#150d19', '#221728', '#f4eef6', '#ff8fa3', '#8f7aa8'],

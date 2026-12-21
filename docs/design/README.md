@@ -23,15 +23,16 @@ Shortcuts in every mockup: `⌘K` palette, `⌘N` or `⌥N` new chat (the browse
 - Streaming text renders per animation frame at about 420 characters per second; the view follows the bottom only when you are already there.
 - `prefers-reduced-motion` turns all of it off.
 
-## A · Instrument
+## A · Instrument (chosen)
 
-- **Mood:** a precision instrument for agent runs. Dense, exact, calm grey with one pointer colour.
-- **Palette:** aluminium `#e9eaec`, panel `#f7f7f8`, ink `#111214`, pointer orange `#ff4f00`; night `#141517`.
-- **Type:** Geist 13.5 px; Geist Mono for the log, times, effort and status.
-- **Density:** 28 px rows, 236 px sidebar, 760 px reading column.
-- **Motion:** 60 / 110 / 150 ms, `cubic-bezier(.2,.8,.2,1)`.
-- **Logo, “Strand”:** two strokes that cross twice in a dark tile, one of them orange.
-- **Rationale:** reads like instrument output: numbered log rows, exit codes, orange only where state changes. Closest to Linear and Raycast. Risks: the orange is near Claude's coral, and the dev-tool genre is familiar.
+- **Mood:** a precision instrument for agent runs. Dense, exact, calm graphite with one signal colour.
+- **Palette:** graphite chrome (`#f0f1f3` sidebar, `#fafafb` panel, `#16171a` ink; night `#0f1012` / `#151618`). Primary actions use ink. The signal colour marks only live state, the cursor, focus and the context gauge. Review options: Phosphor `#007960` / `#3ee0bd` (default), Lime `#4b7400` / `#c4ef4a`, Ink. The orange was dropped as dated.
+- **Type:** Geist 14 px; Geist Mono only for commands, times and figures.
+- **Density:** 28 px rows, 256 px sidebar, 784 px reading column, 8 px control radius.
+- **Motion:** hover and press are instant; popovers and log reveal 120 ms, `cubic-bezier(.16,1,.3,1)`, transform and opacity only.
+- **Signature:** a tick-scale context gauge and keycaps for every shortcut.
+- **Logo, “Strand”:** two strokes that cross twice in an ink tile, the second in the signal colour.
+- **History:** refined with the Impeccable and Unslop passes, then reviewed and improved by GPT-6.3 Astra (medium effort): keyboard access for effort, accents and schedules, immediate log reveal, container-query layout for narrow windows, schedule resume fix. Its accent-coloured selection bar, accent send button and accent toggles were reverted to keep the accent rare.
 
 ## B · Night shift
 

@@ -95,7 +95,7 @@ const tasks = [
 const S = {
   chat: 'wake', view: 'chat', model: 0, effort: 2, side: true,
   running: false, runChat: null, timers: [], t0: 0, task: 'triage',
-  convs: { wake: [ { type: 'user', s: 'After the Mac wakes from sleep, the wake helper sometimes fires the same scheduled task twice. Find the cause and fix it, with a test that fails before the fix.' }, wakeRun, { type: 'reply', b: wakeReply, done: true } ] }
+  convs: { wake: [ { type: 'user', s: 'After the Mac wakes from sleep, the wake helper sometimes fires the same scheduled task twice. Find the cause and fix it, with a test that fails before the fix.' }, wakeRun, { type: 'reply', b: wakeReply, done: false } ] }
 };
 for (const [k, [q, a]] of Object.entries(shortConv)) S.convs[k] = [ { type: 'user', s: q }, { type: 'run', title: 'Worked for 41s', meta: '2 commands', open: false, steps: [ { k: 'read', t: 'Read 2 files', d: 'context gathered', dur: '0.1s' }, { k: 'cmd', t: 'rg -n "zone" service/src', dur: '0.1s', out: 'service/src/planner/zone.rs:12: pub struct Zone(Tz);' } ] }, { type: 'reply', b: [ { t: 'p', s: a } ], done: true } ];
 
