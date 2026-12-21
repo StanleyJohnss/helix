@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Helix · A · Instrument</title>
+<meta name="claude:search" content="Interactive mockup of a Mac agent app window in a precise, dense, light aluminium style with an orange pointer accent. You can chat, expand a command log, switch model and effort, open a command palette and manage scheduled tasks. Resembles a developer tool or a measuring instrument.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="mock.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23111214'/%3E%3Cpath d='M8 4c0 4 8 4 8 8s-8 4-8 8' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linecap='round'/%3E%3Cpath d='M16 4c0 4-8 4-8 8s8 4 8 8' fill='none' stroke='%23ff4f00' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root{color-scheme:light dark;
+  --bg:light-dark(#e9eaec,#141517);--side:light-dark(#e6e7ea,#121315);--panel:light-dark(#f7f7f8,#18191c);
+  --ink:light-dark(#111214,#ececee);--mute:light-dark(#585b62,#a3a6ad);--faint:light-dark(#8a8d94,#6c6f76);
+  --line:light-dark(#d5d7db,#2a2c30);--hover:light-dark(#e3e4e7,#222327);--press:light-dark(#d9dade,#2a2b30);--sel:light-dark(#dcdde1,#26272b);
+  --acc:#ff4f00;--acc-ink:#fff;--ok:light-dark(#1f8a4c,#4cc27e);--bad:light-dark(#d0331b,#ff6a52);
+  --ubg:light-dark(#e8e9ec,#222327);--code-bg:light-dark(#eeeff1,#1f2023);--thumb:light-dark(#fff,#34363b);--thumb-sh:0 1px 2px rgb(0 0 0/.12);
+  --pop:light-dark(#fff,#1e1f22);--scrim:light-dark(rgb(30 32 36/.18),rgb(0 0 0/.45));--sh:0 12px 32px -8px rgb(0 0 0/.28),0 2px 6px rgb(0 0 0/.08);
+  --font:"Geist",ui-sans-serif,system-ui,-apple-system,sans-serif;--mono:"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace;
+  --fs:13.5px;--r:6px;--row:28px;--sidew:236px;--col:760px;
+  --t1:60ms;--t2:110ms;--t3:150ms;--ease:cubic-bezier(.2,.8,.2,1)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+
+/* Instrument: mono readouts, hairline scale, orange pointer only where state lives */
+.wm{font-weight:600;letter-spacing:-.01em}
+.bar{height:40px;background:var(--panel)}
+.crumb{font-size:13px}
+.status{font-family:var(--mono);font-size:11.5px}
+.tm,.sx,.badge{font-family:var(--mono)}
+.chat.on{box-shadow:inset 2px 0 var(--acc)}
+.msg.user{justify-content:flex-start}
+.bub{max-width:100%;width:100%;border-radius:var(--r);background:none;border:1px solid var(--line);padding:9px 12px 9px 30px;position:relative}
+.bub::before{content:"›";position:absolute;left:12px;top:8px;font-family:var(--mono);color:var(--acc)}
+.run{border:1px solid var(--line);background:var(--panel)}
+.rh{font-family:var(--mono);font-size:12px;border-radius:var(--r)}
+.rt{font-weight:500}
+.open>.rh{border-bottom-left-radius:0;border-bottom-right-radius:0}
+.steps{padding:0;margin:0;border-top:1px solid transparent;gap:0;counter-reset:s}
+.open .steps{border-top-color:var(--line)}
+.step{border-top:1px solid var(--line);counter-increment:s}
+.step:first-child{border-top:0}
+.sh{border-radius:0;padding:6px 10px;position:relative}
+.sh::before{content:counter(s,decimal-leading-zero);font:10.5px var(--mono);color:var(--faint);width:18px}
+.si pre{margin:0 10px 10px 37px;border:1px solid var(--line);background:var(--bg)}
+.step.bad .sh::before{color:var(--bad)}
+.md pre.code{border:1px solid var(--line)}
+.composer{background:var(--pop);box-shadow:0 1px 0 var(--line)}
+.composer:focus-within{box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 18%,transparent)}
+.eff{font-family:var(--mono);font-size:11px}
+.r1{stroke:var(--acc)}
+.send{border-radius:6px}
+.home h1{font-weight:500;font-size:24px;letter-spacing:-.02em}
+.hmark{width:40px;height:40px}
+.sug{font-size:13px}
+.sug:hover{border-color:var(--ink);background:none}
+.sec h1{font-size:22px;letter-spacing:-.02em}
+.task .nx{font-family:var(--mono);font-size:11.5px}
+.d{border-radius:0;width:4px;height:12px}
+.detail{background:var(--pop)}
+</style>
+</head>
+<body>
+<script>
+window.HX = {
+  word: 'Helix',
+  secondary: 'schedules',
+  placeholder: 'Describe the task. ↵ to run',
+  homeTitle: 'What should Helix run?',
+  // Mark "Strand": two strokes cross twice, the second in the pointer colour.
+  logo: '<svg viewBox="0 0 24 24" aria-label="Helix"><rect width="24" height="24" rx="5" fill="var(--ink)"/><path d="M8 4c0 4 8 4 8 8s-8 4-8 8" fill="none" stroke="var(--panel)" stroke-width="2.2" stroke-linecap="round"/><path d="M16 4c0 4-8 4-8 8s8 4 8 8" fill="none" stroke="#ff4f00" stroke-width="2.2" stroke-linecap="round"/></svg>'
+};
+</script>
+<script src="mock.js"></script>
+</body>
+</html>

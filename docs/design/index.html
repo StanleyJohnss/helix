@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Helix design directions</title>
+<meta name="claude:search" content="Comparison page for three visual directions for redesigning a Mac agent app: Instrument, Night shift and Ledger. Each has a live clickable preview, a logo concept, palette, type, motion spec and rationale, plus the references used and a recommendation. Resembles a design review board.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e9eaec,#141517);--card:light-dark(#f7f7f8,#1b1c1f);--ink:light-dark(#111214,#ececee);--mute:light-dark(#585b62,#a3a6ad);--line:light-dark(#d3d5d9,#2c2e32);--acc:#ff4f00}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Geist",ui-sans-serif,system-ui,sans-serif;overflow-x:clip}
+a{color:inherit}
+.wrap{max-width:1240px;margin:0 auto;padding:40px 20px 64px}
+h1{font-size:clamp(32px,5vw,48px);line-height:1.05;font-weight:600;letter-spacing:-.03em;margin:0 0 14px;max-width:20ch}
+.lede{max-width:68ch;color:var(--mute);margin:0 0 28px}
+.lede b{color:var(--ink);font-weight:500}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
+.shot{position:relative;aspect-ratio:16/11;overflow:hidden;border-bottom:1px solid var(--line);background:var(--bg)}
+.shot iframe{position:absolute;top:0;left:0;width:1280px;height:880px;border:0;transform-origin:0 0;pointer-events:none}
+.body{padding:18px 18px 20px;display:grid;gap:12px;flex:1;align-content:start}
+.head{display:flex;align-items:center;gap:12px}
+.head svg{width:40px;height:40px;flex:none}
+.head h2{margin:0;font-size:22px;font-weight:600;letter-spacing:-.02em}
+.head small{display:block;color:var(--mute);font-size:13px}
+.sw{display:flex;gap:6px}
+.sw i{width:28px;height:28px;border-radius:6px;border:1px solid var(--line)}
+p{margin:0}
+dl{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:0;font-size:14px}
+dt{color:var(--mute)}dd{margin:0}
+code{font:13px "Geist Mono",ui-monospace,monospace}
+.open{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 16px;border-radius:8px;background:var(--ink);color:var(--card);text-decoration:none;font-weight:500;margin-top:4px;transition:transform 80ms ease-out}
+.open:active{transform:scale(.97)}
+.rec{margin:36px 0 0;padding:22px;border-radius:10px;background:var(--ink);color:var(--bg);display:grid;gap:10px}
+.rec h2{margin:0;font-size:24px;letter-spacing:-.02em}
+.rec p{max-width:80ch;opacity:.9}
+h3{font-size:20px;margin:36px 0 12px;letter-spacing:-.01em}
+.refs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:10px 24px;margin:0;padding:0;list-style:none}
+.refs li{border-top:1px solid var(--line);padding-top:8px;font-size:14px}
+.refs b{font-weight:600}
+.note{font-size:13px;color:var(--mute);margin-top:12px}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>Three directions for Helix. Recommended: C, Ledger.</h1>
+<p class="lede">Each mockup is a working window: send a message, open the run log (<b>⌘E</b>), jump anywhere (<b>⌘K</b>), switch model and effort, stop a run (<b>esc</b>), and open the second screen (<b>⌘2</b>). All motion stays under 220 ms with ease-out curves, animates only transform, opacity and row height, and uses no blur. The conversation and tasks are sample content.</p>
+
+<div class="grid" id="grid"></div>
+
+<div class="rec">
+<h2>Why Ledger</h2>
+<p>It is the only one of the three that could not be mistaken for any current AI app. Codex, ChatGPT and Claude all use soft dark or warm surfaces, rounded bubbles and blurred popovers; Ledger uses paper, black rules, ultramarine and hard offset shadows, which also cost nothing to render. Hover feedback is instant (0 ms), which is what makes a tool you touch all day feel fast. The ruled run log reads like a report, so long agent runs stay scannable. Take Instrument's numbered mono log as Ledger's compact density, and keep Night shift's calm spacing in mind for the empty state.</p>
+<p>Risks: the hard shadow and big user-message type need restraint in the native build, and the ultramarine needs a contrast check on small text in dark mode.</p>
+</div>
+
+<h3>References and what each one gave</h3>
+<ul class="refs">
+<li><b>Linear, 2024 redesign.</b> Quieter sidebar, neutral surfaces, dense lists that still breathe. Used for Instrument's density and the sidebar in all three.</li>
+<li><b>Raycast.</b> Command palette as the main navigation, no enter animation on keyboard actions. Used for ⌘K and the instant palette in Ledger.</li>
+<li><b>Emil Kowalski, “7 practical animation tips”.</b> Under 300 ms, custom ease-out, a small press scale, no animation for actions repeated all day. Source of every motion spec here.</li>
+<li><b>Warp.</b> Each command as a block with its own exit status. Used for the log rows with exit codes and expandable output.</li>
+<li><b>Zed.</b> Mono readouts and GPU-speed expectations. Used for Instrument's log and numeric type.</li>
+<li><b>Things 3.</b> Whitespace and typographic calm. Used for Night shift's spacing and soft controls.</li>
+<li><b>Superhuman.</b> Shortcut hints shown in place. Used for the key hints on nav rows and under the composer.</li>
+<li><b>Swiss print and report typesetting.</b> Rules, strong type scale, one accent. Basis of Ledger.</li>
+</ul>
+<p class="note">Mobbin, Dribbble and Godly were not browsed this round. Fonts: Geist and Geist Mono, Inter, Inter Tight and JetBrains Mono, IBM Plex Sans and Mono, all under the SIL Open Font License.</p>
+</div>
+<script>
+{
+const D = [
+  { id: 'a-instrument.html', name: 'A · Instrument', mood: 'Precise, dense, light aluminium',
+    logo: '<svg viewBox="0 0 24 24"><rect width="24" height="24" rx="5" fill="#111214"/><path d="M8 4c0 4 8 4 8 8s-8 4-8 8" fill="none" stroke="#f7f7f8" stroke-width="2.2" stroke-linecap="round"/><path d="M16 4c0 4-8 4-8 8s8 4 8 8" fill="none" stroke="#ff4f00" stroke-width="2.2" stroke-linecap="round"/></svg>',
+    sw: ['#e9eaec', '#f7f7f8', '#111214', '#ff4f00'],
+    type: 'Geist 13.5 px, Geist Mono for logs, times and effort',
+    motion: '<code>60 / 110 / 150 ms</code>, <code>cubic-bezier(.2,.8,.2,1)</code>',
+    secondary: 'Schedules',
+    logoText: 'Strand: two strokes cross twice, one in the pointer orange.',
+    why: 'A measuring tool for agent runs. Everything that changes state is orange; everything else is grey. The run log is a numbered table in mono with exit codes, so a long run reads like instrument output. Densest of the three, closest to Linear and Raycast. Risk: the orange sits near Claude’s coral, and the genre is familiar.' },
+  { id: 'b-night-shift.html', name: 'B · Night shift', mood: 'Calm, spacious, works while you sleep',
+    logo: '<svg viewBox="0 0 24 24"><rect width="24" height="24" rx="7" fill="#1a0f1f"/><g fill="none" stroke="#ff8fa3" stroke-width="1.8"><ellipse cx="7.5" cy="12" rx="2.6" ry="7" transform="rotate(18 7.5 12)" opacity=".45"/><ellipse cx="12" cy="12" rx="2.6" ry="7" transform="rotate(18 12 12)" opacity=".7"/><ellipse cx="16.5" cy="12" rx="2.6" ry="7" transform="rotate(18 16.5 12)"/></g></svg>',
+    sw: ['#150d19', '#221728', '#f4eef6', '#ff8fa3', '#8f7aa8'],
+    type: 'Inter Tight 300 for titles, Inter 15 px body, JetBrains Mono',
+    motion: '<code>90 / 160 / 220 ms</code>, <code>cubic-bezier(.22,1,.36,1)</code>',
+    secondary: 'Settings',
+    logoText: 'Coil: three tilted loops, a spring seen from the side.',
+    why: 'Built around Helix’s real advantage: it keeps working on schedules while you are away. Plum-black ground in both themes, rose for actions, dusk violet for the run timeline. Agent steps hang off a rail instead of boxes. Most comfortable for long reading. Risk: rounded pills and a dark default sit closer to ChatGPT than the others.' },
+  { id: 'c-ledger.html', name: 'C · Ledger', mood: 'Editorial, ruled, unmistakable',
+    logo: '<svg viewBox="0 0 24 24"><rect width="24" height="24" rx="2" fill="#2b3bff"/><path d="M7.5 5.5v13M16.5 5.5v13M7.5 15l9-6" fill="none" stroke="#fff" stroke-width="2.4"/></svg>',
+    sw: ['#f2f0eb', '#fbfaf7', '#16150f', '#2b3bff'],
+    type: 'IBM Plex Sans 14.5 px, 700 for titles, Plex Mono for data',
+    motion: '<code>0 / 100 / 140 ms</code>, <code>cubic-bezier(.25,1,.5,1)</code>; hover is instant',
+    secondary: 'Schedules with a week strip',
+    logoText: 'Twisted H: two rails and a tilted crossbar, the ladder of a helix turning.',
+    why: 'A well-set report instead of a chat app. Your request becomes the heading, the run is a ruled table, code is marked by one ultramarine rule, and the composer has a hard offset shadow that moves on press. No blur, no fades on hover. Lowercase wordmark and square mark give it a print identity of its own.' }
+];
+document.getElementById('grid').innerHTML = D.map(d => `<article class="card">
+  <div class="shot"><iframe src="${d.id}" title="${d.name} preview" loading="lazy" tabindex="-1"></iframe></div>
+  <div class="body">
+    <div class="head">${d.logo}<div><h2>${d.name}</h2><small>${d.mood}</small></div></div>
+    <div class="sw">${d.sw.map(c => `<i style="background:${c}" title="${c}"></i>`).join('')}</div>
+    <p>${d.why}</p>
+    <dl><dt>Logo</dt><dd>${d.logoText}</dd><dt>Type</dt><dd>${d.type}</dd><dt>Motion</dt><dd>${d.motion}</dd><dt>Second screen</dt><dd>${d.secondary}</dd></dl>
+    <a class="open" href="${d.id}">Open ${d.name.split(' · ')[1]}</a>
+  </div></article>`).join('');
+const fit = new ResizeObserver(es => { for (const e of es) e.target.querySelector('iframe').style.transform = `scale(${e.contentRect.width / 1280})`; });
+document.querySelectorAll('.shot').forEach(s => fit.observe(s));
+}
+</script>
+</body>
+</html>
