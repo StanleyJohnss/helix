@@ -365,6 +365,39 @@ async fn catalog_restores_only_the_matching_saved_display_name() -> Result<()> {
 }
 
 #[tokio::test]
+async fn wrong_state_callback_does_not_end_sign_in() -> Result<()> {
+    let attempt = Attempt::begin("host", Some("client"), None, false).await?;
+    let addr = attempt.listener.local_addr()?;
+    let state = attempt.state.secret().to_owned();
+    let waiting = tokio::spawn(async move { attempt.callback().await.map(|g| g.client) });
+    for query in [
+        "state=wrong&error=access_denied".to_owned(),
+        "code=x&client_id=client".to_owned(),
+    ] {
+        let mut bad = TcpStream::connect(addr).await?;
+        bad.write_all(
+            format!("GET /auth/callback?{query} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+        )
+        .await?;
+        let mut reply = String::new();
+        bad.read_to_string(&mut reply).await?;
+        assert!(reply.starts_with("HTTP/1.1 400"));
+    }
+    assert!(!waiting.is_finished());
+    let mut good = TcpStream::connect(addr).await?;
+    good.write_all(
+        format!(
+            "GET /auth/callback?state={state}&code=ok&client_id=client HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await?;
+    let client = tokio::time::timeout(Duration::from_secs(5), waiting).await???;
+    assert_eq!(client, "client");
+    Ok(())
+}
+
+#[tokio::test]
 async fn signed_identity_without_plan_permission_cannot_infer() -> Result<()> {
     let root = tempfile::tempdir()?;
     let server = Server::start().await;
