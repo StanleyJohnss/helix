@@ -185,6 +185,18 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
     for run in cancel {
         app.cancel_tasks(&run);
     }
+    if cmd == "protected.set" && a["enabled"] == true {
+        // Jobs and MCP servers started before the switch run unconfined.
+        // Stop them so no shell or server keeps access protected mode removes.
+        for job in app.jobs.lock().values() {
+            job.cancel();
+        }
+        let runs: Vec<String> = app.active.lock().keys().cloned().collect();
+        for run in runs {
+            app.extensions.lock().release(&run);
+            app.broker.release(&run);
+        }
+    }
     if matches!(cmd, "thread.delete" | "project.delete") {
         helix_memory::collect(&app.db.lock(), &app.root)?;
     }

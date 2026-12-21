@@ -273,7 +273,8 @@ fn spawn_child(
         parent.parent.is_none(),
         "Subagents cannot start other agents"
     );
-    let remaining = parent.budget - parent.turns;
+    // The lead keeps at least one request to read its children's results.
+    let remaining = parent.budget - parent.turns - 1;
     ensure!(
         remaining > 0,
         "No request budget left to share with an agent"
@@ -292,6 +293,16 @@ fn spawn_child(
         .unwrap_or_default();
     let result = app.transaction(|db| {
         parent.check(db)?;
+        // Reserve the child's share so the lead and all children together
+        // never exceed the lead's original budget.
+        let reserved = db.execute(
+            "UPDATE runs SET budget=budget-?1 WHERE id=?2 AND budget-turns-?1>=1",
+            params![budget, parent.id],
+        )?;
+        ensure!(
+            reserved == 1,
+            "Not enough request budget left to start an agent"
+        );
         db.execute(
             "INSERT INTO runs(id,thread,parent,root_run,cwd,account,gmail,mode,effort,model,context_window,grants,status,started,budget,instructions,scheduled)
              SELECT ?1,thread,id,root_run,cwd,account,gmail,mode,effort,model,context_window,'[]','ready',?2,?3,instructions,scheduled FROM runs WHERE id=?4",

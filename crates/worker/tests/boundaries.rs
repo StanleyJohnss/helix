@@ -330,13 +330,13 @@ async fn code_mode_can_patch_linked_files_and_edit_notes() -> Result<()> {
         .call(
             "log",
             json!({"op":"code","script":r#"
-        bash('echo work > "$HELIX_CONTEXT_DIR/memory.md"');
+        bash('if echo work > "$HELIX_CONTEXT_DIR/memory.md" 2>/dev/null; then echo notes-open; fi');
         patch("--- a/alias\n+++ b/alias\n@@ -1 +1 @@\n-original\n+edited\n");
     "#}),
         )
         .await?;
     assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(fs::read_to_string(notes.join("memory.md"))?, "work\n");
+    assert!(!notes.join("memory.md").exists(), "{result}");
     assert!(f.root.join("alias").is_symlink());
     assert_eq!(fs::read_to_string(f.root.join("hard"))?, "edited\n");
     assert_eq!(fs::read_to_string(f.root.join("existing"))?, "original\n");

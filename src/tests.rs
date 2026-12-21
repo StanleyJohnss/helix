@@ -1458,13 +1458,18 @@ async fn agent_tree_is_two_levels_deep_and_children_share_the_parent_budget() ->
         .lock()
         .execute("UPDATE runs SET budget=11,turns=3 WHERE id=?", [&lead.id])?;
     let lead = app.transaction(|db| Run::get(db, &lead.id))?;
-    // 8 requests remain: default is half, an explicit request is clamped.
+    // 7 requests can be shared (one stays with the lead). Each child's share
+    // is reserved from the lead, so the whole tree stays within 11.
     let half = spawn(&lead, json!({"task":"Read."})).await?;
-    assert_eq!(half["budget"], 4);
+    assert_eq!(half["budget"], 3);
+    let lead = app.transaction(|db| Run::get(db, &lead.id))?;
+    assert_eq!(lead.budget, 8);
     let big = spawn(&lead, json!({"task":"Read.","budget":50})).await?;
-    assert_eq!(big["budget"], 8);
-    let small = spawn(&lead, json!({"task":"Read.","budget":2})).await?;
-    assert_eq!(small["budget"], 2);
+    assert_eq!(big["budget"], 4);
+    let lead = app.transaction(|db| Run::get(db, &lead.id))?;
+    assert_eq!(lead.budget, 4);
+    let none = spawn(&lead, json!({"task":"Read.","budget":2})).await;
+    assert!(none.is_err());
     // A child cannot start a grandchild.
     let child = app.transaction(|db| {
         db.execute(

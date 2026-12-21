@@ -508,7 +508,8 @@ mod tests {
                 &run,
                 id,
                 "agent",
-                json!({"task":"Inspect", "budget":1}),
+                // The child keeps one request after reserving its own child.
+                json!({"task":"Inspect", "budget":if owner == parent { 3 } else { 1 }}),
                 &app.shutdown,
             )
             .await?;

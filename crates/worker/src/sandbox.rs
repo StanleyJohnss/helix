@@ -6,9 +6,9 @@
 //!
 //! The profile denies by default. Jobs can read system locations, developer
 //! toolchains found on PATH and the folders the service assigned to the job.
-//! They can write only the project, the assigned scratch and notes folders and
-//! a private per-job HOME and TMPDIR. Network access is off unless the policy
-//! enables it. Paths are passed as `-D` parameters, never spliced into the
+//! They can write only the project (except its git hooks), the assigned
+//! scratch folder and a private per-job HOME and TMPDIR. Notes are read-only.
+//! Network access is off unless the policy enables it. Paths are passed as `-D` parameters, never spliced into the
 //! profile text.
 
 use anyhow::{Result, ensure};
@@ -146,6 +146,18 @@ const HOME_SECRETS: &[&str] = &[
     ".npmrc",
     ".pypirc",
     ".git-credentials",
+    ".cargo/config",
+    ".cargo/config.toml",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".local/share",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    "Library/LaunchAgents",
     "Library/Keychains",
     "Library/Cookies",
     "Library/Application Support",
@@ -184,6 +196,7 @@ const BASE: &str = r#"(version 1)
 "#;
 
 const NETWORK: &str = r#"(allow network*)
+(deny network-outbound (remote unix-socket))
 (allow mach-lookup
   (global-name "com.apple.dnssd.service")
   (global-name "com.apple.mDNSResponder")
@@ -258,8 +271,12 @@ fn readable_tools(env: &BTreeMap<OsString, OsString>, home: Option<&Path>) -> Ve
     };
     if let Some(search) = env.get(OsStr::new("PATH")) {
         for entry in env::split_paths(search) {
+            // A toolchain prefix such as ~/.nvm/versions/node/v24 holds the
+            // libraries its bin folder needs. A folder directly in HOME, such
+            // as ~/.local, also holds other tools' data, so grant only bin.
             if entry.file_name() == Some(OsStr::new("bin"))
                 && let Some(prefix) = entry.parent()
+                && !home.is_some_and(|home| prefix.parent() == Some(home))
             {
                 add(prefix.to_owned());
             }
@@ -321,10 +338,18 @@ pub(crate) fn command(
     if let Some(bin) = grants.helper.parent() {
         read.push(canonical(bin));
     }
-    let mut write = vec![canonical(grants.root), session.home(), session.tmp()];
+    let root = canonical(grants.root);
+    // Confining a job to HOME or one of its parents would expose all of it.
+    ensure!(
+        !home.as_deref().is_some_and(|home| home.starts_with(&root)),
+        "Choose a project folder inside your home folder, not the home folder itself"
+    );
+    let mut write = vec![root.clone(), session.home(), session.tmp()];
     write.extend(grants.scratch.map(canonical));
-    write.extend(grants.notes.map(canonical));
     read.extend(write.iter().cloned());
+    // Jobs may read the run's notes. Only the memory tool changes them, so
+    // a project script cannot plant context for later requests.
+    read.extend(grants.notes.map(canonical));
     profile.rule("allow file-read*", "subpath", &read);
     profile.rule("allow file-write*", "subpath", &write);
     // Cargo takes its package cache lock even offline. Allow only the lock
@@ -349,6 +374,8 @@ pub(crate) fn command(
             &[cargo.join("credentials"), cargo.join("credentials.toml")],
         );
     }
+    // Git hooks run later in the owner's own unconfined git commands.
+    profile.rule("deny file-write*", "subpath", &[root.join(".git/hooks")]);
     // Later rules win, so these override any toolchain folder above.
     if let Some(home) = &home {
         let secrets: Vec<PathBuf> = HOME_SECRETS.iter().map(|s| home.join(s)).collect();
@@ -374,6 +401,9 @@ pub(crate) fn command(
     cmd.env_clear()
         .envs(&passed)
         .env("HOME", session.home())
+        // Git copies hook samples from its template into new repositories.
+        // Hooks are not writable here, so start repositories without them.
+        .env("GIT_TEMPLATE_DIR", session.home())
         .env("TMPDIR", session.tmp())
         .env("PWD", grants.root)
         .env(
@@ -470,7 +500,9 @@ mod tests {
         );
         let dirs = readable_tools(&env, Some(&home));
         assert!(!dirs.contains(&home));
-        assert!(dirs.contains(&PathBuf::from("/Users/someone/.cargo")));
+        // ~/.cargo itself comes from CARGO_HOME, not from a PATH entry.
+        assert!(!dirs.contains(&PathBuf::from("/Users/someone/.cargo")));
+        assert!(dirs.contains(&PathBuf::from("/Users/someone/.cargo/bin")));
         assert!(dirs.contains(&PathBuf::from("/Users/someone/bin")));
     }
 
