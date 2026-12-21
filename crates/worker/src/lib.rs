@@ -9,7 +9,9 @@ mod process;
 mod sandbox;
 mod scratch;
 pub use sandbox::Sandbox;
+mod within;
 pub use scratch::Scratch;
+pub use within::resolve_within;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};

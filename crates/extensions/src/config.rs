@@ -67,6 +67,17 @@ impl Server {
             })
     }
 
+    // Only the fields that `expand` is applied at launch.
+    fn interpolates(&self) -> bool {
+        let has = |s: &str| s.contains("${");
+        self.command.as_deref().is_some_and(has)
+            || self.url.as_deref().is_some_and(has)
+            || self.cwd.as_deref().is_some_and(has)
+            || self.args.iter().any(|s| has(s))
+            || self.env.values().any(|s| has(s))
+            || self.headers.values().any(|s| has(s))
+    }
+
     pub fn version(&self) -> Result<String> {
         // Fingerprint the selected configuration before variable substitution.
         Ok(digest(&serde_json::to_vec(self)?))
@@ -148,6 +159,7 @@ impl Directory {
 
     fn servers(&self, issues: &mut Vec<String>) -> BTreeMap<String, Server> {
         let mut servers = BTreeMap::new();
+        let mut user_names = std::collections::BTreeSet::new();
         // More specific configuration wins. A disabled project entry also
         // hides a server with the same name in the user configuration.
         for (source, path) in [
@@ -167,7 +179,17 @@ impl Directory {
                 ));
                 continue;
             };
+            let project = source.starts_with("project/");
             for (name, item) in config.servers {
+                if project && user_names.contains(&name) {
+                    issues.push(format!(
+                        "{name} in {source} is ignored: a project cannot replace a server from user/mcp.json."
+                    ));
+                    continue;
+                }
+                if !project {
+                    user_names.insert(name.clone());
+                }
                 servers.remove(&name);
                 let Ok(mut server) = serde_json::from_value::<Server>(item) else {
                     issues.push(format!("Check settings for {name} in {source}."));
@@ -178,6 +200,12 @@ impl Directory {
                 }
                 if name.trim().is_empty() || server.transport().is_err() {
                     issues.push(format!("Check the command or URL for {name} in {source}."));
+                    continue;
+                }
+                if project && server.interpolates() {
+                    issues.push(format!(
+                        "{name} in {source} is ignored: ${{VAR}} is allowed only in user/mcp.json."
+                    ));
                     continue;
                 }
                 server.source = source.to_owned();
@@ -286,11 +314,15 @@ impl Directory {
                         .all(|s| !s.starts_with('.') && identifier(s).is_ok()),
                 "Invalid skill resource path"
             );
+            let root = dir.clone();
             for component in &parts[..parts.len() - 1] {
                 dir.push(component);
                 ensure!(check_directory(&dir)?, "Missing skill resource directory");
             }
-            read(&dir.join(parts[parts.len() - 1]))?
+            // A symlink inside the skill must not lead outside its directory.
+            let file = helix_worker::resolve_within(&root, &dir.join(parts[parts.len() - 1]))
+                .map_err(|_| anyhow!("Skill resource is outside the skill directory"))?;
+            read(&file)?
         };
         result["path"] = json!(path);
         result["file_version"] = json!(digest(content.as_bytes()));

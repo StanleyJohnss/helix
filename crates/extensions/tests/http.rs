@@ -18,10 +18,11 @@ async fn round_trip(legacy: bool) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("data");
     let cwd = temp.path().join("project");
-    fs::create_dir_all(&root)?;
-    fs::create_dir_all(cwd.join(".helix"))?;
+    fs::create_dir_all(root.join("extensions"))?;
+    fs::create_dir_all(&cwd)?;
+    // ${VAR} is accepted only in the user configuration.
     fs::write(
-        cwd.join(".helix/mcp.json"),
+        root.join("extensions/mcp.json"),
         serde_json::to_vec(&json!({
             "mcpServers": {
                 "local": {
