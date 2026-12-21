@@ -23,6 +23,7 @@ import SwiftUI
                 case .usage: Text("Usage and activity").font(.headline)
                 case .memory: Text("Working memory").font(.headline)
                 case .shell(let operation): Text(operation.title).font(.headline)
+                case .changes: Text("Changes").font(.headline)
                 case .activityList, .activity:
                     Text(selected?.kind.singular ?? "Activity").font(.headline)
                 }
@@ -41,6 +42,7 @@ import SwiftUI
             switch inspector {
             case .activity, .activityList: activityPanel
             case .shell(let saved): shell(saved).id(saved.id)
+            case .changes(let project): HelixChangesPanel(session: session, project: project).id(project)
             case .memory(let page):
                 HelixMemoryInspector(session: session, page: page)
                     .id(session.threadID)

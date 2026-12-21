@@ -41,6 +41,10 @@ Use **×** in a new draft or **Unlink Project** in the header of an existing cha
 
 The first standalone task creates a local folder at `~/Library/Application Support/org.helix.desktop/chats/<chat ID>/workspace`. Choose **Show Chat Files** in the chat’s shortcut menu to reveal it. This folder survives unlinking and history deletion. For temporary command files use the separate `$HELIX_SCRATCH` directory. Use the shorter `$TMPDIR` for sockets. A monthly sweep removes eligible temporary directories more than 30 days after their tasks finish.
 
+## Working copies and Changes
+
+A project with a folder outside Helix storage runs its tasks in a working copy, an APFS clone of the folder. Edits stay in the copy until you review them. Choose **Review Changes…** in the project’s shortcut menu, or **View → Review Changes** for the open chat’s project, to open the Changes panel beside the chat. It lists each changed file with its status, warns about files changed in the original since the copy was made and files that can run code (git hooks, build scripts, `.envrc`), and shows the selected file’s diff. **Apply Selected** copies the checked files to the original folder, exactly as reviewed. A file that changed after you loaded the list is skipped, so refresh and review it again. **Discard All…** replaces the copy with a fresh clone of the original and fails while a task runs in the project. **Trust Project…** makes tasks edit the original folder directly and run project code against it. **Stop Trusting Project** returns to a working copy.
+
 ## Window and data controls
 
 - Long chats open with recent activity. Choose **Show earlier activity** at the top of the chat to load the previous page. The interface keeps the current reading position as it adds older events. Open questions and controls for ongoing work remain available even when the original event is on an earlier page.

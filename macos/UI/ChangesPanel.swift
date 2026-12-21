@@ -1,0 +1,318 @@
+import AppKit
+import SwiftUI
+
+/// Review of a project's working copy. The service owns the diff; this view
+/// only lists it and asks the service to apply, discard or refresh.
+@MainActor final class HelixChangesModel: ObservableObject {
+    struct File: Identifiable {
+        let path: String
+        let status: String
+        let conflict: Bool
+        let runsCode: Bool
+        let applicable: Bool
+        let diff: String?
+        let note: String?
+        let digest: String
+        var id: String { path }
+    }
+
+    @Published var loading = false
+    @Published var loaded = false
+    @Published var copy = false
+    @Published var trusted = false
+    @Published var original = ""
+    @Published var files: [File] = []
+    @Published var truncated = false
+    @Published var checked: Set<String> = []
+    @Published var selection: String?
+    @Published var message: String?
+    @Published var error: String?
+    @Published var skipped: [(path: String, reason: String)] = []
+
+    let project: String
+    private let session: HelixSession
+    init(session: HelixSession, project: String) {
+        self.session = session
+        self.project = project
+    }
+
+    func refresh() async {
+        loading = true
+        defer { loading = false }
+        do {
+            let value = try await session.transport.send("project.changes", ["project": project])
+            guard let result = value as? HelixObject else { return }
+            copy = result.flag("copy")
+            trusted = result.flag("trusted")
+            original = result.string("original")
+            truncated = result.flag("truncated")
+            files = result.rows("files").map {
+                File(path: $0.string("path"), status: $0.string("status"), conflict: $0.flag("conflict"),
+                     runsCode: $0.flag("runs_code"), applicable: $0.flag("applicable"),
+                     diff: $0["diff"] as? String, note: $0["note"] as? String, digest: $0.string("digest"))
+            }
+            let known = Set(files.map(\.path))
+            let applicable = Set(files.filter(\.applicable).map(\.path))
+            checked = loaded ? checked.intersection(applicable) : applicable
+            if let selection, !known.contains(selection) { self.selection = nil }
+            if selection == nil { selection = files.first?.path }
+            loaded = true
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    /// Sends the digest received with the diff on screen, so the service applies
+    /// exactly the version that was reviewed.
+    func apply() async {
+        let chosen = files.filter { checked.contains($0.path) }
+        guard !chosen.isEmpty else { return }
+        loading = true
+        message = nil
+        let payload: [HelixObject] = chosen.map { ["path": $0.path, "digest": $0.digest] }
+        do {
+            let value = try await session.transport.send("project.apply", ["project": project, "files": payload])
+            let result = value as? HelixObject ?? [:]
+            let applied = result.strings("applied")
+            skipped = result.rows("skipped").map { ($0.string("path"), $0.string("reason")) }
+            message = applied.isEmpty ? nil : "Applied \(applied.count) \(applied.count == 1 ? "file" : "files") to the original folder."
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+        loading = false
+        await refresh()
+    }
+
+    func discard() async {
+        loading = true
+        do {
+            _ = try await session.transport.send("project.discard", ["project": project])
+            skipped = []
+            message = "Working copy replaced with a fresh copy of the original."
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+        loading = false
+        await refresh()
+    }
+}
+
+@MainActor struct HelixChangesPanel: View {
+    @ObservedObject var session: HelixSession
+    @StateObject private var model: HelixChangesModel
+    @State private var confirmDiscard = false
+
+    init(session: HelixSession, project: String) {
+        self.session = session
+        _model = StateObject(wrappedValue: HelixChangesModel(session: session, project: project))
+    }
+
+    private var projectRecord: HelixObject? { session.projects.first { $0.recordID == model.project } }
+    private var snapshotCopy: Bool { projectRecord?.flag("copy") == true }
+    private var snapshotTrusted: Bool { projectRecord?.flag("trusted") == true }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            if let error = model.error {
+                Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                Divider()
+            }
+            content
+        }
+        .task(id: model.project) { await model.refresh() }
+        // A trust change or a new copy alters what is reviewable; follow the snapshot.
+        .onChange(of: snapshotCopy) { Task { await model.refresh() } }
+        .onChange(of: snapshotTrusted) { Task { await model.refresh() } }
+        .confirmationDialog("Discard all changes?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("Discard All", role: .destructive) { Task { await model.discard() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The working copy is replaced with a fresh copy of the original folder. Every change in it is lost. The original folder is not touched.")
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(projectRecord?.string("name") ?? "Project").font(.callout.weight(.medium)).lineLimit(1)
+                if !model.original.isEmpty {
+                    Text(verbatim: model.original).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(model.original)
+                }
+            }
+            Spacer(minLength: 0)
+            if model.loading { ProgressView().controlSize(.small) }
+            HelixIconButton("arrow.clockwise", "Refresh", size: 25) { Task { await model.refresh() } }
+                .disabled(model.loading || !session.connected)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    @ViewBuilder private var content: some View {
+        if !model.loaded {
+            if model.error == nil { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            else { Spacer() }
+        } else if !model.copy {
+            ContentUnavailableView {
+                Label(model.trusted ? "This project works in place" : "No working copy", systemImage: "folder")
+            } description: {
+                Text(model.trusted
+                     ? "Tasks edit the original folder directly, so there is nothing to review here."
+                     : "Changes appear here once a task has edited this project.")
+            }
+        } else if model.files.isEmpty {
+            VStack(spacing: 10) {
+                ContentUnavailableView("No changes", systemImage: "checkmark.circle")
+                notices
+                Spacer(minLength: 0)
+            }
+        } else {
+            VStack(spacing: 0) {
+                list
+                Divider()
+                diff
+                Divider()
+                footer
+            }
+        }
+    }
+
+    private var list: some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(model.files) { file in row(file) }
+            }
+            .padding(.vertical, 4)
+        }
+        .frame(maxHeight: 210)
+    }
+
+    private func row(_ file: HelixChangesModel.File) -> some View {
+        let selected = model.selection == file.path
+        return HStack(alignment: .top, spacing: 8) {
+            Toggle("Apply \(file.path)", isOn: Binding(
+                get: { model.checked.contains(file.path) },
+                set: { if $0 { model.checked.insert(file.path) } else { model.checked.remove(file.path) } }
+            ))
+            .toggleStyle(.checkbox).labelsHidden().disabled(!file.applicable).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(verbatim: file.path).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    badge(file.status)
+                }
+                if file.conflict { warning("Changed in the original since the copy was made", "exclamationmark.arrow.triangle.2.circlepath") }
+                if file.runsCode {
+                    warning("This file can run code, e.g. git hooks, build scripts, .envrc — review carefully", "exclamationmark.triangle.fill")
+                }
+                if !file.applicable, let note = file.note, !note.isEmpty { warning(note, "info.circle") }
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 5)
+        .background(selected ? Color.helixTint : .clear)
+        .contentShape(Rectangle())
+        .onTapGesture { model.selection = file.path }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func badge(_ status: String) -> some View {
+        let title: String
+        switch status {
+        case "added": title = "Added"
+        case "modified": title = "Modified"
+        case "deleted": title = "Deleted"
+        case "mode": title = "Mode"
+        case "symlink": title = "Symlink"
+        case "binary": title = "Binary"
+        default: title = status.capitalized
+        }
+        return Text(title).font(.caption2.weight(.medium)).foregroundStyle(Color.helixChipText)
+            .padding(.horizontal, 6).padding(.vertical, 1).background(Color.helixChip, in: Capsule())
+    }
+
+    private func warning(_ text: String, _ symbol: String) -> some View {
+        Label { Text(text).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: symbol) }
+            .font(.caption).foregroundStyle(Color.orange)
+    }
+
+    @ViewBuilder private var diff: some View {
+        if let file = model.files.first(where: { $0.path == model.selection }) {
+            if let text = file.diff, !text.isEmpty {
+                ScrollView([.vertical, .horizontal]) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, line in
+                            Text(verbatim: String(line)).font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(Self.color(for: line))
+                                .padding(.horizontal, 8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Self.background(for: line))
+                        }
+                    }
+                    .textSelection(.enabled)
+                    .padding(.vertical, 4)
+                }
+                .frame(maxHeight: .infinity)
+            } else {
+                Text(file.note ?? "No text diff for this file.").font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center).padding(12)
+            }
+        } else {
+            Spacer()
+        }
+    }
+
+    private static func color(for line: Substring) -> Color {
+        if line.hasPrefix("+++") || line.hasPrefix("---") { return .secondary }
+        if line.hasPrefix("+") { return Color(nsColor: .systemGreen) }
+        if line.hasPrefix("-") { return Color(nsColor: .systemRed) }
+        if line.hasPrefix("@@") { return Color(nsColor: .systemTeal) }
+        return Color.helixOutput
+    }
+
+    private static func background(for line: Substring) -> Color {
+        if line.hasPrefix("+++") || line.hasPrefix("---") { return .clear }
+        if line.hasPrefix("+") { return Color(nsColor: .systemGreen).opacity(0.10) }
+        if line.hasPrefix("-") { return Color(nsColor: .systemRed).opacity(0.10) }
+        return .clear
+    }
+
+    @ViewBuilder private var notices: some View {
+        if let message = model.message { Text(message).font(.callout).foregroundStyle(.secondary).padding(.horizontal, 12) }
+        if !model.skipped.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Skipped").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                ForEach(Array(model.skipped.enumerated()), id: \.offset) { _, item in
+                    Text(verbatim: "\(item.path): \(item.reason)").font(.caption).foregroundStyle(Color.orange)
+                        .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12)
+        }
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            notices
+            if model.truncated {
+                Text("The list is truncated. Apply these files, then refresh to see the rest.")
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
+            }
+            HStack {
+                Button("Discard All…", role: .destructive) { confirmDiscard = true }
+                Spacer()
+                Button("Apply Selected") { Task { await model.apply() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.checked.isEmpty)
+            }
+            .disabled(model.loading || !session.connected)
+            .padding(.horizontal, 12)
+        }
+        .padding(.vertical, 10)
+    }
+}

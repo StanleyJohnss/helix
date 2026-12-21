@@ -15,6 +15,7 @@ enum HelixInspector {
     case usage
     case memory(HelixMemoryPage)
     case shell(HelixOperation)
+    case changes(String)
 
     var isActivityDetail: Bool {
         if case .activity = self { return true }
@@ -24,7 +25,7 @@ enum HelixInspector {
     var isActivity: Bool {
         switch self {
         case .activityList, .activity: true
-        case .usage, .memory, .shell: false
+        case .usage, .memory, .shell, .changes: false
         }
     }
 }

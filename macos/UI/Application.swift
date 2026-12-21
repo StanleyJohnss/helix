@@ -369,6 +369,7 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Usage and Activity", action: #selector(showUsage), keyEquivalent: "u")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Working Memory", action: #selector(showMemory), keyEquivalent: "").target = self
+        view.addItem(withTitle: "Review Changes", action: #selector(showChanges), keyEquivalent: "").target = self
         view.addItem(withTitle: "Stop Task", action: #selector(stopTask), keyEquivalent: ".").target = self
         view.addItem(withTitle: "Take Control", action: #selector(takeControl), keyEquivalent: "").target = self
         view.addItem(.separator())
@@ -505,6 +506,11 @@ enum HelixRestartError: LocalizedError {
         showMain()
         session.inspector = .usage
     }
+    @objc private func showChanges() {
+        guard session.current, let project = session.project else { return }
+        showMain()
+        session.inspector = .changes(project.recordID)
+    }
     @objc private func showMemory() {
         guard session.current else { return }
         showMain()
@@ -513,6 +519,7 @@ enum HelixRestartError: LocalizedError {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(showMemory): return session.current
+        case #selector(showChanges): return session.current && session.project != nil
         case #selector(stopTask): return session.connected && session.active != nil
         case #selector(takeControl): return HelixBrowserBroker.shared.hasControl
         default: return true

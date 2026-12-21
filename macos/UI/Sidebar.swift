@@ -309,6 +309,7 @@ struct HelixSidebarContent {
     let toggle: () -> Void
     let create: () -> Void
     @State private var hover = false
+    @State private var confirmTrust = false
 
     var body: some View {
         HStack(spacing: 2) {
@@ -340,7 +341,24 @@ struct HelixSidebarContent {
             Button("New Chat in Project", action: create).disabled(!session.connected)
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.string("path"))]) }
             Divider()
+            Button("Review Changes…") { session.inspector = .changes(project.recordID) }.disabled(!session.connected)
+            if project.flag("trusted") {
+                Button("Stop Trusting Project") {
+                    session.request("project.trust", ["project": project.recordID, "trusted": false], key: "trust-" + project.recordID)
+                }.disabled(!session.connected)
+            } else {
+                Button("Trust Project…") { confirmTrust = true }.disabled(!session.connected)
+            }
+            Divider()
             Button("Delete Project…", role: .destructive) { session.dialog = .deleteProject(project) }
+        }
+        .confirmationDialog("Trust “\(project.string("name"))”?", isPresented: $confirmTrust, titleVisibility: .visible) {
+            Button("Trust Project") {
+                session.request("project.trust", ["project": project.recordID, "trusted": true], key: "trust-" + project.recordID)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Tasks will edit the original folder directly, without a working copy to review first, and project code (build scripts, git hooks, .envrc) runs against it.")
         }
     }
 }
