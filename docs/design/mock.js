@@ -95,7 +95,7 @@ const tasks = [
 const S = {
   chat: 'wake', view: 'chat', model: 0, effort: 2, side: true,
   running: false, runChat: null, timers: [], t0: 0, task: 'triage',
-  convs: { wake: [ { type: 'user', s: 'After the Mac wakes from sleep, the wake helper sometimes fires the same scheduled task twice. Find the cause and fix it, with a test that fails before the fix.' }, wakeRun, { type: 'reply', b: wakeReply, done: false } ] }
+  convs: { wake: [ { type: 'user', s: 'After the Mac wakes from sleep, the wake helper sometimes fires the same scheduled task twice. Find the cause and fix it, with a test that fails before the fix.' }, wakeRun, { type: 'reply', b: wakeReply, done: true } ] }
 };
 for (const [k, [q, a]] of Object.entries(shortConv)) S.convs[k] = [ { type: 'user', s: q }, { type: 'run', title: 'Worked for 41s', meta: '2 commands', open: false, steps: [ { k: 'read', t: 'Read 2 files', d: 'context gathered', dur: '0.1s' }, { k: 'cmd', t: 'rg -n "zone" service/src', dur: '0.1s', out: 'service/src/planner/zone.rs:12: pub struct Zone(Tz);' } ] }, { type: 'reply', b: [ { t: 'p', s: a } ], done: true } ];
 
@@ -108,7 +108,7 @@ document.body.insertAdjacentHTML('afterbegin', `
     <div class="brand"><span class="mark">${C.logo || ''}</span><span class="wm">${C.word || 'Helix'}</span>
       <button class="ib" data-act="side" title="Hide sidebar (⌘\\)" aria-label="Hide sidebar">${ic('side')}</button></div>
     <nav class="nav">
-      <button class="nv" data-act="new">${ic('compose')}<span>New chat</span><kbd>⌘N</kbd></button>
+      <button class="nv" data-act="new">${ic('compose')}<span>New chat</span><kbd>⌥N</kbd></button>
       <button class="nv" data-act="palette">${ic('search')}<span>Go to…</span><kbd>⌘K</kbd></button>
       <button class="nv" data-act="second" id="nvSecond">${ic(C.secondary === 'settings' ? 'gear' : 'clock')}<span>${secName}</span>${C.secondary === 'settings' ? '' : '<span class="badge">4</span>'}<kbd>⌘2</kbd></button>
     </nav>
@@ -136,7 +136,7 @@ document.body.insertAdjacentHTML('afterbegin', `
           <button type="button" class="chip mdl" data-act="model" id="modelBtn" aria-haspopup="listbox"><span id="modelName"></span>${ic('chevd')}</button>
           <button type="submit" class="send" id="send" aria-label="Send">${ic('up')}</button>
         </div>
-        <div class="pop" id="modelPop" role="listbox" aria-label="Model"></div>
+        <div class="pop" id="modelPop" inert role="listbox" aria-label="Model"></div>
       </form>
       <div class="keys"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>⌘E</kbd> log</span><span><kbd>esc</kbd> stop</span></div>
       </div>
@@ -144,8 +144,8 @@ document.body.insertAdjacentHTML('afterbegin', `
     <section class="view vsecond" id="vsecond" hidden></section>
   </main>
 </div>
-<div class="pal" id="pal" hidden><div class="pbox" role="dialog" aria-label="Go to">
-  <div class="pin">${ic('search')}<input id="pq" placeholder="Jump to a chat or run a command" aria-label="Search"></div>
+<div class="pal" id="pal" hidden><div class="pbox" role="dialog" aria-modal="true" aria-label="Go to">
+  <div class="pin">${ic('search')}<input id="pq" role="combobox" aria-controls="plist" aria-expanded="true" autocomplete="off" placeholder="Jump to a chat or run a command" aria-label="Search"></div>
   <div class="plist" id="plist" role="listbox"></div>
   <div class="pfoot"><span><kbd>↑↓</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span></div>
 </div></div>`);
@@ -167,15 +167,16 @@ function stepHTML(s, i) {
   const has = s.out || s.diff;
   const icon = { cmd: 'term', read: 'file', edit: 'edit', web: 'globe' }[s.k];
   const right = s.state === 'run' ? '<span class="spin"></span>' : s.ok === false ? `<span class="exit">exit ${s.code}</span>` : esc(s.dur || '');
+  const disclosure = has ? `data-act="step" aria-expanded="${!!s.open}"` : 'disabled';
   const body = s.diff ? s.diff.split('\n').map(l => `<span class="${l[0] === '+' ? 'da' : l[0] === '-' ? 'dr' : l[0] === '@' ? 'dh2' : ''}">${esc(l)}</span>`).join('\n') : esc(s.out || '');
   return `<li class="step k-${s.k}${s.ok === false ? ' bad' : ''}${s.open ? ' open' : ''}" data-i="${i}">
-    <button class="sh"${has ? ' data-act="step"' : ' tabindex="-1"'}>${ic(icon)}<span class="sl">${s.k === 'cmd' ? `<code>${esc(s.t)}</code>` : esc(s.t)}${s.d ? ` <span class="sd">${esc(s.d)}</span>` : ''}</span><span class="sx">${right}</span>${has ? `<span class="cv">${ic('chevd')}</span>` : '<span class="cv"></span>'}</button>
+    <button class="sh" ${disclosure}>${ic(icon)}<span class="sl">${s.k === 'cmd' ? `<code>${esc(s.t)}</code>` : esc(s.t)}${s.d ? ` <span class="sd">${esc(s.d)}</span>` : ''}</span><span class="sx">${right}</span>${has ? `<span class="cv">${ic('chevd')}</span>` : '<span class="cv"></span>'}</button>
     ${has ? `<div class="sb"><div class="si"><pre>${body}</pre></div></div>` : ''}</li>`;
 }
 function runHTML(r, i) {
-  const t = r.live ? `Working · ${clock()}` : r.stopped ? 'Stopped' : esc(r.title).replace(/(\d[\dms ]*)$/, '<span class="num">$1</span>');
+  const t = r.live ? `Working · ${clock()}` : r.stopped ? 'Stopped by you' : esc(r.title).replace(/(\d[\dms ]*)$/, '<span class="num">$1</span>');
   return `<div class="run${r.open ? ' open' : ''}${r.live ? ' live' : ''}" data-run="${i}">
-    <button class="rh" data-act="run" aria-expanded="${!!r.open}"><span class="ri">${r.live ? '<span class="spin"></span>' : ic(r.stopped ? 'stop' : 'check')}</span><span class="rt">${t}</span><span class="rm">${esc(r.meta || '')}</span><span class="cv">${ic('chevd')}</span></button>
+    <button class="rh" data-act="run" aria-expanded="${!!r.open}"><span class="ri${r.stopped ? ' stopped' : ''}">${r.live ? '<span class="spin"></span>' : ic(r.stopped ? 'stop' : 'check')}</span><span class="rt">${t}</span><span class="rm">${esc(r.meta || '')}</span><span class="cv">${ic('chevd')}</span></button>
     <div class="rb"><div class="rin"><ol class="steps">${r.steps.map(stepHTML).join('')}</ol></div></div></div>`;
 }
 function blocksHTML(b) {
@@ -203,7 +204,7 @@ function renderThread() {
   thread.innerHTML = conv.map((m, i) => m.type === 'user' ? `<div class="msg user"><div class="bub">${inl(m.s)}</div><span class="um">${m.at || '10:42'}</span></div>`
     : m.type === 'run' ? runHTML(m, i)
     : `<div class="msg agent" data-reply="${i}"><div class="md">${m.done ? blocksHTML(m.b) : ''}</div></div>`).join('');
-  conv.forEach((m, i) => { if (m.type === 'reply' && !m.done && !m.streaming) stream(m, $(`[data-reply="${i}"] .md`)); });
+  conv.forEach((m, i) => { if (m.type === 'reply' && !m.done) stream(m, $(`[data-reply="${i}"] .md`)); });
 }
 function crumb() {
   if (S.view === 'second') return `<b>${secName}</b>`;
@@ -217,12 +218,11 @@ const toBottom = () => { scroller.scrollTop = scroller.scrollHeight; };
 // streaming: ~420 chars/s, rendered per animation frame
 function stream(m, el) {
   if (!el) return;
-  m.streaming = true;
   const total = m.b.reduce((n, x) => n + x.s.length, 0);
   let shown = 0, last = performance.now();
   const chat = S.chat;
   const tick = now => {
-    if (S.chat !== chat || !el.isConnected) { m.streaming = false; return; }
+    if (S.chat !== chat || !el.isConnected) return;
     shown = reduce ? total : Math.min(total, shown + Math.max(1, Math.round((now - last) * 0.42)));
     last = now;
     let left = shown; const part = [];
@@ -230,7 +230,7 @@ function stream(m, el) {
     const stick = nearBottom();
     el.innerHTML = blocksHTML(part) + (shown < total ? '<span class="caret"></span>' : '');
     if (stick) toBottom();
-    if (shown < total) requestAnimationFrame(tick); else { m.done = true; m.streaming = false; }
+    if (shown < total) requestAnimationFrame(tick); else m.done = true;
   };
   requestAnimationFrame(tick);
 }
@@ -291,7 +291,7 @@ function stop() {
   S.timers.forEach(clearTimeout); S.timers = [];
   const conv = S.convs[S.runChat]; const run = conv.findLast(m => m.type === 'run');
   run.steps.forEach(x => x.state = '');
-  Object.assign(run, { live: false, stopped: true, meta: 'Stopped by you' });
+  Object.assign(run, { live: false, stopped: true, meta: '' });
   S.running = false; show();
 }
 function redrawRun(i) {
@@ -303,19 +303,24 @@ function redrawRun(i) {
 }
 
 // ---------- model + effort ----------
+function checkRadio(button, checked) {
+  button.tabIndex = checked ? 0 : -1;
+  button.setAttribute('aria-checked', checked);
+}
 function renderModel() {
   $('#modelName').textContent = models[S.model].s;
   $('#modelPop').innerHTML = models.map((m, i) => `<button type="button" role="option" class="opt${i === S.model ? ' sel' : ''}" data-model="${i}" aria-selected="${i === S.model}"><span><b>${m.n}</b><small>${m.d}</small></span><kbd>${i + 1}</kbd>${i === S.model ? ic('check') : ''}</button>`).join('');
   $('#eff').style.setProperty('--i', S.effort);
-  $$('#eff [data-eff]').forEach(b => b.setAttribute('aria-checked', +b.dataset.eff === S.effort));
+  $$('#eff [data-eff]').forEach(b => checkRadio(b, +b.dataset.eff === S.effort));
 }
 let popIdx = 0;
-function pop(open) {
+function pop(open, restore = true) {
   const p = $('#modelPop');
   open = open ?? !p.classList.contains('on');
+  p.inert = !open;
   p.classList.toggle('on', open);
   $('#modelBtn').setAttribute('aria-expanded', open);
-  if (open) { popIdx = S.model; focusOpt(); } else input.focus();
+  if (open) { popIdx = S.model; focusOpt(); } else if (restore) input.focus();
 }
 const focusOpt = () => $$('#modelPop .opt')[popIdx]?.focus();
 
@@ -323,7 +328,7 @@ const focusOpt = () => $$('#modelPop .opt')[popIdx]?.focus();
 let palItems = [], palIdx = 0;
 function palData() {
   return [
-    { g: 'Actions', t: 'New chat', k: '⌘N', f: newChat },
+    { g: 'Actions', t: 'New chat', k: '⌥N', f: newChat },
     { g: 'Actions', t: `Open ${secName}`, k: '⌘2', f: () => go('second') },
     { g: 'Actions', t: 'Toggle sidebar', k: '⌘\\', f: toggleSide },
     { g: 'Actions', t: 'Expand or collapse the log', k: '⌘E', f: toggleLogs },
@@ -338,19 +343,47 @@ function renderPal() {
   palIdx = Math.min(palIdx, Math.max(0, palItems.length - 1));
   let g = '';
   $('#plist').innerHTML = palItems.length ? palItems.map((x, i) => (x.g !== g ? `<div class="pg">${(g = x.g)}</div>` : '') +
-    `<button class="pi${i === palIdx ? ' on' : ''}" data-pi="${i}" role="option"><span>${esc(x.t)}</span>${x.sub ? `<small>${esc(x.sub)}</small>` : ''}${x.k ? `<kbd>${x.k}</kbd>` : ''}</button>`).join('') : '<div class="pnone">Nothing found</div>';
+    `<button class="pi${i === palIdx ? ' on' : ''}" id="choice-${i}" aria-selected="${i === palIdx}" tabindex="-1" data-pi="${i}" role="option"><span>${esc(x.t)}</span>${x.sub ? `<small>${esc(x.sub)}</small>` : ''}${x.k ? `<kbd>${x.k}</kbd>` : ''}</button>`).join('') : '<div class="pnone">Nothing found</div>';
+  $('#plist').scrollTop = 0;
+  if (palItems.length) $('#pq').setAttribute('aria-activedescendant', 'choice-' + palIdx);
+  else $('#pq').removeAttribute('aria-activedescendant');
 }
+// Keep the search field focused while moving through results.
+function selectChoice(i) {
+  const prev = $('.pi.on');
+  prev?.classList.remove('on');
+  prev?.setAttribute('aria-selected', 'false');
+  palIdx = i;
+  const next = $('#choice-' + i);
+  next.classList.add('on');
+  next.setAttribute('aria-selected', 'true');
+  $('#pq').setAttribute('aria-activedescendant', next.id);
+}
+$('#plist').addEventListener('pointermove', e => {
+  const row = e.target.closest('.pi');
+  if (row && +row.dataset.pi !== palIdx) selectChoice(+row.dataset.pi);
+});
+let previousFocus;
 function palette(open) {
   const p = $('#pal');
   open = open ?? p.hidden;
+  if (open) {
+    if (!$('#modelPop').inert) pop(false);
+    previousFocus = document.activeElement;
+  }
+  $('#app').inert = open;
   p.hidden = !open;
+  if (!open) previousFocus?.focus();
   if (open) { $('#pq').value = ''; palIdx = 0; renderPal(); $('#pq').focus(); }
 }
-function palMove(d) { palIdx = (palIdx + d + palItems.length) % palItems.length; renderPal(); $('.pi.on')?.scrollIntoView({ block: 'nearest' }); }
+function palMove(d) { if (!palItems.length) return; selectChoice((palIdx + d + palItems.length) % palItems.length); $('.pi.on')?.scrollIntoView({ block: 'nearest' }); }
 function palRun(i) { const x = palItems[i]; if (!x) return; palette(false); x.f(); }
 
 // ---------- navigation ----------
+const narrow = matchMedia('(max-width:720px)');
 function show() {
+  pop(false, false);
+  if (narrow.matches && !S.side) toggleSide();
   renderTree();
   $('#crumb').innerHTML = crumb();
   $('#vchat').hidden = S.view !== 'chat';
@@ -390,17 +423,28 @@ function detailHTML(t) {
     <div class="acts"><button class="btn pri" data-act="runnow"${t.run ? ' disabled' : ''}>${ic('play')}Run now</button><button class="btn" data-act="pause">${t.on ? 'Pause' : 'Resume'}</button></div>
     <div class="histl"><div class="gh">Run history</div>${t.hist.length ? t.hist.slice().reverse().slice(0, 5).map((h, i) => `<div class="hr">${dot(h)}<span>${['Today 08:30', 'Fri 08:30', 'Thu 08:30', 'Wed 08:30', 'Tue 08:30'][i]}</span><small>${{ ok: 'Succeeded · 1m 12s', fail: 'Failed · exit 1', skip: 'Skipped · Mac asleep' }[h]}</small></div>`).join('') : '<p class="muted">No runs yet.</p>'}</div></div>`;
 }
+function toggleTask(x) {
+  if (x.on) x.resumeAt = x.next;
+  x.on = !x.on;
+  x.next = x.on ? (x.resumeAt || 'Today 23:00') : 'Paused';
+  renderSchedules();
+}
 function renderSchedules() {
+  const active = document.activeElement;
+  const row = active.closest('[data-task]');
+  const restore = row ? `[data-task="${row.dataset.task}"] ${active.matches('.tg') ? '.tg' : '.tn'}`
+    : active.closest('.acts') ? `.acts [data-act="${active.dataset.act}"]` : null;
   const t = tasks.find(x => x.id === S.task);
   $('#vsecond').innerHTML = `<div class="sec sched">
     <div class="sech"><div><h1>Schedules</h1><p>Each run starts a new chat and uses your ChatGPT plan.</p></div><button class="btn pri" data-act="newtask">${ic('plus')}New task</button></div>
     ${C.schedStrip ? weekStrip() : ''}
     <div class="sbody"><ul class="tasks" role="list">${tasks.map(x => `<li class="task${x.id === S.task ? ' on' : ''}${x.on ? '' : ' paused'}" data-task="${x.id}">
-      <button class="tg${x.on ? ' y' : ''}" data-act="toggle" role="switch" aria-checked="${x.on}" aria-label="Enabled"></button>
-      <div class="tn"><b>${esc(x.name)}</b><span>${esc(x.cad)}</span></div>
+      <button class="tg${x.on ? ' y' : ''}" data-act="toggle" role="switch" aria-checked="${x.on}" aria-label="Enable ${esc(x.name)}"></button>
+      <button class="tn" data-act="selectTask" aria-pressed="${x.id === S.task}"><b>${esc(x.name)}</b><span>${esc(x.cad)}</span></button>
       <div class="hist">${x.hist.slice(-7).map(dot).join('')}</div>
       <div class="nx">${x.run ? '<span class="spin"></span>' : esc(x.next)}</div></li>`).join('')}</ul>
     <div class="detail">${detailHTML(t)}</div></div></div>`;
+  if (restore) $(restore)?.focus({ preventScroll: true });
 }
 
 // ---------- secondary: settings ----------
@@ -439,7 +483,8 @@ const renderSecond = () => C.secondary === 'settings' ? renderSettings() : rende
 // ---------- events ----------
 document.addEventListener('click', e => {
   const t = e.target.closest('.accsw [data-accent],[data-act],[data-chat],[data-model],[data-eff],[data-pi],[data-sug],[data-task],[data-sec],[data-seg]');
-  if (!e.target.closest('#modelPop,#modelBtn')) $('#modelPop').classList.remove('on');
+  if (!e.target.closest('#modelPop,#modelBtn')) pop(false, false);
+  if (narrow.matches && !S.side && e.target.closest('.main') && t?.dataset.act !== 'side') toggleSide();
   if (e.target.id === 'pal') return palette(false);
   if (!t) return;
   const d = t.dataset;
@@ -471,10 +516,11 @@ document.addEventListener('click', e => {
     }
     case 'step': {
       const li = t.closest('.step'), r = S.convs[S.chat][+t.closest('.run').dataset.run], s = r.steps[+li.dataset.i];
-      s.open = !s.open; li.classList.toggle('open', s.open); return;
+      s.open = !s.open; li.classList.toggle('open', s.open); t.setAttribute('aria-expanded', s.open); return;
     }
-    case 'toggle': { const x = tasks.find(y => y.id === t.closest('[data-task]').dataset.task); x.on = !x.on; x.next = x.on ? (x.id === 'memory' ? 'Today 23:00' : x.next) : 'Paused'; return renderSchedules(); }
-    case 'pause': { const x = tasks.find(y => y.id === S.task); x.on = !x.on; x.next = x.on ? 'Today 23:00' : 'Paused'; return renderSchedules(); }
+    case 'selectTask': S.task = t.closest('[data-task]').dataset.task; return renderSchedules();
+    case 'toggle': { const x = tasks.find(y => y.id === t.closest('[data-task]').dataset.task); return toggleTask(x); }
+    case 'pause': { const x = tasks.find(y => y.id === S.task); return toggleTask(x); }
     case 'runnow': {
       const x = tasks.find(y => y.id === S.task); x.run = true; renderSchedules();
       setTimeout(() => { x.run = false; x.hist.push('ok'); if (S.view === 'second') renderSchedules(); }, 2600); return;
@@ -501,15 +547,29 @@ input.addEventListener('keydown', e => {
 document.addEventListener('keydown', e => {
   const mod = e.metaKey || e.ctrlKey, k = e.key.toLowerCase();
   const palOpen = !$('#pal').hidden, popOpen = $('#modelPop').classList.contains('on');
+  if (e.isComposing) return;
   if (palOpen) {
+    if (e.key === 'Tab') { e.preventDefault(); return $('#pq').focus(); }
+    if (mod && k === 'k') { e.preventDefault(); return palette(false); }
     if (e.key === 'ArrowDown') { e.preventDefault(); return palMove(1); }
     if (e.key === 'ArrowUp') { e.preventDefault(); return palMove(-1); }
     if (e.key === 'Enter') { e.preventDefault(); return palRun(palIdx); }
     if (e.key === 'Escape') { e.preventDefault(); return palette(false); }
+    return;
+  }
+  const group = e.target.closest('[role="radiogroup"]');
+  if (group && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) {
+    e.preventDefault();
+    const radios = [...group.querySelectorAll('button')];
+    const delta = ['ArrowLeft','ArrowUp'].includes(e.key) ? -1 : 1;
+    const radio = radios[(radios.indexOf(e.target) + delta + radios.length) % radios.length];
+    radio.click();
+    return radio.focus();
   }
   if (popOpen) {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); popIdx = (popIdx + (e.key === 'ArrowDown' ? 1 : -1) + models.length) % models.length; return focusOpt(); }
-    if (/^[1-3]$/.test(e.key)) { S.model = +e.key - 1; renderModel(); return pop(false); }
+    if (e.key === 'Tab') { e.preventDefault(); return pop(false); }
+    if (!mod && /^[1-3]$/.test(e.key)) { e.preventDefault(); S.model = +e.key - 1; renderModel(); return pop(false); }
     if (e.key === 'Escape') { e.preventDefault(); return pop(false); }
   }
   if (mod && k === 'k') { e.preventDefault(); return palette(); }
@@ -520,6 +580,7 @@ document.addEventListener('keydown', e => {
   if (mod && k === 'e') { e.preventDefault(); return toggleLogs(); }
   if (mod && k === 'm') { e.preventDefault(); go('chat'); return pop(true); }
   if (e.altKey && /^Digit[1-3]$/.test(e.code) && !S.chat) { e.preventDefault(); $$('.sug')[+e.code.slice(5) - 1]?.click(); return; }
+  if (e.key === 'Escape' && narrow.matches && !S.side) return toggleSide();
   if (e.key === 'Escape' && S.running) { e.preventDefault(); return stop(); }
   if (mod && e.key === '.') { e.preventDefault(); return stop(); }
   if (e.key === '/' && document.activeElement === document.body) { e.preventDefault(); go('chat'); input.focus(); }
@@ -528,7 +589,7 @@ document.addEventListener('keydown', e => {
 // review-only accent switcher, remembered per viewer
 function setAccent(id) {
   document.documentElement.dataset.accent = id;
-  $$('.accsw [data-accent]').forEach(b => b.setAttribute('aria-checked', b.dataset.accent === id));
+  $$('.accsw [data-accent]').forEach(b => checkRadio(b, b.dataset.accent === id));
   try { localStorage.setItem('helix-accent', id); } catch {}
 }
 if (C.accents) { let a = C.accents[0].id; try { a = localStorage.getItem('helix-accent') || a; } catch {} setAccent(C.accents.some(x => x.id === a) ? a : C.accents[0].id); }
