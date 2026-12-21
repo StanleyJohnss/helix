@@ -128,11 +128,11 @@ document.body.insertAdjacentHTML('afterbegin', `
       <div class="scroller" id="scroller"><div class="thread" id="thread"></div></div>
       <div class="cwrap">
       ${C.usage ? `<div class="usage" id="usage" aria-label="Usage">
-        <div class="ug" title="ChatGPT Pro limit for the current 5-hour window. The tick marks how much of the window has passed."><span class="ul">5h</span><b class="uv">12%</b><span class="ur">resets 3h 40m</span><span class="ub"><i style="--v:12%"></i><s style="--p:27%"></s></span></div>
-        <div class="ug" title="Weekly limit. The tick marks how much of the week has passed."><span class="ul">Week</span><b class="uv">31%</b><span class="ur">resets Mon</span><span class="ub"><i style="--v:31%"></i><s style="--p:52%"></s></span></div>
-        <div class="ug" title="Context in this chat. Helix compacts working notes at 160k."><span class="ul">Context</span><b class="uv" id="uCtx">73k</b><span class="ur">of 192k</span><span class="ub"><i id="uCtxBar" style="--v:38%"></i><s style="--p:83%"></s></span></div>
-        <div class="ug" title="Share of input tokens served from the prompt cache in this chat"><span class="ul">Cache</span><b class="uv">94%</b><span class="ur">hit rate</span><span class="ub"><i style="--v:94%"></i></span></div>
-        <div class="ust" id="ust" aria-live="polite"><b id="ustT">Idle</b><span id="ustS">412k tokens today</span></div>
+        <div class="ug u5" title="ChatGPT Pro limit for this 5-hour window. The tick shows how much of the window has passed."><div class="uh"><span class="ul">5h</span><b class="uv">12%</b><span class="ur"><span class="rs">↻</span>3h 40m</span></div><span class="ub"><i style="--v:12%"></i><s style="--p:27%"></s></span></div>
+        <div class="ug uw" title="Weekly limit. The tick shows how much of the week has passed."><div class="uh"><span class="ul">Week</span><b class="uv">31%</b><span class="ur"><span class="rs">↻</span>Mon</span></div><span class="ub"><i style="--v:31%"></i><s style="--p:52%"></s></span></div>
+        <div class="ug uc" title="Context in this chat: 73k of 192k. Helix compacts working notes at 160k (the tick)."><div class="uh"><span class="ul">Context</span><b class="uv">73k</b><span class="ur">of 192k</span></div><span class="ub"><i id="uCtxBar" style="--v:38%"></i><s style="--p:83%"></s></span></div>
+        <div class="ug uk" title="Share of input served from the prompt cache in this chat"><div class="uh"><span class="ul">Cache</span><b class="uv">94%</b><span class="ur">hit</span></div><span class="ub"><i style="--v:94%"></i></span></div>
+        <div class="ust" id="ust" aria-live="polite"><b id="ustT"><i></i><span>Idle</span></b><span id="ustS">412k tokens today</span></div>
       </div>` : ''}
       <form class="composer" id="composer" autocomplete="off">
         <textarea id="input" rows="1" placeholder="${esc(C.placeholder || 'Ask Helix to do something…')}" aria-label="Message"></textarea>
@@ -320,7 +320,8 @@ function renderModel() {
   $('#modelName').textContent = models[S.model].s;
   if (C.effortInMenu) {
     $('#modelEff').textContent = effortsLong[S.effort];
-    $('#modelPop').innerHTML = `<div class="mh">Model</div>${models.map((m, i) => `<button type="button" role="menuitemradio" class="opt" data-model="${i}" aria-checked="${i === S.model}"><span class="ck">${i === S.model ? ic('check') : ''}</span><span class="ol"><b>${m.n}</b><small>${m.d}</small></span></button>`).join('')}<div class="msep"></div><div class="mh">Effort</div>${effortsLong.map((e, i) => `<button type="button" role="menuitemradio" class="opt eo" data-eff="${i}" aria-checked="${i === S.effort}"><span class="ck">${i === S.effort ? ic('check') : ''}</span><span class="ol"><b>${e}</b></span><span class="lv" aria-hidden="true">${[0,1,2,3].map(j => `<i class="${j <= i ? 'f' : ''}"></i>`).join('')}</span></button>`).join('')}`;
+    const effHint = ['Quick answers, light reasoning', 'Balanced for most tasks', 'Deeper reasoning for hard problems', 'Longest reasoning, slowest'];
+    $('#modelPop').innerHTML = `${models.map((m, i) => `<button type="button" role="menuitemradio" class="opt mo" data-model="${i}" aria-checked="${i === S.model}"><span class="ol"><b>${m.n}</b><small>${m.d}</small></span><span class="ck">${i === S.model ? ic('check') : ''}</span></button>`).join('')}<div class="msep"></div><div class="effr" style="--i:${S.effort}"><div class="effh"><span>Effort</span><b>${effortsLong[S.effort]}</b></div><div class="sld" role="slider" aria-label="Effort" aria-valuemin="0" aria-valuemax="3" aria-valuenow="${S.effort}" aria-valuetext="${effortsLong[S.effort]}"><span class="trk"><i></i></span>${effortsLong.map((e, i) => `<button type="button" class="stop${i <= S.effort ? ' f' : ''}${i === S.effort ? ' on' : ''}" data-eff="${i}" aria-label="${e}" tabindex="-1"><i></i></button>`).join('')}</div><div class="effl">${effortsLong.map((e, i) => `<span${i === S.effort ? ' class="on"' : ''}>${e}</span>`).join('')}</div><p class="effd">${effHint[S.effort]}</p></div>`;
     return;
   }
   $('#modelPop').innerHTML = models.map((m, i) => `<button type="button" role="option" class="opt${i === S.model ? ' sel' : ''}" data-model="${i}" aria-selected="${i === S.model}"><span><b>${m.n}</b><small>${m.d}</small></span><kbd>${i + 1}</kbd>${i === S.model ? ic('check') : ''}</button>`).join('');
@@ -505,7 +506,7 @@ document.addEventListener('click', e => {
   if (d.chat) return openChat(d.chat);
   if (t.dataset.accent) return setAccent(t.dataset.accent);
   if (d.model) { S.model = +d.model; renderModel(); return pop(false); }
-  if (d.eff) { S.effort = +d.eff; renderModel(); return C.effortInMenu ? pop(false) : undefined; }
+  if (d.eff) { S.effort = +d.eff; renderModel(); if (C.effortInMenu) focusOpt(); return; }
   if (d.pi) return palRun(+d.pi);
   if (d.sug) { input.value = d.sug; autosize(); sendState(); return input.focus(); }
   if (d.sec) return $(`#s-${d.sec}`).scrollIntoView({ block: 'start' });
@@ -627,7 +628,7 @@ if (C.usage) {
   setInterval(() => {
     const live = S.running, sec = Math.round((Date.now() - S.t0) / 1000);
     $('#usage').classList.toggle('live', live);
-    $('#ustT').textContent = live ? `${phase()} · ${sec}s` : 'Idle';
+    $('#ustT span').textContent = live ? `${phase()} · ${sec}s` : 'Idle';
     $('#ustS').textContent = live ? `${models[S.model].s} · ${effortsLong[S.effort]}` : '412k tokens today';
   }, 250);
 }
