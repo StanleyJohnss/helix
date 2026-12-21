@@ -123,7 +123,7 @@ struct ArtifactDrawing {
         for index in graph.nodes.indices {
             let angle = 2 * Double.pi * Double(index) / Double(count) - (count == 2 ? Double.pi : Double.pi / 2)
             centers.append(count == 1 ? CGPoint(x: bounds.midX, y: bounds.midY) :
-                            CGPoint(x: bounds.midX + rx * cos(angle), y: bounds.midY + ry * sin(angle)))
+                            CGPoint(x: bounds.midX + rx * CGFloat(cos(angle)), y: bounds.midY + ry * CGFloat(sin(angle))))
         }
         let connected = { (e: Artifact.Diagram.Edge) in e.from == selected || e.to == selected }
         for active in [false, true] {
