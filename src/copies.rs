@@ -8,6 +8,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// One lock per project serializes creating, refreshing, applying and
+/// discarding its copy. Take the database lock first when both are needed.
+fn project_lock(id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>> =
+        std::sync::LazyLock::new(Mutex::default);
+    LOCKS.lock().entry(id.to_owned()).or_default().clone()
+}
+
 fn project_dir(app: &Service, id: &str) -> PathBuf {
     app.root.join("projects").join(id)
 }
@@ -41,17 +49,24 @@ fn active(db: &Connection, id: &str) -> Result<bool> {
 }
 
 /// The folder a new run in this project works in. Creates the copy on first
-/// use and refreshes it from the original when it holds no changes and no
-/// other task is using it.
+/// use. When it holds no changes and no other task uses it, files the owner
+/// changed in the original are brought in; the copy's Git history stays.
 pub fn cwd(app: &Service, db: &Connection, id: &str, path: &Path) -> Result<PathBuf> {
     if !uses_copy(app, id, path) {
         return Ok(path.to_owned());
     }
     let layout = layout(app, id, path);
+    let lock = project_lock(id);
+    let _guard = lock.lock();
     if !layout.work.exists() {
         copy::create(&layout).context("Cannot create the project's working copy")?;
-    } else if !active(db, id)? && copy::changes(&layout)?.0.is_empty() {
-        copy::reset(&layout).context("Cannot refresh the project's working copy")?;
+    } else if !active(db, id)? {
+        // A copy too large to compare is used as it is.
+        if copy::changes(&layout).is_ok_and(|(files, _)| files.is_empty())
+            && let Err(error) = copy::refresh(&layout)
+        {
+            eprintln!("Unable to refresh a working copy: {error:#}");
+        }
     }
     Ok(layout.work.canonicalize()?)
 }
@@ -112,7 +127,12 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             ensure!(files.len() <= 5000, "Too many files");
-            let done = tokio::task::spawn_blocking(move || copy::apply(&layout, &files)).await??;
+            let lock = project_lock(&id);
+            let done = tokio::task::spawn_blocking(move || {
+                let _guard = lock.lock();
+                copy::apply(&layout, &files)
+            })
+            .await??;
             let skipped: Vec<Value> = done
                 .skipped
                 .into_iter()
@@ -121,11 +141,17 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
             json!({"applied":done.applied,"skipped":skipped})
         }
         "project.discard" => {
+            let db = app.db.lock();
             ensure!(
-                !active(&app.db.lock(), &id)?,
+                !active(&db, &id)?,
                 "Stop the tasks in this project before discarding its changes"
             );
-            tokio::task::spawn_blocking(move || copy::reset(&layout)).await??;
+            // Hold the project lock before releasing the database, so no new
+            // run can start in the copy while it is replaced.
+            let lock = project_lock(&id);
+            let _guard = lock.lock();
+            drop(db);
+            copy::reset(&layout)?;
             json!({})
         }
         "project.trust" => {
@@ -137,7 +163,12 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                 fs::create_dir_all(project_dir(app, &id))?;
                 fs::write(&marker, b"")?;
                 // A copy without changes would only go stale.
-                if has_copy && !active(&app.db.lock(), &id)? && copy::changes(&layout)?.0.is_empty()
+                let db = app.db.lock();
+                let lock = project_lock(&id);
+                let _guard = lock.lock();
+                if has_copy
+                    && !active(&db, &id)?
+                    && copy::changes(&layout).is_ok_and(|(files, _)| files.is_empty())
                 {
                     let _ = fs::remove_dir_all(&layout.work);
                     let _ = fs::remove_dir_all(&layout.base);

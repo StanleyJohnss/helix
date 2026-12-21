@@ -6,6 +6,7 @@ mod bridge;
 pub use bridge::{CodeTools, ToolReply};
 mod capture;
 pub mod copy;
+mod fetch;
 mod process;
 mod sandbox;
 mod scratch;
@@ -220,7 +221,7 @@ impl Worker {
             "Output must be outside writable folders"
         );
         let op = text(&args, "op")?;
-        let payload = match op {
+        let mut payload = match op {
             "bash" => {
                 let command = text(&args, "command")?;
                 ensure!(!command.contains('\0'), "NUL in Bash command");
@@ -238,7 +239,8 @@ impl Worker {
             "fetch" => {
                 let tool = text(&args, "tool")?;
                 ensure!(tool == "cargo", "Only cargo dependencies can be fetched");
-                tool.as_bytes().to_vec()
+                // Replaced by the checked snapshot below when confined.
+                std::os::unix::ffi::OsStrExt::as_bytes(root.as_os_str()).to_vec()
             }
             "image" | "wait_file" => self
                 .input_path(text(&args, "path")?)
@@ -281,6 +283,14 @@ impl Worker {
                     None
                 };
                 let job = sandbox::Session::new()?;
+                if op == "fetch" {
+                    // Check and fetch a private snapshot, so a job racing the
+                    // check cannot change what cargo reads.
+                    let snapshot = job.snapshot();
+                    copy::clone_tree(&root, &snapshot)?;
+                    fetch::check_snapshot(&snapshot)?;
+                    payload = std::os::unix::ffi::OsStrExt::as_bytes(snapshot.as_os_str()).to_vec();
+                }
                 let grants = sandbox::Grants {
                     root: &root,
                     scratch: self.scratch.as_deref().map(Scratch::path),

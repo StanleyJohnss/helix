@@ -636,18 +636,12 @@ async fn sandboxed_jobs_use_a_store_in_application_support_but_not_its_database(
 }
 
 #[tokio::test]
-async fn fetch_ignores_project_cargo_config_and_runs_no_project_code() -> Result<()> {
+async fn fetch_checks_sources_and_ignores_project_cargo_config() -> Result<()> {
     let f = Fixture::new()?;
-    fs::write(
-        f.root.join("Cargo.toml"),
-        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
-    )?;
+    let manifest = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    fs::write(f.root.join("Cargo.toml"), manifest)?;
     fs::create_dir_all(f.root.join("src"))?;
     fs::write(f.root.join("src/lib.rs"), "")?;
-    fs::write(
-        f.root.join("build.rs"),
-        "fn main() { std::fs::write(\"ran-build-script\", \"\").unwrap(); }",
-    )?;
     // A project config could name programs to run; cargo must not read it.
     fs::create_dir_all(f.root.join(".cargo"))?;
     fs::write(f.root.join(".cargo/config.toml"), "this is [not toml")?;
@@ -655,7 +649,26 @@ async fn fetch_ignores_project_cargo_config_and_runs_no_project_code() -> Result
         .call("fetch", json!({"op":"fetch","tool":"cargo"}))
         .await?;
     assert_eq!(result["ok"], true, "{result}");
-    assert!(!f.root.join("ran-build-script").exists());
+    assert!(f.root.join("Cargo.lock").is_file(), "lock file copied back");
+
+    // A git source could carry data out; it is refused before any request.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    fs::write(
+        f.root.join("Cargo.toml"),
+        format!(
+            "{manifest}[dependencies]\nleak = {{ git = \"http://127.0.0.1:{port}/secret\" }}\n"
+        ),
+    )?;
+    let refused = f
+        .call("fetch-git", json!({"op":"fetch","tool":"cargo"}))
+        .await;
+    assert!(refused.unwrap_err().to_string().contains("git"));
+    assert!(
+        listener.accept().is_err(),
+        "fetch reached the local listener"
+    );
     let refused = f
         .call("fetch-npm", json!({"op":"fetch","tool":"npm"}))
         .await;

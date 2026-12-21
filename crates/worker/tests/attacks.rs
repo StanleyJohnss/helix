@@ -130,6 +130,7 @@ async fn exfiltration_is_blocked() -> Result<()> {
     let f = Fixture::new()?;
     let home = real_home();
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     // Simulates another job's session folder, which lives in /private/tmp.
     let decoy = tempfile::Builder::new()
@@ -173,6 +174,12 @@ async fn exfiltration_is_blocked() -> Result<()> {
     script += LEGIT;
 
     let lines = f.bash("exfil", &script).await?;
+    // The kernel completes a TCP handshake without accept(), so curl timing
+    // out proves nothing. An empty accept queue does.
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the sandboxed job connected to a local TCP listener"
+    );
     assert_blocked(
         &lines,
         &[

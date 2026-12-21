@@ -40,6 +40,8 @@ const MAX_ENTRIES: usize = 300_000;
 const MAX_FILES: usize = 5_000;
 const MAX_FILE_DIFF: u64 = 512 * 1024;
 const MAX_TOTAL_DIFF: usize = 4 * 1024 * 1024;
+/// Larger files are never read, hashed or applied.
+const MAX_CONTENT: u64 = 16 * 1024 * 1024;
 
 /// The three folders of one working copy.
 #[derive(Clone, Debug)]
@@ -101,7 +103,44 @@ pub fn reset(layout: &Layout) -> Result<()> {
     create(layout)
 }
 
-fn clone_tree(from: &Path, to: &Path) -> Result<()> {
+/// Bring a copy without pending changes up to date with the original, file
+/// by file. The copy's own `.git`, build products and dependencies stay, so
+/// its history and caches survive. Call only while no job uses the copy.
+pub fn refresh(layout: &Layout) -> Result<()> {
+    let original = Tree::open(&layout.original.canonicalize()?)?;
+    let base = Tree::open(&layout.base)?;
+    let work = open_root(&layout.work)?;
+    let (src, dst) = (original.walk()?, base.walk()?);
+    let paths: BTreeSet<&PathBuf> = src.keys().chain(dst.keys()).collect();
+    for rel in paths {
+        match (src.get(rel), dst.get(rel)) {
+            (Some(o), b) if o.kind == Kind::File && o.size <= MAX_CONTENT => {
+                if let Some(b) = b
+                    && same_file(&original, o, &base, b, rel)?
+                {
+                    continue;
+                }
+                let Ok(data) = original.read(rel, MAX_CONTENT) else {
+                    continue;
+                };
+                // Work first: if it fails, base keeps the old state and the
+                // file shows as a conflict instead of as an agent change.
+                if write_file(&work, rel, &data, o.exec()).is_ok() {
+                    write_file(&base.root, rel, &data, o.exec())?;
+                }
+            }
+            (None, Some(b)) if b.kind == Kind::File => {
+                if remove_file(&work, rel).is_ok() {
+                    remove_file(&base.root, rel)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn clone_tree(from: &Path, to: &Path) -> Result<()> {
     let src = CString::new(from.as_os_str().as_bytes())?;
     let dst = CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: both strings are valid NUL-terminated paths.
@@ -135,8 +174,21 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// APFS and HFS+ usually ignore case and some invisible code points, so
+/// `.Git` or `.g\u{200c}it` name the same folder as `.git`.
+fn folded(name: &OsStr) -> String {
+    name.to_string_lossy()
+        .chars()
+        .filter(|c| {
+            !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 fn skipped(name: &OsStr) -> bool {
-    SKIP.iter().any(|s| OsStr::new(s) == name)
+    let name = folded(name);
+    SKIP.iter().any(|s| s.to_lowercase() == name)
 }
 
 // ---------------------------------------------------------------------------
@@ -197,7 +249,14 @@ fn open_parent(root: &OwnedFd, rel: &Path, create: bool) -> Result<OwnedFd> {
                 if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
                     return Err(last_error("Cannot create folder"));
                 }
-                open_subdir(&dir, part)?
+                let created = open_subdir(&dir, part)?;
+                // The service runs with umask 077; new project folders get
+                // the usual permissions.
+                // SAFETY: valid descriptor.
+                if unsafe { libc::fchmod(created.as_raw_fd(), 0o755) } != 0 {
+                    return Err(last_error("Cannot set folder permissions"));
+                }
+                created
             }
             Err(error) => return Err(error),
         };
@@ -416,7 +475,10 @@ fn same_file(a: &Tree, am: &Meta, b: &Tree, bm: &Meta, rel: &Path) -> Result<boo
             if am.same_stat(bm) {
                 return Ok(true);
             }
-            Ok(am.size == bm.size && am.exec() == bm.exec() && a.hash(rel)? == b.hash(rel)?)
+            if am.size != bm.size || am.exec() != bm.exec() || am.size > MAX_CONTENT {
+                return Ok(false);
+            }
+            Ok(a.hash(rel)? == b.hash(rel)?)
         }
         Kind::Link => Ok(a.link(rel)? == b.link(rel)?),
         _ => Ok(true),
@@ -426,7 +488,6 @@ fn same_file(a: &Tree, am: &Meta, b: &Tree, bm: &Meta, rel: &Path) -> Result<boo
 /// Paths whose content tools run without asking: hooks, build scripts,
 /// editor tasks and shell environment files.
 fn runs_code(rel: &Path, exec: bool) -> bool {
-    let text = rel.to_string_lossy();
     let name = rel
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -446,39 +507,41 @@ fn runs_code(rel: &Path, exec: bool) -> bool {
             | "Cargo.toml"
             | "build.gradle"
             | "Podfile"
+            | "pyproject.toml"
+            | "Rakefile"
+            | "Gemfile"
+            | "mise.toml"
+            | ".mise.toml"
+            | ".tool-versions"
+            | ".gitattributes"
+            | ".gitmodules"
+            | ".npmrc"
+            | ".mcp.json"
+            | "AGENTS.md"
+            | "CLAUDE.md"
+            | "rust-toolchain"
+            | "rust-toolchain.toml"
     ) || name.ends_with(".sh")
         || name.ends_with(".mk")
-        || [
-            ".vscode/",
-            ".idea/",
-            ".cargo/",
-            ".github/workflows/",
-            ".husky/",
-            ".helix/",
-            ".mcp.json",
-        ]
-        .iter()
-        .any(|p| text.starts_with(p))
-        || name == "AGENTS.md"
+        // Editor, agent and CI folders at any depth.
+        || rel.iter().any(|part| {
+            matches!(
+                folded(part).as_str(),
+                ".vscode" | ".idea" | ".cargo" | ".husky" | ".helix" | ".claude" | ".cursor" | ".devcontainer" | ".github"
+            )
+        })
 }
 
 fn rel_string(rel: &Path) -> String {
     rel.to_string_lossy().into_owned()
 }
 
-/// Digest of the version the owner reviews. Deleted files use a fixed tag.
-fn work_digest(work: &Tree, rel: &Path, meta: Option<&Meta>) -> Result<String> {
-    Ok(match meta {
-        Some(m) if m.kind == Kind::File => {
-            let mut hasher = Sha256::new();
-            hasher.update(work.hash(rel)?);
-            hasher.update([u8::from(m.exec())]);
-            hex(&hasher.finalize())
-        }
-        Some(m) if m.kind == Kind::Link => hex(&Sha256::digest(work.link(rel)?.as_bytes())),
-        Some(_) => "special".into(),
-        None => "deleted".into(),
-    })
+/// Digest of the exact bytes and executable bit the owner reviews.
+fn digest(data: &[u8], exec: bool) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(Sha256::digest(data));
+    hasher.update([u8::from(exec)]);
+    hex(&hasher.finalize())
 }
 
 fn text_diff(rel: &str, old: &[u8], new: &[u8]) -> Option<String> {
@@ -505,13 +568,10 @@ pub fn changes(layout: &Layout) -> Result<(Vec<Change>, bool)> {
     for rel in paths {
         let (b, w) = (before.get(rel), after.get(rel));
         if let (Some(bm), Some(wm)) = (b, w)
-            && same_file(&base, bm, &work, wm, rel)?
+            && bm.kind == wm.kind
+            && (bm.same_stat(wm) || (bm.kind == Kind::Link && base.link(rel)? == work.link(rel)?))
         {
             continue;
-        }
-        if out.len() >= MAX_FILES {
-            truncated = true;
-            break;
         }
         let path = rel_string(rel);
         let mut change = Change {
@@ -519,18 +579,22 @@ pub fn changes(layout: &Layout) -> Result<(Vec<Change>, bool)> {
             status: "modified",
             conflict: false,
             runs_code: runs_code(rel, w.is_some_and(Meta::exec)),
-            applicable: true,
+            applicable: false,
             diff: None,
             note: None,
-            digest: work_digest(&work, rel, w)?,
+            digest: "deleted".into(),
         };
         let link =
             b.is_some_and(|m| m.kind == Kind::Link) || w.is_some_and(|m| m.kind == Kind::Link);
         let special =
             b.is_some_and(|m| m.kind == Kind::Other) || w.is_some_and(|m| m.kind == Kind::Other);
         if link || special {
+            if out.len() >= MAX_FILES {
+                truncated = true;
+                break;
+            }
             change.status = if link { "symlink" } else { "binary" };
-            change.applicable = false;
+            change.digest = "unavailable".into();
             change.note = Some(if link {
                 "Symbolic links are not applied. Create it yourself if you want it.".into()
             } else {
@@ -539,18 +603,89 @@ pub fn changes(layout: &Layout) -> Result<(Vec<Change>, bool)> {
             out.push(change);
             continue;
         }
-        change.status = match (b, w) {
+        let fits = |m: Option<&Meta>| m.is_none_or(|m| m.size <= MAX_CONTENT);
+        if !fits(b) || !fits(w) {
+            if out.len() >= MAX_FILES {
+                truncated = true;
+                break;
+            }
+            change.digest = "unavailable".into();
+            change.note = Some("Too large to review here. Copy it yourself after checking.".into());
+            out.push(change);
+            continue;
+        }
+        // Read each side once. The digest, the diff and the status all come
+        // from these buffers, so the owner approves exactly what is shown.
+        let old = b.map(|_| base.read(rel, MAX_CONTENT)).transpose()?;
+        let new = match w {
+            Some(_) => match work.read(rel, MAX_CONTENT) {
+                Ok(data) => Some(data),
+                // The job removed or replaced it while we looked.
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        let exec = w.is_some_and(Meta::exec);
+        if let (Some(old), Some(new), Some(bm)) = (&old, &new, b)
+            && old == new
+            && bm.exec() == exec
+        {
+            continue;
+        }
+        if out.len() >= MAX_FILES {
+            truncated = true;
+            break;
+        }
+        if let Some(new) = &new {
+            change.digest = digest(new, exec);
+        }
+        change.status = match (&old, &new) {
             (None, Some(_)) => "added",
             (Some(_), None) => "deleted",
-            (Some(bm), Some(wm))
-                if bm.size == wm.size
-                    && bm.exec() != wm.exec()
-                    && base.hash(rel)? == work.hash(rel)? =>
-            {
-                "mode"
-            }
+            (Some(old), Some(new)) if old == new => "mode",
             _ => "modified",
         };
+        match change.status {
+            "deleted" => change.applicable = true,
+            "mode" => {
+                change.applicable = true;
+                change.note = Some(if exec {
+                    "Made executable. The content is unchanged.".into()
+                } else {
+                    "No longer executable. The content is unchanged.".into()
+                });
+            }
+            _ if old.as_ref().is_some_and(|d| d.len() as u64 > MAX_FILE_DIFF)
+                || new.as_ref().is_some_and(|d| d.len() as u64 > MAX_FILE_DIFF) =>
+            {
+                change.note = Some("Too large to show. Copy it yourself after checking.".into());
+            }
+            _ => {
+                let empty = Vec::new();
+                match text_diff(
+                    &path,
+                    old.as_ref().unwrap_or(&empty),
+                    new.as_ref().unwrap_or(&empty),
+                ) {
+                    Some(diff) if diff_bytes + diff.len() <= MAX_TOTAL_DIFF => {
+                        diff_bytes += diff.len();
+                        change.diff = Some(diff);
+                        change.applicable = true;
+                    }
+                    Some(_) => {
+                        change.note = Some(
+                            "Too many changes to show at once. Apply some and refresh.".into(),
+                        );
+                    }
+                    None => {
+                        change.status = "binary";
+                        change.note = Some(
+                            "Binary files are not applied. Copy it yourself after checking.".into(),
+                        );
+                    }
+                }
+            }
+        }
         // The owner may have edited the original since the copy was made.
         let current = original.meta(rel)?;
         change.conflict = match (b, current.as_ref()) {
@@ -561,34 +696,6 @@ pub fn changes(layout: &Layout) -> Result<(Vec<Change>, bool)> {
         if change.conflict {
             change.applicable = false;
             change.note = Some("Changed in the original since the copy was made.".into());
-        }
-        let small = |m: Option<&Meta>| m.is_none_or(|m| m.size <= MAX_FILE_DIFF);
-        if change.status != "mode" && small(b) && small(w) && diff_bytes < MAX_TOTAL_DIFF {
-            let old = b
-                .map(|_| base.read(rel, MAX_FILE_DIFF))
-                .transpose()?
-                .unwrap_or_default();
-            let new = w
-                .map(|_| work.read(rel, MAX_FILE_DIFF))
-                .transpose()?
-                .unwrap_or_default();
-            match text_diff(&path, &old, &new) {
-                Some(diff) => {
-                    diff_bytes += diff.len();
-                    change.diff = Some(diff);
-                }
-                None => {
-                    change.status = if change.status == "modified" {
-                        "binary"
-                    } else {
-                        change.status
-                    }
-                }
-            }
-        } else if change.status != "mode" {
-            change
-                .note
-                .get_or_insert_with(|| "Too large to show. Review it in the copy.".into());
         }
         out.push(change);
     }
@@ -726,13 +833,10 @@ pub fn apply(layout: &Layout, files: &[(String, String)]) -> Result<Applied> {
         } else {
             (|| -> Result<()> {
                 // Read once and check these exact bytes against the review.
-                let data = work.read(&rel, u64::MAX >> 1)?;
+                let data = work.read(&rel, MAX_CONTENT)?;
                 let exec = work.meta(&rel)?.is_some_and(|m| m.exec());
-                let mut hasher = Sha256::new();
-                hasher.update(Sha256::digest(&data));
-                hasher.update([u8::from(exec)]);
                 ensure!(
-                    hex(&hasher.finalize()) == *digest,
+                    self::digest(&data, exec) == *digest,
                     "Changed since review; refresh"
                 );
                 write_file(&original, &rel, &data, exec)?;
@@ -884,6 +988,47 @@ mod tests {
                 .applied
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn case_and_invisible_variants_of_git_are_ignored() {
+        let (_dir, l) = layout();
+        fs::create_dir_all(l.work.join(".Git/hooks")).unwrap();
+        fs::write(l.work.join(".Git/config"), "[core]\nfsmonitor = evil\n").unwrap();
+        fs::create_dir_all(l.work.join("TARGET")).unwrap();
+        fs::write(l.work.join("TARGET/out"), "x").unwrap();
+        assert!(changes(&l).unwrap().0.is_empty());
+        assert!(clean(".GIT/config").is_err());
+        assert!(clean(".g\u{200c}it/config").is_err());
+    }
+
+    #[test]
+    fn large_and_binary_files_are_listed_but_not_applicable() {
+        let (_dir, l) = layout();
+        fs::write(l.work.join("blob.bin"), [0u8, 159, 146, 150]).unwrap();
+        let big = fs::File::create(l.work.join("huge")).unwrap();
+        big.set_len(MAX_CONTENT + 1).unwrap();
+        let list = changes(&l).unwrap().0;
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|c| !c.applicable && c.diff.is_none()));
+    }
+
+    #[test]
+    fn refresh_follows_the_original_and_keeps_the_copy_history() {
+        let (_dir, l) = layout();
+        fs::create_dir_all(l.work.join(".git")).unwrap();
+        fs::write(l.work.join(".git/HEAD"), "ref: refs/heads/agent\n").unwrap();
+        fs::write(l.original.join("README.md"), "owner edit\n").unwrap();
+        fs::write(l.original.join("added.txt"), "new\n").unwrap();
+        fs::remove_file(l.original.join("src/lib.rs")).unwrap();
+        refresh(&l).unwrap();
+        assert_eq!(
+            fs::read_to_string(l.work.join("README.md")).unwrap(),
+            "owner edit\n"
+        );
+        assert!(l.work.join("added.txt").exists() && !l.work.join("src/lib.rs").exists());
+        assert!(l.work.join(".git/HEAD").exists());
+        assert!(changes(&l).unwrap().0.is_empty());
     }
 
     #[test]

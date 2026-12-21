@@ -70,6 +70,12 @@ impl Session {
     fn tmp(&self) -> PathBuf {
         canonical(&self.dir.path().join("tmp"))
     }
+
+    /// Where a fetch job's checked copy of the project lives. Only this job
+    /// can write it.
+    pub fn snapshot(&self) -> PathBuf {
+        self.tmp().join("project")
+    }
 }
 
 /// Toolchain variables passed through to confined jobs. Credentials, tokens
@@ -209,6 +215,19 @@ const NETWORK: &str = r#"(allow network*)
   (global-name "com.apple.trustd.agent")
   (global-name "com.apple.networkd")
   (global-name "com.apple.nsurlsessiond"))
+"#;
+
+/// Dependency downloads: HTTPS only, nothing on this Mac.
+const FETCH_NETWORK: &str = r#"(allow network-outbound (remote tcp "*:443"))
+(deny network-outbound (remote ip "localhost:*"))
+(allow mach-lookup
+  (global-name "com.apple.dnssd.service")
+  (global-name "com.apple.mDNSResponder")
+  (global-name "com.apple.SystemConfiguration.configd")
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+  (global-name "com.apple.trustd")
+  (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.networkd"))
 "#;
 
 /// The per-user temporary folder from confstr, which TMPDIR usually names.
@@ -411,7 +430,9 @@ pub(crate) fn command(
     profile.rule("deny file-read* file-write*", "subpath", &inside);
     // Git hooks run later in the owner's own unconfined git commands.
     profile.rule("deny file-write*", "subpath", &[root.join(".git/hooks")]);
-    if policy.network {
+    if policy.fetch {
+        profile.text.push_str(FETCH_NETWORK);
+    } else if policy.network {
         profile.text.push_str(NETWORK);
     } else {
         profile.text.push_str("(deny network*)\n");

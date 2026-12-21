@@ -46,14 +46,17 @@ import SwiftUI
             trusted = result.flag("trusted")
             original = result.string("original")
             truncated = result.flag("truncated")
+            let old = files
             files = result.rows("files").map {
                 File(path: $0.string("path"), status: $0.string("status"), conflict: $0.flag("conflict"),
                      runsCode: $0.flag("runs_code"), applicable: $0.flag("applicable"),
                      diff: $0["diff"] as? String, note: $0["note"] as? String, digest: $0.string("digest"))
             }
             let known = Set(files.map(\.path))
-            let applicable = Set(files.filter(\.applicable).map(\.path))
-            checked = loaded ? checked.intersection(applicable) : applicable
+            // Nothing starts checked. A check survives a refresh only while the
+            // file still has the digest the owner saw when checking it.
+            let previous = Dictionary(uniqueKeysWithValues: old.map { ($0.path, $0.digest) })
+            checked = Set(files.filter { $0.applicable && checked.contains($0.path) && previous[$0.path] == $0.digest }.map(\.path))
             if let selection, !known.contains(selection) { self.selection = nil }
             if selection == nil { selection = files.first?.path }
             loaded = true

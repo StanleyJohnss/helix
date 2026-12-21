@@ -90,18 +90,25 @@ fn run() -> Result<u8> {
 /// Download a project's dependencies without running any of its code.
 /// Cargo runs from the private HOME so the project's own `.cargo/config`,
 /// which can name programs to run, is never read.
-fn fetch(tool: &str) -> Result<u8> {
-    ensure!(tool == "cargo", "Only cargo dependencies can be fetched");
+fn fetch(snapshot: &str) -> Result<u8> {
+    let snapshot = std::path::Path::new(snapshot);
     let root = env::current_dir()?;
     let home = env::var_os("HOME").context("Missing HOME")?;
     let status = Command::new("cargo")
         .arg("fetch")
         .arg("--manifest-path")
-        .arg(root.join("Cargo.toml"))
+        .arg(snapshot.join("Cargo.toml"))
         .current_dir(home)
         .env_remove("CARGO_NET_GIT_FETCH_WITH_CLI")
         .status()
         .context("Starting cargo")?;
+    // Keep the lock file cargo resolved, so offline builds use the same set.
+    if status.success() && snapshot != root {
+        let lock = std::fs::read(snapshot.join("Cargo.lock"))?;
+        if std::fs::read(root.join("Cargo.lock")).ok().as_deref() != Some(&lock[..]) {
+            std::fs::write(root.join("Cargo.lock"), lock)?;
+        }
+    }
     Ok(status.code().unwrap_or(1) as u8)
 }
 
