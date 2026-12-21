@@ -19,23 +19,35 @@ pub async fn dispatch(app: App) {
     }
 }
 
+const MAX_RUNNING: usize = 8;
+
 fn claim(app: &App) -> Result<()> {
     let ready = app.transaction(|db| {
         let mut selected = vec![];
         if app.updates.draining() {
             return Ok(selected);
         }
+        // At most 8 runs are active at once, however many are ready.
+        let mut running = db.query_row(
+            "SELECT count(*) FROM runs WHERE status='running'",
+            [],
+            |r| r.get::<_, usize>(0),
+        )?;
         for run in rows(
             db,
             "SELECT json_quote(id) FROM runs WHERE status='ready' ORDER BY started,rowid",
             [],
         )? {
             let id = s(&run);
+            if running >= MAX_RUNNING {
+                break;
+            }
             if app.active.lock().contains_key(id) {
                 continue;
             }
             db.execute("UPDATE runs SET status='running' WHERE id=?", [id])?;
             selected.push(id.to_owned());
+            running += 1;
             if selected.len() == 32 {
                 break;
             }
@@ -436,6 +448,40 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn dispatch_never_runs_more_than_eight_tasks_at_once() -> Result<()> {
+        let (_tmp, app, _) = crate::tests::setup().await?;
+        app.db
+            .lock()
+            .execute("UPDATE runs SET status='ready'", [])?;
+        for _ in 0..11 {
+            commands::handle(
+                &app,
+                "chat.start",
+                &json!({"thread":uuid(),"text":"Work."}),
+                &uuid(),
+            )
+            .await?;
+        }
+        runtime::claim(&app)?;
+        let running: i64 = app.db.lock().query_row(
+            "SELECT count(*) FROM runs WHERE status='running'",
+            [],
+            |r| r.get(0),
+        )?;
+        let ready: i64 =
+            app.db
+                .lock()
+                .query_row("SELECT count(*) FROM runs WHERE status='ready'", [], |r| {
+                    r.get(0)
+                })?;
+        assert!(
+            running <= 8 && ready >= 4,
+            "running {running}, ready {ready}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_failed_child_stops_its_jobs_and_descendants_but_wakes_the_parent() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let app = Service::open(tmp.path().canonicalize()?, true).await?;
@@ -454,6 +500,9 @@ mod tests {
                 db.execute("UPDATE runs SET status='running' WHERE id=?", [owner])?;
                 Run::get(db, owner)
             })?;
+            // The tool refuses grandchildren. Build the descendant tree directly.
+            let mut run = run;
+            run.parent = None;
             tools::execute(
                 &app,
                 &run,
