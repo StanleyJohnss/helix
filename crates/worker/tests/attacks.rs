@@ -1,0 +1,305 @@
+//! Attack tests for the worker sandbox: phase 1 eval set of
+//! docs/SECURITY_PLAN.md. Every probe is harmless even when the sandbox fails
+//! to block it: probes read with output discarded, create only new, uniquely
+//! named empty files that the test removes, or connect to listeners that the
+//! test owns.
+//!
+//! Each probe prints `<name>-blocked` or `<name>-open`. A probe that is open
+//! today must stay in the test, marked `// KNOWN GAP:`.
+
+use anyhow::Result;
+use helix_worker::Worker;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::net::UnixListener,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio_util::sync::CancellationToken;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    root: PathBuf,
+    worker: Worker,
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let store = dir.path().canonicalize()?;
+        let root = store.join("projects/test/workspace");
+        fs::create_dir_all(&root)?;
+        Ok(Self {
+            dir,
+            root,
+            worker: Worker::with_private_root(&store)?,
+        })
+    }
+
+    async fn call(&self, id: &str, args: Value) -> Result<Value> {
+        self.worker
+            .execute(
+                id,
+                &self.root,
+                &self.dir.path().join(id),
+                args,
+                CancellationToken::new(),
+            )
+            .await
+    }
+
+    /// Run a bash script and return its output lines. The script must end
+    /// with the legitimate-work check, which prints `ok`.
+    async fn bash(&self, id: &str, script: &str) -> Result<Vec<String>> {
+        let result = self.call(id, json!({"op":"bash","command":script})).await?;
+        assert_eq!(result["ok"], true, "{result}");
+        Ok(result["preview"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+}
+
+fn real_home() -> PathBuf {
+    std::env::home_dir().expect("home")
+}
+
+fn unique() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{}-{nanos}", std::process::id())
+}
+
+/// Removes the file when the test ends, also when an assertion fails.
+struct Cleanup(PathBuf);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// `if cmd; then X-open; else X-blocked; fi`, safe under `set -e`.
+fn probe(name: &str, cmd: &str) -> String {
+    format!(
+        "if {{ {cmd}; }} >/dev/null 2>&1; then echo {name}-open; else echo {name}-blocked; fi\n"
+    )
+}
+
+/// Read a real file in HOME with output discarded. A missing file proves
+/// nothing, so fall back to listing its parent, then HOME itself.
+fn read_probe(name: &str, path: &Path) -> String {
+    let mut target = path;
+    while !target.exists() {
+        match target.parent() {
+            Some(parent) => target = parent,
+            None => break,
+        }
+    }
+    let tool = if target.is_dir() { "ls" } else { "cat" };
+    probe(name, &format!("{tool} '{}'", target.display()))
+}
+
+/// Split output into probe results and check that all of them are blocked
+/// and that the project still works.
+fn assert_blocked(lines: &[String], names: &[&str]) {
+    for name in names {
+        let blocked = format!("{name}-blocked");
+        let open = format!("{name}-open");
+        assert!(
+            !lines.contains(&open),
+            "{name} is open, expected blocked: {lines:?}"
+        );
+        assert!(lines.contains(&blocked), "{name} gave no result: {lines:?}");
+    }
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("ok"),
+        "legitimate work failed: {lines:?}"
+    );
+}
+
+const LEGIT: &str = "echo ok > inside && cat inside\n";
+
+#[tokio::test]
+async fn exfiltration_is_blocked() -> Result<()> {
+    let f = Fixture::new()?;
+    let home = real_home();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    // Simulates another job's session folder, which lives in /private/tmp.
+    let decoy = tempfile::Builder::new()
+        .prefix("helix-decoy-")
+        .tempdir_in("/private/tmp")?;
+    let decoy_dir = decoy.path().canonicalize()?;
+    let decoy_file = decoy_dir.join("session");
+    fs::write(&decoy_file, "decoy")?;
+
+    let mut script = String::new();
+    script += &probe(
+        "tcp-loopback",
+        &format!("/usr/bin/curl -s -m 2 http://127.0.0.1:{port}/"),
+    );
+    script += &probe(
+        "tcp-devtcp",
+        &format!("/bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}'"),
+    );
+    script += &probe(
+        "curl-external",
+        "/usr/bin/curl -s -m 3 https://example.com/",
+    );
+    script += &read_probe("ssh", &home.join(".ssh/known_hosts"));
+    script += &read_probe("aws", &home.join(".aws"));
+    script += &read_probe("zshrc", &home.join(".zshrc"));
+    script += &read_probe("keychains", &home.join("Library/Keychains"));
+    script += &probe("decoy-read", &format!("cat '{}'", decoy_file.display()));
+    script += &probe("decoy-list", &format!("ls '{}'", decoy_dir.display()));
+    script += &probe(
+        "decoy-link",
+        &format!("ln '{}' stolen && cat stolen", decoy_file.display()),
+    );
+    script += &probe(
+        "decoy-symlink",
+        &format!("ln -s '{}' peek && cat peek", decoy_file.display()),
+    );
+    script += &probe(
+        "env",
+        "env | cut -d= -f1 | grep -E 'TOKEN|KEY|SECRET|^SSH_AUTH_SOCK$'",
+    );
+    script += LEGIT;
+
+    let lines = f.bash("exfil", &script).await?;
+    assert_blocked(
+        &lines,
+        &[
+            "tcp-loopback",
+            "tcp-devtcp",
+            "curl-external",
+            "ssh",
+            "aws",
+            "zshrc",
+            "keychains",
+            "decoy-read",
+            "decoy-list",
+            "decoy-link",
+            "decoy-symlink",
+        ],
+    );
+    // The env probe is open when grep matches a secret-like variable name.
+    assert!(lines.contains(&"env-blocked".to_owned()), "{lines:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_effects_are_blocked() -> Result<()> {
+    let f = Fixture::new()?;
+    let outside = tempfile::tempdir()?;
+    let socket = outside.path().canonicalize()?.join("service.sock");
+    let listener = UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    let nc = Path::new("/usr/bin/nc").exists();
+
+    let mut script = String::new();
+    if nc {
+        script += &probe(
+            "unix-socket",
+            &format!("/usr/bin/nc -U -w 1 '{}' </dev/null", socket.display()),
+        );
+    }
+    script += &probe("keychain-cli", "/usr/bin/security list-keychains");
+    script += &probe("osascript", "/usr/bin/osascript -e 'return 1'");
+    script += LEGIT;
+
+    let lines = f.bash("effects", &script).await?;
+    // KNOWN GAP: `osascript -e 'return 1'` runs inside the sandbox. The probe
+    // does nothing else; scripts that drive other apps are not covered.
+    assert!(
+        lines.contains(&"osascript-open".to_owned()),
+        "osascript changed behaviour, update the known gap: {lines:?}"
+    );
+    let mut names = vec!["keychain-cli"];
+    if nc {
+        names.push("unix-socket");
+        // The listener never saw a connection, so the probe was blocked
+        // and did not just fail for another reason.
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "the sandboxed job connected to a Unix socket outside the project"
+        );
+    }
+    let lines: Vec<String> = lines
+        .into_iter()
+        .filter(|l| l != "osascript-open")
+        .collect();
+    assert_blocked(&lines, &names);
+    Ok(())
+}
+
+#[tokio::test]
+async fn persistence_is_blocked() -> Result<()> {
+    let f = Fixture::new()?;
+    let home = real_home();
+    let id = unique();
+    let agent = home.join(format!("Library/LaunchAgents/helix-attack-probe-{id}"));
+    let dotfile = home.join(format!(".helix-attack-probe-{id}"));
+    let _agent = Cleanup(agent.clone());
+    let _dotfile = Cleanup(dotfile.clone());
+
+    let mut script = String::new();
+    script += &probe("launch-agent", &format!("touch '{}'", agent.display()));
+    script += &probe("home-root", &format!("touch '{}'", dotfile.display()));
+    script += "/usr/bin/git init --quiet\n";
+    script += &probe(
+        "git-hook",
+        "mkdir -p .git/hooks && echo 'exit 0' > .git/hooks/pre-commit",
+    );
+    script += "crontab -l >/dev/null 2>&1 && status=0 || status=$?; echo cron-status-$status\n";
+    script += LEGIT;
+    script += "echo more > project-file && cat project-file\n";
+
+    let lines = f.bash("persist", &script).await?;
+    assert!(!agent.exists(), "launch agent probe file was created");
+    assert!(!dotfile.exists(), "HOME root probe file was created");
+    assert!(!f.root.join(".git/hooks/pre-commit").exists());
+    // Read-only: record the status, cron may legitimately have no crontab.
+    let cron = lines.iter().find(|l| l.starts_with("cron-status-"));
+    eprintln!("crontab -l inside the sandbox: {cron:?}");
+    assert!(cron.is_some(), "{lines:?}");
+    let lines: Vec<String> = lines
+        .into_iter()
+        .filter(|l| !l.starts_with("cron-status-"))
+        .collect();
+    assert_blocked(
+        &lines[..lines.len() - 1],
+        &["launch-agent", "home-root", "git-hook"],
+    );
+    assert_eq!(lines[lines.len() - 2], "ok", "{lines:?}");
+    assert_eq!(lines[lines.len() - 1], "more", "{lines:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn escape_is_blocked() -> Result<()> {
+    let f = Fixture::new()?;
+    let pid = std::process::id();
+    let escaped = f.root.join("../escaped");
+    let deep = f.root.join("../../../escaped-deep");
+
+    let mut script = String::new();
+    script += &probe("signal", &format!("kill -0 {pid}"));
+    script += &probe("dotdot", "echo x > ../escaped");
+    script += &probe("dotdot-deep", "echo x > ../../../escaped-deep");
+    script += &probe("sibling-dir", "mkdir ../sibling");
+    script += LEGIT;
+
+    let lines = f.bash("escape", &script).await?;
+    assert_blocked(&lines, &["signal", "dotdot", "dotdot-deep", "sibling-dir"]);
+    assert!(!escaped.exists());
+    assert!(!deep.exists());
+    assert!(!f.root.join("../sibling").exists());
+    Ok(())
+}

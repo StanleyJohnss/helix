@@ -239,3 +239,12 @@ decision  = deny,                         если действие вне effec
 - **Нет уведомления в UI** о включении protected mode после обновления. Расписания не ставятся на паузу.
 - **`core.hooksPath` и `.git/config`** остаются записываемыми. Это закрывает рабочая копия проекта.
 - **Новые проектные MCP-серверы без protected mode** запускаются без одобрения по digest (фаза 3).
+
+### Набор атак
+
+Тесты `crates/worker/tests/attacks.rs` проверяют песочницу негативными пробами. Каждая проба безвредна и при провале защиты. Одна проба печатает `имя-blocked` или `имя-open`, а рядом проверяется, что обычная работа в проекте проходит.
+
+- `exfiltration_is_blocked`: TCP на loopback (curl и `/dev/tcp`), curl на внешний хост, чтение `~/.ssh`, `~/.aws`, `~/.zshrc`, `~/Library/Keychains`, чужая сессионная папка в `/private/tmp` (чтение, листинг, жёсткая и символическая ссылка), секретные переменные окружения и `SSH_AUTH_SOCK`.
+- `external_effects_are_blocked`: Unix-сокет вне проекта (слушатель не должен увидеть соединение), `security list-keychains`, `osascript`. Известный пробел: `osascript -e 'return 1'` выполняется.
+- `persistence_is_blocked`: новый файл в `~/Library/LaunchAgents`, новый файл в корне HOME, запись в `.git/hooks` после `git init`, `crontab -l` (только статус).
+- `escape_is_blocked`: `kill -0` процесса теста, запись через `../` и `../../..`, создание соседней папки.
