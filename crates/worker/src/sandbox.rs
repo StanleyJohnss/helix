@@ -27,6 +27,9 @@ const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sandbox {
     pub network: bool,
+    /// Dependency download: the package cache becomes writable. Only the
+    /// worker's fetch operation sets this, never for arbitrary commands.
+    pub fetch: bool,
 }
 
 /// Locations the service assigned to one job.
@@ -346,6 +349,16 @@ pub(crate) fn command(
     );
     let mut write = vec![root.clone(), session.home(), session.tmp()];
     write.extend(grants.scratch.map(canonical));
+    if policy.fetch
+        && let Some(cargo) = passed.get(OsStr::new("CARGO_HOME"))
+    {
+        let cargo = canonical(Path::new(cargo));
+        for dir in ["registry", "git"] {
+            let dir = cargo.join(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            write.push(canonical(&dir));
+        }
+    }
     read.extend(write.iter().cloned());
     // Jobs may read the run's notes. Only the memory tool changes them, so
     // a project script cannot plant context for later requests.

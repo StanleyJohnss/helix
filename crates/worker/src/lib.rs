@@ -235,6 +235,11 @@ impl Worker {
             }
             "code" => text(&args, "script")?.as_bytes().to_vec(),
             "patch" => text(&args, "patch")?.as_bytes().to_vec(),
+            "fetch" => {
+                let tool = text(&args, "tool")?;
+                ensure!(tool == "cargo", "Only cargo dependencies can be fetched");
+                tool.as_bytes().to_vec()
+            }
             "image" | "wait_file" => self
                 .input_path(text(&args, "path")?)
                 .await?
@@ -254,10 +259,18 @@ impl Worker {
             })
             .transpose()?;
         let helper = process::helper()?;
-        let login = matches!(op, "bash" | "code");
+        let login = matches!(op, "bash" | "code" | "fetch");
+        // Fetching gets the network and the package cache, never project code.
+        let sandbox = match (self.sandbox, op) {
+            (Some(_), "fetch") => Some(Sandbox {
+                network: true,
+                fetch: true,
+            }),
+            (policy, _) => policy,
+        };
         // Removed when the job ends, with everything the job left in it.
         let mut session = None;
-        let mut cmd = match self.sandbox {
+        let mut cmd = match sandbox {
             Some(policy) => {
                 let env = if login {
                     tokio::select! {
@@ -427,6 +440,7 @@ pub fn help() -> Value {
                  "wait":"In foreground code, tool('wait', args) returns immediately and registers a chat wait after the turn. In background code it blocks only that script and returns resumed_by and optional source. An answer signal conveys no choice or permission."},
         "patch": {"op":"patch", "patch":"Unified diff for one UTF-8 project file, --- a/path and +++ b/path. Exact context required."},
         "image": {"op":"image", "path":"PNG, JPEG, GIF or WebP path up to 12 MiB."},
+        "fetch": {"op":"fetch", "tool":"cargo", "about":"Download the project's dependencies with network access and without running project code (no build scripts). Then build and test offline."},
         "wait_file": {"op":"wait_file", "path":"Wait for a regular file to appear and remain stable for 250 ms", "timeout_secs":"optional positive seconds"},
         "paths":"image and wait_file accept absolute paths, project-relative paths including .., ~/Desktop, $HELIX_SCRATCH and $TMPDIR.",
         "jobs": [{"job":"ID","stdin":"text", "eof":true}, {"job":"ID","signal":"INT | TERM | KILL"}],

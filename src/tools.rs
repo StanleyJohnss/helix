@@ -38,7 +38,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     ];
     list.extend([
         tool("agent", "Delegate parallel work to the same model in the same working directory, with the same tools. {task,files?:[path],budget?:integer}. Coordinate edits to shared files."),
-        tool("workspace", &format!("{} {{op:bash|code|patch|image|wait_file,command?,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}}. In code scripts, use bash(command), patch(diff), tool(name,args) for Helix tools, and print(value) or return. For downloads and long jobs use background:true, then wait for job:ID.", if r.protected {
+        tool("workspace", &format!("{} {{op:bash|code|patch|image|wait_file|fetch,command?,tool?:cargo,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}}. In code scripts, use bash(command), patch(diff), tool(name,args) for Helix tools, and print(value) or return. For downloads and long jobs use background:true, then wait for job:ID.", if r.protected {
             "Run commands in a sandbox: the project folder, a private HOME and TMPDIR, no network and no access to the owner's other files."
         } else {
             "Run commands with the owner's normal environment, files and network."
@@ -81,6 +81,7 @@ pub fn title(name: &str, a: &Value) -> &'static str {
             "patch" => "Applying a patch",
             "image" => "Inspecting an image",
             "wait_file" => "Watching for a file",
+            "fetch" => "Downloading dependencies",
             _ => "Workspace",
         },
         "gmail" => "Gmail",

@@ -84,9 +84,10 @@ async fn bash_uses_user_environment_and_project_files() -> Result<()> {
 async fn code_mode_follows_http_redirects_and_keeps_query_parameters() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let mut f = Fixture::new()?;
-    f.worker = f
-        .worker
-        .with_sandbox(Some(helix_worker::Sandbox { network: true }));
+    f.worker = f.worker.with_sandbox(Some(helix_worker::Sandbox {
+        network: true,
+        fetch: false,
+    }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/start?year=2026", listener.local_addr()?);
     let server = tokio::spawn(async move {
@@ -631,5 +632,33 @@ async fn sandboxed_jobs_use_a_store_in_application_support_but_not_its_database(
         result["preview"], "ok\ndb-blocked\nlink-blocked\n",
         "{result}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fetch_ignores_project_cargo_config_and_runs_no_project_code() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(
+        f.root.join("Cargo.toml"),
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+    )?;
+    fs::create_dir_all(f.root.join("src"))?;
+    fs::write(f.root.join("src/lib.rs"), "")?;
+    fs::write(
+        f.root.join("build.rs"),
+        "fn main() { std::fs::write(\"ran-build-script\", \"\").unwrap(); }",
+    )?;
+    // A project config could name programs to run; cargo must not read it.
+    fs::create_dir_all(f.root.join(".cargo"))?;
+    fs::write(f.root.join(".cargo/config.toml"), "this is [not toml")?;
+    let result = f
+        .call("fetch", json!({"op":"fetch","tool":"cargo"}))
+        .await?;
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(!f.root.join("ran-build-script").exists());
+    let refused = f
+        .call("fetch-npm", json!({"op":"fetch","tool":"npm"}))
+        .await;
+    assert!(refused.is_err());
     Ok(())
 }

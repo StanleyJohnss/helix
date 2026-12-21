@@ -81,9 +81,28 @@ fn run() -> Result<u8> {
         "patch" => println!("{}", local::patch(&input)?),
         "image" => local::image(&input)?,
         "wait_file" => local::wait_file(&input)?,
+        "fetch" => return fetch(&input),
         _ => bail!("Unknown worker operation"),
     }
     Ok(0)
+}
+
+/// Download a project's dependencies without running any of its code.
+/// Cargo runs from the private HOME so the project's own `.cargo/config`,
+/// which can name programs to run, is never read.
+fn fetch(tool: &str) -> Result<u8> {
+    ensure!(tool == "cargo", "Only cargo dependencies can be fetched");
+    let root = env::current_dir()?;
+    let home = env::var_os("HOME").context("Missing HOME")?;
+    let status = Command::new("cargo")
+        .arg("fetch")
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .current_dir(home)
+        .env_remove("CARGO_NET_GIT_FETCH_WITH_CLI")
+        .status()
+        .context("Starting cargo")?;
+    Ok(status.code().unwrap_or(1) as u8)
 }
 
 fn bash() -> Command {
