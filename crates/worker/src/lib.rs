@@ -6,7 +6,9 @@ mod bridge;
 pub use bridge::{CodeTools, ToolReply};
 mod capture;
 mod process;
+mod sandbox;
 mod scratch;
+pub use sandbox::Sandbox;
 pub use scratch::Scratch;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -40,6 +42,7 @@ pub struct Worker {
     private: Option<PathBuf>,
     notes: Option<PathBuf>,
     scratch: Option<Arc<Scratch>>,
+    sandbox: Option<Sandbox>,
 }
 
 fn scratch_relative(path: &Path) -> Option<&Path> {
@@ -60,16 +63,33 @@ pub fn needs_scratch(args: &Value) -> bool {
 }
 
 impl Worker {
+    /// Jobs run in the macOS sandbox without network access by default.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            sandbox: Some(Sandbox::default()),
+            ..Self::default()
+        }
     }
 
     pub fn with_private_root(path: &Path) -> Result<Self> {
         ensure!(path.is_dir(), "Missing Helix data directory");
         Ok(Self {
             private: Some(path.canonicalize()?),
-            ..Self::default()
+            ..Self::new()
         })
+    }
+
+    /// Choose the confinement for later jobs. `None` runs them with the
+    /// user's full file, network and environment access.
+    pub fn with_sandbox(&self, sandbox: Option<Sandbox>) -> Self {
+        Self {
+            sandbox,
+            ..self.clone()
+        }
+    }
+
+    pub fn sandbox(&self) -> Option<Sandbox> {
+        self.sandbox
     }
 
     /// The service may expose one dedicated work area containing only the
@@ -231,13 +251,39 @@ impl Worker {
             })
             .transpose()?;
         let helper = process::helper()?;
-        let mut cmd = if matches!(op, "bash" | "code") {
-            tokio::select! {
+        let login = matches!(op, "bash" | "code");
+        // Removed when the job ends, with everything the job left in it.
+        let mut session = None;
+        let mut cmd = match self.sandbox {
+            Some(policy) => {
+                let env = if login {
+                    tokio::select! {
+                        _ = cancel.cancelled() => bail!("Job cancelled before launch"),
+                        env = sandbox::login_environment() => Some(env?),
+                    }
+                } else {
+                    None
+                };
+                let job = sandbox::Session::new()?;
+                let grants = sandbox::Grants {
+                    root: &root,
+                    scratch: self.scratch.as_deref().map(Scratch::path),
+                    notes: self.notes.as_deref(),
+                    helper: &helper,
+                };
+                let mut cmd = sandbox::command(policy, &grants, &job, env)?;
+                if login {
+                    // SAFETY: umask only changes the freshly forked child.
+                    unsafe { cmd.pre_exec(launch::tool_umask) };
+                }
+                session = Some(job);
+                cmd
+            }
+            None if login => tokio::select! {
                 _ = cancel.cancelled() => bail!("Job cancelled before launch"),
                 command = user_command(&root, &helper) => command?,
-            }
-        } else {
-            launch::local_command(&root, &helper)
+            },
+            None => launch::local_command(&root, &helper),
         };
         if let Some(notes) = &self.notes {
             cmd.env("HELIX_CONTEXT_DIR", notes);
@@ -307,6 +353,7 @@ impl Worker {
             Some(data) => data,
             None => capture.await?,
         };
+        drop(session);
         recorded.result(status, reason)
     }
 

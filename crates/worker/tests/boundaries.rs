@@ -83,7 +83,10 @@ async fn bash_uses_user_environment_and_project_files() -> Result<()> {
 #[tokio::test]
 async fn code_mode_follows_http_redirects_and_keeps_query_parameters() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let f = Fixture::new()?;
+    let mut f = Fixture::new()?;
+    f.worker = f
+        .worker
+        .with_sandbox(Some(helix_worker::Sandbox { network: true }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/start?year=2026", listener.local_addr()?);
     let server = tokio::spawn(async move {
@@ -520,5 +523,51 @@ with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as directory:
     );
     assert_eq!(fs::read_to_string(other.path().join("message"))?, "other");
     assert!(fs::read_dir(&f.root)?.next().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn sandboxed_jobs_cannot_reach_the_network_or_files_outside_the_project() -> Result<()> {
+    let f = Fixture::new()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let outside = tempfile::tempdir()?;
+    let secret = outside.path().canonicalize()?.join("secret");
+    fs::write(&secret, "private")?;
+    let result = f
+        .call(
+            "log",
+            json!({"op":"bash","command":format!(r#"
+        if /usr/bin/curl -s -m 2 http://127.0.0.1:{port}/ ; then echo net-open; else echo net-blocked; fi
+        if cat '{secret}' 2>/dev/null; then echo read-open; else echo read-blocked; fi
+        if {{ echo x > '{secret}.copy'; }} 2>/dev/null; then echo write-open; else echo write-blocked; fi
+        if test -n "$GITHUB_TOKEN$OPENAI_API_KEY"; then echo env-open; else echo env-clean; fi
+        echo ok > inside && cat inside
+    "#, secret = secret.display())}),
+        )
+        .await?;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(
+        result["preview"], "net-blocked\nread-blocked\nwrite-blocked\nenv-clean\nok\n",
+        "{result}"
+    );
+    assert!(!outside.path().join("secret.copy").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unconfined_workers_keep_full_access_when_the_owner_turns_the_sandbox_off() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.worker = f.worker.with_sandbox(None);
+    let outside = tempfile::tempdir()?;
+    let file = outside.path().canonicalize()?.join("note");
+    fs::write(&file, "visible")?;
+    let result = f
+        .call(
+            "log",
+            json!({"op":"bash","command":format!("cat '{}'", file.display())}),
+        )
+        .await?;
+    assert_eq!(result["preview"], "visible", "{result}");
     Ok(())
 }

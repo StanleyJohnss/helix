@@ -21,7 +21,17 @@ pub(super) fn helper() -> Result<PathBuf> {
     if dir.file_name().is_some_and(|n| n == "deps") {
         dir = dir.parent().context("Missing test binary directory")?;
     }
-    let path = dir.join("helix-worker");
+    let mut path = dir.join("helix-worker");
+    // Newer Cargo places integration tests in <profile>/build/<pkg>/<hash>/out.
+    if cfg!(debug_assertions)
+        && !path.is_file()
+        && let Some(build) = dir
+            .ancestors()
+            .find(|a| a.file_name().is_some_and(|n| n == "build"))
+        && let Some(profile) = build.parent()
+    {
+        path = profile.join("helix-worker");
+    }
     ensure!(
         path.is_file() && path.canonicalize()? == path,
         "Install helix-worker beside the service"

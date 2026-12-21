@@ -102,7 +102,7 @@ pub(super) fn workspace(cwd: &Path, private_root: Option<&Path>) -> Result<PathB
     Ok(resolved)
 }
 
-type Environment = BTreeMap<OsString, OsString>;
+pub(crate) type Environment = BTreeMap<OsString, OsString>;
 
 /// Finder and launchd start applications without interactive shell exports.
 /// Read those exports once in the user's home, never in a project directory.
@@ -148,7 +148,7 @@ async fn login_environment(shell: &OsStr, home: &Path) -> Option<Environment> {
     Some(values)
 }
 
-async fn environment() -> &'static Environment {
+pub(crate) async fn environment() -> &'static Environment {
     static LOGIN: OnceCell<Environment> = OnceCell::const_new();
     LOGIN
         .get_or_init(|| async {
@@ -241,7 +241,7 @@ pub async fn user_command(cwd: &Path, executable: &Path) -> Result<Command> {
     Ok(command)
 }
 
-fn tool_umask() -> io::Result<()> {
+pub(crate) fn tool_umask() -> io::Result<()> {
     // SAFETY: umask is async-signal-safe. Keep the service's private 077
     // default in the parent and use the standard macOS mask for tools.
     unsafe { libc::umask(0o022) };
