@@ -441,6 +441,13 @@ async fn work(
     } else {
         worker
     };
+    // Protected mode confines every job. Turning it off restores the owner's
+    // full file, network and environment access.
+    let worker = if r.protected {
+        worker.with_sandbox(Some(helix_worker::Sandbox::default()))
+    } else {
+        worker.with_sandbox(None)
+    };
     let spool = app.root.join("spool");
     fs::create_dir_all(&spool)?;
     let path = spool.join(id);
