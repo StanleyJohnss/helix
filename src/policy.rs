@@ -109,10 +109,17 @@ pub fn prepare(r: &Run, name: &str, mut args: Value) -> Result<Prepared> {
             } else if args["op"] == "fetch" {
                 Class::Fetch
             } else if unconfined {
+                // The card shows the command; nothing else may feed it input.
                 ensure!(
-                    args["op"] == "bash" && args["interactive"] != true,
-                    "Only a non-interactive bash command can ask to run outside the sandbox"
+                    args["op"] == "bash"
+                        && args["interactive"] != true
+                        && args.get("stdin").is_none_or(Value::is_null),
+                    "Only a bash command without stdin or interactive input can ask to run outside the sandbox"
                 );
+                // Approved requests always run as a job.
+                if let Some(object) = args.as_object_mut() {
+                    object.remove("background");
+                }
                 required(&args, "command")?;
                 Class::Unconfined
             } else {
@@ -202,7 +209,7 @@ pub fn approved(db: &Connection, id: &str) -> Result<(Run, Authorized)> {
     )?;
     let r = Run::get(db, &run)?;
     ensure!(
-        r.revision == revision && matches!(r.status.as_str(), "ready" | "running" | "waiting" | "paused"),
+        r.revision == revision && matches!(r.status.as_str(), "ready" | "running" | "waiting"),
         "The task changed after this approval"
     );
     let p = Prepared {

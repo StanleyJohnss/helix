@@ -17,7 +17,9 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
     }
     availability::refresh_if_due(app);
     if cmd == "snapshot" {
-        approvals::sweep(app)?;
+        if let Err(e) = approvals::sweep(app) {
+            eprintln!("Unable to expire approvals: {e}");
+        }
         if app.updates.draining() {
             app.updates.command(app, "poll").await?;
         }

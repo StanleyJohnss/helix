@@ -46,7 +46,6 @@ import SwiftUI
             }
             HStack(spacing: 8) {
                 Button("Deny") { decide("deny") }
-                    .keyboardShortcut(.cancelAction)
                 Spacer(minLength: 0)
                 if HelixApprovals.allowsTask(approval) {
                     Button("Allow for this task") { decide("task") }

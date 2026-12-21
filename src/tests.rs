@@ -783,7 +783,7 @@ fn failed_update_before_window_health_does_not_commit_a_new_schema() -> Result<(
     let _startup = store::init(&mut db, tmp.path())?;
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        7
+        8
     );
     drop(db);
     let restored = Connection::open(file)?;
@@ -1743,6 +1743,12 @@ async fn approvals_gate_actions_outside_the_sandbox_once_and_bind_to_the_task() 
     )?;
     assert_eq!(state, "consumed");
 
+    // Hidden input could change what an approved command does.
+    assert!(
+        call(json!({"op":"bash","command":"sh","stdin":"echo hidden","sandbox":false}))
+            .await
+            .is_err()
+    );
     // Interactive sessions cannot leave the sandbox.
     assert!(
         call(json!({"op":"bash","command":"cat","interactive":true,"sandbox":false}))

@@ -40,7 +40,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     list.extend([
         tool("agent", "Delegate parallel work to the same model in the same working directory, with the same tools. {task,files?:[path],budget?:integer}. Coordinate edits to shared files."),
         tool("workspace", &format!("{} {{op:bash|code|patch|image|wait_file|fetch,command?,tool?:cargo,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}}. In code scripts, use bash(command), patch(diff), tool(name,args) for Helix tools, and print(value) or return. For downloads and long jobs use background:true, then wait for job:ID.", if r.protected {
-            "Run commands in a sandbox: the project folder, a private HOME and TMPDIR, no network and no access to the owner's other files."
+            "Run commands in a sandbox: the project folder, a private HOME and TMPDIR, no network and no access to the owner's other files. fetch and {op:bash,command,sandbox:false} need the owner's approval and return a job to wait for."
         } else {
             "Run commands with the owner's normal environment, files and network."
         })),
@@ -381,7 +381,14 @@ fn start_job(app: &App, r: &Run, id: &str, auth: Authorized) -> Result<Value> {
 
 /// Run an owner-approved request as its already recorded job.
 pub fn start_approved(app: &App, id: &str) -> Result<()> {
-    let (run, auth) = app.transaction(|db| policy::approved(db, id))?;
+    let (run, auth) = match app.transaction(|db| policy::approved(db, id)) {
+        Ok(found) => found,
+        Err(e) => {
+            // Never leave the job queued without a runner.
+            app.transaction(|db| approvals::abandon(db, id, &e.to_string()))?;
+            return Err(e);
+        }
+    };
     app.transaction(|db| {
         event(
             db,

@@ -15,10 +15,16 @@ fn describe(r: &Run, p: &Prepared) -> (String, String) {
             format!("Download {} dependencies", if p.args["tool"] == "cargo" { "Rust" } else { "project" }),
             format!("cargo fetch\nin {folder}"),
         ),
-        _ => (
-            "Run a command outside the sandbox".into(),
-            format!("{}\n\nin {folder}", s(&p.args["command"])),
-        ),
+        _ => {
+            let limit = match p.args["timeout_secs"].as_i64() {
+                Some(secs) => format!("\ntime limit {secs} s"),
+                None => "\nno time limit".into(),
+            };
+            (
+                "Run a command outside the sandbox".into(),
+                format!("{}\n\nin {folder}{limit}", s(&p.args["command"])),
+            )
+        }
     }
 }
 
@@ -81,7 +87,7 @@ pub async fn decide(app: &App, a: &Value) -> Result<Value> {
         let row = find(
             db,
             &format!(
-                "SELECT json_object('run',a.run,'class',a.class,'expired',a.expires<=?2,
+                "SELECT json_object('run',a.run,'class',a.class,'expired',a.expires<=?2,'paused',r.status='paused',
                    'current',a.revision=r.revision AND r.status IN {ACTIVE})
                  FROM approvals a JOIN runs r ON r.id=a.run WHERE a.id=?1 AND a.status='pending'"
             ),
@@ -93,6 +99,9 @@ pub async fn decide(app: &App, a: &Value) -> Result<Value> {
         if row["expired"] == 1 {
             close(db, &run, id, "expired", "The approval request expired")?;
             return Ok(Err("This request expired"));
+        }
+        if row["paused"] == 1 {
+            return Ok(Err("Resume the task before deciding"));
         }
         if row["current"] != 1 {
             close(db, &run, id, "revoked", "The task changed before approval")?;
@@ -127,6 +136,24 @@ pub async fn decide(app: &App, a: &Value) -> Result<Value> {
     }
     app.dispatch.notify_one();
     Ok(json!({}))
+}
+
+/// An approved request that cannot start fails its job instead of hanging.
+pub fn abandon(db: &Connection, id: &str, reason: &str) -> Result<()> {
+    db.execute(
+        "UPDATE approvals SET status='revoked' WHERE id=? AND status='approved'",
+        [id],
+    )?;
+    let Some(run) = find(db, "SELECT run FROM jobs WHERE id=? AND status='queued'", [id])? else {
+        return Ok(());
+    };
+    let data = json!({"job":id,"status":"failed","error":clip(reason, 512),"executed":false});
+    db.execute(
+        "UPDATE jobs SET status='failed',result=?,args='{}' WHERE id=?",
+        params![data.to_string(), id],
+    )?;
+    event(db, &run, "job", "Approved job could not start", data.clone())?;
+    notify(db, &run, &format!("job:{id}"), "job", &data)
 }
 
 /// Expire stale requests. Runs on each snapshot while the app is open.
