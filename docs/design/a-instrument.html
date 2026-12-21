@@ -4,60 +4,167 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Helix · A · Instrument</title>
-<meta name="claude:search" content="Interactive mockup of a Mac agent app window in a precise, dense, light aluminium style with an orange pointer accent. You can chat, expand a command log, switch model and effort, open a command palette and manage scheduled tasks. Resembles a developer tool or a measuring instrument.">
+<meta name="claude:search" content="Interactive mockup of a Mac agent app window in a precise, dense graphite style with one signal accent you can switch between phosphor, lime and ink. You can chat, expand a numbered command log, switch model and effort, read a tick-scale context gauge, open a command palette and manage scheduled tasks. Resembles a developer tool or a measuring instrument.">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="mock.css">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23111214'/%3E%3Cpath d='M8 4c0 4 8 4 8 8s-8 4-8 8' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linecap='round'/%3E%3Cpath d='M16 4c0 4-8 4-8 8s8 4 8 8' fill='none' stroke='%23ff4f00' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%2316171a'/%3E%3Cpath d='M8 4c0 4 8 4 8 8s-8 4-8 8' fill='none' stroke='%23fafafb' stroke-width='2.2' stroke-linecap='round'/%3E%3Cpath d='M16 4c0 4-8 4-8 8s8 4 8 8' fill='none' stroke='%233ee0bd' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>
+/* Instrument: graphite chrome, one signal colour for live state, mono only for measurements */
 :root{color-scheme:light dark;
-  --bg:light-dark(#e9eaec,#141517);--side:light-dark(#e6e7ea,#121315);--panel:light-dark(#f7f7f8,#18191c);
-  --ink:light-dark(#111214,#ececee);--mute:light-dark(#585b62,#a3a6ad);--faint:light-dark(#8a8d94,#6c6f76);
-  --line:light-dark(#d5d7db,#2a2c30);--hover:light-dark(#e3e4e7,#222327);--press:light-dark(#d9dade,#2a2b30);--sel:light-dark(#dcdde1,#26272b);
-  --acc:#ff4f00;--acc-ink:#fff;--ok:light-dark(#1f8a4c,#4cc27e);--bad:light-dark(#d0331b,#ff6a52);
-  --ubg:light-dark(#e8e9ec,#222327);--code-bg:light-dark(#eeeff1,#1f2023);--thumb:light-dark(#fff,#34363b);--thumb-sh:0 1px 2px rgb(0 0 0/.12);
-  --pop:light-dark(#fff,#1e1f22);--scrim:light-dark(rgb(30 32 36/.18),rgb(0 0 0/.45));--sh:0 12px 32px -8px rgb(0 0 0/.28),0 2px 6px rgb(0 0 0/.08);
+  --side:light-dark(#f0f1f3,#0f1012);--panel:light-dark(#fafafb,#151618);--bg:var(--panel);--pop:light-dark(#fff,#1b1c1f);
+  --hover:light-dark(#eceef0,#1e1f22);--press:light-dark(#e3e5e8,#26272b);--sel:light-dark(#e6e8eb,#222326);
+  --ink:light-dark(#16171a,#ededef);--mute:light-dark(#55585f,#a2a5ac);--faint:light-dark(#6c6f77,#80838b);
+  --line:color-mix(in srgb,var(--ink) 9%,transparent);--line2:color-mix(in srgb,var(--ink) 16%,transparent);
+  --ok:light-dark(#16804a,#4cc38a);--bad:light-dark(#c9302c,#ef5a5f);
+  --code-bg:light-dark(#f3f4f6,#1a1b1e);--thumb:light-dark(#fff,#2e3034);--thumb-sh:0 1px 2px rgb(0 0 0/.14),0 0 0 .5px rgb(0 0 0/.06);
+  --scrim:light-dark(rgb(20 21 24/.14),rgb(0 0 0/.5));--sh:0 12px 32px -10px rgb(0 0 0/.3),0 2px 6px -2px rgb(0 0 0/.12);
   --font:"Geist",ui-sans-serif,system-ui,-apple-system,sans-serif;--mono:"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace;
-  --fs:13.5px;--r:6px;--row:28px;--sidew:236px;--col:760px;
-  --t1:60ms;--t2:110ms;--t3:150ms;--ease:cubic-bezier(.2,.8,.2,1)}
+  --fs:13.5px;--r:8px;--row:28px;--sidew:240px;--col:760px;
+  --t1:60ms;--t2:120ms;--t3:160ms;--ease:cubic-bezier(.16,1,.3,1);
+  /* signal accent: fill, text on fill, accent used as text */
+  --acc:light-dark(#0b8a72,#3ee0bd);--acc-ink:light-dark(#fff,#04231b);--acc-tx:light-dark(#0a7a65,#56e6c6)}
+:root[data-accent=lime]{--acc:light-dark(#4b7400,#c4ef4a);--acc-ink:light-dark(#fff,#1a2500);--acc-tx:light-dark(#466c00,#cdf26a)}
+:root[data-accent=ink]{--acc:var(--ink);--acc-ink:var(--panel);--acc-tx:var(--ink)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 
-/* Instrument: mono readouts, hairline scale, orange pointer only where state lives */
-.wm{font-weight:600;letter-spacing:-.01em}
-.bar{height:40px;background:var(--panel)}
+/* browser surfaces */
+::selection{background:color-mix(in srgb,var(--acc) 28%,transparent)}
+textarea,input{caret-color:var(--acc)}
+*{scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+
+:root[data-accent=ink] .mark path+path,:root[data-accent=ink] .hmark path+path{stroke:var(--faint)}
+
+/* keycaps */
+kbd{display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 4px;border-radius:4px;border:1px solid var(--line2);border-bottom-width:1.5px;font:500 10.5px/1 var(--mono);color:var(--mute);background:var(--pop)}
+.keys{gap:16px}.keys kbd{margin-right:4px}
+
+/* sidebar */
+.side{padding:8px 8px 8px}
+.brand{height:44px;padding:4px 8px 8px}
+.wm{font-weight:600;letter-spacing:-.01em;font-size:14px}
+.nav{gap:2px}
+.nv{height:30px}
+.badge{background:none;padding:0;font:500 11px var(--mono);color:var(--faint)}
+.gh{font-size:11.5px;font-weight:500;color:var(--faint);padding:20px 8px 4px}
+.ph{padding:8px 8px 4px;font-size:13px}
+.chat{height:28px;color:var(--mute)}
+.chat:hover{color:var(--ink)}
+.chat.on{background:var(--sel);color:var(--ink);box-shadow:inset 0 0 0 .5px var(--line)}
+.tm{font:11px var(--mono);color:var(--faint);font-variant-numeric:tabular-nums}
+.foot{border-top-color:var(--line)}
+.side{border-right-color:var(--line)}
+
+/* header */
+.bar{height:44px;border-bottom-color:var(--line);gap:12px;padding:0 12px 0 16px}
 .crumb{font-size:13px}
-.status{font-family:var(--mono);font-size:11.5px}
-.tm,.sx,.badge{font-family:var(--mono)}
-.chat.on{box-shadow:inset 2px 0 var(--acc)}
-.msg.user{justify-content:flex-start}
-.bub{max-width:100%;width:100%;border-radius:var(--r);background:none;border:1px solid var(--line);padding:9px 12px 9px 30px;position:relative}
-.bub::before{content:"›";position:absolute;left:12px;top:8px;font-family:var(--mono);color:var(--acc)}
-.run{border:1px solid var(--line);background:var(--panel)}
-.rh{font-family:var(--mono);font-size:12px;border-radius:var(--r)}
-.rt{font-weight:500}
+.status{font:500 11.5px var(--mono);color:var(--acc-tx)}
+.status kbd{margin-left:2px}
+.hint{display:flex;align-items:center;gap:8px;height:28px;padding:0 6px 0 10px;border:1px solid var(--line);border-radius:6px;font:400 12.5px var(--font);color:var(--faint);transition:background var(--t1) var(--ease),color var(--t1) var(--ease)}
+.hint:hover{background:var(--hover);color:var(--mute)}
+.hint:active{background:var(--press)}
+.accsw{display:flex;gap:2px;padding:2px;border-radius:6px;border:1px solid var(--line)}
+.accsw button{display:grid;place-items:center;width:22px;height:22px;border-radius:4px;transition:background var(--t1) var(--ease)}
+.accsw button:hover{background:var(--hover)}
+.accsw button[aria-checked=true]{background:var(--sel)}
+.accsw i{width:10px;height:10px;border-radius:50%}
+.accsw [data-accent=phosphor] i{background:light-dark(#0b8a72,#3ee0bd)}
+.accsw [data-accent=lime] i{background:light-dark(#4b7400,#c4ef4a)}
+.accsw [data-accent=ink] i{background:var(--ink)}
+
+/* thread */
+.thread{gap:20px;padding:32px 24px 28px}
+.msg.user{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:start}
+.bub{max-width:none;padding:10px 14px;border-radius:var(--r);background:var(--hover);border:1px solid var(--line)}
+.um{display:block;font:11px var(--mono);color:var(--faint);padding-top:12px;font-variant-numeric:tabular-nums}
+.md{gap:12px}
+.md code{background:var(--code-bg);border:1px solid var(--line);padding:0 4px}
+.md pre.code{border:1px solid var(--line);font-size:12.5px}
+.md pre.code code{border:0}
+.md li::marker{color:var(--faint)}
+.caret{background:var(--acc);width:2px}
+
+/* run log: numbered readout */
+.run{border:1px solid var(--line);background:var(--pop)}
+.rh{padding:8px 12px;border-radius:calc(var(--r) - 1px);gap:10px}
 .open>.rh{border-bottom-left-radius:0;border-bottom-right-radius:0}
-.steps{padding:0;margin:0;border-top:1px solid transparent;gap:0;counter-reset:s}
-.open .steps{border-top-color:var(--line)}
+.rt{font-weight:500}
+.rt .num,.rm{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.rt .num{font-size:12.5px}
+.rm{font-size:11.5px}
+.ri{color:var(--ok)}
+.live .ri,.live .rt{color:var(--acc-tx)}
+.steps{padding:0;margin:0;gap:0;counter-reset:s}
+.open .steps{border-top:1px solid var(--line)}
 .step{border-top:1px solid var(--line);counter-increment:s}
 .step:first-child{border-top:0}
-.sh{border-radius:0;padding:6px 10px;position:relative}
-.sh::before{content:counter(s,decimal-leading-zero);font:10.5px var(--mono);color:var(--faint);width:18px}
-.si pre{margin:0 10px 10px 37px;border:1px solid var(--line);background:var(--bg)}
-.step.bad .sh::before{color:var(--bad)}
-.md pre.code{border:1px solid var(--line)}
-.composer{background:var(--pop);box-shadow:0 1px 0 var(--line)}
-.composer:focus-within{box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 18%,transparent)}
-.eff{font-family:var(--mono);font-size:11px}
-.r1{stroke:var(--acc)}
-.send{border-radius:6px}
+.sh{border-radius:0;padding:7px 12px;gap:10px}
+.sh::before{content:counter(s,decimal-leading-zero);font:11px var(--mono);color:var(--faint);width:16px;font-variant-numeric:tabular-nums}
+.sh[data-act]:hover{background:var(--hover)}
+.step:last-child .sh{border-radius:0 0 calc(var(--r) - 1px) calc(var(--r) - 1px)}
+.step.open:last-child .sh{border-radius:0}
+.step.bad .sh::before,.step.bad .sh .i{color:var(--bad)}
+.sx{min-width:52px;text-align:right}
+.si pre{margin:0 12px 12px 38px;border:1px solid var(--line);background:var(--panel);color:var(--mute)}
+.spin{border-color:var(--line2);border-top-color:var(--acc)}
+
+/* composer */
+.cwrap{padding:0 24px 16px}
+.composer{background:var(--pop);border-color:var(--line2);border-radius:12px;padding:12px 8px 8px 16px;box-shadow:0 1px 2px rgb(0 0 0/.04)}
+.composer:focus-within{border-color:color-mix(in srgb,var(--ink) 34%,transparent)}
+.chip{height:28px;border-radius:6px}
+.eff{border-radius:6px;font-size:12px}
+.eth{border-radius:4px}
+.meter{position:relative;display:flex;align-items:center;gap:8px;height:28px;padding:0 6px;border-radius:6px;cursor:default}
+.meter:hover{background:var(--hover)}
+.mt{position:relative;width:44px;height:10px;background:repeating-linear-gradient(90deg,var(--line2) 0 1px,transparent 1px 4.4px)}
+.mt i{position:absolute;left:0;top:0;bottom:0;width:var(--v);background:repeating-linear-gradient(90deg,var(--acc) 0 1px,transparent 1px 4.4px)}
+.mt::after{content:"";position:absolute;left:0;right:0;bottom:-2px;height:1px;background:var(--line2)}
+.mv{font:500 11px var(--mono);color:var(--mute);font-variant-numeric:tabular-nums;width:26px}
+.meter .tip{right:0}
+.meter:hover .tip,.meter:focus .tip{opacity:1;transform:none}
+.send{width:30px;height:30px;border-radius:7px;background:var(--ink);color:var(--panel)}
+.send:disabled{opacity:1;background:var(--hover);color:var(--faint)}
+.busy .send{background:var(--ink);color:var(--panel)}
+.pop{border-radius:10px;border-color:var(--line2)}
+.opt{border-radius:6px}
+.opt .i{color:var(--ink)}
+.opt kbd{opacity:.8}
+
+/* palette */
+.pbox{border-radius:12px;border-color:var(--line2)}
+.pi.on{background:var(--sel)}
+.pi kbd{margin-left:auto}
+
+/* home */
+.home{gap:24px}
 .home h1{font-weight:500;font-size:24px;letter-spacing:-.02em}
 .hmark{width:40px;height:40px}
-.sug{font-size:13px}
-.sug:hover{border-color:var(--ink);background:none}
-.sec h1{font-size:22px;letter-spacing:-.02em}
-.task .nx{font-family:var(--mono);font-size:11.5px}
-.d{border-radius:0;width:4px;height:12px}
-.detail{background:var(--pop)}
+.sug{font-size:13.5px;border-color:var(--line);background:var(--pop);padding:12px 14px}
+.sug:hover{border-color:var(--line2);background:var(--pop)}
+.sug small{font:11px var(--mono)}
+
+/* schedules */
+.sec{padding:32px 32px 48px}
+.sec h1{font-size:22px;font-weight:600;letter-spacing:-.02em}
+.sech p{font-size:13px}
+.btn{height:32px;border-color:var(--line2);border-radius:7px}
+.btn.pri{background:var(--ink);color:var(--panel)}
+.btn.pri:hover{filter:none;background:color-mix(in srgb,var(--ink) 88%,var(--panel))}
+.tasks,.detail{border-color:var(--line);background:var(--pop)}
+.task{padding:12px 16px;border-top-color:var(--line)}
+.task.on{background:var(--sel)}
+.tg.y{background:var(--ink)}
+.tg.y::after{background:var(--panel)}
+.nx{font:11.5px var(--mono)}
+.d{border-radius:1px;width:3px;height:12px}
+.d.skip{background:var(--line2)}
+.state.run{color:var(--acc-tx)}
+.state.on{color:var(--mute)}
+.prompt{border:1px solid var(--line);background:var(--panel)}
+.meta dd code{font-size:11.5px}
+.hr small{font:11px var(--mono)}
 </style>
 </head>
 <body>
@@ -65,10 +172,13 @@
 window.HX = {
   word: 'Helix',
   secondary: 'schedules',
-  placeholder: 'Describe the task. ↵ to run',
+  meter: true,
+  hintText: 'Go to',
+  accents: [ { id: 'phosphor', name: 'Phosphor' }, { id: 'lime', name: 'Lime' }, { id: 'ink', name: 'Ink' } ],
+  placeholder: 'Describe the task',
   homeTitle: 'What should Helix run?',
-  // Mark "Strand": two strokes cross twice, the second in the pointer colour.
-  logo: '<svg viewBox="0 0 24 24" aria-label="Helix"><rect width="24" height="24" rx="5" fill="var(--ink)"/><path d="M8 4c0 4 8 4 8 8s-8 4-8 8" fill="none" stroke="var(--panel)" stroke-width="2.2" stroke-linecap="round"/><path d="M16 4c0 4-8 4-8 8s8 4 8 8" fill="none" stroke="#ff4f00" stroke-width="2.2" stroke-linecap="round"/></svg>'
+  // Mark "Strand": two strokes cross twice; the second takes the signal colour.
+  logo: '<svg viewBox="0 0 24 24" aria-label="Helix"><rect width="24" height="24" rx="6" fill="var(--ink)"/><path d="M8 4c0 4 8 4 8 8s-8 4-8 8" fill="none" stroke="var(--panel)" stroke-width="2.2" stroke-linecap="round"/><path d="M16 4c0 4-8 4-8 8s8 4 8 8" fill="none" stroke="var(--acc)" stroke-width="2.2" stroke-linecap="round"/></svg>'
 };
 </script>
 <script src="mock.js"></script>

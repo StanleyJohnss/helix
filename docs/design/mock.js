@@ -119,7 +119,8 @@ document.body.insertAdjacentHTML('afterbegin', `
     <header class="bar">
       <button class="ib showside" data-act="side" title="Show sidebar (⌘\\)" aria-label="Show sidebar">${ic('side')}</button>
       <div class="crumb" id="crumb"></div><div class="status" id="status" aria-live="polite"></div>
-      <span class="hint">⌘K</span>
+      ${C.accents ? `<div class="accsw" role="radiogroup" aria-label="Accent (review only)">${C.accents.map(a => `<button role="radio" data-accent="${a.id}" title="Accent: ${a.name}" aria-label="${a.name}"><i></i></button>`).join('')}</div>` : ''}
+      <button class="hint" data-act="palette" aria-label="Go to">${C.hintText ? `<span>${C.hintText}</span>` : ''}<kbd>⌘K</kbd></button>
     </header>
     <section class="view vchat" id="vchat">
       <div class="scroller" id="scroller"><div class="thread" id="thread"></div></div>
@@ -130,7 +131,8 @@ document.body.insertAdjacentHTML('afterbegin', `
           <button type="button" class="chip" data-act="project">${ic('folder')}<span>helix</span></button>
           <div class="eff" id="eff" role="radiogroup" aria-label="Reasoning effort">${efforts.map((e, i) => `<button type="button" role="radio" data-eff="${i}">${e}</button>`).join('')}<span class="eth" aria-hidden="true"></span></div>
           <span class="grow"></span>
-          <span class="ring" tabindex="0" aria-label="Context 38% used"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" class="r0"/><circle cx="10" cy="10" r="7.5" class="r1" pathLength="100" stroke-dasharray="38 100"/></svg><span class="tip">Context 38% · 73k of 192k tokens</span></span>
+          ${C.meter ? `<span class="meter" tabindex="0" aria-label="Context 38% used"><span class="mt"><i style="--v:38%"></i></span><span class="mv">38%</span><span class="tip">Context · 73k of 192k tokens</span></span>` : ''}
+          <span class="ring"${C.meter ? ' hidden' : ''} tabindex="0" aria-label="Context 38% used"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" class="r0"/><circle cx="10" cy="10" r="7.5" class="r1" pathLength="100" stroke-dasharray="38 100"/></svg><span class="tip">Context 38% · 73k of 192k tokens</span></span>
           <button type="button" class="chip mdl" data-act="model" id="modelBtn" aria-haspopup="listbox"><span id="modelName"></span>${ic('chevd')}</button>
           <button type="submit" class="send" id="send" aria-label="Send">${ic('up')}</button>
         </div>
@@ -171,7 +173,7 @@ function stepHTML(s, i) {
     ${has ? `<div class="sb"><div class="si"><pre>${body}</pre></div></div>` : ''}</li>`;
 }
 function runHTML(r, i) {
-  const t = r.live ? `Working · ${clock()}` : r.stopped ? 'Stopped' : r.title;
+  const t = r.live ? `Working · ${clock()}` : r.stopped ? 'Stopped' : esc(r.title).replace(/(\d[\dms ]*)$/, '<span class="num">$1</span>');
   return `<div class="run${r.open ? ' open' : ''}${r.live ? ' live' : ''}" data-run="${i}">
     <button class="rh" data-act="run" aria-expanded="${!!r.open}"><span class="ri">${r.live ? '<span class="spin"></span>' : ic(r.stopped ? 'stop' : 'check')}</span><span class="rt">${t}</span><span class="rm">${esc(r.meta || '')}</span><span class="cv">${ic('chevd')}</span></button>
     <div class="rb"><div class="rin"><ol class="steps">${r.steps.map(stepHTML).join('')}</ol></div></div></div>`;
@@ -198,7 +200,7 @@ function renderThread() {
   if (!S.chat) { thread.innerHTML = homeHTML(); thread.classList.add('empty'); return; }
   thread.classList.remove('empty');
   const conv = S.convs[S.chat] || [];
-  thread.innerHTML = conv.map((m, i) => m.type === 'user' ? `<div class="msg user"><div class="bub">${inl(m.s)}</div></div>`
+  thread.innerHTML = conv.map((m, i) => m.type === 'user' ? `<div class="msg user"><div class="bub">${inl(m.s)}</div><span class="um">${m.at || '10:42'}</span></div>`
     : m.type === 'run' ? runHTML(m, i)
     : `<div class="msg agent" data-reply="${i}"><div class="md">${m.done ? blocksHTML(m.b) : ''}</div></div>`).join('');
   conv.forEach((m, i) => { if (m.type === 'reply' && !m.done && !m.streaming) stream(m, $(`[data-reply="${i}"] .md`)); });
@@ -258,7 +260,8 @@ function send(text) {
   }
   const conv = S.convs[S.chat];
   const run = { type: 'run', live: true, open: true, steps: [], meta: '' };
-  conv.push({ type: 'user', s: text }, run);
+  const d = new Date();
+  conv.push({ type: 'user', s: text, at: `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }, run);
   S.running = true; S.runChat = S.chat; S.t0 = Date.now();
   show();
   toBottom();
@@ -325,6 +328,7 @@ function palData() {
     { g: 'Actions', t: 'Toggle sidebar', k: '⌘\\', f: toggleSide },
     { g: 'Actions', t: 'Expand or collapse the log', k: '⌘E', f: toggleLogs },
     { g: 'Actions', t: 'Switch model', k: '⌘M', f: () => { go('chat'); pop(true); } },
+    ...(C.accents || []).map(a => ({ g: 'Review', t: `Accent: ${a.name}`, f: () => setAccent(a.id) })),
     ...allChats().map(c => ({ g: 'Chats', t: c.t, sub: c.p, f: () => openChat(c.id) }))
   ];
 }
@@ -434,12 +438,13 @@ const renderSecond = () => C.secondary === 'settings' ? renderSettings() : rende
 
 // ---------- events ----------
 document.addEventListener('click', e => {
-  const t = e.target.closest('[data-act],[data-chat],[data-model],[data-eff],[data-pi],[data-sug],[data-task],[data-sec],[data-seg]');
+  const t = e.target.closest('.accsw [data-accent],[data-act],[data-chat],[data-model],[data-eff],[data-pi],[data-sug],[data-task],[data-sec],[data-seg]');
   if (!e.target.closest('#modelPop,#modelBtn')) $('#modelPop').classList.remove('on');
   if (e.target.id === 'pal') return palette(false);
   if (!t) return;
   const d = t.dataset;
   if (d.chat) return openChat(d.chat);
+  if (t.dataset.accent) return setAccent(t.dataset.accent);
   if (d.model) { S.model = +d.model; renderModel(); return pop(false); }
   if (d.eff) { S.effort = +d.eff; return renderModel(); }
   if (d.pi) return palRun(+d.pi);
@@ -520,6 +525,13 @@ document.addEventListener('keydown', e => {
   if (e.key === '/' && document.activeElement === document.body) { e.preventDefault(); go('chat'); input.focus(); }
 });
 
+// review-only accent switcher, remembered per viewer
+function setAccent(id) {
+  document.documentElement.dataset.accent = id;
+  $$('.accsw [data-accent]').forEach(b => b.setAttribute('aria-checked', b.dataset.accent === id));
+  try { localStorage.setItem('helix-accent', id); } catch {}
+}
+if (C.accents) { let a = C.accents[0].id; try { a = localStorage.getItem('helix-accent') || a; } catch {} setAccent(C.accents.some(x => x.id === a) ? a : C.accents[0].id); }
 renderModel();
 show();
 toBottom();

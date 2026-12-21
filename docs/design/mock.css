@@ -269,3 +269,4 @@ input[type=range]{accent-color:var(--acc);width:180px}
   .sett{grid-template-columns:1fr}.snav{display:flex;overflow-x:auto}.sec{padding:20px 14px}
   .task{grid-template-columns:auto minmax(0,1fr) auto}.hist{display:none}
 }
+.ring[hidden],.um{display:none}
