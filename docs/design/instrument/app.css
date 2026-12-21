@@ -218,7 +218,7 @@ textarea::placeholder{color:var(--ink4)}
 .ibtn:disabled{opacity:.35;background:none}
 
 /* effort */
-.eff{width:280px;overflow:visible}
+.eff{width:304px;overflow:visible}
 .eff .pin{overflow:hidden;border-radius:12px}
 .ehead{display:flex;align-items:center;justify-content:space-between;margin:-4px -4px 8px -6px}
 .msel{display:flex;align-items:center;gap:4px;height:26px;padding:0 6px;border-radius:7px;font-weight:600}

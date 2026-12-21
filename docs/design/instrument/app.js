@@ -23,7 +23,7 @@ const I = {
 
 // ---------- data ----------
 const models = [
-  { n: 'GPT-6.3 Astra', s: 'Astra', d: 'Default for long agent runs', steps: ['Low', 'Medium', 'High', 'Extra High'], def: 1, persist: true },
+  { n: 'GPT-6.3 Astra', s: 'Astra', d: 'Default for long agent runs', steps: ['Low', 'Medium', 'High', 'Extra High', 'Max'], def: 1, persist: true },
   { n: 'GPT-6.3 Astra Mini', s: 'Astra Mini', d: 'Faster, for light tasks', steps: ['Low', 'Medium', 'High'], def: 1, persist: false },
   { n: 'GPT-6.2', s: 'GPT-6.2', d: 'Previous generation', steps: ['Low', 'Medium', 'High'], def: 1, persist: false }
 ];
