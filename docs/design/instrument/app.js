@@ -121,8 +121,8 @@ function renderThread() {
   conv.forEach((m, i) => { if (m.type === 'reply' && !m.done) stream(m, $(`[data-reply="${i}"]`)); });
 }
 function homeHTML() {
-  return `<div class="home">${I.mark}<h1>What should Helix work on?</h1><p>Runs keep going while the window is closed. Schedules wake the Mac when they need to.</p>
-  <div class="sugs">${['Triage today’s inbox and draft replies', 'Audit dependencies in helix', 'Every weekday at 08:30, summarise new issues'].map(s => `<button class="sug" data-sug="${esc(s)}">${esc(s)}</button>`).join('')}</div></div>`;
+  return `<div class="home">${I.mark}<h1>New chat</h1><p>Runs keep going with the window closed. Next schedule: Real sleep test, tonight at 02:00.</p>
+  <div class="sugs">${[[I.chat, 'Triage today’s inbox and draft replies'], [I.term, 'Audit dependencies in helix'], [I.clock, 'Every weekday at 08:30, summarise new issues']].map(([ic, s]) => `<button class="sug" data-sug="${esc(s)}">${ic}<span>${esc(s)}</span></button>`).join('')}</div></div>`;
 }
 function stream(m, el) {
   const chat = S.chat, words = blocksHTML(m.b);
@@ -132,7 +132,7 @@ function stream(m, el) {
     if (S.chat !== chat || !el.isConnected) return;
     n += 3; m.n = n;
     const frac = Math.min(1, n / plain);
-    el.innerHTML = cutHTML(words, frac) + (frac < 1 ? '<span class="caret"></span>' : '');
+    el.innerHTML = frac < 1 ? cutHTML(words, frac).replace(/((?:<\/[a-z]+>)*)$/, '<span class="caret"></span>$1') : words;
     if (frac < 1) S.timers.push(setTimeout(step, reduce ? 0 : 28)); else m.done = true;
     if (near) toBottom();
   };
@@ -152,7 +152,7 @@ const toBottom = () => { scroll.scrollTop = scroll.scrollHeight; };
 scroll.addEventListener('scroll', () => $('.tb-main').classList.toggle('scrolled', scroll.scrollTop > 4), { passive: true });
 
 // ---------- run simulation ----------
-const at = (ms, f) => S.timers.push(setTimeout(f, reduce ? 0 : ms));
+const at = (ms, f) => S.timers.push(setTimeout(f, ms));
 function send() {
   const text = input.value.trim(); if (!text || S.running) return;
   if (!S.chat) { const id = 'n' + Date.now(); loose.unshift({ id, t: text.length > 34 ? text.slice(0, 32).trim() + '…' : text }); S.chat = id; S.convs[id] = []; }
@@ -189,132 +189,224 @@ function refresh(all) {
 }
 function renderStatus() {
   const b = $('#status');
-  b.hidden = !(S.running && S.view === 'chat');
-  if (!b.hidden) b.innerHTML = `<span class="pulse"></span><span class="lbl">${esc(S.label || 'Working')}</span><span class="el">· ${fmt(Math.round((Date.now() - S.t0) / 1000))}</span><span class="esc">esc to stop</span>`;
+  b.hidden = !(S.running && S.view === 'chat' && S.chat === S.runChat);
+  if (b.hidden) { b.dataset.l = ''; return; }
+  const l = S.label || 'Working';
+  if (b.dataset.l !== l) { b.dataset.l = l; b.innerHTML = `<span class="pulse"></span><span class="lbl">${esc(l)}</span><span class="el">${fmt(Math.round((Date.now() - S.t0) / 1000))}</span><kbd class="esc">esc</kbd>`; b.setAttribute('aria-label', `Stop run. ${l}`); }
 }
-setInterval(() => { if (S.running) { renderStatus(); const h = $('.run .live'); if (h) h.nextElementSibling.textContent = fmt(Math.round((Date.now() - S.t0) / 1000)); } }, 500);
+setInterval(() => { if (!S.running) return; const t = fmt(Math.round((Date.now() - S.t0) / 1000)); const el = $('#status .el'); if (el) el.textContent = t; const h = $('.run .live'); if (h) h.nextElementSibling.textContent = t; }, 500);
 
 // ---------- composer ----------
 function autosize() { input.style.height = 'auto'; input.style.height = Math.min(180, input.scrollHeight) + 'px'; sendState(); }
-function sendState() { const b = $('#send'); b.classList.toggle('stop', S.running); b.disabled = !S.running && !input.value.trim(); b.setAttribute('aria-label', S.running ? 'Stop' : 'Send'); }
+const ownsRun = () => S.running && S.chat === S.runChat;
+function sendState() { const b = $('#send'), own = ownsRun(); b.classList.toggle('stop', own); b.disabled = own ? false : S.running || !input.value.trim(); b.setAttribute('aria-label', own ? 'Stop' : S.running ? 'Send (another chat is running)' : 'Send'); }
 input.addEventListener('input', autosize);
 input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
-$('#composer').addEventListener('submit', e => { e.preventDefault(); S.running ? stop() : send(); });
+$('#composer').addEventListener('submit', e => { e.preventDefault(); ownsRun() ? stop() : send(); });
 
 // ---------- popovers ----------
 let openPop = null;
 function place(pop, btn) {
   const r = btn.getBoundingClientRect(), w = pop.offsetWidth, cx = r.left + r.width / 2;
   const left = Math.max(8, Math.min(innerWidth - w - 8, cx - w / 2));
-  pop.style.left = left + 'px'; pop.style.bottom = (innerHeight - r.top + 8) + 'px';
+  pop.style.left = left + 'px'; pop.style.bottom = (innerHeight - r.top + 10) + 'px';
   pop.style.setProperty('--ax', (cx - left) + 'px');
   pop.style.transformOrigin = `${cx - left}px 100%`;
 }
-function showPop(pop, btn) {
+function showPop(pop, btn, kbd) {
   if (openPop && openPop !== pop) hidePop(false);
+  pop.classList.remove('leaving'); pop.classList.toggle('kbd', !!kbd);
   pop.hidden = false; place(pop, btn); btn.setAttribute('aria-expanded', 'true');
-  requestAnimationFrame(() => pop.classList.add('on'));
-  openPop = pop; pop._btn = btn;
+  cancelAnimationFrame(pop._raf); clearTimeout(pop._t);
+  pop._raf = requestAnimationFrame(() => { if (openPop === pop) pop.classList.add('on'); });
+  openPop = pop; pop._btn = btn; pop._from = document.activeElement;
+  if (pop.id === 'usePop' && kbd) pop.querySelector('.link').focus();
 }
 function hidePop(focusBack = true) {
   const pop = openPop; if (!pop) return;
-  pop.classList.remove('on'); pop._btn.setAttribute('aria-expanded', 'false');
-  closeMenu(); sky(false);
-  setTimeout(() => { if (!pop.classList.contains('on')) pop.hidden = true; }, 160);
+  if (pop === eff && drag) slider._cancel?.();
+  cancelAnimationFrame(pop._raf);
+  pop.classList.remove('on'); pop.classList.add('leaving'); pop._btn.setAttribute('aria-expanded', 'false');
+  closeMenu();
+  pop._t = setTimeout(() => { if (!pop.classList.contains('on')) { pop.hidden = true; pop.classList.remove('leaving'); if (pop === eff) Sky.off(); } }, 130);
   if (focusBack) pop._btn.focus();
   openPop = null;
 }
 addEventListener('resize', () => { if (openPop) place(openPop, openPop._btn); });
 
 // ---------- effort picker ----------
-const eff = $('#effPop'), slider = $('#slider'), knob = $('#knob');
+// Gesture model: effort steps change live while dragging; Persistent is previewed live
+// (the sky opens from the knob) and committed only on release.
+const eff = $('#effPop'), slider = $('#slider'), knob = $('#knob'), fillEl = $('#fill'), cosmic = $('.cosmic'), skyEl = $('#sky');
 const M = () => models[S.model];
-const PAD = 9;
-const xs = i => { const w = slider.clientWidth - PAD * 2, n = M().steps.length; return PAD + w * i / (n - 1); };
-let drag = null;
-function paintSlider(x, stretch = 0) {
-  const w = slider.clientWidth;
-  x ??= S.persist ? w - PAD : xs(S.effort);
-  eff.style.setProperty('--kx', `${x}px`);
-  eff.style.setProperty('--fx', `${Math.min(w, x + (S.persist ? PAD : 0))}px`);
-  eff.style.setProperty('--st', stretch);
+const PAD = 9, BAND = 18, LATCH = 44, UNLATCH = 20;
+const endX = () => slider.clientWidth - PAD;
+const xs = i => { const n = M().steps.length; return PAD + (endX() - PAD) * i / (n - 1); };
+const band = (x, d) => (1 - 1 / (x * .55 / d + 1)) * d; // UIScrollView rubber band
+let kx = 0, kv = 0, kGoal = 0, kDamp = 40, kRaf = null, drag = null;
+const persistView = () => drag ? drag.arm : S.persist;
+const goalX = () => S.persist ? endX() : xs(S.effort);
+
+function paintKnob() {
+  knob.style.transform = `translateX(${kx}px)`;
+  fillEl.style.width = (persistView() ? slider.clientWidth : Math.max(0, Math.min(slider.clientWidth, kx))) + 'px';
+  $$('.dt', slider).forEach((d, i) => d.classList.toggle('in', xs(i) < kx - 2 || persistView()));
+}
+function stopSpring() { cancelAnimationFrame(kRaf); kRaf = null; }
+// Damped spring, fixed 240 Hz substeps. damp 40 is critical (taps, keys); 30 lets a release carry a little momentum.
+function settle(x, v = 0, damp = 40) {
+  kGoal = x; kv = v; kDamp = damp;
+  if (reduce || !slider.clientWidth) { stopSpring(); kx = x; kv = 0; paintKnob(); return; }
+  if (kRaf) return;
+  let t = performance.now();
+  const step = now => {
+    let dt = Math.min(.034, (now - t) / 1000); t = now;
+    while (dt > 0) { const h = Math.min(dt, 1 / 240); kv += (-400 * (kx - kGoal) - kDamp * kv) * h; kx += kv * h; dt -= h; }
+    if (Math.abs(kx - kGoal) < .1 && Math.abs(kv) < 4) { kx = kGoal; kv = 0; kRaf = null; paintKnob(); return; }
+    paintKnob(); kRaf = requestAnimationFrame(step);
+  };
+  kRaf = requestAnimationFrame(step);
+}
+function pulseKnob() { if (reduce) return; knob.classList.remove('pulse'); void knob.offsetWidth; knob.classList.add('pulse'); }
+
+// sky reveal: opacity and mask radius, origin at the knob
+function reveal(st, instant) {
+  const pr = eff.getBoundingClientRect(), r = slider.getBoundingClientRect();
+  const sx = r.left - pr.left + kx, sy = r.top - pr.top + 14;
+  skyEl.style.setProperty('--sx', sx + 'px'); skyEl.style.setProperty('--sy', sy + 'px');
+  skyEl.style.setProperty('--st', Math.min(1, st * 1.6));
+  skyEl.style.setProperty('--rv', (st >= 1 ? 640 : st * 480) + 'px');
+  skyEl.classList.toggle('instant', !!instant);
+  cosmic.style.opacity = st;
+  Sky.origin(sx, sy);
+  if (st > 0 && openPop === eff) Sky.on(); else Sky.offSoon();
+}
+
+function swapText(el, text, dir) {
+  if (el.textContent === text) return;
+  el.textContent = text;
+  if (!dir || reduce) return;
+  el.classList.remove('swap-u', 'swap-d'); void el.offsetWidth; el.classList.add(dir > 0 ? 'swap-u' : 'swap-d');
 }
 function renderTicks() {
   if (!slider.clientWidth) return;
-  $('#ticks').innerHTML = M().steps.map((s, i) => `<button type="button" class="tk${!S.persist && i === S.effort ? ' on' : ''}" data-step="${i}" style="left:${(xs(i) / slider.clientWidth * 100).toFixed(2)}%" tabindex="-1">${s}</button>`).join('');
+  const w = slider.clientWidth, steps = M().steps, pv = persistView();
+  $('#ticks').innerHTML = steps.map((s, i) => `<button type="button" class="tk${!pv && i === S.effort ? ' on' : ''}" data-step="${i}" style="left:${(xs(i) / w * 100).toFixed(2)}%" tabindex="-1">${s}</button>`).join('');
+  $('#dots').innerHTML = steps.map((_, i) => i === 0 || i === steps.length - 1 ? '<i class="dt" hidden></i>' : `<i class="dt" style="left:${xs(i)}px"></i>`).join('');
 }
-function effLabel() { return S.persist ? 'Persistent' : M().steps[S.effort]; }
-let lastLabel = '';
-function renderEffort(animate) {
+const effLabel = () => persistView() ? 'Persistent' : M().steps[S.effort];
+let lastRank = 0;
+function renderEffort(dirOrAnimate) {
   const m = M();
   S.effort = Math.min(S.effort, m.steps.length - 1);
   if (!m.persist) S.persist = false;
+  const pv = persistView(), lbl = effLabel();
+  const rank = pv ? 99 : S.effort, dir = dirOrAnimate ? Math.sign(rank - lastRank) || 1 : 0; lastRank = rank;
   $('#mselName').textContent = m.n;
-  const v = $('#effVal'), lbl = effLabel();
-  if (v.textContent !== lbl) { v.textContent = lbl; if (animate) { v.classList.remove('swap'); void v.offsetWidth; v.classList.add('swap'); } }
-  eff.classList.toggle('persist', S.persist);
-  $('#swFast').checked = S.fast; $('#swPersist').checked = S.persist;
-  $('#optFast').classList.toggle('on', S.fast);
+  swapText($('#effVal'), lbl, drag ? 0 : dir);
+  eff.classList.toggle('persist', pv);
+  $('#swFast').checked = S.fast && !pv; $('#swPersist').checked = pv;
+  $('#swFast').disabled = pv;
+  $('#optFast').classList.toggle('on', S.fast && !pv);
+  $('#optFast').classList.toggle('dis', pv);
+  $('#optFast small').textContent = pv ? 'Off while Persistent is on' : 'Quicker replies, more usage';
   $('#swPersist').disabled = !m.persist;
-  $('#optPersist').style.opacity = m.persist ? '' : '.5';
-  $('#optPersist small').textContent = m.persist ? 'Keeps working for up to 24 hours' : 'Not available for this model';
+  $('#optPersist').classList.toggle('dis', !m.persist);
+  $('#optPersist small').textContent = m.persist ? 'Up to 24 hours, can wake the Mac' : 'Not available for this model';
   $('#effReset').disabled = S.effort === m.def && !S.fast && !S.persist;
   slider.setAttribute('aria-valuemax', m.steps.length - (m.persist ? 0 : 1));
-  slider.setAttribute('aria-valuenow', S.persist ? m.steps.length : S.effort);
+  slider.setAttribute('aria-valuenow', pv ? m.steps.length : S.effort);
   slider.setAttribute('aria-valuetext', lbl);
-  if (!drag && slider.clientWidth) paintSlider();
   renderTicks();
+  if (!drag) { if (dirOrAnimate) settle(goalX()); else { stopSpring(); kx = goalX(); paintKnob(); } }
+  if (!drag && slider.clientWidth) reveal(pv ? 1 : 0);
   // composer label
   const btn = $('#modelBtn');
-  $('#mName').textContent = m.s;
-  const me = $('#mEff');
-  if (me.textContent !== lbl) { me.textContent = lbl; me.classList.remove('swap'); void me.offsetWidth; me.classList.add('swap'); }
-  btn.classList.toggle('fast', S.fast); btn.classList.toggle('persist', S.persist);
-  btn.setAttribute('aria-label', `Model ${m.n}, effort ${lbl}${S.fast ? ', Fast on' : ''}`);
-  if (lbl !== lastLabel && openPop === eff) sky(S.persist);
-  lastLabel = lbl;
+  swapText($('#mName'), m.s, dirOrAnimate ? 1 : 0);
+  swapText($('#mEff'), lbl, dir);
+  btn.classList.toggle('fast', S.fast && !pv); btn.classList.toggle('persist', pv);
+  btn.setAttribute('aria-label', `Model ${m.n}, effort ${lbl}${S.fast && !pv ? ', Fast on' : ''}`);
+  // the popover stays put; only its arrow follows the trigger when an icon appears or goes
+  if (openPop === eff) { const r = btn.getBoundingClientRect(), left = parseFloat(eff.style.left) || 0; eff.style.setProperty('--ax', Math.max(16, Math.min(eff.offsetWidth - 16, r.left + r.width / 2 - left)) + 'px'); }
 }
-function setPersist(on) {
+function setPersist(on, toMax) {
   if (on === S.persist) return;
-  if (on) { S.before = S.effort; S.persist = true; S.fast = false; } else { S.persist = false; S.effort = S.before ?? M().steps.length - 1; }
-  renderEffort(true); sky(S.persist && openPop === eff);
+  if (on) { S.before = S.effort; S.persist = true; S.effort = M().steps.length - 1; Sky.burst(); }
+  else { S.persist = false; S.effort = toMax ? M().steps.length - 1 : S.before ?? M().steps.length - 1; }
+  renderEffort(true);
 }
+
 slider.addEventListener('pointerdown', e => {
-  e.preventDefault(); slider.setPointerCapture(e.pointerId); slider.focus();
-  const r = slider.getBoundingClientRect(), n = M().steps.length, end = r.width - PAD;
-  const base = S.persist ? end : xs(S.effort), off = e.clientX - r.left - base, grab = Math.abs(off) < 12 ? off : 0;
-  drag = { last: S.persist ? 'p' : S.effort }; eff.classList.add('drag');
-  const pos = ev => {
-    const raw = ev.clientX - r.left - grab;
-    if (raw > end && M().persist) {
-      const pull = raw - end, x = end + 16 * pull / (pull + 22), entered = pull >= (drag.last === 'p' ? 8 : 26);
-      return { x, v: entered ? 'p' : n - 1, st: Math.min(1, pull / 26) };
-    }
-    const x = Math.max(PAD, Math.min(end, raw));
-    return { x, v: Math.round((x - PAD) / (end - PAD) * (n - 1)), st: 0 };
+  if (e.button || drag) return;
+  e.preventDefault(); try { slider.setPointerCapture(e.pointerId); } catch {} slider.focus({ focusVisible: false });
+  stopSpring();
+  const r = slider.getBoundingClientRect(), n = M().steps.length, end = endX(), cap = M().persist;
+  const off = e.clientX - r.left - kx, onKnob = Math.abs(off) < 14, grab = onKnob ? off : 0;
+  drag = { id: e.pointerId, arm: S.persist, from: S.persist, startEffort: S.effort, x0: e.clientX, moved: !onKnob, v: S.persist ? 'p' : S.effort, lx: e.clientX, lt: e.timeStamp, vel: 0 };
+  eff.classList.add('drag');
+  const calc = cx => {
+    const raw = cx - r.left - grab;
+    if (raw > end) { const pull = raw - end; return { x: end + band(pull, cap ? BAND : 5), pull: cap ? pull : 0, v: n - 1 }; }
+    if (raw < PAD) return { x: PAD - band(PAD - raw, 5), pull: 0, v: 0 };
+    const i = Math.round((raw - PAD) / (end - PAD) * (n - 1)), d = raw - xs(i), k = .4 * Math.max(0, 1 - Math.abs(d) / 7);
+    return { x: raw - d * k, pull: 0, v: i }; // soft detent near each stop
   };
   const apply = p => {
-    if (p.v !== drag.last) { drag.last = p.v; if (p.v === 'p') setPersist(true); else { if (S.persist) S.persist = false; S.effort = p.v; renderEffort(true); } }
-    paintSlider(p.x, S.persist ? 1 : p.st);
+    if (!drag.moved) return; // a click on the knob changes nothing
+    kx = p.x;
+    const pr = Math.min(1, p.pull / LATCH);
+    knob.style.setProperty('--pull', pr);
+    const arm = cap && (drag.arm ? p.pull >= UNLATCH : p.pull >= LATCH); // hysteresis: 44px to enter, below 20px to leave
+    const v = arm ? 'p' : p.v;
+    if (v !== drag.v) { drag.v = v; drag.arm = arm; if (v !== 'p') S.effort = v; pulseKnob(); renderEffort(true); }
+    paintKnob();
+    const st = drag.arm ? 1 : pr * .85;
+    eff.classList.toggle('night', st >= .6);
+    reveal(st, true);
+    Sky.warp(p.pull > 0 ? pr * .45 : 0);
   };
-  apply(pos(e));
-  const move = ev => apply(pos(ev));
+  apply(calc(e.clientX));
+  const move = ev => {
+    if (ev.pointerId !== drag.id) return;
+    if (!drag.moved && Math.abs(ev.clientX - drag.x0) < 4) return;
+    drag.moved = true;
+    const dt = ev.timeStamp - drag.lt; if (dt > 0) drag.vel = .7 * drag.vel + .3 * ((ev.clientX - drag.lx) / dt * 1000);
+    drag.lx = ev.clientX; drag.lt = ev.timeStamp; apply(calc(ev.clientX));
+  };
+  const finish = commit => ev => {
+    if (!drag || (ev && ev.pointerId !== undefined && ev.pointerId !== drag.id)) return;
+    slider.removeEventListener('pointermove', move); slider.removeEventListener('pointerup', onUp); slider.removeEventListener('pointercancel', onCancel); slider.removeEventListener('lostpointercapture', onCancel);
+    const g = drag, idle = ev ? ev.timeStamp - g.lt : 999;
+    const vel = idle > 70 ? 0 : Math.max(-600, Math.min(600, g.vel));
+    drag = null; eff.classList.remove('drag', 'night'); knob.style.setProperty('--pull', 0); Sky.warp(0);
+    if (!commit) { S.effort = g.startEffort; S.persist = g.from; }
+    else if (g.moved) {
+      if (g.arm && !S.persist) { S.before = g.startEffort; S.persist = true; S.effort = M().steps.length - 1; Sky.burst(); }
+      else if (!g.arm && S.persist) S.persist = false;
+    }
+    renderEffort(true);
+    settle(goalX(), commit ? vel : 0, 30);
+  };
+  const onUp = finish(true), onCancel = finish(false);
   slider.addEventListener('pointermove', move);
-  slider.addEventListener('pointerup', () => { slider.removeEventListener('pointermove', move); drag = null; eff.classList.remove('drag'); paintSlider(); sky(S.persist && openPop === eff); }, { once: true });
+  slider.addEventListener('pointerup', onUp);
+  slider.addEventListener('pointercancel', onCancel);
+  slider.addEventListener('lostpointercapture', onCancel);
+  slider._cancel = () => onCancel();
 });
 slider.addEventListener('keydown', e => {
   const n = M().steps.length;
   if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); if (S.persist) return; if (S.effort < n - 1) { S.effort++; renderEffort(true); } else if (M().persist) setPersist(true); }
-  if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); if (S.persist) setPersist(false); else if (S.effort > 0) { S.effort--; renderEffort(true); } }
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); if (S.persist) setPersist(false, true); else if (S.effort > 0) { S.effort--; renderEffort(true); } }
   if (e.key === 'Home') { e.preventDefault(); S.persist = false; S.effort = 0; renderEffort(true); }
   if (e.key === 'End') { e.preventDefault(); S.persist = false; S.effort = n - 1; renderEffort(true); }
 });
 $('#ticks').addEventListener('click', e => { const t = e.target.closest('[data-step]'); if (!t) return; S.persist = false; S.effort = +t.dataset.step; renderEffort(true); slider.focus(); });
-$('#swFast').addEventListener('change', e => { S.fast = e.target.checked; if (S.fast && S.persist) setPersist(false); renderEffort(true); });
+$('#swFast').addEventListener('change', e => { S.fast = e.target.checked; renderEffort(true); });
 $('#swPersist').addEventListener('change', e => setPersist(e.target.checked));
-$('#effReset').addEventListener('click', () => { S.persist = false; S.fast = false; S.effort = M().def; renderEffort(true); sky(false); slider.focus(); });
+$('#effReset').addEventListener('click', () => { S.persist = false; S.fast = false; S.effort = M().def; renderEffort(true); slider.focus(); });
 
-// model menu (native menu over the popover)
+// model menu (native menu over the popover: appears instantly)
 const menu = $('#mMenu');
 function openMenu() {
   menu.innerHTML = models.map((m, i) => `<button type="button" class="mi2" role="menuitemradio" aria-checked="${i === S.model}" data-m="${i}"><span class="ck">${i === S.model ? I.check : ''}</span><span>${m.n}<small>${m.d}</small></span></button>`).join('');
@@ -323,7 +415,7 @@ function openMenu() {
 }
 function closeMenu() { menu.hidden = true; $('#msel').setAttribute('aria-expanded', 'false'); }
 $('#msel').addEventListener('click', e => { e.stopPropagation(); menu.hidden ? openMenu() : closeMenu(); });
-menu.addEventListener('click', e => { const b = e.target.closest('[data-m]'); if (!b) return; S.model = +b.dataset.m; closeMenu(); renderEffort(true); slider.focus(); });
+menu.addEventListener('click', e => { const b = e.target.closest('[data-m]'); if (!b) return; const i = +b.dataset.m; if (i !== S.model) { if (S.persist || S.effort >= models[i].steps.length) S.effort = models[i].def; S.persist = false; S.model = i; } closeMenu(); renderEffort(true); slider.focus(); });
 menu.addEventListener('keydown', e => {
   const items = $$('.mi2', menu), i = items.indexOf(document.activeElement);
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus(); }
@@ -331,31 +423,94 @@ menu.addEventListener('keydown', e => {
 });
 eff.addEventListener('click', e => { if (!e.target.closest('#mMenu,#msel')) closeMenu(); });
 
-$('#modelBtn').addEventListener('click', e => { e.stopPropagation(); if (openPop === eff) return hidePop(); showPop(eff, e.currentTarget); renderEffort(); sky(S.persist); slider.focus({ focusVisible: e.detail === 0 }); });
-$('#usageBtn').addEventListener('click', e => { e.stopPropagation(); if (openPop === $('#usePop')) return hidePop(); showPop($('#usePop'), e.currentTarget); });
+$('#modelBtn').addEventListener('click', e => { e.stopPropagation(); if (openPop === eff) return hidePop(); showPop(eff, e.currentTarget, e.detail === 0); renderEffort(); slider.focus({ focusVisible: e.detail === 0 }); });
+$('#usageBtn').addEventListener('click', e => { e.stopPropagation(); if (openPop === $('#usePop')) return hidePop(); showPop($('#usePop'), e.currentTarget, e.detail === 0); });
 document.addEventListener('pointerdown', e => { if (openPop && !e.target.closest('.pop') && !e.target.closest('#modelBtn,#usageBtn')) hidePop(false); });
 
-// night sky, drawn only while Persistent is visible
-let skyRaf = null;
-function sky(on) {
-  const cv = $('#sky');
-  if (!on) { cancelAnimationFrame(skyRaf); skyRaf = null; return; }
-  if (skyRaf) return;
-  const dpr = devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight; cv.width = w * dpr; cv.height = h * dpr;
-  const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const stars = Array.from({ length: 90 }, (_, i) => ({ x: ((i * 71 + i * i * 31) % 293) / 293 * w, y: ((i * 97 + i * i * 53) % 211) / 211 * h, r: i % 13 === 0 ? 1.1 : i % 4 === 0 ? .75 : .45, s: 1 + .25 * (i % 7), o: i * 3, c: i % 9 === 0 ? '196,224,255' : i % 11 === 0 ? '228,206,255' : '255,255,255' }));
-  const sparks = [[.1, .1, .9], [.86, .14, .8], [.62, .48, .7], [.93, .62, .9]];
-  const draw = t => {
-    t = reduce ? 0 : t / 1000; g.clearRect(0, 0, w, h);
-    for (const s of stars) { g.fillStyle = `rgba(${s.c},${.3 + .5 * (.5 + .5 * Math.sin(t * s.s + s.o))})`; g.beginPath(); g.arc(s.x, s.y, s.r, 0, 7); g.fill(); }
-    for (const [fx, fy, k] of sparks) {
-      const x = fx * w, y = fy * h, a = 4 * k, m = 3 * k; g.fillStyle = `rgba(255,255,255,${.5 + Math.sin(t * 1.5 + x) * .3})`;
-      g.beginPath(); g.moveTo(x, y - a); g.quadraticCurveTo(x, y, x + m, y); g.quadraticCurveTo(x, y, x, y + a); g.quadraticCurveTo(x, y, x - m, y); g.quadraticCurveTo(x, y, x, y - a); g.fill();
+// ---------- the sky: one WebGL fragment shader ----------
+// Layered star grid that loops in depth, a faint two-tone nebula, and a warp that
+// stretches stars radially away from the knob while you pull past Max.
+const Sky = (() => {
+  const cv = skyEl;
+  let gl = null, U = {}, raf = null, last = 0, depth = 0, warp = 0, warpT = 0, boost = 0, ox = 0, oy = 0, tOff = null, failed = false;
+  const VS = 'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}';
+  const FS = `precision highp float;
+uniform vec2 R;uniform vec2 O;uniform float T,D,W;
+float h(vec2 p){p=fract(p*vec2(233.34,851.73));p+=dot(p,p+23.45);return fract(p.x*p.y);}
+float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float v=0.,a=.5;for(int i=0;i<3;i++){v+=a*n(p);p=p*2.02+7.1;a*=.5;}return v;}
+void main(){
+  float s=min(R.x,R.y);
+  vec2 uv=(gl_FragCoord.xy-O)/s;
+  vec2 q=gl_FragCoord.xy/R;
+  vec3 col=mix(vec3(.030,.038,.105),vec3(.055,.045,.150),q.y*.8+q.x*.2);
+  float nb=fbm(q*vec2(2.2,1.6)+vec2(T*.012,-T*.008));
+  float nb2=fbm(q*vec2(1.4,2.4)-vec2(T*.009,T*.006)+3.7);
+  col+=vec3(.20,.13,.42)*pow(nb,2.6)*.55+vec3(.04,.22,.30)*pow(nb2,3.)*.45;
+  float st=1.+W*5.;
+  vec2 rd=length(uv)>1e-4?normalize(uv):vec2(1,0);
+  for(int L=0;L<4;L++){
+    float fl=float(L);
+    float dp=fract(fl*.25+D);
+    float sc=mix(16.,1.2,dp);
+    float fade=dp*(1.-smoothstep(.86,1.,dp));
+    vec2 g=uv*sc+fl*41.3;
+    vec2 id=floor(g);
+    for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
+      vec2 c=id+vec2(x,y);
+      float r=h(c);
+      vec2 sp=c+vec2(h(c+3.1),h(c+7.7));
+      vec2 d=g-sp;
+      vec2 dr=vec2(dot(d,rd)/st,dot(d,vec2(-rd.y,rd.x)));
+      float sz=fract(r*345.67);
+      float glow=(.010+.030*sz*sz)/length(dr);
+      glow*=1.-smoothstep(0.,.55,length(dr));
+      float tw=.75+.25*sin(T*(.6+1.6*fract(r*91.))+r*40.);
+      vec3 tint=mix(vec3(.78,.86,1.),vec3(1.,.92,.82),fract(r*13.7));
+      col+=tint*glow*fade*tw*(.42+.4*sz);
     }
-    if (!reduce) skyRaf = requestAnimationFrame(draw);
+  }
+  vec2 e=q-.5;col*=1.-dot(e,e)*.55;
+  gl_FragColor=vec4(col,1.);
+}`;
+  function init() {
+    if (gl || failed) return !!gl;
+    gl = cv.getContext('webgl', { antialias: false, premultipliedAlpha: false, alpha: false });
+    cv.addEventListener('webglcontextlost', ev => { ev.preventDefault(); cancelAnimationFrame(raf); raf = null; gl = null; failed = true; cv.classList.add('flat'); }, { once: true });
+    if (!gl) { failed = true; cv.classList.add('flat'); return false; }
+    const sh = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+    const pr = gl.createProgram(); gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(pr);
+    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) { failed = true; gl = null; cv.classList.add('flat'); return false; }
+    gl.useProgram(pr);
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(pr, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    for (const k of ['R', 'O', 'T', 'D', 'W']) U[k] = gl.getUniformLocation(pr, k);
+    return true;
+  }
+  function draw(now) {
+    const dpr = Math.min(2, devicePixelRatio || 1), w = Math.round(cv.clientWidth * dpr), hgt = Math.round(cv.clientHeight * dpr);
+    if (!w || !hgt) return;
+    if (cv.width !== w || cv.height !== hgt) { cv.width = w; cv.height = hgt; gl.viewport(0, 0, w, hgt); }
+    const dt = last ? Math.min(.05, (now - last) / 1000) : 0; last = now;
+    warp += (warpT - warp) * (1 - Math.exp(-dt * 9));
+    boost *= Math.exp(-dt * 2.4);
+    const wv = Math.min(1.4, warp * .7 + boost);
+    if (!reduce) depth += dt * (.012 + wv * .32);
+    gl.uniform2f(U.R, w, hgt); gl.uniform2f(U.O, ox * dpr, hgt - oy * dpr);
+    gl.uniform1f(U.T, reduce ? 4 : now / 1000); gl.uniform1f(U.D, depth); gl.uniform1f(U.W, reduce ? 0 : wv);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  const loop = now => { draw(now); raf = reduce ? null : requestAnimationFrame(loop); };
+  return {
+    on() { clearTimeout(tOff); if (!init()) return; if (!raf) { last = 0; raf = requestAnimationFrame(loop); } },
+    off() { clearTimeout(tOff); cancelAnimationFrame(raf); raf = null; },
+    offSoon() { clearTimeout(tOff); tOff = setTimeout(() => this.off(), 700); },
+    warp(v) { warpT = v; if (reduce && gl) requestAnimationFrame(draw); },
+    burst() { if (!reduce) boost = 1.15; },
+    origin(x, y) { ox = x; oy = y; }
   };
-  skyRaf = requestAnimationFrame(draw);
-}
+})();
+addEventListener('visibilitychange', () => { if (document.hidden) Sky.off(); else if (openPop === eff && persistView()) Sky.on(); });
 
 // ---------- quick open ----------
 let qItems = [], qIdx = 0;
@@ -363,7 +518,7 @@ function qData() {
   return [
     { g: 'Commands', t: 'New chat', k: '⌘N', f: newChat, i: I.plus },
     { g: 'Commands', t: 'Schedules', k: '⌘2', f: () => go('sched'), i: I.clock },
-    { g: 'Commands', t: 'Model and effort', k: '⌘M', f: () => { go('chat'); $('#modelBtn').click(); }, i: I.edit },
+    { g: 'Commands', t: 'Model and effort', k: '⇧⌘E', f: () => { go('chat'); $('#modelBtn').click(); }, i: I.edit },
     ...allChats().map(c => ({ g: 'Chats', t: c.t, sub: c.p, f: () => openChat(c.id), i: I.chat }))
   ];
 }
@@ -374,7 +529,8 @@ function renderQ() {
   let g = '';
   $('#ql').innerHTML = qItems.map((x, i) => (x.g !== g ? `<div class="qg">${g = x.g}</div>` : '') + `<button class="qi${i === qIdx ? ' on' : ''}" data-q="${i}" role="option">${x.i}<span>${esc(x.t)}</span>${x.sub ? `<small>${esc(x.sub)}</small>` : ''}${x.k ? `<kbd>${x.k}</kbd>` : ''}</button>`).join('') || '<div class="qg">No matches</div>';
 }
-function quick(open = $('#qo').hidden) { $('#qo').hidden = !open; if (open) { hidePop(false); $('#qq').value = ''; qIdx = 0; renderQ(); $('#qq').focus(); } else input.focus(); }
+let qFrom = null;
+function quick(open = $('#qo').hidden) { $('#qo').hidden = !open; if (open) { qFrom = document.activeElement; hidePop(false); $('#qq').value = ''; qIdx = 0; renderQ(); $('#qq').focus(); } else (qFrom && qFrom.isConnected && qFrom !== document.body ? qFrom : input).focus(); }
 $('#qq').addEventListener('input', () => { qIdx = 0; renderQ(); });
 $('#qq').addEventListener('keydown', e => {
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); qIdx = (qIdx + (e.key === 'ArrowDown' ? 1 : -1) + qItems.length) % qItems.length; renderQ(); $('.qi.on')?.scrollIntoView({ block: 'nearest' }); }
@@ -388,10 +544,11 @@ function renderSched() {
   $('#vSched').innerHTML = `<div class="sched"><h2>Schedules</h2><p>Helix runs these in the background and wakes the Mac when a task needs it.</p>
   <div class="tasks">${tasks.map((t, i) => `<div class="task${t.on ? '' : ' off'}"><div><b>${esc(t.name)}</b><small>${esc(t.cad)}${t.wake ? ' · <span class="wk">wakes the Mac</span>' : ''}</small></div><span class="nx">${esc(t.next)}</span><input type="checkbox" class="sw" data-task="${i}" ${t.on ? 'checked' : ''} aria-label="${esc(t.name)}"></div>`).join('')}</div></div>`;
 }
-$('#vSched').addEventListener('change', e => { const i = e.target.dataset.task; if (i == null) return; const t = tasks[+i]; t.on = e.target.checked; t.next = t.on ? (t.wake ? 'Tonight 02:00' : 'Tomorrow 08:30') : 'Paused'; renderSched(); $(`[data-task="${i}"]`).focus(); });
+$('#vSched').addEventListener('change', e => { const i = e.target.dataset.task; if (i == null) return; const t = tasks[+i]; t.on = e.target.checked; t.next0 ??= t.on ? t.next : { 'Morning inbox triage': 'Tomorrow 08:30', 'Real sleep test': 'Tonight 02:00', 'Dependency audit': 'Mon 10:00', 'Tidy working memory': 'Tonight 23:00' }[t.name]; if (!t.on && t.next !== 'Paused') t.next0 = t.next; t.next = t.on ? t.next0 : 'Paused'; renderSched(); $(`[data-task="${i}"]`).focus(); });
 
 // ---------- navigation ----------
 function show() {
+  if (openPop) hidePop(false);
   $('#vChat').hidden = S.view !== 'chat'; $('#vSched').hidden = S.view !== 'sched';
   if (S.view === 'sched') renderSched(); else renderThread();
   renderTree(); renderCrumb(); renderStatus(); sendState();
@@ -429,16 +586,16 @@ document.addEventListener('keydown', e => {
   if (mod && k === 'n') { e.preventDefault(); return newChat(); }
   if (mod && k === '1') { e.preventDefault(); return go('chat'); }
   if (mod && k === '2') { e.preventDefault(); return go('sched'); }
-  if (mod && k === 'm') { e.preventDefault(); go('chat'); return $('#modelBtn').click(); }
+  if (mod && e.shiftKey && k === 'e') { e.preventDefault(); go('chat'); return $('#modelBtn').click(); }
   if (mod && e.key === '\\') { e.preventDefault(); return toggleSide(); }
-  if (e.key === 'Escape' && S.running) { e.preventDefault(); return stop(); }
+  if (e.key === 'Escape' && ownsRun() && S.view === 'chat') { e.preventDefault(); return stop(); }
 });
 
 // tooltips: native delay, no title attribute flicker
-let tipT;
+let tipT, tipWarm = 0;
 document.addEventListener('pointerover', e => {
-  const t = e.target.closest('[data-tip]'); clearTimeout(tipT); $('#tip').hidden = true; if (!t) return;
-  tipT = setTimeout(() => { const tip = $('#tip'), r = t.getBoundingClientRect(); tip.textContent = t.dataset.tip; tip.hidden = false; const w = tip.offsetWidth; tip.style.left = Math.max(6, Math.min(innerWidth - w - 6, r.left + r.width / 2 - w / 2)) + 'px'; tip.style.top = (r.bottom + 6 + 24 > innerHeight ? r.top - 30 : r.bottom + 6) + 'px'; }, 650);
+  const t = e.target.closest('[data-tip]'), wasOpen = !$('#tip').hidden; clearTimeout(tipT); $('#tip').hidden = true; if (wasOpen) tipWarm = Date.now(); if (!t) return;
+  tipT = setTimeout(() => { const tip = $('#tip'), r = t.getBoundingClientRect(); tip.textContent = t.dataset.tip; tip.hidden = false; const w = tip.offsetWidth; tip.style.left = Math.max(6, Math.min(innerWidth - w - 6, r.left + r.width / 2 - w / 2)) + 'px'; tip.style.top = (r.bottom + 6 + 24 > innerHeight ? r.top - 30 : r.bottom + 6) + 'px'; }, Date.now() - tipWarm < 600 ? 0 : 700);
 });
 document.addEventListener('pointerdown', () => { clearTimeout(tipT); $('#tip').hidden = true; });
 
@@ -452,7 +609,8 @@ document.addEventListener('pointerdown', () => { clearTimeout(tipT); $('#tip').h
     const x0 = e.clientX, w0 = $('.side').getBoundingClientRect().width; let w = w0;
     const mv = ev => { w = setW(w0 + ev.clientX - x0); };
     grip.addEventListener('pointermove', mv);
-    grip.addEventListener('pointerup', () => { grip.removeEventListener('pointermove', mv); win.classList.remove('resizing'); try { localStorage.setItem('hx-sidew', w); } catch {} }, { once: true });
+    const done = () => { grip.removeEventListener('pointermove', mv); grip.removeEventListener('pointerup', done); grip.removeEventListener('pointercancel', done); win.classList.remove('resizing'); try { localStorage.setItem('hx-sidew', w); } catch {} };
+    grip.addEventListener('pointerup', done); grip.addEventListener('pointercancel', done);
   });
   grip.addEventListener('dblclick', () => { setW(256); try { localStorage.removeItem('hx-sidew'); } catch {} });
   grip.addEventListener('keydown', e => { if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); setW($('.side').getBoundingClientRect().width + (e.key === 'ArrowRight' ? 16 : -16)); } });
@@ -460,7 +618,7 @@ document.addEventListener('pointerdown', () => { clearTimeout(tipT); $('#tip').h
 
 try { const t = localStorage.getItem('hx-theme'); if (t) document.documentElement.dataset.theme = t; } catch {}
 const qs = new URLSearchParams(location.search); if (qs.get('theme')) document.documentElement.dataset.theme = qs.get('theme');
-renderEffort();
 show();
+requestAnimationFrame(() => renderEffort());
 toBottom();
 }

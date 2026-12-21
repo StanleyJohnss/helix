@@ -41,21 +41,21 @@
       <div class="dock">
         <button class="status" id="status" hidden></button>
         <form class="composer" id="composer" autocomplete="off">
-          <textarea id="input" rows="1" placeholder="Ask Helix to do something" aria-label="Message"></textarea>
+          <textarea id="input" name="message" rows="1" placeholder="Describe a task…" aria-label="Message"></textarea>
           <div class="crow">
             <button type="button" class="cbtn" data-act="noop" aria-label="Attach" data-tip="Attach files"><svg viewBox="0 0 16 16"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg></button>
             <span class="grow"></span>
-            <button type="button" class="usage" id="usageBtn" aria-haspopup="dialog" aria-expanded="false" aria-label="Usage: 88% of the 5-hour limit left, context 38% used">
-              <span class="upct" id="upct">88%</span>
-              <svg class="ring" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8" class="r0"/><circle cx="10" cy="10" r="4" class="r1" pathLength="100" style="--v:38"/></svg>
+            <button type="button" class="usage" id="usageBtn" aria-haspopup="dialog" aria-expanded="false" aria-label="Weekly limit: 69% left, the lowest of your limits. Show usage" data-tip="Weekly limit · 69% left">
+              <span class="gauge" aria-hidden="true"><i style="--v:69%"></i></span>
+              <span class="upct" id="upct">69%</span>
             </button>
             <button type="button" class="mlabel" id="modelBtn" aria-haspopup="dialog" aria-expanded="false">
               <span class="mi mi-fast" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M9.1 1.75 3.9 9h3.6l-.6 5.25L12.1 7H8.5Z"/></svg></span>
               <span class="mi mi-inf" aria-hidden="true"><svg viewBox="0 0 20 12"><path d="M10 6C8.4 3.9 7.1 2.75 5.6 2.75a3.25 3.25 0 0 0 0 6.5C7.1 9.25 8.4 8.1 10 6Zm0 0c1.6 2.1 2.9 3.25 4.4 3.25a3.25 3.25 0 0 0 0-6.5C12.9 2.75 11.6 3.9 10 6Z"/></svg></span>
               <span class="mname" id="mName">Astra</span>
-              <span class="meff" id="mEff">High</span>
+              <span class="meff"><span id="mEff">High</span><span class="sz" aria-hidden="true">Extra High</span><span class="sz" aria-hidden="true">Persistent</span></span>
             </button>
-            <button type="submit" class="send" id="send" aria-label="Send"><svg viewBox="0 0 16 16"><path d="M8 12.5v-9M4 7.25 8 3.25l4 4"/></svg></button>
+            <button type="submit" class="send" id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16"><path d="M8 12.5v-9M4 7.25 8 3.25l4 4"/></svg></button>
           </div>
         </form>
       </div>
@@ -75,19 +75,19 @@
     </div>
     <div class="evalrow"><span>Reasoning</span><b id="effVal">High</b></div>
     <div class="slider" id="slider" role="slider" tabindex="0" aria-label="Reasoning effort" aria-valuemin="0" aria-valuemax="3">
-      <div class="track"><div class="fill" id="fill"><div class="cosmic"></div></div></div>
+      <div class="track"><div class="fill" id="fill"><div class="cosmic"></div></div><span id="dots"></span></div>
       <div class="knob" id="knob"></div>
     </div>
     <div class="ticks" id="ticks"></div>
     <div class="sep"></div>
     <label class="opt" id="optFast">
       <span class="oi oi-fast"><svg viewBox="0 0 16 16"><path d="M9.1 1.75 3.9 9h3.6l-.6 5.25L12.1 7H8.5Z"/></svg></span>
-      <span class="ot"><b>Fast</b><small>Quicker replies, higher usage</small></span>
+      <span class="ot"><b>Fast</b><small>Quicker replies, more usage</small></span>
       <input type="checkbox" class="sw" id="swFast">
     </label>
     <label class="opt" id="optPersist">
       <span class="oi oi-inf"><svg viewBox="0 0 20 12"><path d="M10 6C8.4 3.9 7.1 2.75 5.6 2.75a3.25 3.25 0 0 0 0 6.5C7.1 9.25 8.4 8.1 10 6Zm0 0c1.6 2.1 2.9 3.25 4.4 3.25a3.25 3.25 0 0 0 0-6.5C12.9 2.75 11.6 3.9 10 6Z"/></svg></span>
-      <span class="ot"><b>Persistent</b><small>Keeps working for up to 24 hours</small></span>
+      <span class="ot"><b>Persistent</b><small>Up to 24 hours, can wake the Mac</small></span>
       <input type="checkbox" class="sw" id="swPersist">
     </label>
   </div>
@@ -97,14 +97,14 @@
 <!-- usage popover -->
 <div class="pop use" id="usePop" role="dialog" aria-label="Usage" hidden>
   <div class="pin">
-    <div class="ush"><b>Context window</b><span class="num">73k <small>of 192k</small></span></div>
+    <div class="ush"><b>Context window</b><span class="num">73k&nbsp;<small>of 192k</small></span></div>
     <div class="bar ctx"><i class="cached" style="--v:29%"></i><i class="used" style="--v:38%"></i><s style="--p:83%"></s></div>
     <div class="usl"><span><i class="dot d-used"></i>Used 73k</span><span><i class="dot d-cached"></i>Cached 56k</span><span class="r">Compacts at 160k</span></div>
     <div class="ukv"><span>Last request</span><span class="num">41,208 input tokens</span></div>
     <div class="sep"></div>
-    <div class="ush"><b>ChatGPT limits</b><span class="sub">Updated 2 min ago</span></div>
-    <div class="lim"><div class="ll"><span>5-hour</span><span class="num">88% left</span></div><div class="bar"><i class="used" style="--v:12%"></i><s style="--p:27%"></s></div><div class="lr">Resets in 3h 40m</div></div>
-    <div class="lim"><div class="ll"><span>Weekly</span><span class="num">69% left</span></div><div class="bar"><i class="used" style="--v:31%"></i><s style="--p:52%"></s></div><div class="lr">Resets Monday 09:00</div></div>
+    <div class="ush"><b>ChatGPT limits</b><span class="sub">Updated 2&nbsp;min ago</span></div>
+    <div class="lim"><div class="ll"><span>5-hour</span><span class="num">88% left</span></div><div class="bar"><i class="used" style="--v:88%"></i><s style="--p:73%" title="Time left in window"></s></div><div class="lr">Resets in 3h 40m</div></div>
+    <div class="lim"><div class="ll"><span>Weekly</span><span class="num">69% left</span></div><div class="bar"><i class="used" style="--v:69%"></i><s style="--p:48%" title="Time left in week"></s></div><div class="lr">Resets Monday 09:00</div></div>
     <div class="sep"></div>
     <div class="ufoot"><button type="button" class="link" data-act="noop">Manage usage</button><button type="button" class="link" data-act="noop">Usage and activity</button></div>
   </div>
@@ -112,7 +112,7 @@
 
 <!-- quick open -->
 <div class="qo" id="qo" hidden><div class="qbox" role="dialog" aria-label="Search">
-  <div class="qin"><svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3 3"/></svg><input id="qq" placeholder="Search chats and commands" aria-label="Search" autocomplete="off"></div>
+  <div class="qin"><svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3 3"/></svg><input id="qq" name="q" type="search" spellcheck="false" placeholder="Search chats and commands…" aria-label="Search" autocomplete="off"></div>
   <div class="ql" id="ql" role="listbox"></div>
 </div></div>
 
