@@ -1575,3 +1575,95 @@ async fn enabling_protected_mode_stops_unconfined_calls_and_applies_to_the_rest_
     assert!(refused.unwrap_err().to_string().contains("unavailable"));
     Ok(())
 }
+
+#[tokio::test]
+async fn project_folders_run_in_a_working_copy_until_changes_are_applied() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let folder = tempfile::tempdir()?;
+    let original = folder.path().canonicalize()?;
+    std::fs::write(original.join("notes.txt"), "before\n")?;
+    let project = commands::handle(
+        &app,
+        "project.create",
+        &json!({"name":"Folder","path":original}),
+        &uuid(),
+    )
+    .await?;
+    let id = s(&project["id"]).to_owned();
+    let start = |text: &str| {
+        let (app, id, text) = (app.clone(), id.clone(), text.to_owned());
+        async move {
+            let thread =
+                commands::handle(&app, "thread.create", &json!({"project":id}), &uuid()).await?;
+            let run = commands::handle(
+                &app,
+                "send",
+                &json!({"thread":thread["id"],"text":text}),
+                &uuid(),
+            )
+            .await?;
+            app.transaction(|db| Run::get(db, s(&run["run"])))
+        }
+    };
+    let run = start("Edit notes").await?;
+    assert!(run.cwd.starts_with(&app.root), "{:?}", run.cwd);
+    assert_eq!(
+        std::fs::read_to_string(run.cwd.join("notes.txt"))?,
+        "before\n"
+    );
+    std::fs::write(run.cwd.join("notes.txt"), "after\n")?;
+
+    let changes =
+        commands::handle(&app, "project.changes", &json!({"project":id}), &uuid()).await?;
+    assert_eq!(changes["copy"], true);
+    let file = &changes["files"][0];
+    assert_eq!(
+        (s(&file["path"]), s(&file["status"])),
+        ("notes.txt", "modified")
+    );
+    assert_eq!(
+        std::fs::read_to_string(original.join("notes.txt"))?,
+        "before\n"
+    );
+    let refused = commands::handle(&app, "project.discard", &json!({"project":id}), &uuid()).await;
+    assert!(refused.is_err(), "discard while a task is active");
+
+    let applied = commands::handle(
+        &app,
+        "project.apply",
+        &json!({"project":id,"files":[{"path":"notes.txt","digest":file["digest"]}]}),
+        &uuid(),
+    )
+    .await?;
+    assert_eq!(applied["applied"], json!(["notes.txt"]), "{applied}");
+    assert_eq!(
+        std::fs::read_to_string(original.join("notes.txt"))?,
+        "after\n"
+    );
+
+    // Trusted projects work in place.
+    commands::handle(&app, "cancel", &json!({"run":run.id}), &uuid()).await?;
+    commands::handle(
+        &app,
+        "project.trust",
+        &json!({"project":id,"trusted":true}),
+        &uuid(),
+    )
+    .await?;
+    let snapshot = commands::handle(&app, "snapshot", &json!({}), &uuid()).await?;
+    let row = snapshot["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (row["trusted"].clone(), row["copy"].clone()),
+        (json!(true), json!(false))
+    );
+    let trusted = start("Work in place").await?;
+    assert_eq!(trusted.cwd, original);
+    Ok(())
+}

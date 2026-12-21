@@ -5,6 +5,7 @@ pub use launch::{check_install_path, project_root, user_command, user_env};
 mod bridge;
 pub use bridge::{CodeTools, ToolReply};
 mod capture;
+pub mod copy;
 mod process;
 mod sandbox;
 mod scratch;

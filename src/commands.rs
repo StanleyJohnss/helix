@@ -46,6 +46,9 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
             return Ok(json!({}));
         }
         "command.full" | "source" => return sources::viewer(app, a, cmd == "command.full").await,
+        "project.changes" | "project.apply" | "project.discard" | "project.trust" => {
+            return copies::command(app, cmd, a).await;
+        }
         "run.thread" => {
             return one(
                 &app.db.lock(),
@@ -579,7 +582,9 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         };
         chats::workspace(db, &app.root, thread, task)?
     } else {
-        PathBuf::from(scope[1].as_str().context("Project folder is unavailable")?)
+        let original = PathBuf::from(scope[1].as_str().context("Project folder is unavailable")?);
+        ensure!(original.is_dir(), "Project folder has moved");
+        copies::cwd(app, db, s(&scope[0]), &original)?
     };
     ensure!(path.is_dir(), "Project folder has moved");
     helix_worker::project_root(&path, &app.root)?;
@@ -772,11 +777,14 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     if a["cursor"] == cursor {
         return Ok(json!({"cursor":cursor,"unchanged":true}));
     }
-    let projects = rows(
+    let mut projects = rows(
         &db,
         "SELECT json_object('id',id,'name',name,'path',path,'created',created) FROM projects ORDER BY created,rowid",
         [],
     )?;
+    for project in &mut projects {
+        copies::describe(app, project);
+    }
     let threads = chats::list(&db, None)?;
     let thread = threads
         .iter()

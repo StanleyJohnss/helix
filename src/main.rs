@@ -25,6 +25,7 @@ mod broker;
 mod calendar;
 mod chats;
 mod commands;
+mod copies;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;
 mod followups;

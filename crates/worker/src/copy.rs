@@ -1,0 +1,904 @@
+//! Working copies of project folders.
+//!
+//! A project outside Helix storage runs in a clone. `base` is the state the
+//! copy started from and `work` is where jobs run. Changes reach the original
+//! folder only through [`apply`], for files the owner reviewed, bound to the
+//! digest of the reviewed content.
+//!
+//! `work` is writable by confined jobs that may run while the owner reviews,
+//! so every read inside it goes through directory descriptors opened with
+//! `O_NOFOLLOW`, never through a path that a job could swap for a symlink.
+
+use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{CStr, CString, OsStr, OsString},
+    fs::File,
+    io::{Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::{OsStrExt, OsStringExt},
+    },
+    path::{Component, Path, PathBuf},
+};
+
+/// Folders that hold build products, dependencies or Git internals. Their
+/// changes are never shown or applied.
+const SKIP: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".build",
+    "DerivedData",
+    "__pycache__",
+    ".venv",
+];
+/// From sys/clonefile.h; libc does not export it.
+const CLONE_NOFOLLOW: u32 = 0x0001;
+const MAX_ENTRIES: usize = 300_000;
+const MAX_FILES: usize = 5_000;
+const MAX_FILE_DIFF: u64 = 512 * 1024;
+const MAX_TOTAL_DIFF: usize = 4 * 1024 * 1024;
+
+/// The three folders of one working copy.
+#[derive(Clone, Debug)]
+pub struct Layout {
+    pub original: PathBuf,
+    pub base: PathBuf,
+    pub work: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    /// added, modified, deleted, mode, symlink or binary
+    pub status: &'static str,
+    pub conflict: bool,
+    pub runs_code: bool,
+    pub applicable: bool,
+    pub diff: Option<String>,
+    pub note: Option<String>,
+    pub digest: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Applied {
+    pub applied: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+}
+
+/// Clone `original` into `base`, then `base` into `work`, so both start from
+/// the same state even if the original changes meanwhile.
+pub fn create(layout: &Layout) -> Result<()> {
+    ensure!(
+        !layout.base.exists() && !layout.work.exists(),
+        "The working copy already exists"
+    );
+    let original = layout
+        .original
+        .canonicalize()
+        .context("The project folder is missing")?;
+    ensure!(original.is_dir(), "The project folder is missing");
+    if let Some(parent) = layout.base.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    clone_tree(&original, &layout.base)?;
+    if let Err(error) = clone_tree(&layout.base, &layout.work) {
+        let _ = std::fs::remove_dir_all(&layout.base);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Replace the copy with a fresh clone of the original, dropping its changes.
+pub fn reset(layout: &Layout) -> Result<()> {
+    for dir in [&layout.work, &layout.base] {
+        if std::fs::symlink_metadata(dir).is_ok() {
+            std::fs::remove_dir_all(dir)?;
+        }
+    }
+    create(layout)
+}
+
+fn clone_tree(from: &Path, to: &Path) -> Result<()> {
+    let src = CString::new(from.as_os_str().as_bytes())?;
+    let dst = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both strings are valid NUL-terminated paths.
+    if unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), CLONE_NOFOLLOW) } == 0 {
+        return Ok(());
+    }
+    // Another volume or file system: copy, leaving out build products.
+    if std::fs::symlink_metadata(to).is_ok() {
+        std::fs::remove_dir_all(to)?;
+    }
+    copy_tree(from, to).with_context(|| format!("Cannot copy {}", from.display()))
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let kind = entry.file_type()?;
+        let (src, dst) = (entry.path(), to.join(&name));
+        if kind.is_dir() {
+            if !skipped(&name) {
+                copy_tree(&src, &dst)?;
+            }
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(&src)?, &dst)?;
+        } else if kind.is_file() {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn skipped(name: &OsStr) -> bool {
+    SKIP.iter().any(|s| OsStr::new(s) == name)
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor-based access
+
+fn cstr(name: &OsStr) -> Result<CString> {
+    Ok(CString::new(name.as_bytes())?)
+}
+
+fn last_error(what: &str) -> anyhow::Error {
+    anyhow::Error::new(std::io::Error::last_os_error()).context(what.to_owned())
+}
+
+fn open_root(path: &Path) -> Result<OwnedFd> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: valid path string; the result is checked.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    ensure!(fd >= 0, last_error("Cannot open folder"));
+    // SAFETY: fd is a fresh descriptor we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_at(dir: &OwnedFd, name: &OsStr, flags: i32, mode: libc::c_uint) -> Result<OwnedFd> {
+    let name = cstr(name)?;
+    // SAFETY: valid descriptor and name; the result is checked.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode,
+        )
+    };
+    ensure!(fd >= 0, last_error("Cannot open file"));
+    // SAFETY: fd is a fresh descriptor we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_subdir(dir: &OwnedFd, name: &OsStr) -> Result<OwnedFd> {
+    open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+}
+
+/// Open the folder that holds `rel`, without following any symlink.
+fn open_parent(root: &OwnedFd, rel: &Path, create: bool) -> Result<OwnedFd> {
+    let mut dir = dup(root)?;
+    let parts: Vec<&OsStr> = rel.iter().collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        dir = match open_subdir(&dir, part) {
+            Ok(next) => next,
+            Err(_) if create && stat_at(&dir, part)?.is_none() => {
+                let name = cstr(part)?;
+                // SAFETY: valid descriptor and name.
+                if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
+                    return Err(last_error("Cannot create folder"));
+                }
+                open_subdir(&dir, part)?
+            }
+            Err(error) => return Err(error),
+        };
+    }
+    Ok(dir)
+}
+
+fn dup(fd: &OwnedFd) -> Result<OwnedFd> {
+    Ok(fd.try_clone()?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    File,
+    Link,
+    Dir,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Meta {
+    kind: Kind,
+    size: u64,
+    mtime: (i64, i64),
+    mode: u32,
+}
+
+impl Meta {
+    fn exec(&self) -> bool {
+        self.mode & 0o111 != 0
+    }
+
+    fn same_stat(&self, other: &Meta) -> bool {
+        self.kind == other.kind
+            && self.size == other.size
+            && self.mtime == other.mtime
+            && self.exec() == other.exec()
+    }
+}
+
+fn stat_at(dir: &OwnedFd, name: &OsStr) -> Result<Option<Meta>> {
+    let name = cstr(name)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid descriptor, name and output buffer.
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let error = std::io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    let kind = match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG => Kind::File,
+        libc::S_IFLNK => Kind::Link,
+        libc::S_IFDIR => Kind::Dir,
+        _ => Kind::Other,
+    };
+    Ok(Some(Meta {
+        kind,
+        size: st.st_size as u64,
+        mtime: (st.st_mtime, st.st_mtime_nsec),
+        mode: u32::from(st.st_mode) & 0o7777,
+    }))
+}
+
+fn names(dir: &OwnedFd) -> Result<Vec<OsString>> {
+    let fd = dup(dir)?;
+    // SAFETY: fdopendir takes ownership of the duplicated descriptor.
+    let stream = unsafe { libc::fdopendir(std::os::fd::IntoRawFd::into_raw_fd(fd)) };
+    ensure!(!stream.is_null(), last_error("Cannot list folder"));
+    let mut out = Vec::new();
+    loop {
+        // SAFETY: stream is a valid open directory stream.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: d_name is NUL-terminated.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." {
+            out.push(OsString::from_vec(name.to_vec()));
+        }
+    }
+    // SAFETY: closes the stream and its descriptor.
+    unsafe { libc::closedir(stream) };
+    Ok(out)
+}
+
+fn read_link_at(dir: &OwnedFd, name: &OsStr) -> Result<OsString> {
+    let name = cstr(name)?;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: valid descriptor, name and buffer.
+    let len = unsafe {
+        libc::readlinkat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    ensure!(len >= 0, last_error("Cannot read link"));
+    buf.truncate(len as usize);
+    Ok(OsString::from_vec(buf))
+}
+
+/// A folder tree opened once, read only through descriptors.
+struct Tree {
+    root: OwnedFd,
+}
+
+impl Tree {
+    fn open(path: &Path) -> Result<Self> {
+        Ok(Self {
+            root: open_root(path)?,
+        })
+    }
+
+    fn meta(&self, rel: &Path) -> Result<Option<Meta>> {
+        let Ok(dir) = open_parent(&self.root, rel, false) else {
+            return Ok(None);
+        };
+        stat_at(&dir, rel.file_name().context("Empty path")?)
+    }
+
+    /// Read a regular file, refusing links, up to `limit` bytes.
+    fn read(&self, rel: &Path, limit: u64) -> Result<Vec<u8>> {
+        let dir = open_parent(&self.root, rel, false)?;
+        let fd = open_at(
+            &dir,
+            rel.file_name().context("Empty path")?,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        )?;
+        let mut file = File::from(fd);
+        ensure!(file.metadata()?.is_file(), "Not a regular file");
+        let mut data = Vec::new();
+        (&mut file).take(limit + 1).read_to_end(&mut data)?;
+        ensure!(data.len() as u64 <= limit, "File is too large");
+        Ok(data)
+    }
+
+    fn hash(&self, rel: &Path) -> Result<[u8; 32]> {
+        let dir = open_parent(&self.root, rel, false)?;
+        let fd = open_at(
+            &dir,
+            rel.file_name().context("Empty path")?,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        )?;
+        let mut file = File::from(fd);
+        ensure!(file.metadata()?.is_file(), "Not a regular file");
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut file, &mut hasher)?;
+        Ok(hasher.finalize().into())
+    }
+
+    fn link(&self, rel: &Path) -> Result<OsString> {
+        let dir = open_parent(&self.root, rel, false)?;
+        read_link_at(&dir, rel.file_name().context("Empty path")?)
+    }
+
+    /// Every file, link and special entry outside skipped folders.
+    fn walk(&self) -> Result<BTreeMap<PathBuf, Meta>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![(dup(&self.root)?, PathBuf::new())];
+        let mut seen = 0usize;
+        while let Some((dir, prefix)) = stack.pop() {
+            for name in names(&dir)? {
+                seen += 1;
+                ensure!(
+                    seen <= MAX_ENTRIES,
+                    "The project has too many files to compare"
+                );
+                let Some(meta) = stat_at(&dir, &name)? else {
+                    continue;
+                };
+                let rel = prefix.join(&name);
+                match meta.kind {
+                    Kind::Dir if skipped(&name) => {}
+                    Kind::Dir => {
+                        if let Ok(sub) = open_subdir(&dir, &name) {
+                            stack.push((sub, rel));
+                        }
+                    }
+                    _ => {
+                        out.insert(rel, meta);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comparison
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn same_file(a: &Tree, am: &Meta, b: &Tree, bm: &Meta, rel: &Path) -> Result<bool> {
+    if am.kind != bm.kind {
+        return Ok(false);
+    }
+    match am.kind {
+        Kind::File => {
+            if am.same_stat(bm) {
+                return Ok(true);
+            }
+            Ok(am.size == bm.size && am.exec() == bm.exec() && a.hash(rel)? == b.hash(rel)?)
+        }
+        Kind::Link => Ok(a.link(rel)? == b.link(rel)?),
+        _ => Ok(true),
+    }
+}
+
+/// Paths whose content tools run without asking: hooks, build scripts,
+/// editor tasks and shell environment files.
+fn runs_code(rel: &Path, exec: bool) -> bool {
+    let text = rel.to_string_lossy();
+    let name = rel
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    exec || matches!(
+        name.as_str(),
+        "build.rs"
+            | "Makefile"
+            | "makefile"
+            | "GNUmakefile"
+            | "justfile"
+            | "Justfile"
+            | ".envrc"
+            | "package.json"
+            | ".pre-commit-config.yaml"
+            | "setup.py"
+            | "Cargo.toml"
+            | "build.gradle"
+            | "Podfile"
+    ) || name.ends_with(".sh")
+        || name.ends_with(".mk")
+        || [
+            ".vscode/",
+            ".idea/",
+            ".cargo/",
+            ".github/workflows/",
+            ".husky/",
+            ".helix/",
+            ".mcp.json",
+        ]
+        .iter()
+        .any(|p| text.starts_with(p))
+        || name == "AGENTS.md"
+}
+
+fn rel_string(rel: &Path) -> String {
+    rel.to_string_lossy().into_owned()
+}
+
+/// Digest of the version the owner reviews. Deleted files use a fixed tag.
+fn work_digest(work: &Tree, rel: &Path, meta: Option<&Meta>) -> Result<String> {
+    Ok(match meta {
+        Some(m) if m.kind == Kind::File => {
+            let mut hasher = Sha256::new();
+            hasher.update(work.hash(rel)?);
+            hasher.update([u8::from(m.exec())]);
+            hex(&hasher.finalize())
+        }
+        Some(m) if m.kind == Kind::Link => hex(&Sha256::digest(work.link(rel)?.as_bytes())),
+        Some(_) => "special".into(),
+        None => "deleted".into(),
+    })
+}
+
+fn text_diff(rel: &str, old: &[u8], new: &[u8]) -> Option<String> {
+    let (old, new) = (
+        std::str::from_utf8(old).ok()?,
+        std::str::from_utf8(new).ok()?,
+    );
+    let patch = diffy::create_patch(old, new).to_string();
+    let body = patch.splitn(3, '\n').nth(2).unwrap_or("");
+    Some(format!("--- a/{rel}\n+++ b/{rel}\n{body}"))
+}
+
+/// Every reviewable difference between `base` and `work`, and whether the
+/// list was cut short.
+pub fn changes(layout: &Layout) -> Result<(Vec<Change>, bool)> {
+    let base = Tree::open(&layout.base)?;
+    let work = Tree::open(&layout.work)?;
+    let original = Tree::open(&layout.original).context("The project folder is missing")?;
+    let (before, after) = (base.walk()?, work.walk()?);
+    let paths: BTreeSet<&PathBuf> = before.keys().chain(after.keys()).collect();
+    let mut out = Vec::new();
+    let mut diff_bytes = 0usize;
+    let mut truncated = false;
+    for rel in paths {
+        let (b, w) = (before.get(rel), after.get(rel));
+        if let (Some(bm), Some(wm)) = (b, w)
+            && same_file(&base, bm, &work, wm, rel)?
+        {
+            continue;
+        }
+        if out.len() >= MAX_FILES {
+            truncated = true;
+            break;
+        }
+        let path = rel_string(rel);
+        let mut change = Change {
+            path: path.clone(),
+            status: "modified",
+            conflict: false,
+            runs_code: runs_code(rel, w.is_some_and(Meta::exec)),
+            applicable: true,
+            diff: None,
+            note: None,
+            digest: work_digest(&work, rel, w)?,
+        };
+        let link =
+            b.is_some_and(|m| m.kind == Kind::Link) || w.is_some_and(|m| m.kind == Kind::Link);
+        let special =
+            b.is_some_and(|m| m.kind == Kind::Other) || w.is_some_and(|m| m.kind == Kind::Other);
+        if link || special {
+            change.status = if link { "symlink" } else { "binary" };
+            change.applicable = false;
+            change.note = Some(if link {
+                "Symbolic links are not applied. Create it yourself if you want it.".into()
+            } else {
+                "Special files are not applied.".into()
+            });
+            out.push(change);
+            continue;
+        }
+        change.status = match (b, w) {
+            (None, Some(_)) => "added",
+            (Some(_), None) => "deleted",
+            (Some(bm), Some(wm))
+                if bm.size == wm.size
+                    && bm.exec() != wm.exec()
+                    && base.hash(rel)? == work.hash(rel)? =>
+            {
+                "mode"
+            }
+            _ => "modified",
+        };
+        // The owner may have edited the original since the copy was made.
+        let current = original.meta(rel)?;
+        change.conflict = match (b, current.as_ref()) {
+            (None, None) => false,
+            (Some(bm), Some(om)) => !same_file(&base, bm, &original, om, rel)?,
+            _ => true,
+        };
+        if change.conflict {
+            change.applicable = false;
+            change.note = Some("Changed in the original since the copy was made.".into());
+        }
+        let small = |m: Option<&Meta>| m.is_none_or(|m| m.size <= MAX_FILE_DIFF);
+        if change.status != "mode" && small(b) && small(w) && diff_bytes < MAX_TOTAL_DIFF {
+            let old = b
+                .map(|_| base.read(rel, MAX_FILE_DIFF))
+                .transpose()?
+                .unwrap_or_default();
+            let new = w
+                .map(|_| work.read(rel, MAX_FILE_DIFF))
+                .transpose()?
+                .unwrap_or_default();
+            match text_diff(&path, &old, &new) {
+                Some(diff) => {
+                    diff_bytes += diff.len();
+                    change.diff = Some(diff);
+                }
+                None => {
+                    change.status = if change.status == "modified" {
+                        "binary"
+                    } else {
+                        change.status
+                    }
+                }
+            }
+        } else if change.status != "mode" {
+            change
+                .note
+                .get_or_insert_with(|| "Too large to show. Review it in the copy.".into());
+        }
+        out.push(change);
+    }
+    Ok((out, truncated))
+}
+
+// ---------------------------------------------------------------------------
+// Apply
+
+/// Check a relative path from the client: plain components only.
+fn clean(path: &str) -> Result<PathBuf> {
+    let rel = PathBuf::from(path);
+    ensure!(
+        !path.is_empty()
+            && rel
+                .components()
+                .all(|c| matches!(c, Component::Normal(n) if !skipped(n))),
+        "Invalid path"
+    );
+    Ok(rel)
+}
+
+fn write_file(root: &OwnedFd, rel: &Path, data: &[u8], exec: bool) -> Result<()> {
+    let dir = open_parent(root, rel, true)?;
+    let name = rel.file_name().context("Empty path")?;
+    let existing = stat_at(&dir, name)?;
+    ensure!(
+        existing.is_none_or(|m| m.kind == Kind::File),
+        "A folder or link is in the way"
+    );
+    let mut perm = existing.map_or(0o644, |m| m.mode & 0o777);
+    perm = if exec {
+        perm | ((perm & 0o444) >> 2)
+    } else {
+        perm & !0o111
+    };
+    let tmp = OsString::from(format!(
+        ".helix-apply-{}-{}",
+        std::process::id(),
+        rand_suffix()
+    ));
+    let fd = open_at(
+        &dir,
+        &tmp,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )?;
+    let mut file = File::from(fd);
+    let written = (|| -> Result<()> {
+        file.write_all(data)?;
+        // SAFETY: valid descriptor.
+        if unsafe { libc::fchmod(file.as_raw_fd(), perm as libc::mode_t) } != 0 {
+            return Err(last_error("Cannot set permissions"));
+        }
+        file.sync_all()?;
+        let (from, to) = (cstr(&tmp)?, cstr(name)?);
+        // SAFETY: valid descriptor and names.
+        if unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) }
+            != 0
+        {
+            return Err(last_error("Cannot replace file"));
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        let tmp = cstr(&tmp)?;
+        // SAFETY: valid descriptor and name.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), tmp.as_ptr(), 0) };
+    }
+    written
+}
+
+fn remove_file(root: &OwnedFd, rel: &Path) -> Result<()> {
+    let dir = open_parent(root, rel, false)?;
+    let name = rel.file_name().context("Empty path")?;
+    match stat_at(&dir, name)? {
+        None => Ok(()),
+        Some(m) if m.kind == Kind::File => {
+            let name = cstr(name)?;
+            // SAFETY: valid descriptor and name.
+            if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err(last_error("Cannot delete file"));
+            }
+            Ok(())
+        }
+        Some(_) => bail!("Not a regular file"),
+    }
+}
+
+fn rand_suffix() -> String {
+    let mut bytes = [0u8; 8];
+    // SAFETY: fills the buffer.
+    unsafe { libc::arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len()) };
+    hex(&bytes)
+}
+
+/// Apply reviewed files to the original. Each entry pairs a path with the
+/// digest the owner saw; a file that changed since then is skipped.
+pub fn apply(layout: &Layout, files: &[(String, String)]) -> Result<Applied> {
+    let (current, _) = changes(layout)?;
+    let by_path: BTreeMap<&str, &Change> = current.iter().map(|c| (c.path.as_str(), c)).collect();
+    let work = Tree::open(&layout.work)?;
+    let original = open_root(&layout.original.canonicalize()?)?;
+    let base = open_root(&layout.base)?;
+    let mut result = Applied::default();
+    // Deletions first, so a file replaced by a folder of the same name works.
+    let mut order: Vec<&(String, String)> = files.iter().collect();
+    order.sort_by_key(|(path, _)| {
+        by_path
+            .get(path.as_str())
+            .is_none_or(|c| c.status != "deleted")
+    });
+    for (path, digest) in order {
+        let skip = |reason: &str| (path.clone(), reason.to_owned());
+        let Ok(rel) = clean(path) else {
+            result.skipped.push(skip("Invalid path"));
+            continue;
+        };
+        let Some(change) = by_path.get(path.as_str()) else {
+            result.skipped.push(skip("No longer changed"));
+            continue;
+        };
+        if !change.applicable {
+            result
+                .skipped
+                .push(skip(change.note.as_deref().unwrap_or("Not applicable")));
+            continue;
+        }
+        if change.digest != *digest {
+            result.skipped.push(skip("Changed since review; refresh"));
+            continue;
+        }
+        let outcome = if change.status == "deleted" {
+            remove_file(&original, &rel).and_then(|()| remove_file(&base, &rel))
+        } else {
+            (|| -> Result<()> {
+                // Read once and check these exact bytes against the review.
+                let data = work.read(&rel, u64::MAX >> 1)?;
+                let exec = work.meta(&rel)?.is_some_and(|m| m.exec());
+                let mut hasher = Sha256::new();
+                hasher.update(Sha256::digest(&data));
+                hasher.update([u8::from(exec)]);
+                ensure!(
+                    hex(&hasher.finalize()) == *digest,
+                    "Changed since review; refresh"
+                );
+                write_file(&original, &rel, &data, exec)?;
+                write_file(&base, &rel, &data, exec)
+            })()
+        };
+        match outcome {
+            Ok(()) => result.applied.push(path.clone()),
+            Err(error) => result.skipped.push(skip(&error.to_string())),
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn layout() -> (tempfile::TempDir, Layout) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let original = root.join("original");
+        fs::create_dir_all(original.join("src")).unwrap();
+        fs::write(original.join("src/lib.rs"), "fn a() {}\n").unwrap();
+        fs::write(original.join("README.md"), "hello\n").unwrap();
+        let layout = Layout {
+            original,
+            base: root.join("store/base"),
+            work: root.join("store/workspace"),
+        };
+        create(&layout).unwrap();
+        (dir, layout)
+    }
+
+    fn entries(changes: &[Change]) -> Vec<(&str, &str)> {
+        changes
+            .iter()
+            .map(|c| (c.path.as_str(), c.status))
+            .collect()
+    }
+
+    #[test]
+    fn reviewed_changes_reach_the_original_only_when_applied() {
+        let (_dir, l) = layout();
+        assert!(changes(&l).unwrap().0.is_empty());
+        fs::write(l.work.join("src/lib.rs"), "fn b() {}\n").unwrap();
+        fs::write(l.work.join("new.txt"), "new\n").unwrap();
+        fs::remove_file(l.work.join("README.md")).unwrap();
+        fs::create_dir_all(l.work.join("target/debug")).unwrap();
+        fs::write(l.work.join("target/debug/out"), "x").unwrap();
+        let (list, truncated) = changes(&l).unwrap();
+        assert!(!truncated);
+        assert_eq!(
+            entries(&list),
+            [
+                ("README.md", "deleted"),
+                ("new.txt", "added"),
+                ("src/lib.rs", "modified")
+            ]
+        );
+        assert!(list[2].diff.as_deref().unwrap().contains("+fn b() {}"));
+        assert_eq!(
+            fs::read_to_string(l.original.join("src/lib.rs")).unwrap(),
+            "fn a() {}\n"
+        );
+
+        let files: Vec<(String, String)> = list
+            .iter()
+            .map(|c| (c.path.clone(), c.digest.clone()))
+            .collect();
+        let done = apply(&l, &files).unwrap();
+        assert_eq!(done.applied.len(), 3, "{:?}", done.skipped);
+        assert_eq!(
+            fs::read_to_string(l.original.join("src/lib.rs")).unwrap(),
+            "fn b() {}\n"
+        );
+        assert!(!l.original.join("README.md").exists());
+        assert!(!l.original.join("target").exists());
+        assert!(changes(&l).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_file_changed_after_review_is_not_applied() {
+        let (_dir, l) = layout();
+        fs::write(l.work.join("src/lib.rs"), "reviewed\n").unwrap();
+        let digest = changes(&l).unwrap().0[0].digest.clone();
+        fs::write(l.work.join("src/lib.rs"), "swapped\n").unwrap();
+        let done = apply(&l, &[("src/lib.rs".into(), digest)]).unwrap();
+        assert!(done.applied.is_empty());
+        assert_eq!(
+            fs::read_to_string(l.original.join("src/lib.rs")).unwrap(),
+            "fn a() {}\n"
+        );
+    }
+
+    #[test]
+    fn owner_edits_in_the_original_are_conflicts() {
+        let (_dir, l) = layout();
+        fs::write(l.work.join("README.md"), "agent\n").unwrap();
+        fs::write(l.original.join("README.md"), "owner\n").unwrap();
+        let list = changes(&l).unwrap().0;
+        assert!(list[0].conflict && !list[0].applicable);
+        let done = apply(&l, &[("README.md".into(), list[0].digest.clone())]).unwrap();
+        assert!(done.applied.is_empty());
+        assert_eq!(
+            fs::read_to_string(l.original.join("README.md")).unwrap(),
+            "owner\n"
+        );
+    }
+
+    #[test]
+    fn links_are_shown_but_never_followed_or_applied() {
+        let (dir, l) = layout();
+        let secret = dir.path().join("secret");
+        fs::write(&secret, "private").unwrap();
+        // A job replaces a folder with a link to a secret location.
+        fs::remove_dir_all(l.work.join("src")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), l.work.join("src")).unwrap();
+        std::os::unix::fs::symlink(&secret, l.work.join("key")).unwrap();
+        let list = changes(&l).unwrap().0;
+        assert!(
+            list.iter()
+                .all(|c| c.diff.as_deref().is_none_or(|d| !d.contains("private")))
+        );
+        let link = list.iter().find(|c| c.path == "key").unwrap();
+        assert_eq!(link.status, "symlink");
+        let files: Vec<(String, String)> = list
+            .iter()
+            .map(|c| (c.path.clone(), c.digest.clone()))
+            .collect();
+        let done = apply(&l, &files).unwrap();
+        assert!(!done.applied.iter().any(|p| p == "key" || p == "src"));
+        assert!(!l.original.join("key").exists());
+    }
+
+    #[test]
+    fn hooks_and_build_scripts_are_flagged_and_git_is_ignored() {
+        let (_dir, l) = layout();
+        fs::create_dir_all(l.work.join(".git/hooks")).unwrap();
+        fs::write(l.work.join(".git/hooks/pre-commit"), "evil").unwrap();
+        fs::write(l.work.join("build.rs"), "fn main() {}\n").unwrap();
+        let list = changes(&l).unwrap().0;
+        assert_eq!(entries(&list), [("build.rs", "added")]);
+        assert!(list[0].runs_code);
+        assert!(
+            apply(&l, &[(".git/hooks/pre-commit".into(), "x".into())])
+                .unwrap()
+                .applied
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn mode_changes_keep_the_owner_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, l) = layout();
+        fs::set_permissions(l.work.join("README.md"), fs::Permissions::from_mode(0o755)).unwrap();
+        let list = changes(&l).unwrap().0;
+        assert_eq!(entries(&list), [("README.md", "mode")]);
+        assert!(list[0].runs_code);
+        apply(&l, &[("README.md".into(), list[0].digest.clone())]).unwrap();
+        let mode = fs::metadata(l.original.join("README.md"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111 & (mode & 0o444) >> 2);
+    }
+}
