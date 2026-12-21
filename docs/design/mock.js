@@ -79,6 +79,7 @@ const models = [
   { n: 'GPT-6.2', s: 'GPT-6.2', d: 'Previous generation' }
 ];
 const efforts = ['Low', 'Med', 'High', 'Max'];
+const effortsLong = ['Low', 'Medium', 'High', 'Max'];
 
 const tasks = [
   { id: 'triage', name: 'Morning inbox triage', cad: 'Weekdays · 08:30', next: 'Tomorrow 08:30', on: true, hist: ['ok', 'ok', 'ok', 'skip', 'ok', 'ok', 'ok'], model: 'Astra · Medium', folder: '~/Notes/mail', wake: false,
@@ -108,11 +109,12 @@ document.body.insertAdjacentHTML('afterbegin', `
     <div class="brand"><span class="mark">${C.logo || ''}</span><span class="wm">${C.word || 'Helix'}</span>
       <button class="ib" data-act="side" title="Hide sidebar (⌘\\)" aria-label="Hide sidebar">${ic('side')}</button></div>
     <nav class="nav">
-      <button class="nv" data-act="new">${ic('compose')}<span>New chat</span><kbd>⌥N</kbd></button>
-      <button class="nv" data-act="palette">${ic('search')}<span>Go to…</span><kbd>⌘K</kbd></button>
-      <button class="nv" data-act="second" id="nvSecond">${ic(C.secondary === 'settings' ? 'gear' : 'clock')}<span>${secName}</span>${C.secondary === 'settings' ? '' : '<span class="badge">4</span>'}<kbd>⌘2</kbd></button>
+      <button class="nv" data-act="new" title="New chat  ⌥N">${ic('compose')}<span>New chat</span>${C.navKeys === false ? '' : '<kbd>⌥N</kbd>'}</button>
+      <button class="nv" data-act="palette" title="Go to  ⌘K">${ic('search')}<span>Go to…</span>${C.navKeys === false ? '' : '<kbd>⌘K</kbd>'}</button>
+      <button class="nv" data-act="second" id="nvSecond" title="${secName}  ⌘2">${ic(C.secondary === 'settings' ? 'gear' : 'clock')}<span>${secName}</span>${C.secondary === 'settings' ? '' : '<span class="badge">4</span>'}${C.navKeys === false ? '' : '<kbd>⌘2</kbd>'}</button>
     </nav>
     <div class="tree" id="tree"></div>
+    ${C.resize ? '<div class="grip" id="grip" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0" title="Drag to resize, double-click to reset"></div>' : ''}
     <div class="foot"><span class="av">VK</span><span class="who">Vlad<small>ChatGPT Pro</small></span></div>
   </aside>
   <main class="main">
@@ -120,25 +122,32 @@ document.body.insertAdjacentHTML('afterbegin', `
       <button class="ib showside" data-act="side" title="Show sidebar (⌘\\)" aria-label="Show sidebar">${ic('side')}</button>
       <div class="crumb" id="crumb"></div><div class="status" id="status" aria-live="polite"></div>
       ${C.accents ? `<div class="accsw" role="radiogroup" aria-label="Accent (review only)">${C.accents.map(a => `<button role="radio" data-accent="${a.id}" title="Accent: ${a.name}" aria-label="${a.name}"><i></i></button>`).join('')}</div>` : ''}
-      <button class="hint" data-act="palette" aria-label="Go to">${C.hintText ? `<span>${C.hintText}</span>` : ''}<kbd>⌘K</kbd></button>
+      ${C.hint === false ? '' : `<button class="hint" data-act="palette" aria-label="Go to">${C.hintText ? `<span>${C.hintText}</span>` : ''}<kbd>⌘K</kbd></button>`}
     </header>
     <section class="view vchat" id="vchat">
       <div class="scroller" id="scroller"><div class="thread" id="thread"></div></div>
       <div class="cwrap">
+      ${C.usage ? `<div class="usage" id="usage" aria-label="Usage">
+        <div class="ug" title="ChatGPT Pro limit for the current 5-hour window. The tick marks how much of the window has passed."><span class="ul">5h</span><b class="uv">12%</b><span class="ur">resets 3h 40m</span><span class="ub"><i style="--v:12%"></i><s style="--p:27%"></s></span></div>
+        <div class="ug" title="Weekly limit. The tick marks how much of the week has passed."><span class="ul">Week</span><b class="uv">31%</b><span class="ur">resets Mon</span><span class="ub"><i style="--v:31%"></i><s style="--p:52%"></s></span></div>
+        <div class="ug" title="Context in this chat. Helix compacts working notes at 160k."><span class="ul">Context</span><b class="uv" id="uCtx">73k</b><span class="ur">of 192k</span><span class="ub"><i id="uCtxBar" style="--v:38%"></i><s style="--p:83%"></s></span></div>
+        <div class="ug" title="Share of input tokens served from the prompt cache in this chat"><span class="ul">Cache</span><b class="uv">94%</b><span class="ur">hit rate</span><span class="ub"><i style="--v:94%"></i></span></div>
+        <div class="ust" id="ust" aria-live="polite"><b id="ustT">Idle</b><span id="ustS">412k tokens today</span></div>
+      </div>` : ''}
       <form class="composer" id="composer" autocomplete="off">
         <textarea id="input" rows="1" placeholder="${esc(C.placeholder || 'Ask Helix to do something…')}" aria-label="Message"></textarea>
         <div class="crow">
           <button type="button" class="chip" data-act="project">${ic('folder')}<span>helix</span></button>
-          <div class="eff" id="eff" role="radiogroup" aria-label="Reasoning effort">${efforts.map((e, i) => `<button type="button" role="radio" data-eff="${i}">${e}</button>`).join('')}<span class="eth" aria-hidden="true"></span></div>
+          ${C.effortInMenu ? '' : `<div class="eff" id="eff" role="radiogroup" aria-label="Reasoning effort">${efforts.map((e, i) => `<button type="button" role="radio" data-eff="${i}">${e}</button>`).join('')}<span class="eth" aria-hidden="true"></span></div>`}
           <span class="grow"></span>
           ${C.meter ? `<span class="meter" tabindex="0" aria-label="Context 38% used"><span class="mt"><i style="--v:38%"></i></span><span class="mv">38%</span><span class="tip">Context · 73k of 192k tokens</span></span>` : ''}
-          <span class="ring"${C.meter ? ' hidden' : ''} tabindex="0" aria-label="Context 38% used"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" class="r0"/><circle cx="10" cy="10" r="7.5" class="r1" pathLength="100" stroke-dasharray="38 100"/></svg><span class="tip">Context 38% · 73k of 192k tokens</span></span>
-          <button type="button" class="chip mdl" data-act="model" id="modelBtn" aria-haspopup="listbox"><span id="modelName"></span>${ic('chevd')}</button>
+          <span class="ring"${C.meter || C.usage ? ' hidden' : ''} tabindex="0" aria-label="Context 38% used"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" class="r0"/><circle cx="10" cy="10" r="7.5" class="r1" pathLength="100" stroke-dasharray="38 100"/></svg><span class="tip">Context 38% · 73k of 192k tokens</span></span>
+          <button type="button" class="chip mdl" data-act="model" id="modelBtn" aria-haspopup="${C.effortInMenu ? 'menu' : 'listbox'}"><span id="modelName"></span>${C.effortInMenu ? '<span class="mef" id="modelEff"></span>' : ''}${ic('chevd')}</button>
           <button type="submit" class="send" id="send" aria-label="Send">${ic('up')}</button>
         </div>
-        <div class="pop" id="modelPop" inert role="listbox" aria-label="Model"></div>
+        <div class="pop${C.effortInMenu ? ' menu' : ''}" id="modelPop" inert role="${C.effortInMenu ? 'menu' : 'listbox'}" aria-label="Model"></div>
       </form>
-      <div class="keys"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>⌘E</kbd> log</span><span><kbd>esc</kbd> stop</span></div>
+      ${C.keys === false ? '' : `<div class="keys"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>⌘E</kbd> log</span><span><kbd>esc</kbd> stop</span></div>`}
       </div>
     </section>
     <section class="view vsecond" id="vsecond" hidden></section>
@@ -309,6 +318,11 @@ function checkRadio(button, checked) {
 }
 function renderModel() {
   $('#modelName').textContent = models[S.model].s;
+  if (C.effortInMenu) {
+    $('#modelEff').textContent = effortsLong[S.effort];
+    $('#modelPop').innerHTML = `<div class="mh">Model</div>${models.map((m, i) => `<button type="button" role="menuitemradio" class="opt" data-model="${i}" aria-checked="${i === S.model}"><span class="ck">${i === S.model ? ic('check') : ''}</span><span class="ol"><b>${m.n}</b><small>${m.d}</small></span></button>`).join('')}<div class="msep"></div><div class="mh">Effort</div>${effortsLong.map((e, i) => `<button type="button" role="menuitemradio" class="opt eo" data-eff="${i}" aria-checked="${i === S.effort}"><span class="ck">${i === S.effort ? ic('check') : ''}</span><span class="ol"><b>${e}</b></span><span class="lv" aria-hidden="true">${[0,1,2,3].map(j => `<i class="${j <= i ? 'f' : ''}"></i>`).join('')}</span></button>`).join('')}`;
+    return;
+  }
   $('#modelPop').innerHTML = models.map((m, i) => `<button type="button" role="option" class="opt${i === S.model ? ' sel' : ''}" data-model="${i}" aria-selected="${i === S.model}"><span><b>${m.n}</b><small>${m.d}</small></span><kbd>${i + 1}</kbd>${i === S.model ? ic('check') : ''}</button>`).join('');
   $('#eff').style.setProperty('--i', S.effort);
   $$('#eff [data-eff]').forEach(b => checkRadio(b, +b.dataset.eff === S.effort));
@@ -491,7 +505,7 @@ document.addEventListener('click', e => {
   if (d.chat) return openChat(d.chat);
   if (t.dataset.accent) return setAccent(t.dataset.accent);
   if (d.model) { S.model = +d.model; renderModel(); return pop(false); }
-  if (d.eff) { S.effort = +d.eff; return renderModel(); }
+  if (d.eff) { S.effort = +d.eff; renderModel(); return C.effortInMenu ? pop(false) : undefined; }
   if (d.pi) return palRun(+d.pi);
   if (d.sug) { input.value = d.sug; autosize(); sendState(); return input.focus(); }
   if (d.sec) return $(`#s-${d.sec}`).scrollIntoView({ block: 'start' });
@@ -567,7 +581,7 @@ document.addEventListener('keydown', e => {
     return radio.focus();
   }
   if (popOpen) {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); popIdx = (popIdx + (e.key === 'ArrowDown' ? 1 : -1) + models.length) % models.length; return focusOpt(); }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const n = $$('#modelPop .opt').length; popIdx = (popIdx + (e.key === 'ArrowDown' ? 1 : -1) + n) % n; return focusOpt(); }
     if (e.key === 'Tab') { e.preventDefault(); return pop(false); }
     if (!mod && /^[1-3]$/.test(e.key)) { e.preventDefault(); S.model = +e.key - 1; renderModel(); return pop(false); }
     if (e.key === 'Escape') { e.preventDefault(); return pop(false); }
@@ -593,6 +607,30 @@ function setAccent(id) {
   try { localStorage.setItem('helix-accent', id); } catch {}
 }
 if (C.accents) { let a = C.accents[0].id; try { a = localStorage.getItem('helix-accent') || a; } catch {} setAccent(C.accents.some(x => x.id === a) ? a : C.accents[0].id); }
+if (C.resize) {
+  const app = $('#app'), grip = $('#grip'), MIN = 200, MAX = 420, DEF = 256;
+  const setW = w => { w = Math.round(Math.max(MIN, Math.min(MAX, w))); app.style.setProperty('--sidew', w + 'px'); return w; };
+  const save = w => { try { localStorage.setItem('helix-sidew', w); } catch {} };
+  try { const w = +localStorage.getItem('helix-sidew'); if (w) setW(w); } catch {}
+  grip.addEventListener('pointerdown', e => {
+    e.preventDefault(); grip.setPointerCapture(e.pointerId); app.classList.add('resizing');
+    const x0 = e.clientX, w0 = $('#side').getBoundingClientRect().width; let w = w0;
+    const move = ev => { w = setW(w0 + ev.clientX - x0); };
+    grip.addEventListener('pointermove', move);
+    grip.addEventListener('pointerup', () => { grip.removeEventListener('pointermove', move); app.classList.remove('resizing'); save(w); }, { once: true });
+  });
+  grip.addEventListener('dblclick', () => save(setW(DEF)));
+  grip.addEventListener('keydown', e => { if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); save(setW($('#side').getBoundingClientRect().width + (e.key === 'ArrowRight' ? 16 : -16))); } });
+}
+if (C.usage) {
+  const phase = () => { const conv = S.convs[S.runChat] || []; const run = conv.findLast(m => m.type === 'run'); const st = run?.steps?.findLast(x => x.state === 'run'); return st ? (st.k === 'cmd' ? 'Running a command' : st.k === 'edit' ? 'Editing' : st.k === 'read' ? 'Reading' : st.k === 'web' ? 'Searching the web' : 'Working') : 'Thinking'; };
+  setInterval(() => {
+    const live = S.running, sec = Math.round((Date.now() - S.t0) / 1000);
+    $('#usage').classList.toggle('live', live);
+    $('#ustT').textContent = live ? `${phase()} · ${sec}s` : 'Idle';
+    $('#ustS').textContent = live ? `${models[S.model].s} · ${effortsLong[S.effort]}` : '412k tokens today';
+  }, 250);
+}
 renderModel();
 show();
 toBottom();
