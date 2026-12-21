@@ -80,6 +80,14 @@ const models = [
 ];
 const efforts = ['Low', 'Med', 'High', 'Max'];
 const effortsLong = ['Low', 'Medium', 'High', 'Max'];
+const BOLT = '<svg viewBox="0 0 16 16"><path d="M9.2 1.5 3.6 9h3.9l-.7 5.5L12.4 7H8.5z" fill="currentColor"/></svg>';
+const RESET = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a5 5 0 1 0 1.6-3.7"/><path d="M3 2.5v3h3"/></svg>';
+const INF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 12c-2-2.7-3.6-4-5.3-4a4 4 0 0 0 0 8c1.7 0 3.3-1.3 5.3-4Zm0 0c2 2.7 3.6 4 5.3 4a4 4 0 0 0 0-8c-1.7 0-3.3 1.3-5.3 4Z"/></svg>';
+const CHEV = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>';
+const CHEVL = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m10 4-4 4 4 4"/></svg>';
+const CHECK = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m3.5 8.5 3 3 6-7"/></svg>';
+const steps = ['Low', 'Medium', 'High', 'Extra High'];
+const stepHint = ['Fastest replies. Fine for edits and quick questions', 'Balanced speed and depth', 'Thinks longer on multi-step work', 'Most reasoning before acting'];
 
 const tasks = [
   { id: 'triage', name: 'Morning inbox triage', cad: 'Weekdays · 08:30', next: 'Tomorrow 08:30', on: true, hist: ['ok', 'ok', 'ok', 'skip', 'ok', 'ok', 'ok'], model: 'Astra · Medium', folder: '~/Notes/mail', wake: false,
@@ -94,7 +102,7 @@ const tasks = [
 
 // ---------- state ----------
 const S = {
-  chat: 'wake', view: 'chat', model: 0, effort: 2, side: true,
+  chat: 'wake', view: 'chat', model: 0, effort: 2, persist: false, side: true,
   running: false, runChat: null, timers: [], t0: 0, task: 'triage',
   convs: { wake: [ { type: 'user', s: 'After the Mac wakes from sleep, the wake helper sometimes fires the same scheduled task twice. Find the cause and fix it, with a test that fails before the fix.' }, wakeRun, { type: 'reply', b: wakeReply, done: false } ] }
 };
@@ -138,14 +146,26 @@ document.body.insertAdjacentHTML('afterbegin', `
         <textarea id="input" rows="1" placeholder="${esc(C.placeholder || 'Ask Helix to do something…')}" aria-label="Message"></textarea>
         <div class="crow">
           <button type="button" class="chip" data-act="project">${ic('folder')}<span>helix</span></button>
-          ${C.effortInMenu ? '' : `<div class="eff" id="eff" role="radiogroup" aria-label="Reasoning effort">${efforts.map((e, i) => `<button type="button" role="radio" data-eff="${i}">${e}</button>`).join('')}<span class="eth" aria-hidden="true"></span></div>`}
+          ${C.effortInMenu || C.picker ? '' : `<div class="eff" id="eff" role="radiogroup" aria-label="Reasoning effort">${efforts.map((e, i) => `<button type="button" role="radio" data-eff="${i}">${e}</button>`).join('')}<span class="eth" aria-hidden="true"></span></div>`}
           <span class="grow"></span>
           ${C.meter ? `<span class="meter" tabindex="0" aria-label="Context 38% used"><span class="mt"><i style="--v:38%"></i></span><span class="mv">38%</span><span class="tip">Context · 73k of 192k tokens</span></span>` : ''}
-          <span class="ring"${C.meter || C.usage ? ' hidden' : ''} tabindex="0" aria-label="Context 38% used"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" class="r0"/><circle cx="10" cy="10" r="7.5" class="r1" pathLength="100" stroke-dasharray="38 100"/></svg><span class="tip">Context 38% · 73k of 192k tokens</span></span>
-          <button type="button" class="chip mdl" data-act="model" id="modelBtn" aria-haspopup="${C.effortInMenu ? 'menu' : 'listbox'}"><span id="modelName"></span>${C.effortInMenu ? '<span class="mef" id="modelEff"></span>' : ''}${ic('chevd')}</button>
+          ${C.usagePop ? `<span class="ux" id="ux"><button type="button" class="uxb" id="uxb" aria-label="Context 38% used. Show usage" aria-expanded="false"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7" class="r0"/><circle cx="10" cy="10" r="7" class="r1" pathLength="100" stroke-dasharray="38 100"/></svg><span>38%</span></button>
+            <div class="uxp" id="uxp" role="dialog" aria-label="Usage">
+              <div class="uxs"><div class="uxh"><span>This chat</span><span class="uxm">GPT-6.3 Astra</span></div>
+                <div class="uxr"><div class="uxl"><span>Context</span><b>73k <small>of 192k</small></b></div><div class="uxbar c"><i style="--v:38%"></i><s style="--p:83%" title="Compacts at 160k"></s></div><p>Helix compacts working notes at 160k</p></div>
+                <div class="uxg"><div><small>Cache hit</small><b>94%</b></div><div><small>Input</small><b>1.2M</b></div><div><small>Output</small><b>38k</b></div></div>
+              </div>
+              <div class="uxs"><div class="uxh"><span>ChatGPT Pro</span><span class="uxm">Plan limits</span></div>
+                <div class="uxr"><div class="uxl"><span>5-hour window</span><b>12%</b></div><div class="uxbar a"><i style="--v:12%"></i><s style="--p:27%"></s></div><p>Resets in 3h 40m · on pace</p></div>
+                <div class="uxr"><div class="uxl"><span>This week</span><b>31%</b></div><div class="uxbar b"><i style="--v:31%"></i><s style="--p:52%"></s></div><p>Resets Monday · below pace</p></div>
+              </div>
+              <button type="button" class="uxf" data-act="usage">Usage and activity<kbd>⌥⌘U</kbd></button>
+            </div></span>` : ''}
+          <span class="ring"${C.meter || C.usage || C.usagePop ? ' hidden' : ''} tabindex="0" aria-label="Context 38% used"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" class="r0"/><circle cx="10" cy="10" r="7.5" class="r1" pathLength="100" stroke-dasharray="38 100"/></svg><span class="tip">Context 38% · 73k of 192k tokens</span></span>
+          <button type="button" class="chip mdl" data-act="model" id="modelBtn" aria-haspopup="${C.effortInMenu || C.picker ? 'dialog' : 'listbox'}">${C.picker ? '<span class="mbolt" aria-hidden="true">' + BOLT + '</span>' : ''}<span id="modelName"></span>${C.picker ? '<span class="mef" id="modelEff"></span>' : ''}${C.effortInMenu ? '<span class="mef" id="modelEff"></span>' : ''}${ic('chevd')}</button>
           <button type="submit" class="send" id="send" aria-label="Send">${ic('up')}</button>
         </div>
-        <div class="pop${C.effortInMenu ? ' menu' : ''}" id="modelPop" inert role="${C.effortInMenu ? 'menu' : 'listbox'}" aria-label="Model"></div>
+        <div class="pop${C.effortInMenu ? ' menu' : ''}${C.picker ? ' ep' : ''}" id="modelPop" inert role="${C.effortInMenu ? 'menu' : 'listbox'}" aria-label="Model"></div>
       </form>
       ${C.keys === false ? '' : `<div class="keys"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>⌘E</kbd> log</span><span><kbd>esc</kbd> stop</span></div>`}
       </div>
@@ -318,6 +338,7 @@ function checkRadio(button, checked) {
 }
 function renderModel() {
   $('#modelName').textContent = models[S.model].s;
+  if (C.picker) return epRender();
   if (C.effortInMenu) {
     $('#modelEff').textContent = effortsLong[S.effort];
     const effHint = ['Quick answers, light reasoning', 'Balanced for most tasks', 'Deeper reasoning for hard problems', 'Longest reasoning, slowest'];
@@ -335,7 +356,8 @@ function pop(open, restore = true) {
   p.inert = !open;
   p.classList.toggle('on', open);
   $('#modelBtn').setAttribute('aria-expanded', open);
-  if (open) { popIdx = S.model; focusOpt(); } else if (restore) input.focus();
+  if (C.picker) { p.classList.remove('picking'); if (open) { renderModel(); requestAnimationFrame(() => $('#trk').focus()); } else persistSky(false); }
+  else if (open) { popIdx = S.model; focusOpt(); } else if (restore) input.focus();
 }
 const focusOpt = () => $$('#modelPop .opt')[popIdx]?.focus();
 
@@ -581,7 +603,8 @@ document.addEventListener('keydown', e => {
     radio.click();
     return radio.focus();
   }
-  if (popOpen) {
+  if (popOpen && C.picker) { if (e.key === 'Escape' || e.key === 'Tab') { e.preventDefault(); if ($('#modelPop').classList.contains('picking')) { $('#modelPop').classList.remove('picking'); return $('#trk').focus(); } return pop(false); } }
+  else if (popOpen) {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const n = $$('#modelPop .opt').length; popIdx = (popIdx + (e.key === 'ArrowDown' ? 1 : -1) + n) % n; return focusOpt(); }
     if (e.key === 'Tab') { e.preventDefault(); return pop(false); }
     if (!mod && /^[1-3]$/.test(e.key)) { e.preventDefault(); S.model = +e.key - 1; renderModel(); return pop(false); }
@@ -608,6 +631,129 @@ function setAccent(id) {
   try { localStorage.setItem('helix-accent', id); } catch {}
 }
 if (C.accents) { let a = C.accents[0].id; try { a = localStorage.getItem('helix-accent') || a; } catch {} setAccent(C.accents.some(x => x.id === a) ? a : C.accents[0].id); }
+// ---------- effort picker (modelled on macos/UI/EffortPicker.swift) ----------
+const W = 222, H = 36, X0 = H / 2, SPAN = W - H, XS = i => X0 + SPAN * i / (steps.length - 1);
+let ep = null, sky = null;
+function epBuild() {
+  const p = $('#modelPop');
+  p.innerHTML = `<canvas class="sky" aria-hidden="true"></canvas>
+  <div class="epv epe">
+    <div class="eph">
+      <button type="button" class="epb" data-ep="fast" title="Lowest effort for quick replies" aria-label="Lowest effort">${BOLT}</button>
+      <b class="epl" id="epl" aria-live="polite"></b>
+      <button type="button" class="epb" data-ep="reset" title="Reset to model default" aria-label="Reset to model default">${RESET}</button>
+    </div>
+    <button type="button" class="epm" data-ep="models"><span id="epmn"></span>${CHEV}</button>
+    <div class="epr">
+      <div class="trk" id="trk" role="slider" tabindex="0" aria-label="Effort" aria-valuemin="0" aria-valuemax="${steps.length - 1}">
+        <span class="tf"><span class="tc"></span></span>
+        ${steps.map((_, i) => `<i class="td" style="left:${XS(i) - 2.25}px"></i>`).join('')}
+        <span class="kn"></span>
+      </div>
+      <button type="button" class="inf" data-ep="persist" aria-label="Persistent" title="Persistent: keeps working for up to 24 hours">${INF}</button>
+    </div>
+    <p class="eps" id="eps"></p>
+  </div>
+  <div class="epv epms">
+    <button type="button" class="epback" data-ep="back">${CHEVL}<span>Select model</span></button>
+    <div class="epml">${models.map((m, i) => `<button type="button" class="epo" data-epm="${i}"><span><b>${m.n}</b><small>${m.d}</small></span><span class="ck"></span></button>`).join('')}</div>
+  </div>`;
+  ep = { x: XS(S.effort), stretch: 0, drag: false };
+  const trk = $('#trk');
+  trk.addEventListener('pointerdown', e => {
+    e.preventDefault(); trk.setPointerCapture(e.pointerId); trk.focus();
+    const r = trk.getBoundingClientRect(), base = S.persist ? X0 + SPAN : XS(S.effort);
+    const off = e.clientX - r.left - base, grab = Math.abs(off) < X0 ? off : 0;
+    ep.drag = true; p.classList.add('dragging');
+    let lastV = S.persist ? 'p' : S.effort;
+    const at = ev => {
+      const raw = ev.clientX - r.left - grab, end = X0 + SPAN;
+      if (raw > end) {
+        const pull = raw - end, entered = pull >= (lastV === 'p' ? 10 : 22);
+        ep.x = end + 14 * pull / (pull + 18); ep.stretch = Math.min(1, pull / 22);
+        return entered ? 'p' : steps.length - 1;
+      }
+      ep.stretch = 0; ep.x = Math.max(X0, Math.min(end, raw));
+      return Math.round((ep.x - X0) / SPAN * (steps.length - 1));
+    };
+    const apply = v => { if (v !== lastV) { lastV = v; tick(); } if (v === 'p') S.persist = true; else { S.persist = false; S.effort = v; } epPaint(); };
+    apply(at(e));
+    const move = ev => apply(at(ev));
+    trk.addEventListener('pointermove', move);
+    trk.addEventListener('pointerup', () => { trk.removeEventListener('pointermove', move); ep.drag = false; p.classList.remove('dragging'); ep.stretch = 0; ep.x = S.persist ? X0 + SPAN : XS(S.effort); renderModel(); }, { once: true });
+  });
+  trk.addEventListener('keydown', e => {
+    if (!['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) return;
+    e.preventDefault(); e.stopPropagation();
+    if (e.key === 'Home') { S.persist = false; S.effort = 0; }
+    else if (e.key === 'End') { S.persist = false; S.effort = steps.length - 1; }
+    else if (e.key === 'ArrowRight') { if (S.effort === steps.length - 1 && !S.persist) S.persist = true; else if (!S.persist) S.effort++; }
+    else { if (S.persist) S.persist = false; else S.effort = Math.max(0, S.effort - 1); }
+    tick(); renderModel();
+  });
+  p.addEventListener('click', e => {
+    const b = e.target.closest('[data-ep],[data-epm]'); if (!b) return;
+    e.stopPropagation();
+    const a = b.dataset.ep;
+    if (b.dataset.epm) { S.model = +b.dataset.epm; p.classList.remove('picking'); renderModel(); return $('#trk').focus(); }
+    if (a === 'fast') { S.persist = false; S.effort = 0; tick(); }
+    if (a === 'reset') { S.persist = false; S.effort = 1; }
+    if (a === 'persist') { S.persist = !S.persist; tick(); }
+    if (a === 'models') { p.classList.add('picking'); return $(`[data-epm="${S.model}"]`).focus(); }
+    if (a === 'back') { p.classList.remove('picking'); return $('#trk').focus(); }
+    renderModel();
+  });
+}
+const tick = () => { const p = $('#modelPop'); p.classList.remove('tk'); void p.offsetWidth; p.classList.add('tk'); };
+function epPaint() {
+  const p = $('#modelPop'), x = ep.drag ? ep.x : (S.persist ? X0 + SPAN : XS(S.effort));
+  p.style.setProperty('--kx', `${x - X0}px`);
+  p.style.setProperty('--fw', `${Math.max(H, Math.min(W + 10, x + X0))}px`);
+  p.style.setProperty('--st', ep.stretch);
+  p.classList.toggle('persist', !!S.persist);
+  $$('.td', p).forEach((d, i) => { d.classList.toggle('f', XS(i) < x - 1); d.classList.toggle('hid', Math.abs(XS(i) - x) < 13); });
+  $('#epl').textContent = S.persist ? 'Persistent' : steps[S.effort];
+  $('#eps').textContent = S.persist ? 'Keeps working on the task for up to 24 hours, across restarts' : stepHint[S.effort];
+  const trk = $('#trk'); trk.setAttribute('aria-valuenow', S.persist ? steps.length : S.effort); trk.setAttribute('aria-valuetext', $('#epl').textContent);
+  persistSky(!!S.persist && p.classList.contains('on'));
+}
+function epRender() {
+  if (!ep) epBuild();
+  $('#epmn').textContent = models[S.model].n;
+  $$('[data-epm]').forEach(b => { const on = +b.dataset.epm === S.model; b.classList.toggle('sel', on); $('.ck', b).innerHTML = on ? CHECK : ''; });
+  $('#modelEff').textContent = S.persist ? 'Persistent' : steps[S.effort];
+  $('#modelBtn').classList.toggle('persist', !!S.persist);
+  $('#modelBtn').classList.toggle('fast', !S.persist && S.effort === 0);
+  epPaint();
+}
+// night sky behind Persistent, drawn only while visible
+function persistSky(on) {
+  const cv = $('#modelPop .sky'); if (!cv) return;
+  if (!on) { if (sky) cancelAnimationFrame(sky); sky = null; return; }
+  if (sky) return;
+  const dpr = devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight; cv.width = w * dpr; cv.height = h * dpr;
+  const g = cv.getContext('2d'); g.scale(dpr, dpr);
+  const stars = Array.from({ length: 120 }, (_, i) => ({ x: ((i * 71 + i * i * 31) % 293) / 293 * w, y: ((i * 97 + i * i * 53) % 211) / 211 * h, r: i % 13 === 0 ? 1.15 : i % 4 === 0 ? .8 : .5, s: 1.1 + .24 * (i % 7), o: i * 3, c: i % 9 === 0 ? '196,224,255' : i % 11 === 0 ? '230,200,255' : '255,255,255' }));
+  const sparks = [[.14, .2, 1], [.78, .1, .9], [.58, .52, .85], [.88, .36, 1.05]];
+  const draw = t => {
+    t = reduce ? 0 : t / 1000; g.clearRect(0, 0, w, h);
+    for (const s of stars) { g.fillStyle = `rgba(${s.c},${.42 + .48 * (.5 + .5 * Math.sin(t * s.s + s.o))})`; g.beginPath(); g.arc(s.x, s.y, s.r, 0, 7); g.fill(); }
+    for (const [fx, fy, k] of sparks) {
+      const x = fx * w, y = fy * h, a = 4.2 * k, m = 3.1 * k; g.fillStyle = `rgba(255,255,255,${.56 + Math.sin(t * 1.6 + x) * .34})`;
+      g.beginPath(); g.moveTo(x, y - a); g.quadraticCurveTo(x, y, x + m, y); g.quadraticCurveTo(x, y, x, y + a); g.quadraticCurveTo(x, y, x - m, y); g.quadraticCurveTo(x, y, x, y - a); g.fill();
+    }
+    sky = reduce ? 1 : requestAnimationFrame(draw);
+  };
+  sky = requestAnimationFrame(draw);
+}
+if (C.usagePop) {
+  const ux = $('#ux'), b = $('#uxb');
+  const set = o => { ux.classList.toggle('on', o); b.setAttribute('aria-expanded', o); };
+  b.addEventListener('click', e => { e.stopPropagation(); set(!ux.classList.contains('on')); });
+  document.addEventListener('click', e => { if (!e.target.closest('#ux')) set(false); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && ux.classList.contains('on')) set(false); });
+}
+
 if (C.resize) {
   const app = $('#app'), grip = $('#grip'), MIN = 200, MAX = 420, DEF = 256;
   const setW = w => { w = Math.round(Math.max(MIN, Math.min(MAX, w))); app.style.setProperty('--sidew', w + 'px'); return w; };
