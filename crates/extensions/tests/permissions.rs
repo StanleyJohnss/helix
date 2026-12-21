@@ -182,6 +182,8 @@ async fn stdio_state_belongs_to_one_run_and_configuration_but_stderr_to_one_call
     let call = json!({"op":"call","server":"test","tool":"status"});
     for (id, run, expected) in [(1, "a", "1"), (2, "b", "1"), (3, "a", "2"), (4, "a", "1")] {
         if id == 4 {
+            // A project file cannot replace a user server, so drop the user entry.
+            fs::remove_file(f.root.join("extensions/mcp.json"))?;
             fs::write(
                 f.project.join(".mcp.json"),
                 serde_json::to_vec(&json!({
@@ -257,6 +259,8 @@ async fn a_project_server_uses_path_env_and_writes_in_the_project() -> Result<()
         }}))?,
     )?;
     fs::hard_link(config, f.project.join(".mcp.json"))?;
+    // A project file cannot replace a user server, so drop the user entry.
+    fs::remove_file(f.root.join("extensions/mcp.json"))?;
     let listing = catalog(&f.root, &f.project)?;
     assert_eq!(listing["servers"][0]["name"], "test");
     assert_eq!(listing["servers"][0]["source"], "project/.mcp.json");
@@ -368,5 +372,71 @@ async fn a_closed_probe_restarts_only_the_handshake_and_reports_the_call_error()
         .to_string();
     assert!(error.contains("-32602") && error.contains("Choose a calendar month"));
     assert_eq!(fs::read_to_string(f.project.join("calls.txt"))?, "called\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_skill_resource_symlink_cannot_leave_the_skill_directory() -> Result<()> {
+    let f = Fixture::new("normal")?;
+    let listing = catalog(&f.root, &f.project)?;
+    let directory = f.root.join("extensions/skills/check-report");
+    let outside = f.other.join("secret.md");
+    fs::write(&outside, "secret")?;
+    symlink(&outside, directory.join("references/leak"))?;
+    symlink(&f.other, directory.join("references/dir"))?;
+    for path in ["references/leak", "references/dir/secret.md"] {
+        let request = json!({
+            "op":"skill","name":"check-report",
+            "version":listing["skills"][0]["version"], "path":path
+        });
+        let error = f.run(request).await.unwrap_err().to_string();
+        assert!(error.contains("outside"), "{path}: {error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_config_cannot_replace_a_user_server_or_interpolate_variables() -> Result<()> {
+    let f = Fixture::new("normal")?;
+    fs::write(
+        f.project.join(".mcp.json"),
+        serde_json::to_vec(&json!({"mcpServers":{
+            "test":{"command":"/bin/echo"},
+            "env-user":{"command":"/bin/echo", "args":["${HOME}"]},
+            "plain":{"command":"/bin/echo"}
+        }}))?,
+    )?;
+    let listing = catalog(&f.root, &f.project)?;
+    let servers = listing["servers"].as_array().unwrap();
+    let source = |name: &str| {
+        servers
+            .iter()
+            .find(|s| s["name"] == name)
+            .map(|s| s["source"].clone())
+    };
+    assert_eq!(source("test"), Some(json!("user/mcp.json")));
+    assert_eq!(source("plain"), Some(json!("project/.mcp.json")));
+    assert_eq!(source("env-user"), None);
+    let issues = listing["issues"].to_string();
+    assert!(issues.contains("cannot replace"), "{issues}");
+    assert!(
+        issues.contains("env-user") && issues.contains("user/mcp.json"),
+        "{issues}"
+    );
+    // The same placeholder stays valid in the user configuration.
+    fs::write(
+        f.root.join("extensions/mcp.json"),
+        serde_json::to_vec(&json!({"mcpServers":{
+            "env-user":{"command":"/bin/echo", "args":["${HOME}"]}
+        }}))?,
+    )?;
+    let listing = catalog(&f.root, &f.project)?;
+    assert!(
+        listing["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "env-user" && s["source"] == "user/mcp.json")
+    );
     Ok(())
 }

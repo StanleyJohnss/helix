@@ -522,3 +522,28 @@ with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as directory:
     assert!(fs::read_dir(&f.root)?.next().is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn patch_rejects_symlinks_that_leave_the_project() -> Result<()> {
+    let f = Fixture::new()?;
+    let outside = f.dir.path().canonicalize()?.join("outside-target");
+    fs::write(&outside, "original\n")?;
+    let outside_dir = f.dir.path().canonicalize()?.join("outside-dir");
+    fs::create_dir(&outside_dir)?;
+    fs::write(outside_dir.join("file"), "original\n")?;
+    symlink(&outside, f.root.join("escape"))?;
+    symlink(&outside_dir, f.root.join("dir"))?;
+    for name in ["escape", "dir/file"] {
+        let text = format!("--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-original\n+edited\n");
+        let result = f
+            .call(
+                &name.replace('/', "-"),
+                json!({"op":"code","script":format!("patch({text:?});")}),
+            )
+            .await?;
+        assert_eq!(result["ok"], false, "{name}: {result}");
+    }
+    assert_eq!(fs::read_to_string(&outside)?, "original\n");
+    assert_eq!(fs::read_to_string(outside_dir.join("file"))?, "original\n");
+    Ok(())
+}

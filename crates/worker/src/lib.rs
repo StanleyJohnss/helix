@@ -7,7 +7,9 @@ pub use bridge::{CodeTools, ToolReply};
 mod capture;
 mod process;
 mod scratch;
+mod within;
 pub use scratch::Scratch;
+pub use within::resolve_within;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};

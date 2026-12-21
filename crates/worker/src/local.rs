@@ -132,7 +132,7 @@ pub fn patch(source: &str) -> Result<String> {
     // Resolve a symlink before atomic replacement so the original link
     // remains intact. Other hard links keep their previous contents.
     let requested = patch_path(name)?;
-    let path = requested.canonicalize()?;
+    let path = helix_worker::resolve_within(&std::env::current_dir()?, requested)?;
     helix_worker::check_install_path(&path)?;
     let file = regular(&path)?;
     let before = file.metadata()?;
