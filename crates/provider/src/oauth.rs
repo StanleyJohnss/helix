@@ -153,6 +153,24 @@ impl Attempt {
         Ok(Grant { client, code })
     }
 
+    /// True when the callback carries exactly one `state` equal to ours.
+    /// Anything else is not our redirect and must not end the sign-in.
+    fn state_matches(&self, path: &str) -> bool {
+        let Some(query) = path.strip_prefix("/auth/callback?") else {
+            return false;
+        };
+        let Ok(url) = Url::parse(&format!("{}?{}", self.redirect, query)) else {
+            return false;
+        };
+        let mut states = url.query_pairs().filter(|(name, _)| name == "state");
+        match (states.next(), states.next()) {
+            (Some((_, value)), None) => {
+                bool::from(value.as_bytes().ct_eq(self.state.secret().as_bytes()))
+            }
+            _ => false,
+        }
+    }
+
     async fn path(&self, stream: &mut TcpStream) -> Result<String> {
         let mut bytes = vec![0; 32 * 1024];
         let mut count = 0;
@@ -214,7 +232,9 @@ impl Attempt {
                     text.len()
                 );
                 let _ = stream.write_all(response.as_bytes()).await;
-                if callback {
+                // A missing or wrong state is not our redirect: keep waiting
+                // until the right callback, the timeout or cancellation.
+                if callback && self.state_matches(&path) {
                     return grant;
                 }
             }

@@ -79,7 +79,7 @@ Use `next_offset` to continue an attachment read. Gmail returns the [attachment 
 ]
 ```
 
-A send, reply or forward requires a specific instruction to send. To **prepare** a reply or forward, use `draft_create` with `reply_to_id` or `forward_id`. Each address can include a display name, for example `Example Person <recipient@example.invalid>`. Supply `from` to select a verified alias. Draft and alias checks compare addresses without regard to case. [Replies](https://developers.google.com/workspace/gmail/api/guides/threads) preserve the thread, subject and reference headers.
+Send, reply, forward and `draft_send` run without a separate confirmation step, and drafts are written to Google. Explicit confirmation before sending is planned (see `docs/SECURITY_PLAN.md`, Gmail section). To **prepare** a reply or forward, use `draft_create` with `reply_to_id` or `forward_id`. Each address can include a display name, for example `Example Person <recipient@example.invalid>`. Supply `from` to select a verified alias. Draft and alias checks compare addresses without regard to case. [Replies](https://developers.google.com/workspace/gmail/api/guides/threads) preserve the thread, subject and reference headers.
 
 The [Gmail draft](https://developers.google.com/workspace/gmail/api/guides/drafts) version is its underlying message ID. Review the current version immediately before editing or sending. Editing replaces the body with plain text and keeps existing attachments unless `replace_attachments` is true. Include every existing recipient list or supply an explicit empty list to clear it.
 
