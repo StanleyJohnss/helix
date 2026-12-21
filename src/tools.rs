@@ -39,6 +39,13 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     list.extend([
         tool("agent", "Delegate parallel work to the same model in the same working directory, with the same tools. {task,files?:[path],budget?:integer}. Coordinate edits to shared files."),
         tool("workspace", "Run commands with the owner's normal environment, files and network. {op:bash|code|patch|image|wait_file,command?,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}. In code scripts, use bash(command), patch(diff), tool(name,args) for Helix tools, and print(value) or return. For downloads and long jobs use background:true, then wait for job:ID."),
+    ]);
+    // Protected mode keeps tools that reach the web, mail, other apps or future
+    // runs out of the request until permissions exist for them.
+    if r.protected {
+        return list;
+    }
+    list.extend([
         tool("research", "Search the web. Write a query for the task. {query,focus?:overview|primary|latest|cross_check}."),
         tool("extensions", "User and project skills (.helix/skills) and MCP servers (stdio or HTTP). Start with {op:catalog}. Each server keeps its session in this run."),
         tool("screen", "Work in the Helix browser (including key and async js), the selected Chrome tab or a Mac app (focus or activate by bundle, scroll at x and y). See help for controls."),
@@ -261,12 +268,23 @@ fn spawn_child(
 ) -> Result<Value> {
     let task = required(args, "task")?;
     ensure!(task.len() <= 65536, "Subtask is too large");
+    // The tree is one lead and its direct children. A child cannot delegate.
+    ensure!(
+        parent.parent.is_none(),
+        "Subagents cannot start other agents"
+    );
+    let remaining = parent.budget - parent.turns;
+    ensure!(
+        remaining > 0,
+        "No request budget left to share with an agent"
+    );
     let budget = match args.get("budget").filter(|v| !v.is_null()) {
         Some(value) => value
             .as_i64()
             .filter(|n| *n > 0)
-            .context("Use a positive budget")?,
-        None => parent.budget,
+            .context("Use a positive budget")?
+            .min(remaining),
+        None => (remaining / 2).max(1),
     };
     let files = args["files"]
         .as_array()

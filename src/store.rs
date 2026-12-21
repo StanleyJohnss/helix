@@ -27,7 +27,7 @@ impl Startup {
 pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(version <= 6, "This database needs a newer Helix version");
+    ensure!(version <= 7, "This database needs a newer Helix version");
     let mut tx = db.transaction()?;
     if version == 0 {
         tx.execute_batch(include_str!("schema.sql"))?;
@@ -46,6 +46,9 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     }
     if version < 6 {
         tx.execute_batch(include_str!("migration_006.sql"))?;
+    }
+    if version < 7 {
+        tx.execute_batch(include_str!("migration_007.sql"))?;
     }
     helix_memory::init(&tx)?;
     if (1..6).contains(&version) {
@@ -220,6 +223,17 @@ pub fn owner_instructions(db: &Connection) -> Result<String> {
     .unwrap_or_default())
 }
 
+pub fn protected_mode(db: &Connection) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT protected FROM service_settings WHERE singleton=1",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(true))
+}
+
 pub fn event(db: &Connection, run: &str, kind: &str, text: &str, data: Value) -> Result<()> {
     event_once(db, run, kind, text, data, None)
 }
@@ -282,9 +296,15 @@ pub struct Run {
     pub turns: i64,
     pub budget: i64,
     pub scheduled: bool,
+    #[serde(default = "protected_default")]
+    pub protected: bool,
     // Supplied only by the service for an executing background script.
     #[serde(skip)]
     pub job: Option<String>,
+}
+
+fn protected_default() -> bool {
+    true
 }
 
 impl Run {
@@ -294,7 +314,8 @@ impl Run {
             "SELECT json_object('id',r.id,'thread',r.thread,'project',coalesce(t.project,'chat:'||t.id),'root_run',r.root_run,
         'parent',r.parent,'cwd',r.cwd,'account',r.account,'model',r.model,'context_window',r.context_window,
         'gmail',r.gmail,'mode',r.mode,'effort',r.effort,'status',r.status,
-        'revision',r.revision,'deadline',r.deadline,'instructions',r.instructions,'turns',r.turns,'budget',r.budget,'scheduled',json(if(r.scheduled,'true','false')))
+        'revision',r.revision,'deadline',r.deadline,'instructions',r.instructions,'turns',r.turns,'budget',r.budget,'scheduled',json(if(r.scheduled,'true','false')),
+        'protected',json(if(coalesce((SELECT protected FROM service_settings WHERE singleton=1),1),'true','false')))
          FROM runs r JOIN threads t ON r.thread=t.id WHERE r.id=?",
             [id],
         )?)?)

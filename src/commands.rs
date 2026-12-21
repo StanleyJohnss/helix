@@ -36,6 +36,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         "wake.refresh" => return calendar::refresh(app).await,
         "stop" => return Ok(json!({})),
         "instructions.get" => return Ok(json!({"text":owner_instructions(&app.db.lock())?})),
+        "protected.get" => return Ok(json!({"enabled":protected_mode(&app.db.lock())?})),
         "history.before" => return history::before(&app.db.lock(), a),
         "memory.history" => return sources::memory_history(app, a),
         "activity.transcript" => return activity::transcript(&app.db.lock(), a),
@@ -66,6 +67,9 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
             if cmd == "instructions.set" {
                 return Ok(json!({"text":owner_instructions(db)?}));
             }
+            if cmd == "protected.set" {
+                return Ok(json!({"enabled":protected_mode(db)?}));
+            }
             let receipt: Value = serde_json::from_str(&v)?;
             if cmd.starts_with("schedule.") && !matches!(cmd, "schedule.run_now" | "schedule.delete") {
                 return helix_calendar::command(db, "get", receipt, now());
@@ -83,6 +87,11 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
                         ON CONFLICT(singleton) DO UPDATE SET text=excluded.text", [text])?;
                 }
                 json!({"text":text})
+            }
+            "protected.set" => {
+                let enabled = a["enabled"].as_bool().context("Expected enabled as a boolean.")?;
+                db.execute("UPDATE service_settings SET protected=? WHERE singleton=1", [enabled])?;
+                json!({"enabled":enabled})
             }
             "project.create" => new_project(app, db, a)?,
             "thread.create" => chats::create(db, &a["project"], a["title"].as_str().unwrap_or("New Chat"))?,

@@ -106,6 +106,9 @@ impl Service {
     async fn open(root: PathBuf, fixture: bool) -> Result<App> {
         let mut db = Connection::open(root.join("history.sqlite3"))?;
         let startup = store::init(&mut db, &root)?;
+        // Existing tests exercise every tool. Protected mode has its own tests.
+        #[cfg(test)]
+        db.execute("UPDATE service_settings SET protected=0", [])?;
         let updates = updates::Updates::new(&root, &db, startup)?;
         let shutdown = CancellationToken::new();
         let (provider, gmail, power, profiles) = if !fixture {

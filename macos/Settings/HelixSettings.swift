@@ -3,12 +3,13 @@ import Combine
 import SwiftUI
 
 private enum SettingsPane: String, CaseIterable {
-    case appearance, instructions, background, browser, chatgpt, gmail
+    case appearance, instructions, safety, background, browser, chatgpt, gmail
 
     var title: String {
         switch self {
         case .appearance: "Appearance"
         case .instructions: "Instructions"
+        case .safety: "Protected Mode"
         case .chatgpt: "ChatGPT"
         case .gmail: "Gmail"
         case .browser: "Browser & Mac"
@@ -20,6 +21,7 @@ private enum SettingsPane: String, CaseIterable {
         switch self {
         case .appearance: "circle.lefthalf.filled"
         case .instructions: "text.alignleft"
+        case .safety: "lock.shield"
         case .chatgpt: "bubble.left.and.bubble.right"
         case .gmail: "envelope"
         case .browser: "macwindow"
@@ -56,6 +58,7 @@ struct HelixSettings: View {
     @StateObject private var service: SettingsService
     @StateObject private var appearance: HelixAppearance
     @StateObject private var instructions: InstructionsSession
+    @StateObject private var protection: ProtectedModeSession
     @StateObject private var plan: SettingsSession<PlanStatus>
     @StateObject private var mail: SettingsSession<MailStatus>
     @State private var setupVisible = false
@@ -72,6 +75,7 @@ struct HelixSettings: View {
          onStart: (() -> Void)? = nil, onChange: @escaping () -> Void, onStop: @escaping () -> Void) {
         _appearance = StateObject(wrappedValue: appearance ?? HelixAppearance())
         _instructions = StateObject(wrappedValue: InstructionsSession(transport))
+        _protection = StateObject(wrappedValue: ProtectedModeSession(transport))
         _service = StateObject(wrappedValue: SettingsService(serviceStopped, onStart: onStart))
         self.transport = transport
         self.onStop = onStop
@@ -98,6 +102,10 @@ struct HelixSettings: View {
                         service.startRow("Start it to view and edit your instructions.")
                     case .instructions:
                         InstructionsPanel(session: instructions)
+                    case .safety where service.stopped:
+                        service.startRow("Start it to view and change protected mode.")
+                    case .safety:
+                        ProtectedModePanel(session: protection)
                     case .chatgpt where service.stopped, .gmail where service.stopped:
                         service.startRow("Start it to manage your \(selection.title) account.")
                     case .chatgpt:
@@ -187,6 +195,7 @@ struct HelixSettings: View {
     private func refresh(_ pane: SettingsPane) {
         guard !service.stopped else { return }
         if pane == .instructions { instructions.load() }
+        if pane == .safety { protection.load() }
         if pane == .chatgpt { plan.perform("status") }
         if pane == .gmail { mail.perform("status") }
     }
