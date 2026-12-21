@@ -78,6 +78,8 @@ enum HelixDialog: Identifiable {
             threads = snapshot.rows("threads")
             questions = snapshot.rows("questions").filter { $0.string("status") == "open" }
             questionsByThread = Dictionary(grouping: questions) { $0.string("thread") }
+            approvals = HelixApprovals.pending(snapshot)
+            approvalsByThread = Dictionary(grouping: approvals) { $0.string("thread") }
             currentRuns = snapshot.rows("runs")
         }
     }
@@ -85,6 +87,8 @@ enum HelixDialog: Identifiable {
     private(set) var threads: [HelixObject] = []
     private(set) var questions: [HelixObject] = []
     private var questionsByThread: [String: [HelixObject]] = [:]
+    private(set) var approvals: [HelixObject] = []
+    private var approvalsByThread: [String: [HelixObject]] = [:]
     private var currentRuns: [HelixObject] = []
     @Published private(set) var page: HelixPage = .home
     @Published private(set) var lastThread: String?
@@ -137,6 +141,7 @@ enum HelixDialog: Identifiable {
     private let viewedFile = Transport.root.appendingPathComponent("viewed-results.json")
     @Published private var viewedResults: [String: String] = [:]
     var notify: (_ question: HelixObject) -> Void = { _ in }
+    var notifyApproval: (_ approval: HelixObject) -> Void = { _ in }
     var answerDrafts: [String: [String: HelixReply]] = [:]
     private var drafts: [String: HelixDraft] = [:]
     @Published private var pendingChats: [String: HelixObject] = [:]
@@ -148,6 +153,7 @@ enum HelixDialog: Identifiable {
     private var pollInFlight = false
     private var needsReload = false
     private var knownQuestions: Set<String> = []
+    private var knownApprovals: Set<String> = []
     private var cursor: Int64?
     private var selectionFile: URL { Transport.root.appendingPathComponent("selected-thread") }
 
@@ -159,6 +165,8 @@ enum HelixDialog: Identifiable {
     }
     var fixture: Bool { snapshot.flag("fixture") }
     var pendingQuestions: [HelixObject] { threadID.flatMap { questionsByThread[$0] } ?? [] }
+    var pendingApprovals: [HelixObject] { threadID.flatMap { approvalsByThread[$0] } ?? [] }
+    func hasApproval(in id: String) -> Bool { approvalsByThread[id]?.isEmpty == false }
     var selectedQuestion: HelixObject? { threadID.flatMap(preferredQuestion) }
     func preferredQuestion(in id: String) -> HelixObject? {
         guard let pending = questionsByThread[id] else { return nil }
@@ -476,6 +484,11 @@ enum HelixDialog: Identifiable {
             for question in questions where !knownQuestions.contains(question.recordID) { notify(question) }
         }
         knownQuestions = pending
+        let approving = Set(approvals.map(\.recordID))
+        if fetched {
+            for approval in approvals where !knownApprovals.contains(approval.recordID) { notifyApproval(approval) }
+        }
+        knownApprovals = approving
         if !fetched {
             fetched = true
             restoreAfterUpdate()
@@ -750,6 +763,20 @@ enum HelixDialog: Identifiable {
         if draft.files == files { draft.files.removeAll() }
         draft.focus += 1
         draft.pinned = true
+        reload()
+    }
+
+    /// Throws the service's message (expired, already decided) so the card can show it inline.
+    func decide(_ approval: HelixObject, _ decision: String) async throws {
+        let id = approval.recordID
+        guard working.insert(id).inserted else { return }
+        defer { working.remove(id) }
+        do {
+            _ = try await transport.send("approval.decide", ["id": id, "decision": decision])
+        } catch {
+            reload()
+            throw error
+        }
         reload()
     }
 

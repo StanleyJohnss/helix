@@ -210,7 +210,8 @@ struct HelixSidebarContent {
         presentation = Presentation(
             id: id, title: thread.string("title", "New Chat"), status: thread.string("status"),
             projectName: projectName, nested: nested, pinned: thread.flag("pinned"),
-            selected: id == session.threadID, question: session.preferredQuestion(in: id) != nil,
+            selected: id == session.threadID,
+            question: session.preferredQuestion(in: id) != nil || session.hasApproval(in: id),
             unread: session.hasUnreadResult(thread), connected: session.connected,
             pinning: session.working.contains("pin-" + id)
         )
@@ -235,7 +236,7 @@ struct HelixSidebarContent {
         let selected = presentation.selected
         let question = presentation.question
         let unread = presentation.unread
-        let state = question ? "Question pending" : thread.isActive ? "Active" : unread ? "New result" : nil
+        let state = session.hasApproval(in: thread.recordID) ? "Approval pending" : question ? "Question pending" : thread.isActive ? "Active" : unread ? "New result" : nil
         let context = [presentation.projectName, state].compactMap { $0 }.joined(separator: " · ")
         Button {
             if let open = session.preferredQuestion(in: thread.recordID) { session.showQuestion(open) }

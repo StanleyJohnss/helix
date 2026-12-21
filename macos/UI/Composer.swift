@@ -119,6 +119,9 @@ struct HelixComposer: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 10)
             }
+            ForEach(session.pendingApprovals, id: \.recordID) { approval in
+                HelixApproval(session: session, approval: approval)
+            }
             if let question {
                 let child = session.runs.first { $0.recordID == question.string("run") }?.string("parent") ?? ""
                 HelixQuestion(session: session, question: question, child: !child.isEmpty,

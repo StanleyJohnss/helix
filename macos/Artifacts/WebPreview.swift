@@ -162,6 +162,9 @@ final class ArtifactBrowser: NSObject, ObservableObject, WKNavigationDelegate, W
     """#
 }
 
+/// Security: this is the only script message handler for web content. It never
+/// reaches the service transport, and `receive` accepts only the fixed kinds
+/// size, state and error. Web content can never send approval commands.
 @MainActor
 private final class PreviewMessages: NSObject, WKScriptMessageHandler {
     weak var browser: ArtifactBrowser?
