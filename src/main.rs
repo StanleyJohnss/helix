@@ -18,6 +18,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 mod activity;
+mod approvals;
 #[path = "../macos/Artifacts/validate.rs"]
 mod artifact;
 mod availability;
@@ -32,6 +33,7 @@ mod followups;
 mod history;
 mod inference;
 mod ipc;
+mod policy;
 #[path = "../macos/System/power.rs"]
 mod power;
 mod research;

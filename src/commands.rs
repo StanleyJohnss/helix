@@ -17,6 +17,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
     }
     availability::refresh_if_due(app);
     if cmd == "snapshot" {
+        approvals::sweep(app)?;
         if app.updates.draining() {
             app.updates.command(app, "poll").await?;
         }
@@ -46,6 +47,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
             return Ok(json!({}));
         }
         "command.full" | "source" => return sources::viewer(app, a, cmd == "command.full").await,
+        "approval.decide" => return approvals::decide(app, a).await,
         "project.changes" | "project.apply" | "project.discard" | "project.trust" => {
             return copies::command(app, cmd, a).await;
         }
@@ -867,6 +869,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
         [thread],
     )?;
     let schedules = helix_calendar::command(&db, "list", json!({}), now())?;
+    let approvals = approvals::pending(&db)?;
     let bytes: i64 = db.query_row(
         "SELECT coalesce(sum(bytes),0) FROM memory_blocks",
         [],
@@ -884,7 +887,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
         "projects":projects,"threads":threads,"thread":thread,"runs":runs,"events":page.events,
         "context_state":context,
         "subagents":subagents,"background_commands":background_commands,"followups":followups,"pending_pastes":pending_pastes,
-        "questions":questions,"artifacts":page.artifacts,"schedules":schedules,"wake":app.wake.lock().clone(),
+        "questions":questions,"approvals":approvals,"artifacts":page.artifacts,"schedules":schedules,"wake":app.wake.lock().clone(),
         "provider":profiles["provider"],"gmail":profiles["gmail"],"bytes":bytes,"fixture":app.fixture}),
     )
 }

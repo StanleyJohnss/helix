@@ -1,5 +1,6 @@
 use crate::*;
 use helix_gmail::WriteOutcome;
+use policy::{Authorized, Decision};
 use std::fs;
 use std::time::Instant;
 
@@ -139,9 +140,22 @@ pub async fn execute(
         definitions(r).iter().any(|t| t["name"] == name),
         "Tool unavailable in this task"
     );
+    let prepared = policy::prepare(r, name, a)?;
+    let auth = match app.transaction(|db| policy::authorize(db, r, id, prepared))? {
+        Decision::Allow(auth) => auth,
+        Decision::Ask(prepared) => return approvals::request(app, r, id, prepared),
+        Decision::Deny(reason) => bail!(reason),
+    };
+    let a = auth.args().clone();
     match name {
         "help" => Ok(match required(&a, "name")? {
-            "workspace" => helix_worker::help(),
+            "workspace" => {
+                let mut help = helix_worker::help();
+                if r.protected {
+                    help["approval"] = json!("fetch and {op:bash,command,sandbox:false} need the owner's approval in Helix. The call returns a job at once; continue, then wait for job:ID. sandbox:false runs that one command with the owner's full files and network.");
+                }
+                help
+            }
             "jobs" => json!({
                 "list":"Pass {} to see recent jobs, their status and results, subagents, open questions and this task's remaining budget.",
                 "input":"Send {job,stdin} to an interactive job. Include a newline when needed. Use {job,eof:true} to close stdin.",
@@ -230,9 +244,9 @@ pub async fn execute(
         "workspace" => {
             if a["background"] == true || a["op"] == "wait_file" || a["interactive"] == true {
                 ensure!(a["op"] != "image", "View images in the foreground");
-                start_job(app, r, id, a)
+                start_job(app, r, id, auth)
             } else {
-                work(app, r, id, a, cancel, false).await
+                work(app, r, id, auth, cancel, false).await
             }
         }
         "extensions" => {
@@ -249,7 +263,7 @@ pub async fn execute(
             } else {
                 &app.processes
             };
-            let result = sessions.execute(a, cancel.clone(), &path, slots).await;
+            let result = sessions.execute(auth.into_args(), cancel.clone(), &path, slots).await;
             if !path.exists() {
                 return result;
             }
@@ -272,9 +286,9 @@ pub async fn execute(
             let _ = fs::remove_file(path);
             Ok(data)
         }
-        "schedule" => schedule(app, r, id, a),
-        "gmail" => mail(app, r, id, a, cancel).await,
-        "screen" => screen(app, r, id, a, cancel).await,
+        "schedule" => schedule(app, r, id, auth),
+        "gmail" => mail(app, r, id, auth, cancel).await,
+        "screen" => screen(app, r, id, auth, cancel).await,
         _ => bail!("Unknown tool"),
     }
 }
@@ -345,30 +359,50 @@ pub async fn control_job(app: &App, run: &str, job: &str, args: &Value) -> Resul
     app.worker.control(job, args.clone()).await
 }
 
-fn start_job(app: &App, r: &Run, id: &str, args: Value) -> Result<Value> {
+fn start_job(app: &App, r: &Run, id: &str, auth: Authorized) -> Result<Value> {
     app.transaction(|db| {
         r.check(db)?;
         db.execute(
             "INSERT INTO jobs(id,run,revision,args,status,started) VALUES(?,?,?,?,'queued',?)",
-            params![id, r.id, r.revision, args.to_string(), now()],
+            params![id, r.id, r.revision, auth.args().to_string(), now()],
         )?;
         event(
             db,
             &r.id,
             "job",
             "Background job queued",
-            json!({"job":id,"tool":args["op"],"status":"running"}),
+            json!({"job":id,"tool":auth.args()["op"],"status":"running"}),
         )?;
         Ok(())
     })?;
-    let receipt = json!({"job":id,"status":"queued"});
+    spawn_job(app, r, id, auth);
+    Ok(json!({"job":id,"status":"queued"}))
+}
+
+/// Run an owner-approved request as its already recorded job.
+pub fn start_approved(app: &App, id: &str) -> Result<()> {
+    let (run, auth) = app.transaction(|db| policy::approved(db, id))?;
+    app.transaction(|db| {
+        event(
+            db,
+            &run.id,
+            "job",
+            "Approved job started",
+            json!({"job":id,"tool":auth.args()["op"],"status":"running"}),
+        )
+    })?;
+    spawn_job(app, &run, id, auth);
+    Ok(())
+}
+
+fn spawn_job(app: &App, r: &Run, id: &str, auth: Authorized) {
     let token = app.shutdown.child_token();
     let key = format!("{}:{id}", r.id);
     app.jobs.lock().insert(key.clone(), token.clone());
     let (app, run, job) = (app.clone(), r.clone(), id.to_owned());
     tokio::spawn(async move {
         let start = Instant::now();
-        let mut data = work(&app, &run, &job, args, &token, true)
+        let mut data = work(&app, &run, &job, auth, &token, true)
             .await
             .unwrap_or_else(|e| json!({"error":e.to_string()}));
         data["job"] = json!(job);
@@ -432,17 +466,18 @@ fn start_job(app: &App, r: &Run, id: &str, args: Value) -> Result<Value> {
         app.jobs.lock().remove(&key);
         app.dispatch.notify_one();
     });
-    Ok(receipt)
 }
 
 async fn work(
     app: &App,
     r: &Run,
     id: &str,
-    args: Value,
+    auth: Authorized,
     cancel: &CancellationToken,
     background: bool,
 ) -> Result<Value> {
+    let approved_unconfined = auth.approved_unconfined();
+    let args = auth.into_args();
     let mut job = code::Job::start(app, r, id, background, args["op"] == "code", cancel).await?;
     let notes = app.transaction(|db| {
         if background {
@@ -486,8 +521,11 @@ async fn work(
         .lock()
         .insert(id.to_owned(), call_cancel.clone());
     let _unregister = Unregister(app, id);
-    let protected = r.protected || protected_mode(&app.db.lock())?;
-    if protected {
+    // An owner-approved command keeps running when protected mode changes:
+    // the owner chose to run exactly that command outside the sandbox.
+    let protected =
+        !approved_unconfined && (r.protected || protected_mode(&app.db.lock())?);
+    if protected || approved_unconfined {
         app.unconfined.lock().remove(id);
     }
     let cancel = &call_cancel;
@@ -649,7 +687,14 @@ fn blocked_mail(db: &Connection, r: &Run, account: &str, args: &Value) -> Result
     Ok(None)
 }
 
-async fn mail(app: &App, r: &Run, id: &str, a: Value, cancel: &CancellationToken) -> Result<Value> {
+async fn mail(
+    app: &App,
+    r: &Run,
+    id: &str,
+    auth: Authorized,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let a = auth.into_args();
     let account = app.transaction(|db| {
         r.check_effect(db)?;
         let profiles = app.profiles.lock();
@@ -723,9 +768,10 @@ async fn screen(
     app: &App,
     r: &Run,
     id: &str,
-    a: Value,
+    auth: Authorized,
     cancel: &CancellationToken,
 ) -> Result<Value> {
+    let a = auth.into_args();
     let surface = required(&a, "surface")?;
     ensure!(
         matches!(surface, "browser" | "mac" | "personal"),
@@ -796,7 +842,8 @@ async fn screen(
 }
 
 // The calendar change, operation ID and receipt commit together.
-fn schedule(app: &App, r: &Run, id: &str, args: Value) -> Result<Value> {
+fn schedule(app: &App, r: &Run, id: &str, auth: Authorized) -> Result<Value> {
+    let args = auth.into_args();
     let result = app.transaction(|db| {
         r.check_effect(db)?;
         let request = json!({

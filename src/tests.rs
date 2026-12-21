@@ -1667,3 +1667,131 @@ async fn project_folders_run_in_a_working_copy_until_changes_are_applied() -> Re
     assert_eq!(trusted.cwd, original);
     Ok(())
 }
+
+#[tokio::test]
+async fn approvals_gate_actions_outside_the_sandbox_once_and_bind_to_the_task() -> Result<()> {
+    let (_tmp, app, open) = setup().await?;
+    commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
+    let r = Run {
+        protected: true,
+        ..open.clone()
+    };
+    let call = |args: Value| {
+        let (app, r) = (app.clone(), r.clone());
+        async move { tools::execute(&app, &r, &uuid(), "workspace", args, &CancellationToken::new()).await }
+    };
+    let decide = |id: &str, decision: &str| {
+        let app = app.clone();
+        let args = json!({"id":id,"decision":decision});
+        async move { commands::handle(&app, "approval.decide", &args, &uuid()).await }
+    };
+    let finished = |id: String| {
+        let app = app.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let row: Option<(String, Option<String>)> = app
+                        .db
+                        .lock()
+                        .query_row("SELECT status,result FROM jobs WHERE id=?", [&id], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .ok();
+                    if let Some((status, result)) = row
+                        && !matches!(status.as_str(), "approval" | "queued" | "running")
+                    {
+                        return (status, result.unwrap_or_default());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let pending = || approvals::pending(&app.db.lock()).unwrap();
+
+    // Asking returns a receipt at once; nothing runs until the owner decides.
+    let receipt = call(json!({"op":"bash","command":"echo \"home=$HOME\"","sandbox":false})).await?;
+    assert_eq!(receipt["status"], "awaiting_approval", "{receipt}");
+    let first = s(&receipt["job"]).to_owned();
+    let cards = pending();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["class"], "unconfined");
+    assert_eq!(cards[0]["scopes"], json!(["once"]));
+    assert!(s(&cards[0]["detail"]).contains("echo \"home=$HOME\""));
+    // Running outside the sandbox is never granted for the whole task.
+    assert!(decide(&first, "task").await.is_err());
+    decide(&first, "deny").await?;
+    let (status, result) = finished(first.clone()).await;
+    assert_eq!(status, "failed");
+    assert!(result.contains("denied"), "{result}");
+    assert!(decide(&first, "once").await.is_err(), "a decision is final");
+
+    // An approved command runs once, outside the sandbox, as its job.
+    let receipt = call(json!({"op":"bash","command":"echo \"home=$HOME\"","sandbox":false})).await?;
+    let second = s(&receipt["job"]).to_owned();
+    decide(&second, "once").await?;
+    let (status, result) = finished(second.clone()).await;
+    assert_eq!(status, "completed", "{result}");
+    assert!(result.contains("home=") && !result.contains("helix-"), "{result}");
+    assert!(decide(&second, "once").await.is_err());
+    let state: String = app.db.lock().query_row(
+        "SELECT status FROM approvals WHERE id=?",
+        [&second],
+        |r| r.get(0),
+    )?;
+    assert_eq!(state, "consumed");
+
+    // Interactive sessions cannot leave the sandbox.
+    assert!(
+        call(json!({"op":"bash","command":"cat","interactive":true,"sandbox":false}))
+            .await
+            .is_err()
+    );
+
+    // A task grant for fetch covers later fetches in the same task.
+    let receipt = call(json!({"op":"fetch","tool":"cargo"})).await?;
+    assert_eq!(receipt["status"], "awaiting_approval");
+    let fetch = s(&receipt["job"]).to_owned();
+    assert_eq!(pending()[0]["scopes"], json!(["once", "task"]));
+    decide(&fetch, "task").await?;
+    finished(fetch).await;
+    let again = call(json!({"op":"fetch","tool":"cargo"})).await?;
+    assert_ne!(again["status"], "awaiting_approval", "{again}");
+
+    // A steer revokes open requests and cancels their jobs.
+    let receipt = call(json!({"op":"bash","command":"true","sandbox":false})).await?;
+    let stale = s(&receipt["job"]).to_owned();
+    app.transaction(|db| store::invalidate(db, &r.id))?;
+    assert!(pending().is_empty());
+    assert!(decide(&stale, "once").await.is_err());
+    let (status, _) = finished(stale).await;
+    assert_eq!(status, "cancelled");
+
+    // Expired requests wake the waiting task with a failure.
+    let r = app.transaction(|db| Run::get(db, &r.id))?;
+    let receipt = tools::execute(
+        &app,
+        &Run { protected: true, ..r },
+        &uuid(),
+        "workspace",
+        json!({"op":"bash","command":"true","sandbox":false}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    let expired = s(&receipt["job"]).to_owned();
+    app.db.lock().execute("UPDATE approvals SET expires=0 WHERE id=?", [&expired])?;
+    approvals::sweep(&app)?;
+    let (status, result) = finished(expired).await;
+    assert_eq!(status, "failed");
+    assert!(result.contains("expired"), "{result}");
+
+    let decisions: i64 = app.db.lock().query_row(
+        "SELECT count(*) FROM audit WHERE run=?",
+        [&open.id],
+        |r| r.get(0),
+    )?;
+    assert!(decisions >= 8, "{decisions}");
+    Ok(())
+}

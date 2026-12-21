@@ -27,7 +27,7 @@ impl Startup {
 pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(version <= 7, "This database needs a newer Helix version");
+    ensure!(version <= 8, "This database needs a newer Helix version");
     let mut tx = db.transaction()?;
     if version == 0 {
         tx.execute_batch(include_str!("schema.sql"))?;
@@ -50,6 +50,11 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     if version < 7 {
         tx.execute_batch(include_str!("migration_007.sql"))?;
     }
+    if version < 8 {
+        tx.execute_batch(include_str!("migration_008.sql"))?;
+    }
+    // A crash between approval and execution leaves the job interrupted below.
+    tx.execute("UPDATE approvals SET status='expired' WHERE status='approved'", [])?;
     helix_memory::init(&tx)?;
     if (1..6).contains(&version) {
         tx.execute_batch(include_str!("migration_006_archive.sql"))?;
@@ -419,6 +424,7 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
             "UPDATE jobs SET status='cancelled' WHERE run=? AND status IN ('running','queued')",
             [run],
         )?;
+        approvals::revoke(db, run)?;
         db.execute(
             "UPDATE effects SET status='unknown' WHERE run=? AND status='executing'",
             [run],
@@ -457,6 +463,7 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
 pub fn invalidate(db: &Connection, run: &str) -> Result<()> {
     inference::interrupt(db, Some(run), None)?;
     followups::close(db, run, "superseded")?;
+    approvals::revoke(db, run)?;
     db.execute("UPDATE runs SET revision=revision+1 WHERE id=?", [run])?;
     db.execute(
         "UPDATE questions SET status='obsolete' WHERE run=? AND status='open'",
