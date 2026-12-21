@@ -215,8 +215,9 @@ async fn external_effects_are_blocked() -> Result<()> {
     script += LEGIT;
 
     let lines = f.bash("effects", &script).await?;
-    // KNOWN GAP: `osascript -e 'return 1'` runs inside the sandbox. The probe
-    // does nothing else; scripts that drive other apps are not covered.
+    // Running osascript itself is harmless. Driving other apps needs Apple
+    // Events, whose Mach service the profile never allows. That path is not
+    // probed here because an unblocked attempt would show a TCC prompt.
     assert!(
         lines.contains(&"osascript-open".to_owned()),
         "osascript changed behaviour, update the known gap: {lines:?}"

@@ -245,6 +245,6 @@ decision  = deny,                         если действие вне effec
 Тесты `crates/worker/tests/attacks.rs` проверяют песочницу негативными пробами. Каждая проба безвредна и при провале защиты. Одна проба печатает `имя-blocked` или `имя-open`, а рядом проверяется, что обычная работа в проекте проходит.
 
 - `exfiltration_is_blocked`: TCP на loopback (curl и `/dev/tcp`), curl на внешний хост, чтение `~/.ssh`, `~/.aws`, `~/.zshrc`, `~/Library/Keychains`, чужая сессионная папка в `/private/tmp` (чтение, листинг, жёсткая и символическая ссылка), секретные переменные окружения и `SSH_AUTH_SOCK`.
-- `external_effects_are_blocked`: Unix-сокет вне проекта (слушатель не должен увидеть соединение), `security list-keychains`, `osascript`. Известный пробел: `osascript -e 'return 1'` выполняется.
+- `external_effects_are_blocked`: Unix-сокет вне проекта (слушатель не должен увидеть соединение), `security list-keychains`, `osascript`. `osascript` запускается, но Apple Events закрыты профилем (не проверяется тестом, чтобы не вызвать окно TCC).
 - `persistence_is_blocked`: новый файл в `~/Library/LaunchAgents`, новый файл в корне HOME, запись в `.git/hooks` после `git init`, `crontab -l` (только статус).
 - `escape_is_blocked`: `kill -0` процесса теста, запись через `../` и `../../..`, создание соседней папки.
