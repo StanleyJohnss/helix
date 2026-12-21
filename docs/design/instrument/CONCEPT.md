@@ -15,7 +15,7 @@ visible instead of hiding it behind a chat.
 | Every conclusion is tied to the file version or moment it was observed. | **Evidence** tab and inline observation stamps in replies. A claim goes **Stale** when the file changed after the observation. |
 | Ask does not stop independent work; only the dependent step waits. | Question rows on the rail name the step that waits. |
 | Subagents have their own run, notes and budget. | Branch nodes on the rail and the Run tab list. |
-| Missed schedules coalesce into one run; the wake helper can wake the Mac. | Sleep gap on the rail, "Wake this Mac" in the run state. |
+| Missed schedules coalesce into one run; a schedule can request a Mac wake (not guaranteed). A chat timer never wakes the Mac. | Sleep gap on the rail. The chat timer and the schedule wake are listed apart in Run and in the service popover. |
 
 ## Signature
 

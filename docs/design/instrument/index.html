@@ -20,7 +20,7 @@
       <button class="row" data-act="schedules" id="rowSched"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.25l2 1.25"/></svg><span>Schedules</span><kbd>⌘2</kbd></button>
     </nav>
     <div class="tree" id="tree"></div>
-    <button class="svc" id="svcBtn" aria-haspopup="dialog" aria-expanded="false"><span class="sd" aria-hidden="true"></span><span class="svt">Helix service</span><small>1 waiting · Mac wakes 01:59</small></button>
+    <button class="svc" id="svcBtn" aria-haspopup="dialog" aria-expanded="false"><span class="sd" aria-hidden="true"></span><span class="svt">Helix service</span><small>1 waiting · wake at 01:59</small></button>
     <div class="acct">
       <span class="av">VK</span><span class="who"><b>Vlad</b><small>ChatGPT Pro</small></span>
       <button class="tbtn" data-act="theme" aria-label="Switch appearance" data-tip="Switch appearance"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.25"/><path d="M8 2.75v10.5a5.25 5.25 0 0 0 0-10.5Z" class="fillc"/></svg></button>
@@ -66,8 +66,8 @@
   </main>
 
   <aside class="ins" id="ins" aria-label="Run inspector">
-    <div class="tb ins-tb"><div class="seg" role="tablist" aria-label="Inspector"><button role="tab" data-tab="run">Run</button><button role="tab" data-tab="mem">Memory</button><button role="tab" data-tab="ev">Evidence</button></div></div>
-    <div class="ins-body" id="insBody"></div>
+    <div class="tb ins-tb"><div class="seg" role="tablist" aria-label="Inspector"><button role="tab" id="tab-run" aria-controls="insBody" data-tab="run">Run</button><button role="tab" id="tab-mem" aria-controls="insBody" data-tab="mem">Memory</button><button role="tab" id="tab-ev" aria-controls="insBody" data-tab="ev">Evidence</button></div></div>
+    <div class="ins-body" id="insBody" role="tabpanel" tabindex="0"></div>
   </aside>
 </div>
 
@@ -121,15 +121,11 @@
   <div class="pin">
     <div class="ush"><b>Helix service</b><span class="sub">Running since 09:12</span></div>
     <p class="svn">Runs and schedules keep going when this window is closed.</p>
-    <div class="svl">
-      <div class="svr"><span class="svi">∞</span><span><b>Real sleep test</b><small>Waiting until 02:00</small></span></div>
-      <div class="svr"><span class="svi svi-c"></span><span><b>Morning inbox triage</b><small>Tomorrow 08:30</small></span></div>
-      <div class="svr"><span class="svi svi-p"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v4M4.6 4.4a5 5 0 1 0 6.8 0"/></svg></span><span><b>Mac wake</b><small>Tonight 01:59 · wake helper</small></span></div>
-    </div>
+    <div class="svl" id="svcList"></div>
     <div class="sep"></div>
     <button type="button" class="mrow" data-act="noop"><span>Close Window</span><kbd>⌘W</kbd></button>
     <button type="button" class="mrow" data-act="noop"><span>Quit Interface<small>The service keeps running</small></span><kbd>⌘Q</kbd></button>
-    <button type="button" class="mrow danger" data-act="noop"><span>Stop Helix Service…<small>Pauses 1 waiting run and 3 schedules</small></span></button>
+    <button type="button" class="mrow danger" id="svcStop" data-act="noop"><span>Stop Helix Service…<small>Pauses 1 waiting run and 3 schedules</small></span></button>
   </div>
 </div>
 

@@ -5,7 +5,7 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const inl = s => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/~([^~]+)~/g, '<s>$1</s>').replace(/ ?\{\{ev:(\d+)\}\}/g, (m, n) => evRef(n));
 const evLabel = { current: 'Current', past: 'Before the fix', stale: 'Stale', open: 'Not checked' };
-function evRef(n) { const e = EV[n]; if (!e) return ''; return ` <button class="evref s-${e.state}" data-ev="${n}" data-tip="${e.state === 'open' ? 'Not checked yet' : `Observed ${e.at} · ${e.on}${e.state === 'stale' ? ' · changed since' : ''}`}">${e.state === 'open' ? 'open' : e.at}</button>`; }
+function evRef(n) { const e = EV[n]; if (!e) return ''; const al = e.state === 'open' ? `${e.claim}: not checked yet` : `${e.claim}: observed ${e.at} on ${e.on}${e.state === 'stale' ? ', changed since' : ''}`; return ` <button class="evref s-${e.state}" data-ev="${n}" aria-label="${esc(al)}" data-tip="${e.state === 'open' ? 'Not checked yet' : `Observed ${e.at} · ${e.on}${e.state === 'stale' ? ' · changed since' : ''}`}">${e.state === 'open' ? 'open' : e.at}</button>`; }
 const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const svg = (p, vb = '0 0 16 16') => `<svg viewBox="${vb}" aria-hidden="true">${p}</svg>`;
 const I = {
@@ -49,7 +49,8 @@ const EV = {
   3: { claim: 'One fire after a real sleep', obs: '1 run at 02:00:04 after 2h 18m asleep', src: '`helix-test sleep-cycle`', at: '02:00', on: 'Mac on AC power', state: 'current' },
   4: { claim: 'Stored schedule format unchanged', obs: '`schema.sql` had no diff', src: '`git diff --stat`', at: '13:01', on: 'working tree @ 3f9a2c1', state: 'stale', why: '`schema.sql` changed at 13:20 in “Planner time zones”' },
   5: { claim: 'Real sleep cycle on hardware', obs: 'Not observed in this run', src: '', at: '', on: '', state: 'open', why: 'Moved to “Real sleep test”, tonight 02:00' },
-  6: { claim: 'One fire on battery', obs: 'Waiting for tonight’s run', src: '', at: '', on: '', state: 'open', why: 'Resumes at 02:00, the Mac wakes at 01:59' }
+  6: { claim: 'One fire on battery', obs: 'Waiting for tonight’s run', src: '', at: '', on: '', state: 'open', why: 'Checked after 02:00 tonight' },
+  7: { claim: 'Still one run this morning', obs: '1 run recorded since yesterday', src: '`helix-test sleep-cycle --since yesterday`', at: '09:15', on: 'service log', state: 'current' }
 };
 
 // A run is one line of typed events: actions, goal versions, memory edits, waits, sleep, agents, questions.
@@ -58,7 +59,7 @@ const wakeRun = { type: 'run', secs: 134, meta: '3 commands · 1 memory edit · 
   { k: 'file', t: 'Read 3 files', d: 'wake.rs, planner/due.rs, tests/wake.rs', du: '0.2s' },
   { k: 'term', t: '`rg -n "fire_due" service/src`', du: '0.1s', out: 'service/src/wake.rs:88:    let due = planner.fire_due(now)?;\nservice/src/wake.rs:131:        planner.fire_due(resume_at)?;' },
   { k: 'term', t: '`cargo test -p helix-service wake::`', du: 'exit 101', bad: true, out: 'test wake::resume_fires_once ... FAILED\nassertion `left == right` failed\n  left: 2\n right: 1' },
-  { k: 'goal', t: 'Goal v2', d: 'you added “keep the stored schedule format”', du: '12:59' },
+  { k: 'goal', t: 'Goal v2', d: 'from your message, queued into this run', du: '12:59', msg: 'Keep the stored schedule format.' },
   { k: 'mem', t: 'Astra hid 2 test logs from its context', d: '−14.2k tokens, originals kept', du: '13:00' },
   { k: 'edit', t: 'Edited `service/src/planner/due.rs`', d: '+9 −3', du: '' },
   { k: 'wait', t: 'Waited for `cargo test` in the background', d: 'no model requests', du: '5.9s' },
@@ -76,17 +77,18 @@ const wakeReply = [
 ];
 const sleepRun = { type: 'run', secs: 0, open: true, head: ['Worked overnight', '4h 14m across sleep'], steps: [
   { k: 'goal', t: 'Goal v1', d: 'sleep across 02:00 twice, on AC then battery, one fire each time', du: '21:47' },
-  { k: 'clock', t: 'Asked macOS to wake this Mac at 01:59', d: 'wake helper', du: '21:48' },
+  { k: 'clock', t: 'Schedule “Real sleep test” requested a Mac wake for 01:59', d: 'wake helper', du: '21:48' },
   { k: 'wait', t: 'Waited until 02:00', d: 'no model requests', du: '21:48' },
   { k: 'sleep', t: 'Mac asleep', d: '23:41 → 01:59, 2h 18m', du: '' },
   { k: 'resume', t: 'Resumed on the timer', d: '4 s late', du: '02:00' },
   { k: 'term', t: '`pmset -g log | rg "Wake from"`', du: '0.3s' },
   { k: 'term', t: '`helix-test sleep-cycle --count`', d: '1 run at 02:00:04', du: '1.2s' },
   { k: 'mem', t: 'Astra updated its notes', d: 'run 1 of 2 passed on AC power', du: '02:01' },
-  { k: 'ask', t: 'Asked whether you can unplug for run 2', d: 'only run 2 waited for the answer', du: '02:01', ans: 'You answered “Yes, I’ll unplug at 23:00”' }
+  { k: 'ask', t: 'Asked whether you can unplug for run 2', d: 'only run 2 waited for the answer', du: '02:01', msg: 'Yes, I’ll unplug at 23:00' }
 ] };
-const sleepWait = { type: 'run', open: true, waiting: true, head: ['Waiting', 'until 02:00 · ∞ Persistent'], steps: [
-  { k: 'wait', t: 'Waiting until 02:00', d: 'the Mac wakes at 01:59 · no model requests', live: true, du: '09:14' }
+const WAIT_NOTE = 'If the Mac is asleep, Helix continues when it’s available';
+const sleepWait = { type: 'run', open: true, waiting: true, head: ['Waiting', 'until 02:00 · Local continuation'], steps: [
+  { k: 'wait', t: 'Waiting until 02:00', d: 'no model requests', live: true, du: '09:14' }
 ] };
 const sleepReply = [ { t: 'p', s: 'Run 1 of 2 passed {{ev:3}}: after 2h 18m of sleep the task fired once, 4 seconds after 02:00. I’ll repeat it on battery tonight and post the result here.' } ];
 
@@ -103,9 +105,9 @@ const INS = {
     ev: [2, 1, 4, 5]
   },
   sleep: {
-    state: 'Waiting', k: 'wait', cond: 'until 02:00 · the Mac wakes at 01:59', mode: '∞ Persistent', started: 'Yesterday 21:47', elapsed: '11h 27m, 4h 14m working', req: 23, dec: [88, 2048],
+    state: 'Waiting', k: 'wait', cond: 'until 02:00 · ' + 'if the Mac is asleep, it continues when available', mode: 'Local continuation', started: 'Yesterday 21:47', elapsed: '11h 27m, 4h 14m working', req: 23, dec: [88, 2048],
     goals: [ { v: 1, at: 'Yesterday 21:47', t: 'Run the real sleep test: let the Mac sleep across 02:00 and check the task fires once. Then repeat on battery the next night.' } ],
-    bg: [ { k: 'clock', t: 'Mac wake at 01:59', s: 'Registered with macOS' } ],
+    bg: [ { k: 'clock', t: 'Chat timer · 02:00', s: 'No Mac wake' }, { k: 'clock', t: 'Schedule wake · 01:59', s: 'Requested, not guaranteed' } ],
     mem: { ver: 21, at: '02:01', win: 192, hidden: 22.4, comp: [ ['Your instructions', 2.1], ['Goal and your messages', 0.6], ['Astra’s notes', 2.4], ['Kept sources', 9.8], ['Recent turns', 18.3] ],
       note: [ ['Goal', ['Two real sleep cycles across 02:00: AC, then battery']], ['Results', ['Run 1, AC power: one fire at 02:00:04 after 2h 18m asleep']], ['Waiting on', ['Run 2 on battery, tonight 02:00. You unplug at 23:00']] ],
       edits: [ { v: 21, op: 'Edited notes', d: 'run 1 result', at: '02:01' }, { v: 19, op: 'Compacted', d: 'kept goal, notes and 6 sources', at: '02:00', act: 'Restore' }, { v: 17, op: 'Hid 1 block', d: 'pmset output, −22.4k tokens', at: '02:00', act: 'Show again' } ],
@@ -165,7 +167,7 @@ const NODE = { goal: '<i class="n-goal"></i>', mem: '<i class="n-mem"></i>', wai
 function stepHTML(s) {
   const cls = ['st', 'k-' + s.k, s.bad && 'bad', s.now && 'run-now', s.live && 'live'].filter(Boolean).join(' ');
   const right = s.now ? '<span class="spin"></span>' : `<span class="du">${esc(s.du || '')}</span>`;
-  return `<div class="${cls}"><span class="nd">${NODE[s.k] || I[s.k] || I.term}</span><span class="tt">${inl(s.t)}${s.d ? ` <span class="dd">${inl(s.d)}</span>` : ''}</span>${right}</div>${s.ans ? `<div class="sta">${esc(s.ans)}</div>` : ''}${s.out && s.bad ? `<div class="sto">${esc(s.out)}</div>` : ''}`;
+  return `<div class="${cls}"><span class="nd">${NODE[s.k] || I[s.k] || I.term}</span><span class="tt">${inl(s.t)}${s.d ? ` <span class="dd">${inl(s.d)}</span>` : ''}</span>${right}</div>${s.msg ? `<div class="stmsg"><span>You</span>${esc(s.msg)}</div>` : ''}${s.out && s.bad ? `<div class="sto">${esc(s.out)}</div>` : ''}`;
 }
 function runHTML(r, i) {
   const head = r.live ? `<b class="live">Working</b><small>${fmt(Math.round((Date.now() - S.t0) / 1000))}</small>`
@@ -227,6 +229,8 @@ function send() {
   const text = input.value.trim(); if (!text || S.running) return;
   if (!S.chat) { const id = 'n' + Date.now(); loose.unshift({ id, t: text.length > 34 ? text.slice(0, 32).trim() + '…' : text }); S.chat = id; S.convs[id] = []; }
   const conv = S.convs[S.chat];
+  const w = conv.findLast(m => m.waiting);
+  if (w) { w.waiting = false; w.head = ['Woke on your message', 'the 02:00 timer was cleared']; w.steps = [ { k: 'wait', t: 'Waited until your message', d: 'no model requests', du: '09:15' }, { k: 'resume', t: 'Resumed on your message', d: 'Astra will set the timer again', du: '09:15' } ]; S.rewait = S.chat; }
   const run = { type: 'run', live: true, open: true, steps: [] };
   conv.push({ type: 'user', s: text }, run);
   input.value = ''; autosize();
@@ -241,6 +245,7 @@ function send() {
   at(400 + plan.length * 900 + 200, () => {
     run.steps.forEach(x => x.now = false); run.live = false; run.secs = Math.round((Date.now() - S.t0) / 1000); run.meta = '3 commands'; run.open = false;
     conv.push({ type: 'reply', done: false, b: [ { t: 'p', s: 'Checked the scheduler. Nothing fires twice now: the replay and the tick share one claim per task and slot, and the test suite passes.' } ] });
+    if (S.rewait && S.convs[S.rewait] === conv) { conv.push({ type: 'run', open: true, waiting: true, head: ['Waiting', 'until 02:00 · Local continuation'], steps: [ { k: 'wait', t: 'Waiting until 02:00 again', d: 'no model requests', live: true, du: '09:16' } ] }); S.rewait = null; }
     S.running = false; S.label = ''; refresh(true);
   });
   S.label = 'Thinking'; refresh(true);
@@ -255,19 +260,19 @@ function stop() {
 function refresh(all) {
   renderTree();
   if (S.view === 'chat' && S.chat === S.runChat || all) { const near = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 120; renderThread(); if (near || all) toBottom(); }
-  renderStatus(); sendState();
+  renderStatus(); sendState(); renderIns();
 }
 function renderStatus() {
   const b = $('#status');
-  const wr = S.view === 'chat' && !ownsRun() && (S.convs[S.chat] || []).find(m => m.waiting);
-  if (wr) { b.hidden = false; if (b.dataset.l !== 'wait') { b.dataset.l = 'wait'; b.classList.add('st-wait'); b.innerHTML = `<span class="infw">${I.inf}</span><span class="lbl">Waiting until 02:00</span><span class="el">the Mac wakes at 01:59</span><button type="button" class="wakeb" data-act="wake">Wake</button>`; b.setAttribute('aria-label', 'Waiting until 02:00'); } return; }
+  const wr = S.view === 'chat' && !ownsRun() && (S.convs[S.chat] || []).some(m => m.waiting);
+  if (wr) { b.hidden = false; if (b.dataset.l !== 'wait') { b.dataset.l = 'wait'; b.classList.add('st-wait'); b.innerHTML = `<span class="infw">${I.clock}</span><span class="lbl">Waiting until 02:00</span><span class="el">no model requests</span><button type="button" class="wakeb" data-act="wake">Wake</button>`; b.setAttribute('aria-label', 'Waiting until 02:00. ' + WAIT_NOTE); b.dataset.tip = WAIT_NOTE; } return; }
   b.classList.remove('st-wait');
   b.hidden = !(S.running && S.view === 'chat' && S.chat === S.runChat);
   if (b.hidden) { b.dataset.l = ''; return; }
   const l = S.label || 'Working';
   if (b.dataset.l !== l) { b.dataset.l = l; b.innerHTML = `<span class="pulse"></span><span class="lbl">${esc(l)}</span><span class="el">${fmt(Math.round((Date.now() - S.t0) / 1000))}</span><kbd class="esc">esc</kbd>`; b.setAttribute('aria-label', `Stop run. ${l}`); }
 }
-setInterval(() => { if (!S.running) return; const t = fmt(Math.round((Date.now() - S.t0) / 1000)); const el = $('#status .el'); if (el) el.textContent = t; const h = $('.run .live'); if (h) h.nextElementSibling.textContent = t; }, 500);
+setInterval(() => { if (!S.running) return; const t = fmt(Math.round((Date.now() - S.t0) / 1000)); const el = $('#status:not(.st-wait) .el'); if (el) el.textContent = t; const h = $('.rh b.live'); if (h && h.nextElementSibling) h.nextElementSibling.textContent = t; }, 500);
 
 // ---------- composer ----------
 function autosize() { input.style.height = 'auto'; input.style.height = Math.min(180, input.scrollHeight) + 'px'; sendState(); }
@@ -497,7 +502,13 @@ menu.addEventListener('keydown', e => {
 eff.addEventListener('click', e => { if (!e.target.closest('#mMenu,#msel')) closeMenu(); });
 
 $('#modelBtn').addEventListener('click', e => { e.stopPropagation(); if (openPop === eff) return hidePop(); showPop(eff, e.currentTarget, e.detail === 0); renderEffort(); slider.focus({ focusVisible: e.detail === 0 }); });
-$('#svcBtn').addEventListener('click', e => { e.stopPropagation(); if (openPop === $('#svcPop')) return hidePop(); showPop($('#svcPop'), e.currentTarget, e.detail === 0); });
+function renderSvc() {
+  const on = tasks.filter(t => t.on), nxt = on.filter(t => !t.wake)[0], wk = on.find(t => t.wake);
+  $('#svcList').innerHTML = `<div class="svr"><span class="svi">${I.clock}</span><span><b>Real sleep test</b><small>Chat waiting until 02:00</small></span></div>${nxt ? `<div class="svr"><span class="svi svi-c"></span><span><b>${esc(nxt.name)}</b><small>${esc(nxt.next)}</small></span></div>` : ''}${wk ? `<div class="svr"><span class="svi svi-p"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v4M4.6 4.4a5 5 0 1 0 6.8 0"/></svg></span><span><b>Mac wake requested</b><small>Tonight 01:59 for ${esc(wk.name)} · not guaranteed</small></span></div>` : ''}`;
+  $('#svcStop small').textContent = `Pauses 1 waiting run and ${on.length} schedule${on.length === 1 ? '' : 's'}`;
+  $('#svcBtn small').textContent = `1 waiting${wk ? ' · wake at 01:59' : ''}`;
+}
+$('#svcBtn').addEventListener('click', e => { e.stopPropagation(); renderSvc(); if (openPop === $('#svcPop')) return hidePop(); showPop($('#svcPop'), e.currentTarget, e.detail === 0); });
 $('#usageBtn').addEventListener('click', e => { e.stopPropagation(); if (openPop === $('#usePop')) return hidePop(); showPop($('#usePop'), e.currentTarget, e.detail === 0); });
 document.addEventListener('pointerdown', e => { if (openPop && !e.target.closest('.pop') && !e.target.closest('#modelBtn,#usageBtn,#svcBtn')) hidePop(false); });
 
@@ -589,12 +600,13 @@ addEventListener('visibilitychange', () => { if (document.hidden) Sky.off(); els
 
 // ---------- inspector: run, memory, evidence ----------
 function insFor(id) {
-  if (INS[id]) return INS[id];
+  const live = S.running && S.runChat === id;
+  if (INS[id]) return live ? { ...INS[id], state: 'Running', k: 'run', cond: S.label || 'Working', elapsed: fmt(Math.round((Date.now() - S.t0) / 1000)) } : INS[id];
   const conv = S.convs[id] || [], first = conv.find(m => m.type === 'user'), run = conv.find(m => m.type === 'run');
   return { state: S.running && S.runChat === id ? 'Running' : 'Completed', k: S.running && S.runChat === id ? 'run' : 'done', cond: run && run.secs ? `Worked for ${fmt(run.secs)}` : 'Working', mode: 'Local continuation', started: 'Today', elapsed: run && run.secs ? fmt(run.secs) : '—', req: 3, dec: [4, 2048],
     goals: first ? [ { v: 1, at: 'Today', t: first.s } ] : [], bg: [], mem: null, ev: [] };
 }
-const stateGlyph = k => k === 'wait' ? `<span class="ig ig-wait">${I.inf}</span>` : k === 'run' ? '<span class="ig ig-run"><span class="spin"></span></span>' : `<span class="ig ig-done">${I.check}</span>`;
+const stateGlyph = k => k === 'wait' ? `<span class="ig ig-wait">${I.clock}</span>` : k === 'run' ? '<span class="ig ig-run"><span class="spin"></span></span>' : `<span class="ig ig-done">${I.check}</span>`;
 function insRun(d) {
   const pct = Math.max(1, d.dec[0] / d.dec[1] * 100).toFixed(1);
   return `<section class="isec"><div class="istate">${stateGlyph(d.k)}<div class="isx"><b>${esc(d.state)}</b><small>${esc(d.cond)}</small></div>${d.k === 'wait' ? '<button type="button" class="pbtn" data-act="wake">Wake</button>' : ''}</div>
@@ -611,8 +623,8 @@ function insMem(d) {
     <div class="comp" role="img" aria-label="Context composition">${m.comp.map((c, i) => `<i class="c${i}" style="flex:${c[1]}"></i>`).join('')}<i class="cfree" style="flex:${m.win - tot}"></i></div>
     <ul class="legend">${m.comp.map((c, i) => `<li><i class="lsw c${i}"></i><span>${c[0]}</span><span class="num">${c[1]}k</span></li>`).join('')}<li class="hid"><i class="lsw hatch"></i><span>Hidden by Astra, not sent</span><span class="num">${m.hidden}k</span></li></ul></section>
   <section class="isec"><div class="ush"><b>Astra’s notes</b><span class="sub">Version ${m.ver} · ${m.at}</span></div><div class="note">${m.note.map(([h, items]) => `<h4>${h}</h4><ul>${items.map(x => `<li>${inl(x)}</li>`).join('')}</ul>`).join('')}</div><p class="ihint">Astra writes these itself. Helix saves every version.</p></section>
-  <section class="isec"><h3>Changes by Astra</h3>${m.edits.map(e => `<div class="edr"><span class="evv">v${e.v}</span><span class="edt"><b>${esc(e.op)}</b><small>${esc(e.d)} · ${e.at}</small></span>${e.act ? `<button type="button" class="link" data-act="memact">${e.act}</button>` : ''}</div>`).join('')}</section>
-  <section class="isec arch">${I.archive}<span class="isx"><b>Archive</b><small>${m.archive[0].toLocaleString('en')} records · ${m.archive[1]} · searchable from chats in helix</small></span><button type="button" class="link" data-act="find">Search</button></section>`;
+  <section class="isec"><h3>Changes by Astra</h3>${m.edits.map(e => `<div class="edr"><span class="evv">v${e.v}</span><span class="edt"><b>${esc(e.op)}</b><small>${esc(e.d)} · ${e.at}</small></span>${e.act ? `<span class="rev">${e.act === 'Restore' ? 'Originals kept' : 'Reversible'}</span>` : ''}</div>`).join('')}<p class="ihint">Astra hides, restores and reverts these itself. Opening an older version leaves the context as it is.</p></section>
+  <section class="isec arch">${I.archive}<span class="isx"><b>Archive</b><small>${m.archive[0].toLocaleString('en')} records · ${m.archive[1]} · Astra searches this chat and conversations in helix</small></span></section>`;
 }
 function insEv(d) {
   if (!d.ev.length) return `<div class="ins-empty"><b>No recorded evidence</b><p>Claims in replies link here with the time and file version they were observed on.</p></div>`;
@@ -625,7 +637,7 @@ function renderIns() {
   $('#insBtn').setAttribute('aria-pressed', S.ins);
   if (!S.ins) return;
   $$('#ins [data-tab]').forEach(b => { b.setAttribute('aria-selected', b.dataset.tab === S.tab); b.tabIndex = b.dataset.tab === S.tab ? 0 : -1; });
-  const body = $('#insBody');
+  const body = $('#insBody'); body.setAttribute('aria-labelledby', 'tab-' + S.tab);
   if (S.view !== 'chat' || !S.chat) { body.innerHTML = '<div class="ins-empty"><b>No run selected</b><p>Open a chat to see its run, Astra’s memory and the evidence behind its replies.</p></div>'; return; }
   const d = insFor(S.chat);
   body.innerHTML = S.tab === 'mem' ? insMem(d) : S.tab === 'ev' ? insEv(d) : insRun(d);
@@ -639,12 +651,14 @@ $('#ins').addEventListener('keydown', e => { const t = e.target.closest('[data-t
 
 // Wake: the user ends a wait early; the run resumes, checks, and waits again.
 function wakeRun_() {
-  const conv = S.convs.sleep, w = conv[conv.length - 1];
-  if (!w || !w.waiting || S.running) return;
+  const conv = S.convs[S.chat] || [], w = conv.findLast(m => m.waiting);
+  if (!w || S.waking) return;
+  S.waking = true; setTimeout(() => { S.waking = false; }, 1200);
   w.waiting = false; w.head = ['Woke early', 'you pressed Wake at 09:15']; w.steps[0] = { k: 'wait', t: 'Waited until you pressed Wake', d: 'no model requests', du: '09:15' };
-  w.steps.push({ k: 'resume', t: 'Resumed early by you', d: 'the 02:00 timer was put back afterwards', du: '09:15' }, { k: 'term', t: '`helix-test sleep-cycle --count --since yesterday`', d: 'still 1 run', du: '0.9s' });
-  conv.push({ type: 'reply', done: false, b: [ { t: 'p', s: 'Nothing changed since last night: still one run recorded {{ev:3}}. I’m waiting for 02:00 again, and the Mac will wake at 01:59.' } ] });
-  conv.push({ type: 'run', open: true, waiting: true, head: ['Waiting', 'until 02:00 · ∞ Persistent'], steps: [ { k: 'wait', t: 'Waiting until 02:00', d: 'the Mac wakes at 01:59 · no model requests', live: true, du: '09:15' } ] });
+  w.steps.push({ k: 'resume', t: 'Resumed early by you', d: 'Helix told Astra the old 02:00 deadline', du: '09:15' }, { k: 'term', t: '`helix-test sleep-cycle --count --since yesterday`', d: 'still 1 run', du: '0.9s' });
+  conv.push({ type: 'reply', done: false, b: [ { t: 'p', s: 'Nothing changed since last night: still one run recorded {{ev:7}}. I set the 02:00 timer again.' } ] });
+  conv.push({ type: 'run', open: true, waiting: true, head: ['Waiting', 'until 02:00 · Local continuation'], steps: [ { k: 'wait', t: 'Waiting until 02:00 again', d: 'no model requests', live: true, du: '09:15' } ] });
+  if (INS[S.chat] && !INS[S.chat].ev.includes(7)) INS[S.chat].ev.unshift(7);
   hidePop(false); $('#status').dataset.l = ''; renderThread(); renderStatus(); renderIns(); toBottom();
 }
 
@@ -696,7 +710,7 @@ function go(v) { S.view = v; show(); if (v === 'chat') input.focus(); }
 function toggleSide() { const w = $('#win'); if (matchMedia('(max-width:760px)').matches) w.classList.toggle('peek'); else w.classList.toggle('noside'); }
 
 document.addEventListener('click', e => {
-  const ev = e.target.closest('[data-ev]'); if (ev) return openIns('ev', ev.dataset.ev);
+  const ev = e.target.closest('[data-ev]'); if (ev) { if (!matchMedia('(max-width:900px)').matches) openIns('ev', ev.dataset.ev); return; }
   const t = e.target.closest('[data-chat],[data-act],[data-proj],[data-sec],[data-sug],.status');
   if (!t) return;
   if (t.matches('.status')) { if (ownsRun()) stop(); return; }
@@ -714,7 +728,6 @@ document.addEventListener('click', e => {
     case 'ins': S.ins = !S.ins; return renderIns();
     case 'wake': return wakeRun_();
     case 'memory': hidePop(false); return openIns('mem');
-    case 'memact': return;
     case 'run': { const i = +t.closest('.run').dataset.run; const r = S.convs[S.chat][i]; r.open = !r.open; t.closest('.run').classList.toggle('open', r.open); t.setAttribute('aria-expanded', r.open); return; }
     case 'theme': { const r = document.documentElement, dark = matchMedia('(prefers-color-scheme: dark)').matches; const cur = r.dataset.theme || (dark ? 'dark' : 'light'); r.dataset.theme = cur === 'dark' ? 'light' : 'dark'; try { localStorage.setItem('hx-theme', r.dataset.theme); } catch {} return; }
   }
