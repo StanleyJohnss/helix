@@ -76,6 +76,7 @@ enum HelixRestartError: LocalizedError {
             self.planNotice()
         }
         session.notify = { [weak self] question in self?.notify(question) }
+        session.notifyApproval = { [weak self] approval in self?.notifyApproval(approval) }
 
         #if !HELIX_UI_TESTING
         let defaults = UserDefaults.standard
@@ -451,7 +452,7 @@ enum HelixRestartError: LocalizedError {
     private func updateStatus() {
         guard let item else { return }
         let active = session.threads.filter(\.isActive)
-        let signature = [String(session.stopped)] + active.map(\.recordID) + session.questions.map(\.recordID)
+        let signature = [String(session.stopped)] + active.map(\.recordID) + session.questions.map(\.recordID) + session.approvals.map(\.recordID)
             + session.threads.map { $0.string("title") }
         guard signature != statusSignature else { return }
         statusSignature = signature
@@ -460,7 +461,7 @@ enum HelixRestartError: LocalizedError {
         serviceAction?.title = serviceTitle
         menu.addItem(withTitle: "Show Helix", action: #selector(showMain), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Scheduled Tasks", action: #selector(scheduled), keyEquivalent: "").target = self
-        item.button?.toolTip = "Helix · \(active.count) active · \(session.questions.count) questions"
+        item.button?.toolTip = "Helix · \(active.count) active · \(session.questions.count) questions · \(session.approvals.count) approvals"
         if !session.stopped {
             for (title, rows) in [("Questions", session.questions), ("Active chats", active)] where !rows.isEmpty {
                 menu.addItem(.separator())
@@ -579,6 +580,17 @@ enum HelixRestartError: LocalizedError {
         )
     }
 
+    private func notifyApproval(_ approval: HelixObject) {
+        guard notifyEnabled, !main.isKeyWindow || session.threadID != approval.string("thread") else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Helix needs your approval"
+        content.body = "Open the chat to review it."
+        content.userInfo = ["thread": approval.string("thread")]
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: approval.recordID, content: content, trigger: nil)
+        )
+    }
+
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
@@ -586,6 +598,8 @@ enum HelixRestartError: LocalizedError {
         let info = response.notification.request.content.userInfo
         if let thread = info["thread"] as? String, let question = info["question"] as? String {
             Task { @MainActor in self.session.showQuestion(question, in: thread) }
+        } else if let thread = info["thread"] as? String {
+            Task { @MainActor in self.session.show(.chat(thread)) }
         }
         completionHandler()
     }
