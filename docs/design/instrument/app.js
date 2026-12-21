@@ -3,7 +3,9 @@
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const inl = s => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+const inl = s => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/~([^~]+)~/g, '<s>$1</s>').replace(/ ?\{\{ev:(\d+)\}\}/g, (m, n) => evRef(n));
+const evLabel = { current: 'Current', past: 'Before the fix', stale: 'Stale', open: 'Not checked' };
+function evRef(n) { const e = EV[n]; if (!e) return ''; return ` <button class="evref s-${e.state}" data-ev="${n}" data-tip="${e.state === 'open' ? 'Not checked yet' : `Observed ${e.at} · ${e.on}${e.state === 'stale' ? ' · changed since' : ''}`}">${e.state === 'open' ? 'open' : e.at}</button>`; }
 const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const svg = (p, vb = '0 0 16 16') => `<svg viewBox="${vb}" aria-hidden="true">${p}</svg>`;
 const I = {
@@ -18,6 +20,10 @@ const I = {
   chat: svg('<path d="M3 4.75c0-.97.78-1.75 1.75-1.75h6.5c.97 0 1.75.78 1.75 1.75v4.5c0 .97-.78 1.75-1.75 1.75H7l-3 2.25V11c-.55-.3-1-.9-1-1.75Z"/>'),
   plus: svg('<path d="M8 3.25v9.5M3.25 8h9.5"/>'),
   clock: svg('<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.25l2 1.25"/>'),
+  moon: svg('<path d="M12.5 9.6A5 5 0 0 1 6.4 3.5a5 5 0 1 0 6.1 6.1Z"/>'),
+  agent: svg('<circle cx="4.5" cy="4" r="1.6"/><circle cx="11.5" cy="12" r="1.6"/><path d="M4.5 5.6v2.2c0 1.6 1.3 2.6 2.9 2.6h2.5"/><path d="M4.5 7.5V13"/>'),
+  inf: '<svg viewBox="0 0 20 12" class="infg" aria-hidden="true"><path d="M10 6C8.4 3.9 7.1 2.75 5.6 2.75a3.25 3.25 0 0 0 0 6.5C7.1 9.25 8.4 8.1 10 6Zm0 0c1.6 2.1 2.9 3.25 4.4 3.25a3.25 3.25 0 0 0 0-6.5C12.9 2.75 11.6 3.9 10 6Z"/></svg>',
+  archive: svg('<rect x="2.5" y="3" width="11" height="3" rx="1"/><path d="M3.5 6v6c0 .6.4 1 1 1h7c.6 0 1-.4 1-1V6M6.5 8.5h3"/>'),
   mark: '<svg viewBox="0 0 24 24" class="glyph" aria-hidden="true"><rect width="24" height="24" rx="6.5" fill="currentColor" stroke="none"/><path d="M8 4.5c0 3.8 8 3.8 8 7.5s-8 3.7-8 7.5" stroke="var(--canvas)" stroke-width="2.1"/><path d="M16 4.5c0 3.8-8 3.8-8 7.5s8 3.7 8 7.5" stroke="var(--acc)" stroke-width="2.1"/></svg>'
 };
 
@@ -28,7 +34,7 @@ const models = [
   { n: 'GPT-6.2', s: 'GPT-6.2', d: 'Previous generation', steps: ['Low', 'Medium', 'High'], def: 1, persist: false }
 ];
 const projects = [
-  { id: 'helix', name: 'helix', open: true, chats: [ { id: 'wake', t: 'Fix double wake after sleep' }, { id: 'tz', t: 'Planner time zones', unread: true }, { id: 'notes', t: 'Release notes for 0.9' } ] },
+  { id: 'helix', name: 'helix', open: true, chats: [ { id: 'wake', t: 'Fix double wake after sleep' }, { id: 'sleep', t: 'Real sleep test', wait: '02:00' }, { id: 'tz', t: 'Planner time zones', unread: true }, { id: 'notes', t: 'Release notes for 0.9' } ] },
   { id: 'site', name: 'helix-site', open: true, chats: [ { id: 'og', t: 'Social preview card' } ] },
   { id: 'research', name: 'research', open: false, chats: [ { id: 'ipc', t: 'Compare Rust IPC crates' } ] }
 ];
@@ -36,22 +42,77 @@ const loose = [ { id: 'trip', t: 'Lisbon trip checklist' } ];
 const allChats = () => [...projects.flatMap(p => p.chats.map(c => ({ ...c, p: p.name }))), ...loose.map(c => ({ ...c, p: '' }))];
 const projectOf = id => projects.find(p => p.chats.some(c => c.id === id));
 
-const wakeRun = { type: 'run', secs: 134, meta: '3 commands, 1 file changed', open: false, steps: [
+// Evidence: every claim is tied to the moment and the file version it was observed on.
+const EV = {
+  1: { claim: 'The test fails before the fix', obs: '`wake::resume_fires_once` counted 2 runs', src: '`cargo test` · exit 101', at: '12:59', on: 'due.rs before the edit', state: 'past' },
+  2: { claim: 'The test passes after the fix', obs: '14 passed, 0 failed', src: '`cargo test` · background job 4', at: '13:01', on: 'due.rs @ 3f9a2c1', state: 'current' },
+  3: { claim: 'One fire after a real sleep', obs: '1 run at 02:00:04 after 2h 18m asleep', src: '`helix-test sleep-cycle`', at: '02:00', on: 'Mac on AC power', state: 'current' },
+  4: { claim: 'Stored schedule format unchanged', obs: '`schema.sql` had no diff', src: '`git diff --stat`', at: '13:01', on: 'working tree @ 3f9a2c1', state: 'stale', why: '`schema.sql` changed at 13:20 in “Planner time zones”' },
+  5: { claim: 'Real sleep cycle on hardware', obs: 'Not observed in this run', src: '', at: '', on: '', state: 'open', why: 'Moved to “Real sleep test”, tonight 02:00' },
+  6: { claim: 'One fire on battery', obs: 'Waiting for tonight’s run', src: '', at: '', on: '', state: 'open', why: 'Resumes at 02:00, the Mac wakes at 01:59' }
+};
+
+// A run is one line of typed events: actions, goal versions, memory edits, waits, sleep, agents, questions.
+const wakeRun = { type: 'run', secs: 134, meta: '3 commands · 1 memory edit · goal v2', open: false, steps: [
+  { k: 'goal', t: 'Goal v1', d: 'fix the double fire after wake, test first', du: '12:58' },
   { k: 'file', t: 'Read 3 files', d: 'wake.rs, planner/due.rs, tests/wake.rs', du: '0.2s' },
   { k: 'term', t: '`rg -n "fire_due" service/src`', du: '0.1s', out: 'service/src/wake.rs:88:    let due = planner.fire_due(now)?;\nservice/src/wake.rs:131:        planner.fire_due(resume_at)?;' },
   { k: 'term', t: '`cargo test -p helix-service wake::`', du: 'exit 101', bad: true, out: 'test wake::resume_fires_once ... FAILED\nassertion `left == right` failed\n  left: 2\n right: 1' },
+  { k: 'goal', t: 'Goal v2', d: 'you added “keep the stored schedule format”', du: '12:59' },
+  { k: 'mem', t: 'Astra hid 2 test logs from its context', d: '−14.2k tokens, originals kept', du: '13:00' },
   { k: 'edit', t: 'Edited `service/src/planner/due.rs`', d: '+9 −3', du: '' },
-  { k: 'term', t: '`cargo test -p helix-service wake::`', du: '5.9s', out: 'test result: ok. 14 passed; 0 failed; finished in 5.91s' }
+  { k: 'wait', t: 'Waited for `cargo test` in the background', d: 'no model requests', du: '5.9s' },
+  { k: 'resume', t: 'Resumed when the command finished', d: '14 passed', du: '13:01' },
+  { k: 'agent', t: 'Agent checked the pmset log', d: 'one wake at 02:00:03, no duplicate', du: '48s' }
 ] };
 const wakeReply = [
   { t: 'p', s: 'The task fired twice because two paths both treat the missed slot as due. `on_wake` replays missed runs, and the regular tick a few milliseconds later still sees the same slot: the replay never recorded which slot it claimed, and `last_fired` was one value shared by every task.' },
   { t: 'p', s: 'I moved the bookkeeping into `fire_due` and keyed it by task, so whichever path runs first claims the slot:' },
   { t: 'code', s: 'let fresh = self.last_fired.get(&task)\n    .map_or(true, |t| *t < slot);\nif !fresh { continue; }\nself.last_fired.insert(task, slot);' },
-  { t: 'li', s: '**Test:** `wake::resume_fires_once` sleeps across a due slot on a fake clock and counts runs. It failed with 2 before the change and passes now.' },
-  { t: 'li', s: '**Scope:** one file. The schedule format and stored state are unchanged.' },
-  { t: 'li', s: '**Not checked:** a real sleep cycle on hardware.' },
-  { t: 'p', s: 'Want me to schedule a real sleep test for tonight at 02:00 and report back in this chat?' }
+  { t: 'li', s: '**Test:** `wake::resume_fires_once` sleeps across a due slot on a fake clock and counts runs. It failed with 2 before the change {{ev:1}} and passes now {{ev:2}}.' },
+  { t: 'li', s: '**Scope:** one file. The schedule format and stored state are unchanged {{ev:4}}.' },
+  { t: 'li', s: '**Not checked:** a real sleep cycle on hardware {{ev:5}}.' },
+  { t: 'p', s: 'I set up “Real sleep test” for tonight at 02:00. It wakes the Mac and reports in that chat.' }
 ];
+const sleepRun = { type: 'run', secs: 0, open: true, head: ['Worked overnight', '4h 14m across sleep'], steps: [
+  { k: 'goal', t: 'Goal v1', d: 'sleep across 02:00 twice, on AC then battery, one fire each time', du: '21:47' },
+  { k: 'clock', t: 'Asked macOS to wake this Mac at 01:59', d: 'wake helper', du: '21:48' },
+  { k: 'wait', t: 'Waited until 02:00', d: 'no model requests', du: '21:48' },
+  { k: 'sleep', t: 'Mac asleep', d: '23:41 → 01:59, 2h 18m', du: '' },
+  { k: 'resume', t: 'Resumed on the timer', d: '4 s late', du: '02:00' },
+  { k: 'term', t: '`pmset -g log | rg "Wake from"`', du: '0.3s' },
+  { k: 'term', t: '`helix-test sleep-cycle --count`', d: '1 run at 02:00:04', du: '1.2s' },
+  { k: 'mem', t: 'Astra updated its notes', d: 'run 1 of 2 passed on AC power', du: '02:01' },
+  { k: 'ask', t: 'Asked whether you can unplug for run 2', d: 'only run 2 waited for the answer', du: '02:01', ans: 'You answered “Yes, I’ll unplug at 23:00”' }
+] };
+const sleepWait = { type: 'run', open: true, waiting: true, head: ['Waiting', 'until 02:00 · ∞ Persistent'], steps: [
+  { k: 'wait', t: 'Waiting until 02:00', d: 'the Mac wakes at 01:59 · no model requests', live: true, du: '09:14' }
+] };
+const sleepReply = [ { t: 'p', s: 'Run 1 of 2 passed {{ev:3}}: after 2h 18m of sleep the task fired once, 4 seconds after 02:00. I’ll repeat it on battery tonight and post the result here.' } ];
+
+// What the inspector reads for a chat: run state, goal versions, Astra's memory, evidence.
+const INS = {
+  wake: {
+    state: 'Completed', k: 'done', cond: 'Worked for 2m 14s', mode: 'Local continuation', started: 'Today 12:58', elapsed: '2m 14s', req: 18, dec: [61, 2048],
+    goals: [ { v: 1, at: '12:58', t: 'After the Mac wakes from sleep, the wake helper sometimes fires the same scheduled task twice. Find the cause and fix it, with a test that fails before the fix.' }, { v: 2, at: '12:59', t: 'Keep the stored schedule format.' } ],
+    bg: [ { k: 'agent', t: 'Check the pmset log', s: 'Done · 48s' }, { k: 'term', t: 'cargo test -p helix-service', s: 'Done · 5.9s' } ],
+    mem: { ver: 14, at: '13:01', win: 192, hidden: 14.2, comp: [ ['Your instructions', 2.1], ['Goal and your messages', 0.9], ['Astra’s notes', 1.8], ['Kept sources', 21.6], ['Recent turns', 46.6] ],
+      note: [ ['Goal', ['Fix the double fire after wake, test first', 'Keep the stored schedule format (v2)']], ['Facts', ['`on_wake` replays the missed slot and the tick sees it again (wake.rs:88, :131)', '`last_fired` was shared by every task']], ['Disproved', ['~Clock skew after sleep~ (pmset shows one wake)']], ['Next', ['Real sleep cycle on hardware']] ],
+      edits: [ { v: 14, op: 'Edited notes', d: 'added “Next”', at: '13:01' }, { v: 13, op: 'Hid 2 blocks', d: 'test logs, −14.2k tokens', at: '13:00', act: 'Show again' }, { v: 12, op: 'Kept as evidence', d: 'due.rs lines 80–140', at: '12:59' }, { v: 11, op: 'Struck a hypothesis', d: 'clock skew, disproved by pmset', at: '12:59' } ],
+      archive: [412, '38 MB'] },
+    ev: [2, 1, 4, 5]
+  },
+  sleep: {
+    state: 'Waiting', k: 'wait', cond: 'until 02:00 · the Mac wakes at 01:59', mode: '∞ Persistent', started: 'Yesterday 21:47', elapsed: '11h 27m, 4h 14m working', req: 23, dec: [88, 2048],
+    goals: [ { v: 1, at: 'Yesterday 21:47', t: 'Run the real sleep test: let the Mac sleep across 02:00 and check the task fires once. Then repeat on battery the next night.' } ],
+    bg: [ { k: 'clock', t: 'Mac wake at 01:59', s: 'Registered with macOS' } ],
+    mem: { ver: 21, at: '02:01', win: 192, hidden: 22.4, comp: [ ['Your instructions', 2.1], ['Goal and your messages', 0.6], ['Astra’s notes', 2.4], ['Kept sources', 9.8], ['Recent turns', 18.3] ],
+      note: [ ['Goal', ['Two real sleep cycles across 02:00: AC, then battery']], ['Results', ['Run 1, AC power: one fire at 02:00:04 after 2h 18m asleep']], ['Waiting on', ['Run 2 on battery, tonight 02:00. You unplug at 23:00']] ],
+      edits: [ { v: 21, op: 'Edited notes', d: 'run 1 result', at: '02:01' }, { v: 19, op: 'Compacted', d: 'kept goal, notes and 6 sources', at: '02:00', act: 'Restore' }, { v: 17, op: 'Hid 1 block', d: 'pmset output, −22.4k tokens', at: '02:00', act: 'Show again' } ],
+      archive: [1287, '112 MB'] },
+    ev: [3, 6]
+  }
+};
 const shortConv = {
   tz: ['Schedules created in Lisbon show the wrong hour after I fly to Kyiv. Which zone do we store?', 'Each task stores the zone it was created in (`Europe/Lisbon`) and fires on that wall clock. Nothing moved: only the display looked shifted. I added the zone name next to every time in the list.'],
   notes: ['Draft release notes for 0.9 from the merged PRs.', 'Drafted in `docs/progress.md`: 11 user-facing changes in four groups. I left out three internal refactors and marked two unclear PR titles for you.'],
@@ -61,24 +122,25 @@ const shortConv = {
 };
 const tasks = [
   { name: 'Morning inbox triage', cad: 'Weekdays at 08:30', next: 'Tomorrow 08:30', on: true },
-  { name: 'Real sleep test', cad: 'Once', next: 'Tonight 02:00', on: true, wake: true },
+  { name: 'Real sleep test', cad: 'Tonight, then done', next: 'Tonight 02:00', on: true, wake: true },
   { name: 'Dependency audit', cad: 'Mondays at 10:00', next: 'Mon 10:00', on: true },
   { name: 'Tidy working memory', cad: 'Daily at 23:00', next: 'Paused', on: false }
 ];
 
 // ---------- state ----------
 const S = {
-  chat: 'wake', view: 'chat', side: true, model: 0, effort: 2, fast: false, persist: false,
+  chat: 'wake', view: 'chat', side: true, ins: innerWidth > 1100, tab: 'run', model: 0, effort: 2, fast: false, persist: false,
   running: false, runChat: null, t0: 0, timers: [],
   convs: { wake: [ { type: 'user', s: 'After the Mac wakes from sleep, the wake helper sometimes fires the same scheduled task twice. Find the cause and fix it, with a test that fails before the fix.' }, wakeRun, { type: 'reply', b: wakeReply, done: false } ] }
 };
+S.convs.sleep = [ { type: 'user', s: 'Run the real sleep test: let the Mac sleep across 02:00 and check the task fires once. Then repeat on battery the next night.' }, sleepRun, { type: 'reply', b: sleepReply, done: true }, sleepWait ];
 for (const [k, [q, a]] of Object.entries(shortConv)) S.convs[k] = [ { type: 'user', s: q }, { type: 'run', secs: 41, meta: '2 commands', open: false, steps: [ { k: 'file', t: 'Read 2 files', du: '0.1s' }, { k: 'term', t: '`rg -n "zone" service/src`', du: '0.1s' } ] }, { type: 'reply', b: [ { t: 'p', s: a } ], done: true } ];
 const thread = $('#thread'), scroll = $('#scroll'), input = $('#input');
 
 // ---------- sidebar ----------
 function chatRow(c, nested) {
   const live = S.running && S.runChat === c.id;
-  const ind = live ? '<span class="ind"><span class="spin"></span></span>' : c.unread ? '<span class="ind unread" aria-label="Unread"></span>' : '';
+  const ind = live ? '<span class="ind"><span class="spin"></span></span>' : c.wait ? `<span class="wt" aria-label="Waiting until ${c.wait}">${I.clock}${c.wait}</span>` : c.unread ? '<span class="ind unread" aria-label="Unread"></span>' : '';
   return `<button class="row${c.id === S.chat && S.view === 'chat' ? ' on' : ''}" data-chat="${c.id}">${nested ? '' : I.chat}<span>${esc(c.t)}</span>${ind}</button>`;
 }
 function renderTree() {
@@ -99,11 +161,19 @@ function renderCrumb() {
 
 // ---------- thread ----------
 const fmt = s => s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
+const NODE = { goal: '<i class="n-goal"></i>', mem: '<i class="n-mem"></i>', wait: '<i class="n-wait"></i>', resume: '<i class="n-res"></i>', ask: '<i class="n-ask">?</i>', sleep: I.moon, agent: I.agent };
+function stepHTML(s) {
+  const cls = ['st', 'k-' + s.k, s.bad && 'bad', s.now && 'run-now', s.live && 'live'].filter(Boolean).join(' ');
+  const right = s.now ? '<span class="spin"></span>' : `<span class="du">${esc(s.du || '')}</span>`;
+  return `<div class="${cls}"><span class="nd">${NODE[s.k] || I[s.k] || I.term}</span><span class="tt">${inl(s.t)}${s.d ? ` <span class="dd">${inl(s.d)}</span>` : ''}</span>${right}</div>${s.ans ? `<div class="sta">${esc(s.ans)}</div>` : ''}${s.out && s.bad ? `<div class="sto">${esc(s.out)}</div>` : ''}`;
+}
 function runHTML(r, i) {
-  const live = r.live;
-  const head = live ? `<b class="live">Working</b><small>${fmt(Math.round((Date.now() - S.t0) / 1000))}</small>` : r.stopped ? `<b>Stopped after ${fmt(r.secs)}</b>` : `<b>Worked for ${fmt(r.secs)}</b><small>${esc(r.meta || '')}</small>`;
-  return `<div class="run${r.open ? ' open' : ''}" data-run="${i}"><button class="rh" data-act="run" aria-expanded="${!!r.open}">${head}<svg class="chev" viewBox="0 0 16 16"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button>
-    <div class="steps">${r.steps.map(s => `<div class="st${s.bad ? ' bad' : ''}${s.now ? ' run-now' : ''}">${I[s.k] || I.term}<span class="tt">${inl(s.t)}${s.d ? ` <span class="dd">${esc(s.d)}</span>` : ''}</span>${s.now ? '<span class="spin"></span>' : `<span class="du">${esc(s.du || '')}</span>`}</div>${s.out && s.bad ? `<div class="sto">${esc(s.out)}</div>` : ''}`).join('')}</div></div>`;
+  const head = r.live ? `<b class="live">Working</b><small>${fmt(Math.round((Date.now() - S.t0) / 1000))}</small>`
+    : r.waiting ? `<b class="wait">${esc(r.head[0])}</b><small>${esc(r.head[1])}</small>`
+    : r.head ? `<b>${esc(r.head[0])}</b><small>${esc(r.head[1])}</small>`
+    : r.stopped ? `<b>Stopped after ${fmt(r.secs)}</b>` : `<b>Worked for ${fmt(r.secs)}</b><small>${esc(r.meta || '')}</small>`;
+  return `<div class="run${r.open ? ' open' : ''}${r.waiting ? ' waiting' : ''}" data-run="${i}"><button class="rh" data-act="run" aria-expanded="${!!r.open}">${head}<svg class="chev" viewBox="0 0 16 16"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button>
+    <div class="steps">${r.steps.map(stepHTML).join('')}</div></div>`;
 }
 const blockHTML = b => b.t === 'code' ? `<pre><code>${esc(b.s)}</code></pre>` : b.t === 'li' ? `<li>${inl(b.s)}</li>` : `<p>${inl(b.s)}</p>`;
 function blocksHTML(bs) {
@@ -189,6 +259,9 @@ function refresh(all) {
 }
 function renderStatus() {
   const b = $('#status');
+  const wr = S.view === 'chat' && !ownsRun() && (S.convs[S.chat] || []).find(m => m.waiting);
+  if (wr) { b.hidden = false; if (b.dataset.l !== 'wait') { b.dataset.l = 'wait'; b.classList.add('st-wait'); b.innerHTML = `<span class="infw">${I.inf}</span><span class="lbl">Waiting until 02:00</span><span class="el">the Mac wakes at 01:59</span><button type="button" class="wakeb" data-act="wake">Wake</button>`; b.setAttribute('aria-label', 'Waiting until 02:00'); } return; }
+  b.classList.remove('st-wait');
   b.hidden = !(S.running && S.view === 'chat' && S.chat === S.runChat);
   if (b.hidden) { b.dataset.l = ''; return; }
   const l = S.label || 'Working';
@@ -424,8 +497,9 @@ menu.addEventListener('keydown', e => {
 eff.addEventListener('click', e => { if (!e.target.closest('#mMenu,#msel')) closeMenu(); });
 
 $('#modelBtn').addEventListener('click', e => { e.stopPropagation(); if (openPop === eff) return hidePop(); showPop(eff, e.currentTarget, e.detail === 0); renderEffort(); slider.focus({ focusVisible: e.detail === 0 }); });
+$('#svcBtn').addEventListener('click', e => { e.stopPropagation(); if (openPop === $('#svcPop')) return hidePop(); showPop($('#svcPop'), e.currentTarget, e.detail === 0); });
 $('#usageBtn').addEventListener('click', e => { e.stopPropagation(); if (openPop === $('#usePop')) return hidePop(); showPop($('#usePop'), e.currentTarget, e.detail === 0); });
-document.addEventListener('pointerdown', e => { if (openPop && !e.target.closest('.pop') && !e.target.closest('#modelBtn,#usageBtn')) hidePop(false); });
+document.addEventListener('pointerdown', e => { if (openPop && !e.target.closest('.pop') && !e.target.closest('#modelBtn,#usageBtn,#svcBtn')) hidePop(false); });
 
 // ---------- the sky: one WebGL fragment shader ----------
 // Layered star grid that loops in depth, a faint two-tone nebula, and a warp that
@@ -512,6 +586,68 @@ void main(){
 })();
 addEventListener('visibilitychange', () => { if (document.hidden) Sky.off(); else if (openPop === eff && persistView()) Sky.on(); });
 
+
+// ---------- inspector: run, memory, evidence ----------
+function insFor(id) {
+  if (INS[id]) return INS[id];
+  const conv = S.convs[id] || [], first = conv.find(m => m.type === 'user'), run = conv.find(m => m.type === 'run');
+  return { state: S.running && S.runChat === id ? 'Running' : 'Completed', k: S.running && S.runChat === id ? 'run' : 'done', cond: run && run.secs ? `Worked for ${fmt(run.secs)}` : 'Working', mode: 'Local continuation', started: 'Today', elapsed: run && run.secs ? fmt(run.secs) : '—', req: 3, dec: [4, 2048],
+    goals: first ? [ { v: 1, at: 'Today', t: first.s } ] : [], bg: [], mem: null, ev: [] };
+}
+const stateGlyph = k => k === 'wait' ? `<span class="ig ig-wait">${I.inf}</span>` : k === 'run' ? '<span class="ig ig-run"><span class="spin"></span></span>' : `<span class="ig ig-done">${I.check}</span>`;
+function insRun(d) {
+  const pct = Math.max(1, d.dec[0] / d.dec[1] * 100).toFixed(1);
+  return `<section class="isec"><div class="istate">${stateGlyph(d.k)}<div class="isx"><b>${esc(d.state)}</b><small>${esc(d.cond)}</small></div>${d.k === 'wait' ? '<button type="button" class="pbtn" data-act="wake">Wake</button>' : ''}</div>
+    <dl class="kv"><div><dt>Mode</dt><dd>${esc(d.mode)}</dd></div><div><dt>Started</dt><dd>${esc(d.started)}</dd></div><div><dt>Elapsed</dt><dd>${esc(d.elapsed)}</dd></div><div><dt>Model requests</dt><dd class="num">${d.req}${d.k === 'wait' ? ' <small>· none while waiting</small>' : ''}</dd></div></dl>
+    <div class="ll"><span>Decisions</span><span class="num">${d.dec[0]} <small>of ${d.dec[1].toLocaleString('en')}</small></span></div><div class="bar"><i class="used" style="--v:${pct}%"></i></div></section>
+  <section class="isec"><h3>Goal</h3>${d.goals.map(g => `<div class="gl"><span class="gv">v${g.v}</span><div><p>${esc(g.t)}</p><small>${g.v === 1 ? 'Your request' : 'Added while it ran'} · ${esc(g.at)}</small></div></div>`).join('')}<p class="ihint">Kept word for word, separate from Astra’s notes.</p></section>
+  ${d.bg.length ? `<section class="isec"><h3>Agents and commands</h3>${d.bg.map(b => `<div class="bgr">${I[b.k] || I.term}<span>${esc(b.t)}</span><small>${esc(b.s)}</small></div>`).join('')}</section>` : ''}`;
+}
+function insMem(d) {
+  const m = d.mem;
+  if (!m) return `<div class="ins-empty"><b>No working notes</b><p>Astra didn’t need memory for this task. Short tasks usually run on the plain conversation.</p></div>`;
+  const tot = m.comp.reduce((a, c) => a + c[1], 0);
+  return `<section class="isec"><div class="ush"><b>Next request</b><span class="num">${tot.toFixed(1)}k <small>of ${m.win}k</small></span></div>
+    <div class="comp" role="img" aria-label="Context composition">${m.comp.map((c, i) => `<i class="c${i}" style="flex:${c[1]}"></i>`).join('')}<i class="cfree" style="flex:${m.win - tot}"></i></div>
+    <ul class="legend">${m.comp.map((c, i) => `<li><i class="lsw c${i}"></i><span>${c[0]}</span><span class="num">${c[1]}k</span></li>`).join('')}<li class="hid"><i class="lsw hatch"></i><span>Hidden by Astra, not sent</span><span class="num">${m.hidden}k</span></li></ul></section>
+  <section class="isec"><div class="ush"><b>Astra’s notes</b><span class="sub">Version ${m.ver} · ${m.at}</span></div><div class="note">${m.note.map(([h, items]) => `<h4>${h}</h4><ul>${items.map(x => `<li>${inl(x)}</li>`).join('')}</ul>`).join('')}</div><p class="ihint">Astra writes these itself. Helix saves every version.</p></section>
+  <section class="isec"><h3>Changes by Astra</h3>${m.edits.map(e => `<div class="edr"><span class="evv">v${e.v}</span><span class="edt"><b>${esc(e.op)}</b><small>${esc(e.d)} · ${e.at}</small></span>${e.act ? `<button type="button" class="link" data-act="memact">${e.act}</button>` : ''}</div>`).join('')}</section>
+  <section class="isec arch">${I.archive}<span class="isx"><b>Archive</b><small>${m.archive[0].toLocaleString('en')} records · ${m.archive[1]} · searchable from chats in helix</small></span><button type="button" class="link" data-act="find">Search</button></section>`;
+}
+function insEv(d) {
+  if (!d.ev.length) return `<div class="ins-empty"><b>No recorded evidence</b><p>Claims in replies link here with the time and file version they were observed on.</p></div>`;
+  const order = ['current', 'stale', 'past', 'open'];
+  return order.map(st => { const items = d.ev.filter(n => EV[n].state === st); if (!items.length) return '';
+    return `<section class="isec"><h3>${evLabel[st]}</h3>${items.map(n => { const e = EV[n]; return `<div class="evi s-${e.state}" data-evi="${n}"><b>${esc(e.claim)}</b><p>${inl(e.obs)}</p>${e.at ? `<small>${inl(e.src)} · ${e.at} · ${esc(e.on)}</small>` : ''}${e.why ? `<small class="why">${inl(e.why)}</small>` : ''}</div>`; }).join('')}</section>`; }).join('');
+}
+function renderIns() {
+  const w = $('#win'); w.classList.toggle('insp', S.ins);
+  $('#insBtn').setAttribute('aria-pressed', S.ins);
+  if (!S.ins) return;
+  $$('#ins [data-tab]').forEach(b => { b.setAttribute('aria-selected', b.dataset.tab === S.tab); b.tabIndex = b.dataset.tab === S.tab ? 0 : -1; });
+  const body = $('#insBody');
+  if (S.view !== 'chat' || !S.chat) { body.innerHTML = '<div class="ins-empty"><b>No run selected</b><p>Open a chat to see its run, Astra’s memory and the evidence behind its replies.</p></div>'; return; }
+  const d = insFor(S.chat);
+  body.innerHTML = S.tab === 'mem' ? insMem(d) : S.tab === 'ev' ? insEv(d) : insRun(d);
+}
+function openIns(tab, ev) {
+  S.ins = true; if (tab) S.tab = tab; renderIns();
+  if (ev) { const el = $(`[data-evi="${ev}"]`); if (el) { el.scrollIntoView({ block: 'nearest' }); el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); } }
+}
+$('#ins').addEventListener('click', e => { const t = e.target.closest('[data-tab]'); if (t) { S.tab = t.dataset.tab; renderIns(); t.focus(); } });
+$('#ins').addEventListener('keydown', e => { const t = e.target.closest('[data-tab]'); if (!t || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return; const tabs = ['run', 'mem', 'ev'], i = tabs.indexOf(S.tab); S.tab = tabs[(i + (e.key === 'ArrowRight' ? 1 : 2)) % 3]; renderIns(); $(`#ins [data-tab="${S.tab}"]`).focus(); });
+
+// Wake: the user ends a wait early; the run resumes, checks, and waits again.
+function wakeRun_() {
+  const conv = S.convs.sleep, w = conv[conv.length - 1];
+  if (!w || !w.waiting || S.running) return;
+  w.waiting = false; w.head = ['Woke early', 'you pressed Wake at 09:15']; w.steps[0] = { k: 'wait', t: 'Waited until you pressed Wake', d: 'no model requests', du: '09:15' };
+  w.steps.push({ k: 'resume', t: 'Resumed early by you', d: 'the 02:00 timer was put back afterwards', du: '09:15' }, { k: 'term', t: '`helix-test sleep-cycle --count --since yesterday`', d: 'still 1 run', du: '0.9s' });
+  conv.push({ type: 'reply', done: false, b: [ { t: 'p', s: 'Nothing changed since last night: still one run recorded {{ev:3}}. I’m waiting for 02:00 again, and the Mac will wake at 01:59.' } ] });
+  conv.push({ type: 'run', open: true, waiting: true, head: ['Waiting', 'until 02:00 · ∞ Persistent'], steps: [ { k: 'wait', t: 'Waiting until 02:00', d: 'the Mac wakes at 01:59 · no model requests', live: true, du: '09:15' } ] });
+  hidePop(false); $('#status').dataset.l = ''; renderThread(); renderStatus(); renderIns(); toBottom();
+}
+
 // ---------- quick open ----------
 let qItems = [], qIdx = 0;
 function qData() {
@@ -549,6 +685,7 @@ $('#vSched').addEventListener('change', e => { const i = e.target.dataset.task; 
 // ---------- navigation ----------
 function show() {
   if (openPop) hidePop(false);
+  setTimeout(renderIns);
   $('#vChat').hidden = S.view !== 'chat'; $('#vSched').hidden = S.view !== 'sched';
   if (S.view === 'sched') renderSched(); else renderThread();
   renderTree(); renderCrumb(); renderStatus(); sendState();
@@ -559,9 +696,10 @@ function go(v) { S.view = v; show(); if (v === 'chat') input.focus(); }
 function toggleSide() { const w = $('#win'); if (matchMedia('(max-width:760px)').matches) w.classList.toggle('peek'); else w.classList.toggle('noside'); }
 
 document.addEventListener('click', e => {
+  const ev = e.target.closest('[data-ev]'); if (ev) return openIns('ev', ev.dataset.ev);
   const t = e.target.closest('[data-chat],[data-act],[data-proj],[data-sec],[data-sug],.status');
   if (!t) return;
-  if (t.matches('.status')) return stop();
+  if (t.matches('.status')) { if (ownsRun()) stop(); return; }
   const d = t.dataset;
   if (d.chat) return openChat(d.chat);
   if (d.proj) { const p = projects.find(x => x.id === d.proj); p.open = !p.open; return renderTree(); }
@@ -573,6 +711,10 @@ document.addEventListener('click', e => {
     case 'find': return quick(true);
     case 'schedules': return go('sched');
     case 'side': return toggleSide();
+    case 'ins': S.ins = !S.ins; return renderIns();
+    case 'wake': return wakeRun_();
+    case 'memory': hidePop(false); return openIns('mem');
+    case 'memact': return;
     case 'run': { const i = +t.closest('.run').dataset.run; const r = S.convs[S.chat][i]; r.open = !r.open; t.closest('.run').classList.toggle('open', r.open); t.setAttribute('aria-expanded', r.open); return; }
     case 'theme': { const r = document.documentElement, dark = matchMedia('(prefers-color-scheme: dark)').matches; const cur = r.dataset.theme || (dark ? 'dark' : 'light'); r.dataset.theme = cur === 'dark' ? 'light' : 'dark'; try { localStorage.setItem('hx-theme', r.dataset.theme); } catch {} return; }
   }
@@ -584,6 +726,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && openPop) { e.preventDefault(); if (!menu.hidden) { closeMenu(); return $('#msel').focus(); } return hidePop(); }
   if (mod && k === 'k') { e.preventDefault(); return quick(true); }
   if (mod && k === 'n') { e.preventDefault(); return newChat(); }
+  if (mod && e.altKey && e.code === 'KeyI') { e.preventDefault(); S.ins = !S.ins; return renderIns(); }
   if (mod && k === '1') { e.preventDefault(); return go('chat'); }
   if (mod && k === '2') { e.preventDefault(); return go('sched'); }
   if (mod && e.shiftKey && k === 'e') { e.preventDefault(); go('chat'); return $('#modelBtn').click(); }

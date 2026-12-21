@@ -20,6 +20,7 @@
       <button class="row" data-act="schedules" id="rowSched"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.25l2 1.25"/></svg><span>Schedules</span><kbd>⌘2</kbd></button>
     </nav>
     <div class="tree" id="tree"></div>
+    <button class="svc" id="svcBtn" aria-haspopup="dialog" aria-expanded="false"><span class="sd" aria-hidden="true"></span><span class="svt">Helix service</span><small>1 waiting · Mac wakes 01:59</small></button>
     <div class="acct">
       <span class="av">VK</span><span class="who"><b>Vlad</b><small>ChatGPT Pro</small></span>
       <button class="tbtn" data-act="theme" aria-label="Switch appearance" data-tip="Switch appearance"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.25"/><path d="M8 2.75v10.5a5.25 5.25 0 0 0 0-10.5Z" class="fillc"/></svg></button>
@@ -32,14 +33,14 @@
       <button class="tbtn showside" data-act="side" aria-label="Show sidebar"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2.5"/><path d="M6.25 3v10"/></svg></button>
       <div class="crumb" id="crumb"></div>
       <span class="grow"></span>
-      <button class="tbtn" data-act="noop" aria-label="Activity" data-tip="Activity ⌥⌘U"><svg viewBox="0 0 16 16"><path d="M2.5 8.5h2.25l1.5-4 3.5 8 1.5-4h2.25"/></svg></button>
-      <button class="tbtn" data-act="noop" aria-label="Show browser" data-tip="Show browser"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2.5"/><path d="M9.75 3v10"/></svg></button>
+      <button class="tbtn" data-act="noop" aria-label="Show browser" data-tip="Browser ⇧⌘B"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c1.6 1.7 2.2 3.5 2.2 5.5S9.6 11.8 8 13.5C6.4 11.8 5.8 10 5.8 8S6.4 4.2 8 2.5Z"/></svg></button>
+      <button class="tbtn" id="insBtn" data-act="ins" aria-label="Run inspector" aria-pressed="false" data-tip="Run, memory and evidence ⌥⌘I"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2.5"/><path d="M9.75 3v10"/></svg></button>
     </header>
 
     <section class="view" id="vChat">
       <div class="scroll" id="scroll"><div class="thread" id="thread"></div></div>
       <div class="dock">
-        <button class="status" id="status" hidden></button>
+        <div class="status" id="status" role="status" hidden></div>
         <form class="composer" id="composer" autocomplete="off">
           <textarea id="input" name="message" rows="1" placeholder="Describe a task…" aria-label="Message"></textarea>
           <div class="crow">
@@ -63,6 +64,11 @@
 
     <section class="view" id="vSched" hidden></section>
   </main>
+
+  <aside class="ins" id="ins" aria-label="Run inspector">
+    <div class="tb ins-tb"><div class="seg" role="tablist" aria-label="Inspector"><button role="tab" data-tab="run">Run</button><button role="tab" data-tab="mem">Memory</button><button role="tab" data-tab="ev">Evidence</button></div></div>
+    <div class="ins-body" id="insBody"></div>
+  </aside>
 </div>
 
 <!-- effort popover -->
@@ -106,7 +112,24 @@
     <div class="lim"><div class="ll"><span>5-hour</span><span class="num">88% left</span></div><div class="bar"><i class="used" style="--v:88%"></i><s style="--p:73%" title="Time left in window"></s></div><div class="lr">Resets in 3h 40m</div></div>
     <div class="lim"><div class="ll"><span>Weekly</span><span class="num">69% left</span></div><div class="bar"><i class="used" style="--v:69%"></i><s style="--p:48%" title="Time left in week"></s></div><div class="lr">Resets Monday 09:00</div></div>
     <div class="sep"></div>
-    <div class="ufoot"><button type="button" class="link" data-act="noop">Manage usage</button><button type="button" class="link" data-act="noop">Usage and activity</button></div>
+    <div class="ufoot"><button type="button" class="link" data-act="memory">Working memory</button><button type="button" class="link" data-act="noop">Compact context</button><button type="button" class="link" data-act="noop">Manage usage</button></div>
+  </div>
+</div>
+
+<!-- service popover: the window is only a client -->
+<div class="pop svcp" id="svcPop" role="dialog" aria-label="Helix service" hidden>
+  <div class="pin">
+    <div class="ush"><b>Helix service</b><span class="sub">Running since 09:12</span></div>
+    <p class="svn">Runs and schedules keep going when this window is closed.</p>
+    <div class="svl">
+      <div class="svr"><span class="svi">∞</span><span><b>Real sleep test</b><small>Waiting until 02:00</small></span></div>
+      <div class="svr"><span class="svi svi-c"></span><span><b>Morning inbox triage</b><small>Tomorrow 08:30</small></span></div>
+      <div class="svr"><span class="svi svi-p"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v4M4.6 4.4a5 5 0 1 0 6.8 0"/></svg></span><span><b>Mac wake</b><small>Tonight 01:59 · wake helper</small></span></div>
+    </div>
+    <div class="sep"></div>
+    <button type="button" class="mrow" data-act="noop"><span>Close Window</span><kbd>⌘W</kbd></button>
+    <button type="button" class="mrow" data-act="noop"><span>Quit Interface<small>The service keeps running</small></span><kbd>⌘Q</kbd></button>
+    <button type="button" class="mrow danger" data-act="noop"><span>Stop Helix Service…<small>Pauses 1 waiting run and 3 schedules</small></span></button>
   </div>
 </div>
 
