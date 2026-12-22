@@ -194,7 +194,7 @@ impl Updater {
         state["version"] = json!(release.version);
         *self.status.lock() = state.clone();
         if cache.staged.as_ref().is_none_or(|s| {
-            s.manifest.release != *release || !s.dir.path().join("Helix.app").exists()
+            s.manifest.release != *release || !s.dir.path().join(bundle::STAGED_BUNDLE).exists()
         }) {
             // This sibling holds the downloaded app, then the previous bundle after a swap.
             let dir = tempfile::Builder::new()

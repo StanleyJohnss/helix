@@ -272,7 +272,7 @@ pub fn apply() -> Result<()> {
         "Invalid update staging path."
     );
     manifest::private(&plan.stage)?;
-    let next = plan.stage.join("Helix.app");
+    let next = plan.stage.join(bundle::STAGED_BUNDLE);
     let manifest = Manifest::verify(
         &manifest::read(&plan.stage.join("latest.json"), manifest::MANIFEST_LIMIT)?,
         &info,

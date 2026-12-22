@@ -121,7 +121,12 @@ def scenario(folder, busy, draft_only=False):
         print(f"Updated {old} → {release['build']} and restored the editor.")
         clicked = initial[-1]["install_started_ms"]
         assert clicked <= initial[-1]["exiting_ms"] <= end["healthy_ms"] <= end["observed_ms"]
-        assert json.loads((home / "last-update.json").read_text())["previous"] == old
+        record = json.loads((home / "last-update.json").read_text())
+        backup = Path(record["backup"])
+        assert record["previous"] == old and info(backup)["HelixBuild"] == old
+        assert backup.name == "Helix.app.noindex" and backup.parent.parent == folder
+        assert not list(backup.parent.glob("*.app"))
+        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", backup], check=True)
         # The new service should be able to work directly after the handoff.
         project = initial[0]
         chat = call(home, "thread.create", project=project["id"])["id"]

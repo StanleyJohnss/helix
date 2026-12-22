@@ -121,6 +121,19 @@ def scenario(scratch):
     assert (private / "installation.json").stat().st_mode & 0o777 == 0o600
     print("Verified the move, ownership checks, signature check and refusal to overwrite another app.")
 
+    # Simulate a second worktree with no installation record. Even a rebuild
+    # through the familiar path must leave the installed app and feed alone.
+    receipt = private / "installation.json"
+    receipt.rename(scratch / "saved-record")
+    run(*package)
+    run(*package)
+    assert original.is_symlink() and os.readlink(original) == ".development.noindex/Helix.app"
+    assert original.resolve().is_dir() and live.stat().st_ino == inode
+    run(original / "Contents/MacOS/Helix", "--check-interface")
+    assert not (feed / "latest.json").exists()
+    original.unlink()
+    (scratch / "saved-record").rename(receipt)
+
     lock = feed / ".stage.lock"
     lock.symlink_to(home / "outside-channel")
     run(build / "helix-update", "stage", keys, live, feed, rejected=True)

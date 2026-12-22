@@ -12,6 +12,9 @@ use walkdir::WalkDir;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 pub(crate) const USER_FEED: &str = ".helix-update-feed.noindex";
+// Launch Services can register an .app even inside a hidden .noindex
+// directory. Only the live side of the atomic swap should have that suffix.
+pub(crate) const STAGED_BUNDLE: &str = "Helix.app.noindex";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct Info {
@@ -360,7 +363,10 @@ pub(crate) fn unpack(mut input: File, dir: &Path, release: &Release) -> Result<P
                 && path.components().count() <= 32,
             "Unexpected file in update."
         );
-        let dest = dir.join(path);
+        // Keep the signed ZIP layout compatible with earlier versions.
+        let dest = dir
+            .join(STAGED_BUNDLE)
+            .join(path.strip_prefix("Helix.app")?);
         fs::create_dir_all(dest.parent().context("Invalid destination.")?)?;
         let mut output = File::create_new(dest)?;
         let size = f.size();
@@ -376,7 +382,7 @@ pub(crate) fn unpack(mut input: File, dir: &Path, release: &Release) -> Result<P
             },
         ))?;
     }
-    Ok(dir.join("Helix.app"))
+    Ok(dir.join(STAGED_BUNDLE))
 }
 
 pub fn stage(private: &Path, app: &Path, feed: &Path) -> Result<()> {

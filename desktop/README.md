@@ -28,6 +28,8 @@ The check verifies the stopped application, bundle ownership, code signature, si
 
 The checkout records the choice in `.helix-local/update/installation.json`. Subsequent `scripts/build.sh` commands prepare optimized updates for the installed copy, even while the app is closed. The hidden channel is `~/Applications/.helix-update-feed.noindex`. Keep this directory, the installation record and the [private signing key](#one-click-updates). The script stops if the installed copy, key or channel no longer matches. Fixtures keep their separate paths.
 
+When Helix is already installed, a fresh checkout without an installation record builds into `dist/.development.noindex/Helix.app`. A hidden relative link keeps `open dist/Helix.app` working. Rebuilding that checkout updates only its development copy. Use the checkout with the installation record for updates to the installed app. Use `--fixture` for an isolated profile.
+
 To reverse the move, stop the service, quit the interface and run `scripts/install.sh --undo`. This returns the currently installed build to an unused `dist/Helix.app` path and restores checkout-local builds. It preserves application data, update files and the signing key. A rollback to an older version is a [separate operation](#manual-replacement-and-rollback).
 
 ## One-click updates

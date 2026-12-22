@@ -23,6 +23,7 @@ IDENTITY = os.environ.get("HELIX_SIGN_IDENTITY", "-")
 ROLES = {"helix-service": "service", "helix-update": "update", "helix-worker": "worker", "rg": "rg"}
 USER_FEED = ".helix-update-feed.noindex"
 INSTALL_RECORD = "installation.json"
+DEV_FOLDER = ".development.noindex"
 
 
 def run(*args):
@@ -357,7 +358,7 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
     # Keep partial bundles and the previous copy out of Spotlight during the swap.
     scratch_parent = build if installed_copy else out
     with tempfile.TemporaryDirectory(prefix=".build.", suffix=".noindex", dir=scratch_parent) as scratch:
-        candidate = Path(scratch) / "Helix.app"
+        candidate = Path(scratch) / "Helix.app.noindex"
         build_bundle(candidate, info, binaries, resources, components)
         if app.is_symlink() or identity != (app.stat().st_ino if app.exists() else None):
             raise ValueError("Helix changed while building. Run the build again.")
@@ -411,9 +412,23 @@ def main():
         build, tools = map(Path, sys.argv[1:3])
         installed_copy = not fixture and (private / INSTALL_RECORD).exists()
         out = Path.home() / "Applications" if installed_copy else directory(ROOT / "dist")
+        link = None
         if fixture:
             out = directory(out / ".fixture.noindex")
+        elif not installed_copy:
+            # A parallel checkout has no installation record. Keep its build out
+            # of Spotlight without redirecting it to the owner's update channel.
+            alias = out / "Helix.app"
+            target = Path(DEV_FOLDER) / "Helix.app"
+            managed = alias.is_symlink() and os.readlink(alias) == str(target)
+            if managed or (not os.path.lexists(alias) and (Path.home() / "Applications/Helix.app").is_dir()):
+                out = directory(out / DEV_FOLDER)
+                if not managed:
+                    link = alias
         package(build.resolve(), tools.resolve(), out, private, keys, fixture, sys.argv[4] == "true", installed_copy)
+        if link and (out / "Helix.app").is_dir():
+            link.symlink_to(target)
+            run("chflags", "-h", "hidden", link)
     finally:
         os.close(lock)
 
