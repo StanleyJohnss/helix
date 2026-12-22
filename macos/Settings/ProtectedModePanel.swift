@@ -53,6 +53,7 @@ struct ServiceSwitchPanel: View {
                 if let enabled = session.enabled {
                     Toggle(title, isOn: Binding(get: { enabled }, set: { session.set($0) }))
                         .labelsHidden()
+                        .toggleStyle(.switch)
                         .disabled(session.pending)
                 } else if session.pending {
                     ProgressView().controlSize(.small)

@@ -159,6 +159,10 @@ struct HelixSoftButtonStyle: ButtonStyle {
     }
 }
 
+extension ButtonStyle where Self == HelixSoftButtonStyle {
+    static var helixSoft: HelixSoftButtonStyle { .init() }
+}
+
 private struct HelixCleanScrollModifier: ViewModifier {
     func body(content: Content) -> some View {
         let hidden = content.scrollContentBackground(.hidden)
@@ -219,6 +223,50 @@ struct HelixIconButton: View {
         .onHover { hover = $0 && isEnabled }
         .onChange(of: isEnabled) { _, enabled in if !enabled { hover = false } }
         .onDisappear { hover = false }
+    }
+}
+
+/// A row that leads somewhere, in either sidebar.
+struct HelixNavRow: View {
+    let title: String
+    let icon: String
+    let selected: Bool
+    let hint: String
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    init(_ title: String, _ icon: String, selected: Bool = false, hint: String = "", action: @escaping () -> Void) {
+        self.title = title
+        self.icon = icon
+        self.selected = selected
+        self.hint = hint
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                HelixGlyph(icon).frame(width: 18).foregroundStyle(Color.helixMuted)
+                Text(title).lineLimit(1).fontWeight(selected ? .medium : .regular)
+                Spacer(minLength: 2)
+                Text(hint)
+                    .font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+                    .opacity(hovering && isEnabled ? 1 : 0)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 30)
+            .background(selected ? Color.helixSelection : (hovering && isEnabled) ? .helixHover : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(hint)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .onHover { hovering = $0 && isEnabled }
+        .onChange(of: isEnabled) { _, enabled in if !enabled { hovering = false } }
+        .onDisappear { hovering = false }
     }
 }
 

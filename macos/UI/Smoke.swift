@@ -33,7 +33,7 @@ import SwiftUI
                 output = root.appendingPathComponent("smoke-before.json")
             }
             window.alphaValue = 0
-            if steps.contains(where: { ["pressQuestion", "shortcut", "controls"].contains($0.string("cmd")) }) {
+            if steps.contains(where: { ["pressQuestion", "shortcut", "escape", "controls"].contains($0.string("cmd")) }) {
                 // AppKit routes local mouse events only after the window has a number.
                 window.orderBack(nil)
             }
@@ -69,18 +69,15 @@ import SwiftUI
                     try await Task.sleep(for: .milliseconds(350))
                     let output = root.appendingPathComponent(name + ".png")
                     let surface = step.string("surface")
-                    let settings = ["chatgpt", "background", "browser", "gmail", "appearance", "instructions"].contains(surface)
-                    if settings || ["usage", "activity", "effort", "setup"].contains(surface) {
+                    if ["usage", "activity", "effort", "setup", "account"].contains(surface) {
                         let view = Group {
                             if surface == "setup" {
                                 HelixSetupView(transport: session.transport,
                                     plan: SettingsSession("provider", session.transport, {}, initial: session.provider),
                                     mail: SettingsSession("gmail", session.transport, {}, initial: session.gmail),
                                     firstRun: true) { _ in }
-                            } else if settings {
-                                HelixSettings(transport: session.transport, initialPane: surface, snapshot: session.snapshot, appearance: session.appearance,
-                                              onChange: {}, onStop: {})
-                                    .frame(width: HelixSettings.initialSize.width, height: HelixSettings.initialSize.height)
+                            } else if surface == "account" {
+                                HelixAccountMenu(session: session) {}
                             } else if surface == "effort" {
                                 HelixEffortPicker(model: session.selectedModel, models: session.provider.rows("models"),
                                                   selection: .constant(step.string("effort", "persistent")),
@@ -208,9 +205,16 @@ import SwiftUI
                     guard let zoom = window.standardWindowButton(.zoomButton),
                           inset >= zoom.convert(zoom.bounds, to: nil).maxX
                     else { throw Failure("The title covers the window controls.") }
+                case "escape":
+                    window.makeFirstResponder(nil)
+                    guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)
+                    else { throw Failure("No Escape event.") }
+                    window.sendEvent(event)
                 case "shortcut":
                     let key = step.string("key")
-                    let codes: [String: UInt16] = ["f": 3, "k": 40, "1": 18, "w": 13, ".": 47]
+                    let codes: [String: UInt16] = ["f": 3, "k": 40, ",": 43, "1": 18, "w": 13, ".": 47]
                     if key == "w" {
                         guard let web = HelixBrowserBroker.shared.current?.web, web.window === window,
                               window.makeFirstResponder(web) else { throw Failure("Missing browser focus.") }
@@ -306,6 +310,7 @@ import SwiftUI
                     switch step.string("page") {
                     case "questions": session.show(.questions)
                     case "scheduled": session.show(.scheduled)
+                    case "settings": session.openSettings(step.string("pane"))
                     case "usage": session.inspector = .usage
                     case "changes": session.inspector = .changes(session.projects.first?.recordID ?? "")
                     case "memory":
@@ -519,6 +524,7 @@ import SwiftUI
         report["effort"] = draft?.effort ?? ""
         report["model"] = session.selectedModel.string("slug")
         report["stage"] = session.active?.string("stage") ?? ""
+        report["settings"] = session.settingsOpen ? session.settings.pane.rawValue : ""
         report["activity"] = session.activityPresented
         report["inspector"] = session.shownPanel != nil
         report["inline_details"] = rows.compactMap { row -> String? in

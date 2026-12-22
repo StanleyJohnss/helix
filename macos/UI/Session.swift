@@ -102,14 +102,15 @@ enum HelixDialog: Identifiable {
     @Published private(set) var stopped = false
     @Published private(set) var loadingEarlier = false
     @Published var failure: String?
-    @Published var inspector: HelixInspector?
+    /// Everything that opens a panel beside a chat also leaves Settings.
+    @Published var inspector: HelixInspector? { didSet { if inspector != nil { closeSettings() } } }
     @Published var activityPanel: HelixInspector?
     /// Beside the chat the panel costs nothing. In a narrow window it covers
     /// the chat, so there it opens only on request and closes on navigation.
     @Published var narrow = false
     @Published var activityRequested = false
-    private var activityVisible: Bool { current && activityPanel != nil && (!narrow || activityRequested) }
-    var shownPanel: HelixInspector? { inspector ?? (activityVisible ? activityPanel : nil) }
+    private var activityVisible: Bool { !settingsOpen && current && activityPanel != nil && (!narrow || activityRequested) }
+    var shownPanel: HelixInspector? { settingsOpen ? nil : inspector ?? (activityVisible ? activityPanel : nil) }
     var activityPresented: Bool { activityVisible && inspector == nil }
 
     func closeActivity() {
@@ -118,6 +119,7 @@ enum HelixDialog: Identifiable {
     }
 
     func showActivity(_ item: HelixActivityItem? = nil) {
+        closeSettings()
         inspector = nil
         activityRequested = true
         activityPanel = item.map(HelixInspector.activity) ?? .activityList
@@ -145,7 +147,37 @@ enum HelixDialog: Identifiable {
     var exitForUpdate: () -> Void = { NSApp.terminate(nil) }
     var hasActiveWork: Bool { threads.contains(where: \.isActive) }
 
-    var openSettings: (String) -> Void = { _ in }
+    @Published private(set) var settingsOpen = false
+    private(set) lazy var settings = HelixSettingsModel(
+        transport: transport, snapshot: snapshot, appearance: appearance, serviceStopped: $stopped,
+        onStart: { [weak self] in self?.start() },
+        onChange: { [weak self] in self?.reload() },
+        onStop: { [weak self] in self?.confirmStop() })
+
+    /// Settings cover the current page without changing it. An empty name
+    /// opens the pane from last time.
+    func openSettings(_ pane: String = "") {
+        settings.open(pane)
+        settingsOpen = true
+        openWindow()
+    }
+
+    func closeSettings() {
+        guard settingsOpen else { return }
+        uncover()
+        markViewed()
+    }
+
+    /// Leaves Settings without marking the chat under them as read, because
+    /// another page may open next.
+    private func uncover() {
+        settingsOpen = false
+        // A sheet can't outlive the page that shows it.
+        settings.setupVisible = false
+        // The chat is built again, so return to the row that was in view.
+        if let draft = threadID.flatMap({ drafts[$0] }), !draft.pinned { locating = draft.visibleRow }
+    }
+
     var openWindow: () -> Void = {}
     var refreshMenu: () -> Void = {}
     var readingWindow: () -> Bool = { false }
@@ -449,7 +481,7 @@ enum HelixDialog: Identifiable {
     }
 
     func markViewed() {
-        guard readingWindow(), current, let thread, hasUnreadResult(thread) else { return }
+        guard readingWindow(), !settingsOpen, current, let thread, hasUnreadResult(thread) else { return }
         viewedResults[thread.recordID] = thread.string("last_run")
         saveViewedResults()
     }
@@ -535,12 +567,15 @@ enum HelixDialog: Identifiable {
     }
 
     func findChat() {
+        closeSettings()
         openWindow()
         sidebar = true
         searchRequest = UUID()
     }
 
     func show(_ target: HelixPage, row: String? = nil) {
+        let covered = settingsOpen
+        if covered { uncover() }
         inspector = nil
         if target != page {
             activityRequested = false
@@ -548,7 +583,7 @@ enum HelixDialog: Identifiable {
         }
         locating = row
         if case .chat(let id) = target {
-            if let draft = drafts[id], target != page, row == nil, !draft.pinned {
+            if let draft = drafts[id], target != page || covered, row == nil, !draft.pinned {
                 locating = draft.visibleRow
             }
             lastThread = id

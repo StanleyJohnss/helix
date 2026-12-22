@@ -46,7 +46,6 @@ enum HelixRestartError: LocalizedError {
 @MainActor final class HelixDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation {
     let session = HelixSession()
     private var main: NSWindow!
-    private var settings: NSWindow?
     private var item: NSStatusItem?
     private var serviceAction: NSMenuItem?
     private var notificationAction: NSMenuItem?
@@ -64,14 +63,13 @@ enum HelixRestartError: LocalizedError {
         NotificationCenter.default.addObserver(self, selector: #selector(revealBrowser(_:)),
             name: Notification.Name("HelixRevealBrowserPanel"), object: nil)
         session.openWindow = { [weak self] in self?.showMain() }
-        session.openSettings = { [weak self] in self?.showSettings($0) }
         session.refreshMenu = { [weak self] in
             guard let self else { return }
             self.updateStatus()
             if self.session.connected {
                 HelixFirstRun.presentIfNeeded(in: self.main, transport: self.session.transport,
                     snapshot: self.session.snapshot, onChange: { [weak self] in self?.session.reload() },
-                    openSettings: { [weak self] in self?.showSettings($0) })
+                    openSettings: { [weak self] in self?.session.openSettings($0) })
             }
             self.planNotice()
         }
@@ -88,7 +86,6 @@ enum HelixRestartError: LocalizedError {
         themeChanges = session.appearance.$theme.removeDuplicates().sink { [weak self] theme in
             NSApp.appearance = theme.appearance
             self?.main?.invalidateShadow()
-            self?.settings?.invalidateShadow()
             #if !HELIX_UI_TESTING
             UserDefaults.standard.set(theme.rawValue, forKey: "HelixTheme")
             #endif
@@ -155,7 +152,7 @@ enum HelixRestartError: LocalizedError {
         }
         session.start()
         showMain()
-        if CommandLine.arguments.contains("--reopen-mac-controls") { showSettings("browser") }
+        if CommandLine.arguments.contains("--reopen-mac-controls") { session.openSettings("browser") }
     }
 
     @objc private func restartForScreenRecording(_ note: Notification) {
@@ -168,7 +165,7 @@ enum HelixRestartError: LocalizedError {
                 let alert = NSAlert()
                 alert.messageText = "Helix couldn’t restart"
                 alert.informativeText = error.localizedDescription
-                _ = await alert.beginSheetModal(for: settings ?? main)
+                _ = await alert.beginSheetModal(for: main)
             }
         }
     }
@@ -191,7 +188,6 @@ enum HelixRestartError: LocalizedError {
         #endif
         try session.prepareRestart(forUpdate: false)
         main.orderOut(nil)
-        settings?.orderOut(nil)
         do {
             let replacement = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL,
                                                                            configuration: configuration)
@@ -201,8 +197,7 @@ enum HelixRestartError: LocalizedError {
         } catch {
             // A concurrently opened copy may already own the interface and its checkpoint.
             guard session.resumeAfterFailedRestart() else { return }
-            showMain()
-            showSettings("browser")
+            session.openSettings("browser")
             throw error
         }
     }
@@ -297,49 +292,7 @@ enum HelixRestartError: LocalizedError {
 
     @objc private func checkForUpdates() { showMain(); session.checkUpdates() }
 
-    @objc private func settingsAction() { showSettings("chatgpt") }
-
-    private func showSettings(_ pane: String) {
-        if settings == nil {
-            let window = NSWindow(
-                contentRect: NSRect(origin: .zero, size: HelixSettings.initialSize),
-                styleMask: [.titled, .fullSizeContentView, .closable, .resizable], backing: .buffered, defer: false
-            )
-            window.isReleasedWhenClosed = false
-            window.title = "Helix Settings"
-            window.titleVisibility = .hidden
-            window.titlebarAppearsTransparent = true
-            window.titlebarSeparatorStyle = .none
-            window.backgroundColor = NSColor(Color.helixCanvas)
-            window.isOpaque = true
-            window.minSize = NSSize(width: 680, height: 510)
-            window.center()
-            settings = window
-        }
-        let view = HelixSettings(
-            transport: session.transport, initialPane: pane, snapshot: session.snapshot, appearance: session.appearance,
-            serviceStopped: session.$stopped, onStart: { [weak self] in self?.session.start() },
-            onChange: { [weak self] in self?.session.reload() },
-            onStop: { [weak self] in
-                self?.settings?.close()
-                self?.showMain()
-                self?.session.confirmStop()
-            }
-        )
-        if let host = settings?.contentView as? NSHostingView<HelixSettings> {
-            host.rootView = view
-        } else {
-            let host = NSHostingView(rootView: view)
-            host.safeAreaRegions = []
-            host.wantsLayer = true
-            if #available(macOS 26.0, *) {
-                host.layer?.preferredDynamicRange = .standard
-            }
-            settings?.contentView = host
-        }
-        settings?.makeKeyAndOrderFront(nil)
-        NSApp.activate()
-    }
+    @objc private func settingsAction() { session.openSettings() }
 
     private func mainMenu() -> NSMenu {
         let menu = NSMenu()
@@ -469,15 +422,14 @@ enum HelixRestartError: LocalizedError {
     #endif
 
     private func planNotice() {
-        guard !session.fixture, main.attachedSheet == nil, !showedPlanNotice, session.provider.flag("welcome"),
-              let target = (settings?.isVisible == true ? settings : main), target.attachedSheet == nil else { return }
+        guard !session.fixture, main.attachedSheet == nil, !showedPlanNotice, session.provider.flag("welcome") else { return }
         showedPlanNotice = true
         let alert = NSAlert()
         alert.messageText = "You’re using your ChatGPT plan"
         alert.informativeText = "Eligible requests in Helix use your ChatGPT plan or credits. You can review your usage and limits in ChatGPT settings."
         alert.addButton(withTitle: "Got it")
         alert.addButton(withTitle: "Manage usage")
-        alert.beginSheetModal(for: target) { [weak self] response in
+        alert.beginSheetModal(for: main) { [weak self] response in
             self?.session.request("provider.acknowledge")
             if response == .alertSecondButtonReturn { HelixFormat.manageUsage() }
         }
@@ -553,6 +505,10 @@ enum HelixRestartError: LocalizedError {
     }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
+        // A sheet belongs to the page that Settings would cover.
+        case #selector(settingsAction): return main.attachedSheet == nil
+        // A wide window always shows the list of settings.
+        case #selector(toggleSidebar): return !session.settingsOpen || main.contentLayoutRect.width < HelixWindow.compactWidth
         case #selector(showMemory), #selector(toggleActivity): return session.current
         case #selector(showChanges): return session.current && session.project != nil
         case #selector(stopTask): return session.connected && session.active != nil
@@ -614,7 +570,7 @@ enum HelixRestartError: LocalizedError {
     }
 
     private func notify(_ question: HelixObject) {
-        guard notifyEnabled, !main.isKeyWindow || session.threadID != question.string("thread") else { return }
+        guard notifyEnabled, !main.isKeyWindow || session.settingsOpen || session.threadID != question.string("thread") else { return }
         let content = UNMutableNotificationContent()
         content.title = "Helix has a question"
         content.body = "Open the chat to review it."
@@ -625,7 +581,7 @@ enum HelixRestartError: LocalizedError {
     }
 
     private func notifyApproval(_ approval: HelixObject) {
-        guard notifyEnabled, !main.isKeyWindow || session.threadID != approval.string("thread") else { return }
+        guard notifyEnabled, !main.isKeyWindow || session.settingsOpen || session.threadID != approval.string("thread") else { return }
         let content = UNMutableNotificationContent()
         content.title = "Helix needs your approval"
         content.body = "Open the chat to review it."
@@ -633,6 +589,15 @@ enum HelixRestartError: LocalizedError {
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: approval.recordID, content: content, trigger: nil)
         )
+    }
+
+    /// macOS stays silent for the app in front. Settings cover the chats, so a
+    /// question that arrives behind them still needs a banner.
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        Task { @MainActor in completionHandler(self.session.settingsOpen ? [.banner, .list] : []) }
     }
 
     nonisolated func userNotificationCenter(

@@ -3,7 +3,7 @@ import SwiftUI
 /// Helix icons on one 16 pt grid with a 1.4 pt line. The outlines come from
 /// docs/design/instrument/kit.js as absolute lines and curves.
 enum HelixIcon: String, CaseIterable {
-    case sidebar, panel, compose, search, contrast, plus, x, chevr, chevl, chevd, chevu, updown, check, copy, send, stop, reset, folder, chat, clock, globe, inbox, file, term, edit, split, merge, strand, goal, memory, fold, evidence, wait, resume, moon, ask, archive, power, bolt
+    case sidebar, panel, compose, search, contrast, plus, x, chevr, chevl, chevd, chevu, updown, check, copy, send, stop, reset, folder, chat, clock, globe, inbox, file, term, edit, split, merge, strand, goal, memory, fold, evidence, wait, resume, moon, ask, archive, power, bolt, gear, gauge
 
     /// Stroked outline, filled shape and quieter outline.
     private var data: (line: String, fill: String, faint: String) {
@@ -46,6 +46,8 @@ enum HelixIcon: String, CaseIterable {
         case .ask: ("M2.75,8 C2.75,5.1,5.1,2.75,8,2.75 C10.9,2.75,13.25,5.1,13.25,8 C13.25,10.9,10.9,13.25,8,13.25 C5.1,13.25,2.75,10.9,2.75,8 Z M6.5,6.6 C6.5,5.84,7.04,5.2,7.79,5.07 C8.53,4.94,9.26,5.37,9.51,6.08 C9.76,6.79,9.46,7.58,8.8,7.95 C8.3,8.25,8,8.55,8,9.1 M8,10.9 L8,10.91", "", "")
         case .archive: ("M3.5,3 L12.5,3 C13.05,3,13.5,3.45,13.5,4 L13.5,5 C13.5,5.55,13.05,6,12.5,6 L3.5,6 C2.95,6,2.5,5.55,2.5,5 L2.5,4 C2.5,3.45,2.95,3,3.5,3 Z M3.5,6 L3.5,11 C3.5,12.1,4.4,13,5.5,13 L10.5,13 C11.6,13,12.5,12.1,12.5,11 L12.5,6 M6.5,8.75 L9.5,8.75", "", "")
         case .power: ("M8,2.75 L8,7.25 M4.9,4.6 C3.4,5.9,2.86,7.99,3.55,9.85 C4.24,11.71,6.01,12.95,8,12.95 C9.99,12.95,11.76,11.71,12.45,9.85 C13.14,7.99,12.6,5.9,11.1,4.6", "", "")
+        case .gear: ("M6.9,2.75 L9.1,2.75 L9.45,4.3 L10.65,5 L12.15,4.5 L13.25,6.45 L12.1,7.5 L12.1,8.5 L13.25,9.55 L12.15,11.5 L10.65,11 L9.45,11.7 L9.1,13.25 L6.9,13.25 L6.55,11.7 L5.35,11 L3.85,11.5 L2.75,9.55 L3.9,8.5 L3.9,7.5 L2.75,6.45 L3.85,4.5 L5.35,5 L6.55,4.3 Z M6.1,8 C6.1,6.95,6.95,6.1,8,6.1 C9.05,6.1,9.9,6.95,9.9,8 C9.9,9.05,9.05,9.9,8,9.9 C6.95,9.9,6.1,9.05,6.1,8 Z", "", "")
+        case .gauge: ("M4.3,12 C1.7,9.6,2.5,5,5.9,3.75 C9.3,2.5,13.25,5,13.25,8.6 C13.25,9.9,12.7,11.1,11.7,12 M8,9 L10.25,6.25", "", "")
         case .bolt: ("", "M9.1,1.75 L3.9,9 L7.5,9 L6.9,14.25 L12.1,7 L8.5,7 Z", "")
         }
     }
@@ -101,6 +103,7 @@ enum HelixIcon: String, CaseIterable {
         case "pencil": self = .edit
         case "books.vertical": self = .memory
         case "questionmark.bubble": self = .ask
+        case "gearshape": self = .gear
         case "moon": self = .moon
         case "bolt.fill": self = .bolt
         case "circle.lefthalf.filled": self = .contrast

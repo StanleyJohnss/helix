@@ -1,0 +1,180 @@
+import SwiftUI
+
+/// The account row at the foot of the sidebar. The name opens a menu, and the
+/// gear goes straight to Settings.
+@MainActor struct HelixAccountButton: View {
+    @ObservedObject private var accountNames = HelixAccountNames.shared
+    @ObservedObject var session: HelixSession
+    @State private var presented = false
+    @State private var hover = false
+
+    var body: some View {
+        let account = HelixAccountSummary(session, names: accountNames)
+        HStack(spacing: 2) {
+            Button { presented.toggle() } label: {
+                HStack(spacing: 9) {
+                    HelixInitials(account: account)
+                    Text(verbatim: account.title).lineLimit(1)
+                    Spacer(minLength: 4)
+                    HelixGlyph(.updown, size: 12).foregroundStyle(Color.helixFaint)
+                }
+                .foregroundStyle(hover || presented ? Color.helixConversation : .helixOutput)
+                .padding(.horizontal, 9)
+                .frame(height: 36)
+                .background(presented ? Color.helixSelection : hover ? .helixHover : .clear,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hover = $0 }
+            .onDisappear { hover = false }
+            .accessibilityLabel("Account menu")
+            .accessibilityValue(account.title)
+            .popover(isPresented: $presented, arrowEdge: .top) {
+                HelixAccountMenu(session: session) { presented = false }
+            }
+            HelixIconButton("gearshape", "Settings (⌘,)") { session.openSettings() }
+                .foregroundStyle(Color.helixMuted)
+        }
+        .onChange(of: session.settingsOpen) { presented = false }
+    }
+}
+
+@MainActor private struct HelixAccountSummary {
+    let title: String
+    let detail: String
+    let signedIn: Bool
+
+    init(_ session: HelixSession, names: HelixAccountNames) {
+        let provider = session.provider
+        signedIn = provider.flag("connected") && !provider.flag("pending_removal")
+        if session.fixture {
+            title = "Test session"
+        } else if provider.string("account").isEmpty {
+            // Before the first reply the account is unknown, not missing.
+            title = provider.isEmpty || session.stopped ? "Account" : "Not signed in"
+        } else {
+            title = names.name(for: provider)
+        }
+        detail = session.stopped ? "The service is stopped"
+            : provider.isEmpty ? "Connecting…"
+            : !signedIn ? "Sign in to start chats"
+            : provider.flag("usage_limited") ? "ChatGPT limit reached" : "Signed in with ChatGPT"
+    }
+}
+
+private struct HelixInitials: View {
+    let account: HelixAccountSummary
+    var size: CGFloat = 24
+
+    var body: some View {
+        Group {
+            if account.signedIn {
+                Text(verbatim: String(account.title.prefix(2)).uppercased())
+                    .font(.system(size: (size * 0.4).rounded(), weight: .semibold))
+            } else {
+                Image(systemName: "person.fill").font(.system(size: size * 0.42)).foregroundStyle(Color.helixMuted)
+            }
+        }
+        .frame(width: size, height: size)
+        .background(Color.helixPress, in: Circle())
+        .accessibilityHidden(true)
+    }
+}
+
+@MainActor struct HelixAccountMenu: View {
+    @ObservedObject private var accountNames = HelixAccountNames.shared
+    @ObservedObject var session: HelixSession
+    let dismiss: () -> Void
+
+    var body: some View {
+        let account = HelixAccountSummary(session, names: accountNames)
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 10) {
+                HelixInitials(account: account, size: 32)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: account.title).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    Text(account.detail).font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+                }
+            }
+            .padding(.horizontal, 9).padding(.vertical, 6)
+            .accessibilityElement(children: .combine)
+            line
+            row("Settings", .gear, hint: "⌘,") { session.openSettings() }
+            row(account.signedIn ? "Manage Account" : "Sign In", .chat) { session.openSettings("chatgpt") }
+            if account.signedIn {
+                row("Usage", .gauge, hint: usage) { session.openSettings("chatgpt") }
+            }
+            line
+            HStack(spacing: 9) {
+                HelixGlyph(.contrast).frame(width: 18).foregroundStyle(Color.helixMuted)
+                Text("Theme")
+                Spacer(minLength: 6)
+                HelixThemeSwitch(appearance: session.appearance)
+            }
+            .padding(.leading, 9).padding(.trailing, 5)
+            .frame(height: 34)
+            row("Check for Updates…", .reset) { session.checkUpdates() }
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(Color.helixConversation)
+        .padding(7)
+        .frame(width: 268)
+        .background(Color.helixPopover)
+    }
+
+    /// The tightest plan limit, the same one the composer shows.
+    private var usage: String {
+        guard let limit = UsageSource.report(for: session.provider)?.current(at: .now)
+            .min(by: { $0.remaining < $1.remaining }) else { return "" }
+        return limit.percent + " left"
+    }
+
+    private var line: some View {
+        Color.helixLine.frame(height: 1).padding(.vertical, 5)
+    }
+
+    private func row(_ title: String, _ icon: HelixIcon, hint: String = "", perform: @escaping () -> Void) -> some View {
+        // Let the menu go first, so a sheet never opens under it.
+        HelixPopoverRow(action: { dismiss(); DispatchQueue.main.async(execute: perform) }) {
+            HelixGlyph(icon).frame(width: 18).foregroundStyle(Color.helixMuted)
+            Text(title)
+            Spacer(minLength: 6)
+            Text(hint).font(.system(size: 11)).monospacedDigit().foregroundStyle(Color.helixMuted)
+        }
+    }
+}
+
+private struct HelixThemeSwitch: View {
+    @ObservedObject var appearance: HelixAppearance
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(HelixTheme.allCases, id: \.self) { theme in
+                let selected = appearance.theme == theme
+                Button { appearance.theme = theme } label: {
+                    Image(systemName: Self.symbol(theme)).font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(selected ? Color.helixConversation : .helixMuted)
+                        .frame(width: 28, height: 22)
+                        .background(selected ? Color.helixSelection : .clear,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(theme.rawValue.capitalized)
+                .accessibilityLabel(theme.rawValue.capitalized + " theme")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private static func symbol(_ theme: HelixTheme) -> String {
+        switch theme {
+        case .system: "display"
+        case .light: "sun.max"
+        case .dark: "moon"
+        }
+    }
+}

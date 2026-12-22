@@ -66,6 +66,7 @@ struct PlanStatus: Decodable {
 struct ChatGPTPanel: View {
     @ObservedObject var session: SettingsSession<PlanStatus>
     let status: PlanStatus
+    var provider: HelixObject = [:]
     @State private var showSignOut = false
     @ObservedObject private var names = HelixAccountNames.shared
 
@@ -105,10 +106,13 @@ struct ChatGPTPanel: View {
             }
         }
         if let id = status.account {
-            if status.connected, status.pending_removal != true, status.plan_enabled || status.usage_limited {
-                plan(id)
+            // Usually empty, so it must not add a second gap below the plan.
+            VStack(alignment: .leading, spacing: 0) {
+                if status.connected, status.pending_removal != true, status.plan_enabled || status.usage_limited {
+                    plan(id)
+                }
+                HelixLegacyUsageRemoval(account: id)
             }
-            HelixLegacyUsageRemoval(account: id)
         }
     }
 
@@ -160,6 +164,7 @@ struct ChatGPTPanel: View {
                     }
                     .help("Open ChatGPT Usage in your default browser.")
                 }
+                if provider.string("account") == id { HelixPlanLimits(provider: provider) }
                 if let issue = status.availabilityIssue {
                     Divider()
                     SettingsRow(issue.title, detail: issue.detail) { checkAgain(id) }

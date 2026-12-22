@@ -55,6 +55,7 @@ struct ConnectionTests {
         try accountNames()
         localNames()
         switchAccountPanes()
+        leavingSettings()
         stoppedSettings()
         instructionsDraft()
         backgroundRegistration()
@@ -124,52 +125,77 @@ struct ConnectionTests {
         precondition(plan.status?.connected == false && mail.status?.configured == false)
     }
 
-    // An existing window can be reopened directly to Gmail while ChatGPT is selected.
-    // Relying on onAppear alone left the new pane empty.
-    static func switchAccountPanes() {
-        let transport = Transport()
-        func settings(_ pane: String) -> HelixSettings {
-            HelixSettings(transport: transport, initialPane: pane, onChange: {}, onStop: {})
-        }
-        let host = NSHostingView(rootView: settings("chatgpt"))
+    private static func window(_ model: HelixSettingsModel) -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 485),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: HelixSettings(model: model))
         window.contentView = host
-        until { transport.sent.contains("provider.status") }
-        window.close()
-        host.rootView = settings("gmail")
+        host.layoutSubtreeIfNeeded()
+        return window
+    }
+
+    /// Opening Settings on another account must load it, and opening them
+    /// without a name returns to the last pane.
+    static func switchAccountPanes() {
+        let transport = Transport()
+        let model = HelixSettingsModel(transport: transport, onChange: {}, onStop: {})
+        model.open("chatgpt")
+        let window = window(model)
+        until { transport.sent.contains("tip.get") }
+        model.open("gmail")
         until { transport.sent.contains("gmail.status") }
         // Opening Background can only inspect the connection. The normal send
         // path could start a stopped service or interact with an account.
-        host.rootView = settings("background")
+        model.open("background")
         until { transport.serviceChecks > 0 }
+        model.open("")
+        precondition(model.pane == .background)
         precondition(transport.sent == ["provider.status", "tip.get", "gmail.status"])
+        window.close()
+    }
+
+    /// Leaving Settings removes the views. The sign-in in progress and the
+    /// unsaved instructions must be there on return.
+    static func leavingSettings() {
+        let transport = Transport()
+        let model = HelixSettingsModel(transport: transport, onChange: {}, onStop: {})
+        model.open("instructions")
+        let first = window(model)
+        until { model.instructions.saved != nil && !model.instructions.pending }
+        model.instructions.draft = "Unsaved"
+        model.open("gmail")
+        until { model.mail.pending == nil && model.mail.status != nil }
+        model.mail.perform("login")
+        until { transport.login != nil }
+        first.contentView = nil
+        first.close()
+        model.open("instructions")
+        let second = window(model)
+        until { !model.instructions.pending }
+        precondition(model.instructions.draft == "Unsaved" && model.mail.pending == "login")
+        model.mail.cancelLogin()
+        until { model.mail.pending == nil }
+        second.close()
     }
 
     /// Merely opening Settings or returning from System Settings must not
-    /// restart a deliberately stopped service. The next start updates the same window.
+    /// restart a deliberately stopped service. The next start updates the open pane.
     static func stoppedSettings() {
         let transport = Transport()
         transport.stopped = true
-        func settings(_ pane: String) -> HelixSettings {
-            HelixSettings(transport: transport, initialPane: pane, serviceStopped: transport.$stopped,
-                          onStart: { transport.stopped = false }, onChange: {}, onStop: {})
-        }
-        let host = NSHostingView(rootView: settings("chatgpt"))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 485),
-                              styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = host
-        host.layoutSubtreeIfNeeded()
+        let model = HelixSettingsModel(transport: transport, serviceStopped: transport.$stopped,
+                                       onStart: { transport.stopped = false }, onChange: {}, onStop: {})
+        model.open("chatgpt")
+        let window = window(model)
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
-        host.rootView = settings("background")
+        model.open("background")
         until { transport.serviceChecks > 0 }
-        host.rootView = settings("instructions")
-        host.layoutSubtreeIfNeeded()
+        model.open("instructions")
+        window.contentView?.layoutSubtreeIfNeeded()
         precondition(transport.sent.isEmpty && transport.stopped)
-        host.rootView = settings("gmail")
-        host.layoutSubtreeIfNeeded()
+        model.open("gmail")
+        window.contentView?.layoutSubtreeIfNeeded()
         transport.stopped = false
         until { transport.sent.contains("gmail.status") }
         precondition(transport.sent == ["gmail.status"])

@@ -76,7 +76,7 @@ private struct HelixQuickItem: Identifiable {
             add("New chat", "⌘N", .compose) { session.newChat() }
             add("Schedules", "⌘2", .clock) { session.show(.scheduled) }
         }
-        add("Settings", "⌘,", .edit) { session.openSettings("chatgpt") }
+        add("Settings", "⌘,", .gear) { session.openSettings() }
         if session.current {
             let shown = session.activityPresented
             add(shown ? "Hide activity" : "Show activity", "⌥⌘I", .panel) {
@@ -84,7 +84,7 @@ private struct HelixQuickItem: Identifiable {
             }
             add("Working memory", "", .memory) { session.inspector = .memory(.current) }
         }
-        add("Toggle sidebar", "⌘B", .sidebar) { session.sidebar.toggle() }
+        if !session.settingsOpen { add("Toggle sidebar", "⌘B", .sidebar) { session.sidebar.toggle() } }
         add("Toggle browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
         add("Find chats", "⌘F", .search) { session.findChat() }
         return items

@@ -348,6 +348,30 @@ private struct CompactContext: View {
     }
 }
 
+/// The limits ChatGPT reported for the selected account, for Settings.
+@MainActor
+struct HelixPlanLimits: View {
+    private let report: UsageSource?
+
+    init(provider: HelixObject) { report = UsageSource.report(for: provider) }
+
+    var body: some View {
+        if let report {
+            TimelineView(.explicit(report.ticks)) { _ in
+                let now = Date.now
+                let windows = report.current(at: now)
+                if !windows.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(windows) { UsageBar(limit: $0, now: now) }
+                    }
+                    .padding(.top, 14)
+                }
+            }
+        }
+    }
+}
+
 private struct UsageBar: View {
     let limit: UsageSource.Window
     let now: Date

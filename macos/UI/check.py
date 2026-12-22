@@ -111,6 +111,30 @@ def standalone(home):
     assert opened["activity"] and closed["activity"]
     assert not unpinned["sidebar_pins"] and linked["thread"] in unpinned["sidebar_nested"]
     print("Passed pinned project chat, saved section and right browser panel with draft retention")
+    # Settings cover the chat in the same window and give it back unchanged.
+    covered = interface(home, [
+        {"cmd": "show", "thread": linked["thread"]}, {"cmd": "editor", "text": draft},
+        {"cmd": "show", "page": "settings", "pane": "instructions"}, view,
+        {"cmd": "escape"}, view, {"cmd": "editor", "expect": draft},
+        {"cmd": "shortcut", "key": ","}, view,
+        {"cmd": "show", "page": "activity"}, view,
+        {"cmd": "show", "page": "settings", "pane": "gmail"}, {"cmd": "show", "thread": other["thread"]}, view,
+        # A result that arrives behind Settings stays new after moving on.
+        {"cmd": "compose", "text": "Check it"}, {"cmd": "show", "page": "settings"},
+        {"cmd": "wait", "status": "completed"}, {"cmd": "show", "thread": linked["thread"]}, view,
+        # In a narrow window the search field lives in the hidden sidebar.
+        {"cmd": "capture", "name": "narrow", "width": 540, "height": 560},
+        {"cmd": "show", "page": "settings"}, {"cmd": "shortcut", "key": "f"}, view,
+    ])
+    shown, left, again, activity, moved, unread, found = [v for v in covered if "settings" in v]
+    assert shown["settings"] == "instructions" and not shown["editor"] and shown["thread"] == linked["thread"]
+    assert left["settings"] == "" and left["editor"] and left["thread"] == linked["thread"]
+    assert again["settings"] == "instructions", "Command-comma should return to the last pane"
+    assert activity["settings"] == "" and activity["activity"]
+    assert moved["settings"] == "" and moved["thread"] == other["thread"]
+    assert unread["settings"] == "" and other["thread"] in unread["unread"]
+    assert found["settings"] == ""
+    print("Passed settings in the main window, Escape and draft retention")
 
 
 def scenario(home):

@@ -61,9 +61,6 @@ struct InstructionsPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Helix sends these instructions with requests from every chat, scheduled task and subagent.")
-                .foregroundStyle(.secondary).lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
             if session.saved != nil {
                 editor
                 HStack(spacing: 12) {
@@ -115,7 +112,7 @@ struct InstructionsPanel: View {
                 }
             }
             .padding(12)
-            .containerRelativeFrame(.vertical) { height, _ in max(240, height - 205) }
+            .containerRelativeFrame(.vertical) { height, _ in max(240, height - 190) }
             .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 12))
             .overlay {
                 RoundedRectangle(cornerRadius: 12)

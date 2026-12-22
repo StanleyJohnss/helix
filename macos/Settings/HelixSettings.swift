@@ -2,8 +2,8 @@ import AppKit
 import Combine
 import SwiftUI
 
-private enum SettingsPane: String, CaseIterable {
-    case appearance, instructions, safety, background, browser, chatgpt, gmail
+enum SettingsPane: String, CaseIterable {
+    case appearance, instructions, browser, background, safety, chatgpt, gmail
 
     var title: String {
         switch self {
@@ -14,6 +14,18 @@ private enum SettingsPane: String, CaseIterable {
         case .gmail: "Gmail"
         case .browser: "Browser & Mac"
         case .background: "Background"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .appearance: "The theme for every window and the text in chats."
+        case .instructions: "What Helix should know or do in every chat, scheduled task and subagent."
+        case .safety: "Optional, for projects you don’t trust."
+        case .chatgpt: "The account and plan your requests use."
+        case .gmail: "The mailbox Helix can work with."
+        case .browser: "How Helix uses websites and apps on this Mac."
+        case .background: "Work that continues with the window closed."
         }
     }
 
@@ -51,138 +63,188 @@ final class SettingsService: ObservableObject {
     }
 }
 
+/// The window keeps this for its whole life. Leaving Settings must not drop
+/// unsaved instructions or a sign-in that continues in the browser.
+@MainActor
+final class HelixSettingsModel: ObservableObject {
+    @Published private(set) var pane = SettingsPane.appearance
+    @Published var setupVisible = false
+    let transport: Transport
+    let service: SettingsService
+    let appearance: HelixAppearance
+    let instructions: InstructionsSession
+    let protection: ServiceSwitch
+    let tip: ServiceSwitch
+    let plan: SettingsSession<PlanStatus>
+    let mail: SettingsSession<MailStatus>
+    let onChange: () -> Void
+    let onStop: () -> Void
+
+    init(transport: Transport, snapshot: [String: Any] = [:], appearance: HelixAppearance? = nil,
+         serviceStopped: Published<Bool>.Publisher? = nil, onStart: (() -> Void)? = nil,
+         onChange: @escaping () -> Void, onStop: @escaping () -> Void) {
+        self.transport = transport
+        self.appearance = appearance ?? HelixAppearance()
+        self.onChange = onChange
+        self.onStop = onStop
+        service = SettingsService(serviceStopped, onStart: onStart)
+        instructions = InstructionsSession(transport)
+        protection = ServiceSwitch("protected", transport)
+        tip = ServiceSwitch("tip", transport) {
+            NotificationCenter.default.post(name: .helixDailyTip, object: nil)
+        }
+        plan = SettingsSession("provider", transport, onChange, initial: snapshot["provider"])
+        mail = SettingsSession("gmail", transport, onChange, initial: snapshot["gmail"])
+    }
+
+    /// An empty name returns to the pane that was open last.
+    func open(_ name: String) { select(SettingsPane(rawValue: name) ?? pane) }
+
+    func select(_ pane: SettingsPane) {
+        self.pane = pane
+        refresh()
+    }
+
+    func refresh() {
+        guard !service.stopped else { return }
+        switch pane {
+        case .instructions: instructions.load()
+        case .safety: protection.load()
+        case .chatgpt: plan.perform("status"); tip.load()
+        case .gmail: mail.perform("status")
+        case .appearance, .background, .browser: break
+        }
+    }
+}
+
+/// Settings take the place of the chat, beside their own sidebar.
 @MainActor
 struct HelixSettings: View {
-    static let initialSize = NSSize(width: 770, height: 612)
-    @State private var selection: SettingsPane
-    @StateObject private var service: SettingsService
-    @StateObject private var appearance: HelixAppearance
-    @StateObject private var instructions: InstructionsSession
-    @StateObject private var protection: ServiceSwitch
-    @StateObject private var tip: ServiceSwitch
-    @StateObject private var plan: SettingsSession<PlanStatus>
-    @StateObject private var mail: SettingsSession<MailStatus>
-    @State private var setupVisible = false
+    @ObservedObject private var model: HelixSettingsModel
+    @ObservedObject private var service: SettingsService
     @State private var setupDestination = SetupDestination.close
-    @FocusState private var focusedPane: SettingsPane?
-    private let onStop: () -> Void
-    private let onChange: () -> Void
-    private let transport: Transport
-    private let requestedPane: SettingsPane
-    private let presentation = UUID()
+    private let provider: HelixObject
 
-    init(transport: Transport, initialPane: String = "chatgpt", snapshot: [String: Any] = [:],
-         appearance: HelixAppearance? = nil, serviceStopped: Published<Bool>.Publisher? = nil,
-         onStart: (() -> Void)? = nil, onChange: @escaping () -> Void, onStop: @escaping () -> Void) {
-        _appearance = StateObject(wrappedValue: appearance ?? HelixAppearance())
-        _instructions = StateObject(wrappedValue: InstructionsSession(transport))
-        _protection = StateObject(wrappedValue: ServiceSwitch("protected", transport))
-        _tip = StateObject(wrappedValue: ServiceSwitch("tip", transport) {
-            NotificationCenter.default.post(name: .helixDailyTip, object: nil)
-        })
-        _service = StateObject(wrappedValue: SettingsService(serviceStopped, onStart: onStart))
-        self.transport = transport
-        self.onStop = onStop
-        self.onChange = onChange
-        requestedPane = SettingsPane(rawValue: initialPane) ?? .chatgpt
-        _selection = State(initialValue: requestedPane)
-        _plan = StateObject(wrappedValue: SettingsSession("provider", transport, onChange, initial: snapshot["provider"]))
-        _mail = StateObject(wrappedValue: SettingsSession("gmail", transport, onChange, initial: snapshot["gmail"]))
+    /// `provider` is the live account state. It carries the plan limits.
+    init(model: HelixSettingsModel, provider: HelixObject = [:]) {
+        self.model = model
+        self.service = model.service
+        self.provider = provider
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Color.helixLine.frame(width: 1)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    Text(selection.title)
-                        .font(.system(size: 22, weight: .semibold))
+        ScrollView {
+            VStack(alignment: .leading, spacing: 26) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(model.pane.title)
+                        .font(.system(size: 24, weight: .semibold))
                         .accessibilityAddTraits(.isHeader)
-                    switch selection {
-                    case .appearance:
-                        AppearancePanel(appearance: appearance)
-                    case .instructions where service.stopped:
-                        service.startRow("Start it to view and edit your instructions.")
-                    case .instructions:
-                        InstructionsPanel(session: instructions)
-                    case .safety where service.stopped:
-                        service.startRow("Start it to view and change protected mode.")
-                    case .safety:
-                        ServiceSwitchPanel(
-                            title: "Protected mode",
-                            detail: """
-                                Optional, for projects you don't trust. Commands run in a sandbox: they see only the chat's project, not your other files, and have no network. \
-                                Web search, MCP, Gmail, Mac control and scheduling are off. \
-                                When protected mode is off, tasks can use all your files and the network without asking.
-                                """,
-                            session: protection)
-                    case .chatgpt where service.stopped, .gmail where service.stopped:
-                        service.startRow("Start it to manage your \(selection.title) account.")
-                    case .chatgpt:
-                        ConnectorPane(session: plan) { ChatGPTPanel(session: plan, status: $0) }
-                        SettingsGroup("Daily card") {
-                            ServiceSwitchPanel(
-                                title: "Daily tip from your chats",
-                                detail: """
-                                    Once a day, when you open an empty chat, Astra writes a tip about your recent work. It uses your ChatGPT plan. \
-                                    Helix sends the titles of up to 8 chats from the last 7 days and the first 300 characters of your latest message in each. \
-                                    Chats that used Gmail, scheduled tasks and messages that look like they hold a password or key are left out. \
-                                    This check can miss one. Turning this off deletes the tip.
-                                    """,
-                                session: tip)
-                        }
-                    case .gmail:
-                        ConnectorPane(session: mail) { GmailPanel(session: mail, status: $0) }
-                    case .background:
-                        BackgroundPanel(transport: transport, service: service, onChange: onChange, onStop: onStop)
-                    case .browser:
-                        BrowserAccessView(service: service)
-                    }
+                    Text(model.pane.summary).foregroundStyle(Color.helixMuted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .frame(maxWidth: 620, alignment: .leading)
-                .padding(.horizontal, 30)
-                .padding(.top, 36)
-                .padding(.bottom, 24)
-                .frame(maxWidth: .infinity)
+                content
             }
-            .helixCleanScroll()
-            .scrollBounceBehavior(.basedOnSize)
-            .id(selection)
-            .onChange(of: selection, initial: true) { refresh(selection) }
+            .buttonStyle(.helixSoft)
+            .frame(maxWidth: 660, alignment: .leading)
+            .padding(.horizontal, 30)
+            .padding(.top, 12)
+            .padding(.bottom, 32)
+            .frame(maxWidth: .infinity)
         }
-        .background(Color.helixCanvas)
-        .helixStandardSurface()
-        .onChange(of: service.stopped) {
-            if !service.stopped { refresh(selection) }
-        }
-        .onChange(of: presentation) {
-            if selection == requestedPane { refresh(requestedPane) }
-            selection = requestedPane
-        }
-        .sheet(isPresented: $setupVisible, onDismiss: {
+        .helixCleanScroll()
+        .scrollBounceBehavior(.basedOnSize)
+        .id(model.pane)
+        .onChange(of: service.stopped) { model.refresh() }
+        .sheet(isPresented: $model.setupVisible, onDismiss: {
             switch setupDestination {
             case .close: break
-            case .settings(let pane): selection = SettingsPane(rawValue: pane) ?? .chatgpt
+            case .settings(let pane): model.open(pane)
             case .restart: SetupDestination.requestRestart()
             }
-            if !service.stopped { onChange() }
+            setupDestination = .close
+            if !service.stopped { model.onChange() }
         }) {
-            HelixSetupView(transport: transport, plan: plan, mail: mail, firstRun: false, service: service) { destination in
+            HelixSetupView(transport: model.transport, plan: model.plan, mail: model.mail, firstRun: false,
+                           service: service) { destination in
                 setupDestination = destination
-                setupVisible = false
+                model.setupVisible = false
             }
         }
-        .frame(minWidth: 680, idealWidth: Self.initialSize.width, minHeight: 485, idealHeight: Self.initialSize.height)
     }
 
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 2) {
+    @ViewBuilder private var content: some View {
+        switch model.pane {
+        case .appearance:
+            AppearancePanel(appearance: model.appearance)
+        case .instructions where service.stopped:
+            service.startRow("Start it to view and edit your instructions.")
+        case .instructions:
+            InstructionsPanel(session: model.instructions)
+        case .safety where service.stopped:
+            service.startRow("Start it to view and change protected mode.")
+        case .safety:
+            SettingsGroup("Sandbox") {
+                ServiceSwitchPanel(
+                    title: "Protected mode",
+                    detail: """
+                        Commands see only the chat's project, not your other files, and have no network. \
+                        Web search, MCP, Gmail, Mac control and scheduling are off. \
+                        When protected mode is off, tasks can use all your files and the network without asking.
+                        """,
+                    session: model.protection)
+            }
+        case .chatgpt where service.stopped, .gmail where service.stopped:
+            service.startRow("Start it to manage your \(model.pane.title) account.")
+        case .chatgpt:
+            ConnectorPane(session: model.plan) { ChatGPTPanel(session: model.plan, status: $0, provider: provider) }
+            SettingsGroup("Daily card") {
+                ServiceSwitchPanel(
+                    title: "Daily tip from your chats",
+                    detail: """
+                        Once a day, when you open an empty chat, Astra writes a tip about your recent work. It uses your ChatGPT plan. \
+                        Helix sends the titles of up to 8 chats from the last 7 days and the first 300 characters of your latest message in each. \
+                        Chats that used Gmail, scheduled tasks and messages that look like they hold a password or key are left out. \
+                        This check can miss one. Turning this off deletes the tip.
+                        """,
+                    session: model.tip)
+            }
+        case .gmail:
+            ConnectorPane(session: model.mail) { GmailPanel(session: model.mail, status: $0) }
+        case .background:
+            BackgroundPanel(transport: model.transport, service: service, onChange: model.onChange, onStop: model.onStop)
+        case .browser:
+            BrowserAccessView(service: service)
+        }
+    }
+}
+
+@MainActor
+struct HelixSettingsSidebar: View {
+    @ObservedObject private var model: HelixSettingsModel
+    @ObservedObject private var plan: SettingsSession<PlanStatus>
+    @ObservedObject private var mail: SettingsSession<MailStatus>
+    @FocusState private var focusedPane: SettingsPane?
+    private let onSelect: () -> Void
+    private let onBack: () -> Void
+
+    init(model: HelixSettingsModel, onSelect: @escaping () -> Void, onBack: @escaping () -> Void) {
+        self.model = model
+        plan = model.plan
+        mail = model.mail
+        self.onSelect = onSelect
+        self.onBack = onBack
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HelixNavRow("Back", "chevron.left", hint: "esc", action: onBack)
+                .padding(.bottom, 8)
             ForEach(SettingsPane.allCases, id: \.self) { pane in
                 if pane == .appearance { heading("Preferences") }
-                if pane == .chatgpt { heading("Accounts").padding(.top, 18) }
-                SettingsNavigationButton(pane.title, symbol: pane.symbol, selected: pane == selection) {
-                    selection = pane
+                if pane == .chatgpt { heading("Accounts") }
+                HelixNavRow(pane.title, pane.symbol, selected: pane == model.pane) {
+                    model.select(pane)
+                    onSelect()
                 }
                 .focused($focusedPane, equals: pane)
                 .onMoveCommand { direction in
@@ -190,75 +252,27 @@ struct HelixSettings: View {
                     guard direction == .up || direction == .down, let index = panes.firstIndex(of: pane) else { return }
                     let next = index + (direction == .up ? -1 : 1)
                     guard panes.indices.contains(next) else { return }
-                    selection = panes[next]
-                    focusedPane = selection
+                    model.select(panes[next])
+                    focusedPane = panes[next]
                 }
             }
             Spacer(minLength: 12)
-            Divider().padding(.horizontal, 8).padding(.bottom, 6)
-            SettingsNavigationButton("Set Up Helix…", symbol: "slider.horizontal.3") {
-                setupDestination = .close
-                setupVisible = true
+            Color.helixLine.frame(height: 1).padding(.horizontal, -8)
+            HelixNavRow("Set Up Helix…", "slider.horizontal.3") {
+                onSelect()
+                model.setupVisible = true
             }
             .disabled(plan.pending != nil || mail.pending != nil)
+            .padding(.vertical, 9)
         }
-        .padding(10)
-        .padding(.top, 36)
-        .frame(width: 188)
-        .background(Color.helixSidebar)
     }
 
     private func heading(_ title: String) -> some View {
-        Text(title).font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
-            .padding(.leading, 10).padding(.bottom, 5)
-    }
-
-    private func refresh(_ pane: SettingsPane) {
-        guard !service.stopped else { return }
-        if pane == .instructions { instructions.load() }
-        if pane == .safety { protection.load() }
-        if pane == .chatgpt { plan.perform("status"); tip.load() }
-        if pane == .gmail { mail.perform("status") }
-    }
-}
-
-private struct SettingsNavigationButton: View {
-    let title: String
-    let symbol: String
-    let selected: Bool
-    let action: () -> Void
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-
-    init(_ title: String, symbol: String, selected: Bool = false, action: @escaping () -> Void) {
-        self.title = title
-        self.symbol = symbol
-        self.selected = selected
-        self.action = action
-    }
-
-    var body: some View {
-        Button {
-            hovering = false
-            action()
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: symbol).frame(width: 17).accessibilityHidden(true)
-                Text(title).fontWeight(selected ? .medium : .regular)
-            }
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 33, alignment: .leading)
-            .background(selected ? Color.primary.opacity(0.092) : (hovering && isEnabled) ? .helixTint : .clear,
-                        in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .onHover { hovering = $0 && isEnabled }
-        .onChange(of: isEnabled) { _, enabled in if !enabled { hovering = false } }
-        .onDisappear { hovering = false }
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        Text(title).font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Color.helixMuted).accessibilityAddTraits(.isHeader)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .padding(.top, 10)
     }
 }
 
