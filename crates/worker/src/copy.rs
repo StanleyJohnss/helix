@@ -138,9 +138,10 @@ pub fn refresh(layout: &Layout) -> Result<()> {
                 }
             }
             (None, Some(b)) if b.kind == Kind::File => {
-                if remove_file(&work, rel).is_ok() {
-                    remove_file(&base.root, rel)?;
-                }
+                let Ok(()) = remove_file(&work, rel) else {
+                    continue;
+                };
+                remove_file(&base.root, rel)?;
             }
             _ => {}
         }

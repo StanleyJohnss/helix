@@ -104,14 +104,13 @@ fn check_manifest(root: &Path, manifest: &Path, text: &str) -> Result<()> {
             check_tables(root, dir, target)?;
         }
     }
-    if let Some(workspace) = doc.get("workspace").and_then(toml::Value::as_table) {
-        if let Some(deps) = workspace
+    if let Some(workspace) = doc.get("workspace").and_then(toml::Value::as_table)
+        && let Some(deps) = workspace
             .get("dependencies")
             .and_then(toml::Value::as_table)
-        {
-            for (name, spec) in deps {
-                check_dependency(root, dir, name, spec)?;
-            }
+    {
+        for (name, spec) in deps {
+            check_dependency(root, dir, name, spec)?;
         }
     }
     ensure!(
