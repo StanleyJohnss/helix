@@ -479,8 +479,11 @@ async fn execute_turn(
         } else {
             Value::Null
         };
-        let result = tools::execute(app, r, id, name, parsed, cancel).await;
-        let data = match result {
+        let mut selected = String::new();
+        let result =
+            tools::execute_with_preview(app, r, id, name, parsed, cancel, Some(&mut selected))
+                .await;
+        let mut data = match result {
             Ok(value) => value,
             Err(e) => {
                 json!({"error":clip(&e.to_string(),2048),"operation_id":id})
@@ -492,10 +495,6 @@ async fn execute_turn(
             } else {
                 "done"
             };
-            db.execute(
-                "UPDATE calls SET status=?,result=? WHERE id=?",
-                params![status, data.to_string(), id],
-            )?;
             // The service stopped this call. The rest may depend on it.
             if app.shutdown.is_cancelled() {
                 skip_remaining(db, turn)?;
@@ -509,7 +508,16 @@ async fn execute_turn(
                 &data,
                 elapsed,
                 cancel.is_cancelled(),
-            )
+            )?;
+            // Only the model sees the selection. Persist it once for every replay.
+            if status == "done" && !selected.is_empty() {
+                sources::select_preview(&mut data, selected);
+            }
+            db.execute(
+                "UPDATE calls SET status=?,result=? WHERE id=?",
+                params![status, data.to_string(), id],
+            )?;
+            Ok(())
         })?;
     }
     if cancel.is_cancelled() {

@@ -92,8 +92,8 @@ fn classify(protected: bool, name: &str, args: &Value) -> Class {
         (
             "memory",
             Some(
-                "index" | "search" | "read" | "bytes" | "image" | "history" | "edit" | "undo"
-                | "restore" | "compact" | "stats" | "help",
+                "index" | "search" | "plan" | "recall" | "read" | "bytes" | "image" | "history"
+                | "edit" | "undo" | "restore" | "compact" | "stats" | "help",
             ),
         ) => Class::Internal,
         ("workspace", Some("bash" | "code" | "patch" | "image" | "wait_file" | "fetch"))

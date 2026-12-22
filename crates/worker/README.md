@@ -88,6 +88,12 @@ Bash, Code Mode and stdio MCP servers start with umask `022`. Ordinary files def
 
 Helix keeps its own OAuth credentials in Keychain. The launcher closes inherited service descriptors and removes the one-time update handshake from tool environments. Avoid printing private data. Command output flows unchanged to a private file with an 8 KiB preview. Code Mode holds the result of each nested Bash call in memory, so direct large downloads to files. Helix stops jobs whose output exceeds 128 MiB. Interactive input uses a queue of eight and a three-second delivery deadline. A timed-out write may leave partial input.
 
+For successful Bash and Code Mode calls, Helix can send a numbered excerpt to the model. Above 8 KiB, it selects the first and last eight lines, changes after runs of identical lines, recognized diagnostics and matches from the latest user message or assignment and the command. It includes one line on either side of a match. At 2–8 KiB it only shortens repetitive output or output with a match in the middle. The excerpt must save at least 512 bytes. It may miss relevant lines.
+
+Selection runs while copying the transcript and costs CPU for large text files. Failed commands, binary output, oversized lines and selections that do not fit keep the usual preview. The timeline and nested `tool()` calls also retain that preview. The model’s copy stays fixed on replay.
+
+Add `# CCM_FULL` to a Bash command or `// CCM_FULL` to a Code Mode script to keep the usual head and tail. This respects the existing preview limit. Use [memory read or recall](../memory/README.md#planning-a-batch) with the returned `source_id` to check the original.
+
 The project picker and patch helper exclude the app, update channel and service database as direct targets. These checks do not constrain arbitrary Bash commands. Each job has a process group. The helper monitors the service and the service stops the group before reaping its leader. Cancellation never uses a PID loaded from disk. A process that creates its own session can outlive the job. On completion, timeout or cancellation, Helix saves the output already in the pipes and closes its read ends without waiting for detached writers.
 
 ## Verification

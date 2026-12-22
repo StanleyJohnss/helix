@@ -17,23 +17,100 @@ pub fn last_request(
     let (input, cached, output) = db
         .query_row(
             "SELECT input,cached,output FROM requests
-         WHERE run=? AND kind='model' AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+         WHERE run=? AND kind='model' AND status='completed' AND attempts=1 AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1",
             [run],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?
         .unwrap_or_default();
-    let (window, source) = match (model, window) {
-        (_, Some(n)) => (Some(n), "catalog"),
-        (None | Some("gpt-6.3-astra"), None) => (Some(REFERENCE_WINDOW), "reference"),
-        _ => (None, "unknown"),
-    };
-    let reserve = window.map_or(RESERVE, |n| RESERVE.min(n / 8));
+    let (window, source) = window_size(model, window);
+    let reserve = reserve(window.unwrap_or(REFERENCE_WINDOW));
     let mut report = helix_memory::request_budget(window, input, cached, output, reserve);
     report["window_source"] = json!(source);
     report["run"] = json!(run);
     report["model"] = json!(model);
     Ok(report)
+}
+
+fn window_size(model: Option<&str>, window: Option<u64>) -> (Option<u64>, &'static str) {
+    match (model, window) {
+        (_, Some(n)) => (Some(n), "catalog"),
+        (None | Some("gpt-6.3-astra"), None) => (Some(REFERENCE_WINDOW), "reference"),
+        _ => (None, "unknown"),
+    }
+}
+
+fn reserve(window: u64) -> u64 {
+    RESERVE.min(window / 8)
+}
+
+// Follow-ups use the same history. Never mix a subagent's window, another
+// account, research, title generation or a sum across transport retries into it.
+fn recent_inputs(db: &Connection, r: &Run, count: usize) -> Result<Vec<u64>> {
+    // Nearly all turns only need this run's last two samples. Use its partial
+    // index instead of sorting all requests in a long conversation each time.
+    let mut samples = db
+        .prepare_cached(
+            "SELECT input FROM requests WHERE run=? AND kind='model' AND status='completed'
+         AND attempts=1 AND input IS NOT NULL ORDER BY rowid DESC LIMIT ?",
+        )?
+        .query_map(params![r.id, count], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if samples.len() < count && r.parent.is_none() {
+        let mut older = db.prepare_cached(
+            "SELECT q.input FROM requests q JOIN runs r ON r.id=q.run
+             WHERE r.thread=?1 AND r.parent IS NULL AND r.rowid < (SELECT rowid FROM runs WHERE id=?2)
+               AND r.account=?3 AND r.model IS ?4 AND q.kind='model' AND q.status='completed'
+               AND q.attempts=1 AND q.input IS NOT NULL ORDER BY q.rowid DESC LIMIT ?5",
+        )?;
+        for input in older.query_map(
+            params![r.thread, r.id, r.account, r.model, count - samples.len()],
+            |row| row.get(0),
+        )? {
+            samples.push(input?);
+        }
+    }
+    Ok(samples)
+}
+
+pub fn context_plan(db: &Connection, r: &Run, root: &Path, args: &Value) -> Result<Value> {
+    let last = last_request(db, &r.id, r.model.as_deref(), r.context_window)?;
+    let mut increases: Vec<u64> = recent_inputs(db, r, 17)?
+        .windows(2)
+        .filter_map(|pair| pair[0].checked_sub(pair[1]).filter(|n| *n > 0))
+        .collect();
+    increases.sort_unstable();
+    let growth = (increases.len() >= 4).then(|| {
+        let n = increases.len();
+        increases[(n - 1) / 2].midpoint(increases[n / 2])
+    });
+    r.history(db, root).plan(args, &last, growth)
+}
+
+fn reminders(db: &Connection, r: &Run, input: &mut Vec<Value>) -> Result<()> {
+    // Put changing guidance after replay. A changing instructions field
+    // invalidates the prefix even when the model hasn't edited any outputs.
+    let mut notes = Vec::new();
+    if r.turns > 0 && (r.turns % 20 == 0 || r.budget - r.turns < 6) {
+        notes.push(format!("Remaining local request budget: {}. Check history and task status with memory and jobs.", r.budget - r.turns));
+    }
+    if let (Some(window), source) = window_size(r.model.as_deref(), r.context_window)
+        && let [used, prior @ ..] = recent_inputs(db, r, 2)?.as_slice()
+    {
+        let previous = prior.first().copied().unwrap_or(0);
+        let near = window - reserve(window);
+        let crossed = [150, 200, 230, 300, 330].into_iter().any(|point| {
+            let mark = window.saturating_mul(point) / 350;
+            previous < mark && *used >= mark
+        });
+        if *used >= near || crossed {
+            notes.push(format!("Last input: {used}/{window} tokens ({source}). Growth and cache estimates: memory plan."));
+        }
+    }
+    if !notes.is_empty() {
+        input.push(json!({"role":"assistant","content":format!("[Helix Runtime]\n{}", json!({"notes":notes}))}));
+    }
+    Ok(())
 }
 
 pub fn context_state(db: &Connection, r: &Run, root: &Path) -> Result<Value> {
@@ -120,18 +197,7 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
     } else {
         instructions.push_str("Commands use the owner's files, environment and network. Prefer web_search when available. Cite verified links beside claims.");
     }
-    // Changing notes go last, so instructions and history stay a stable
-    // prefix. They use the service's own label, like working memory.
-    let mut notes = vec![];
-    if r.turns > 0 && (r.turns % 20 == 0 || r.budget - r.turns < 6) {
-        notes.push(format!("Remaining local request budget: {}. Check history and task status with memory and jobs.", r.budget - r.turns));
-    }
-    if last_request(db, &r.id, r.model.as_deref(), r.context_window)?["near_limit"] == true {
-        notes.push("Last reported input was near the reference window. Memory edits and exact source retrieval are available before the next request.".into());
-    }
-    if !notes.is_empty() {
-        input.push(json!({"role":"assistant","content":format!("[Helix Runtime]\n{}", json!({"notes":notes}))}));
-    }
+    reminders(db, r, &mut input)?;
     let instructions = with_owner_guidance(db, instructions)?;
     let mut tools = tools::definitions(r);
     let mut body = json!({"model":r.model});
@@ -289,6 +355,19 @@ impl Stream {
     }
 }
 
+/// Build the input and authorize any missing excerpts in the same transaction.
+pub(super) fn prepare_request(
+    db: &Connection,
+    r: &Run,
+    app: &Service,
+) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
+    runtime::receive(app, db, r)?;
+    let body = request(r, db, app)?;
+    let input = body["input"].as_array().context("Missing replay")?;
+    let recall = r.history(db, &app.root).prepare_auto_recall(input)?;
+    Ok((body, recall))
+}
+
 pub async fn respond(
     app: &App,
     r: &Run,
@@ -304,23 +383,27 @@ pub async fn respond(
     // Waiting agents retain neither replay data nor an early copy of the inbox.
     // Intake and registration commit together after the run is revalidated.
     let public = research.is_some();
-    let (request, started) = app.transaction(|db| {
+    let (mut request, recall, started) = app.transaction(|db| {
         r.check(db)?;
-        let body = match research {
-            Some(query) => query,
-            None => {
-                runtime::receive(app, db, r)?;
-                request(r, db, app)?
-            }
+        let (body, recall) = match research {
+            Some(query) => (query, None),
+            None => prepare_request(db, r, app)?,
         };
         ensure!(!cancel.is_cancelled(), "Cancelled");
         let started = chrono::Utc::now().timestamp_millis();
         db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,?,?,?,'pending')", params![turn, r.id, r.revision, if public { "search" } else { "model" }, started])?;
-        Ok((body, started))
+        Ok((body, recall, started))
     })?;
     let (sender, mut rx) = mpsc::channel::<Value>(64);
     let attempts = helix_provider::Attempts::default();
-    let response = provider(app, r, request, sender, cancel, public, attempts.clone());
+    // Read the files off the database lock. The usual cancellation and request
+    // accounting paths also cover a stop or revision change during the read.
+    let response = async {
+        if let Some(plan) = recall {
+            sources::auto_recall(app, r, plan, &mut request, cancel).await?;
+        }
+        provider(app, r, request, sender, cancel, public, attempts.clone()).await
+    };
     tokio::pin!(response);
     let mut stream = Stream::default();
     let mut interval = tokio::time::interval(Duration::from_millis(50));

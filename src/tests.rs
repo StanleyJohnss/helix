@@ -559,6 +559,12 @@ async fn context_usage_excludes_research_and_preserves_unknown_cache() -> Result
                 params![uuid(), run.id, kind, input, cached],
             )?;
         }
+        // The sum over admission attempts is usage, not a window measurement.
+        db.execute(
+            "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached,output,attempts)
+             VALUES(?,?,1,'model',1,'completed',160,120,7,2)",
+            params![uuid(), run.id],
+        )?;
         db.execute(
             "INSERT INTO jobs(id,run,revision,args,status,started)
              VALUES('active',?1,1,'{}','running',0),('old',?1,1,'{}','completed',0)",
@@ -577,6 +583,7 @@ async fn context_usage_excludes_research_and_preserves_unknown_cache() -> Result
     assert_eq!(stats["active_jobs"][0]["id"], "active");
     let view = commands::handle(&app, "snapshot", &json!({"thread":run.thread}), &uuid()).await?;
     assert_eq!(&view["context_state"]["last_request"], last);
+    assert_eq!(view["runs"][0]["usage"]["last_input"], 80);
     app.db
         .lock()
         .execute("UPDATE requests SET cached=NULL WHERE kind='model'", [])?;
@@ -2542,5 +2549,131 @@ async fn window_delta_keeps_edits_appends_and_late_usage_in_the_right_chat() -> 
     let full = commands::handle(&app, "snapshot", &unchanged, &uuid()).await?;
     assert!(full["runs_after"].is_null());
     assert_eq!(full["runs"], late["runs"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn context_planning_preserves_the_prefix_until_a_selected_batch_is_applied() -> Result<()> {
+    let (_tmp, app, mut run) = setup().await?;
+    run.context_window = Some(350_000);
+    let before = app.transaction(|db| {
+        let memory = run.history(db, &app.root);
+        for n in 0..2 {
+            let call = json!({"type":"function_call","name":"workspace","arguments":"{}","call_id":n.to_string()});
+            let result = json!({"type":"function_call_output","call_id":call["call_id"],"output":format!("trace {n}").repeat(1000)});
+            memory.exchange(&format!("step{n}"), &[call], &[result])?;
+        }
+        for size in [146000,147000,148000,149000,150000] {
+            db.execute(
+                "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached)
+                 VALUES(?,?,1,'model',?,'completed',?,140000)",
+                params![uuid(),run.id,size,size],
+            )?;
+        }
+        inference::request(&run, db, &app)
+    })?;
+    let cancel = CancellationToken::new();
+    let command = |args| tools::execute(&app, &run, "memory-test", "memory", args, &cancel);
+    let page = command(json!({"op":"plan"})).await?;
+    assert_eq!(page["last_request"]["cached_tokens"], 140000);
+    assert_eq!(page["growth_tokens_per_request"], 1000);
+    assert_eq!(page["estimated_requests_to_reserve"], 157);
+    let ids = json!([page["outputs"][0]["id"], page["outputs"][1]["id"]]);
+    // Dropping only the old result invalidates the newer one. Dropping the
+    // two together leaves just the much smaller calls and markers to read.
+    let early = command(json!({"op":"plan","hide":[ids[1]],"steps":1})).await?;
+    assert_eq!(early["preview"]["pays_off_in_steps"], false);
+    let plan = command(json!({"op":"plan","hide":ids,"steps":1})).await?;
+    assert_eq!(plan["preview"]["count"], 2);
+    assert_eq!(plan["preview"]["pays_off_in_steps"], true);
+    assert!(
+        plan["preview"]["cold_break_even_requests"]
+            .as_u64()
+            .unwrap()
+            > 1
+    );
+    assert!(plan["preview"]["estimated_saved_tokens"].as_u64().unwrap() > 3000);
+    assert_eq!(inference::request(&run, &app.db.lock(), &app)?, before);
+    command(json!({"op":"edit","base":plan["revision"],"hide":ids})).await?;
+    let after = inference::request(&run, &app.db.lock(), &app)?;
+    assert!(!after["input"].to_string().contains("trace "));
+    assert_eq!(before["instructions"], after["instructions"]);
+    assert!(
+        before["input"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("150000")
+    );
+    let db = app.db.lock();
+    db.execute(
+        "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached)
+                VALUES(?,?,1,'model',151000,'completed',151000,150000)",
+        params![uuid(), run.id],
+    )?;
+    let followup = inference::request(&run, &db, &app)?;
+    assert_eq!(followup["instructions"], before["instructions"]);
+    assert_eq!(
+        followup["input"],
+        json!(run.history(&db, &app.root).input()?)
+    );
+    db.execute(
+        "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached)
+         VALUES(?,?,1,'model',200000,'completed',310000,150000)",
+        params![uuid(), run.id],
+    )?;
+    let near = inference::context_plan(&db, &run, &app.root, &json!({"op":"plan"}))?;
+    assert_eq!(near["estimated_requests_to_reserve"], 0);
+    assert_eq!(near["last_request"]["near_limit"], true);
+    assert_eq!(near["revision"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_recall_quotes_only_missing_evidence_from_visible_commands() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    let noise = "ordinary row 🕓\n".repeat(600);
+    let text = format!("retryDelayLegacy=2\n{noise}retryDelay=17\n{noise}");
+    let source = app.transaction(|db| {
+        let m = run.history(db, &app.root);
+        let source = m.archive_bytes("transcript", text.as_bytes(), "bash", false)?;
+        let data =
+            json!({"ok":true,"bytes":text.len(),"preview":m.preview(&source)?,"source_id":source});
+        m.exchange(
+            "command",
+            &[json!({"type":"function_call","name":"workspace","call_id":"log","arguments":"{}"})],
+            &[json!({"type":"function_call_output","call_id":"log","output":data.to_string()})],
+        )?;
+        m.user("new", "What was retryDelay?")?;
+        Ok(source)
+    })?;
+    let cancel = CancellationToken::new();
+    let (mut body, recall) = app.transaction(|db| inference::prepare_request(db, &run, &app))?;
+    sources::auto_recall(&app, &run, recall.unwrap(), &mut body, &cancel).await?;
+    let hint = body["input"].as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(hint["role"], "assistant");
+    let hits: Value = serde_json::from_str(s(&hint["content"]).split_once('\n').unwrap().1)?;
+    assert_eq!(hits[0]["source_id"], source);
+    assert!(s(&hits[0]["text"]).contains("retryDelay=17"));
+    assert_eq!(body, inference::request(&run, &app.db.lock(), &app)?);
+    let pending = app.transaction(|db| {
+        let m = run.history(db, &app.root);
+        let pending = m.prepare_auto_recall(&m.input()?)?.unwrap();
+        let page = m.command(json!({"op":"plan"}))?;
+        m.command(json!({"op":"edit","hide":[page["outputs"][0]["id"]]}))?;
+        Ok(pending)
+    })?;
+    let (mut hidden, recall) = app.transaction(|db| inference::prepare_request(db, &run, &app))?;
+    assert!(recall.is_none());
+    sources::auto_recall(&app, &run, pending, &mut hidden, &cancel).await?;
+    assert!(!hidden.to_string().contains("retryDelay=17"));
+    let db = app.db.lock();
+    let m = run.history(&db, &app.root);
+    m.command(json!({"op":"undo"}))?;
+    m.exchange(
+        "answer",
+        &[json!({"role":"assistant","content":"Done"})],
+        &[],
+    )?;
+    assert!(m.prepare_auto_recall(&m.input()?)?.is_none());
     Ok(())
 }

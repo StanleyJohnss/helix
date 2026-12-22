@@ -27,6 +27,32 @@ fn excerpt_stops_at_eof_without_inventing_a_final_line() -> Result<()> {
 }
 
 #[test]
+fn recall_preserves_exact_utf8_across_chunks_and_verifies_the_whole_source() -> Result<()> {
+    let (dir, db) = setup()?;
+    let memory = Memory::new(&db, dir.path(), "project", "thread", "run");
+    let needle = "🧭[x]";
+    // Split the second match inside its first character, in a single long line.
+    let prefix = format!("{needle}{}", "x".repeat(65_534 - needle.len()));
+    let original = format!("{prefix}{needle}αβγδ{}", "y".repeat(65_536));
+    let id = memory.archive_bytes("log", original.as_bytes(), "log", false)?;
+    let args = json!({"op":"recall","id":id,"query":needle,"offset":1,"limit":12});
+    let excerpt = memory.command(args.clone())?;
+    assert_eq!(excerpt["source"]["id"], id);
+    assert_eq!(excerpt["offset"], prefix.len() - 2);
+    assert_eq!(excerpt["match_offset"], prefix.len());
+    assert_eq!(excerpt["text"], format!("xx{needle}α"));
+    let next = memory.command(json!({
+        "op":"recall","source_id":id,"offset":excerpt["next"],"limit":6
+    }))?;
+    assert_eq!(next["text"], "βγδ");
+
+    let path = dir.path().join("evidence").join(&id);
+    fs::write(path, format!("{}!", &original[..original.len() - 1]))?;
+    assert!(memory.command(args).is_err());
+    Ok(())
+}
+
+#[test]
 fn detached_command_checks_cancellation_during_the_read() -> Result<()> {
     let (dir, db) = setup()?;
     let memory = Memory::new(&db, dir.path(), "project", "thread", "run");
@@ -448,6 +474,11 @@ fn omitting_a_job_transcript_preserves_status_and_original_pointer() -> Result<(
             .iter()
             .any(|b| b["id"] == job && b["hideable"] == "job_output")
     );
+    let plan = m.command(json!({"op":"plan","hide":[job]}))?;
+    let jobs = m.command(json!({"op":"plan"}))?;
+    assert_eq!(jobs["outputs"][0]["source_id"], source);
+    assert_eq!(jobs["outputs"][0]["id"], job);
+    assert_eq!(jobs["outputs"][0]["call_id"], "job-a");
     m.command(json!({"op":"compact"}))?;
     let compact = m.input()?;
     let body = compact[0]["content"].as_str().unwrap();
@@ -463,7 +494,8 @@ fn omitting_a_job_transcript_preserves_status_and_original_pointer() -> Result<(
         assert!(body.contains(key));
     }
     assert_eq!(compact[1], plain[1]);
-    assert!(m.stats()?["history_bytes"].as_u64().unwrap() < full_size);
+    let saved = full_size - m.stats()?["history_bytes"].as_u64().unwrap();
+    assert_eq!(plan["preview"]["saved_bytes"], saved);
     assert!(m.command(json!({"op":"edit","hide":[answer]})).is_err());
     assert_eq!(
         m.command(json!({"op":"read","id":source}))?["text"],

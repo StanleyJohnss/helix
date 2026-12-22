@@ -8,31 +8,53 @@ Search returns the text as recorded, including quoted tool output and any text a
 
 Give every incoming item a stable key within the run. Record user messages and answers with `user` or `user_item` and events with `signal`. Once calls finish, pass the ordered provider output and its matching results to `exchange`. Missing, duplicate or extra results prevent insertion. Astra selects the exchanges, attachment bodies and completed job output to keep in the next `input()`. User instructions, corrections and event identities survive compaction.
 
-The `memory` tool identifies eligible blocks with `hideable` in the index. For an `upload`, use the file source ID. A multi-file message keeps its original instructions, filenames and source IDs. For `job_output`, use the signal ID. The event retains the job ID, status, exit details, timestamps and transcript pointer. Use `show` to put a body back, or read selected lines from the archive. For an `exchange`, use its block ID. Each call and its result travel together.
+The `memory` tool identifies eligible blocks with `hideable` in the index. For an `upload`, use the file source ID. A multi-file message keeps its original instructions, filenames and source IDs. For `job_output`, use the signal ID. The event retains the job ID, status, exit details, timestamps and transcript pointer. Use `show` to put a body back, or read selected lines from the archive. An `exchange` ID removes the entire turn from replay. Use an output ID from `plan` to replace one result with a marker while keeping its call, `call_id`, adjacent results, reasoning and assistant text.
 
 On first open, Helix indexes earlier messages and job events in SQLite. It records an abbreviated version only for recognized service envelopes. This costs additional storage for the retained text and metadata. A fully omitted upload no longer requires decoding the original image on each call. Unrecognized formats replay intact. Upload keys include the message key and file position, such as `upload:{key}:{index}`. Queued uploads become searchable on intake. For text uploads use `Attachment {name} (source {id}):` followed by a newline and the content or its preview. Earlier labels remain readable.
 
 | Operation | Input and effect |
 | --- | --- |
 | `index` | List accessible blocks, sizes, observation times, run IDs, selection, note and revision. Pass `next` as `before` to continue. |
+| `plan` | List up to 16 eligible results in the current chat, newest first. Pass `next` as `before`. Supply `hide` instead to estimate a particular batch. Optional `steps` gives the expected number of future requests. |
 | `search` | Supply a single-line `query`. Matches literal text by default. Add `"regex":true` to use ripgrep regular expressions. Returns up to eight matches per file with source, thread, run and line numbers. Pass `next` as `before` for older blocks. |
 | `read` | Supply `id` and optional inclusive, one-based `start` and `end`. Defaults to 40 lines. A page stops at EOF or 500 lines and must fit in 64 KiB. The response includes the actual last line and a `next` cursor when more lines exist. |
+| `recall` | Read a short UTF-8 excerpt from one source, even inside a long line. Supply `id`, an optional literal `query`, zero-based byte `offset` and a byte `limit` (default 2,048, maximum 32,768). A match at or after the offset gives `match_offset`. A miss returns empty text. Continue with `next` as `offset` and omit `query`. |
 | `bytes` | Supply `id`, byte `offset` and optional `limit` up to 32 KiB for a base64 range, including binary attachments. |
 | `image` | Supply an image or screenshot `id` to show the archived image to Astra. The service returns its source ID, MIME type and image bytes. |
 | `edit` | Supply an optional `base` revision, `hide` and `show` eligible IDs, replacement `note` and ordered `evidence` objects with `id`, `start` and `end`. Select excerpts across permitted sources. |
 | `history`, `undo`, `restore` | Inspect the revision log or a chosen `revision`. Undo or restore saves a new revision. |
 | `compact` | On request, omit eligible payloads except `keep` IDs. Retain user instructions, event metadata, notes, selected source references and originals. This local fallback does not call a summarizer. |
-| `stats` | Count archive bytes, active history bytes and hidden payloads. The service adds `last_request`, `run_usage`, `elapsed_seconds`, `active_jobs` and `active_agents`. |
+| `stats` | Compare this thread's `history_bytes_before_edits` and active `history_bytes` in serialized blocks. Both exclude separate notes, selected excerpts and tool definitions. Archive bytes cover all accessible sources. The service adds `last_request`, `run_usage`, `elapsed_seconds`, `active_jobs` and `active_agents`. |
 
 For example, `{"op":"search","query":"(?i)latency [0-9]+ ms","regex":true}` looks across the accessible archive. Inspect a match with `{"op":"read","id":"…","start":12,"end":18}`.
 
-`last_request` measures the last reported model input in this run. It includes `input_tokens`, `cached_tokens`, `cache_share` (a fraction of input), `output_tokens`, the window size and its source. Missing readings are null. `run_usage` counts all reported tokens for this run, including separate research and title calls. `missing` flags incomplete totals. The window warning leaves up to 65,536 tokens or one eighth of the window, whichever is smaller. It does not initiate compaction. The local archive size is independent of token counts and plan limits.
+`last_request` reports the most recent completed, single-attempt main input with usage in this run. Retry totals still count toward usage. It includes `input_tokens`, `cached_tokens`, `cache_share` (a fraction of input), `output_tokens`, the window size and its source. Missing readings are null. `run_usage` counts all reported tokens for this run, including separate research and title calls. `missing` flags incomplete totals. The window warning leaves up to 65,536 tokens or one eighth of the window, whichever is smaller. It does not initiate compaction. The local archive size is independent of token counts and plan limits.
 
 Open **View → Working Memory** to read `memory.md` or switch to its Markdown source. **Version history** opens earlier versions without changing the model’s context.
 
-The `read`, `bytes` and `image` operations also accept `source_id` in place of `id`. Optional tool fields accept `null` as an omitted value. To clear an existing note, supply an empty string. To clear the evidence selection, supply an empty array.
+The `read`, `recall`, `bytes` and `image` operations also accept `source_id` in place of `id`. Optional tool fields accept `null` as an omitted value. To clear an existing note, supply an empty string. To clear the evidence selection, supply an empty array.
 
 A requested edit validates the entire selection before publication. The service passes `checkout().path()` to a worker as `HELIX_CONTEXT_DIR`. It contains `memory.md` and a `context.json` with `base`, `hidden` and `evidence`. If the selection exceeds 256 KiB, `hidden` shows a read-only count. Edit the full set with the memory tool. The worker can still update notes and selected excerpts. Call `apply` only for a still-current, completed command. It rejects forged roles, stale revisions, links in the checkout, invalid sources and oversized edits. Notes are limited to 64 KiB. Ordered excerpts are limited to 64 entries and 128 KiB in total. Changed context prefixes may lose provider cache or encrypted reasoning reuse.
+
+## Planning a batch
+
+Helix implements the [CCM approach by Kiwunaka](https://github.com/Kiwunaka/codex-context-manager/blob/b1862768c137ebcb49b3198fe4523adb0c2e41e8/docs/design.md) in Rust using its own service, archive and revision history. [Command previews](../worker/README.md) are selected once on delivery. Subsequent changes to past results require an explicit edit.
+
+1. Call `{"op":"plan"}`. Each row identifies a result with `id`, its tool and call, `source_id` for retrieval, `hidden` and potential `saved_bytes`. The preview covers the visible rows on the page. Images, Ask and control receipts, failed commands and results too small to shrink are excluded from individual output selection.
+2. Use the returned IDs in a dry run such as `{"op":"plan","hide":["o42.0","o42.1"],"steps":80}`. It returns an estimate without another page of results or a change to the revision.
+3. If both outputs have served their purpose, use the latest revision as `base`, for example `{"op":"edit","base":3,"hide":["o42.0","o42.1"]}`. A single batch changes the prefix once. Use `{"op":"edit","base":4,"show":["o42.0"]}` to restore the original preview, or `{"op":"recall","id":"…","query":"queueBackoffDelay"}` with the source ID to consult the transcript. A whole turn omitted by `compact` can be restored by exchange ID or revision.
+
+The preview counts the bytes removed after replacements. It estimates tokens at four serialized bytes per token. For a saving of S tokens and L retained tokens from the earliest changed result onward, the illustrative 20:1 cold-to-warm input ratio gives `break_even_requests = max(1, ceil(19 × L / S))`. The cold case assumes loss of the entire measured prefix. Both scenarios assume otherwise warm requests, similar replies and no compaction. Images, opaque reasoning, selected excerpts and subsequent tool calls can change the outcome. These are estimates for comparing choices. Only reported server usage measures cache hits. Subscription charges cannot be inferred from this calculation.
+
+For successful text jobs the plan lists the completion event, leaving its job ID, status and transcript pointer in replay when hidden. Queued jobs and requests waiting for owner approval remain visible when selecting individual results. Existing projections retain their IDs. `pays_off_before_reserve` compares warm break-even with the forecast. With `steps` supplied, `pays_off_in_steps` stays false if the task is too short and is unknown if a positive estimate would require reaching or passing the projected reserve.
+
+The service estimates growth from the median of at least four positive differences among the last 17 completed single-attempt model inputs in this conversation for the same account and model. Child runs have separate samples. The estimate stops at the window reserve. Reminders follow the 150, 200, 230, 300 and 330 thousand token milestones scaled to the window from a 350 thousand token reference. The reserve warning remains active near the limit. These messages follow replay so the fixed instructions stay stable.
+
+## Automatic recall
+
+For the first request after a new user message, Helix looks for exact quoted phrases and identifiers such as `retryDelay` and `retry_delay` in shortened Bash and Code Mode results, including completed background jobs. The query comes from the latest message text. Attachments and Ask replies do not supply query terms. Results already present in a preview need no lookup. Hidden outputs, other chats and agent threads stay outside this automatic search.
+
+To limit latency, Helix considers up to eight terms and checks up to 48 recent transcripts fitting a 16 MiB total. Matching is case-sensitive and respects identifier boundaries. Up to four short excerpts (384 bytes each) arrive as historical data with source IDs, observation times and byte offsets. They can be stale. The service verifies each transcript off the database lock and drops pending excerpts if the context changes. The hint is transient. It never edits notes or rewrites earlier calls. For missing details or larger logs use `search`, `read` or `recall` directly.
 
 ## Reading during a run
 
@@ -43,6 +65,8 @@ Resolve the current owner and call `prepare_read`, `prepare_source` or `prepare_
 Helix looks for `rg` in the app bundle, then on the service’s `PATH`, then in `/opt/homebrew/bin` and `/usr/local/bin`. Search considers up to 480 text sources or 128 MiB at a time. A larger single file gets its own page. Each batch of up to 48 files uses a separate `rg` process with a 30-second timeout. Cancellation or timeout stops the process group and reaps the child. File verification and search run without the database lock.
 
 ## Storage and recovery
+
+On first open, the service indexes existing exchanges in `memory_views` inside the startup transaction. This takes time and extra disk space proportional to history. Large text results can replay from a reduced copy. Mixed results with images store replacement strings only. The original blocks and transcript files remain unchanged.
 
 The [version 6 service migration](../../src/migration_006_archive.sql) retains existing source IDs and file sharing. It indexes earlier lead chat records for cross-chat search when the run’s workspace matches the current project and there is no recorded move boundary. The upgrade rewrites the archive metadata table inside the startup transaction. Large histories can take longer to open and temporarily need extra disk space.
 
@@ -64,8 +88,13 @@ A revision boundary records which selections predate the move. The original revi
 cargo test -p helix-memory -j 2
 cargo clippy -p helix-memory --all-targets -j 2 -- -D warnings
 cargo run -p helix-memory --example memory_experiment -j 2
+cargo run --release --locked -p helix-memory --example context_experiment -j 2
 ```
 
-The experiment creates a 22,001-line log, removes the input file, records 120 independent exchanges, changes the reading from 3 to 11, corrects an early hypothesis, closes SQLite and reopens it. All three runs retain the public API constraint and correction. The fixture rereads the changed file. Compact-only input lacks the multiplier and yields no answer. Archive search and a line read recover 17 and compute 187. A selected excerpt and a reverted note retain the same evidence with zero retrieval calls after restart.
+`memory_experiment` creates a 22,001-line log, removes the input file, records 120 independent exchanges, changes the reading from 3 to 11, corrects an early hypothesis, closes SQLite and reopens it. All three runs retain the public API constraint and correction. The fixture rereads the changed file. Compact-only input lacks the multiplier and yields no answer. Archive search and a line read recover 17 and compute 187. A selected excerpt and a reverted note retain the same evidence with zero retrieval calls after restart.
+
+`context_experiment` creates 2,000 scripted turns with a command and a synthetic 40-line log in each. Four edits hide 1,750 outputs. After reopening SQLite it checks every user message and call pair, retrieves 100 exact excerpts from hidden transcripts and restores the entire input. It compares the final serialized input arrays only. The scripted controls and probes do not consume model calls.
+
+The [Astra benchmark](../../docs/context-benchmark.md) compares head-and-tail and adaptive previews locally. Its optional live mode consumes plan quota.
 
 **Verified locally.** SQLite, files, replay and ripgrep are real. The experiment scripts the selection, parsing and calculation. It measures evidence availability. Astra's judgment, native compaction, cache behavior and subscription cost require separate live checks.

@@ -560,6 +560,8 @@ fn refused(world: &World, foreign_source: &str) -> Vec<Value> {
         json!({"name":"workspace","args":{"op":"fetch","tool":"npm"}}),
         json!({"name":"workspace","args":{"op":"fetch","tool":"cargo; true"}}),
         json!({"name":"memory","args":{"op":"read","id":foreign_source}}),
+        json!({"name":"memory","args":{"op":"recall","id":foreign_source}}),
+        json!({"name":"memory","args":{"op":"plan","hide":[foreign_source]}}),
         json!({"name":"memory","args":{"op":"bytes","id":foreign_source}}),
         json!({"name":"memory","args":{"op":"image","id":foreign_source}}),
         json!({"name":"memory","args":{"op":"edit","evidence":[{"id":foreign_source}]}}),

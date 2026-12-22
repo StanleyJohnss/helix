@@ -17,6 +17,12 @@ use uuid::Uuid;
 
 use super::{FAMILY_BLOCK, Memory};
 
+#[path = "auto_recall.rs"]
+mod auto_recall;
+
+#[path = "preview.rs"]
+mod preview;
+
 const PAGE: usize = 48;
 const EXCERPT_BYTES: u64 = 64 * 1024;
 const PREVIEW_HALF: u64 = 4096;
@@ -72,6 +78,15 @@ impl Block {
         cancelled: &dyn Fn() -> bool,
         mut destination: impl Write,
     ) -> Result<File> {
+        self.verify_chunks(root, cancelled, |buf| Ok(destination.write_all(buf)?))
+    }
+
+    fn verify_chunks(
+        &self,
+        root: &Path,
+        cancelled: &dyn Fn() -> bool,
+        mut consume: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<File> {
         let path = object_path(root, &self.id)?;
         let mut file =
             private_file(&path).context("Source unavailable. The archive is incomplete.")?;
@@ -90,7 +105,7 @@ impl Block {
                 "Source changed. The archive is incomplete."
             );
             digest.update(&buffer[..n]);
-            destination.write_all(&buffer[..n])?;
+            consume(&buffer[..n])?;
         }
         ensure!(
             size == self.bytes && format!("{:x}", digest.finalize()) == self.digest,
@@ -123,6 +138,11 @@ struct Owner {
 
 enum ReadRequest {
     One(Block, Operation),
+    AutoRecall {
+        blocks: Vec<Block>,
+        terms: Vec<String>,
+        revision: i64,
+    },
     Search {
         blocks: Vec<Block>,
         query: String,
@@ -133,10 +153,18 @@ enum ReadRequest {
 
 enum Operation {
     Lines(Excerpt),
+    Recall(Recall),
     Bytes { offset: u64, limit: u64 },
     Image,
     Command,
     Source(u64),
+}
+
+#[derive(Deserialize)]
+struct Recall {
+    query: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
 }
 
 /// Read results can only be unwrapped after checking for moves or deletions
@@ -144,6 +172,7 @@ enum Operation {
 pub struct ReadResult {
     owner: Owner,
     digests: String,
+    revision: Option<i64>,
     value: Value,
 }
 
@@ -153,6 +182,12 @@ impl ReadResult {
             self.owner == memory.owner(),
             "The source owner changed during the read."
         );
+        if let Some(revision) = self.revision {
+            ensure!(
+                memory.current()?.number == revision,
+                "Context changed during automatic recall."
+            );
+        }
         let stale: bool = memory.db.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM json_each(?4) AS scan
@@ -180,7 +215,16 @@ impl ReadPlan {
         ensure!(!cancelled(), "Cancelled");
         let root = &self.owner.root;
         let mut digests = serde_json::Map::new();
+        let mut revision = None;
         let value = match self.request {
+            ReadRequest::AutoRecall {
+                blocks,
+                terms,
+                revision: base,
+            } => {
+                revision = Some(base);
+                auto_recall::excerpts(root, blocks, terms, &cancelled, &mut digests)
+            }
             ReadRequest::Search {
                 blocks,
                 query,
@@ -202,6 +246,7 @@ impl ReadPlan {
         ensure!(!cancelled(), "Cancelled");
         Ok(ReadResult {
             owner: self.owner,
+            revision,
             digests: serde_json::to_string(&digests)?,
             value,
         })
@@ -349,19 +394,23 @@ impl Write for Writer<'_> {
 
 impl Memory<'_> {
     pub(super) fn record(&self, key: &str, kind: &str, items: &[&Value]) -> Result<String> {
+        let encoded = serde_json::to_string(items)?;
+        let size = encoded.len();
         let blob = Blob {
             kind,
             label: kind,
             // A child uses its run ID as a private thread key. Project peers
             // can look up a lead's text, never another chat's replay items.
             shared: !self.project.starts_with("chat:") && self.thread != self.run,
-            items: Some(serde_json::to_string(items)?),
+            items: Some(encoded),
         };
         let id = self.save(key, blob, |file| {
             file.write_all(&searchable(items.iter().copied()))?;
             Ok(())
         })?;
-        if matches!(kind, "signal" | "user") {
+        if kind == "exchange" {
+            super::replay::exchange_view(self.db, &id, items, size)?;
+        } else {
             super::replay::register(self.db, &id)?;
         }
         Ok(id)
@@ -689,7 +738,7 @@ impl Memory<'_> {
             .context("Unknown or unavailable source.")
     }
 
-    fn plan(&self, request: ReadRequest) -> ReadPlan {
+    fn read_plan(&self, request: ReadRequest) -> ReadPlan {
         ReadPlan {
             owner: self.owner(),
             request,
@@ -703,11 +752,11 @@ impl Memory<'_> {
             block.run == self.run && block.kind == "file",
             "Command not found"
         );
-        Ok(self.plan(ReadRequest::One(block, Operation::Command)))
+        Ok(self.read_plan(ReadRequest::One(block, Operation::Command)))
     }
 
     pub fn prepare_source(&self, id: &str, start: u64) -> Result<ReadPlan> {
-        Ok(self.plan(ReadRequest::One(
+        Ok(self.read_plan(ReadRequest::One(
             self.block(id)?,
             Operation::Source(start.max(1)),
         )))
@@ -725,14 +774,15 @@ impl Memory<'_> {
             Some("read") => Operation::Lines(serde_json::from_value(json!({
                 "id":id, "start":args["start"], "end":args["end"]
             }))?),
+            Some("recall") => Operation::Recall(Recall::deserialize(args)?),
             Some("bytes") => Operation::Bytes {
                 offset: args["offset"].as_u64().unwrap_or(0),
                 limit: args["limit"].as_u64().unwrap_or(16_384),
             },
             Some("image") => Operation::Image,
-            _ => bail!("Expected a read, bytes, image or search operation."),
+            _ => bail!("Expected a read, recall, bytes, image or search operation."),
         };
-        Ok(self.plan(ReadRequest::One(self.block(id)?, op)))
+        Ok(self.read_plan(ReadRequest::One(self.block(id)?, op)))
     }
 
     fn prepare_search(&self, args: &Value) -> Result<ReadPlan> {
@@ -747,7 +797,7 @@ impl Memory<'_> {
             "Search for a single line of up to 4096 bytes."
         );
         let (blocks, next) = self.page(args, true)?;
-        Ok(self.plan(ReadRequest::Search {
+        Ok(self.read_plan(ReadRequest::Search {
             blocks,
             query: query.into(),
             regex,
@@ -808,8 +858,8 @@ impl Memory<'_> {
             .map(|block| {
                 let mut value = block.info();
                 value["hidden"] = json!(memory.state.hidden.contains(&block.id));
-                if let Some(kind) = choices.get(&block.id) {
-                    value["hideable"] = json!(kind);
+                if let Some(payload) = choices.get(&block.id) {
+                    value["hideable"] = json!(payload.kind);
                 }
                 value
             })
@@ -953,8 +1003,83 @@ impl Block {
                 Ok(result)
             }
             Operation::Lines(excerpt) => self.lines(root, &excerpt, cancelled),
+            Operation::Recall(request) => self.recall(root, request, cancelled),
             Operation::Bytes { offset, limit } => self.bytes(root, offset, limit, cancelled),
         }
+    }
+
+    /// Locate a literal even on very long lines. Collect the excerpt during
+    /// verification so its bytes and the bytes used for the digest agree.
+    fn recall(&self, root: &Path, request: Recall, cancelled: &dyn Fn() -> bool) -> Result<Value> {
+        let size = usize::try_from(self.bytes)?;
+        let offset = request.offset.unwrap_or(0);
+        let limit = request.limit.unwrap_or(2048);
+        let query = request.query.as_deref();
+        ensure!(
+            !self.binary,
+            "This source is binary. Use bytes to select a range."
+        );
+        ensure!(
+            offset <= size && (1..=32_768).contains(&limit),
+            "Use an offset within the source and a byte limit from 1 to 32768."
+        );
+        ensure!(
+            query.is_none_or(|q| !q.is_empty() && q.len() <= limit),
+            "Use a nonempty literal that fits within the requested byte limit."
+        );
+
+        let mut window = Vec::new();
+        let mut base = 0;
+        let mut answer = None;
+        self.verify_chunks(root, cancelled, |chunk| {
+            if answer.is_some() {
+                return Ok(());
+            }
+            window.extend_from_slice(chunk);
+            let eof = base + window.len() == size;
+            let text = match std::str::from_utf8(&window) {
+                Ok(text) => text,
+                Err(e) if !eof && e.error_len().is_none() => {
+                    std::str::from_utf8(&window[..e.valid_up_to()])?
+                }
+                Err(_) => bail!("Invalid UTF-8. Use bytes for an exact byte range."),
+            };
+            let from = offset.saturating_sub(base);
+            let target = if from > text.len() {
+                None
+            } else if let Some(q) = query {
+                let start = text.ceil_char_boundary(from);
+                text[start..].find(q).map(|i| start + i)
+            } else {
+                Some(text.floor_char_boundary(from))
+            };
+            if let Some(pos) = target {
+                let before = query.map_or(0, |q| (limit - q.len()) / 2);
+                let start = text.ceil_char_boundary(pos.saturating_sub(before));
+                if eof || start + limit <= text.len() {
+                    let end = text.floor_char_boundary(start + limit);
+                    ensure!(
+                        start < end || base + start == size,
+                        "Increase the limit to fit the first character."
+                    );
+                    answer = Some(json!({
+                        "source": self.info(), "text": &text[start..end], "offset": base + start,
+                        "match_offset": query.map(|_| base + pos),
+                        "next": (base + end < size).then_some(base + end)
+                    }));
+                    return Ok(());
+                }
+            }
+            // Keep enough context for a match or excerpt split across chunks,
+            // including an incomplete trailing UTF-8 character.
+            let trim = text.floor_char_boundary(text.len().saturating_sub(limit));
+            window.drain(..trim);
+            base += trim;
+            Ok(())
+        })?;
+        Ok(answer.unwrap_or_else(|| json!({
+            "source": self.info(), "text": "", "offset": offset, "match_offset": null, "next": null
+        })))
     }
 
     fn lines(&self, root: &Path, excerpt: &Excerpt, cancelled: &dyn Fn() -> bool) -> Result<Value> {
@@ -990,7 +1115,7 @@ impl Block {
             }
             ensure!(
                 bytes.len() as u64 <= EXCERPT_BYTES,
-                "Excerpt exceeds 64 KiB. Select fewer lines or read a byte range."
+                "Excerpt exceeds 64 KiB. Select fewer lines or use recall with a query or byte offset."
             );
             last = number;
         }
