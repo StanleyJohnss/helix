@@ -1160,6 +1160,58 @@ async fn a_search_needs_a_safe_public_citation_to_count_as_verified() -> Result<
 }
 
 #[tokio::test]
+async fn native_media_reaches_the_plan_and_only_definite_refusals_are_reported() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    let body = json!({
+        "input":[{"role":"user","content":[
+            {"type":"input_text","text":"Inspect these recordings."},
+            {"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="},
+            {"type":"input_video_reference","execution":"client","video_id":"source"}
+        ]}],
+        "tools":[{"type":"function","name":"jobs"},{"type":"video_read","execution":"client"}]
+    });
+    let call = json!({"type":"video_metadata_call","execution":"client","call_id":"meta","video_id":"source"});
+    server.complete(json!([call]), Value::Null);
+    let reply = run(&provider, &account, body.clone()).await?;
+    assert_eq!(reply["output"][0], call);
+    let request = server.calls.lock().unwrap()[1].json();
+    assert_eq!(request["input"], body["input"]);
+    assert_eq!(request["tools"][0], body["tools"][1]);
+    assert_eq!(request["tools"][1]["type"], "namespace");
+
+    let invalid = json!({"error":{"code":"invalid_value","param":"input[0].content[1].type",
+        "message":"Invalid input: data:audio/wav;base64,AA=="}});
+    let refusals = [
+        (
+            json!({"error":{"code":"unsupported_tool","param":"tools[0].type"}}),
+            Some("video"),
+        ),
+        (invalid.clone(), Some("audio")),
+        (
+            json!({"error":{"code":"subscription_sharing_unsupported_capability","message":"Audio/video input is not supported."}}),
+            Some("both"),
+        ),
+        (
+            json!({"error":{"code":"unsupported_tool","param":"tools[1].type"}}),
+            None,
+        ),
+        (
+            json!({"error":invalid["error"],"usage":{"input_tokens":3}}),
+            None,
+        ),
+    ];
+    for (failure, expected) in &refusals {
+        server.push(400, failure);
+        let error = run(&provider, &account, body.clone()).await.unwrap_err();
+        assert_eq!(rejected_media(&error), *expected, "{error}");
+        assert!(!error.to_string().contains("AA=="));
+    }
+    assert_eq!(server.calls.lock().unwrap().len(), 2 + refusals.len());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_real_continuation_preserves_the_native_deadline_and_usage() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
     server.models();

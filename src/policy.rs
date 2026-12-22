@@ -88,12 +88,12 @@ pub enum Decision {
 /// line here is refused, so a forgotten class cannot run silently.
 fn classify(protected: bool, name: &str, args: &Value) -> Class {
     match (name, args["op"].as_str()) {
-        ("help" | "ask" | "artifact" | "wait" | "jobs" | "agent", _) => Class::Internal,
+        ("help" | "ask" | "config" | "artifact" | "wait" | "jobs" | "agent", _) => Class::Internal,
         (
             "memory",
             Some(
-                "index" | "search" | "read" | "bytes" | "image" | "history" | "edit" | "undo"
-                | "restore" | "compact" | "stats" | "help",
+                "index" | "search" | "read" | "bytes" | "image" | "video" | "history" | "edit"
+                | "undo" | "restore" | "compact" | "stats" | "help",
             ),
         ) => Class::Internal,
         ("workspace", Some("bash" | "code" | "patch" | "image" | "wait_file" | "fetch"))

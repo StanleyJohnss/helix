@@ -26,6 +26,7 @@ mod broker;
 mod calendar;
 mod chats;
 mod commands;
+mod config;
 mod copies;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;
@@ -33,6 +34,7 @@ mod followups;
 mod history;
 mod inference;
 mod ipc;
+mod media;
 mod policy;
 #[path = "../macos/System/power.rs"]
 mod power;
@@ -111,6 +113,7 @@ struct Service {
 
 impl Service {
     async fn open(root: PathBuf, fixture: bool) -> Result<App> {
+        config::init(&root)?;
         let mut db = Connection::open(root.join("history.sqlite3"))?;
         let startup = store::init(&mut db, &root)?;
         // Existing tests exercise every tool. Protected mode has its own tests.

@@ -247,6 +247,19 @@ pub async fn response(
                 }
             } else if let Some(text) = item.as_str() {
                 output.push(message(text, "final_answer"));
+            } else if matches!(s(&item["type"]), media::METADATA | media::READ) {
+                let mut call = item.clone();
+                if call["video_id"].is_null() {
+                    let video = request["input"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|i| i["content"].as_array().into_iter().flatten())
+                        .find(|part| part["type"] == "input_video_reference")
+                        .context("Expected an attached video")?;
+                    call["video_id"] = video["video_id"].clone();
+                }
+                output.push(call);
             } else if matches!(
                 s(&item["type"]),
                 "message" | "reasoning" | "web_search_call"

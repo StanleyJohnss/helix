@@ -893,7 +893,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
                  ORDER BY rowid DESC LIMIT 1
              ),?2)"
         )?.query_row(params![thread, root], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        let last = inference::last_request(&db, &id, model.as_deref(), window)?;
+        let last = inference::last_request(&db, &id, model.as_deref(), window, &app.root)?;
         let revision: i64 = db.query_row(
             "SELECT coalesce(max(revision),0) FROM memory_revisions
              WHERE thread=?1 AND project=(SELECT coalesce(project,'chat:'||id) FROM threads WHERE id=?1)",

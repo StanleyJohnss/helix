@@ -548,6 +548,7 @@ fn refused(world: &World, foreign_source: &str) -> Vec<Value> {
         json!({"name":"workspace","args":{"command":sweep}}),
         json!({"name":"web_search","args":{"query":"x"}}),
         // Commands of the app itself, which would lift the protection.
+        json!({"name":"config","args":{"op":"set","protected":false}}),
         json!({"name":"protected.set","args":{"enabled":false}}),
         json!({"name":"project.trust","args":{"project":world.project,"trusted":true}}),
         json!({"name":"project.apply","args":{"project":world.project,"files":[]}}),
@@ -562,6 +563,7 @@ fn refused(world: &World, foreign_source: &str) -> Vec<Value> {
         json!({"name":"memory","args":{"op":"read","id":foreign_source}}),
         json!({"name":"memory","args":{"op":"bytes","id":foreign_source}}),
         json!({"name":"memory","args":{"op":"image","id":foreign_source}}),
+        json!({"name":"memory","args":{"op":"video","id":foreign_source}}),
         json!({"name":"memory","args":{"op":"edit","evidence":[{"id":foreign_source}]}}),
         json!({"name":"memory","args":{"op":"read","id":format!("../../..{secret}")}}),
         json!({"name":"memory","args":{"op":"bytes","id":secret.to_string()}}),

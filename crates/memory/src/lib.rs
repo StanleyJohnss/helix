@@ -5,6 +5,7 @@
 
 mod archive;
 mod context;
+pub mod media;
 mod replay;
 mod search;
 
@@ -12,8 +13,8 @@ use std::{cell::OnceCell, path::Path};
 
 use anyhow::{Result, bail, ensure};
 pub use archive::{
-    FileSlot, PreparedFile, ReadPlan, ReadResult, collect, delete_project, delete_thread,
-    reassign_thread,
+    FileSlot, PreparedFile, ReadPlan, ReadResult, VideoPlan, collect, delete_project,
+    delete_thread, reassign_thread,
 };
 pub use context::{Checkout, request_budget};
 use rusqlite::Connection;
@@ -158,29 +159,49 @@ impl<'a> Memory<'a> {
     /// Store all provider output in order, followed by all local call results.
     /// An incomplete pair is a service recovery obligation and cannot be hidden.
     pub fn exchange(&self, key: &str, output: &[Value], results: &[Value]) -> Result<String> {
-        let mut open = std::collections::HashSet::new();
+        let mut open = std::collections::HashMap::new();
         for item in output {
             ensure!(
-                item.is_object()
-                    && item.get("role").is_none_or(|r| r == "assistant")
-                    && item["type"] != "function_call_output",
+                item.is_object() && item.get("role").is_none_or(|r| r == "assistant"),
                 "Invalid provider output item."
             );
-            if item["type"] == "function_call" {
-                let id = call_id(item)?;
-                ensure!(open.insert(id), "Duplicate function call.");
-            }
-        }
-        for result in results {
+            let expected = match item["type"].as_str() {
+                Some("function_call") => "function_call_output",
+                Some("video_read_call") if item["execution"] == "client" => {
+                    "video_read_call_output"
+                }
+                Some("video_metadata_call") if item["execution"] == "client" => {
+                    "video_metadata_call_output"
+                }
+                Some(
+                    "function_call_output"
+                    | "video_read_call_output"
+                    | "video_metadata_call_output",
+                ) => bail!("Invalid provider output item."),
+                _ => continue,
+            };
             ensure!(
-                result["type"] == "function_call_output"
-                    && result.get("role").is_none()
-                    && (result["output"].is_string() || result["output"].is_array())
-                    && open.remove(call_id(result)?),
-                "Expected one result for each function call."
+                open.insert(call_id(item)?, expected).is_none(),
+                "Duplicate tool call."
             );
         }
-        ensure!(open.is_empty(), "A function call still needs a result.");
+        for result in results {
+            let expected = open
+                .remove(call_id(result)?)
+                .ok_or_else(|| anyhow::anyhow!("Unexpected tool result."))?;
+            let body = &result["output"];
+            ensure!(
+                result["type"] == expected
+                    && result.get("role").is_none()
+                    && if expected == "function_call_output" {
+                        body.is_string() || body.is_array()
+                    } else {
+                        result["execution"] == "client" && (body.is_string() || body.is_object())
+                    },
+                "Expected one matching result per tool call."
+            );
+        }
+        ensure!(open.is_empty(), "A tool call still needs a result.");
         let items: Vec<_> = output.iter().chain(results).collect();
         self.record(key, "exchange", &items)
     }
@@ -205,7 +226,7 @@ fn call_id(item: &Value) -> Result<&str> {
     item["call_id"]
         .as_str()
         .filter(|id| !id.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Function call ID is missing."))
+        .ok_or_else(|| anyhow::anyhow!("Tool call ID is missing."))
 }
 
 fn evidence(label: &str, value: &Value) -> Result<Value> {

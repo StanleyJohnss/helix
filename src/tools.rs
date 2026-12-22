@@ -32,6 +32,11 @@ pub fn definitions(r: &Run) -> Vec<Value> {
             json!({"op":text,"id":text,"query":text}),
         ),
         tool(
+            "config",
+            "Read Helix limits with {}. Only on an explicit owner request, the interactive lead may set context_window (tokens) or max_subagents (per task) across all chats with op:'set'.",
+            json!({"op":{"enum":["get","set"]},"context_window":{"type":"integer","minimum":1},"max_subagents":{"type":"integer","minimum":0}}),
+        ),
+        tool(
             "artifact",
             "Interactive reply with title, description and data. Types: html, chart, diagram, simulation, mockup.",
             json!({"type":text,"title":text,"description":text,"data":{"type":"object"}}),
@@ -113,7 +118,11 @@ pub fn title(name: &str, a: &Value) -> &'static str {
         },
         "gmail" => "Gmail",
         "research" => "Searching the web",
+        media::READ => "Reading a video segment",
+        media::METADATA => "Checking video details",
         "schedule" => "Scheduling a task",
+        "config" if a["op"] == "set" => "Changing Helix limits",
+        "config" => "Checking Helix limits",
         "memory" => "Working with saved context",
         "agent" => "Starting an agent",
         "ask" => "Asking a question",
@@ -234,7 +243,19 @@ pub async fn execute(
                 "behavior":"seconds alone waits for any event or timeout. An event with a timeout resumes on the first. User input may wake the chat early. This never wakes the Mac.",
                 "note":"Briefly tell the user what you will do next in their language. Omit private details."
             }),
-            "memory" => helix_memory::help(),
+            "config" => json!({
+                "get":"Read the global preferences with {}. See memory stats for the effective window, which also respects the model limit.",
+                "set":"Only when the owner explicitly asks. Supply one or both fields. Changes persist and apply on the next request or delegation. Zero max_subagents disables new agents. Keep selected context within context_window using memory edits.",
+                "agents":"Queued, running, waiting and paused agents count until finished. Zero disables new agents.",
+                "defaults":config::Config::default(),
+            }),
+            "memory" => {
+                let mut help = helix_memory::help();
+                help["video"] = json!(
+                    "When native video is unavailable, use {op:'video',id} for metadata. Add start_seconds, end_seconds and optional fps (default 1) to see silent frames from that interval."
+                );
+                help
+            }
             "gmail" => helix_gmail::help(),
             "schedule" => {
                 json!({"fields":"{title,prompt,date:YYYY-MM-DD,time:HH:MM,zone:IANA,repeat:once|daily|weekdays|weekly,wake?:bool}. Uses the current account, model and effort. Each run starts in a new chat. Set wake only if the owner wants the Mac to wake up.",
@@ -263,10 +284,12 @@ pub async fn execute(
             }
             _ => json!(definitions(r)),
         }),
+        "config" => config::tool(app, r, a),
         "research" => research::search(app, r, cancel, &a).await,
         "ask" => {
             app.transaction(|db| Ok(json!({"accepted":true,"question":ask(db,r,&a["questions"])?})))
         }
+        "memory" if a["op"] == "video" => media::frames(app, r, &a, cancel).await,
         "memory" if matches!(s(&a["op"]), "read" | "bytes" | "image" | "search") => {
             sources::tool(app, r, &a, cancel).await
         }
@@ -428,6 +451,18 @@ fn spawn_child(
         .unwrap_or_default();
     let result = app.transaction(|db| {
         parent.check(db)?;
+        // Count and reserve together, including calls from concurrent Code Mode jobs.
+        let limit = config::load(&app.root)?.max_subagents;
+        ensure!(limit > 0, "Subagents are disabled. Continue the task yourself.");
+        let active: usize = db.query_row(
+            "SELECT count(*) FROM runs WHERE parent=? AND status IN ('ready','running','waiting','paused')",
+            [&parent.id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            active < limit,
+            "This task has {active} unfinished subagents (limit {limit}). Use wait with {{for:'child'}} or continue independently."
+        );
         // Earlier calls of this turn may have reserved or returned requests.
         let current = Run::get(db, &parent.id)?;
         // The lead keeps at least one request to read its children's results.

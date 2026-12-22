@@ -13,6 +13,7 @@ pub fn last_request(
     run: &str,
     model: Option<&str>,
     window: Option<u64>,
+    root: &Path,
 ) -> Result<Value> {
     let (input, cached, output) = db
         .query_row(
@@ -28,8 +29,20 @@ pub fn last_request(
         (None | Some("gpt-6.3-astra"), None) => (Some(REFERENCE_WINDOW), "reference"),
         _ => (None, "unknown"),
     };
+    let settings = config::load(root);
+    let configured = settings
+        .as_ref()
+        .map(|c| c.context_window)
+        .unwrap_or_else(|_| config::Config::default().context_window);
+    let (window, source) = match window {
+        Some(n) if n <= configured => (Some(n), source),
+        _ => (Some(configured), "config"),
+    };
     let reserve = window.map_or(RESERVE, |n| RESERVE.min(n / 8));
     let mut report = helix_memory::request_budget(window, input, cached, output, reserve);
+    if let Err(error) = settings {
+        report["config_error"] = json!(error.to_string());
+    }
     report["window_source"] = json!(source);
     report["run"] = json!(run);
     report["model"] = json!(model);
@@ -38,7 +51,7 @@ pub fn last_request(
 
 pub fn context_state(db: &Connection, r: &Run, root: &Path) -> Result<Value> {
     let mut stats = r.context(db, root)?.stats()?;
-    stats["last_request"] = last_request(db, &r.id, r.model.as_deref(), r.context_window)?;
+    stats["last_request"] = last_request(db, &r.id, r.model.as_deref(), r.context_window, root)?;
     let run = one(db,
         "SELECT json_object('elapsed_seconds',max(0,coalesce(ended,?1)-started),
             'usage',json_object('input_tokens',input,'cached_tokens',cached,'output_tokens',output,
@@ -126,14 +139,22 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
     if r.turns > 0 && (r.turns % 20 == 0 || r.budget - r.turns < 6) {
         notes.push(format!("Remaining local request budget: {}. Check history and task status with memory and jobs.", r.budget - r.turns));
     }
-    if last_request(db, &r.id, r.model.as_deref(), r.context_window)?["near_limit"] == true {
-        notes.push("Last reported input was near the reference window. Memory edits and exact source retrieval are available before the next request.".into());
+    let last = last_request(db, &r.id, r.model.as_deref(), r.context_window, &app.root)?;
+    instructions.push_str(&format!(" Manage working context within {} tokens using memory edits. Preserve the owner's instructions and source IDs.", last["context_window"]));
+    if let Some(error) = last["config_error"].as_str() {
+        notes.push(format!("{error}. Using the default context budget. Tell the owner. Leave the file intact unless asked to repair it."));
+    }
+    if last["near_limit"] == true {
+        notes.push(format!("Last input used {} of {} tokens. Save progress and trim context with memory before further work.", last["input_tokens"], last["context_window"]));
     }
     if !notes.is_empty() {
         input.push(json!({"role":"assistant","content":format!("[Helix Runtime]\n{}", json!({"notes":notes}))}));
     }
     let instructions = with_owner_guidance(db, instructions)?;
     let mut tools = tools::definitions(r);
+    if media::Attachments::from_input(&input).has_video() {
+        tools.push(json!({"type":"video_read","execution":"client"}));
+    }
     let mut body = json!({"model":r.model});
     body["input"] = Value::Array(input);
     body["instructions"] = Value::String(instructions);
