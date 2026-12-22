@@ -23,6 +23,29 @@ Each pass prints JSON. Run without concurrent builds. The fixture workload launc
 - Frame latency covers a full windowed snapshot round trip, view update, forced display and Core Animation flush in the test window. This measures client-side presentation work, without measuring scan-out to the display. The p95 uses the nearest rank. A small sample is a smoke check.
 - After shutdown, the sampler compares PID and process start ticks together to avoid counting an unrelated process reusing a PID. A surviving observed process fails the run.
 
+## Long histories and parallel agents on PR #1
+
+Build the optimized fixture as above. Use `/usr/bin/python3 -B scripts/long_load.py` for one chat or add `--parallel` for three waves of five chats. The script seeds a closed, disposable database with 1,000 completed runs, 100,000 events, 10,000 request records, 5,000 background jobs and their consumed inbox entries. It then starts the service, loads the first window and measures two phases.
+
+1. Rename the chat 40 times. After each rename request an incremental snapshot without moving the event boundary. The latency measures IPC through decoding the reply. Service CPU includes the renames. This exercises a changed cursor without new messages.
+2. Submit a parent turn that delegates to 20 children per chat. Each child uses a real local command and the scripted provider. Poll the first chat with both cursors and compare reconstructed runs against a full snapshot. Verify every chat, worker shutdown, SQLite integrity and foreign keys. The normal eight active runs and five concurrent model requests still apply. One hundred submitted children do not all run at once.
+
+The table compares [PR #1 at 12e271f](https://github.com/StanleyJohnss/helix/pull/1) with the harness changes alone. Both versions ran the same scripts on 12-core Apple silicon, macOS 27.0.1. The long-history workload measures the service process tree. The short workload uses `scripts/load.py --agents 20`, including the native client and forced full refreshes. Neither runs live models. Values are medians of five paired trials with alternating order after builds finished. Short-lived workers can start and exit between samples, particularly in the fast metadata phase.
+
+| Workload | CPU seconds, PR → optimized | Peak footprint MiB, PR → optimized | Elapsed seconds, PR → optimized |
+| --- | ---: | ---: | ---: |
+| 40 changes with a stationary tail | 0.731 → 0.052 | 17.0 → 11.5 | 0.839 → 0.057 |
+| 20 child agents in the seeded chat | 0.825 → 0.562 | 22.2 → 17.0 | 1.697 → 1.565 |
+| 20 independent chats with UI | 1.291 → 1.301 | 341.2 → 340.2 | 1.579 → 1.612 |
+
+The median incremental snapshot took 20.58 → 1.24 ms. For the 20-chat UI run the median forced frame took 22.28 → 19.14 ms and the per-trial p95 was 94.54 → 100.51 ms. These short runs are sensitive to scheduling.
+
+In a separate `--parallel` run all 300 children finished. Peak sampled footprint across the three waves was 22.6, 19.5 and 20.0 MiB. No observed workers survived shutdown. This checks repeated scheduling on a large existing history. A multi-day soak remains untested.
+
+The [WebKit fixture](../macos/Browser/README.md#checks) ran three batches of 300 reads on one loopback page. Median client CPU fell from 235 to 97 ms and broker-wide notifications from 900 to zero per batch. Wall time fell from 437 to 321 ms. WebKit subprocess CPU and GPU work are outside this measurement. In the native UI, covered windows pause the Metal sky and looping effects. An animation being paused does not establish a particular GPU percentage.
+
+The extra SQLite indexes cost disk space and first-open work. A connection keeps a temporary size counter and one change cursor per touched run. The interface keeps one current row projection and indexes runs in insertion order. While following the tail it can release older pages. Reading older pages or keeping interactive documents open can retain more memory.
+
 ## Measured on 20 December 2026
 
 Three runs on arm64 macOS 27.0.1 with 12 logical cores used the optimized test bundle with shared workspaces, question and completion indicators and the updated sidebar. No update was pending. All nine trials recorded normal memory pressure (1), zero active builds, zero live models and zero surviving observed processes. The table reports the median of each measurement across the three trials at each concurrency level.
