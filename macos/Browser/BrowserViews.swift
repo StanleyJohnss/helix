@@ -60,7 +60,7 @@ struct HelixBrowserPanel: View {
     private var tabStrip: some View {
         ScrollViewReader { reader in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
+                LazyHStack(spacing: 4) {
                     ForEach(broker.tabs) { item in
                         BrowserTabLabel(tab: item, selected: item === broker.current) {
                             broker.manual()

@@ -348,6 +348,24 @@ struct BrowserChecks {
             }
             return result
         }
+        #if HELIX_BROWSER_LOAD
+        for _ in 0..<12 { _ = await run("read", target) }
+        var updates = 0
+        let counter = broker.objectWillChange.sink { _ in updates += 1 }
+        for _ in 0..<3 {
+            updates = 0
+            let start = ProcessInfo.processInfo.systemUptime
+            let cpu = clock()
+            for _ in 0..<300 {
+                let reply = await run("read", target)
+                try require(reply["ok"] as? Bool == true, "The benchmark lost browser control")
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            let seconds = Double(clock() - cpu) / Double(CLOCKS_PER_SEC)
+            print("300 reads, \(updates) broker updates, \(seconds) s client CPU, \(elapsed) s elapsed")
+        }
+        counter.cancel()
+        #endif
         let draft = await run("read", target)
         guard let fields = draft["elements"] as? [[String: Any]],
               let initial = fields.first(where: { $0["label"] as? String == "Name" })?["id"] as? String else {
@@ -477,9 +495,11 @@ struct BrowserChecks {
                     "A handoff left a browser script waiting")
         broker.resume()
         window.orderOut(nil)
+        let before = broker.tabs.map(\.id)
         let hidden = await run("open", ["url": root + "/hidden"])
-        try require(hidden["ok"] as? Bool == false && broker.current?.web.url == nil && !broker.paused,
-                    "A hidden client started navigation or paused all controls")
+        try require(hidden["ok"] as? Bool == false && broker.current === tab &&
+                    broker.tabs.map(\.id) == before && !broker.paused,
+                    "Opening a hidden browser leaked a new tab, changed selection or paused controls")
         try require(!requestedActivation, "An agent tried to bring Helix to the front")
         await broker.clearProfile()
         try require(broker.tabs.isEmpty && broker.current == nil && !broker.isPresented, "Clearing left browser tabs behind")

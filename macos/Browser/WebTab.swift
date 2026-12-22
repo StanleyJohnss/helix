@@ -35,14 +35,13 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     let id = UUID().uuidString.lowercased()
     let owner: String?
     let web: WKWebView
-    private let script: String?
+    private let hasAdapter: Bool
     private let world = WKContentWorld.world(name: "org.helix.desktop.page")
     #if HELIX_UI_TESTING
     var openContact: (URL) -> Bool = { _ in false }
     #else
     private func openContact(_ url: URL) -> Bool { NSWorkspace.shared.open(url) }
     #endif
-    private var observations: Set<AnyCancellable> = []
     private var navigation = UUID()
     private var bindings = UUID()
     private var pendingScript: String?
@@ -73,11 +72,17 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     init(store: WKWebsiteDataStore, owner: String?, script: String?, popup: WKWebViewConfiguration? = nil) {
         self.owner = owner
-        self.script = script
+        hasAdapter = script != nil && owner != nil
         let config = popup ?? WKWebViewConfiguration()
         if popup == nil {
             config.websiteDataStore = store
             config.preferences.javaScriptCanOpenWindowsAutomatically = false
+            // Install once per document in the isolated world. Popups inherit
+            // this controller and manual tabs don't need the automation code.
+            if hasAdapter, let script {
+                config.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart,
+                                                                         forMainFrameOnly: true, in: world))
+            }
             // The delegate cannot distinguish a page-generated click from a
             // real click. Bind each navigation to its event in an isolated world.
             let gestures = """
@@ -97,17 +102,18 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         web.navigationDelegate = self
         web.uiDelegate = self
         web.allowsBackForwardNavigationGestures = true
-        web.publisher(for: \.title).sink { [weak self] value in
-            self?.title = value?.isEmpty == false ? String(value!.prefix(150)) : "New Tab"
-        }.store(in: &observations)
-        web.publisher(for: \.url).sink { [weak self] in self?.address = $0?.absoluteString ?? "" }.store(in: &observations)
-        web.publisher(for: \.isLoading).sink { [weak self] in self?.loading = $0 }.store(in: &observations)
-        web.publisher(for: \.canGoBack).sink { [weak self] in self?.back = $0 }.store(in: &observations)
-        web.publisher(for: \.canGoForward).sink { [weak self] in self?.forward = $0 }.store(in: &observations)
+        web.publisher(for: \.title).map { value in
+            value?.isEmpty == false ? String(value!.prefix(150)) : "New Tab"
+        }.removeDuplicates().assign(to: &$title)
+        web.publisher(for: \.url).map { $0?.absoluteString ?? "" }
+            .removeDuplicates().assign(to: &$address)
+        web.publisher(for: \.isLoading).removeDuplicates().assign(to: &$loading)
+        web.publisher(for: \.canGoBack).removeDuplicates().assign(to: &$back)
+        web.publisher(for: \.canGoForward).removeDuplicates().assign(to: &$forward)
     }
 
     func load(_ url: URL) {
-        failure = nil
+        if failure != nil { failure = nil }
         web.load(URLRequest(url: url, timeoutInterval: 30))
     }
 
@@ -252,8 +258,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         self.navigation = UUID()
-        failure = nil
-        if activeDownload == nil { transfer = "" }
+        if failure != nil { failure = nil }
+        if activeDownload == nil && !transfer.isEmpty { transfer = "" }
         picker?.cancel(nil)
     }
 
@@ -402,12 +408,11 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             guard current() else { throw HelixBrowserError("The page changed.") }
             return encoded
         }
-        guard let script else { throw HelixBrowserError("The browser interaction resource is missing. Rebuild Helix.") }
+        guard hasAdapter else { throw HelixBrowserError("The browser interaction resource is missing. Rebuild Helix.") }
         let key = action == "key" ? try keys(request) : nil
         var arguments: [String: Any] = ["kind": "webkit", "lease": lease + page.uuidString + bindings.uuidString, "origin": site]
         for key in ["dy", "action", "element", "text"] { arguments[key] = request[key] }
-        let source = script + "\nreturn helixPage(request);"
-        guard let result = try await web.callAsyncJavaScript(source, arguments: ["request": arguments],
+        guard let result = try await web.callAsyncJavaScript("return helixPage(request);", arguments: ["request": arguments],
             in: nil, contentWorld: world) as? [String: Any], result["ok"] is Bool
         else { throw HelixBrowserError("The page did not confirm this action.") }
         // A successful click can start a navigation. Reads must describe the same document.

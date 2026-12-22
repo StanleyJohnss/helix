@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import WebKit
 
@@ -14,11 +15,32 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
 
     let personal = HelixPersonalTab()
     private var mac: HelixMacControl?
-    private let store: WKWebsiteDataStore
-    private let script: String?
+    // The main window observes the broker even in sessions without a browser.
+    private lazy var store: WKWebsiteDataStore = {
+        #if HELIX_UI_TESTING
+        return .nonPersistent()
+        #else
+        return WKWebsiteDataStore(forIdentifier: UUID(uuidString: "c3dc13c2-2dc5-4ac2-bc89-116a45630cd5")!)
+        #endif
+    }()
+    private lazy var script: String? = {
+        let source = Bundle.main.url(forResource: "page", withExtension: "js", subdirectory: "HelixTab")
+        return source.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+    }()
+
     @Published private(set) var isPresented = false
     private var generation = UUID()
-    @Published private var executing: (owner: String, surface: String, action: String, passive: Bool)?
+    private var executing: (owner: String, surface: String, action: String, passive: Bool)? {
+        willSet {
+            // The whole chat window observes this broker. A browser request
+            // only needs a redraw if the visible control state can change.
+            if let request = newValue ?? executing, request.surface == "browser" {
+                if request.passive { return }
+                if request.action != "open", request.owner == owner, ownedSurface == "browser" { return }
+            }
+            objectWillChange.send()
+        }
+    }
     private var ownedSurface: String?
     @Published private(set) var owner: String?
     @Published private(set) var paused = false
@@ -44,19 +66,15 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         return activeSurface == "mac" ? "Using Mac controls" : "Using the browser"
     }
 
-    private override convenience init() {
-        #if HELIX_UI_TESTING
-        let store = WKWebsiteDataStore.nonPersistent()
-        #else
-        let store = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "c3dc13c2-2dc5-4ac2-bc89-116a45630cd5")!)
-        #endif
-        let source = Bundle.main.url(forResource: "page", withExtension: "js", subdirectory: "HelixTab")
-        self.init(store: store, script: source.flatMap { try? String(contentsOf: $0, encoding: .utf8) })
-    }
-
-    init(store: WKWebsiteDataStore, script: String?) {
+    #if HELIX_UI_TESTING
+    convenience init(store: WKWebsiteDataStore, script: String?) {
+        self.init()
         self.store = store
         self.script = script
+    }
+    #endif
+
+    private override init() {
         super.init()
         let events = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screensDidSleepNotification] {
@@ -98,7 +116,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     }
 
     private func reveal(_ tab: HelixWebTab, active: () -> Bool) async throws {
-        isPresented = true
+        if !isPresented { isPresented = true }
         // SwiftUI attaches the selected web view on a later layout pass.
         for _ in 0..<60 {
             guard active(), isPresented, current === tab else { throw HelixBrowserError("Opening the browser was cancelled.") }
@@ -148,7 +166,9 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         }
     }
 
-    func select(_ tab: HelixWebTab) { current = tab }
+    func select(_ tab: HelixWebTab) {
+        if current !== tab { current = tab }
+    }
     func manual() {
         if activeSurface == "browser" { handoff() }
     }
@@ -282,7 +302,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             if action == "disconnect" {
                 suspendInput()
             } else if result["ok"] as? Bool == true, !passive {
-                owner = caller
+                if surface != "browser" || owner != caller { owner = caller }
                 ownedSurface = surface
             }
             return result
@@ -290,6 +310,25 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             return ["ok": false, "error": (error as? HelixBrowserError)?.message ?? "The app or page did not confirm this action.",
                     "outcome_unknown": !(error is HelixBrowserError) &&
                         ["click", "type", "key", "scroll", "upload", "activate", "focus", "js"].contains(action)]
+        }
+    }
+
+    private func load(_ url: URL, in tab: HelixWebTab, active: () -> Bool) async throws {
+        // Wake for WebKit changes, handoff or tab selection, with the same
+        // deadline for returning a still-loading page. Coalesce KVO bursts.
+        let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let observer = tab.objectWillChange.merge(with: objectWillChange).sink { signal.yield(()) }
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(12))
+            signal.finish()
+        }
+        defer { deadline.cancel(); observer.cancel() }
+        tab.load(url)
+        var iterator = changes.makeAsyncIterator()
+        while true {
+            let finished = await iterator.next() == nil
+            guard active(), current === tab, isPresented else { throw HelixBrowserError("Opening the tab was cancelled.") }
+            if finished || (!tab.loading && (tab.origin != nil || tab.failure != nil)) { return }
         }
     }
 
@@ -303,21 +342,25 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         if action == "open" {
             guard let raw = request["url"] as? String, let url = HelixBrowserSafety.webURL(raw),
                   let origin = HelixBrowserSafety.origin(url) else { throw HelixBrowserError("Enter a valid HTTP or HTTPS address.") }
+            let previous = current
             let tab = add(nil, owner: caller)
-            owner = caller
+            if owner != caller { owner = caller }
             ownedSurface = "browser"
             do {
                 try await reveal(tab, active: active)
             } catch {
-                if active(), current === tab { suspendInput() }
+                if active(), current === tab {
+                    suspendInput()
+                    // A hidden window never mounted the new tab. Repeated
+                    // retries must not accumulate unreachable blank web views.
+                    if tab.web.url == nil, !tab.loading {
+                        if let previous, tabs.contains(where: { $0 === previous }) { select(previous) }
+                        close(tab)
+                    }
+                }
                 throw error
             }
-            tab.load(url)
-            for _ in 0..<240 {
-                try await Task.sleep(for: .milliseconds(50))
-                guard active(), current === tab, isPresented else { throw HelixBrowserError("Opening the tab was cancelled.") }
-                if !tab.loading && (tab.origin != nil || tab.failure != nil) { break }
-            }
+            try await load(url, in: tab, active: active)
             var result: [String: Any] = ["tab": tab.id, "origin": tab.origin ?? origin, "loading": tab.loading, "ok": true]
             if let failure = tab.failure {
                 result["ok"] = false
