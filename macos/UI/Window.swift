@@ -501,6 +501,7 @@ private struct HelixDragRegion: NSViewRepresentable {
     @State private var filter = ""
     @State private var searching = false
     @ObservedObject private var layout = HelixLayout.shared
+    @ObservedObject private var archive = HelixArchive.shared
     @FocusState private var focused: Bool
 
     private func search(_ open: Bool) {
@@ -524,6 +525,12 @@ private struct HelixDragRegion: NSViewRepresentable {
                         session.show(.scheduled)
                     }
                     .disabled(!session.connected)
+                    HelixIconButton("archivebox", "Archived Chats", selected: archive.browsing && !searching && !layout.editing) {
+                        let open = !archive.browsing || searching || layout.editing
+                        search(false)
+                        layout.editing = false
+                        archive.browsing = open
+                    }
                 }
                 if compact || !session.settingsOpen {
                     HelixIconButton("sidebar.left", "Hide Sidebar (⌘B)") { session.sidebar = false }

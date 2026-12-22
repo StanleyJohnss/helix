@@ -724,6 +724,14 @@ enum HelixDialog: Identifiable {
         HelixLayout.shared.editing = true
     }
 
+    func browseArchive() {
+        closeSettings()
+        openWindow()
+        sidebar = true
+        HelixLayout.shared.editing = false
+        HelixArchive.shared.browsing = true
+    }
+
     func show(_ target: HelixPage, row: String? = nil) {
         let covered = settingsOpen
         if covered { uncover() }
@@ -735,6 +743,10 @@ enum HelixDialog: Identifiable {
         if target != page {
             if open { activityPanel = .activityList }
             HelixLayout.shared.editing = false
+            // Reading archived chats keeps their list open. Anything else leaves it.
+            if !threads.contains(where: { target == .chat($0.recordID) && HelixArchive.shared.contains($0) }) {
+                HelixArchive.shared.browsing = false
+            }
             activityRequested = false
             if activityPanel != nil { activityPanel = .activityList }
         }

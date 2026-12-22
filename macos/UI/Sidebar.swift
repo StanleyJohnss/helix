@@ -86,10 +86,8 @@ struct HelixSectionField: View {
     let filter: String
     let createChat: (_ project: String?, _ section: String?) -> Void
     @State private var foldedMatches = Set<String>()
-    /// Projects that show all their chats, and whether the archive is open.
-    /// Both close again with Helix, so the list starts short.
+    /// Projects that show all their chats, until Helix quits.
     @State private var whole = Set<String>()
-    @State private var archiveOpen = false
     @State private var moreAbove = false
     @State private var moreBelow = false
     /// The name being typed. Each request has its own identity, so a field that
@@ -167,24 +165,26 @@ struct HelixSectionField: View {
                                           sections: sections.all, archived: archive.chats(in: session.threads), filter: filter)
         let order = layout.order(sections.all.map(\.id))
         // A search looks everywhere, and the shortcuts would only repeat it.
-        let shown = searching ? order.filter { !Self.shortcuts.contains($0) } : order.filter { !layout.isHidden($0) }
-        let addAfter = shown.lastIndex { HelixLayout.Group(rawValue: $0) == nil } ?? shown.lastIndex { !["chats", "projects"].contains($0) }
+        let browsing = archive.browsing && !searching
+        let shown = browsing ? [] : searching ? order.filter { !Self.shortcuts.contains($0) } : order.filter { !layout.isHidden($0) }
+        let addAfter = shown.lastIndex { HelixLayout.Group(rawValue: $0) == nil }
         let hidden = order.filter { layout.isHidden($0) && !Self.shortcuts.contains($0) && !($0 == "pinned" && content.pinned.isEmpty) }
         GeometryReader { port in
             ScrollViewReader { scroll in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
+                        // Sections come first, so the first one starts here.
+                        if addAfter == nil, !browsing, !searching || adding != nil { add }
                         ForEach(Array(shown.enumerated()), id: \.element) { index, id in
                             group(id, content)
                             // A chat found by a search can ask for a new section too.
                             if index == addAfter, !searching || adding != nil { add }
                         }
-                        if addAfter == nil, !searching || adding != nil { add }
-                        if !searching && !hidden.isEmpty {
+                        if !searching && !browsing && !hidden.isEmpty {
                             HelixHiddenRow(count: hidden.count, news: news(hidden, content)) { layout.editing = true }
                                 .padding(.top, 10)
                         }
-                        if !content.archived.isEmpty { archived(content) }
+                        if browsing || searching && !content.archived.isEmpty { archived(content) }
                         if searching && content.threads.isEmpty && content.archived.isEmpty && content.projects.isEmpty && content.sections.isEmpty {
                             empty("No matching chats, sections or projects.").padding(.top, 12)
                         }
@@ -220,6 +220,8 @@ struct HelixSectionField: View {
         .overlay(alignment: .bottom) {
             HelixArchivedNote(session: session).padding(.bottom, 6)
         }
+        .background(HelixEscapeKey(enabled: archive.browsing && !searching && !session.settingsOpen
+                                       && !HelixQuickOpenState.shared.presented) { archive.browsing = false })
         .disabled(session.stopped)
         .onChange(of: filter) { foldedMatches.removeAll() }
     }
@@ -327,14 +329,30 @@ struct HelixSectionField: View {
         }
     }
 
-    /// Always last. A search opens it, because the chat may well be here.
+    /// The archive in place of the list, or what a search found in it.
     @ViewBuilder private func archived(_ content: HelixSidebarContent) -> some View {
-        let id = "archived", open = searching ? !foldedMatches.contains(id) : archiveOpen
-        HelixSectionHeader(title: "Archived", count: content.archived.count, counted: false, hidden: !open,
-                           icon: .archive, color: .helixMuted, compact: layout.compact, toggle: {
-                               if searching { toggle(id) } else { archiveOpen.toggle() }
-                           }, trailing: EmptyView())
-            .padding(.top, layout.compact ? 7 : 10)
+        let id = "archived", open = !searching || !foldedMatches.contains(id)
+        if searching {
+            HelixSectionHeader(title: "Archived", count: content.archived.count, counted: false, hidden: !open,
+                               icon: .archive, color: .helixMuted, compact: layout.compact, toggle: { toggle(id) },
+                               trailing: EmptyView())
+                .padding(.top, layout.compact ? 7 : 10)
+        } else {
+            HStack {
+                Text("Archived").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.helixOutput)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                HelixIconButton("xmark", "Back to chats (Esc)", size: 25) { archive.browsing = false }
+                    .foregroundStyle(Color.helixMuted)
+            }
+            .padding(.leading, 9).padding(.trailing, 4).padding(.top, layout.compact ? 7 : 10)
+            if content.archived.isEmpty {
+                Text("Point at a chat and click the box to put it away here. A new message brings it back.")
+                    .font(.system(size: 12)).foregroundStyle(Color.helixMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 9).padding(.top, 4)
+            }
+        }
         if open { ForEach(rows(content.archived, in: id)) { row($0.thread, content, away: true) } }
     }
 

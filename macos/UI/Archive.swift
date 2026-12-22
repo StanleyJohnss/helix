@@ -19,6 +19,8 @@ import Foundation
     }
 
     @Published private var saved: [String: Entry] = [:]
+    /// The sidebar lists the archive instead of the chats.
+    @Published var browsing = false
     @Published private(set) var recent: Recent? { didSet { expire() } }
     /// Undo stays while the pointer is on it.
     var held = false { didSet { if held != oldValue { expire() } } }

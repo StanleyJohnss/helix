@@ -87,15 +87,15 @@ import Foundation
 
     @MainActor static func layout(_ root: URL) throws {
         let layout = HelixLayout(root: root)
-        precondition(layout.order(["a", "b"]) == ["needs", "running", "pinned", "a", "b", "projects", "chats"])
+        precondition(layout.order(["a", "b"]) == ["a", "b", "needs", "running", "pinned", "projects", "chats"])
         precondition(layout.isHidden("running") && !layout.isHidden("needs") && !layout.compact)
         precondition(layout.move("projects", to: 0, sections: ["a", "b"]) && layout.move("a", to: 6, sections: ["a", "b"]))
-        let order = ["projects", "needs", "running", "pinned", "b", "chats", "a"]
+        let order = ["projects", "b", "needs", "running", "pinned", "chats", "a"]
         precondition(layout.order(["a", "b"]) == order)
         precondition(layout.order(["a", "b", "c"]) == order + ["c"], "A new section follows the last one")
         precondition(layout.order(["b"]) == order.dropLast(), "A removed section leaves no gap")
-        precondition(layout.neighbor(of: "pinned", by: -1, sections: ["a", "b"]) == 1, "A step passes a hidden group")
-        precondition(layout.neighbor(of: "pinned", by: -1, sections: ["a", "b"], empty: ["needs"]) == 0, "A step passes an empty group")
+        precondition(layout.neighbor(of: "pinned", by: -1, sections: ["a", "b"]) == 2, "A step passes a hidden group")
+        precondition(layout.neighbor(of: "pinned", by: -1, sections: ["a", "b"], empty: ["needs"]) == 1, "A step passes an empty group")
         precondition(layout.neighbor(of: "projects", by: -1, sections: ["a", "b"]) == nil)
         precondition(layout.setHidden("chats", true) && layout.setCompact(true))
 
@@ -114,7 +114,7 @@ import Foundation
 
         let again = HelixLayout(root: root)
         precondition(again.order(["a", "b"]) == order && again.isHidden("chats") && again.compact && again.shownTabs == layout.shownTabs)
-        precondition(again.reset() && !again.isHidden("chats") && !again.compact && again.order(["a"])[0] == "needs")
+        precondition(again.reset() && !again.isHidden("chats") && !again.compact && again.order(["a"])[0] == "a")
         precondition(again.shownTabs == layout.shownTabs, "Restoring the sidebar keeps the tabs")
 
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)

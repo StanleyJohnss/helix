@@ -78,7 +78,7 @@ enum HelixPanelTab: String, CaseIterable {
     /// Every group once. A section made after the last change follows the other
     /// sections, and a group from a later version takes its usual place.
     func order(_ sections: [String]) -> [String] {
-        let usual = [Group.needs, .running, .pinned].map(\.rawValue) + sections + [Group.projects, .chats].map(\.rawValue)
+        let usual = sections + [Group.needs, .running, .pinned, .projects, .chats].map(\.rawValue)
         guard let order = saved.order else { return usual }
         var seen = Set<String>()
         var result = order.filter { usual.contains($0) && seen.insert($0).inserted }

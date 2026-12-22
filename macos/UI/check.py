@@ -153,7 +153,7 @@ def standalone(home):
         layout("moveTab", group="memory", to=0), layout("hideTab", group="activity"),
     ])
     changes, plain, usage, returned, unlinked = [v for v in arranged if "panel_tabs" in v]
-    assert changes["order"][:2] == ["projects", "needs"] and "running" in changes["order"]
+    assert changes["order"][0] == "projects" and changes["order"][2] == "needs" and "running" in changes["order"]
     assert "pinned" not in changes["order"] and len(changes["order"]) == 5
     assert changes["tab"] == returned["tab"] == "changes" and usage["tab"] == "usage"
     assert plain["tab"] not in ("", "changes") and "changes" not in plain["panel_tabs"]

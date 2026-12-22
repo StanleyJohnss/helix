@@ -93,6 +93,7 @@ private struct HelixQuickItem: Identifiable {
                 add("Archive Chat", "", .archive) { session.archive(thread) }
             }
         }
+        add("Archived Chats", "", .archive) { session.browseArchive() }
         add("Customize Sidebar", "", .tune) { session.customizeSidebar() }
         if !session.settingsOpen { add("Toggle Sidebar", "⌘B", .sidebar) { session.sidebar.toggle() } }
         add("Toggle Browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
