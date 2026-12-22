@@ -71,7 +71,7 @@ private struct HelixCountdown: View {
         let hours = seconds / 3600
         let minutes = seconds / 60 % 60
         let tail = seconds % 60
-        if hours > 0 { return String(format: "%dh %02dm %02ds", hours, minutes, tail) }
+        if hours > 0 { return String(format: "%dh %02dm", hours, minutes) }
         if minutes > 0 { return String(format: "%dm %02ds", minutes, tail) }
         return "\(tail)s"
     }
