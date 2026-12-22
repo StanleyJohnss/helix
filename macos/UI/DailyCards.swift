@@ -43,18 +43,6 @@ struct HelixDailyCard: Identifiable {
 
     static let envelope = "M14 78 L14 24 L86 24 L86 78 L14 78 M14 24 C28 38 40 48 45 52 C48 55 52 55 55 52 C60 48 72 38 86 24 M14 78 L36 54 M86 78 L64 54"
 
-    /// The same local date always opens the same card. Every card appears
-    /// before the first one repeats.
-    static func index(on date: Date, calendar: Calendar = .current) -> Int {
-        var fixed = Calendar(identifier: .gregorian)
-        fixed.timeZone = calendar.timeZone
-        let day = fixed.dateComponents([.year, .month, .day], from: date)
-        fixed.timeZone = .gmt
-        let midnight = fixed.date(from: day) ?? date
-        let days = Int((midnight.timeIntervalSince1970 / 86_400).rounded(.down))
-        return (days % all.count + all.count) % all.count
-    }
-
     private static func source(_ name: String, _ address: String) -> Source? {
         URL(string: address).map { Source(name: name, url: $0) }
     }
@@ -176,4 +164,25 @@ private enum Sketch {
     static let page = "M22 8H60L80 28V90H22V8M60 8V28H80M51 44V72M37 58H65"
     static let checks = "M8 20L16 28L30 10M44 20H92M8 50L16 58L30 40M44 50H80M8 80L16 88L30 70M44 80H88"
     static let sign = "M44 92V12M44 18H80L94 31L80 44H44M44 54H20L8 65L20 76H44M30 92H60"
+}
+
+/// The bundled pages in random order. Each one comes up once before any repeats,
+/// also across launches when `rest` is saved.
+struct HelixDailyDeck {
+    /// Page IDs that have not been on top in this round.
+    private(set) var rest: [String]
+
+    init(_ saved: [String] = []) { rest = saved }
+
+    mutating func draw(after last: String? = nil) -> HelixDailyCard {
+        // An update may have removed a page that was saved.
+        while let id = rest.popLast() {
+            if id != last, let card = HelixDailyCard.all.first(where: { $0.id == id }) { return card }
+        }
+        rest = HelixDailyCard.all.map(\.id).shuffled()
+        // A new round must not open with the page that has just been on top.
+        if rest.last == last { rest.swapAt(0, rest.count - 1) }
+        let id = rest.removeLast()
+        return HelixDailyCard.all.first { $0.id == id }!
+    }
 }

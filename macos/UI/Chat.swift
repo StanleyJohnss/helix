@@ -332,6 +332,7 @@ struct HelixRow: Identifiable {
             greeting(mark: 57)
             greeting(mark: 0)
         }
+        .onAppear { daily.open() }
         .task(id: "\(daily.shown) \(session.canStart) \(session.connected) \(session.provider.string("account"))") { await prepareTip() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await prepareTip() } }
         .onReceive(NotificationCenter.default.publisher(for: .helixDailyTip)) { _ in Task { await prepareTip() } }
