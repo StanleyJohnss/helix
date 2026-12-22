@@ -65,10 +65,21 @@ struct HelixWait {
             (progress, state) = (.init(label: "Waiting for your answer"), .ask)
         case "waiting":
             (progress, state) = (.init(label: wait.title(naming: Self.awaited(run, in: session)), detail: wait.note), .wait)
+        case "running" where Self.offline(run, in: session):
+            (progress, state) = (.init(label: "Waiting for the connection"), .queue)
         case let status:
             progress = .live(run, history: session.snapshot.rows("events"), background: HelixWorkingStatus.background(in: session))
             state = status == "running" ? .run : .queue
         }
+    }
+
+    /// The run lost ChatGPT and has not got through since.
+    private static func offline(_ run: HelixObject, in session: HelixSession) -> Bool {
+        let last = session.snapshot.rows("events").last {
+            $0.string("run") == run.recordID && $0.string("kind") == "status"
+                && ["offline", "online"].contains($0.object("data").string("phase"))
+        }
+        return last?.object("data").string("phase") == "offline"
     }
 
     /// The agent or command a wait names, by its title.

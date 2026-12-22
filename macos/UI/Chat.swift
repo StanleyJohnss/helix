@@ -239,7 +239,7 @@ struct HelixRow: Identifiable {
                         add(.research, key, event)
                     } else if !event.string("text").isEmpty { add(.note, key, event, detail: true) }
                 case "status":
-                    if isRoot && ["resume", "timer"].contains(data.string("phase")) {
+                    if isRoot && ["resume", "timer", "offline", "online"].contains(data.string("phase")) {
                         add(.wake, key, event, detail: true)
                     } else if isRoot && data.string("phase") == "waiting" && event.number("id") != lastWaitID && !data.string("wait_note").isEmpty {
                         add(.wake, key, event, detail: true)
@@ -1100,10 +1100,11 @@ struct HelixWakeEvent: View {
         let note = data.string("wait_note")
         let caption = waiting && !note.isEmpty ? note : event.string("text")
         let late = data.number("late_by")
-        HelixStepLine(icon: waiting ? .wait : .resume, title: caption,
+        let offline = data.string("phase") == "offline"
+        HelixStepLine(icon: waiting || offline ? .wait : .resume, title: caption,
                       detail: waiting ? "no model requests" : late >= 60 ? HelixFormat.elapsed(late) + " late" : "",
                       at: event.number("at"))
-            .help(HelixFormat.date(event.number("at")))
+            .help(offline && !data.string("error").isEmpty ? data.string("error") : HelixFormat.date(event.number("at")))
     }
 }
 
