@@ -18,7 +18,16 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     private let script: String?
     @Published private(set) var isPresented = false
     private var generation = UUID()
-    @Published private var executing: (owner: String, surface: String, action: String, passive: Bool)?
+    // The main window observes this broker. Repeated actions on the same
+    // surface leave the control indicator unchanged unless a page is opening.
+    private var executing: (owner: String, surface: String, action: String, passive: Bool)? {
+        willSet {
+            guard let operation = newValue ?? executing, !operation.passive else { return }
+            if operation.surface != ownedSurface || operation.action == "open" {
+                objectWillChange.send()
+            }
+        }
+    }
     private var ownedSurface: String?
     @Published private(set) var owner: String?
     @Published private(set) var paused = false
@@ -282,7 +291,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             if action == "disconnect" {
                 suspendInput()
             } else if result["ok"] as? Bool == true, !passive {
-                owner = caller
+                if owner != caller { owner = caller }
                 ownedSurface = surface
             }
             return result

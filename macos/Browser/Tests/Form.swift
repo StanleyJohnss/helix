@@ -4,6 +4,11 @@ import AppKit
 private final class ScrollTarget: NSView {
     var received = false
 
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.green.setFill()
+        NSRect(x: bounds.midX - 5, y: bounds.midY - 5, width: 10, height: 10).fill()
+    }
+
     override func scrollWheel(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         received = abs(point.x - bounds.midX) < 1 && abs(point.y - bounds.midY) < 1 &&
@@ -19,6 +24,7 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
     private let name = NSTextField(string: "Original")
     private let city = NSTextField(string: "Harbor")
     private let protected = NSSecureTextField(string: "fixture-hidden-value")
+    private let checkbox = NSButton(checkboxWithTitle: "Confirm", target: nil, action: nil)
     private let second = NSTextField(string: "Second window")
     private let keyboard = NSTextField(string: "Replace me")
     private let target = ScrollTarget(frame: NSRect(x: 18, y: 23, width: 264, height: 44))
@@ -31,6 +37,8 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
         bar.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = items
         NSApp.mainMenu = bar
         main = makeWindow([name, city, protected])
+        checkbox.frame = NSRect(x: 18, y: 12, width: 264, height: 24)
+        main.contentView?.addSubview(checkbox)
         other = makeWindow([second, keyboard])
         other.contentView?.addSubview(target)
         // Plenty of real accessibility entries to exercise large-window capture.
@@ -59,6 +67,11 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
     }
 
     private func checkSwap() {
+        let toggle = scratch.appendingPathComponent("toggle")
+        if FileManager.default.fileExists(atPath: toggle.path) {
+            checkbox.state = .on
+            try? FileManager.default.moveItem(at: toggle, to: scratch.appendingPathComponent("toggled"))
+        }
         if FileManager.default.fileExists(atPath: scratch.appendingPathComponent("switch").path) {
             main.orderOut(nil)
             other.makeKeyAndOrderFront(nil)
@@ -69,7 +82,7 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
 
     private func verify() {
         if FileManager.default.fileExists(atPath: scratch.appendingPathComponent("done").path) {
-            exit(target.received && name.stringValue == "Ada" && city.stringValue == "Harbor" &&
+            exit(target.received && checkbox.state == .on && name.stringValue == "Ada" && city.stringValue == "Harbor" &&
                  protected.stringValue == "fixture-hidden-value" && second.stringValue == "Second window" &&
                  keyboard.stringValue == "Résumé · 日本語" ? 0 : 1)
         } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.verify() } }

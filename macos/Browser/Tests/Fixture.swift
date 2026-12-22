@@ -233,6 +233,18 @@ struct BrowserChecks {
             return
         }
         try require(!String(describing: initial).contains("sensitive-fixture"), "A protected value escaped")
+        let controls = initial["elements"] as? [[String: Any]]
+        let unavailable = controls?.first { $0["label"] as? String == "Unavailable" }
+        try require(unavailable?["disabled"] as? Bool == true && unavailable?["id"] == nil,
+                    "A control in a disabled fieldset appeared usable")
+        let details = try await handle("Details")
+        _ = try await tab.web.evaluateJavaScript("document.querySelector('#details').value += 'y'; void 0")
+        let expanded = try await action("type", extra: ["element": details, "text": "Wrong replacement"])
+        try require(expanded["ok"] as? Bool == false, "Overwrote text appended beyond the handle limit")
+        let submitter = try await handle("Submit")
+        _ = try await tab.web.evaluateJavaScript("document.querySelector('#submitter').formAction = '/second'")
+        let changedTarget = try await action("click", extra: ["element": submitter])
+        try require(changedTarget["ok"] as? Bool == false, "Accepted a changed form destination")
         let form = try await action("snapshot", extra: ["rect": NSNull()])
         try require(form["image_base64"] is String, "A visible masked password field blocked the screenshot")
         let link = try await handle("Action")
@@ -530,24 +542,44 @@ struct BrowserChecks {
         let id = try await field("Original")
         let changed = try await run("type", ["element": id, "text": "Ada"])
         try require(changed["matches"] as? Bool == true, "Actual AX change not confirmed")
+        let controls = try await run("read")["elements"] as? [[String: Any]]
+        guard let checkbox = controls?.first(where: { $0["role"] as? String == "AXCheckBox" }),
+              checkbox["value"] as? String == "0", let checkboxID = checkbox["id"] as? String else {
+            throw HelixBrowserError("Missing checkbox state")
+        }
+        try Data().write(to: scratch.appendingPathComponent("toggle"))
+        let toggled = scratch.appendingPathComponent("toggled")
+        for _ in 0..<100 {
+            if FileManager.default.fileExists(atPath: toggled.path) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try require(FileManager.default.fileExists(atPath: toggled.path), "Fixture did not toggle the checkbox")
+        let retry = try await run("click", ["element": checkboxID])
+        try require(retry["ok"] as? Bool == false, "Accepted an outdated checkbox state")
         let stale = try await field("Ada")
         try Data().write(to: scratch.appendingPathComponent("switch"))
         try await Task.sleep(for: .milliseconds(400))
         let wrong = try await run("type", ["element": stale, "text": "Wrong field"])
         try require(wrong["ok"] as? Bool == false, "Focus change accepted a stale field")
-        if capture {
-            let screenshot = try await run("snapshot", ["rect": ["x": 12, "y": 24, "width": 200, "height": 60]])
-            try require(screenshot["image_base64"] is String && screenshot["width"] as? Int == 200 &&
-                        screenshot["height"] as? Int == 60,
-                        (screenshot["error"] as? String) ?? "Unexpected screenshot dimensions")
-            print("Verified live — 200 × 60 crop from an isolated window with more than 320 controls")
-        }
         let read = try await run("read")
         guard let rows = read["elements"] as? [[String: Any]],
               let height = read["window_height"] as? CGFloat,
               let field = rows.first(where: { $0["value"] as? String == "Replace me" }),
               let x = field["x"], let y = field["y"] else {
             throw HelixBrowserError("The second field has no click coordinates.")
+        }
+        if capture {
+            let screenshot = try await run("snapshot", ["rect": ["x": 50, "y": height - 75, "width": 200, "height": 60]])
+            try require(screenshot["image_base64"] is String && screenshot["width"] as? Int == 200 &&
+                        screenshot["height"] as? Int == 60,
+                        (screenshot["error"] as? String) ?? "Unexpected screenshot dimensions")
+            guard let payload = screenshot["image_base64"] as? String, let bytes = Data(base64Encoded: payload),
+                  let bitmap = NSBitmapImageRep(data: bytes),
+                  let center = bitmap.colorAt(x: 100, y: 30)?.usingColorSpace(.sRGB),
+                  center.greenComponent > 0.8, center.redComponent < 0.65, center.blueComponent < 0.65 else {
+                throw HelixBrowserError("Snapshot pixels missed the window-relative scroll target")
+            }
+            print("Verified live — 200 × 60 crop from an isolated window with more than 320 controls")
         }
         let wheel = try await run("scroll", ["x": 150, "y": height - 45, "dx": -12, "dy": 48, "element": NSNull()])
         try require(wheel["posted"] as? Bool == true, wheel["error"] as? String ?? "Wheel event failed")
