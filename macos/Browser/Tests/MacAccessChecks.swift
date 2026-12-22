@@ -32,6 +32,7 @@ struct MacAccessChecks {
         }
         var windows = [window(1, pid: 42), window(2, layer: 7), window(3), window(4)]
         var changeWindow = false
+        var changedPixel = false
         let control = HelixMacControl(access: access, frontWindow: {
             HelixMacControl.ScreenWindow.front(bundle: $0, pid: 17, windows: windows)
         }, captureImage: { selected, rect, active in
@@ -40,6 +41,10 @@ struct MacAccessChecks {
                 let bitmap = CGContext(data: nil, width: Int(rect.width), height: Int(rect.height), bitsPerComponent: 8,
                                        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                if changedPixel {
+                    bitmap?.setFillColor(gray: 1, alpha: 1)
+                    bitmap?.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
+                }
                 guard let image = bitmap?.makeImage() else { throw HelixBrowserError("No fixture image") }
                 if changeWindow { windows.remove(at: 2) }
                 return image
@@ -47,9 +52,24 @@ struct MacAccessChecks {
         })
         let request: [String: Any] = ["bundle": bundle, "rect": ["x": 5, "y": 7, "width": 40, "height": 30]]
         let shot = try await control.run("snapshot", request: request, active: { true })
-        try require(!access.accessibility && shot["image_base64"] is String &&
+        try require(!access.accessibility && shot["image_base64"] is HelixSnapshotPayload &&
                     shot["width"] as? Int == 40 && shot["height"] as? Int == 30,
                     "Screen Recording alone did not allow a snapshot")
+        var repeatRequest = request
+        repeatRequest["compare"] = "start"
+        let baseline = try await control.run("snapshot", request: repeatRequest, active: { true })
+        guard let id = baseline["snapshot_id"] as? String else { throw HelixBrowserError("Missing comparison ID") }
+        repeatRequest["compare"] = id
+        let same = try await control.run("snapshot", request: repeatRequest, active: { true })
+        try require(same["unchanged"] as? Bool == true && same["image_base64"] == nil, "Redundant PNG returned")
+        changedPixel = true
+        let changed = try await control.run("snapshot", request: repeatRequest, active: { true })
+        try require(changed["image_base64"] is HelixSnapshotPayload && changed["snapshot_id"] as? String != id,
+                    "A one-pixel change was skipped")
+        repeatRequest["compare"] = changed["snapshot_id"]
+        control.reset()
+        let resumed = try await control.run("snapshot", request: repeatRequest, active: { true })
+        try require(resumed["image_base64"] is HelixSnapshotPayload, "A comparison crossed control sessions")
         changeWindow = true
         let stale = try? await control.run("snapshot", request: request, active: { true })
         try require(stale == nil, "The window changed during the capture")

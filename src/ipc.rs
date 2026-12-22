@@ -140,11 +140,12 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
     )
     .await??;
     ensure!(bytes.last() == Some(&b'\n'), "Invalid request");
-    let request: Value = serde_json::from_slice(&bytes)?;
+    let mut request: Value = serde_json::from_slice(&bytes)?;
+    drop(bytes);
+    let args = request.get_mut("args").map(Value::take).unwrap_or_default();
     let id = required(&request, "id")?;
     uuid::Uuid::parse_str(id)?;
     let cmd = required(&request, "cmd")?;
-    let args = &request["args"];
     ensure!(args.is_object(), "Expected an argument object");
     let result = if cmd == "update.healthy" {
         let mut pid: libc::pid_t = 0;
@@ -167,7 +168,7 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
     } else if cmd != "snapshot" && !app.updates.wait_for_window(&app.shutdown).await {
         bail!("Helix stopped during startup");
     } else {
-        commands::handle(&app, cmd, args, id).await
+        commands::dispatch(&app, cmd, args, id).await
     };
     let stop = (cmd == "stop" && result.is_ok())
         || result.as_ref().is_ok_and(|v| {

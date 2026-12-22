@@ -30,15 +30,14 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
 
     @Published private(set) var isPresented = false
     private var generation = UUID()
+    // The main window observes this broker. Repeated actions on the same
+    // surface leave the control indicator unchanged unless a page is opening.
     private var executing: (owner: String, surface: String, action: String, passive: Bool)? {
         willSet {
-            // The whole chat window observes this broker. A browser request
-            // only needs a redraw if the visible control state can change.
-            if let request = newValue ?? executing, request.surface == "browser" {
-                if request.passive { return }
-                if request.action != "open", request.owner == owner, ownedSurface == "browser" { return }
+            guard let operation = newValue ?? executing, !operation.passive else { return }
+            if operation.surface != ownedSurface || operation.action == "open" {
+                objectWillChange.send()
             }
-            objectWillChange.send()
         }
     }
     private var ownedSurface: String?
@@ -302,7 +301,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             if action == "disconnect" {
                 suspendInput()
             } else if result["ok"] as? Bool == true, !passive {
-                if surface != "browser" || owner != caller { owner = caller }
+                if owner != caller { owner = caller }
                 ownedSurface = surface
             }
             return result

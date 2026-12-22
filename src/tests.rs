@@ -1241,12 +1241,23 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
     }
     assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
     let dispatch = commands::handle(&app, "broker.next", &json!({}), &uuid()).await?;
+    // An action that arrived before the poll must not wake the next idle poll.
+    tokio::select! {
+        biased;
+        _ = app.broker.next(&app) => bail!("A stale wakeup ended the next broker poll"),
+        _ = tokio::task::yield_now() => {}
+    }
     assert_eq!(
         find(&app.db.lock(), "SELECT status FROM effects", [])?.as_deref(),
         Some("executing")
     );
-    app.broker
-        .reply(&json!({"id":dispatch["id"],"result":{"ok":false,"error":"Element not found"}}))?;
+    commands::dispatch(
+        &app,
+        "broker.reply",
+        json!({"id":dispatch["id"],"result":{"ok":false,"error":"Element not found"}}),
+        &uuid(),
+    )
+    .await?;
     assert_eq!(action.await?["ok"], false);
     assert_eq!(
         find(&app.db.lock(), "SELECT status FROM effects", [])?.as_deref(),

@@ -39,7 +39,11 @@ class Fixture(BaseHTTPRequestHandler):
             <a href="OTHER_ORIGIN/linked">Other site</a>
             <a href="/dialog" target="_blank">Popup</a>
             <iframe srcdoc="Embedded content"></iframe>
+            <fieldset disabled><button>Unavailable</button></fieldset>
+            <textarea id="details" aria-label="Details"></textarea>
+            <form onsubmit="return false"><button id="submitter" formaction="/first">Submit</button></form>
             <script>
+            document.querySelector('#details').value = 'x'.repeat(8192);
             if (location.pathname === "/login") document.querySelector('a[href^="mailto:"]').click();
             document.querySelector('#check').onclick = () => {
                 const note = document.querySelector('[contenteditable]');
