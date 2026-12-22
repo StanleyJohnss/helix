@@ -1,0 +1,141 @@
+//! Per-installation preferences shared by the service and its agents.
+use crate::*;
+use serde::{Deserialize, Serialize};
+use std::{fs, io::Write};
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub context_window: u64,
+    pub max_subagents: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            context_window: 400_000,
+            max_subagents: 4,
+        }
+    }
+}
+
+const FILE: &str = "config.json";
+
+fn stage(root: &Path, config: &Config) -> Result<tempfile::NamedTempFile> {
+    let mut temp = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer_pretty(&mut temp, config)?;
+    writeln!(temp)?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
+}
+
+pub fn init(root: &Path) -> Result<()> {
+    let path = root.join(FILE);
+    if !path.try_exists()? {
+        stage(root, &Config::default())?.persist_noclobber(path)?;
+    }
+    Ok(())
+}
+
+pub fn load(root: &Path) -> Result<Config> {
+    let bytes = match fs::read(root.join(FILE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) => return Err(e).context("Cannot read Helix config.json"),
+    };
+    let config: Config = serde_json::from_slice(&bytes).context("Invalid Helix config.json")?;
+    ensure!(config.context_window > 0, "context_window must be positive");
+    Ok(config)
+}
+
+pub fn tool(app: &App, r: &Run, mut args: Value) -> Result<Value> {
+    // Serialize partial updates with other calls and owner cancellation. Persist
+    // both fields in one rename, so a restart never sees a half-written file.
+    let db = app.db.lock();
+    r.check(&db)?;
+    let current = load(&app.root)?;
+    let fields = args.as_object_mut().context("Expected config fields")?;
+    let op = fields.remove("op").unwrap_or(json!("get"));
+    if op == "get" && fields.is_empty() {
+        return Ok(json!(current));
+    }
+    ensure!(
+        op == "set" && !fields.is_empty(),
+        "Use get or set with at least one limit."
+    );
+    ensure!(
+        r.parent.is_none() && !r.scheduled,
+        "Only the interactive lead can change Helix settings."
+    );
+    let mut next = json!(current);
+    next.as_object_mut().unwrap().append(fields);
+    let config: Config = serde_json::from_value(next)?;
+    ensure!(config.context_window > 0, "context_window must be positive");
+    let temp = stage(&app.root, &config)?;
+    temp.persist(app.root.join(FILE))?;
+    app.changed();
+    Ok(json!(config))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn partial_updates_change_the_live_window_without_overwriting_other_preferences() -> Result<()>
+{
+    let (_tmp, app, r) = crate::tests::setup().await?;
+    let set = |args| tool(&app, &r, args);
+    assert_eq!(
+        set(json!({}))?,
+        json!({"context_window":400000,"max_subagents":4})
+    );
+    set(json!({"op":"set","max_subagents":7}))?;
+    set(json!({"op":"set","context_window":64000}))?;
+    assert!(set(json!({"op":"set","context_window":0,"max_subagents":1})).is_err());
+    assert_eq!(
+        set(json!({}))?,
+        json!({"context_window":64000,"max_subagents":7})
+    );
+    let db = app.db.lock();
+    let last = |window| inference::last_request(&db, &r.id, r.model.as_deref(), window, &app.root);
+    assert_eq!(last(None)?["context_window"], 64000);
+    assert_eq!(last(Some(32000))?["context_window"], 32000);
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn subagent_limit_counts_unfinished_work_before_reserving_budget() -> Result<()> {
+    let (_tmp, app, lead) = crate::tests::setup().await?;
+    let args = json!({"task":"Read.","budget":1});
+    let spawn = async || {
+        tools::execute(
+            &app,
+            &lead,
+            &uuid(),
+            "agent",
+            args.clone(),
+            &CancellationToken::new(),
+        )
+        .await
+    };
+    let mut children = Vec::new();
+    for _ in 0..4 {
+        children.push(s(&spawn().await?["child"]).to_owned());
+    }
+    assert!(spawn().await.unwrap_err().to_string().contains("limit 4"));
+    assert_eq!(Run::get(&app.db.lock(), &lead.id)?.budget, lead.budget - 4);
+
+    fs::write(app.root.join("config.json"), r#"{"max_subagents":2}"#)?;
+    app.transaction(|db| {
+        db.execute(
+            "UPDATE runs SET status='waiting' WHERE id=?",
+            [&children[0]],
+        )?;
+        finish(db, &children[1], "completed", None)?;
+        finish(db, &children[2], "failed", Some("Fixture failure"))
+    })?;
+    assert!(spawn().await.unwrap_err().to_string().contains("limit 2"));
+    app.transaction(|db| finish(db, &children[3], "cancelled", None))?;
+    spawn().await?;
+    assert_eq!(Run::get(&app.db.lock(), &children[0])?.status, "waiting");
+    Ok(())
+}

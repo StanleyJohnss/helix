@@ -20,6 +20,8 @@ pub(super) struct Slot {
     pub saved: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Output>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,6 +78,7 @@ pub(super) fn register(db: &Connection, id: &str) -> Result<()> {
                     id.to_owned(),
                     Slot {
                         position: None,
+                        media: None,
                         saved,
                         output: None,
                     },
@@ -234,6 +237,7 @@ fn outputs(owner: &str, seq: i64, items: &mut [Cow<'_, Value>], slots: &mut Slot
                 Slot {
                     position: Some(split + index),
                     saved,
+                    media: None,
                     output: Some(Output {
                         tool: tool.into(),
                         call_id: call.into(),
@@ -317,6 +321,7 @@ fn uploads(db: &Connection, id: &str, parts: &mut [Value], slots: &mut Slots) ->
         // retain the full service-supplied filename and exact source ID.
         let matches_label = |file: &str| file.chars().take(200).eq(name.chars());
         let delimiter = format!(" (source {source}):\n");
+        let mut media = None;
         let replacement = if let Some((file, _)) = text.strip_prefix("Attachment ").and_then(|s| {
             s.split_once(&delimiter).or_else(|| {
                 // Older chats used this label. Their original items stay intact.
@@ -325,19 +330,18 @@ fn uploads(db: &Connection, id: &str, parts: &mut [Value], slots: &mut Slots) ->
         }) && matches_label(file)
         {
             format!("Attachment {file}{delimiter}[Attachment omitted from working context.]")
-        } else if text
-            .strip_prefix("Image ")
-            .and_then(|s| s.strip_suffix(&format!(", source {source}")))
-            .is_some_and(matches_label)
-            && parts.get(pos + 1).is_some_and(|p| {
-                p["type"] == "input_image"
-                    && p["image_url"]
-                        .as_str()
-                        .is_some_and(|url| url.starts_with("data:image/"))
-            })
+        } else if let Some(kind) = parts
+            .get(pos + 1)
+            .and_then(|p| super::media::part_label(p, &source))
+            && text
+                .strip_prefix(kind)
+                .and_then(|s| s.strip_prefix(' '))
+                .and_then(|s| s.strip_suffix(&format!(", source {source}")))
+                .is_some_and(matches_label)
         {
             pos += 1;
-            "[Image omitted from working context.]".to_owned()
+            media = Some(kind.to_owned());
+            format!("[{kind} omitted from working context.]")
         } else {
             break;
         };
@@ -348,6 +352,7 @@ fn uploads(db: &Connection, id: &str, parts: &mut [Value], slots: &mut Slots) ->
             source,
             Slot {
                 position: Some(pos),
+                media,
                 saved,
                 output: None,
             },
@@ -443,6 +448,30 @@ impl Memory<'_> {
                     } else {
                         block[0]["content"][i] = trimmed[0]["content"][i].take();
                     }
+                }
+            }
+            // A retained exchange can refer to an omitted video. Remove only
+            // its matching calls and results, keeping other tools in order.
+            if !hidden.is_empty() && block.len() > 1 {
+                let omitted: BTreeSet<_> = block
+                    .iter()
+                    .filter(|item| {
+                        matches!(
+                            item["type"].as_str(),
+                            Some("video_read_call" | "video_metadata_call")
+                        ) && item["execution"] == "client"
+                            && item["video_id"]
+                                .as_str()
+                                .is_some_and(|id| hidden.contains(id))
+                    })
+                    .filter_map(|item| item["call_id"].as_str().map(str::to_owned))
+                    .collect();
+                if !omitted.is_empty() {
+                    block.retain(|item| {
+                        !item["call_id"]
+                            .as_str()
+                            .is_some_and(|id| omitted.contains(id))
+                    });
                 }
             }
             input.append(&mut block);

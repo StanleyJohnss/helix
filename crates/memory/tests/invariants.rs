@@ -573,6 +573,89 @@ fn uploaded_bodies_can_be_restored_independently_without_losing_user_text() -> R
 }
 
 #[test]
+fn native_media_keeps_private_sources_and_restores_each_part_after_restart() -> Result<()> {
+    use helix_memory::media;
+    let (dir, db) = setup()?;
+    let m = Memory::new(&db, dir.path(), "p", "chat", "run");
+    let wav = b"RIFF\x24\0\0\0WAVE";
+    let mp4 = b"\0\0\0\x10ftypisom\0\0\0\0";
+    let audio = m.archive_bytes("upload:first:0", wav, "a.wav", true)?;
+    let video = m.archive_bytes("upload:first:1", mp4, "v.mp4", true)?;
+    assert!(m.prepare_video(&video).is_err());
+    let item = json!({"role":"user","content":[
+        {"type":"input_text","text":"Compare both recordings."},
+        {"type":"input_text","text":format!("Audio a.wav, source {audio}")},
+        media::part(media::mime(wav).unwrap(), wav, &audio)?,
+        {"type":"input_text","text":format!("Video v.mp4, source {video}")},
+        media::part(media::mime(mp4).unwrap(), mp4, &video)?
+    ]});
+    let user = m.user_item("first", &item)?;
+    assert!(!m.preview(&user)?.contains("base64"));
+    assert!(m.prepare_video(&audio).is_err());
+    let child = Memory::new(&db, dir.path(), "p", "child", "child")
+        .with_family(vec![], vec![("chat".into(), "run".into())]);
+    assert!(child.prepare_video(&video).is_err());
+    m.command(json!({"op":"compact"}))?;
+    drop(db);
+    let db = Connection::open(dir.path().join("service.sqlite"))?;
+    init(&db)?;
+    let m = Memory::new(&db, dir.path(), "p", "chat", "next");
+    let compact = m.input()?;
+    assert_eq!(compact[0]["content"][0], item["content"][0]);
+    assert_eq!(compact[0]["content"][2]["type"], "input_text");
+    assert_eq!(compact[0]["content"][4]["type"], "input_text");
+    m.command(json!({"op":"edit","show":[video]}))?;
+    let partial = m.input()?;
+    assert_eq!(partial[0]["content"][2]["type"], "input_text");
+    assert_eq!(partial[0]["content"][4]["video_id"], video);
+    let path = m.prepare_video(&video)?.video_path(|| false)?;
+    assert_eq!(fs::read(&path)?, mp4);
+    m.command(json!({"op":"edit","show":[audio]}))?;
+    assert_eq!(m.input()?, vec![item]);
+    fs::write(path, b"changed")?;
+    assert!(m.prepare_video(&video)?.video_path(|| false).is_err());
+    Ok(())
+}
+
+#[test]
+fn video_results_match_their_calls_and_stay_out_of_shared_text() -> Result<()> {
+    let (dir, db) = setup()?;
+    let m = Memory::new(&db, dir.path(), "p", "chat", "run");
+    let source = m.archive_bytes("upload:first:0", b"video snapshot", "v.mp4", true)?;
+    let user = json!({"role":"user","content":[
+        {"type":"input_text","text":"Locate the event."},
+        {"type":"input_text","text":format!("Video v.mp4, source {source}")},
+        {"type":"input_video_reference","execution":"client","video_id":source}
+    ]});
+    m.user_item("first", &user)?;
+    let calls = [
+        json!({"type":"video_metadata_call","execution":"client","call_id":"meta","video_id":source}),
+        json!({"type":"video_read_call","execution":"client","call_id":"clip","video_id":source,"compression":0.05}),
+        json!({"type":"function_call","name":"memory","call_id":"other","arguments":"{}"}),
+    ];
+    let results = [
+        json!({"type":"video_metadata_call_output","execution":"client","call_id":"meta","output":{"duration_seconds":2}}),
+        json!({"type":"video_read_call_output","execution":"client","call_id":"clip","output":{
+            "frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AA=="}],
+            "audio":{"start_seconds":0,"audio_url":"data:audio/wav;base64,AA=="}
+        }}),
+        json!({"type":"function_call_output","call_id":"other","output":"OK"}),
+    ];
+    let mut wrong = results.clone();
+    wrong[1]["type"] = json!("video_metadata_call_output");
+    assert!(m.exchange("step", &calls, &wrong).is_err());
+    let exchange = m.exchange("step", &calls, &results)?;
+    let peer = Memory::new(&db, dir.path(), "p", "peer", "other");
+    let text = peer.preview(&exchange)?;
+    assert!(text.contains("video_read_call") && !text.contains("base64"));
+    m.command(json!({"op":"edit","hide":[source]}))?;
+    assert_eq!(&m.input()?[1..], &[calls[2].clone(), results[2].clone()]);
+    m.command(json!({"op":"edit","show":[source]}))?;
+    assert_eq!(&m.input()?[1..], [calls, results].concat());
+    Ok(())
+}
+
+#[test]
 fn a_large_omitted_history_does_not_block_a_workers_notes() -> Result<()> {
     let (dir, db) = setup()?;
     let m = Memory::new(&db, dir.path(), "a", "chat", "run");

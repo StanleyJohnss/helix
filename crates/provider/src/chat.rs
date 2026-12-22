@@ -179,6 +179,7 @@ fn prepare(mut body: Value, model: &Model) -> Result<Value> {
             match tool["type"].as_str() {
                 Some("function" | "custom") => functions.push(tool),
                 Some("web_search" | "clock" | "namespace") => hosted.push(tool),
+                Some("video_read") if tool["execution"] == "client" => hosted.push(tool),
                 _ => bail!("Unsupported tool for ChatGPT plan usage."),
             }
         }
@@ -377,10 +378,20 @@ struct Failure {
     status: u16,
     shape: &'static str,
     rejects_native: bool,
+    rejected_media: Option<&'static str>,
     request_id: Option<String>,
     reason: Option<String>,
     reset: Option<i64>,
     before_work: bool,
+}
+
+fn field_index(suffix: &str) -> Option<usize> {
+    suffix
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']').map(|x| x.0))
+        .or_else(|| suffix.strip_prefix('.').and_then(|s| s.split('.').next()))?
+        .parse()
+        .ok()
 }
 
 impl Failure {
@@ -446,6 +457,7 @@ impl Failure {
         Self {
             code,
             rejects_native,
+            rejected_media: None,
             param: identifier(error["param"].as_str())
                 .filter(|s| safe(s))
                 .map(String::from),
@@ -458,17 +470,8 @@ impl Failure {
         }
     }
 
-    fn optional_refusal(&self, body: &Value) -> Option<OptionalFeature> {
-        if !self.can_reject_capability() {
-            return None;
-        }
-        let field = self.param.as_deref().unwrap_or_default();
-        let detail = self
-            .reason
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let unsupported = matches!(
+    fn unsupported(&self, detail: &str) -> bool {
+        matches!(
             self.code.as_str(),
             UNSUPPORTED
                 | "unsupported_value"
@@ -485,8 +488,73 @@ impl Failure {
             "unknown parameter",
         ]
         .iter()
-        .any(|hint| detail.contains(hint));
-        if !unsupported {
+        .any(|hint| detail.contains(hint))
+    }
+
+    // Resolve indexed fields against the exact request after tool namespacing.
+    // A plain "unsupported capability" does not tell us which input failed.
+    fn media_refusal(&self, body: &Value) -> Option<&'static str> {
+        if !self.before_work || !self.can_reject_capability() {
+            return None;
+        }
+        if let Some(tool) = self.tool_field(body) {
+            return (tool == "video_read").then_some("video");
+        }
+        let field = self.param.as_deref().unwrap_or_default();
+        if let Some(index) = self.indexed_field("input") {
+            let item = &body["input"][index];
+            if item["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("video_"))
+            {
+                return Some("video");
+            }
+            if let Some((_, content)) = field.split_once(".content")
+                && let Some(part) = field_index(content)
+            {
+                return match item["content"][part]["type"].as_str()? {
+                    "input_audio" => Some("audio"),
+                    "input_video_reference" => Some("video"),
+                    _ => None,
+                };
+            }
+        }
+        fn modality(value: &str) -> Option<&'static str> {
+            let words = || value.split(|c: char| !c.is_ascii_alphanumeric());
+            match (words().any(|w| w == "audio"), words().any(|w| w == "video")) {
+                (true, true) => Some("both"),
+                (true, false) => Some("audio"),
+                (false, true) => Some("video"),
+                _ => None,
+            }
+        }
+        if let Some(kind) = modality(field).or_else(|| modality(&self.code)) {
+            return Some(kind);
+        }
+        if !matches!(field, "" | "input" | "tools") && self.indexed_field("input").is_none() {
+            return None;
+        }
+        let detail = self.reason.as_deref()?.to_ascii_lowercase();
+        if detail.contains("web_search") || detail.contains("web search") {
+            return None;
+        }
+        if self.unsupported(&detail) || detail.contains("invalid") || detail.contains("too large") {
+            return modality(&detail);
+        }
+        None
+    }
+
+    fn optional_refusal(&self, body: &Value) -> Option<OptionalFeature> {
+        if self.rejected_media.is_some() || !self.can_reject_capability() {
+            return None;
+        }
+        let field = self.param.as_deref().unwrap_or_default();
+        let detail = self
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !self.unsupported(&detail) {
             return None;
         }
         if body.get("service_tier").is_some()
@@ -530,7 +598,7 @@ impl Failure {
     }
 
     fn native_refusal(&self, body: &Value) -> bool {
-        if !self.can_reject_capability() {
+        if self.rejected_media.is_some() || !self.can_reject_capability() {
             return false;
         }
         if let Some(tool) = self.tool_field(body) {
@@ -567,13 +635,7 @@ impl Failure {
     }
 
     fn indexed_field(&self, name: &str) -> Option<usize> {
-        let suffix = self.param.as_deref()?.strip_prefix(name)?;
-        suffix
-            .strip_prefix('[')
-            .and_then(|s| s.split_once(']').map(|x| x.0))
-            .or_else(|| suffix.strip_prefix('.').and_then(|s| s.split('.').next()))?
-            .parse()
-            .ok()
+        field_index(self.param.as_deref()?.strip_prefix(name)?)
     }
 
     fn quota(&self) -> bool {
@@ -657,6 +719,12 @@ impl std::fmt::Display for Failure {
     }
 }
 impl std::error::Error for Failure {}
+
+/// The rejected input kind ("audio", "video", or "both") for a definite
+/// admission refusal before work. Soundtracks are part of a video read.
+pub fn rejected_media(error: &anyhow::Error) -> Option<&'static str> {
+    error.downcast_ref::<Failure>()?.rejected_media
+}
 
 /// How far a request got before a failure that can pass on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1087,6 +1155,9 @@ impl Provider {
             .await?;
             let response = &terminal.event["response"];
             attempts.settle(&terminal.usage);
+            if let Some(error) = &mut terminal.failure {
+                error.rejected_media = error.media_refusal(&body);
+            }
             let mode_error = check_mode(&body, &terminal, prior);
             let rejected = terminal
                 .failure

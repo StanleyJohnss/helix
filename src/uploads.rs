@@ -2,9 +2,13 @@
 //! part of the model's history, even through memory search. Intake archives
 //! exactly those bytes. Folder selections are live references, not uploads.
 use crate::*;
+use helix_memory::media::{self, mime};
 
 const FILE_LIMIT: u64 = 12 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 16 * 1024 * 1024;
+// Queued video snapshots are SQLite blobs. Budget the captured bytes, not
+// the video duration. Only individual reads enter the model request.
+const MEDIA_LIMIT: usize = 512 * 1024 * 1024;
 const PREVIEW: usize = 16 * 1024;
 
 pub fn init(db: &Connection) -> Result<()> {
@@ -57,6 +61,7 @@ pub fn capture(root: &Path, cwd: &Path, args: &Value) -> Result<Vec<Upload>> {
     // Jobs can write in these folders, so a link there is not the owner's.
     let shared = [cwd, root].map(|p| p.canonicalize().unwrap_or_else(|_| p.to_owned()));
     let mut total = 0;
+    let mut captured = 0;
     let mut saved = Vec::with_capacity(files.len());
     for entry in files {
         let requested = Path::new(entry.as_str().context("Missing attachment")?);
@@ -97,35 +102,28 @@ pub fn capture(root: &Path, cwd: &Path, args: &Value) -> Result<Vec<Upload>> {
         let body = if path.is_dir() {
             None
         } else {
-            let bytes = commands::read_local(&path, FILE_LIMIT)?;
-            total += bytes.len();
-            ensure!(
-                total <= TOTAL_LIMIT,
-                "Attachments must total 16 MiB or less"
-            );
-            ensure!(
-                mime(&bytes).is_some() || std::str::from_utf8(&bytes).is_ok(),
-                "Attach UTF-8 text, PNG, JPEG, GIF, WebP or a folder."
-            );
+            let bytes = commands::read_local(&path, (MEDIA_LIMIT - captured) as u64)
+                .context("Choose regular files totaling at most 512 MiB.")?;
+            captured += bytes.len();
+            let kind = mime(&bytes);
+            if let Some(audio) = kind.filter(|m| m.starts_with("audio/")) {
+                media::check_audio(audio, bytes.len())?;
+            } else if !kind.is_some_and(|m| m.starts_with("video/")) {
+                total += bytes.len();
+                ensure!(
+                    bytes.len() as u64 <= FILE_LIMIT && total <= TOTAL_LIMIT,
+                    "Text and images must be at most 12 MiB each and 16 MiB together."
+                );
+                ensure!(
+                    kind.is_some() || std::str::from_utf8(&bytes).is_ok(),
+                    "Attach text, an image, WAV, MP3, M4A, Ogg, WebM audio, MP4, MOV, M4V or a folder."
+                );
+            }
             Some(bytes)
         };
         saved.push(Upload { path, body });
     }
     Ok(saved)
-}
-
-fn mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF8") {
-        Some("image/gif")
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        Some("image/webp")
-    } else {
-        None
-    }
 }
 
 fn preview(content: &str, id: &str) -> String {
@@ -171,9 +169,11 @@ pub fn record(
             media.is_some(),
         )?;
         if let Some(mime) = media {
-            parts
-                .push(json!({"type":"input_text","text":format!("Image {name}, source {source}")}));
-            parts.push(json!({"type":"input_image","image_url":format!("data:{mime};base64,{}",STANDARD.encode(bytes))}));
+            let kind = media::label(mime);
+            parts.push(
+                json!({"type":"input_text","text":format!("{kind} {name}, source {source}")}),
+            );
+            parts.push(media::part(mime, bytes, &source)?);
         } else {
             let content = preview(std::str::from_utf8(bytes)?, &source);
             parts.push(json!({"type":"input_text","text":format!("Attachment {name} (source {source}):\n{content}")}));
@@ -182,7 +182,9 @@ pub fn record(
     for item in files.iter().filter(|item| item.body.is_none()) {
         parts.push(json!({"type":"input_text","text":format!("Selected folder on this Mac: {}",item.path.display())}));
     }
-    memory.user_item(key, &json!({"role":"user","content":parts}))
+    let mut item = json!({"role":"user"});
+    item["content"] = Value::Array(parts);
+    memory.user_item(key, &item)
 }
 
 pub fn stage(db: &Connection, run: &str, source: &str, files: &[Upload]) -> Result<()> {

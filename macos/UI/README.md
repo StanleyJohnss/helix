@@ -30,6 +30,25 @@ The empty chat shows a daily card: a pad bound by the coil, with a fact, a numbe
 6. During a task, Return queues the message for the next step. Use the return arrow to withdraw a pending message. Right-click the send button for **Interrupt and Send**, which cancels current work and child tasks. The square or ⌘. stops the task. An open question appears on the shelf above the composer and takes the place of the text field. The stop button, context gauge and current model stay visible. Model and effort are fixed while a task runs. A recommendation appears only for an option explicitly named by Astra. Switch requests with the arrows. Use **Next** and **Back** for a group of questions and **Send** to submit all answers. Use **Skip** on an empty reply to leave the question unanswered. **Skip & Send** on the last item sends the group with your earlier replies. Skipping never selects a suggested answer. The down chevron or Esc folds the card and keeps your reply separate from your message. Use **Answer question** to reopen it. Answered and obsolete questions remain in the activity history.
 7. A run is one block: a header with its state, duration and agent and command counts, then steps along a rail, where agents branch off in their colors. Expand **Worked for…** to review activity. Select a group to inspect its commands and searches. Open a command for its input, scrollable output and exit status. Use the **…** in Shell or the shortcut menu to reveal process controls and saved output inline. Use the pin to keep **Shell** in the inspector. Other tools expand in the same column. Ordinary links open in your default browser. Documentation from new help calls includes an overview and the original JSON when available. A web search expands into clickable references. Domain initials come from local metadata, so browsing history does not trigger requests to these sites. Interactive objects keep their own state. Their menu offers export and a way to put the selected value into a draft without sending it.
 
+## Audio and video
+
+Use **+** to attach WAV, MP3, M4A, Ogg or WebM audio, or a self-contained MP4, MOV or M4V video. Helix saves a local snapshot on send. Audio goes directly into the request. For video, Astra can request metadata, frames and audio from specific intervals. Helix decodes those intervals on your Mac. Codec support depends on AVFoundation.
+
+The [ChatGPT plan preview](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) currently excludes native audio and video. If the provider explicitly rejects a media type before processing, Helix shows a notice and continues with the original prompt and other supported inputs. Astra can still inspect silent video frames. Rejected recordings stay in the local archive. Ask Astra to restore the recording to retry native input.
+
+## Context and subagents
+
+Ask Astra to “set the context window to 300,000 tokens and allow two subagents” or change either value separately. The interactive lead can update both settings across all chats. New requests and delegations use the current settings. The service creates `~/Library/Application Support/org.helix.desktop/config.json` with these defaults.
+
+```json
+{
+  "context_window": 400000,
+  "max_subagents": 4
+}
+```
+
+The context ring and memory reminders use the smaller of the local token budget and the known model window. Astra manages context with memory edits. Actual usage can exceed the budget between readings. The provider sets its own limits. Each lead counts unfinished agents, including paused and waiting ones. Lowering the limit keeps existing work running. Set it to zero to stop new delegations.
+
 ## Work and waits
 
 Scroll up to read an earlier part of a reply. **Jump to latest** appears above the composer without changing the height of the conversation. Click it or scroll back to the end to follow new output.

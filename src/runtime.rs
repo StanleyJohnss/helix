@@ -364,6 +364,16 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 if cancel.is_cancelled() {
                     return Ok(());
                 }
+                if let Some(kind) = helix_provider::rejected_media(&error)
+                    && app.transaction(|db| {
+                        r.check(db)?;
+                        let input = r.history(db, &app.root).input()?;
+                        media::Attachments::from_input(&input)
+                            .refused(db, &r, &app.root, &turn, kind)
+                    })?
+                {
+                    continue;
+                }
                 let Some(kind) = helix_provider::interruption(&error) else {
                     return Err(error);
                 };
@@ -403,25 +413,63 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
         }
         app.transaction(|db| {
             let state = Run::get(db, &r.id)?;
-            if state.revision != r.revision || !matches!(state.status.as_str(), "running" | "paused") {
+            if state.revision != r.revision
+                || !matches!(state.status.as_str(), "running" | "paused")
+            {
                 return Ok(());
             }
-            let output = response["output"].as_array().context("Provider response has no output")?;
-            ensure!(output.len() <= 1024 && !output.is_empty(), "No usable output from ChatGPT");
+            let output = response["output"]
+                .as_array()
+                .context("Provider response has no output")?;
+            ensure!(
+                output.len() <= 1024 && !output.is_empty(),
+                "No usable output from ChatGPT"
+            );
             inference::record(db, &r, &turn, &response, false)?;
-            db.execute("INSERT INTO turns VALUES(?,?,?,?)", params![turn, id, r.revision, response["output"].to_string()])?;
+            db.execute(
+                "INSERT INTO turns VALUES(?,?,?,?)",
+                params![turn, id, r.revision, response["output"].to_string()],
+            )?;
             db.execute("UPDATE runs SET turns=turns+1 WHERE id=?", [id])?;
-            for item in output.iter().filter(|v| v["type"] == "function_call") {
-                let name = required(item, "name")?;
-                let call = required(item, "call_id")?;
-                let args = required(item, "arguments")?;
-                ensure!(item["namespace"].is_null() || item["namespace"] == "helix", "Unrecognized tool namespace");
-                db.execute("INSERT INTO calls(id,run,turn,call_id,name,args,revision,status) VALUES(?,?,?,?,?,?,?,'pending')", params![uuid(), id, turn, call, name, args, r.revision])?;
-            }
+            enqueue_calls(db, &r, &turn, output)?;
             Ok(())
         })?;
         titles::after_response(app, &r, &response);
     }
+}
+
+fn enqueue_calls(db: &Connection, r: &Run, turn: &str, output: &[Value]) -> Result<()> {
+    for item in output {
+        let (name, args) = match s(&item["type"]) {
+            "function_call" => {
+                ensure!(
+                    item["namespace"].is_null() || item["namespace"] == "helix",
+                    "Unrecognized tool namespace"
+                );
+                let name = required(item, "name")?;
+                ensure!(
+                    !matches!(name, media::READ | media::METADATA),
+                    "Expected a native video call"
+                );
+                (name, required(item, "arguments")?.to_owned())
+            }
+            kind @ (media::READ | media::METADATA) => {
+                ensure!(
+                    item["execution"] == "client",
+                    "Expected a client video read"
+                );
+                let mut args = item.clone();
+                for field in ["id", "call_id", "status"] {
+                    args.as_object_mut().unwrap().remove(field);
+                }
+                (kind, args.to_string())
+            }
+            _ => continue,
+        };
+        let call = required(item, "call_id")?;
+        db.execute("INSERT INTO calls(id,run,turn,call_id,name,args,revision,status) VALUES(?,?,?,?,?,?,?,'pending')", params![uuid(), r.id, turn, call, name, args, r.revision])?;
+    }
+    Ok(())
 }
 
 // A complete output + all its results is the smallest replayable unit of model history.
@@ -480,9 +528,13 @@ async fn execute_turn(
             Value::Null
         };
         let mut selected = String::new();
-        let result =
-            tools::execute_with_preview(app, r, id, name, parsed, cancel, Some(&mut selected))
-                .await;
+        let result = match name {
+            media::READ | media::METADATA => media::read(app, r, &parsed, cancel).await,
+            _ => {
+                tools::execute_with_preview(app, r, id, name, parsed, cancel, Some(&mut selected))
+                    .await
+            }
+        };
         let mut data = match result {
             Ok(value) => value,
             Err(e) => {
@@ -593,6 +645,10 @@ fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
         ensure!(!result.is_null(), "Missing tool result");
         let name = row.get_ref(2)?.as_str()?;
         observed.push(observation(name, row.get_ref(3)?.as_str()?, &result)?);
+        if matches!(name, media::READ | media::METADATA) {
+            results.push(media::output(name, row.get_ref(0)?.as_str()?, result));
+            continue;
+        }
         if matches!(name, "wait" | "workspace") && result["waiting_for"].is_string() {
             wait_note = result["wait_note"].as_str().map(str::to_owned);
         }
@@ -600,7 +656,11 @@ fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
         // Move large strings into their final slots. json! serializes its
         // arguments by reference, which would copy the image at each level.
         let mut item = json!({"type":"function_call_output","call_id":row.get_ref(0)?.as_str()?});
-        item["output"] = if let Value::Object(meta) = &mut result
+        item["output"] = if name == "memory"
+            && let Some(frames) = result.get_mut("frames").and_then(Value::as_array_mut)
+        {
+            media::frame_parts(frames)
+        } else if let Value::Object(meta) = &mut result
             && let Some(Value::String(image)) = meta.get("image_base64")
         {
             let mime = meta
@@ -705,7 +765,9 @@ pub(crate) fn tool_finished(
     // and the displayed text when transient call payloads are cleared.
     let topic = (name == "help").then(|| match s(&parsed["name"]) {
         topic @ ("workspace" | "memory" | "gmail" | "schedule" | "artifact" | "screen"
-        | "extensions" | "agent" | "wait" | "jobs" | "ask" | "research") => topic.to_owned(),
+        | "extensions" | "config" | "agent" | "wait" | "jobs" | "ask" | "research") => {
+            topic.to_owned()
+        }
         _ => "tools".to_owned(),
     });
     let preview = if (topic.is_some() || name == "extensions") && !failed {

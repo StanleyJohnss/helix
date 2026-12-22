@@ -158,6 +158,22 @@ enum Operation {
     Image,
     Command,
     Source(u64),
+    MediaInfo(String),
+}
+
+/// A decoder may open only the archived snapshot identified by a client
+/// video reference. The archive path never becomes a model tool result.
+pub struct VideoPlan {
+    root: PathBuf,
+    block: Block,
+}
+
+impl VideoPlan {
+    /// Run on a blocking worker after releasing the database lock.
+    pub fn video_path(self, cancelled: impl Fn() -> bool) -> Result<PathBuf> {
+        self.block.verify(&self.root, &cancelled, io::sink())?;
+        object_path(&self.root, &self.block.id)
+    }
 }
 
 #[derive(Deserialize)]
@@ -335,7 +351,11 @@ fn searchable<'a>(items: impl IntoIterator<Item = &'a Value>) -> Vec<u8> {
         out.extend_from_slice(text.as_bytes());
     };
     for item in items {
-        if item["type"] == "reasoning" {
+        // Native reads contain nested frame and audio URLs. Keep them only
+        // in the replay record, never in project-wide searchable text.
+        if item["type"] == "reasoning"
+            || (item["type"] == "video_read_call_output" && item["output"].is_object())
+        {
             continue;
         }
         match item.get("content").or_else(|| item.get("output")) {
@@ -755,11 +775,44 @@ impl Memory<'_> {
         Ok(self.read_plan(ReadRequest::One(block, Operation::Command)))
     }
 
+    /// Only a service-registered upload in this conversation counts. The
+    /// projection keeps this query independent of the inline audio size.
+    fn upload_kind(&self, block: &Block) -> Result<Option<String>> {
+        if !block.binary || block.thread != self.thread {
+            return Ok(None);
+        }
+        Ok(self
+            .db
+            .query_row(
+                "SELECT json_extract(s.value,'$.media')
+             FROM memory_blocks u JOIN memory_views v ON v.owner=u.id JOIN json_each(v.slots) s
+             WHERE u.project=? AND u.thread=? AND u.run=? AND u.kind='user' AND s.key=?",
+                params![self.project, self.thread, block.run, block.id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn prepare_video(&self, id: &str) -> Result<VideoPlan> {
+        let block = self.block(id)?;
+        ensure!(
+            self.upload_kind(&block)?.as_deref() == Some("Video"),
+            "Unknown video attachment."
+        );
+        Ok(VideoPlan {
+            root: self.root.to_owned(),
+            block,
+        })
+    }
+
     pub fn prepare_source(&self, id: &str, start: u64) -> Result<ReadPlan> {
-        Ok(self.read_plan(ReadRequest::One(
-            self.block(id)?,
-            Operation::Source(start.max(1)),
-        )))
+        let block = self.block(id)?;
+        let op = match self.upload_kind(&block)?.as_deref() {
+            Some(kind @ ("Audio" | "Video")) => Operation::MediaInfo(kind.to_owned()),
+            _ => Operation::Source(start.max(1)),
+        };
+        Ok(self.read_plan(ReadRequest::One(block, op)))
     }
 
     pub fn prepare_read(&self, args: &Value) -> Result<ReadPlan> {
@@ -986,6 +1039,10 @@ impl Block {
                 self.verify(root, cancelled, &mut bytes)?;
                 Ok(json!({"text":String::from_utf8(bytes)?}))
             }
+            Operation::MediaInfo(kind) => Ok(json!({
+                "source_id":self.id,"start":1,"end":1,
+                "text":format!("{kind} {} ({} bytes)", self.label, self.bytes)
+            })),
             Operation::Source(_) if self.binary => self.image(root, cancelled),
             Operation::Image => {
                 ensure!(self.binary, "This source is text. Use read instead.");
@@ -1140,17 +1197,9 @@ impl Block {
         );
         let mut bytes = Vec::with_capacity(self.bytes as usize);
         self.verify(root, cancelled, &mut bytes)?;
-        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            "image/png"
-        } else if bytes.starts_with(b"\xff\xd8\xff") {
-            "image/jpeg"
-        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-            "image/gif"
-        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-            "image/webp"
-        } else {
-            bail!("This binary source is not a supported image.");
-        };
+        let mime = super::media::mime(&bytes)
+            .filter(|mime| mime.starts_with("image/"))
+            .context("This binary source is not a supported image.")?;
         Ok(json!({"source_id":self.id,"image_base64":STANDARD.encode(bytes),"mime_type":mime}))
     }
 

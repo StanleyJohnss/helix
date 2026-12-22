@@ -7,7 +7,7 @@ mod oauth;
 mod state;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-pub use chat::{Interruption, interruption};
+pub use chat::{Interruption, interruption, rejected_media};
 use chrono::Utc;
 use net::Http;
 pub use net::lost_connection;

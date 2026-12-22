@@ -83,6 +83,8 @@ pub(crate) fn diagnostic(message: &str, secrets: &[&str]) -> String {
         }
         if std::mem::take(&mut skip_credential)
             || lower.contains("://")
+            || lower.contains("data:audio/")
+            || lower.contains("data:image/")
             || secrets.iter().any(|s| !s.is_empty() && word.contains(s))
         {
             continue;

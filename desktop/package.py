@@ -58,7 +58,7 @@ def write_private(path, value):
 
 def active(app):
     """Match our exact bundle, including a service running after the UI quit."""
-    match = subprocess.run(["/usr/bin/pgrep", "-x", "Helix|helix-(service|worker|wake|waked|update|tab)"],
+    match = subprocess.run(["/usr/bin/pgrep", "-x", "Helix|helix-(service|worker|wake|waked|update|tab|video)"],
                            stdout=subprocess.PIPE)
     if match.returncode not in (0, 1):
         raise ValueError("Could not check for a running copy of Helix.")
@@ -234,6 +234,7 @@ def helpers(build, local_wake):
     result = {}
     for name, patterns in {
         "System": ["Wake*.swift", "*.plist"],
+        "Video": ["*.swift"],
         "Browser": ["BridgeProtocol.swift", "Host/*.swift", "Extension/*", "help.json"],
     }.items():
         source = ROOT / "macos" / name

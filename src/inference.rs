@@ -13,6 +13,7 @@ pub fn last_request(
     run: &str,
     model: Option<&str>,
     window: Option<u64>,
+    root: &Path,
 ) -> Result<Value> {
     let (input, cached, output) = db
         .query_row(
@@ -23,20 +24,34 @@ pub fn last_request(
         )
         .optional()?
         .unwrap_or_default();
-    let (window, source) = window_size(model, window);
-    let reserve = reserve(window.unwrap_or(REFERENCE_WINDOW));
-    let mut report = helix_memory::request_budget(window, input, cached, output, reserve);
+    let settings = config::load(root);
+    let (window, source) = window_size(model, window, &settings);
+    let reserve = reserve(window);
+    let mut report = helix_memory::request_budget(Some(window), input, cached, output, reserve);
+    if let Err(error) = settings {
+        report["config_error"] = json!(error.to_string());
+    }
     report["window_source"] = json!(source);
     report["run"] = json!(run);
     report["model"] = json!(model);
     Ok(report)
 }
 
-fn window_size(model: Option<&str>, window: Option<u64>) -> (Option<u64>, &'static str) {
+fn window_size(
+    model: Option<&str>,
+    window: Option<u64>,
+    settings: &Result<config::Config>,
+) -> (u64, &'static str) {
+    let budget = settings
+        .as_ref()
+        .map(|c| c.context_window)
+        .unwrap_or_else(|_| config::Config::default().context_window);
     match (model, window) {
-        (_, Some(n)) => (Some(n), "catalog"),
-        (None | Some("gpt-6.3-astra"), None) => (Some(REFERENCE_WINDOW), "reference"),
-        _ => (None, "unknown"),
+        (_, Some(n)) if n <= budget => (n, "catalog"),
+        (None | Some("gpt-6.3-astra"), None) if REFERENCE_WINDOW <= budget => {
+            (REFERENCE_WINDOW, "reference")
+        }
+        _ => (budget, "config"),
     }
 }
 
@@ -74,7 +89,7 @@ fn recent_inputs(db: &Connection, r: &Run, count: usize) -> Result<Vec<u64>> {
 }
 
 pub fn context_plan(db: &Connection, r: &Run, root: &Path, args: &Value) -> Result<Value> {
-    let last = last_request(db, &r.id, r.model.as_deref(), r.context_window)?;
+    let last = last_request(db, &r.id, r.model.as_deref(), r.context_window, root)?;
     let mut increases: Vec<u64> = recent_inputs(db, r, 17)?
         .windows(2)
         .filter_map(|pair| pair[0].checked_sub(pair[1]).filter(|n| *n > 0))
@@ -87,16 +102,24 @@ pub fn context_plan(db: &Connection, r: &Run, root: &Path, args: &Value) -> Resu
     r.history(db, root).plan(args, &last, growth)
 }
 
-fn reminders(db: &Connection, r: &Run, input: &mut Vec<Value>) -> Result<()> {
+fn reminders(
+    db: &Connection,
+    r: &Run,
+    input: &mut Vec<Value>,
+    window: u64,
+    source: &str,
+    error: Option<anyhow::Error>,
+) -> Result<()> {
     // Put changing guidance after replay. A changing instructions field
     // invalidates the prefix even when the model hasn't edited any outputs.
     let mut notes = Vec::new();
     if r.turns > 0 && (r.turns % 20 == 0 || r.budget - r.turns < 6) {
         notes.push(format!("Remaining local request budget: {}. Check history and task status with memory and jobs.", r.budget - r.turns));
     }
-    if let (Some(window), source) = window_size(r.model.as_deref(), r.context_window)
-        && let [used, prior @ ..] = recent_inputs(db, r, 2)?.as_slice()
-    {
+    if let Some(error) = error {
+        notes.push(format!("{error}. Using the default context budget. Tell the owner. Leave the file intact unless asked to repair it."));
+    }
+    if let [used, prior @ ..] = recent_inputs(db, r, 2)?.as_slice() {
         let previous = prior.first().copied().unwrap_or(0);
         let near = window - reserve(window);
         let crossed = [150, 200, 230, 300, 330].into_iter().any(|point| {
@@ -115,7 +138,7 @@ fn reminders(db: &Connection, r: &Run, input: &mut Vec<Value>) -> Result<()> {
 
 pub fn context_state(db: &Connection, r: &Run, root: &Path) -> Result<Value> {
     let mut stats = r.context(db, root)?.stats()?;
-    stats["last_request"] = last_request(db, &r.id, r.model.as_deref(), r.context_window)?;
+    stats["last_request"] = last_request(db, &r.id, r.model.as_deref(), r.context_window, root)?;
     let run = one(db,
         "SELECT json_object('elapsed_seconds',max(0,coalesce(ended,?1)-started),
             'usage',json_object('input_tokens',input,'cached_tokens',cached,'output_tokens',output,
@@ -197,9 +220,15 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
     } else {
         instructions.push_str("Commands use the owner's files, environment and network. Prefer web_search when available. Cite verified links beside claims.");
     }
-    reminders(db, r, &mut input)?;
+    let settings = config::load(&app.root);
+    let (window, source) = window_size(r.model.as_deref(), r.context_window, &settings);
+    instructions.push_str(&format!(" Manage working context within {window} tokens using memory edits. Preserve the owner's instructions and source IDs."));
+    reminders(db, r, &mut input, window, source, settings.err())?;
     let instructions = with_owner_guidance(db, instructions)?;
     let mut tools = tools::definitions(r);
+    if media::Attachments::from_input(&input).has_video() {
+        tools.push(json!({"type":"video_read","execution":"client"}));
+    }
     let mut body = json!({"model":r.model});
     body["input"] = Value::Array(input);
     body["instructions"] = Value::String(instructions);
