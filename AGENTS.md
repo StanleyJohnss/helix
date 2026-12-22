@@ -2,6 +2,11 @@
 
 [StanleyJohnss/helix](https://github.com/StanleyJohnss/helix) is the home of the standalone macOS app. Use Git for source and GitHub or `gh` for issues and pull requests. Base new work on `main` unless the task targets a different branch.
 
+## Choose the checkout before editing
+
+- Check the Git root, origin, branch and status. A sidebar label or a matching app name can point to an older fork. Use a worktree of `StanleyJohnss/helix` and leave unrelated checkouts intact.
+- Follow the [base check](CONTRIBUTING.md#verify-the-base) before starting work. For a task targeting a PR, verify its head even if the PR is a draft. Parallel sessions share the full base SHA, each with its own branch and worktree. Record the base and overlapping files in the task handoff.
+
 ## Start here
 
 - Start with the [README](README.md), [contributing guide](CONTRIBUTING.md) and [document map](README.ru.md#материалы). [Launch brief](docs/launch.md) is a prompt for an implementation session, not a standing instruction to start one.
