@@ -29,6 +29,7 @@ private struct MarkdownAnswer: View, Equatable {
     @State private var flow = MarkdownFlow()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.helixWindowVisible) private var visible
     @State private var hover = MarkdownHover()
     let text: String
     let sources: [MarkdownSource]
@@ -75,12 +76,13 @@ private struct MarkdownAnswer: View, Equatable {
     // under the cursor. Keep the leading page and interactive blocks inline.
     // Only extend the last run so streaming preserves IDs and selections.
     private func groups(_ blocks: [MarkdownBlock]) -> [SectionGroup] {
+        let animate = visible && !reduceMotion && !voiceOver
         let reveals = flow.update(blocks, streaming: streaming)
         var groups: [SectionGroup] = []
         for (index, block) in blocks.enumerated() {
             let previous = index > 0 ? blocks[index - 1] : nil
             let section = MarkdownSection(block: block, previous: previous, type: type, commentary: commentary,
-                                          reveal: reduceMotion || voiceOver ? nil : reveals[index])
+                                          reveals: animate ? reveals[index] ?? [] : [])
             let hosted: Bool
             switch block.kind {
             case .code, .table: hosted = false
@@ -139,13 +141,14 @@ private struct MarkdownSection: View, Equatable {
     let block: MarkdownBlock
     let type: HelixTypography
     let commentary: Bool
-    let reveal: MarkdownReveal?
+    let reveals: [MarkdownReveal]
     let gap: CGFloat
     let continuedQuotes: Int
 
-    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, commentary: Bool, reveal: MarkdownReveal? = nil) {
+    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, commentary: Bool,
+         reveals: [MarkdownReveal]) {
         self.block = block
-        self.reveal = reveal
+        self.reveals = reveals
         self.type = type
         self.commentary = commentary
         guard let previous else { gap = 0; continuedQuotes = 0; return }
@@ -206,13 +209,13 @@ private struct MarkdownSection: View, Equatable {
         switch block.kind {
         case .paragraph:
             let color: Color = commentary || block.nesting.quoteIDs.isEmpty ? ink : .helixOutput
-            MarkdownInk(content: type.styled(block.content, at: type.size), ink: color, reveal: reveal)
+            MarkdownInk(content: type.styled(block.content, at: type.size), ink: color, reveals: reveals)
                 .font(type.body).lineSpacing(type.leading)
                 .foregroundStyle(color)
                 .fixedSize(horizontal: false, vertical: true)
         case .heading(let level):
             let size = type.size + [6, 4, 2, 1, 0, 0][min(5, max(0, level - 1))]
-            MarkdownInk(content: type.styled(block.content, at: size), ink: ink, reveal: reveal)
+            MarkdownInk(content: type.styled(block.content, at: size), ink: ink, reveals: reveals)
                 .font(type.heading(size)).lineSpacing(3)
                 .foregroundStyle(ink)
                 .fixedSize(horizontal: false, vertical: true)
@@ -223,7 +226,7 @@ private struct MarkdownSection: View, Equatable {
             Rectangle().fill(Color.helixPanelLine).frame(height: 1).padding(.vertical, 3)
                 .accessibilityHidden(true)
         case .code(let language):
-            HelixCodeBlock(language: language, source: block.text)
+            HelixCodeBlock(language: language, source: block.text, reveals: reveals)
         }
     }
 }
@@ -289,10 +292,12 @@ struct HelixCodeBlock: View {
     @State private var wrap = false
     let language: String
     let source: String
+    let reveals: [MarkdownReveal]
 
     var body: some View {
-        let code = Text(contrast == .increased ? AttributedString(source) :
-                        MarkdownSyntax.highlight(source, language: language))
+        let highlighted = contrast == .increased ? AttributedString(source) :
+            MarkdownSyntax.highlight(source, language: language)
+        let code = MarkdownInk(content: highlighted, ink: .helixConversation, reveals: reveals)
             .font(type.code(type.monoSize))
             .foregroundStyle(Color.helixConversation)
             .lineSpacing(4)
