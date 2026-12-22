@@ -3,7 +3,19 @@ import UniformTypeIdentifiers
 
 extension HelixSections { static let shared = HelixSections(root: Transport.root) }
 
-private extension UTType { static let helixChat = UTType(exportedAs: "org.helix.chat") }
+private extension UTType {
+    static let helixChat = UTType(exportedAs: "org.helix.chat")
+    static let helixHeading = UTType(exportedAs: "org.helix.heading")
+}
+
+extension HelixSidebarContent {
+    @MainActor init(_ session: HelixSession, filter: String) {
+        let store = HelixSections.shared
+        let pending = Set((session.questions + session.approvals).map { $0.string("thread") })
+        self.init(projects: session.projects, threads: session.threads, sections: store.all,
+                  filter: filter, layout: store.layout, pending: pending)
+    }
+}
 
 /// Keep only disclosure IDs in local UI storage. Transport.root is private
 /// to the test instance in the fixture build, including across relaunches.
@@ -20,7 +32,7 @@ private extension UTType { static let helixChat = UTType(exportedAs: "org.helix.
     }
 
     private static func valid(_ id: String) -> Bool {
-        ["pinned", "projects", "chats"].contains(id) || UUID(uuidString: id) != nil
+        ["needs", "pinned", "projects", "chats"].contains(id) || UUID(uuidString: id) != nil
     }
 
     func isCollapsed(_ id: String) -> Bool { collapsed.contains(id) }
@@ -81,6 +93,7 @@ private struct HelixSectionField: View {
     @ObservedObject private var preferences = HelixSidebarPreferences.shared
     @ObservedObject private var sections = HelixSections.shared
     let filter: String
+    @Binding var archive: Bool
     let createChat: (_ project: String?, _ section: String?) -> Void
     @State private var foldedMatches = Set<String>()
     @State private var moreAbove = false
@@ -95,7 +108,9 @@ private struct HelixSectionField: View {
         var chat: String?
     }
     @State private var naming: Naming?
+    @State private var coloring: String?
     @State private var dragged: String?
+    @State private var draggedHeading: String?
     @State private var target: String?
 
     private var searching: Bool { !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -121,7 +136,10 @@ private struct HelixSectionField: View {
     /// The section whose name is typed in the row at the end of the sections.
     private var adding: Naming? { naming.flatMap { $0.section == nil ? $0 : nil } }
 
-    private func addSection(for chat: String? = nil) { naming = Naming(chat: chat) }
+    private func addSection(for chat: String? = nil) {
+        archive = false
+        naming = Naming(chat: chat)
+    }
 
     private func field(_ request: Naming, name: String, save: @escaping (String) -> Void) -> some View {
         func close() { if naming == request { naming = nil } }
@@ -150,53 +168,25 @@ private struct HelixSectionField: View {
     }
 
     var body: some View {
-        let content = HelixSidebarContent(projects: session.projects, threads: session.threads,
-                                          sections: sections.all, filter: filter)
+        let content = HelixSidebarContent(session, filter: filter)
         GeometryReader { port in
             ScrollViewReader { scroll in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
-                        if !content.pinned.isEmpty {
-                            header("Pinned", "pinned", count: content.pinned.count)
-                            if !collapsed("pinned") {
-                                ForEach(rows(content.pinned, in: "pinned")) { row($0.thread, content) }
-                            }
-                        }
-                        ForEach(content.sections) { section in
-                            group(section)
-                            if !collapsed(section.id) {
-                                if section.threads.isEmpty {
-                                    empty(searching ? "No matching chats" : "Drag a chat here")
-                                        .modifier(drop(section.id))
-                                }
-                                ForEach(rows(section.threads, in: section.id)) { row($0.thread, content).modifier(drop(section.id)) }
-                            }
-                        }
-                        // A chat found by a search can ask for a new section too.
-                        if !searching || adding != nil { add }
-                        if !content.chats.isEmpty || (!searching && content.threads.isEmpty) {
-                            header("Chats", "chats", count: content.chats.count).modifier(drop("chats"))
-                            if !collapsed("chats") {
-                                if content.chats.isEmpty { empty("No chats yet") }
-                                ForEach(rows(content.chats, in: "chats")) { row($0.thread, content).modifier(drop("chats")) }
-                            }
-                        }
-                        if !searching || !content.projects.isEmpty {
-                            header("Projects", "projects", count: content.projects.count).modifier(drop("projects"))
-                            if !collapsed("projects") {
-                                if content.projects.isEmpty { empty("No projects yet") }
-                                ForEach(content.projects) { project in
-                                    HelixProjectRow(session: session, project: project.record, collapsed: collapsed(project.id),
-                                                    toggle: { toggle(project.id) }, create: { createChat(project.id, nil) })
-                                        .modifier(drop(project.id))
-                                    if !collapsed(project.id) {
-                                        ForEach(rows(project.threads, in: project.id)) { row($0.thread, content, project: false) }
-                                    }
+                        if !archive {
+                            ForEach(items(content), id: \.self) { id in
+                                if id == "add" {
+                                    add
+                                } else {
+                                    group(id, content)
                                 }
                             }
+                            if searching && content.visible.isEmpty && content.archived.isEmpty {
+                                empty("No matching chats, sections or projects.").padding(.top, 12)
+                            }
                         }
-                        if searching && content.threads.isEmpty && content.projects.isEmpty && content.sections.isEmpty {
-                            empty("No matching chats, sections or projects.").padding(.top, 12)
+                        if archive || (searching && !content.archived.isEmpty) {
+                            archiveRows(content)
                         }
                     }
                     .padding(.bottom, 12)
@@ -204,6 +194,7 @@ private struct HelixSectionField: View {
                         Color.clear.preference(key: HelixListFrame.self, value: list.frame(in: .named("sidebar")))
                     })
                 }
+                .id(archive)
                 .onChange(of: adding) { _, open in
                     // The request can come from a chat far below the field.
                     if open != nil { scroll.scrollTo("add-section", anchor: .center) }
@@ -231,6 +222,75 @@ private struct HelixSectionField: View {
         .onChange(of: filter) { foldedMatches.removeAll() }
     }
 
+    private func items(_ content: HelixSidebarContent) -> [String] {
+        var ids = content.visible
+        if !searching || adding != nil {
+            let after = content.sections.last?.id ?? "pinned"
+            let index = ids.firstIndex(of: after).map { $0 + 1 } ?? (ids.first == "needs" ? 1 : 0)
+            ids.insert("add", at: index)
+        }
+        return ids
+    }
+
+    @ViewBuilder private func archiveRows(_ content: HelixSidebarContent) -> some View {
+        HStack(spacing: 5) {
+            if archive {
+                HelixIconButton("chevron.left", "Back to Chats", size: 24) { archive = false }
+            }
+            Text("Archived Chats").font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Spacer()
+            Text(content.archived.count.formatted()).font(.system(size: 11)).monospacedDigit()
+        }
+        .foregroundStyle(Color.helixOutput).padding(.horizontal, archive ? 4 : 9).frame(height: 28).padding(.top, 10)
+        if content.archived.isEmpty { empty(searching ? "No matching chats" : "No archived chats") }
+        ForEach(rows(content.archived, in: "archive")) { row($0.thread, content) }
+    }
+
+    @ViewBuilder private func group(_ id: String, _ content: HelixSidebarContent) -> some View {
+        let visible = content.visible
+        switch id {
+        case "needs", "pinned":
+            let chats = id == "needs" ? content.needs : content.pinned
+            header(id == "needs" ? "Needs you" : "Pinned", id, count: chats.count, visible: visible)
+            if !collapsed(id) {
+                ForEach(rows(chats, in: id)) { row($0.thread, content) }
+            }
+        case "projects":
+            header("Projects", id, count: content.projects.count, visible: visible)
+            if !collapsed(id) {
+                if content.projects.isEmpty { empty("No projects yet") }
+                ForEach(content.projects) { project in
+                    HelixProjectRow(session: session, project: project.record, collapsed: collapsed(project.id),
+                                    toggle: { toggle(project.id) }, create: { createChat(project.id, nil) })
+                        .modifier(drop(project.id))
+                    if !collapsed(project.id) {
+                        ForEach(rows(project.threads, in: project.id)) { row($0.thread, content, project: false) }
+                    }
+                }
+            }
+        case "chats":
+            header("Chats", id, count: content.chats.count, visible: visible)
+            if !collapsed(id) {
+                if content.chats.isEmpty { empty("No chats yet").modifier(drop(id)) }
+                ForEach(rows(content.chats, in: id)) { row($0.thread, content).modifier(drop(id)) }
+            }
+        default:
+            if let section = content.sections.first(where: { $0.id == id }) {
+                if let naming, naming.section == id {
+                    field(naming, name: section.name) { saved(sections.rename(id, to: $0)) }.padding(.top, 10)
+                } else {
+                    header(section.name, id, count: section.threads.count, visible: visible, custom: true)
+                }
+                if !collapsed(id) {
+                    if section.threads.isEmpty {
+                        empty(searching ? "No matching chats" : "Drag a chat here").modifier(drop(id))
+                    }
+                    ForEach(rows(section.threads, in: id)) { row($0.thread, content).modifier(drop(id)) }
+                }
+            }
+        }
+    }
+
     /// A row is identified by its place too. A lazy stack that sees the same
     /// chat leave one group and enter another keeps the old row and stops
     /// updating it.
@@ -248,19 +308,25 @@ private struct HelixSectionField: View {
         let id = thread.recordID
         return HelixThreadRow(session: session, thread: thread,
                               projectName: project ? content.projectNames[thread.string("project")] : nil, nested: !project,
+                              archived: sections.layout.archived.contains(id),
                               sections: sections.all.map { .init(id: $0.id, name: $0.name, current: $0.chats.contains(id)) },
                               assign: { section in place(id, unpin: section != nil) { sections.assign(id, to: section) } },
                               addSection: { addSection(for: id) })
             .equatable()
             .onDrag {
                 dragged = id
-                let provider = NSItemProvider()
-                provider.registerDataRepresentation(forTypeIdentifier: UTType.helixChat.identifier, visibility: .ownProcess) { done in
-                    done(Data(id.utf8), nil)
-                    return nil
-                }
-                return provider
+                draggedHeading = nil
+                return provider(.helixChat, id)
             }
+    }
+
+    private func provider(_ type: UTType, _ id: String) -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .ownProcess) { done in
+            done(Data(id.utf8), nil)
+            return nil
+        }
+        return provider
     }
 
     /// Outside a section a chat has one place, so only that place takes it.
@@ -271,11 +337,21 @@ private struct HelixSectionField: View {
         return id == "chats" ? project.isEmpty : !project.isEmpty && (id == "projects" || id == project)
     }
 
-    /// Accepts a chat dragged from this list. Outside the sections it leaves its section.
-    private func drop(_ id: String) -> HelixChatDrop {
-        HelixChatDrop(targeted: Binding { target == id } set: { over in
-            if over { target = takes(id, dragged) ? id : nil } else if target == id { target = nil }
+    /// Headers accept reordering too. Chat drops keep the existing rules for
+    /// project and section membership.
+    private func drop(_ id: String, visible: [String] = []) -> HelixSidebarDrop {
+        HelixSidebarDrop(heading: !visible.isEmpty, targeted: Binding { target == id } set: { over in
+            if over {
+                target = draggedHeading != nil || takes(id, dragged) ? id : nil
+            } else if target == id { target = nil }
         }) {
+            if let source = draggedHeading {
+                draggedHeading = nil
+                target = nil
+                let success = sections.move(source, onto: id, visible: visible)
+                saved(success)
+                return success
+            }
             let chat = dragged
             dragged = nil
             // The row under the pointer can be gone before it reports the exit.
@@ -309,54 +385,82 @@ private struct HelixSectionField: View {
             .contentShape(Rectangle())
     }
 
-    @ViewBuilder private func group(_ section: HelixSidebarContent.Section) -> some View {
-        if let naming, naming.section == section.id {
-            field(naming, name: section.name) { saved(sections.rename(section.id, to: $0)) }
-                .padding(.top, 10)
-        } else {
-            header(section.name, section.id, count: section.threads.count) {
-                HelixIconButton("plus", "New Chat in " + section.name, size: 25) { createChat(nil, section.id) }
-                    .disabled(!session.connected)
-            }
-            .contextMenu {
-                let index = sections.all.firstIndex { $0.id == section.id }
-                Button("New Chat in Section") { createChat(nil, section.id) }.disabled(!session.connected)
-                Button("Rename Section", systemImage: "pencil") { naming = Naming(section: section.id) }
-                Divider()
-                Button("Move Up") { saved(sections.move(section.id, by: -1)) }.disabled(index == 0)
-                Button("Move Down") { saved(sections.move(section.id, by: 1)) }.disabled(index == sections.all.count - 1)
-                Divider()
-                Button("Remove Section") { saved(sections.remove(section.id)) }
-            }
-            .modifier(drop(section.id))
-        }
-    }
-
-    private func header(_ title: String, _ id: String, count: Int) -> some View {
-        header(title, id, count: count) {
+    private func header(_ title: String, _ id: String, count: Int, visible: [String], custom: Bool = false) -> some View {
+        let marker = sections.marker(id)
+        return HelixSectionHeader(title: title, count: count, hidden: collapsed(id), marker: marker,
+                                  editColor: { coloring = id }, toggle: { toggle(id) }) {
             if id == "projects" {
                 HelixIconButton("plus", "New Project…", size: 25) { session.dialog = .newProject }
                     .disabled(!session.connected)
+            } else if custom {
+                HelixIconButton("plus", "New Chat in " + title, size: 25) { createChat(nil, id) }
+                    .disabled(!session.connected)
             }
         }
-    }
-
-    private func header<Trailing: View>(_ title: String, _ id: String, count: Int,
-                                        @ViewBuilder trailing: () -> Trailing) -> some View {
-        HelixSectionHeader(title: title, count: count, hidden: collapsed(id), toggle: { toggle(id) }, trailing: trailing())
-            .padding(.top, 10)
+        .onDrag {
+            dragged = nil
+            draggedHeading = id
+            return provider(.helixHeading, id)
+        }
+        .contextMenu {
+            if custom {
+                Button("New Chat in Section") { createChat(nil, id) }.disabled(!session.connected)
+                Button("Rename Section", systemImage: "pencil") { naming = Naming(section: id) }
+                Divider()
+            }
+            Button("Section Color…") { coloring = id }
+            if let index = visible.firstIndex(of: id) {
+                Button("Move Up") { saved(sections.move(id, onto: visible[index - 1], visible: visible)) }
+                    .disabled(index == 0)
+                Button("Move Down") { saved(sections.move(id, onto: visible[index + 1], visible: visible)) }
+                    .disabled(index == visible.count - 1)
+            }
+            if custom {
+                Divider()
+                Button("Remove Section") { saved(sections.remove(id)) }
+            }
+        }
+        .popover(isPresented: Binding(get: { coloring == id }, set: { if !$0 && coloring == id { coloring = nil } }),
+                 arrowEdge: .trailing) {
+            HStack(spacing: 3) {
+                ForEach(HelixSectionColor.allCases, id: \.self) { choice in
+                    Button {
+                        coloring = nil
+                        saved(sections.mark(id, with: choice))
+                    } label: {
+                        ZStack {
+                            if choice == .unmarked {
+                                Image(systemName: "nosign").font(.system(size: 15)).foregroundStyle(Color.helixMuted)
+                            } else {
+                                Circle().fill(choice.color).frame(width: 16, height: 16)
+                            }
+                            if marker == choice {
+                                Circle().strokeBorder(Color.helixConversation, lineWidth: 1.5).frame(width: 22, height: 22)
+                            }
+                        }
+                        .frame(width: 26, height: 26).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).help(choice.label).accessibilityLabel(choice.label)
+                    .accessibilityAddTraits(marker == choice ? .isSelected : [])
+                }
+            }
+            .padding(10).background(Color.helixPopover)
+        }
+        .modifier(drop(id, visible: visible))
+        .padding(.top, 10)
     }
 }
 
-/// Marks the group that would take a dragged chat.
-private struct HelixChatDrop: ViewModifier {
+/// Only headings can take a dragged heading.
+private struct HelixSidebarDrop: ViewModifier {
+    let heading: Bool
     @Binding var targeted: Bool
     let accept: () -> Bool
 
     func body(content: Content) -> some View {
         content
             .background(targeted ? Color.helixMint.opacity(0.14) : .clear)
-            .onDrop(of: [.helixChat], isTargeted: $targeted) { _ in accept() }
+            .onDrop(of: heading ? [.helixChat, .helixHeading] : [.helixChat], isTargeted: $targeted) { _ in accept() }
     }
 }
 
@@ -364,12 +468,22 @@ private struct HelixSectionHeader<Trailing: View>: View {
     let title: String
     let count: Int
     let hidden: Bool
+    let marker: HelixSectionColor
+    let editColor: () -> Void
     let toggle: () -> Void
-    let trailing: Trailing
+    @ViewBuilder let trailing: () -> Trailing
     @State private var hover = false
 
     var body: some View {
         HStack(spacing: 2) {
+            if marker != .unmarked {
+                Button(action: editColor) {
+                    Circle().fill(marker.color).frame(width: 7, height: 7)
+                        .frame(width: 22, height: 26).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help("Section Color…")
+                .accessibilityLabel("Section Color").accessibilityValue(marker.label)
+            }
             Button(action: toggle) {
                 HStack(spacing: 5) {
                     Text(verbatim: title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
@@ -385,7 +499,7 @@ private struct HelixSectionHeader<Trailing: View>: View {
                         Text(count.formatted()).font(.system(size: 11)).monospacedDigit().foregroundStyle(Color.helixMuted)
                     }
                 }
-                .padding(.leading, 9)
+                .padding(.leading, marker == .unmarked ? 9 : 0)
                 .frame(height: 28)
                 .contentShape(Rectangle())
             }
@@ -393,8 +507,8 @@ private struct HelixSectionHeader<Trailing: View>: View {
             .accessibilityLabel(title)
             .accessibilityValue(hidden ? "Collapsed" : "Expanded")
             .accessibilityAddTraits(.isHeader)
-            .help((hidden ? "Show " : "Hide ") + title)
-            trailing.foregroundStyle(Color.helixMuted)
+            .help((hidden ? "Show " : "Hide ") + title + " · Drag to reorder")
+            trailing().foregroundStyle(Color.helixMuted)
         }
         .padding(.trailing, 4)
         .foregroundStyle(Color.helixOutput)
@@ -437,9 +551,10 @@ private struct HelixAddRow: View {
     }
     private struct Presentation: Equatable {
         let id, title, status: String
-        let projectName: String?
+        let projectName, prompt: String?
         let sections: [Destination]
-        let nested, pinned, selected, question, unread, connected, pinning: Bool
+        let nested, archived, pinned, selected, unread, connected, pinning: Bool
+        var question: Bool { prompt != nil }
         let agents: [Int]
         let wake: Int64
     }
@@ -455,18 +570,19 @@ private struct HelixAddRow: View {
     @State private var renaming = false
     @State private var name = ""
 
-    init(session: HelixSession, thread: HelixObject, projectName: String?, nested: Bool, sections: [Destination],
+    init(session: HelixSession, thread: HelixObject, projectName: String?, nested: Bool, archived: Bool, sections: [Destination],
          assign: @escaping (String?) -> Void, addSection: @escaping () -> Void) {
         self.session = session
         self.thread = thread
         self.assign = assign
         self.addSection = addSection
         let id = thread.recordID
+        let prompt = session.preferredQuestion(in: id).map { $0.rows("items").first?.string("title") ?? "Question pending" }
         presentation = Presentation(
             id: id, title: thread.string("title", "New Chat"), status: thread.string("status"),
-            projectName: projectName, sections: sections, nested: nested, pinned: thread.flag("pinned"),
+            projectName: projectName, prompt: prompt ?? (session.hasApproval(in: id) ? "Approval pending" : nil),
+            sections: sections, nested: nested, archived: archived, pinned: thread.flag("pinned"),
             selected: id == session.threadID,
-            question: session.preferredQuestion(in: id) != nil || session.hasApproval(in: id),
             unread: session.hasUnreadResult(thread), connected: session.connected,
             pinning: session.working.contains("pin-" + id),
             agents: (thread["agents"] as? [NSNumber])?.map(\.intValue) ?? [], wake: thread.number("wake_at")
@@ -475,6 +591,15 @@ private struct HelixAddRow: View {
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.session === rhs.session && lhs.presentation == rhs.presentation
+    }
+
+    private var archiveLabel: String { presentation.archived ? "Restore Chat" : "Archive Chat" }
+    private var archiveIcon: String { presentation.archived ? "arrow.uturn.backward" : "archivebox" }
+
+    private func toggleArchive() {
+        if !HelixSections.shared.archive(thread.recordID, archived: !presentation.archived) {
+            session.failure = "Helix couldn’t save the archive. Nothing was changed."
+        }
     }
 
     private var pinned: Bool { presentation.pinned }
@@ -523,7 +648,7 @@ private struct HelixAddRow: View {
         let selected = presentation.selected
         let question = presentation.question
         let unread = presentation.unread
-        let state = session.hasApproval(in: thread.recordID) ? "Approval pending" : question ? "Question pending" : thread.isActive ? "Active" : unread ? "New result" : nil
+        let state = presentation.prompt ?? (thread.isActive ? "Active" : unread ? "New result" : nil)
         let context = [presentation.projectName, state].compactMap { $0 }.joined(separator: " · ")
         Button {
             if let open = session.preferredQuestion(in: thread.recordID) { session.showQuestion(open) }
@@ -536,17 +661,21 @@ private struct HelixAddRow: View {
                     .lineLimit(1)
                     .fontWeight(question || selected || unread ? .medium : .regular)
                 Spacer(minLength: 0)
-                if let project = presentation.projectName {
+                if !hover, let prompt = presentation.prompt {
+                    Text(verbatim: prompt).lineLimit(1).font(.system(size: 11))
+                        .foregroundStyle(selected ? Color.helixRowSelectionMark : .helixMuted)
+                        .frame(maxWidth: 100, alignment: .trailing).accessibilityHidden(true)
+                } else if !hover, let project = presentation.projectName {
                     Text(verbatim: project)
                         .font(.system(size: 11)).foregroundStyle(selected ? Color.helixRowSelectionMark : .helixMuted)
                         .lineLimit(1).truncationMode(.middle)
                         .frame(maxWidth: 72).fixedSize(horizontal: true, vertical: false)
                         .accessibilityHidden(true)
                 }
-                detail.fixedSize().layoutPriority(1).accessibilityHidden(true)
+                if !hover && !question { detail.fixedSize().layoutPriority(1).accessibilityHidden(true) }
             }
                 .helixMotion(value: presentation.agents)
-                .padding(.leading, presentation.nested ? 21 : 9).padding(.trailing, 9)
+                .padding(.leading, presentation.nested ? 21 : 9).padding(.trailing, hover ? 58 : 9)
                 .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
                 .foregroundStyle(selected ? Color.helixRowSelectionInk : .helixConversation)
                 .environment(\.helixOnSelection, selected && HelixStyle.current.inks ? .helixRowSelectionInk : nil)
@@ -555,38 +684,29 @@ private struct HelixAddRow: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hover = $0 }
         .help(context.isEmpty ? title : title + "\n" + context)
         .accessibilityLabel(title)
         .accessibilityValue(context)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityAction(named: Text(pinLabel)) { togglePin() }
-        .contextMenu {
-            Button("Open Chat") { session.show(.chat(thread.recordID)) }
-            Button(pinLabel, systemImage: pinned ? "pin.slash" : "pin", action: togglePin)
-                .disabled(!canPin)
-            Menu("Move to Section") {
-                ForEach(presentation.sections) { section in
-                    Toggle(section.name, isOn: Binding { section.current } set: { assign($0 ? section.id : nil) })
+        .accessibilityAction(named: Text(archiveLabel)) { toggleArchive() }
+        .overlay(alignment: .trailing) {
+            if hover {
+                HStack(spacing: 1) {
+                    Menu { actions } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold))
+                            .frame(width: 25, height: 25).contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("More Actions").accessibilityLabel("More Actions")
+                    HelixIconButton(archiveIcon, archiveLabel, size: 25, action: toggleArchive)
                 }
-                if !presentation.sections.isEmpty { Divider() }
-                Button("New Section…", action: addSection)
+                .foregroundStyle(selected ? Color.helixRowSelectionInk : .helixControl)
+                .padding(.trailing, 3)
             }
-            if presentation.sections.contains(where: \.current) {
-                Button("Remove from Section") { assign(nil) }
-            }
-            Button("Rename Chat…", systemImage: "pencil") {
-                name = title
-                renaming = true
-            }
-            .disabled(!presentation.connected)
-            if let folder = HelixLocalFolder.chat(thread) {
-                Button("Show Chat Files") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
-            }
-            Divider()
-            Button("Delete Chat…", role: .destructive) { session.dialog = .deleteThread(thread) }
-                .disabled(thread.isActive)
         }
+        .onHover { hover = $0 }
+        .contextMenu { actions }
         .alert("Rename Chat", isPresented: $renaming) {
             TextField("Chat name", text: $name)
             Button("Cancel", role: .cancel) {}
@@ -595,6 +715,34 @@ private struct HelixAddRow: View {
             }
             .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.unicodeScalars.count > 120)
         }
+    }
+
+    @ViewBuilder private var actions: some View {
+        Button("Open Chat") { session.show(.chat(thread.recordID)) }
+        Button(pinLabel, systemImage: pinned ? "pin.slash" : "pin", action: togglePin)
+            .disabled(!canPin)
+        Menu("Move to Section") {
+            ForEach(presentation.sections) { section in
+                Toggle(section.name, isOn: Binding { section.current } set: { assign($0 ? section.id : nil) })
+            }
+            if !presentation.sections.isEmpty { Divider() }
+            Button("New Section…", action: addSection)
+        }
+        if presentation.sections.contains(where: \.current) {
+            Button("Remove from Section") { assign(nil) }
+        }
+        Button("Rename Chat…", systemImage: "pencil") {
+            name = presentation.title
+            renaming = true
+        }
+        .disabled(!presentation.connected)
+        if let folder = HelixLocalFolder.chat(thread) {
+            Button("Show Chat Files") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+        }
+        Divider()
+        Button(archiveLabel, systemImage: archiveIcon, action: toggleArchive)
+        Button("Delete Chat…", role: .destructive) { session.dialog = .deleteThread(thread) }
+            .disabled(thread.isActive)
     }
 }
 

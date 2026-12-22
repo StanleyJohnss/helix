@@ -520,8 +520,7 @@ import SwiftUI
         let rows = HelixRow.make(session, expanded: draft?.expanded ?? [:])
         let events = session.snapshot.rows("events")
         let ids = events.map { $0.number("id") }
-        let sidebar = HelixSidebarContent(projects: session.projects, threads: session.threads,
-                                          sections: HelixSections.shared.all, filter: "")
+        let sidebar = HelixSidebarContent(session, filter: "")
         let broker = HelixBrowserBroker.shared
         var report: HelixObject = [
             "pending": session.pendingQuestions.count, "question": session.selectedQuestion?.recordID ?? "",
@@ -542,6 +541,9 @@ import SwiftUI
             "labels": labels, "menus": menus, "editor": editor != nil,
                                    "row": draft?.visibleRow ?? "", "pinned": draft?.pinned ?? false]
         report["unread"] = session.threads.filter(session.hasUnreadResult).map(\.recordID)
+        report["sidebar_needs"] = sidebar.needs.map(\.recordID)
+        report["sidebar_archived"] = sidebar.archived.map(\.recordID)
+        report["sidebar_order"] = sidebar.visible
         report["sidebar_pins"] = sidebar.pinned.map(\.recordID)
         report["sidebar_chats"] = sidebar.chats.map(\.recordID)
         report["sidebar_nested"] = sidebar.projects.flatMap(\.threads).map(\.recordID)

@@ -87,12 +87,8 @@ struct HelixStrand: View {
                 }
                 .transition(.modifier(active: HelixFlat(amount: 0), identity: HelixFlat(amount: 1)))
             } else if state == .ask {
-                ZStack {
-                    Circle().fill(color).frame(width: 12, height: 12)
-                    Text(verbatim: "?").font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(onSelection == nil ? Color.helixSidebar : .helixRowSelection)
-                }
-                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                Circle().fill(color).frame(width: 7, height: 7)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
             } else {
                 HelixStrandMark(state: state, machine: hue == .machine)
                     .stroke(color, style: StrokeStyle(lineWidth: HelixStyle.current.strand, lineCap: .round, lineJoin: .round))

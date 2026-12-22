@@ -105,6 +105,7 @@ def standalone(home):
     ])
     old, opened, closed, unpinned = [v for v in reopened if "sidebar_pins" in v]
     assert old["folded"] == ["projects"] and old["sidebar_pins"] == [linked["thread"]]
+    assert old["sidebar_order"] == ["pinned", "projects", "chats"]
     assert linked["thread"] not in old["sidebar_nested"] and other["thread"] in old["sidebar_chats"]
     assert opened["browser"] and opened["browser_attached"] and opened["editor"] and not opened["folded"]
     assert closed["tabs"] == 1 and not closed["browser"] and not closed["browser_attached"]
@@ -201,6 +202,8 @@ def scenario(home):
     before, after = [row for row in first if "pending" in row]
     assert not before["editor"] and not after["editor"]
     assert before["question"] and after["question"] == before["question"]
+    assert before["sidebar_order"][0] == "needs"
+    assert before["sidebar_needs"] == [before["thread"]] and before["thread"] not in before["sidebar_nested"]
     for view in [before, after]:
         assert view["pending"] == 1 and not view["open_rows"]
         assert not view["row"].startswith("question-")
