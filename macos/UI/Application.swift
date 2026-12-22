@@ -403,6 +403,7 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Stop Task", action: #selector(stopTask), keyEquivalent: ".").target = self
         view.addItem(withTitle: "Take Control", action: #selector(takeControl), keyEquivalent: "").target = self
         view.addItem(.separator())
+        view.addItem(withTitle: "Daily Card", action: #selector(toggleDailyCard), keyEquivalent: "").target = self
         let fonts = NSMenu(title: "Chat Font")
         for title in ["Inter", "System"] {
             let option = fonts.addItem(withTitle: title, action: #selector(changeFont(_:)), keyEquivalent: "")
@@ -552,6 +553,9 @@ enum HelixRestartError: LocalizedError {
         case #selector(showChanges): return session.current && session.project != nil
         case #selector(stopTask): return session.connected && session.active != nil
         case #selector(takeControl): return HelixBrowserBroker.shared.hasControl
+        case #selector(toggleDailyCard):
+            item.state = HelixDaily.shared.shown ? .on : .off
+            return true
         default: return true
         }
     }
@@ -575,6 +579,7 @@ enum HelixRestartError: LocalizedError {
         session.stopTask(run)
     }
     @objc private func takeControl() { HelixBrowserBroker.shared.handoffIfActive() }
+    @objc private func toggleDailyCard() { HelixDaily.shared.shown.toggle() }
     @objc private func toggleSidebar() { session.openWindow(); session.sidebar.toggle() }
     @objc private func manageService() {
         showMain()

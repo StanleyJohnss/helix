@@ -292,6 +292,7 @@ struct HelixRow: Identifiable {
     @ObservedObject var session: HelixSession
     let threadID: String
     let draft: HelixDraft
+    @ObservedObject private var daily = HelixDaily.shared
     private var expanded: [String: Bool] { draft.expanded }
     @State private var away = false
     @State private var seeking: String?
@@ -318,13 +319,25 @@ struct HelixRow: Identifiable {
     }
 
     private var emptyChat: some View {
-        VStack(spacing: 12) {
-            // A small window gives the space to the composer.
-            ViewThatFits(in: .vertical) {
-                HelixMark(size: 112)
-                HelixMark(size: 57)
-                Color.clear.frame(height: 0)
+        // The composer and news from other chats come first. In a small window
+        // the coil shrinks, then the daily card goes, then the coil.
+        ViewThatFits(in: .vertical) {
+            if daily.shown && (session.canStart || session.needsModelSelection) {
+                greeting(mark: 112, card: true)
+                greeting(mark: 57, card: true)
             }
+            greeting(mark: 112)
+            greeting(mark: 57)
+            greeting(mark: 0)
+        }
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func greeting(mark: CGFloat, card: Bool = false) -> some View {
+        VStack(spacing: 12) {
+            if mark > 0 { HelixMark(size: mark) }
             Text("What should Helix take on?").font(type.heading(22))
             if !session.canStart && !session.needsModelSelection {
                 Button(session.provider.flag("connected") ? "Review ChatGPT plan…" : "Sign in with ChatGPT…") {
@@ -334,10 +347,8 @@ struct HelixRow: Identifiable {
                 .buttonStyle(.helixPrimary)
             }
             HelixSinceLastVisit(session: session)
+            if card { HelixDailyPad().padding(.top, 8).padding(.bottom, 12) }
         }
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var conversation: some View {

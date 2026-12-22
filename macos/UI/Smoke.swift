@@ -113,6 +113,11 @@ import SwiftUI
                         try capture(window, file: output)
                     }
                     outcome = ["capture": name]
+                case "daily":
+                    if step["shown"] != nil { HelixDaily.shared.shown = step.flag("shown") }
+                    if step["turn"] != nil { HelixDaily.shared.next() }
+                    if step["card"] != nil, !HelixDaily.shared.open(step.string("card")) { throw Failure("Unknown daily card.") }
+                    outcome = ["card": HelixDaily.shared.card.id, "shown": HelixDaily.shared.shown]
                 case "checkpoint":
                     try session.checkpoint(preflight: true)
                     try session.checkpoint(preflight: false)
