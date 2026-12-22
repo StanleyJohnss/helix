@@ -56,6 +56,38 @@ def until(home, thread, status, condition=lambda snapshot: True, timeout=12):
     return call(home, "snapshot", thread=thread)
 
 
+def project_servers(home):
+    project = call(home, "project.create", name="Servers")
+    root = Path(project["path"])
+    fixture = Path(__file__).resolve().parents[1] / "crates/extensions/tests/fixtures/report-mcp"
+    options = {"command": "/bin/sh", "args": [str(fixture), "persistent"], "persistent": True}
+    (root / ".mcp.json").write_text(json.dumps({"mcpServers": {"test": options}}))
+    (root / ".gitignore").write_text("calls.txt\nclosed.txt\n")
+    query = "return tool('extensions',{op:'call',server:'test',tool:'status'}).text[0]"
+    thread, _ = scripted(home, project["id"], [tool("workspace", op="code", script=query)], ["Ready"])
+    until(home, thread, "completed")
+    [first] = (root / "calls.txt").read_text().splitlines()
+    script = """
+        const code = (fork) => tool('workspace',{op:'code',script:%s,fork}).preview.trim();
+        const main = code();
+        const {fork} = tool('workspace',{op:'fork',action:'create'});
+        const other = code(fork);
+        tool('workspace',{op:'fork',action:'discard',fork});
+        return {main, other, forks:tool('workspace',{op:'fork',action:'list'}).forks};
+    """ % json.dumps(query)
+    # A fresh chat reuses the original process, including nested Code Mode.
+    thread, run = scripted(home, project["id"], [tool("workspace", op="code", script=script)], ["Checked"])
+    result = until(home, thread, "completed")
+    events = [e for e in result["events"] if e["run"] == run]
+    operation = next(e["data"]["operation_id"] for e in events if e["kind"] == "tool")
+    [report] = [json.loads(e["data"]["output"]) for e in events
+                if e["kind"] == "result" and e["data"]["operation_id"] == operation]
+    assert first.isdecimal() and report["other"].isdecimal()
+    assert report["main"] == first != report["other"] and not report["forks"]
+    assert (root / "calls.txt").read_text().splitlines() == [first, first]
+    print("Two chats shared one MCP process and the fork used its own")
+
+
 def code_callbacks(home, project):
     # Hold the script until its owner has entered the wait. A fixture send
     # records the intent, then loses the reply. The second call must not send.
@@ -205,6 +237,7 @@ def scenario(home):
         # Mail is unavailable in protected mode.
         call(home, "protected.set", enabled=False)
         code_callbacks(home, project)
+        project_servers(home)
 
 
 if __name__ == "__main__":
