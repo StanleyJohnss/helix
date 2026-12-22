@@ -176,7 +176,7 @@ def standalone(home):
         view, {"cmd": "show", "thread": other["thread"]}, {"cmd": "compose", "text": "One more thing"},
         {"cmd": "wait", "status": "completed"}, view,
     ]) if "sidebar_archived" in v]
-    assert kept["sidebar_archived"] == [other["thread"]] and kept["thread"] != other["thread"]
+    assert kept["sidebar_archived"] == [other["thread"]] and kept["thread"] != other["thread"], (kept["thread"], kept["sidebar_archived"], other["thread"], linked["thread"])
     assert not back["sidebar_archived"] and other["thread"] in back["sidebar_chats"]
     print("Passed the archive with Undo, a relaunch and a new message")
     assert usual["panel_tabs"] == ["activity", "memory", "usage"]

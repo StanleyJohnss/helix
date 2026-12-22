@@ -647,7 +647,9 @@ enum HelixDialog: Identifiable {
             restoreAfterUpdate()
             valid.formUnion(pendingChats.keys)
             let saved = try? String(contentsOf: selectionFile, encoding: .utf8)
-            if lastThread == nil, let saved, valid.contains(saved) { lastThread = saved }
+            // The new chat that followed an archived one is not saved until it is sent.
+            if lastThread == nil, let saved, valid.contains(saved),
+               !threads.contains(where: { $0.recordID == saved && HelixArchive.shared.contains($0) }) { lastThread = saved }
         }
         if let lastThread, !valid.contains(lastThread) { self.lastThread = nil }
         if page == .home || threadID.map({ !valid.contains($0) }) == true {
