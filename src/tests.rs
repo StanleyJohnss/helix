@@ -1155,7 +1155,11 @@ async fn a_speed_covers_the_whole_task_and_needs_a_model_that_offers_it() -> Res
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
     let mut args = json!({"thread":uuid(),"project":null,"text":"Read these notes","mode":"persistent",
         "model":"gpt-6.3-astra","speed":"ultrafast"});
-    for (mode, model) in [("persistent", "gpt-6.3-astra"), ("local", "fixture-mini")] {
+    for (mode, model) in [
+        ("persistent", "gpt-6.2-astra"),
+        ("local", "gpt-6.3-astra"),
+        ("local", "fixture-mini"),
+    ] {
         args["mode"] = json!(mode);
         args["model"] = json!(model);
         assert!(
@@ -1164,7 +1168,7 @@ async fn a_speed_covers_the_whole_task_and_needs_a_model_that_offers_it() -> Res
                 .is_err()
         );
     }
-    args["model"] = json!("gpt-6.3-astra");
+    args["model"] = json!("gpt-6.2-astra");
     args["speed"] = json!("unlisted");
     assert!(
         commands::handle(&app, "chat.start", &args, &uuid())

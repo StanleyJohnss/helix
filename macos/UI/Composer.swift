@@ -61,19 +61,17 @@ struct HelixComposer: View {
         let id = active.map { $0.string("speed") } ?? draft.speed
         return speeds.first { $0.id == id }
     }
-    private var speedRank: Int {
-        guard let speed, let index = speeds.firstIndex(of: speed) else { return 0 }
-        return index + 1
-    }
     private var modelSummary: String {
         let effort = modelName + ", " + HelixEffortPicker.label(selectedEffort)
-        return speed.map { effort + ", " + $0.name } ?? effort
+        return speed.map { effort + ", " + $0.name + ", " + $0.detail(model: session.selectedModel.string("slug")) } ?? effort
     }
     private var pickedEffort: Binding<String> {
         Binding(get: { active == nil ? draft.effort : selectedEffort }, set: { if active == nil { draft.effort = $0 } })
     }
     private var pickedSpeed: Binding<String> {
-        Binding(get: { speed?.id ?? "" }, set: { if active == nil { draft.speed = $0 } })
+        Binding(get: { speed?.id ?? "" }, set: {
+            if active == nil { draft.speed = $0; draft.speedReset = false }
+        })
     }
     private var hasMessage: Bool {
         !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.files.isEmpty
@@ -93,7 +91,7 @@ struct HelixComposer: View {
         Button { showModel = true } label: {
             HelixEffortLabel(model: modelName, effort: selectedEffort,
                              levels: session.selectedModel.strings("effort_levels"), presented: showModel,
-                             speed: speedRank)
+                             speed: speed)
         }
         .buttonStyle(.plain)
         .help(canChange ? "Choose a model and reasoning effort" : "Model and effort are fixed for this task.")
@@ -157,6 +155,10 @@ struct HelixComposer: View {
                     Spacer()
                     Button("Review Accounts") { session.openSettings("chatgpt") }.buttonStyle(.link)
                 }
+            }
+            if draft.speedReset, speed == nil, selectedEffort != "persistent", !session.otherAccount, session.hasModel {
+                Text("The selected speed is unavailable. Using Standard.")
+                    .font(.callout).foregroundStyle(.secondary)
             }
             VStack(spacing: 0) {
                 shelf(answerHeight: answerHeight, tight: tight)

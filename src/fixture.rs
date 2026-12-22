@@ -15,10 +15,13 @@ pub fn profiles() -> Value {
         "usage_limited":false,"accounts":[account],"model":"gpt-6.3-astra","models":[
             {"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","effort_levels":levels,
              "default_effort":"high","persistent_available":true,
-             "speed_tiers":[{"id":"priority","name":"Fast","note":"2x speed, increased usage"},
-                 {"id":"ultrafast","name":"Ultrafast","note":"Up to 4.5x speed, much more usage"}],"capabilities":capabilities},
+             "speed_tiers":[{"id":"priority","name":"Fast","note":""}],"capabilities":capabilities},
             {"slug":"fixture-mini","display_name":"Fixture Mini","effort_levels":["minimal","low","high"],
-             "default_effort":"low","persistent_available":false,"speed_tiers":[],"context_window":128000,"capabilities":capabilities}],
+             "default_effort":"low","persistent_available":false,"speed_tiers":[],"context_window":128000,"capabilities":capabilities},
+            {"slug":"gpt-6.2-astra","display_name":"GPT-6.2 Astra","effort_levels":levels,
+             "default_effort":"high","persistent_available":true,
+             "speed_tiers":[{"id":"priority","name":"Fast","note":"1.5x speed, more usage"},
+                 {"id":"ultrafast","name":"Ultrafast","note":""}],"capabilities":capabilities}],
         "capabilities":capabilities},
         "gmail":{"configured":true,"connected":true,"account":"test@example.invalid","access":"modify"}})
 }
