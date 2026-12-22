@@ -189,6 +189,8 @@ private struct HelixListFrame: PreferenceKey {
             Button { toggle(id) } label: {
                 HStack(spacing: 5) {
                     Text(title).font(.system(size: 11, weight: .medium))
+                        .textCase(HelixStyle.current.capitals ? .uppercase : nil)
+                        .tracking(HelixStyle.current.capitals ? 0.8 : 0)
                     HelixGlyph(.chevd, size: 10)
                         .rotationEffect(.degrees(hidden ? -90 : 0))
                         .helixMotion(HelixMotion.quick, value: hidden)
@@ -300,7 +302,7 @@ private struct HelixListFrame: PreferenceKey {
         } label: {
             HStack(spacing: 6) {
                 if !presentation.nested && !pinned {
-                    HelixGlyph(.chat).frame(width: 18).foregroundStyle(Color.helixMuted)
+                    HelixGlyph(.chat).frame(width: 18).foregroundStyle(selected ? Color.helixRowSelectionInk : .helixMuted)
                         .padding(.trailing, 3)
                 }
                 Text(verbatim: title)
@@ -323,8 +325,10 @@ private struct HelixListFrame: PreferenceKey {
                 .padding(.leading, presentation.nested ? 32 : 9)
                 .padding(.trailing, 9)
                 .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
-                .background(selected ? Color.helixSelection : hover ? .helixHover : .clear,
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .foregroundStyle(selected ? Color.helixRowSelectionInk : .helixConversation)
+                .environment(\.helixOnSelection, selected && HelixStyle.current.inks ? .helixRowSelectionInk : nil)
+                .background(selected ? Color.helixRowSelection : hover ? .helixHover : .clear,
+                            in: HelixShape(10, .continuous))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -397,7 +401,7 @@ private struct HelixListFrame: PreferenceKey {
                 .opacity(hover ? 1 : 0)
                 .disabled(!session.connected)
         }
-        .background(hover ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(hover ? Color.helixHover : .clear, in: HelixShape(10, .continuous))
         .onHover { hover = $0 }
         .contextMenu {
             Button("New Chat in Project", action: create).disabled(!session.connected)

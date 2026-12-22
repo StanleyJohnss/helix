@@ -440,6 +440,6 @@ private struct PlannerInstructions: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 13))
+        .background(Color.helixPanel, in: HelixShape(13))
     }
 }

@@ -22,7 +22,7 @@ import SwiftUI
                 .padding(.horizontal, 9)
                 .frame(height: 36)
                 .background(presented ? Color.helixSelection : hover ? .helixHover : .clear,
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            in: HelixShape(10, .continuous))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -108,7 +108,7 @@ private struct HelixInitials: View {
             line
             HStack(spacing: 9) {
                 HelixGlyph(.contrast).frame(width: 18).foregroundStyle(Color.helixMuted)
-                Text("Theme")
+                Text("Mode")
                 Spacer(minLength: 6)
                 HelixThemeSwitch(appearance: session.appearance)
             }
@@ -149,25 +149,28 @@ private struct HelixThemeSwitch: View {
     @ObservedObject var appearance: HelixAppearance
 
     var body: some View {
-        HStack(spacing: 2) {
+        let only = appearance.style.modes
+        return HStack(spacing: 2) {
             ForEach(HelixTheme.allCases, id: \.self) { theme in
-                let selected = appearance.theme == theme
+                // A theme with one mode shows that mode as chosen.
+                let selected = only == .both ? appearance.theme == theme : theme == (only == .light ? .light : .dark)
                 Button { appearance.theme = theme } label: {
                     Image(systemName: Self.symbol(theme)).font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(selected ? Color.helixConversation : .helixMuted)
                         .frame(width: 28, height: 22)
                         .background(selected ? Color.helixSelection : .clear,
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    in: HelixShape(6, .continuous))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(theme.rawValue.capitalized)
+                .disabled(only != .both)
+                .help(only == .both ? theme.rawValue.capitalized : appearance.style.name + " is " + appearance.style.modeNote)
                 .accessibilityLabel(theme.rawValue.capitalized + " theme")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
         .padding(2)
-        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(Color.helixTint, in: HelixShape(8, .continuous))
     }
 
     private static func symbol(_ theme: HelixTheme) -> String {

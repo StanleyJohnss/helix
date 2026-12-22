@@ -272,6 +272,6 @@ private extension Dictionary where Key == String, Value == Any {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 12))
+        .background(Color.helixTint, in: HelixShape(12))
     }
 }

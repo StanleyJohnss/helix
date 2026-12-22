@@ -20,11 +20,20 @@ A theme answers one question differently: what is this work written on? The stra
 - Glow and offset shadows are static layer shadows. The strand keeps its Core Animation loop and stops with Reduce Motion.
 - Increase Contrast drops textures and swatches and uses solid lines. Reduce Transparency drops swatches and corner light.
 - A theme with one mode sets the window appearance itself. The picker says `dark only` or `light only` and keeps the stored System, Light or Dark choice for the other themes.
-- Chat font gains a `Theme` choice (default). Inter and System still override it.
+- Chat font keeps two choices. The first is the theme's face, or Inter where a theme names none. System overrides it.
+
+The code is in `macos/UI`: `Theme.swift` (values, `HelixStyle.instrument` and `HelixColors.instrument` are the default), `Surfaces.swift` (shapes, textures, title and frame marks) and `Appearance.swift` (choice and persistence). `Tests/check-theme.sh` checks contrast and persistence.
+
+## Where the app differs from the mockup
+
+- The effort picker keeps its own dark sky in every theme. Only the knob takes the theme's shape and color.
+- Ledger keeps the panes, drawn square with hairlines, and does not set the prompt as a headline.
+- The dotted and dashed sidebar rails are not built.
+- Generated artifacts and the Daily Card keep their own designs.
 
 ## Contrast
 
-Body and secondary text in the new themes is at least 4.5:1 on canvas, sidebar and code well. The default is left as it is: its light mint, azure, rose and moss sit between 4.08 and 4.44 on the sidebar or well, where they mostly draw marks. The app values get a test.
+Body and secondary text in the new themes is at least 4.5:1 on canvas, sidebar and code well. The default is left as it is: its light mint, azure, rose and moss sit between 4.08 and 4.44 on the sidebar or well, where they mostly draw marks. `check-theme.sh` checks them, including Increase Contrast.
 
 ## Sources and licenses
 

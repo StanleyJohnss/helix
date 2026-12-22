@@ -1,27 +1,6 @@
 import AppKit
 import SwiftUI
 
-enum HelixTheme: String, CaseIterable {
-    case system, light, dark
-
-    var appearance: NSAppearance? {
-        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        switch self {
-        case .system: return nil
-        case .light: return NSAppearance(named: highContrast ? .accessibilityHighContrastAqua : .aqua)
-        case .dark: return NSAppearance(named: highContrast ? .accessibilityHighContrastDarkAqua : .darkAqua)
-        }
-    }
-}
-
-/// The View menu and Settings edit the same in-process chat preferences.
-/// The application owns persistence, including isolation of fixture builds.
-@MainActor
-final class HelixAppearance: ObservableObject {
-    @Published var typography = HelixTypography()
-    @Published var theme = HelixTheme.system
-}
-
 @MainActor
 struct AppearancePanel: View {
     @ObservedObject var appearance: HelixAppearance
@@ -37,22 +16,46 @@ struct AppearancePanel: View {
 
     var body: some View {
         let type = preview
+        let style = appearance.style
         VStack(alignment: .leading, spacing: 10) {
             Text("Theme").font(.headline).accessibilityAddTraits(.isHeader)
-            HStack(spacing: 14) {
-                ForEach(HelixTheme.allCases, id: \.self) { theme in
-                    ThemeChoice(theme: theme, selected: appearance.theme == theme) {
-                        appearance.theme = theme
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 14)], spacing: 14) {
+                ForEach(HelixStyle.all) { choice in
+                    StyleChoice(style: choice, selected: style.id == choice.id) {
+                        appearance.style = choice
                     }
                 }
             }
         }
 
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Mode").font(.headline).accessibilityAddTraits(.isHeader)
+            HStack(spacing: 14) {
+                ForEach(HelixTheme.allCases, id: \.self) { theme in
+                    let selected = switch style.modes {
+                    case .both: appearance.theme == theme
+                    case .light: theme == .light
+                    case .dark: theme == .dark
+                    }
+                    ThemeChoice(theme: theme, selected: selected) {
+                        appearance.theme = theme
+                    }
+                }
+            }
+            .disabled(style.modes != .both)
+            .opacity(style.modes == .both ? 1 : 0.5)
+            if style.modes != .both {
+                Text("\(style.name) is \(style.modeNote). Your mode choice applies to other themes.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
         SettingsGroup("Chat text") {
             SettingsRow("Font") {
-                if HelixTypography.available {
+                if HelixTypography.available || HelixStyle.current.textFace != nil {
                     Picker("Chat font", selection: $appearance.typography.system) {
-                        Text("Inter").tag(false)
+                        Text(HelixStyle.current.textFace ?? "Inter").tag(false)
                         Text("System").tag(true)
                     }
                     .labelsHidden()
@@ -82,7 +85,7 @@ struct AppearancePanel: View {
             VStack(alignment: .leading, spacing: 18) {
                 Text("How do I change the text size?")
                     .padding(.horizontal, 16).padding(.vertical, 10)
-                    .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 21))
+                    .background(Color.helixBubble, in: HelixShape(21))
                     .frame(maxWidth: .infinity, alignment: .trailing)
                 Text("Press ⌘+ or ⌘− to change the size. Use ⌘0 to return to \(HelixTypography.normal) pt.")
                     .fixedSize(horizontal: false, vertical: true)
@@ -91,7 +94,7 @@ struct AppearancePanel: View {
             .lineSpacing(type.leading)
             .foregroundStyle(Color.helixConversation)
             .padding(20)
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.helixLine))
+            .overlay(HelixShape(12).strokeBorder(Color.helixLine))
         }
     }
 }
@@ -114,9 +117,9 @@ private struct ThemeChoice: View {
                         }
                     }
                     .frame(height: 76)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .clipShape(HelixShape(10))
                     .overlay {
-                        RoundedRectangle(cornerRadius: 10)
+                        HelixShape(10)
                             .strokeBorder(selected ? Color.helixMint : Color.primary.opacity(hovering ? 0.3 : 0.14),
                                           lineWidth: selected ? 2 : 1)
                     }
@@ -157,5 +160,88 @@ private struct ThemeChoice: View {
             .padding(11)
             .background(Color.helixCanvas)
         }
+    }
+}
+
+/// A small window drawn with one theme's own colors, faces and shapes.
+private struct StyleChoice: View {
+    let style: HelixStyle
+    let selected: Bool
+    let select: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: select) {
+            VStack(spacing: 7) {
+                miniature
+                    .environment(\.colorScheme, style.modes == .both ? scheme : style.modes == .dark ? .dark : .light)
+                    .frame(height: 92)
+                    .clipShape(HelixShape(10))
+                    .overlay {
+                        HelixShape(10)
+                            .strokeBorder(selected ? Color.helixMint : Color.primary.opacity(hovering ? 0.3 : 0.14),
+                                          lineWidth: selected ? 2 : 1)
+                    }
+                    .accessibilityHidden(true)
+                VStack(spacing: 1) {
+                    Text(style.name).fontWeight(selected ? .medium : .regular)
+                    Text(style.modes == .both ? "Light and dark" : style.modeNote.prefix(1).uppercased() + style.modeNote.dropFirst())
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var miniature: some View {
+        let colors = style.colors
+        let pane = HelixShape(8, .continuous, theme: style)
+        let row = HelixShape(5, .continuous, theme: style)
+        let field = HelixShape(10, .continuous, theme: style)
+        let title = style.capitals ? "HELIX" : "Helix"
+        return HStack(spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title).font(face(style.headFace, 9)).foregroundStyle(colors.ink)
+                row.fill(colors.rowSelection).frame(height: 10)
+                Capsule().fill(colors.muted).frame(width: 22, height: 3)
+                Capsule().fill(colors.muted).frame(width: 17, height: 3)
+                Spacer(minLength: 0)
+                HStack(spacing: 3) {
+                    ForEach(Array([colors.mint, colors.azure, colors.iris, colors.rose].enumerated()), id: \.offset) {
+                        Circle().fill($0.element).frame(width: 5, height: 5)
+                    }
+                }
+            }
+            .padding(6).frame(width: 46)
+            .background(colors.sidebar, in: pane)
+            .overlay(pane.strokeBorder(colors.frame, lineWidth: style.frame))
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Aa Яя").font(face(style.textFace, 8)).foregroundStyle(colors.ink)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(colors.bubble, in: row)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                Text("The work is done").font(face(style.textFace, 9)).foregroundStyle(colors.ink).lineLimit(1)
+                Capsule().fill(colors.output).frame(width: 40, height: 3)
+                Spacer(minLength: 0)
+                HStack {
+                    Spacer(minLength: 0)
+                    HelixShape(6, .continuous, theme: style).fill(colors.send).frame(width: 14, height: 12)
+                }
+                .padding(3)
+                .background(colors.surface, in: field)
+                .overlay(field.strokeBorder(colors.composerLine, lineWidth: max(1, style.frame)))
+            }
+            .padding(6)
+        }
+        .padding(4)
+        .background(colors.canvas)
+    }
+
+    private func face(_ name: String?, _ size: CGFloat) -> Font {
+        name.map { .custom($0, fixedSize: size) } ?? .system(size: size, weight: .medium)
     }
 }

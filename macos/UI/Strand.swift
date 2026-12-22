@@ -49,6 +49,18 @@ enum HelixState {
     }
 }
 
+private struct HelixOnSelectionKey: EnvironmentKey {
+    static let defaultValue: Color? = nil
+}
+
+extension EnvironmentValues {
+    /// The ink for marks on a solid selected row, where hues would disappear.
+    var helixOnSelection: Color? {
+        get { self[HelixOnSelectionKey.self] }
+        set { self[HelixOnSelectionKey.self] = newValue }
+    }
+}
+
 /// The strand on an 18 × 12 grid. Two strands turn while work runs. That is
 /// the only looping motion in the app and it runs on the compositor.
 struct HelixStrand: View {
@@ -56,8 +68,10 @@ struct HelixStrand: View {
     var hue = HelixHue.mint
     var large = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.helixOnSelection) private var onSelection
 
     private var color: Color {
+        if let onSelection { return onSelection }
         if state == .ask { return .helixAmber }
         // A broken strand is an ending. Only a failed command is an error.
         return state == .fail && hue == .machine ? .helixBad : hue.color
@@ -68,17 +82,19 @@ struct HelixStrand: View {
         // shape is drawn over it. A row that scrolls in shows its final shape.
         ZStack {
             if state == .run {
-                HelixTurning(hue: hue, moving: !reduceMotion)
+                HelixTurning(hue: hue, tone: onSelection, moving: !reduceMotion)
                     .transition(.modifier(active: HelixFlat(amount: 0), identity: HelixFlat(amount: 1)))
             } else if state == .ask {
                 ZStack {
                     Circle().fill(color).frame(width: 12, height: 12)
-                    Text(verbatim: "?").font(.system(size: 9, weight: .bold)).foregroundStyle(Color.helixSidebar)
+                    Text(verbatim: "?").font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(onSelection == nil ? Color.helixSidebar : .helixRowSelection)
                 }
                 .transition(.scale(scale: 0.6).combined(with: .opacity))
             } else {
                 HelixStrandMark(state: state, machine: hue == .machine)
-                    .stroke(color, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                    .stroke(color, style: StrokeStyle(lineWidth: HelixStyle.current.strand, lineCap: .round, lineJoin: .round))
+                    .shadow(color: HelixStyle.current.glow ? color : .clear, radius: 2.5)
                     .overlay {
                         if state == .stop {
                             RoundedRectangle(cornerRadius: 1.2).fill(color).frame(width: 5, height: 5).offset(x: 4.2)
@@ -139,10 +155,11 @@ private struct HelixStrandMark: Shape {
 
 private struct HelixTurning: NSViewRepresentable {
     let hue: HelixHue
+    let tone: Color?
     let moving: Bool
 
     func makeNSView(context: Context) -> StrandView { StrandView() }
-    func updateNSView(_ view: StrandView, context: Context) { view.configure(hue: hue, moving: moving) }
+    func updateNSView(_ view: StrandView, context: Context) { view.configure(hue: hue, tone: tone, moving: moving) }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: StrandView, context: Context) -> CGSize? {
         CGSize(width: 18, height: 12)
     }
@@ -154,6 +171,8 @@ private struct HelixTurning: NSViewRepresentable {
         private let tick = CAShapeLayer()
         private let fade = CAGradientLayer()
         private var hue: HelixHue?
+        private var tone: Color?
+        private let style = HelixStyle.current
         private var moving = false
 
         override init(frame: NSRect) {
@@ -178,8 +197,16 @@ private struct HelixTurning: NSViewRepresentable {
             tick.lineDashPattern = [4, 2.5]
             for strand in [front, back, tick] {
                 strand.fillColor = nil
-                strand.lineWidth = 1.5
-                strand.lineCap = strand === tick ? .butt : .round
+                strand.lineWidth = style.strand
+                strand.lineCap = strand === tick || !style.strandDash.isEmpty ? .butt : .round
+                if strand !== tick && !style.strandDash.isEmpty {
+                    strand.lineDashPattern = style.strandDash.map { NSNumber(value: $0) }
+                }
+                if style.glow {
+                    strand.shadowOpacity = 0.9
+                    strand.shadowRadius = 2.5
+                    strand.shadowOffset = .zero
+                }
             }
             fade.frame = CGRect(x: 0, y: -2, width: 18, height: 16)
             fade.startPoint = CGPoint(x: 0, y: 0.5)
@@ -211,9 +238,10 @@ private struct HelixTurning: NSViewRepresentable {
             paint()
         }
 
-        func configure(hue: HelixHue, moving: Bool) {
-            guard hue != self.hue || moving != self.moving else { return }
+        func configure(hue: HelixHue, tone: Color?, moving: Bool) {
+            guard hue != self.hue || tone != self.tone || moving != self.moving else { return }
             self.hue = hue
+            self.tone = tone
             self.moving = moving
             let machine = hue == .machine
             CATransaction.begin()
@@ -232,8 +260,11 @@ private struct HelixTurning: NSViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             effectiveAppearance.performAsCurrentDrawingAppearance {
-                let color = NSColor(hue.color).cgColor
-                for strand in [front, back, tick] { strand.strokeColor = color }
+                let color = NSColor(tone ?? hue.color).cgColor
+                for strand in [front, back, tick] {
+                    strand.strokeColor = color
+                    strand.shadowColor = color
+                }
             }
             CATransaction.commit()
         }
@@ -246,7 +277,7 @@ private struct HelixTurning: NSViewRepresentable {
             let turn = CABasicAnimation(keyPath: machine ? "lineDashPhase" : "transform.translation.x")
             turn.fromValue = 0
             turn.toValue = machine ? -13 : -12
-            turn.duration = machine ? 0.9 : 2
+            turn.duration = machine ? 0.9 : style.turn
             turn.repeatCount = .infinity
             turn.isRemovedOnCompletion = false
             (machine ? tick : flow).add(turn, forKey: machine ? "tick" : "turn")

@@ -156,8 +156,8 @@ struct HelixSegments<Value: Hashable>: View {
                     .padding(.horizontal, 10).frame(height: 24)
                     .background {
                         if on {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.helixSurface)
-                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.helixComposerLine, lineWidth: 0.5))
+                            HelixShape(7, .continuous).fill(Color.helixSurface)
+                                .overlay(HelixShape(7, .continuous).strokeBorder(Color.helixComposerLine, lineWidth: 0.5))
                                 .shadow(color: .black.opacity(0.12), radius: 1, y: 0.5)
                                 .matchedGeometryEffect(id: "thumb", in: space)
                         }
@@ -169,7 +169,7 @@ struct HelixSegments<Value: Hashable>: View {
             }
         }
         .padding(2)
-        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(Color.helixTint, in: HelixShape(9, .continuous))
         .helixMotion(HelixMotion.spring, value: selection)
     }
 }

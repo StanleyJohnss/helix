@@ -129,7 +129,7 @@ struct HelixUsageControl: View {
                     .padding(.horizontal, 8)
                     .frame(minHeight: 28)
                     .background(presented ? Color.helixSelection : hovering ? .helixHover : .clear,
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                in: HelixShape(8, .continuous))
                     .fixedSize()
                     .contentShape(Rectangle())
                 }

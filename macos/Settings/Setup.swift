@@ -133,7 +133,7 @@ struct HelixSetupView: View {
                             }
                         }
                         .padding(.horizontal, 14)
-                        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 12))
+                        .background(Color.helixTint, in: HelixShape(12))
                     }
                 }
                 .scrollBounceBehavior(.basedOnSize)

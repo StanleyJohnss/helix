@@ -80,7 +80,7 @@ struct HelixRestartState: Codable {
                     .font(.system(size: 13, weight: .medium))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 10).padding(.vertical, 9)
-                    .background(Color.helixMint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                    .background(Color.helixMint.opacity(0.10), in: HelixShape(8))
             }
             .buttonStyle(.plain)
             .foregroundStyle(Color.helixMint)

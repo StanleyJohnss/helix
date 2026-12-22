@@ -7,18 +7,16 @@ enum MarkdownSyntax {
     private enum Ink {
         case comment, string, literal, keyword, name, removed
 
-        func color(dark: Bool) -> Color {
-            let rgb: Int
-            switch self {
-            case .comment: return .helixOutput
-            case .string: rgb = dark ? 0xADDCA4 : 0x187143
-            case .literal: rgb = dark ? 0xF7B786 : 0x924111
-            case .keyword: rgb = dark ? 0xD6AFF6 : 0x7840A3
-            case .name: rgb = dark ? 0x8CCAF8 : 0x135D9C
-            case .removed: rgb = dark ? 0xFF9A9F : 0xAA2B38
+        var color: Color {
+            let colors = HelixStyle.current.colors
+            return switch self {
+            case .comment: .helixOutput
+            case .string: colors.syntaxString
+            case .literal: colors.syntaxLiteral
+            case .keyword: colors.syntaxKeyword
+            case .name: colors.syntaxName
+            case .removed: colors.syntaxRemoved
             }
-            return Color(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
-                         blue: Double(rgb & 255) / 255)
         }
     }
 
@@ -75,7 +73,7 @@ enum MarkdownSyntax {
         return result
     }()
 
-    static func highlight(_ source: String, language: String, dark: Bool) -> AttributedString {
+    static func highlight(_ source: String, language: String) -> AttributedString {
         let name = language.prefix { !$0.isWhitespace && $0 != "," }.lowercased()
         guard let grammar = grammars[name] else { return AttributedString(source) }
         // Bound decorative work on long logs. Everything after the limit is
@@ -87,7 +85,7 @@ enum MarkdownSyntax {
             guard let match, let range = Range(match.range, in: text),
                   let index = grammar.inks.indices.first(where: { match.range(at: $0 + 1).location != NSNotFound })
             else { return }
-            text[range].foregroundColor = grammar.inks[index].color(dark: dark)
+            text[range].foregroundColor = grammar.inks[index].color
             count += 1
             if count == 512 { stop.pointee = true }
         }

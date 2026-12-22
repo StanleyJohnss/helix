@@ -136,8 +136,8 @@ private struct BrowserAddressBar: View {
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 32)
-                .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(focused ? Color.helixMint : Color.helixLine))
+                .background(Color.helixTint, in: HelixShape(9))
+                .overlay(HelixShape(9).strokeBorder(focused ? Color.helixMint : Color.helixLine))
                 .padding(.leading, 5)
             }
             if !tab.transfer.isEmpty {
@@ -180,7 +180,7 @@ private struct BrowserTabLabel: View {
         .font(.callout).buttonStyle(.plain)
         .padding(.leading, 10).padding(.trailing, 5).frame(width: 148, height: 30)
         .foregroundStyle(selected ? .primary : .secondary)
-        .background(selected ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .background(selected ? Color.helixTint : .clear, in: HelixShape(8))
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 }

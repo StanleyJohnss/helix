@@ -133,8 +133,8 @@ private struct HelixQuickItem: Identifiable {
             }
             .frame(width: min(560, size.width * 0.9))
             .background(Color.helixPopover)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.helixComposerLine, lineWidth: 0.5))
+            .clipShape(HelixShape(14, .continuous))
+            .overlay(HelixShape(14, .continuous).strokeBorder(Color.helixComposerLine, lineWidth: 0.5))
             .shadow(color: .black.opacity(0.3), radius: 30, y: 16)
             .padding(.top, top)
             .accessibilityElement(children: .contain)
@@ -214,7 +214,7 @@ private struct HelixQuickItem: Identifiable {
             }
             .padding(.horizontal, 10)
             .frame(height: 32)
-            .background(selected ? Color.helixSelection : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(selected ? Color.helixSelection : .clear, in: HelixShape(8, .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

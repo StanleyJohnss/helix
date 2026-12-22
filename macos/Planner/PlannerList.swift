@@ -257,7 +257,7 @@ private struct PlannerRow: View {
         .padding(.horizontal, 12)
         .frame(minHeight: 56)
         .background(selected ? Color.helixSelection : hover ? Color.helixHover : .clear,
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    in: HelixShape(10, .continuous))
         .onHover { hover = $0 }
         .help(warning ?? task.title)
         .padding(.vertical, 2)

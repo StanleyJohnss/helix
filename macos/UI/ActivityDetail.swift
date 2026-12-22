@@ -109,7 +109,7 @@ import SwiftUI
                     HelixMarkdown(text: summary.count < 1025 ? summary : summary.dropLast() + "…", citations: [], showsCopyButton: false)
                         .padding(.horizontal, 12).padding(.vertical, 10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(item.hue.color.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(item.hue.color.opacity(0.11), in: HelixShape(10, .continuous))
                 }
             }
         }

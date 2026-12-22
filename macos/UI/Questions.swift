@@ -70,7 +70,7 @@ extension View {
                                 Image(systemName: "chevron.right").foregroundStyle(.secondary)
                             }
                             .padding(16)
-                            .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 12))
+                            .background(Color.helixTint, in: HelixShape(12))
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -327,7 +327,7 @@ extension View {
             }
             .padding(.horizontal, 9).padding(.vertical, 4)
             .frame(minHeight: 34)
-            .background(editing ? Color.helixPress : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(editing ? Color.helixPress : .clear, in: HelixShape(9, .continuous))
             HStack(spacing: 14) {
                 Text(busy ? "Everything else keeps going." : "The rest is done.")
                     .foregroundStyle(Color.helixMuted).lineLimit(1)
@@ -460,7 +460,7 @@ extension View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 17))
+        .background(Color.helixTint, in: HelixShape(17))
     }
 }
 
@@ -493,7 +493,7 @@ private struct HelixOption: View {
         }
         .padding(.horizontal, 9).padding(.vertical, 6)
         .frame(minHeight: 32)
-        .background(hover || chosen ? Color.helixPress : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(hover || chosen ? Color.helixPress : .clear, in: HelixShape(9, .continuous))
         .contentShape(Rectangle())
         .onHover { hover = $0 }
     }

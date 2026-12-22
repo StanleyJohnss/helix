@@ -397,8 +397,8 @@ struct HelixLogButton: View {
         .foregroundStyle(Color.helixOutput)
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
-        .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.helixPanelLine))
+        .background(Color.helixPanel, in: HelixShape(10))
+        .overlay(HelixShape(10).strokeBorder(Color.helixPanelLine))
         .onHover { hovering = $0 }
         .contextMenu {
             if operation.title == "Shell" { Button(pinned ? "Unpin Shell" : "Pin Shell in Inspector", action: toggleInspector) }

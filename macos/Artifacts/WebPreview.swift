@@ -252,7 +252,7 @@ struct ArtifactWebPreview: View {
             ArtifactHost(browser: browser, large: large)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .frame(height: large ? nil : browser.height)
-                .clipShape(RoundedRectangle(cornerRadius: 9))
+                .clipShape(HelixShape(9))
                 .overlay { if browser.loading { ProgressView().controlSize(.small) } }
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: browser.height)
         }

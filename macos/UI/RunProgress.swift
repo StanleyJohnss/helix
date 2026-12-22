@@ -139,7 +139,7 @@ struct HelixRunHeader: View {
         .foregroundStyle(Color.helixMuted)
         .frame(height: 30)
         .padding(.trailing, 10).padding(.leading, 6)
-        .background(hover && open != nil ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(hover && open != nil ? Color.helixHover : .clear, in: HelixShape(9, .continuous))
         .padding(.leading, -6)
         .contentShape(Rectangle())
         .onHover { hover = $0 }

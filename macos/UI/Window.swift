@@ -16,6 +16,10 @@ struct HelixWindow: View {
 
     private var typography: HelixTypography {
         var type = session.typography
+        type.face = HelixStyle.current.textFace
+        type.head = HelixStyle.current.headFace
+        type.headScale = HelixStyle.current.headScale
+        type.mono = HelixStyle.current.monoFace
         type.soften = scheme == .dark && contrast == .standard && scale >= 2
         return type
     }
@@ -49,7 +53,7 @@ struct HelixWindow: View {
                     content
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.helixCanvas)
+                .background(HelixBackdrop(color: .helixCanvas))
                 .padding(.trailing, browser.isPresented ? (splitBrowser ? browserWidth : 0)
                          : (wide && panel != nil ? Self.panelWidth + Self.margin : 0))
                 if browser.isPresented {
@@ -165,6 +169,9 @@ struct HelixWindow: View {
         .environment(\.helixType, typography)
         .background(Color.helixCanvas)
         .helixStandardSurface()
+        .modifier(HelixInks())
+        // A new theme redraws everything, AppKit text and layers included.
+        .id(HelixStyle.current.id)
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
             guard let checked = HelixFormat.webURL(url.absoluteString) else { return .discarded }
@@ -218,7 +225,7 @@ struct HelixWindow: View {
                 }
             } else if let thread = session.thread {
                 if session.composingNewChat || thread.flag("empty") {
-                    Text("New chat").fontWeight(.semibold)
+                    Text("New chat").fontWeight(.semibold).helixTitle(14)
                 } else {
                     HelixProjectBar(session: session, draft: session.draft(thread.recordID),
                                     threadID: thread.recordID, inHeader: true)
@@ -227,12 +234,12 @@ struct HelixWindow: View {
                     if !thread.string("project").isEmpty {
                         Text(verbatim: "/").foregroundStyle(Color.helixFaint).accessibilityHidden(true)
                     }
-                    Text(thread.string("title", "New Chat")).fontWeight(.medium).lineLimit(1)
+                    Text(thread.string("title", "New Chat")).fontWeight(.medium).lineLimit(1).helixTitle(14)
                 }
             } else {
                 switch session.page {
-                case .scheduled: Text("Schedules").fontWeight(.semibold)
-                case .questions: Text("Questions").fontWeight(.semibold)
+                case .scheduled: Text("Schedules").fontWeight(.semibold).helixTitle(14)
+                case .questions: Text("Questions").fontWeight(.semibold).helixTitle(14)
                 default: EmptyView()
                 }
             }
@@ -377,11 +384,23 @@ private struct HelixEscapeKey: NSViewRepresentable {
 /// The sidebar and the panel share one floating surface.
 private struct HelixPane: ViewModifier {
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let shape = HelixShape(18, .continuous)
         content
-            .background(Color.helixSidebar, in: shape)
+            .background(HelixBackdrop(color: .helixSidebar))
             .clipShape(shape)
-            .overlay(shape.strokeBorder(Color.helixLine, lineWidth: 1).allowsHitTesting(false))
+            .overlay(shape.strokeBorder(Color.helixFrame, lineWidth: HelixStyle.current.frame).allowsHitTesting(false))
+            .background(shape.fill(Color.helixSidebar).helixLift())
+    }
+}
+
+/// Custom themes color system secondary text too. The default leaves it to AppKit.
+private struct HelixInks: ViewModifier {
+    func body(content: Content) -> some View {
+        if HelixStyle.current.inks {
+            content.foregroundStyle(Color.helixConversation, Color.helixOutput, Color.helixMuted).tint(.helixMint)
+        } else {
+            content
+        }
     }
 }
 
@@ -526,7 +545,7 @@ private struct HelixDragRegion: NSViewRepresentable {
                     }
                     .padding(.leading, 9).padding(.trailing, 4)
                     .frame(height: 30)
-                    .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Color.helixTint, in: HelixShape(10, .continuous))
                 } else {
                     HelixNavRow("Search", "magnifyingglass", hint: "⌘F") { search(true) }
                 }
@@ -618,7 +637,7 @@ private struct HelixDragRegion: NSViewRepresentable {
             .padding(.horizontal, 9)
             .frame(minHeight: 44)
             .background(presented ? Color.helixSelection : hover ? .helixHover : .clear,
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        in: HelixShape(12, .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -734,7 +753,7 @@ struct HelixPopoverRow<Content: View>: View {
             HStack(spacing: 9) { content }
                 .padding(.horizontal, 9)
                 .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
-                .background(hover ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(hover ? Color.helixHover : .clear, in: HelixShape(8, .continuous))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -107,13 +107,13 @@ struct HelixEffortLabel: View {
         .padding(.horizontal, 10)
         .frame(height: 30)
         .background {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            HelixShape(10, .continuous)
                 .fill(presented ? Color.helixSelection : .helixHover)
                 .opacity(hovering || presented ? 1 : 0)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering || presented)
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: effort)
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(HelixShape(10, .continuous))
         .onHover { hovering = $0 }
         .onChange(of: presented) { _, open in if !open { hovering = false } }
         .onDisappear { hovering = false }
@@ -287,7 +287,7 @@ struct HelixEffortPicker: View {
                 .foregroundStyle(isOn.wrappedValue ? (night ? Color.white : tint) : night ? .white.opacity(0.8) : .helixOutput)
                 .frame(width: 26, height: 26)
                 .background(night ? Color.white.opacity(0.12) : isOn.wrappedValue ? tint.opacity(0.16) : .helixTint,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            in: HelixShape(7, .continuous))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(night ? Color.white : .helixConversation)
@@ -367,9 +367,11 @@ struct HelixEffortPicker: View {
                           glow: point.value == "persistent" ? 1 : point.stretch)
                 .offset(x: EffortScale.start)
             // The knob stretches like a drop while it is pulled past Max.
-            Capsule()
-                .fill(Color.white)
-                .overlay(Capsule().strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5))
+            HelixShape(knob / 2, .circular)
+                .fill(Color.helixKnob)
+                .overlay(HelixShape(knob / 2, .circular).strokeBorder(
+                    HelixStyle.current.inks ? Color.helixConversation : Color.black.opacity(0.08),
+                    lineWidth: HelixStyle.current.inks ? 1 : 0.5))
                 .shadow(color: .black.opacity(0.24), radius: 2.5, y: 1)
                 .frame(width: knob + (drag == nil ? 0 : point.stretch * 10), height: knob)
                 .offset(x: point.x - knob / 2 - (drag == nil ? 0 : point.stretch * 10))
