@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Helix · Design system</title>
+<meta name="color-scheme" content="light dark">
+<link rel="stylesheet" href="tokens.css">
+<style>
+body{line-height:1.5}
+.pg{max-width:1040px;margin:0 auto;padding:56px 32px 96px}
+header{display:flex;align-items:center;gap:16px;margin-bottom:56px}
+header h1{flex:1;margin:0;font-size:22px;font-weight:600;letter-spacing:-.012em}
+.glyph{width:40px;height:40px}
+section{display:grid;align-items:start;grid-template-columns:220px minmax(0,1fr);gap:16px 48px;padding:36px 0;border-top:1px solid var(--hair)}
+h2{margin:0 0 6px;font-size:17px;font-weight:600}
+section>div:first-child p{margin:0 0 10px;color:var(--ink3);text-wrap:pretty}
+h3{margin:0 0 10px;font-size:13px;font-weight:600}
+.pane{padding:20px;border-radius:18px;background:var(--pane);box-shadow:var(--sh-pane)}
+.stack{display:grid;gap:20px;grid-template-columns:minmax(0,1fr)}
+a{color:var(--acc-tx)}
+.btn{text-decoration:none;color:var(--ink)}
+.states{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:22px 16px}
+.states div{display:grid;gap:8px}
+.states small,.cap{color:var(--ink3);font-size:12px}
+.states .hx{width:54px;height:36px}.states .hx svg{stroke-width:.95}
+.states b{font-weight:500}
+.sws{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:14px}
+.sws i{display:block;height:44px;margin-bottom:6px;border-radius:var(--r3);background:var(--c);box-shadow:inset 0 0 0 1px var(--hair)}
+.sws b{display:block;font-weight:500}.sws small{color:var(--ink3);font-size:12px}
+.ics{display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:4px}
+.ics div{display:grid;justify-items:center;gap:8px;padding:14px 4px 10px;border-radius:var(--r3);font-size:11px;color:var(--ink3)}
+.ics div:hover{background:var(--hover)}
+.ics .i{width:20px;height:20px;stroke-width:1.3;color:var(--ink)}
+.ty{display:grid;gap:10px}
+.ty div{display:grid;grid-template-columns:90px 1fr;align-items:baseline;gap:16px}
+.ty small{color:var(--ink3);font-size:12px}
+.mo{display:grid;gap:14px}
+.mo button{display:grid;grid-template-columns:150px 1fr;align-items:center;gap:16px;width:100%;padding:6px 10px;margin:0 -10px;border-radius:var(--r2)}
+.mo button:hover{background:var(--hover)}
+.mo small{display:block;color:var(--ink3);font-size:12px}
+.lane{position:relative;height:20px}
+.lane::before{content:"";position:absolute;inset:9px 0;border-radius:1px;background:var(--hair2)}
+.lane i{position:absolute;top:0;left:0;width:20px;height:20px;border-radius:7px;background:var(--mint)}
+.rowx{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.rules{margin:0;padding-left:18px;display:grid;gap:6px;max-width:64ch}
+.rules li::marker{color:var(--mint)}
+@media (max-width:760px){section{grid-template-columns:minmax(0,1fr)}.pg{padding:28px 16px 64px}}
+</style>
+</head>
+<body>
+<div class="pg">
+  <header><span id="mk"></span><h1>Helix design system</h1><button type="button" class="ib" id="th" aria-label="Switch appearance"><i data-i="contrast"></i></button><a class="btn" href="index.html">Open the app</a></header>
+
+  <section><div><h2>The strand</h2><p>One shape stands for all work: Astra, its agents, commands and waits.</p><p>Color says who is working. Shape says what state the work is in.</p><button type="button" class="btn" id="cyc">Change state</button></div>
+    <div class="stack"><div class="pane"><div class="rowx" id="morph" style="gap:20px;min-height:48px"></div></div><div class="states" id="states"></div></div></section>
+
+  <section><div><h2>The braid</h2><p>A map of one run over time. Astra’s strand is on top. It twists while the model works and lies flat while it waits.</p><p>Agents leave the strand and come back with a result. Commands end in a square.</p></div>
+    <div class="pane"><div id="map"></div></div></section>
+
+  <section><div><h2>Who</h2><p>Agents take azure, iris, rose, moss in order. The hue follows an agent through the map, the thread, the shelf and the sidebar.</p><p>Commands have no hue.</p></div><div class="sws" id="who"></div></section>
+  <section><div><h2>Surfaces and text</h2><p>One cool neutral ramp. The canvas runs edge to edge and two panes float over it.</p></div><div class="sws" id="surf"></div></section>
+  <section><div><h2>Meaning</h2><p>Each of these always comes with a shape or a word.</p></div><div class="sws" id="mean"></div></section>
+
+  <section><div><h2>Icons</h2><p>16 px grid, 1.4 stroke, round ends, corner radius 2. Two marks in the same family for what only Helix does: work that splits and work that returns.</p></div><div class="ics" id="ics"></div></section>
+
+  <section><div><h2>Type</h2><p>System font, two weights and a half: 400, 500, and 600 for titles.</p></div>
+    <div class="ty"><div><small>Page 22/600</small><span style="font-size:22px;font-weight:600;letter-spacing:-.012em">What should Astra take on?</span></div><div><small>Title 17/600</small><span style="font-size:17px;font-weight:600">Profile the first frame</span></div><div><small>Reading 14</small><span style="font-size:14px;line-height:1.62">The window now draws the last screen of messages first and loads the rest behind it.</span></div><div><small>Control 13</small><span>Stop Agent</span></div><div><small>Secondary 12</small><span style="font-size:12px;color:var(--ink3)">Waiting for 2 agents and 1 command</span></div><div><small>Code 12</small><code style="font:12px var(--mono)">cargo test -p helix-service</code></div></div></section>
+
+  <section><div><h2>Motion</h2><p>Only running work moves on its own. Everything else moves once, when its state changes.</p><p>With Reduce Motion on, shapes still change and nothing loops.</p></div>
+    <div class="mo" id="mo"></div></section>
+
+  <section><div><h2>Controls</h2></div><div class="stack">
+    <div class="rowx"><button type="button" class="btn pri">Send</button><button type="button" class="btn">Wake</button><button type="button" class="btn warn">Stop Agent</button><button type="button" class="btn" disabled>Disabled</button><button type="button" class="ib" aria-label="Attach"><i data-i="plus"></i></button><input type="checkbox" class="sw" checked aria-label="Example switch"></div>
+    <div class="seg" id="seg" style="width:320px"><button type="button" aria-selected="true"><i data-i="strand" class="s14"></i>Activity</button><button type="button" aria-selected="false"><i data-i="memory" class="s14"></i>Memory</button><button type="button" aria-selected="false"><i data-i="evidence" class="s14"></i>Evidence</button></div></div></section>
+
+  <section><div><h2>Background work</h2><p>How agents and commands behave on every surface.</p></div>
+    <ul class="rules"><li>Work appears where it started, as a lane in the thread, and in Activity.</li><li>The shelf above the composer shows only what is running now. It leaves when the run ends.</li><li>“Astra waits” marks the work the run depends on. Everything else can finish later.</li><li>A result reads as a sentence, never as “Done”.</li><li>A question sits above the composer and names the one step that depends on it.</li><li>Stopping an agent also stops its commands. Its edits stay in the project.</li><li>The sidebar shows one dot per running agent, so another chat never needs opening to check on it.</li></ul></section>
+</div>
+<script src="kit.js"></script>
+<script>
+{
+const { glyph, icon, ICONS, STATE, Braid, mark, hydrate, reduce } = HX, $ = s => document.querySelector(s);
+hydrate(); $('#mk').outerHTML = mark;
+const note = { run: 'Two strands turn', wait: 'Flat, open end, still', done: 'Folds into a check', fail: 'The strand is broken', stop: 'Ends in a square', queue: 'Not started', ask: 'Your turn', sleep: 'The Mac sleeps' };
+$('#states').innerHTML = Object.keys(STATE).map((s, i) => `<div>${glyph(s, ['mint', 'mint', 'azure', 'iris', 'rose', 'moss', 'mint', 'iris'][i])}<span><b>${STATE[s]}</b><br><small>${note[s]}</small></span></div>`).join('') + `<div>${glyph('run', 'machine')}<span><b>Command</b><br><small>Straight, no hue</small></span></div>`;
+$('#morph').innerHTML = ['mint', 'azure', 'iris', 'rose', 'moss', 'machine'].map(h => glyph('run', h, { lg: 1 })).join('') + '<span class="cap" id="ml">Working</span>';
+const order = ['run', 'wait', 'run', 'done', 'fail', 'stop']; let oi = 0;
+$('#cyc').onclick = () => { oi = (oi + 1) % order.length; document.querySelectorAll('#morph .hx').forEach((g, i) => setTimeout(() => { g.dataset.s = order[oi]; }, i * 45)); $('#ml').textContent = STATE[order[oi]]; };
+const sw = (el, l) => { $(el).innerHTML = l.map(([v, n, d]) => `<div><i style="--c:var(--${v})"></i><b>${n}</b><small>${d}</small></div>`).join(''); };
+sw('#who', [['mint', 'Mint', 'Astra'], ['azure', 'Azure', 'Agent 1'], ['iris', 'Iris', 'Agent 2, Persistent'], ['rose', 'Rose', 'Agent 3'], ['moss', 'Moss', 'Agent 4'], ['machine', 'Machine', 'Commands']]);
+sw('#surf', [['canvas', 'Canvas', 'Thread'], ['pane', 'Pane', 'Sidebar, panel, shelf'], ['raised', 'Raised', 'Composer'], ['well', 'Well', 'Command output'], ['ink', 'Ink', 'Text, main button'], ['ink2', 'Ink 2', 'Secondary'], ['ink3', 'Ink 3', 'Muted']]);
+sw('#mean', [['bad', 'Failed', 'Broken strand, exit code'], ['amber', 'Attention', 'Your turn, stale evidence, Fast'], ['iris', 'Persistent', 'With the ∞ mark']]);
+$('#ics').innerHTML = Object.keys(ICONS).map(k => `<div>${icon(k)}${k}</div>`).join('');
+const mv = [['120 ms', 'Hover and press', 120, 'ease'], ['200 ms', 'Labels, icon swaps', 200, 'cubic-bezier(.23,1,.32,1)'], ['360 ms', 'Panes, rows, results', 360, 'cubic-bezier(.16,1,.3,1)'], ['Spring', 'Tabs, stop button', 420, getComputedStyle(document.documentElement).getPropertyValue('--spring') || 'ease']];
+$('#mo').innerHTML = mv.map(([n, d], i) => `<button type="button" data-m="${i}"><span>${n}<small>${d}</small></span><span class="lane"><i></i></span></button>`).join('');
+$('#mo').onclick = e => { const b = e.target.closest('[data-m]'); if (!b || reduce) return; const m = mv[+b.dataset.m], i = b.querySelector('.lane i'), w = i.parentElement.clientWidth - 20, on = i._on = !i._on; i.animate([{ transform: `translateX(${on ? 0 : w}px)` }, { transform: `translateX(${on ? w : 0}px)` }], { duration: m[2], easing: m[3].trim(), fill: 'forwards' }); };
+$('#seg').onclick = e => { const b = e.target.closest('button'); if (!b) return; const l = [...$('#seg').children]; l.forEach(x => x.setAttribute('aria-selected', x === b)); $('#seg').style.setProperty('--at', l.indexOf(b)); };
+const model = { now: 240, live: true, rootState: 'wait', segs: [{ from: 0, to: 84, s: 'work' }, { from: 84, to: 140, s: 'wait' }, { from: 140, to: 205, s: 'work' }, { from: 205, to: null, s: 'wait' }], ticks: [[0, '0m'], [60, '1m'], [120, '2m'], [180, '3m'], [240, 'now']],
+  items: [{ id: 'a', kind: 'agent', hue: 'azure', start: 34, end: 140, state: 'done' }, { id: 'b', kind: 'agent', hue: 'iris', start: 38, end: null, state: 'run' }, { id: 'c', kind: 'agent', hue: 'rose', start: 42, end: null, state: 'run' }, { id: 'x', kind: 'cmd', hue: 'bad', parent: 'b', start: 62, end: 80, state: 'fail' }, { id: 'd', kind: 'cmd', hue: 'machine', start: 152, end: 192, state: 'done' }, { id: 'e', kind: 'cmd', hue: 'machine', start: 206, end: null, state: 'run' }] };
+const br = new Braid($('#map'), () => model); let last = 0; br.draw(0);
+const loop = ts => { if (ts - last > 30) { last = ts; br.draw(ts); } if (!reduce) requestAnimationFrame(loop); }; requestAnimationFrame(loop);
+addEventListener('resize', () => br.draw(0));
+const r = document.documentElement, qs = new URLSearchParams(location.search); try { const t = qs.get('theme') || localStorage.getItem('hx-theme'); if (t) r.dataset.theme = t; } catch {}
+$('#th').onclick = () => { const d = (r.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')) === 'dark'; r.dataset.theme = d ? 'light' : 'dark'; try { localStorage.setItem('hx-theme', r.dataset.theme); } catch {} };
+}
+</script>
+</body>
+</html>

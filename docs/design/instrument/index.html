@@ -5,69 +5,82 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Helix · Instrument</title>
 <meta name="color-scheme" content="light dark">
+<link rel="stylesheet" href="tokens.css">
 <link rel="stylesheet" href="app.css">
 </head>
-<body>
+<body class="app">
 <div class="win" id="win">
   <aside class="side" aria-label="Sidebar">
     <div class="tb tb-side">
       <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
-      <button class="tbtn" data-act="side" aria-label="Hide sidebar" data-tip="Hide sidebar ⌘\"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2.5"/><path d="M6.25 3v10"/></svg></button>
+      <button class="ib" data-act="side" aria-label="Hide sidebar" data-tip="Hide sidebar ⌘B"><i data-i="sidebar"></i></button>
     </div>
     <nav class="snav">
-      <button class="row" data-act="new"><svg viewBox="0 0 16 16"><path d="M8.5 2.75H4.25a1.5 1.5 0 0 0-1.5 1.5v7.5a1.5 1.5 0 0 0 1.5 1.5h7.5a1.5 1.5 0 0 0 1.5-1.5V7.5"/><path d="m7 9 .4-1.9 5-5a1.1 1.1 0 0 1 1.5 1.5l-5 5Z"/></svg><span>New chat</span><kbd>⌘N</kbd></button>
-      <button class="row" data-act="find"><svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3 3"/></svg><span>Search</span><kbd>⌘K</kbd></button>
-      <button class="row" data-act="schedules" id="rowSched"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.25l2 1.25"/></svg><span>Schedules</span><kbd>⌘2</kbd></button>
+      <button class="row" data-act="new"><i data-i="compose"></i><span>New chat</span><kbd>⌘N</kbd></button>
+      <button class="row" data-act="find"><i data-i="search"></i><span>Search</span><kbd>⌘K</kbd></button>
+      <button class="row" data-act="schedules" id="rowSched"><i data-i="clock"></i><span>Schedules</span><kbd>⌘2</kbd></button>
     </nav>
     <div class="tree" id="tree"></div>
-    <button class="svc" id="svcBtn" aria-haspopup="dialog" aria-expanded="false"><span class="sd" aria-hidden="true"></span><span class="svt">Helix service</span><small>1 waiting · wake at 01:59</small></button>
+    <button class="svc" id="svcBtn" aria-haspopup="dialog" aria-expanded="false"></button>
     <div class="acct">
       <span class="av">VK</span><span class="who"><b>Vlad</b><small>ChatGPT Pro</small></span>
-      <button class="tbtn" data-act="theme" aria-label="Switch appearance" data-tip="Switch appearance"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.25"/><path d="M8 2.75v10.5a5.25 5.25 0 0 0 0-10.5Z" class="fillc"/></svg></button>
+      <button class="ib" data-act="theme" aria-label="Switch appearance" data-tip="Switch appearance"><i data-i="contrast"></i></button>
     </div>
     <div class="grip" id="grip" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0"></div>
   </aside>
 
   <main class="main">
     <header class="tb tb-main">
-      <button class="tbtn showside" data-act="side" aria-label="Show sidebar"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2.5"/><path d="M6.25 3v10"/></svg></button>
+      <button class="ib showside" data-act="side" aria-label="Show sidebar"><i data-i="sidebar"></i></button>
       <div class="crumb" id="crumb"></div>
       <span class="grow"></span>
-      <button class="tbtn" data-act="noop" aria-label="Show browser" data-tip="Browser ⇧⌘B"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c1.6 1.7 2.2 3.5 2.2 5.5S9.6 11.8 8 13.5C6.4 11.8 5.8 10 5.8 8S6.4 4.2 8 2.5Z"/></svg></button>
-      <button class="tbtn" id="insBtn" data-act="ins" aria-label="Run inspector" aria-pressed="false" data-tip="Run, memory and evidence ⌥⌘I"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2.5"/><path d="M9.75 3v10"/></svg></button>
+      <button class="ib" data-act="noop" aria-label="Show browser" data-tip="Browser ⇧⌘B"><i data-i="globe"></i></button>
+      <button class="actb" id="insBtn" data-act="ins" aria-pressed="false" data-tip="Activity ⌥⌘I"></button>
     </header>
 
     <section class="view" id="vChat">
       <div class="scroll" id="scroll"><div class="thread" id="thread"></div></div>
       <div class="dock">
-        <div class="status" id="status" role="status" hidden></div>
+        <div class="shelf" id="shelf" hidden></div>
         <form class="composer" id="composer" autocomplete="off">
           <textarea id="input" name="message" rows="1" placeholder="Describe a task…" aria-label="Message"></textarea>
           <div class="crow">
-            <button type="button" class="cbtn" data-act="noop" aria-label="Attach" data-tip="Attach files"><svg viewBox="0 0 16 16"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg></button>
+            <button type="button" class="ib" data-act="noop" aria-label="Attach" data-tip="Attach files"><i data-i="plus"></i></button>
             <span class="grow"></span>
             <button type="button" class="usage" id="usageBtn" aria-haspopup="dialog" aria-expanded="false" aria-label="Weekly limit: 69% left, the lowest of your limits. Show usage" data-tip="Weekly limit · 69% left">
-              <span class="gauge" aria-hidden="true"><i style="--v:69%"></i></span>
-              <span class="upct" id="upct">69%</span>
+              <span class="gauge" aria-hidden="true"><i style="--v:69%"></i></span><span class="upct num">69%</span>
             </button>
             <button type="button" class="mlabel" id="modelBtn" aria-haspopup="dialog" aria-expanded="false">
-              <span class="mi mi-fast" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M9.1 1.75 3.9 9h3.6l-.6 5.25L12.1 7H8.5Z"/></svg></span>
-              <span class="mi mi-inf" aria-hidden="true"><svg viewBox="0 0 20 12"><path d="M10 6C8.4 3.9 7.1 2.75 5.6 2.75a3.25 3.25 0 0 0 0 6.5C7.1 9.25 8.4 8.1 10 6Zm0 0c1.6 2.1 2.9 3.25 4.4 3.25a3.25 3.25 0 0 0 0-6.5C12.9 2.75 11.6 3.9 10 6Z"/></svg></span>
+              <span class="mi mi-fast" aria-hidden="true"><i data-i="bolt"></i></span>
+              <span class="mi mi-inf" aria-hidden="true"><i data-i="inf"></i></span>
               <span class="mname" id="mName">Astra</span>
               <span class="meff"><span id="mEff">High</span><span class="sz" aria-hidden="true">Extra High</span><span class="sz" aria-hidden="true">Persistent</span></span>
             </button>
-            <button type="submit" class="send" id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16"><path d="M8 12.5v-9M4 7.25 8 3.25l4 4"/></svg></button>
+            <button type="submit" class="send" id="send" aria-label="Send" disabled><i data-i="send"></i></button>
           </div>
         </form>
       </div>
     </section>
-
     <section class="view" id="vSched" hidden></section>
   </main>
 
-  <aside class="ins" id="ins" aria-label="Run inspector">
-    <div class="tb ins-tb"><div class="seg" role="tablist" aria-label="Inspector"><button role="tab" id="tab-run" aria-controls="insBody" data-tab="run">Run</button><button role="tab" id="tab-mem" aria-controls="insBody" data-tab="mem">Memory</button><button role="tab" id="tab-ev" aria-controls="insBody" data-tab="ev">Evidence</button></div></div>
+  <aside class="ins" id="ins" aria-label="Activity">
+    <div class="tb ins-tb" id="insHead">
+      <div class="seg" id="insTabs" role="tablist" aria-label="Activity views">
+        <button role="tab" id="tab-run" aria-controls="insBody" data-tab="run"><i data-i="strand" class="s14"></i>Activity</button>
+        <button role="tab" id="tab-mem" aria-controls="insBody" data-tab="mem"><i data-i="memory" class="s14"></i>Memory</button>
+        <button role="tab" id="tab-ev" aria-controls="insBody" data-tab="ev"><i data-i="evidence" class="s14"></i>Evidence</button>
+      </div>
+      <div class="dhead" id="dHead" hidden>
+        <button class="back" data-act="back"><i data-i="chevl" class="s14"></i>Activity</button>
+        <span class="grow"></span>
+        <button class="ib sm" data-act="prev" aria-label="Previous task" data-tip="Previous task ⌥↑"><i data-i="chevu" class="s14"></i></button>
+        <button class="ib sm" data-act="next" aria-label="Next task" data-tip="Next task ⌥↓"><i data-i="chevd" class="s14"></i></button>
+      </div>
+      <button class="ib insx" data-act="ins" aria-label="Hide activity"><i data-i="x"></i></button>
+    </div>
     <div class="ins-body" id="insBody" role="tabpanel" tabindex="0"></div>
+    <div class="ins-foot" id="insFoot" hidden></div>
   </aside>
 </div>
 
@@ -76,8 +89,8 @@
   <canvas class="sky" id="sky" aria-hidden="true"></canvas>
   <div class="pin">
     <div class="ehead">
-      <button type="button" class="msel" id="msel" aria-haspopup="menu" aria-expanded="false"><span id="mselName">GPT-6.3 Astra</span><svg viewBox="0 0 16 16"><path d="m5 6.5 3-3 3 3M5 9.5l3 3 3-3"/></svg></button>
-      <button type="button" class="ibtn" id="effReset" aria-label="Reset to model default" data-tip="Reset to default"><svg viewBox="0 0 16 16"><path d="M3.25 8a4.75 4.75 0 1 0 1.5-3.45"/><path d="M3.25 2.75v3h3"/></svg></button>
+      <button type="button" class="msel" id="msel" aria-haspopup="menu" aria-expanded="false"><span id="mselName">GPT-6.3 Astra</span><i data-i="updown" class="s12"></i></button>
+      <button type="button" class="ib sm" id="effReset" aria-label="Reset to model default" data-tip="Reset to default"><i data-i="reset" class="s14"></i></button>
     </div>
     <div class="evalrow"><span>Reasoning</span><b id="effVal">High</b></div>
     <div class="slider" id="slider" role="slider" tabindex="0" aria-label="Reasoning effort" aria-valuemin="0" aria-valuemax="3">
@@ -87,13 +100,13 @@
     <div class="ticks" id="ticks"></div>
     <div class="sep"></div>
     <label class="opt" id="optFast">
-      <span class="oi oi-fast"><svg viewBox="0 0 16 16"><path d="M9.1 1.75 3.9 9h3.6l-.6 5.25L12.1 7H8.5Z"/></svg></span>
+      <span class="oi oi-fast"><i data-i="bolt" class="s14"></i></span>
       <span class="ot"><b>Fast</b><small>Quicker replies, more usage</small></span>
       <input type="checkbox" class="sw" id="swFast">
     </label>
     <label class="opt" id="optPersist">
-      <span class="oi oi-inf"><svg viewBox="0 0 20 12"><path d="M10 6C8.4 3.9 7.1 2.75 5.6 2.75a3.25 3.25 0 0 0 0 6.5C7.1 9.25 8.4 8.1 10 6Zm0 0c1.6 2.1 2.9 3.25 4.4 3.25a3.25 3.25 0 0 0 0-6.5C12.9 2.75 11.6 3.9 10 6Z"/></svg></span>
-      <span class="ot"><b>Persistent</b><small>Up to 24 hours, can wake the Mac</small></span>
+      <span class="oi oi-inf"><i data-i="inf"></i></span>
+      <span class="ot"><b>Persistent</b><small>Up to 24 hours</small></span>
       <input type="checkbox" class="sw" id="swPersist">
     </label>
   </div>
@@ -104,7 +117,7 @@
 <div class="pop use" id="usePop" role="dialog" aria-label="Usage" hidden>
   <div class="pin">
     <div class="ush"><b>Context window</b><span class="num">73k&nbsp;<small>of 192k</small></span></div>
-    <div class="bar ctx"><i class="cached" style="--v:29%"></i><i class="used" style="--v:38%"></i><s style="--p:83%"></s></div>
+    <div class="bar ctx"><i class="used" style="--v:38%"></i><s style="--p:83%"></s></div>
     <div class="usl"><span><i class="dot d-used"></i>Used 73k</span><span><i class="dot d-cached"></i>Cached 56k</span><span class="r">Compacts at 160k</span></div>
     <div class="ukv"><span>Last request</span><span class="num">41,208 input tokens</span></div>
     <div class="sep"></div>
@@ -116,26 +129,28 @@
   </div>
 </div>
 
-<!-- service popover: the window is only a client -->
-<div class="pop svcp" id="svcPop" role="dialog" aria-label="Helix service" hidden>
+<!-- all work: the window is only a client -->
+<div class="pop svcp" id="svcPop" role="dialog" aria-label="Work in the background" hidden>
   <div class="pin">
-    <div class="ush"><b>Helix service</b><span class="sub">Running since 09:12</span></div>
-    <p class="svn">Runs and schedules keep going when this window is closed.</p>
+    <div class="ush"><b>In the background</b><span class="sub">Keeps going with the window closed</span></div>
     <div class="svl" id="svcList"></div>
     <div class="sep"></div>
     <button type="button" class="mrow" data-act="noop"><span>Close Window</span><kbd>⌘W</kbd></button>
     <button type="button" class="mrow" data-act="noop"><span>Quit Interface<small>The service keeps running</small></span><kbd>⌘Q</kbd></button>
-    <button type="button" class="mrow danger" id="svcStop" data-act="noop"><span>Stop Helix Service…<small>Pauses 1 waiting run and 3 schedules</small></span></button>
+    <button type="button" class="mrow danger" id="svcStop" data-act="noop"><span>Stop Helix Service…<small></small></span></button>
   </div>
 </div>
 
 <!-- quick open -->
-<div class="qo" id="qo" hidden><div class="qbox" role="dialog" aria-label="Search">
-  <div class="qin"><svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3 3"/></svg><input id="qq" name="q" type="search" spellcheck="false" placeholder="Search chats and commands…" aria-label="Search" autocomplete="off"></div>
-  <div class="ql" id="ql" role="listbox"></div>
+<div class="qo" id="qo" hidden><div class="qbox" role="dialog" aria-modal="true" aria-label="Search">
+  <div class="qin"><i data-i="search"></i><input id="qq" name="q" type="search" spellcheck="false" placeholder="Search chats and commands…" aria-label="Search" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="ql" aria-autocomplete="list"></div>
+  <div class="ql" id="ql" role="listbox" aria-label="Results"></div>
 </div></div>
 
 <div class="tip" id="tip" hidden></div>
+<div class="sr" id="live" role="status" aria-live="polite"></div>
+<script src="kit.js"></script>
+<script src="work.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
