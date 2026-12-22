@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Helix · C · Ledger</title>
+<meta name="claude:search" content="Interactive mockup of a Mac agent app window in a Swiss editorial style: warm paper ground, black type, ultramarine accent and a run log set as a ruled table. You can chat, expand the log, switch model and effort, open a command palette and plan scheduled tasks on a week strip. Resembles a printed ledger or a well-set report.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="mock.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='2' fill='%232b3bff'/%3E%3Cpath d='M7.5 5.5v13M16.5 5.5v13M7.5 15l9-6' fill='none' stroke='%23fff' stroke-width='2.4'/%3E%3C/svg%3E">
+<style>
+:root{color-scheme:light dark;
+  --bg:light-dark(#f2f0eb,#121210);--side:light-dark(#f2f0eb,#121210);--panel:light-dark(#fbfaf7,#181815);
+  --ink:light-dark(#16150f,#f0ede5);--mute:light-dark(#5b5850,#aaa69c);--faint:light-dark(#938f86,#6f6c64);
+  --line:light-dark(#dcd8ce,#2c2b26);--hover:light-dark(#ebe8e0,#22221e);--press:light-dark(#e2ded4,#2a2a25);--sel:light-dark(#e6e2d8,#25251f);
+  --acc:light-dark(#2b3bff,#7d88ff);--acc-ink:light-dark(#fff,#0b0d2e);--ok:light-dark(#1d7a44,#5cc48a);--bad:light-dark(#c8321f,#ff6b55);
+  --ubg:transparent;--code-bg:light-dark(#f1eee7,#1f1f1b);--thumb:light-dark(#fff,#33332d);--thumb-sh:0 0 0 1px var(--line);
+  --pop:light-dark(#fff,#1d1d19);--scrim:light-dark(rgb(22 21 15/.16),rgb(0 0 0/.5));--sh:0 18px 40px -14px rgb(0 0 0/.3);
+  --font:"IBM Plex Sans",ui-sans-serif,system-ui,-apple-system,sans-serif;--mono:"IBM Plex Mono",ui-monospace,Menlo,monospace;
+  --fs:14.5px;--r:3px;--row:30px;--sidew:272px;--col:740px;
+  --t1:0ms;--t2:100ms;--t3:140ms;--ease:cubic-bezier(.25,1,.5,1)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+
+/* Ledger: ruled lines, strong type scale, hover is instant (no fades on things you touch all day) */
+.side{padding:16px 12px}
+.brand{padding-bottom:20px}
+.wm{font-weight:700;font-size:17px;letter-spacing:-.02em}
+.nv{font-weight:500}
+.gh{font-weight:600;color:var(--ink);font-size:11.5px;padding:18px 8px 6px;border-bottom:1px solid var(--ink);margin:0 8px 4px;padding-left:0}
+.ph{font-weight:600;color:var(--ink)}
+.chat.on{background:none;color:var(--acc);font-weight:500}
+.chat.on .tm{color:var(--acc)}
+.bar{border-bottom:2px solid var(--ink);height:48px;margin:0 24px;padding:0}
+.noside .bar{margin-left:12px}
+.crumb b{font-weight:600}
+.thread{gap:22px;padding-top:36px}
+.msg.user{justify-content:flex-start}
+.bub{max-width:100%;width:100%;padding:0 0 14px;border-radius:0;border-bottom:1px solid var(--line);font-size:19px;line-height:1.4;font-weight:500;letter-spacing:-.01em}
+.md{gap:12px}
+.md code{background:none;color:var(--acc);padding:0}
+.md pre.code{border-left:2px solid var(--acc);border-radius:0;background:var(--code-bg)}
+
+/* run as a ruled table */
+.run{border-top:1px solid var(--ink);border-bottom:1px solid var(--line);border-radius:0}
+.rh{border-radius:0;padding:8px 0}
+.rh:hover{background:none}
+.rh:hover .rt{color:var(--acc)}
+.ri{color:var(--acc)}
+.rt{font-weight:600}
+.rm{font-family:var(--mono);font-size:11.5px}
+.steps{padding:0;margin:0;gap:0}
+.step{border-top:1px solid var(--line)}
+.sh{border-radius:0;padding:7px 0;font-size:13px}
+.sh[data-act]:hover{background:none;color:var(--acc)}
+.sx{min-width:56px;text-align:right}
+.si pre{margin:0 0 10px 25px;border-radius:0;background:var(--code-bg)}
+
+.cwrap{padding-bottom:16px}
+.composer{border:1px solid var(--ink);border-radius:var(--r);background:var(--pop);box-shadow:4px 4px 0 var(--ink)}
+.composer:focus-within{border-color:var(--acc);box-shadow:4px 4px 0 var(--acc)}
+.eff{border-radius:var(--r)}
+.r1{stroke:var(--acc)}
+.send{border-radius:var(--r)}
+.home{justify-items:start}
+.home h1{font-weight:700;font-size:44px;line-height:1.05;letter-spacing:-.03em;max-width:12ch}
+.hmark{width:36px;height:36px}
+.sugs{width:100%}
+.sug{border:0;border-top:1px solid var(--line);border-radius:0;padding:12px 0}
+.sug:hover{background:none;color:var(--acc)}
+.sec h1{font-weight:700;font-size:36px;letter-spacing:-.03em}
+.sech{border-bottom:2px solid var(--ink);padding-bottom:14px}
+.week{border-radius:0;border-color:var(--ink)}
+.tasks,.detail{border-radius:0}
+.task.on{background:none;box-shadow:inset 3px 0 var(--acc)}
+.task.on .tn b{color:var(--acc)}
+.btn{border-color:var(--ink);border-radius:var(--r)}
+.btn.pri{box-shadow:2px 2px 0 var(--ink)}
+.btn.pri:active{transform:translate(2px,2px);box-shadow:none}
+.tg{border-radius:3px}.tg::after{border-radius:2px}
+.d{border-radius:50%}
+.pbox{border:1px solid var(--ink);box-shadow:6px 6px 0 var(--ink);animation:none}
+.pop{border-color:var(--ink);box-shadow:4px 4px 0 var(--ink)}
+</style>
+</head>
+<body>
+<script>
+window.HX = {
+  word: 'helix',
+  secondary: 'schedules',
+  schedStrip: true,
+  placeholder: 'Write a task for Helix',
+  homeTitle: 'What are we working on?',
+  // Mark "Twisted H": two rails and a crossbar set at an angle, the ladder of a helix turning.
+  logo: '<svg viewBox="0 0 24 24" aria-label="helix"><rect width="24" height="24" rx="2" fill="var(--acc)"/><path d="M7.5 5.5v13M16.5 5.5v13M7.5 15l9-6" fill="none" stroke="var(--acc-ink)" stroke-width="2.4"/></svg>'
+};
+</script>
+<script src="mock.js"></script>
+</body>
+</html>

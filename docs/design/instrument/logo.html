@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Helix · Coil</title>
+<meta name="color-scheme" content="light dark">
+<link rel="stylesheet" href="tokens.css">
+<style>
+body{line-height:1.5}
+.pg{max-width:1040px;margin:0 auto;padding:36px 32px 96px}
+header{display:flex;align-items:center;gap:12px}
+header h1{flex:1;margin:0;font-size:22px;font-weight:600;letter-spacing:-.012em}
+.lock{display:flex;align-items:center;justify-content:center;gap:clamp(4px,1.5vw,16px);padding:40px 0 48px;font-size:clamp(64px,14vw,148px);font-weight:600;letter-spacing:-.045em;line-height:1}
+.lock img{width:1.75em;height:1.75em}
+section{display:grid;align-items:center;grid-template-columns:220px minmax(0,1fr);gap:16px 48px;padding:36px 0;border-top:1px solid var(--hair)}
+h2{margin:0 0 6px;font-size:17px;font-weight:600}
+section p{margin:0;color:var(--ink3);text-wrap:pretty}
+.row{display:flex;flex-wrap:wrap;align-items:flex-end;gap:20px}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.two div{display:grid;place-items:center;padding:24px;border-radius:20px}
+.two img{width:min(232px,100%);height:auto}
+.lt{background:#e4e8f1}.dk{background:#0a0b0d}
+figure{margin:0;display:grid;justify-items:center;gap:8px}figcaption{font-size:12px;color:var(--ink3)}
+.bars{display:grid;gap:10px}
+.bar{display:flex;align-items:center;justify-content:flex-end;gap:16px;height:28px;padding:0 14px;border-radius:var(--r2);font-weight:500}
+.bar.l{background:#e9ebef;color:#17191d}.bar.d{background:#26282e;color:#f2f3f5}
+.hues{height:14px;border-radius:7px;background:linear-gradient(90deg,#5cf0cb,#5fb2ff,#8d72ff,#ff86c8)}
+.hl{display:flex;justify-content:space-between;margin-top:8px;font-size:12px;color:var(--ink3)}
+@media (max-width:760px){section{grid-template-columns:minmax(0,1fr)}.pg{padding:28px 16px 64px}.two div{padding:12px}}
+</style>
+</head>
+<body>
+<div class="pg">
+  <header><h1>Coil</h1><button type="button" class="ib" id="th" aria-label="Switch appearance"><i data-i="contrast"></i></button></header>
+  <div class="lock"><img src="logo/coil.png" alt="" draggable="false"><span>Helix</span></div>
+  <section><div><h2>App icon</h2><p>Light and dark, so it follows the system.</p></div><div class="two" id="two"></div></section>
+  <section><div><h2>Color</h2><p>The coil runs through the app’s own hues.</p></div><div><div class="hues"></div><div class="hl"><span>Astra</span><span>First agent</span><span>Second</span><span>Third</span></div></div></section>
+  <section><div><h2>Sizes</h2><p>At 32 px and below the coil has fewer turns and a thicker tube.</p></div><div class="bars" id="sizes"></div></section>
+  <section><div><h2>Menu bar</h2><p>A flat drawing in one color, so macOS can tint it.</p></div><div class="bars" id="bars"></div></section>
+</div>
+<script src="kit.js"></script>
+<script>
+const { appIcon, coilMark, hydrate } = HX, $ = s => document.querySelector(s); hydrate();
+$('#two').innerHTML = `<div class="lt">${appIcon(232)}</div><div class="dk">${appIcon(232, true)}</div>`;
+$('#sizes').innerHTML = [false, true].map(d => `<div class="row">${[128, 64, 32, 16].map(s => `<figure>${appIcon(s, d)}<figcaption>${s}</figcaption></figure>`).join('')}</div>`).join('');
+$('#bars').innerHTML = ['l', 'd'].map(c => `<div class="bar ${c}">${coilMark({ size: 18 })}<span class="num">Tue 22 Dec&ensp;01:17</span></div>`).join('');
+const r = document.documentElement; try { const t = new URLSearchParams(location.search).get('theme') || localStorage.getItem('hx-theme'); if (t) r.dataset.theme = t; } catch {}
+$('#th').onclick = () => { const d = (r.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')) === 'dark'; r.dataset.theme = d ? 'light' : 'dark'; try { localStorage.setItem('hx-theme', r.dataset.theme); } catch {} };
+</script>
+</body>
+</html>
