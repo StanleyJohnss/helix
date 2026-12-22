@@ -15,7 +15,7 @@ import SwiftUI
             "effort_levels": levels, "default_effort": "high"
         ]
         func sizes(_ effort: String) -> [NSSize] {
-            let label = HelixEffortLabel(model: model.string("display_name"), effort: effort, presented: true)
+            let label = HelixEffortLabel(model: model.string("display_name"), effort: effort, levels: levels, presented: true)
             let picker = HelixEffortPicker(model: model, models: [model], selection: .constant(effort)) { _ in }
             return [NSHostingView(rootView: label).fittingSize, NSHostingView(rootView: picker).fittingSize]
         }

@@ -107,38 +107,41 @@ struct HelixUsageControl: View {
     var body: some View {
         live { windows, now in
             let label = hint(windows, now: now)
-            Button {
-                presented.toggle()
-            } label: {
-                HStack(spacing: 7) {
-                    let limit = windows.min { $0.remaining < $1.remaining }
-                    gauge(limit)
-                    if let limit {
-                        Text(limit.percent)
-                            .font(.system(size: 12)).monospacedDigit()
-                            .foregroundStyle(paused || limit.remaining < 10 ? Color.helixAmber : Color.helixMuted)
-                    } else {
-                        // Named, because the number is otherwise the plan limit left.
-                        Text(["Context", reading.share].compactMap { $0 }.joined(separator: " "))
-                            .font(.system(size: 12)).monospacedDigit()
-                            .foregroundStyle(paused ? Color.helixAmber : Color.helixMuted)
+            // Hidden until the first request: there is nothing to measure yet.
+            if paused || presented || !windows.isEmpty || reading.input != nil {
+                Button {
+                    presented.toggle()
+                } label: {
+                    HStack(spacing: 7) {
+                        let limit = windows.min { $0.remaining < $1.remaining }
+                        gauge(limit)
+                        if let limit {
+                            Text(limit.percent)
+                                .font(.system(size: 12)).monospacedDigit()
+                                .foregroundStyle(paused || limit.remaining < 10 ? Color.helixAmber : Color.helixMuted)
+                        } else {
+                            // Named, because the number is otherwise the plan limit left.
+                            Text(["Context", reading.share].compactMap { $0 }.joined(separator: " "))
+                                .font(.system(size: 12)).monospacedDigit()
+                                .foregroundStyle(paused ? Color.helixAmber : Color.helixMuted)
+                        }
                     }
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 28)
+                    .background(presented ? Color.helixSelection : hovering ? .helixHover : .clear,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .fixedSize()
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 8)
-                .frame(minHeight: 28)
-                .background(presented ? Color.helixSelection : hovering ? .helixHover : .clear,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .fixedSize()
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .help(label)
+                .accessibilityLabel("Context window and usage")
+                .accessibilityValue(label)
+                .onHover { hovering = $0 }
+                .onChange(of: presented) { _, open in if !open { hovering = false } }
+                .onDisappear { hovering = false }
             }
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
-            .help(label)
-            .accessibilityLabel("Context window and usage")
-            .accessibilityValue(label)
-            .onHover { hovering = $0 }
-            .onChange(of: presented) { _, open in if !open { hovering = false } }
-            .onDisappear { hovering = false }
         }
         .popover(isPresented: $presented, arrowEdge: .top) { details }
         .onChange(of: account) { presented = false }

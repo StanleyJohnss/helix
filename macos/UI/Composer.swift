@@ -265,7 +265,8 @@ struct HelixComposer: View {
                 .padding(.trailing, 4)
 
             Button { showModel = true } label: {
-                HelixEffortLabel(model: modelName, effort: selectedEffort, presented: showModel, fast: fast)
+                HelixEffortLabel(model: modelName, effort: selectedEffort,
+                                 levels: session.selectedModel.strings("effort_levels"), presented: showModel, fast: fast)
             }
             .buttonStyle(.plain)
             .help(canChange ? "Choose a model and reasoning effort" : "Model and effort are fixed for this task.")
