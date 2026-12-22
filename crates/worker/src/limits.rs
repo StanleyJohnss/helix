@@ -8,6 +8,7 @@
 
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     ffi::{CString, c_char, c_int},
     io,
     os::unix::ffi::OsStrExt,
@@ -19,7 +20,7 @@ use std::{
 /// other apps or the service database.
 pub(crate) const DISK_FLOOR: u64 = 2 * 1024 * 1024 * 1024;
 /// How long to chase processes that keep forking.
-const PATIENCE: Duration = Duration::from_secs(10);
+const PATIENCE: Duration = Duration::from_secs(5);
 
 const FILTER_GLOBAL_NAME: c_int = 2;
 /// Do not log a denial for each question.
@@ -51,7 +52,7 @@ fn allows(pid: libc::pid_t, name: &str) -> bool {
     }
 }
 
-fn members(marker: &str) -> Vec<libc::pid_t> {
+fn all_pids() -> Vec<libc::pid_t> {
     // SAFETY: a null buffer asks for the number of processes.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     let mut pids = vec![0 as libc::pid_t; count.max(0) as usize + 1024];
@@ -63,29 +64,53 @@ fn members(marker: &str) -> Vec<libc::pid_t> {
         )
     };
     pids.truncate(found.max(0) as usize);
-    let control = format!("{marker}.none");
-    let own = std::process::id() as libc::pid_t;
-    pids.retain(|&pid| pid > 1 && pid != own && allows(pid, marker) && !allows(pid, &control));
     pids
 }
 
-/// Kill every process confined with this marker. Returns how many remain.
-pub(crate) fn stop_all(marker: &str) -> usize {
+/// Kill every process confined with this marker. Returns whether none is left.
+///
+/// A job can fork and exit in a loop, so that its process ID is new every
+/// fraction of a millisecond. Each process is therefore killed the moment it
+/// is recognized, and later scans only look at IDs they have not seen.
+pub(crate) fn stop_all(marker: &str) -> bool {
     let end = Instant::now() + PATIENCE;
+    let control = format!("{marker}.none");
+    let own = std::process::id() as libc::pid_t;
+    let mut others = HashSet::new();
     let mut quiet = 0;
     loop {
-        let found = members(marker);
-        // A process caught in the middle of a fork is not listed yet, so one
-        // empty answer is not proof.
-        quiet = if found.is_empty() { quiet + 1 } else { 0 };
-        if quiet == 3 || Instant::now() >= end {
-            return found.len();
+        let pids = all_pids();
+        let mut calm = !pids.is_empty();
+        let mut seen = HashSet::with_capacity(pids.len());
+        for pid in pids {
+            if pid <= 1 || pid == own || others.contains(&pid) {
+                seen.insert(pid);
+            } else if allows(pid, marker) && !allows(pid, &control) {
+                // SAFETY: only signals a process that carries this marker.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                calm = false;
+            // SAFETY: signal 0 only asks whether the process exists.
+            } else if unsafe { libc::kill(pid, 0) } == 0
+                || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            {
+                seen.insert(pid);
+            } else {
+                // Gone before the check, so it may have left a child.
+                calm = false;
+            }
         }
-        for pid in found {
-            // SAFETY: only signals a process that carries this job's marker.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        // Forget IDs that ended, since the system uses them again.
+        others = seen;
+        quiet = if calm { quiet + 1 } else { 0 };
+        if quiet == 3 {
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        if Instant::now() >= end {
+            return false;
+        }
+        if calm {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 

@@ -50,19 +50,25 @@ pub(crate) struct Session {
     dir: tempfile::TempDir,
     /// Identifies this job's processes, see [`crate::limits`].
     marker: String,
+    stopped: bool,
 }
 
 /// Also covers calls that are dropped instead of finished.
 impl Drop for Session {
     fn drop(&mut self) {
-        let left = crate::limits::stop_all(&self.marker);
-        if left > 0 {
-            eprintln!("{left} processes of a finished job could not be stopped");
+        if !self.stopped && !self.stop() {
+            eprintln!("Processes of a dropped job could not be stopped");
         }
     }
 }
 
 impl Session {
+    /// End every process of the job. Returns whether none is left.
+    pub fn stop(&mut self) -> bool {
+        self.stopped = true;
+        crate::limits::stop_all(&self.marker)
+    }
+
     /// Unix socket paths are limited to 104 bytes, so the folder lives
     /// directly in /private/tmp rather than in the service's data folder.
     pub fn new() -> Result<Self> {
@@ -83,7 +89,11 @@ impl Session {
             std::process::id(),
             id.context("Invalid job folder")?
         );
-        Ok(Self { dir, marker })
+        Ok(Self {
+            dir,
+            marker,
+            stopped: false,
+        })
     }
 
     fn home(&self) -> PathBuf {
@@ -309,6 +319,11 @@ const FETCH_NETWORK: &str = r#"(deny network*)
 /// project are read-only. Repositories in TMPDIR stay usable.
 const GIT_READ_ONLY: &str = r#"(deny file-write*
   (require-all (subpath (param "ROOT")) (regex #"/\.git(/|$)")))
+; Any folder with HEAD, objects and refs is a repository to Git, whatever its
+; name. Folders called head are fine.
+(deny file-write-create
+  (require-all (subpath (param "ROOT")) (regex #"/[Hh][Ee][Aa][Dd]$")
+    (require-any (vnode-type REGULAR-FILE) (vnode-type SYMLINK))))
 "#;
 
 /// Helix build records. Older checkouts keep the update signing key there.

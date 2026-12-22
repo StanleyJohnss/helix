@@ -356,6 +356,23 @@ async fn git_repositories_in_the_project_are_read_only() -> Result<()> {
         ("moved-in", "mkdir -p sub/x && mv sub/x sub/.git".into()),
         ("git-file", "echo 'gitdir: /tmp/x' > sub/.git".into()),
         (
+            "bare",
+            "mkdir -p b && echo 'ref: refs/heads/x' > b/HEAD".into(),
+        ),
+        ("bare-case", "mkdir -p b && echo x > b/head".into()),
+        (
+            "bare-rename",
+            "mkdir -p c && echo x > c/x && mv c/x c/HEAD".into(),
+        ),
+        (
+            "bare-hardlink",
+            "mkdir -p d && echo x > d/y && ln d/y d/HEAD".into(),
+        ),
+        (
+            "bare-symlink",
+            "mkdir -p e && ln -s refs/heads/x e/HEAD".into(),
+        ),
+        (
             "commit",
             "git -c user.name=a -c user.email=a@b commit -am x".into(),
         ),
@@ -363,6 +380,7 @@ async fn git_repositories_in_the_project_are_read_only() -> Result<()> {
         script += &probe(name, &cmd);
     }
     // Reading works, and so do repositories a test suite makes in TMPDIR.
+    script += "mkdir -p src/head && echo ok > src/head/mod.rs && cat src/head/mod.rs >/dev/null\n";
     script += "git status --short tracked; git log --format=%s; git diff --stat | tail -1\n";
     script +=
         "git init --quiet \"$TMPDIR/own\" && git -C \"$TMPDIR/own\" config a.b c && echo tmp-ok\n";
@@ -380,6 +398,11 @@ async fn git_repositories_in_the_project_are_read_only() -> Result<()> {
             "attributes",
             "nested",
             "moved-in",
+            "bare",
+            "bare-case",
+            "bare-rename",
+            "bare-hardlink",
+            "bare-symlink",
             "git-file",
             "commit",
         ],

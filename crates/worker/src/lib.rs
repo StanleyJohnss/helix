@@ -421,8 +421,11 @@ impl Worker {
         let status = group.finish().await?;
         // Includes descendants that left the process group. Before draining
         // the output, so nothing is still writing it.
-        if let Some(session) = session.take() {
-            tokio::task::spawn_blocking(move || drop(session)).await?;
+        let mut reason = reason;
+        if let Some(mut session) = session.take()
+            && !tokio::task::spawn_blocking(move || session.stop()).await?
+        {
+            reason = Some("processes_left");
         }
         drop(proxy);
         // Let the service record any in-flight effect's final disposition.

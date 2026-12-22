@@ -1925,7 +1925,16 @@ async fn a_task_grant_ends_with_what_the_owner_agreed_to() -> Result<()> {
                 })?;
                 r = app.transaction(|db| Run::get(db, &r.id))?;
             }
-            "trust" => app.transaction(|db| approvals::revoke_project(db, &r.project))?,
+            "trust" => {
+                // Only a folder of the owner has a trust setting.
+                let own = tempfile::tempdir()?;
+                app.db.lock().execute(
+                    "UPDATE projects SET path=? WHERE id=?",
+                    params![own.path().canonicalize()?.to_str(), r.project],
+                )?;
+                let args = json!({"project":r.project,"trusted":true});
+                commands::handle(&app, "project.trust", &args, &uuid()).await?;
+            }
             "cancel" => {
                 commands::handle(&app, "cancel", &json!({"run":r.id}), &uuid()).await?;
                 assert_eq!(granted(&app), 0);
