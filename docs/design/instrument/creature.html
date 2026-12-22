@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Helix · Creature</title>
+<meta name="color-scheme" content="light dark">
+<link rel="stylesheet" href="tokens.css">
+<style>
+body{line-height:1.5}
+.pg{max-width:1080px;margin:0 auto;padding:40px 32px 96px}
+header{display:flex;align-items:center;gap:12px}
+header h1{flex:1;margin:0;font-size:22px;font-weight:600;letter-spacing:-.012em}
+.lead{max-width:62ch;margin:8px 0 28px;color:var(--ink3)}
+.seg2{position:sticky;top:12px;z-index:2;display:flex;flex-wrap:wrap;gap:2px;width:max-content;max-width:100%;padding:3px;border-radius:11px;background:var(--raised);box-shadow:var(--sh-pop)}
+.seg2 button{height:28px;padding:0 12px;border-radius:var(--r2);color:var(--ink3);font-weight:500}
+.seg2 button:hover{color:var(--ink)}
+.seg2 button[aria-pressed=true]{background:var(--sel);color:var(--ink)}
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:48px 40px;margin:36px 0 56px}
+.card h2{margin:18px 0 4px;font-size:17px;font-weight:600}
+.card p{margin:0 0 16px;color:var(--ink3);text-wrap:pretty;max-width:46ch}
+.stage{display:grid;place-items:center;padding:36px 0;border-radius:20px;background:var(--pane);box-shadow:var(--sh-pane)}
+.stage svg{display:block;width:min(200px,60%);height:auto}
+.under{display:flex;align-items:center;gap:20px;flex-wrap:wrap}
+.bar{display:flex;align-items:center;gap:12px;height:28px;padding:0 12px;border-radius:var(--r2);font-weight:500}
+.bar.l{background:#e9ebef;color:#17191d}.bar.d{background:#26282e;color:#f2f3f5}
+svg .ey{transition:transform .18s var(--out)}
+.no{display:flex;flex-wrap:wrap;gap:28px;padding-top:28px;border-top:1px solid var(--hair)}
+.no figure{display:flex;align-items:center;gap:14px;margin:0;max-width:300px;color:var(--ink3)}
+.no b{display:block;font-weight:500;color:var(--ink)}
+@media (max-width:760px){.cards{grid-template-columns:minmax(0,1fr)}.pg{padding:28px 16px 64px}}
+@media (prefers-reduced-motion:reduce){svg .ey{transition:none}}
+</style>
+</head>
+<body>
+<div class="pg">
+  <header><h1>Helix creature</h1><button type="button" class="ib" id="th" aria-label="Switch appearance"><i data-i="contrast"></i></button></header>
+  <p class="lead">The eyes of today’s cloud, on a body made of two strands. The body never changes. The eyes say what Helix is doing. On Sprout they still read in the menu bar.</p>
+  <div class="seg2" id="states" role="group" aria-label="State"></div>
+  <div class="cards" id="cards"></div>
+  <div class="no" id="no"></div>
+</div>
+<script src="kit.js"></script>
+<script>
+const $ = s => document.querySelector(s); HX.hydrate();
+let n = 0;
+const MINT = '#4fe0bf', WHITE = '#f4f5f7', TILE = '#1c1e23';
+function weave(segs, w, g) {
+  return segs.map(([d, c, over]) => { const id = 'k' + ++n; return `<mask id="${id}" maskUnits="userSpaceOnUse" x="-8" y="-8" width="80" height="80"><path fill="#fff" d="M-8-8h80v80h-80z"/>${over ? `<path d="${over}" stroke="#000" stroke-width="${w + 2 * g}" stroke-linecap="butt"/>` : ''}</mask><g mask="url(#${id})"><path d="${d}" stroke="${c}" stroke-width="${w}"/></g>`; }).join('');
+}
+// eyes: one pair of shapes per state
+function eyes(st, c, { x = 32, y, gap, w, h }) {
+  const l = x - gap / 2, r = x + gap / 2, sw = Math.max(2.6, w * .62);
+  const pill = (cx, cy, hh = h) => `<rect x="${cx - w / 2}" y="${cy - hh / 2}" width="${w}" height="${hh}" rx="${w / 2}" fill="${c}"/>`;
+  const line = d => `<path d="${d}" stroke="${c}" stroke-width="${sw}" stroke-linejoin="round"/>`, k = w * .62;
+  const s = {
+    ready: () => pill(l, y) + pill(r, y),
+    work: () => pill(l + gap * .16, y + h * .1, h * .8) + pill(r + gap * .16, y + h * .1, h * .8),
+    wait: () => pill(l, y + h * .22, h * .56) + pill(r, y + h * .22, h * .56),
+    ask: () => pill(l, y - h * .1, h * 1.2) + pill(r, y + h * .08, h * .72),
+    done: () => [l, r].map(e => line(`M${e - k} ${y + h * .16}Q${e} ${y - h * .34} ${e + k} ${y + h * .16}`)).join(''),
+    fail: () => line(`M${l - k} ${y + h * .16}L${l + k} ${y - h * .16}`) + line(`M${r + k} ${y + h * .16}L${r - k} ${y - h * .16}`),
+    sleep: () => [l, r].map(e => line(`M${e - k} ${y + h * .1}Q${e} ${y + h * .42} ${e + k} ${y + h * .1}`)).join('')
+  };
+  return `<g class="ey">${s[st]()}</g>`;
+}
+// a = front strand, b = back strand, bg = the ground seen through the eyes
+const BODY = {
+  h: { name: 'H, awake', text: 'The H mark itself: the stems are ears and legs, the bar is a scarf. Take the eyes out and it is the logo again, so one drawing covers both.',
+    draw: (st, a, b, bg, s) => weave([['M50 11V37M14 53V34', b, 'M14 26C14 41 50 30 50 45']], s ? 10 : 9.5, s ? 3.4 : 2.6) + `<path d="M14 11V26C14 41 50 30 50 45V53" stroke="${a}" stroke-width="${s ? 10 : 9.5}"/>` + eyes(st, b, s ? { y: 17.5, gap: 12.5, w: 6.4, h: 12 } : { y: 18.5, gap: 12, w: 5.4, h: 10.5 }) },
+  scarf: { name: 'Scarf', text: 'The same H with the body filled in. One strand wraps it and becomes a leg. More of a character than the open H, but the scarf gets thin at 18 px.',
+    draw: (st, a, b, bg, s) => { const f = 'M14.5 39C16 48 49.5 39 49.5 49V54', w = s ? 8 : 9; return weave([['M14.5 10V54M49.5 10V44', b, f]], 10, s ? 2.6 : 1.8) + (() => { const id = 'k' + ++n; return `<mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><path fill="#fff" d="M0 0h64v64H0z"/><path d="${f}" stroke="#000" stroke-width="${w + (s ? 6 : 4.6)}"/><path fill="#000" d="M0 47h64v17H0z"/></mask><g mask="url(#${id})"><path d="M9.5 18Q14 15 19 15H45Q50 15 54.5 18V48H9.5Z" fill="${b}"/></g>`; })() + `<path d="${f}" stroke="${a}" stroke-width="${w}"/>` + eyes(st, bg, s ? { y: 26, gap: 17, w: 6.6, h: 11.5 } : { y: 26.5, gap: 17, w: 6, h: 11.5 }); } },
+  sprout: { name: 'Sprout', text: 'Closest to today’s cloud: a soft white body. Two strands cross once on top and turn into antennae. The clearest of the four at 18 px.',
+    draw: (st, a, b, bg, s) => weave([['M44 7C44 14 33 14 30 22', b, 'M20 7C20 14 31 14 34 22']], s ? 7.5 : 6.5, s ? 2.6 : 2) + `<path d="M20 7C20 14 31 14 34 22" stroke="${a}" stroke-width="${s ? 7.5 : 6.5}"/><path d="M32 21C49 21 58 27 58 39C58 52 49 57 32 57C15 57 6 52 6 39C6 27 15 21 32 21Z" fill="${b}"/>` + eyes(st, bg, { y: 39, gap: 17, w: s ? 7 : 6, h: s ? 13 : 12 }) },
+  twist: { name: 'Twist', text: 'The first creature, opened up. The strands cross once overhead and hang down as arms. The most helix of the four and the weakest when small.',
+    draw: (st, a, b, bg, s) => { const w = s ? 8.5 : 8, g = s ? 2.8 : 2.2; return weave([['M43 9C43 18 10 15 10 33C10 49 23 46 23 55', b, 'M21 9C21 18 54 15 54 33']], w, g) + `<path d="M21 9C21 18 54 15 54 33C54 49 41 46 41 55" stroke="${a}" stroke-width="${w}"/>` + eyes(st, b, { y: 34, gap: 13, w: s ? 6.4 : 5.6, h: s ? 12 : 11 }); } }
+};
+const svg = (id, st, px, o = {}) => {
+  const { a = MINT, b = WHITE, bg = TILE, tile = true, small = false } = o, art = BODY[id].draw(st, a, b, bg, small);
+  return `<svg width="${px}" height="${px}" viewBox="0 0 64 64" fill="none" stroke-linecap="round" aria-hidden="true">${tile ? `<rect width="64" height="64" rx="14.4" fill="${bg}"/><rect x=".5" y=".5" width="63" height="63" rx="13.9" stroke="#fff" stroke-opacity=".09"/><g transform="translate(9 9) scale(.72)">${art}</g>` : art}</svg>`;
+};
+const ST = { ready: 'Ready', work: 'Working', wait: 'Waiting', ask: 'Needs an answer', done: 'Done', fail: 'Failed', sleep: 'Mac asleep' };
+let cur = 'ready';
+$('#states').innerHTML = Object.entries(ST).map(([k, v]) => `<button type="button" data-s="${k}">${v}</button>`).join('');
+$('#cards').innerHTML = Object.entries(BODY).map(([k, v]) => `<article class="card" data-b="${k}"><div class="stage"></div><h2>${v.name}</h2><p>${v.text}</p><div class="under"></div></article>`).join('');
+function paint() {
+  document.querySelectorAll('#states button').forEach(b => b.setAttribute('aria-pressed', b.dataset.s === cur));
+  document.querySelectorAll('.card').forEach(c => {
+    const id = c.dataset.b, bar = (cls, ink, bg) => `<div class="bar ${cls}">${svg(id, cur, 18, { a: ink, b: ink, bg, tile: false, small: true })}<span class="num">01:17</span></div>`;
+    c.querySelector('.stage').innerHTML = svg(id, cur, 200);
+    c.querySelector('.under').innerHTML = svg(id, cur, 56) + svg(id, cur, 32, { small: true }) + bar('l', '#17191d', '#e9ebef') + bar('d', '#f2f3f5', '#26282e');
+  });
+}
+$('#states').onclick = e => { const b = e.target.closest('button'); if (b) { cur = b.dataset.s; paint(); } };
+paint();
+// open eyes follow the pointer on the large drawings
+addEventListener('pointermove', e => { if (!['ready', 'ask'].includes(cur) || HX.reduce) return; document.querySelectorAll('.stage svg').forEach(s => { const r = s.getBoundingClientRect(), dx = e.clientX - r.x - r.width / 2, dy = e.clientY - r.y - r.height / 2, d = Math.hypot(dx, dy) || 1, k = Math.min(1, d / 260); s.querySelector('.ey').style.transform = `translate(${(dx / d * 2.4 * k).toFixed(2)}px,${(dy / d * 1.4 * k).toFixed(2)}px)`; }); });
+
+// dropped: the closest thing to the cloud, and why not
+function wreath(k, R, A, w, g) {
+  const pt = (t, s) => { const r = R + s * A * Math.sin(k * t); return (32 + r * Math.sin(t)).toFixed(2) + ' ' + (32 - r * Math.cos(t)).toFixed(2); }, un = [], ov = [];
+  const seg = (i, s) => { let d = ''; for (let j = 0; j <= 16; j++) d += (j ? 'L' : 'M') + pt((i - .5 + j / 16) * Math.PI / k, s); return d; };
+  for (let i = 0; i < 2 * k; i++) { const x = [seg(i, 1), MINT], y = [seg(i, -1), WHITE], [o, u] = i % 2 ? [x, y] : [y, x]; ov.push(o); un.push([...u, o[0]]); }
+  return weave([...un, ...ov], w, g);
+}
+$('#no').innerHTML = `<figure><svg width="64" height="64" viewBox="0 0 64 64" fill="none" stroke-linecap="round" aria-hidden="true"><rect width="64" height="64" rx="14.4" fill="${TILE}"/><g transform="translate(9 9) scale(.72)">${wreath(3, 20.5, 5.2, 5.6, 1.8)}${eyes('ready', WHITE, { y: 32, gap: 10, w: 4.6, h: 9 })}</g></svg><figcaption><b>Dropped: wreath</b>Keeps the outline of the cloud, but reads as the OpenAI logo.</figcaption></figure>`;
+const r = document.documentElement, qs = new URLSearchParams(location.search); try { const t = qs.get('theme') || localStorage.getItem('hx-theme'); if (t) r.dataset.theme = t; } catch {}
+$('#th').onclick = () => { const d = (r.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')) === 'dark'; r.dataset.theme = d ? 'light' : 'dark'; try { localStorage.setItem('hx-theme', r.dataset.theme); } catch {} };
+</script>
+</body>
+</html>
