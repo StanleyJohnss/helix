@@ -681,3 +681,55 @@ async fn fetch_checks_sources_and_ignores_project_cargo_config() -> Result<()> {
     assert!(refused.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn a_failed_patch_shows_the_current_lines_and_changes_nothing() -> Result<()> {
+    let f = Fixture::new()?;
+    let file = f.root.join("list.txt");
+    let original = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
+    fs::write(&file, original)?;
+    let patch = |hunks: &str| json!({"op":"patch","patch":format!("--- a/list.txt\n+++ b/list.txt\n{hunks}")});
+    let first = "@@ -1 +1 @@\n-one\n+ONE\n";
+    for (id, hunks, expected) in [
+        (
+            "shifted",
+            format!("{first}@@ -5 +5 @@\n-six\n+SIX\n"),
+            vec![
+                "Hunk 2",
+                "line 5",
+                "\"six\\n\"",
+                "5: five",
+                "6: six",
+                "Read this part",
+            ],
+        ),
+        (
+            "beyond",
+            "@@ -40 +40 @@\n-six\n+SIX\n".into(),
+            vec!["Hunk 1", "8 lines"],
+        ),
+        (
+            "malformed",
+            "@@ nonsense @@\n-six\n+SIX\n".into(),
+            vec!["Invalid unified diff"],
+        ),
+    ] {
+        let result = f.call(id, patch(&hunks)).await?;
+        assert_eq!(result["ok"], false, "{result}");
+        let text = result["preview"].as_str().unwrap();
+        for part in expected {
+            assert!(text.contains(part), "{part} missing from {text}");
+        }
+        assert!(text.len() < 4096);
+        assert_eq!(fs::read_to_string(&file)?, original);
+    }
+    let fixed = f
+        .call("fixed", patch(&format!("{first}@@ -6 +6 @@\n-six\n+SIX\n")))
+        .await?;
+    assert_eq!(fixed["ok"], true, "{fixed}");
+    assert_eq!(
+        fs::read_to_string(&file)?,
+        original.replace("one", "ONE").replace("six", "SIX")
+    );
+    Ok(())
+}

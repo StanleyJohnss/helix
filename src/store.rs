@@ -113,6 +113,13 @@ fn recover(tx: &Connection, root: &Path) -> Result<Vec<PathBuf>> {
         UPDATE effects SET status='unknown' WHERE status='executing';
         UPDATE calls SET status='unknown',result=json_object('operation_id',id,'error','Outcome unknown after interruption. Inspect the saved result before continuing. Do not repeat the operation.') WHERE status='executing';",
     )?;
+    for turn in rows(
+        tx,
+        "SELECT DISTINCT json_quote(turn) FROM calls WHERE status='unknown' AND turn IN (SELECT id FROM turns)",
+        [],
+    )? {
+        skip_remaining(tx, s(&turn))?;
+    }
     for row in rows(
         tx,
         "SELECT json_array(run,id) FROM effects WHERE status='unknown'",
@@ -197,6 +204,18 @@ fn recover(tx: &Connection, root: &Path) -> Result<Vec<PathBuf>> {
         [],
     )?;
     Ok(archived)
+}
+
+/// Calls after an interrupted one were planned for its normal result. Return
+/// the whole batch to the model instead of running them.
+pub fn skip_remaining(db: &Connection, turn: &str) -> Result<()> {
+    db.execute(
+        "UPDATE calls SET status='skipped',result=json_object('operation_id',id,'error',
+            'Not run. A service restart interrupted an earlier call in this batch. Check its outcome before deciding whether to run this one.')
+         WHERE turn=? AND status='pending'",
+        [turn],
+    )?;
+    Ok(())
 }
 
 pub fn rows(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> {
@@ -420,6 +439,7 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
     if changed == 0 {
         return Ok(());
     }
+    refund(db, run)?;
     // A failed owner is already terminal when cancel_tree visits its descendants.
     // Close its jobs and mark unresolved effects in the same transaction.
     if matches!(state, "failed" | "cancelled") {
@@ -460,6 +480,31 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
         let result = json!({"child":run,"status":state,"error":error,"summary":summary.map(|t|clip(&t,8192))});
         event(db, &parent, "job", "Agent finished", result.clone())?;
         notify(db, &parent, &format!("child:{run}"), "child", &result)?;
+    }
+    Ok(())
+}
+
+/// Return an agent's unused requests to its parent. The caller has just made
+/// the agent terminal, which happens once. Its own budget shrinks by the same
+/// amount, so the tree's total never changes. A request that was interrupted
+/// or failed counts as used.
+fn refund(db: &Connection, run: &str) -> Result<()> {
+    let spare: i64 = db.query_row(
+        "SELECT budget-max(turns,(SELECT count(*) FROM requests WHERE run=runs.id AND kind='model'))
+         FROM runs WHERE id=?",
+        [run],
+        |row| row.get(0),
+    )?;
+    if spare > 0
+        && db.execute(
+            "UPDATE runs SET budget=budget+?1 WHERE id=(SELECT parent FROM runs WHERE id=?2)",
+            params![spare, run],
+        )? == 1
+    {
+        db.execute(
+            "UPDATE runs SET budget=budget-? WHERE id=?",
+            params![spare, run],
+        )?;
     }
     Ok(())
 }

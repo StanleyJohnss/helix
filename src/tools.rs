@@ -34,17 +34,20 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool(
             "jobs",
-            "List owned work, send stdin or a signal. {job?:ID,stdin?,eof?,signal?:INT|TERM|KILL}.",
+            "List the status of owned work. {job:ID} returns that job's full result. Send input or a signal with {job:ID,stdin?,eof?,signal?:INT|TERM|KILL}.",
         ),
     ];
-    list.extend([
-        tool("agent", "Delegate parallel work to the same model in the same working directory, with the same tools. {task,files?:[path],budget?:integer}. Coordinate edits to shared files."),
-        tool("workspace", &format!("{} {{op:bash|code|patch|image|wait_file|fetch,command?,tool?:cargo,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}}. In code scripts, use bash(command), patch(diff), tool(name,args) for Helix tools, and print(value) or return. For downloads and long jobs use background:true, then wait for job:ID.", if r.protected {
+    // Agents cannot start other agents.
+    if r.parent.is_none() {
+        list.push(tool("agent", "Delegate parallel work to the same model in the same working directory, with the same tools. {task,files?:[path],budget?:integer}. Coordinate edits to shared files."));
+    }
+    list.push(
+        tool("workspace", &format!("{} {{op:bash|code|patch|image|wait_file|fetch,command?,tool?:cargo,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}}. In code scripts, use bash(command), patch(diff), tool(name,args) for Helix tools, and print(value) or return. A patch is a unified diff that edits one existing UTF-8 file, with --- a/path, +++ b/path and @@ headers. Line numbers and context must match the current file exactly. Create, rename or delete files with bash. For downloads and long jobs use background:true, then wait for job:ID.", if r.protected {
             "Run commands in a sandbox: the project folder, a private HOME and TMPDIR, no network and no access to the owner's other files. fetch needs the owner's approval and returns a job to wait for."
         } else {
             "Run commands with the owner's normal environment, files and network."
         })),
-    ]);
+    );
     // Protected mode keeps tools that reach the web, mail, other apps or future
     // runs out of the request until permissions exist for them.
     if r.protected {
@@ -176,7 +179,8 @@ pub async fn execute(
                 help
             }
             "jobs" => json!({
-                "list":"Pass {} to see recent jobs, their status and results, subagents, open questions and this task's remaining budget.",
+                "list":"Pass {} to see recent jobs with their status, source IDs and a short failure summary, plus subagents, open questions and this task's remaining budget.",
+                "result":"Pass {job:ID} for one job's full result. Read its complete output with memory read and the source_id.",
                 "input":"Send {job,stdin} to an interactive job. Include a newline when needed. Use {job,eof:true} to close stdin.",
                 "signal":"Use {job,signal} with INT, TERM or KILL to interrupt or stop one of your running jobs.",
                 "wait":"Pass {for:'job:ID'} or {for:'child:ID'} to wait for completion without polling."
@@ -212,7 +216,7 @@ pub async fn execute(
             "screen" => serde_json::from_str(include_str!("../macos/Browser/help.json"))?,
             "extensions" => helix_extensions::help(),
             "agent" => {
-                json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results.","results":"Use wait with child:ID. Commands and changes affect the same project immediately."})
+                json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","results":"Use wait with child:ID. Commands and changes affect the same project immediately."})
             }
             _ => json!(definitions(r)),
         }),
@@ -248,12 +252,26 @@ pub async fn execute(
         }),
         "wait" => app.transaction(|db| waits::register(db, r, &a)),
         "jobs" => {
-            if let Some(job) = a["job"].as_str() {
+            let job = a["job"].as_str();
+            let control = !a["signal"].is_null() || a["eof"] == true || !s(&a["stdin"]).is_empty();
+            if let Some(job) = job.filter(|_| control) {
                 return control_job(app, &r.id, job, &a).await;
             }
             let db = app.db.lock();
+            if let Some(job) = job {
+                return Ok(
+                    json!({"jobs":[one(&db,"SELECT json_object('id',id,'status',status,'result',json(result)) FROM jobs WHERE run=? AND id=?",[r.id.as_str(),job])?]}),
+                );
+            }
+            // Other calls of this turn may have changed the budget.
+            let r = Run::get(&db, &r.id)?;
+            let jobs = rows(
+                &db,
+                "SELECT json_object('id',id,'status',status,'result',json(result)) FROM jobs WHERE run=? ORDER BY rowid DESC LIMIT 30",
+                [&r.id],
+            )?;
             Ok(json!({
-                "jobs":rows(&db,"SELECT json_object('id',id,'status',status,'result',json(result)) FROM jobs WHERE run=? ORDER BY rowid DESC LIMIT 30",[&r.id])?,
+                "jobs":jobs.iter().map(job_summary).collect::<Vec<_>>(),
                 "agents":rows(&db,"SELECT json_object('id',id,'status',status,'turns',turns,'budget',budget) FROM runs WHERE parent=?",[&r.id])?,
                 "open_questions":rows(&db,"SELECT json_quote(id) FROM questions WHERE run=? AND status='open'",[&r.id])?,
                 "turns_left":r.budget-r.turns,"deadline":r.deadline,"now":now()
@@ -314,6 +332,30 @@ pub async fn execute(
     }
 }
 
+/// Enough to decide what to do next. The full result was already delivered
+/// once and stays available by job ID.
+fn job_summary(job: &Value) -> Value {
+    const FAILURE: usize = 300;
+    let result = &job["result"];
+    let mut summary = json!({"id":job["id"],"status":job["status"]});
+    for key in ["exit_code", "stop_reason", "source_id"] {
+        if !result[key].is_null() {
+            summary[key] = result[key].clone();
+        }
+    }
+    if matches!(s(&job["status"]), "failed" | "interrupted") {
+        let failure =
+            if let Some(error) = result["error"].as_str().or(result["diagnostics"].as_str()) {
+                clip(error, FAILURE)
+            } else {
+                let output = s(&result["preview"]).trim_end();
+                output[output.ceil_char_boundary(output.len().saturating_sub(FAILURE))..].to_owned()
+            };
+        summary["failure"] = json!(failure);
+    }
+    summary
+}
+
 fn spawn_child(
     app: &App,
     parent: &Run,
@@ -328,19 +370,14 @@ fn spawn_child(
         parent.parent.is_none(),
         "Subagents cannot start other agents"
     );
-    // The lead keeps at least one request to read its children's results.
-    let remaining = parent.budget - parent.turns - 1;
-    ensure!(
-        remaining > 0,
-        "No request budget left to share with an agent"
-    );
-    let budget = match args.get("budget").filter(|v| !v.is_null()) {
-        Some(value) => value
-            .as_i64()
-            .filter(|n| *n > 0)
-            .context("Use a positive budget")?
-            .min(remaining),
-        None => (remaining / 2).max(1),
+    let requested = match args.get("budget").filter(|v| !v.is_null()) {
+        Some(value) => Some(
+            value
+                .as_i64()
+                .filter(|n| *n > 0)
+                .context("Use a positive budget")?,
+        ),
+        None => None,
     };
     let files = args["files"]
         .as_array()
@@ -348,6 +385,15 @@ fn spawn_child(
         .unwrap_or_default();
     let result = app.transaction(|db| {
         parent.check(db)?;
+        // Earlier calls of this turn may have reserved or returned requests.
+        let current = Run::get(db, &parent.id)?;
+        // The lead keeps at least one request to read its children's results.
+        let remaining = current.budget - current.turns - 1;
+        ensure!(
+            remaining > 0,
+            "No request budget left to share with an agent"
+        );
+        let budget = requested.map_or((remaining / 2).max(1), |n| n.min(remaining));
         // Reserve the child's share so the lead and all children together
         // never exceed the lead's original budget.
         let reserved = db.execute(

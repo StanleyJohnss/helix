@@ -144,7 +144,109 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
     Ok(())
 }
 
+/// Consecutive turns that made the same calls and got the same results. Kept
+/// in memory only: a wait, a pause or a restart starts over.
+#[derive(Default)]
+struct Repeats {
+    last: String,
+    count: u32,
+    noted: bool,
+}
+
+enum Repeated {
+    No,
+    Note,
+    Stop,
+}
+
+impl Repeats {
+    fn observe(&mut self, calls: &[Value], polling: bool) -> Repeated {
+        let key = digest(json!(calls).to_string());
+        if key != self.last {
+            *self = Self {
+                last: key,
+                ..Self::default()
+            };
+        }
+        self.count += 1;
+        // Checking work that is still running, or a slow command that waits
+        // for something, may legitimately repeat for longer.
+        let (note, stop) = if polling { (10, 60) } else { (3, 8) };
+        if !self.noted {
+            self.noted = self.count >= note;
+            if self.noted {
+                return Repeated::Note;
+            }
+        } else if self.count >= stop {
+            return Repeated::Stop;
+        }
+        Repeated::No
+    }
+}
+
+/// One call and its outcome, without fields that differ on every attempt.
+fn observation(name: &Value, args: &Value, result: &Value) -> Value {
+    let mut args: Value = serde_json::from_str(s(args)).unwrap_or_else(|_| args.clone());
+    if let Some(fields) = args.as_object_mut() {
+        fields.remove("status");
+    }
+    let mut result = result.clone();
+    if let Some(fields) = result.as_object_mut() {
+        for key in [
+            "operation_id",
+            "source_id",
+            "duration_ms",
+            "now",
+            "turns_left",
+        ] {
+            fields.remove(key);
+        }
+    }
+    json!([name, args, result])
+}
+
+/// Text outside commentary or a refusal ends a task. A message without an
+/// explicit phase counts as an answer.
+fn answered(output: &[Value]) -> bool {
+    output
+        .iter()
+        .filter(|item| item["type"] == "message")
+        .any(|item| {
+            item["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|part| {
+                    part["type"] == "refusal"
+                        || item["phase"] != "commentary" && !s(&part["text"]).trim().is_empty()
+                })
+        })
+}
+
+/// Ask for a missing final answer once per task revision. Returns false when
+/// it was already requested or no further request is possible.
+fn request_answer(db: &Connection, r: &Run, root: &Path) -> Result<bool> {
+    let key = format!("no-answer:{}", r.revision);
+    if r.turns >= r.budget
+        || r.deadline.is_some_and(|t| t <= now())
+        || find(
+            db,
+            "SELECT id FROM memory_blocks WHERE run=? AND event_key=?",
+            params![r.id, key],
+        )?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    r.history(db, root).signal(&key, &json!({
+        "event":"missing_answer",
+        "note":"The last response ended without a final answer or a tool call. Continue if work remains. Otherwise give the final answer now."
+    }))?;
+    Ok(true)
+}
+
 async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
+    let mut repeats = Repeats::default();
     loop {
         if cancel.is_cancelled() {
             return Ok(());
@@ -166,7 +268,7 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
         }
         let turn = find(&app.db.lock(), "SELECT id FROM turns WHERE run=?", [id])?;
         if let Some(turn) = turn {
-            if !execute_turn(app, &r, &turn, cancel).await? {
+            if !execute_turn(app, &r, &turn, &mut repeats, cancel).await? {
                 return Ok(());
             }
             continue;
@@ -215,7 +317,14 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
 
 // A complete output + all its results is the smallest replayable unit of model history.
 // The intent is durable before a tool starts. An uncertain operation is never replayed.
-async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken) -> Result<bool> {
+async fn execute_turn(
+    app: &App,
+    r: &Run,
+    turn: &str,
+    repeats: &mut Repeats,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let started = std::time::Instant::now();
     let calls = rows(
         &app.db.lock(),
         "SELECT json_array(id,name,args,revision) FROM calls WHERE turn=? AND status='pending' ORDER BY rowid",
@@ -272,6 +381,10 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
                 "UPDATE calls SET status=?,result=? WHERE id=?",
                 params![status, data.to_string(), id],
             )?;
+            // The service stopped this call. The rest may depend on it.
+            if app.shutdown.is_cancelled() {
+                skip_remaining(db, turn)?;
+            }
             let elapsed = (chrono::Utc::now().timestamp_millis() - now_ms).max(0);
             tool_finished(
                 db,
@@ -292,9 +405,11 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
         let output = one(db, "SELECT output FROM turns WHERE id=?", [turn])?;
         let mut results = vec![];
         let mut wait_note = None;
-        for row in rows(db, "SELECT json_array(call_id,json(result),name) FROM calls WHERE turn=? ORDER BY rowid", [turn])? {
+        let mut observed = vec![];
+        for row in rows(db, "SELECT json_array(call_id,json(result),name,args) FROM calls WHERE turn=? ORDER BY rowid", [turn])? {
             let result = &row[1];
             ensure!(!result.is_null(), "Missing tool result");
+            observed.push(observation(&row[2], &row[3], result));
             if matches!(s(&row[2]), "wait" | "workspace") && result["waiting_for"].is_string() {
                 wait_note = result["wait_note"].as_str().map(str::to_owned);
             }
@@ -308,24 +423,76 @@ async fn execute_turn(app: &App, r: &Run, turn: &str, cancel: &CancellationToken
             };
             results.push(json!({"type":"function_call_output","call_id":row[0],"output":output}));
         }
-        r.history(db, &app.root).exchange(turn, output.as_array().context("Invalid output")?, &results)?;
+        let output = output.as_array().context("Invalid output")?;
+        r.history(db, &app.root).exchange(turn, output, &results)?;
         db.execute("DELETE FROM turns WHERE id=?", [turn])?;
         // The versioned archive now owns the payload. Keep only call identity and outcome.
         db.execute("UPDATE calls SET result=NULL,args='{}' WHERE turn=?", [turn])?;
         let waiting = find(db, "SELECT wait_for FROM runs WHERE id=? AND wait_for IS NOT NULL", [&r.id])?.is_some();
-        if !waiting && !results.is_empty() {
+        if pending(db, &r.id)? {
+            // New input can change what the same call means.
+            *repeats = Repeats::default();
             return Ok(true);
         }
-        if pending(db, &r.id)? {
-            return Ok(true);
+        if !waiting && !results.is_empty() {
+            let polling = started.elapsed() >= Duration::from_secs(5)
+                || waits::outstanding(db, r, "job")?
+                || waits::outstanding(db, r, "child")?;
+            return match repeats.observe(&observed, polling) {
+                Repeated::No => Ok(true),
+                Repeated::Note => {
+                    r.history(db, &app.root).signal(&format!("repeated:{turn}"), &json!({
+                        "event":"repeated_calls", "count":repeats.count,
+                        "note":"The last turns made the same calls and got the same results. Try a different approach. Use wait for running work. If something blocks the task, tell the user what it is."
+                    }))?;
+                    Ok(true)
+                }
+                Repeated::Stop => {
+                    stop_repeating(db, r, &app.root, turn, &observed[0], repeats.count)?;
+                    Ok(false)
+                }
+            };
         }
         if waiting || waits::outstanding(db, r, "any")? {
             waits::enter(db, &r.id, wait_note.as_deref())?;
+        } else if !answered(output) && request_answer(db, r, &app.root)? {
+            return Ok(true);
         } else {
             finish(db, &r.id, "completed", None)?;
         }
         Ok(false)
     })
+}
+
+/// Pause a task that keeps repeating itself, so the owner can decide. An agent
+/// fails instead: its lead gets the reason and can reassign the work.
+fn stop_repeating(
+    db: &Connection,
+    r: &Run,
+    root: &Path,
+    turn: &str,
+    call: &Value,
+    count: u32,
+) -> Result<()> {
+    let step = tools::title(s(&call[0]), &call[1]);
+    if r.parent.is_some() {
+        let reason = format!("Stopped: \"{step}\" gave the same result {count} times in a row.");
+        return finish(db, &r.id, "failed", Some(&reason));
+    }
+    r.history(db, root).signal(&format!("repeated:{turn}"), &json!({
+        "event":"paused_for_repetition", "count":count,
+        "note":"Helix paused the task because the same calls kept giving the same results. The owner has resumed it. Do not repeat them. Try a different approach or explain what blocks the task."
+    }))?;
+    commands::pause_tree(db, &r.id)?;
+    event(
+        db,
+        &r.id,
+        "error",
+        &format!(
+            "Paused: \"{step}\" gave the same result {count} times in a row. Resume to let Helix try another approach, or stop the task."
+        ),
+        json!({}),
+    )
 }
 
 // Model calls and Code Mode callbacks share the same timeline records.
@@ -451,6 +618,36 @@ fn activity(tool: &str, args: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unbroken_series_of_identical_turns_counts_as_repetition() {
+        let call = |id: usize, preview: &str| {
+            let args = json!(
+                json!({"op":"bash","command":"make","status":format!("Try {id}")}).to_string()
+            );
+            let result = json!({"ok":false,"preview":preview,"source_id":id,"operation_id":id});
+            [observation(&json!("workspace"), &args, &result)]
+        };
+        let mut repeats = Repeats::default();
+        let mut run = |preview: &dyn Fn(usize) -> String, polling: bool| {
+            repeats = Repeats::default();
+            let turns = (1..=60).map(|i| repeats.observe(&call(i, &preview(i)), polling));
+            let (mut note, mut stop) = (0, 0);
+            for (i, seen) in turns.enumerate() {
+                match seen {
+                    Repeated::Note if note == 0 => note = i + 1,
+                    Repeated::Stop if stop == 0 => stop = i + 1,
+                    _ => {}
+                }
+            }
+            (note, stop)
+        };
+        assert_eq!(run(&|_| "same".into(), false), (3, 8));
+        // Status checks of running work may repeat for longer.
+        assert_eq!(run(&|_| "same".into(), true), (10, 60));
+        // Another outcome or another step in between starts over.
+        assert_eq!(run(&|i| (i / 2).to_string(), false), (0, 0));
+    }
 
     #[tokio::test]
     async fn dispatch_never_runs_more_than_eight_tasks_at_once() -> Result<()> {

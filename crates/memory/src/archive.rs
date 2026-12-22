@@ -19,6 +19,8 @@ use super::{FAMILY_BLOCK, Memory};
 
 const PAGE: usize = 48;
 const EXCERPT_BYTES: u64 = 64 * 1024;
+const PREVIEW_HALF: u64 = 4096;
+const DIAGNOSTIC_BYTES: usize = 2048;
 
 #[derive(Debug)]
 struct Block {
@@ -579,6 +581,23 @@ impl PreparedFile {
         preview(self.slot.temp.reopen()?, self.size, self.binary)
     }
 
+    /// Bytes of text that the preview leaves out.
+    pub fn omitted(&self) -> u64 {
+        if self.binary {
+            return 0;
+        }
+        self.size.saturating_sub(2 * PREVIEW_HALF)
+    }
+
+    /// Numbered lines that look like errors from the part the preview omits.
+    pub fn diagnostics(&self) -> Result<Option<String>> {
+        if self.omitted() == 0 {
+            return Ok(None);
+        }
+        let text = diagnostics(self.slot.temp.reopen()?, self.size)?;
+        Ok((!text.is_empty()).then_some(text))
+    }
+
     pub fn finish(
         self,
         memory: &Memory<'_>,
@@ -817,6 +836,57 @@ impl Memory<'_> {
     }
 }
 
+fn diagnostics(file: File, size: u64) -> Result<String> {
+    const MARKERS: [&str; 8] = [
+        "error:",
+        "error[",
+        "error]",
+        " error",
+        "panicked",
+        "failed",
+        "fatal",
+        "traceback",
+    ];
+    let mut input = BufReader::new(file);
+    let (mut at, mut line, mut follow) = (0, 1u64, 0);
+    let mut bytes = Vec::new();
+    let mut found = String::new();
+    while at < size - PREVIEW_HALF && found.len() < DIAGNOSTIC_BYTES {
+        bytes.clear();
+        // Bound memory use for output without line breaks.
+        let count = (&mut input)
+            .take(EXCERPT_BYTES)
+            .read_until(b'\n', &mut bytes)?;
+        if count == 0 {
+            break;
+        }
+        at += count as u64;
+        if at > PREVIEW_HALF {
+            let text = String::from_utf8_lossy(&bytes);
+            let lower = text.to_ascii_lowercase();
+            let hit = if lower.starts_with("error") {
+                Some(0)
+            } else {
+                MARKERS.iter().filter_map(|m| lower.find(m)).min()
+            }
+            // Passing test summaries are not failures.
+            .filter(|_| !lower.contains(" 0 failed"));
+            if hit.is_some() {
+                // The next lines usually name the location.
+                follow = 3;
+            }
+            if follow > 0 {
+                follow -= 1;
+                let start = text.floor_char_boundary(hit.unwrap_or(0).saturating_sub(100));
+                let end = text.floor_char_boundary(start + 300);
+                found.push_str(&format!("{line}: {}\n", text[start..end].trim_end()));
+            }
+        }
+        line += u64::from(bytes.ends_with(b"\n"));
+    }
+    Ok(found)
+}
+
 fn preview(mut file: File, size: u64, binary: bool) -> Result<String> {
     if binary {
         return Ok(format!(
@@ -824,12 +894,12 @@ fn preview(mut file: File, size: u64, binary: bool) -> Result<String> {
         ));
     }
     let mut bytes = Vec::new();
-    if size > 8192 {
-        (&mut file).take(4096).read_to_end(&mut bytes)?;
+    if size > 2 * PREVIEW_HALF {
+        (&mut file).take(PREVIEW_HALF).read_to_end(&mut bytes)?;
         bytes.extend_from_slice(b"\n[... see archived output ...]\n");
-        file.seek(SeekFrom::End(-4096))?;
+        file.seek(SeekFrom::End(-(PREVIEW_HALF as i64)))?;
     }
-    file.take(8192).read_to_end(&mut bytes)?;
+    file.take(2 * PREVIEW_HALF).read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

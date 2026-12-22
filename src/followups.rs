@@ -251,7 +251,10 @@ mod tests {
             let delegated = Run::get(db, &child)?;
             assert_eq!(delegated.cwd, r.cwd);
             assert_eq!(delegated.gmail, r.gmail);
-            assert_eq!(tools::definitions(&delegated), tools::definitions(&r));
+            assert_eq!(
+                tools::definitions(&delegated),
+                crate::tests::agent_tools(&r)
+            );
             assert_eq!(list(db, Some(&r.thread))?.len(), 1);
             assert!(list(db, Some("elsewhere"))?.is_empty());
             Ok(())

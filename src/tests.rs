@@ -30,6 +30,13 @@ pub(super) async fn setup() -> Result<(tempfile::TempDir, App, Run)> {
     Ok((tmp, app, r))
 }
 
+/// An agent gets the lead's tools except delegation.
+pub(super) fn agent_tools(lead: &Run) -> Vec<Value> {
+    let mut list = tools::definitions(lead);
+    list.retain(|tool| tool["name"] != "agent");
+    list
+}
+
 #[tokio::test]
 async fn manual_compaction_revises_only_the_displayed_context_once() -> Result<()> {
     let (_tmp, app, run) = setup().await?;
@@ -345,7 +352,7 @@ async fn upgrade_resumes_retired_tool_prompts_without_answering_real_questions()
         assert_eq!(delegated.status, "waiting");
         assert_eq!(delegated.cwd, owner.cwd);
         assert_eq!(delegated.gmail, owner.gmail);
-        assert_eq!(tools::definitions(&delegated), tools::definitions(&owner));
+        assert_eq!(tools::definitions(&delegated), agent_tools(&owner));
         assert_eq!(
             find(&db, "SELECT status FROM questions WHERE id=?", [&obsolete])?.as_deref(),
             Some("obsolete")
@@ -1541,8 +1548,13 @@ async fn agent_tree_is_two_levels_deep_and_children_share_the_parent_budget() ->
         )?;
         Run::get(db, s(&half["child"]))
     })?;
+    assert!(
+        !tools::definitions(&child)
+            .iter()
+            .any(|t| t["name"] == "agent")
+    );
     let err = spawn(&child, json!({"task":"Nested."})).await.unwrap_err();
-    assert!(err.to_string().contains("cannot start other agents"));
+    assert!(err.to_string().contains("unavailable in this task"));
     // A parent with nothing left cannot delegate.
     app.db
         .lock()
@@ -2030,5 +2042,335 @@ async fn open_requests_end_with_the_task_an_expiry_or_an_upgrade() -> Result<()>
         "{result}"
     );
     assert!(decide(&app, &old, "once").await.is_err());
+    Ok(())
+}
+
+/// Let the fixture model play `script`, one array of items per turn, until the
+/// task stops.
+async fn play(script: Value) -> Result<(tempfile::TempDir, App, Run)> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let args = json!({"thread":uuid(),"text":format!("fixture:{script}")});
+    let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
+    let id = required(&started, "run")?;
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    let run = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let run = Run::get(&app.db.lock(), id)?;
+            if !matches!(run.status.as_str(), "ready" | "running" | "waiting") {
+                return Ok::<_, anyhow::Error>(run);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("The task did not stop")??;
+    dispatch.abort();
+    Ok((tmp, app, run))
+}
+
+fn history(app: &App, r: &Run) -> Result<String> {
+    let db = app.db.lock();
+    Ok(json!(r.context(&db, &app.root)?.input()?).to_string())
+}
+
+#[tokio::test]
+async fn a_missing_final_answer_gets_exactly_one_more_turn() -> Result<()> {
+    let note = json!({"type":"message","role":"assistant","phase":"commentary",
+        "content":[{"type":"output_text","text":"Looking into it.","annotations":[]}]});
+    let plain = json!({"type":"message","role":"assistant",
+        "content":[{"type":"output_text","text":"No phase.","annotations":[]}]});
+    let refusal = json!({"type":"message","role":"assistant","phase":"commentary",
+        "content":[{"type":"refusal","refusal":"I can't help with that."}]});
+    for (script, turns, asked) in [
+        (json!([[note], ["Done."]]), 2, true),
+        (json!([[note], [note], ["Too late."]]), 2, true),
+        (json!([[plain], ["Too late."]]), 1, false),
+        (json!([[refusal], ["Too late."]]), 1, false),
+    ] {
+        let (_tmp, app, run) = play(script.clone()).await?;
+        assert_eq!(
+            (run.status.as_str(), run.turns),
+            ("completed", turns),
+            "{script}"
+        );
+        assert_eq!(history(&app, &run)?.contains("missing_answer"), asked);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn job_status_is_short_and_one_full_result_stays_available() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.transaction(|db| {
+        for i in 0..30 {
+            let result = json!({"ok":false,"exit_code":2,"source_id":format!("source-{i}"),
+                "preview":format!("{}\nlast line {i}", "я".repeat(4000))});
+            db.execute(
+                "INSERT INTO jobs(id,run,revision,args,status,result,started) VALUES(?,?,1,'{}','failed',?,?)",
+                params![format!("job-{i}"), r.id, result.to_string(), now()],
+            )?;
+        }
+        Ok(())
+    })?;
+    let cancel = CancellationToken::new();
+    let list = tools::execute(&app, &r, &uuid(), "jobs", json!({}), &cancel).await?;
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 30);
+    assert!(
+        list.to_string().len() < 20_000,
+        "{}",
+        list.to_string().len()
+    );
+    assert_eq!(list["jobs"][0]["exit_code"], 2);
+    assert_eq!(list["jobs"][0]["source_id"], "source-29");
+    assert!(s(&list["jobs"][0]["failure"]).ends_with("last line 29"));
+    let full = tools::execute(&app, &r, &uuid(), "jobs", json!({"job":"job-3"}), &cancel).await?;
+    assert!(s(&full["jobs"][0]["result"]["preview"]).len() > 8000);
+    let mut other = r.clone();
+    other.id = app.transaction(|db| {
+        let thread = commands::new_thread(db, &r.project, "Other")?;
+        let run = commands::new_run(
+            &app,
+            db,
+            &json!({"thread":thread["id"],"text":"Work."}),
+            false,
+        )?;
+        db.execute(
+            "UPDATE runs SET status='running' WHERE id=?",
+            [s(&run["run"])],
+        )?;
+        Ok(s(&run["run"]).to_owned())
+    })?;
+    let foreign = tools::execute(
+        &app,
+        &other,
+        &uuid(),
+        "jobs",
+        json!({"job":"job-3"}),
+        &cancel,
+    )
+    .await;
+    assert!(foreign.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_ended_agent_returns_its_unused_requests_once() -> Result<()> {
+    let (tmp, app, lead) = setup().await?;
+    let cancel = CancellationToken::new();
+    app.db
+        .lock()
+        .execute("UPDATE runs SET budget=301 WHERE id=?", [&lead.id])?;
+    // Both calls come from one turn and see the same, older copy of the lead.
+    let lead = app.transaction(|db| Run::get(db, &lead.id))?;
+    let mut children = vec![];
+    for args in [
+        json!({"task":"Read.","budget":100}),
+        json!({"task":"Read."}),
+    ] {
+        let child = tools::execute(&app, &lead, &uuid(), "agent", args, &cancel).await?;
+        assert_eq!(child["budget"], 100);
+        children.push(s(&child["child"]).to_owned());
+    }
+    let budget = |app: &App, id: &str| Ok::<_, anyhow::Error>(Run::get(&app.db.lock(), id)?.budget);
+    assert_eq!(budget(&app, &lead.id)?, 101);
+    app.transaction(|db| {
+        db.execute("UPDATE runs SET turns=2 WHERE id=?", [&children[0]])?;
+        finish(db, &children[0], "completed", None)?;
+        finish(db, &children[0], "completed", None)?;
+        finish(db, &children[0], "cancelled", None)
+    })?;
+    assert_eq!(budget(&app, &lead.id)?, 199);
+    assert_eq!(budget(&app, &children[0])?, 2);
+    // A request that was sent but never became a turn is still spent.
+    app.transaction(|db| {
+        db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES('sent',?,1,'model',0,'pending')", [&children[1]])?;
+        Ok(())
+    })?;
+    commands::handle(&app, "cancel", &json!({"run":children[1]}), &uuid()).await?;
+    assert_eq!(budget(&app, &lead.id)?, 298);
+    drop(app);
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    assert_eq!(budget(&app, &lead.id)?, 298);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_command_shows_an_error_hidden_in_the_middle_of_its_output() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let cancel = CancellationToken::new();
+    let filler = "for i in $(seq 1 1000); do echo \"compiling unit $i of the project\"; done";
+    let run = |end: &str| {
+        let command = format!(
+            "{filler}; echo 'error[E0308]: mismatched types'; echo '  --> src/lib.rs:7'; {filler}; {end}"
+        );
+        let (app, r, cancel) = (app.clone(), r.clone(), cancel.clone());
+        async move {
+            let args = json!({"op":"bash","command":command});
+            tools::execute(&app, &r, &uuid(), "workspace", args, &cancel).await
+        }
+    };
+    let failed = run("exit 1").await?;
+    assert_eq!(failed["truncated"], false);
+    assert_eq!(failed["preview_truncated"], true);
+    assert_eq!(
+        failed["omitted_bytes"],
+        failed["bytes"].as_u64().unwrap() - 8192
+    );
+    assert!(!s(&failed["preview"]).contains("E0308"));
+    let lines = s(&failed["diagnostics"]);
+    assert!(
+        lines.starts_with("1001: error[E0308]") && lines.contains("src/lib.rs:7"),
+        "{lines}"
+    );
+    assert!(lines.len() < 2500);
+    let read = json!({"op":"read","id":failed["source_id"],"start":1001,"end":1001});
+    let line = tools::execute(&app, &r, &uuid(), "memory", read, &cancel).await?;
+    assert_eq!(line["text"], "error[E0308]: mismatched types\n");
+    let passed = run("true").await?;
+    assert_eq!(passed["preview_truncated"], true);
+    assert!(passed["diagnostics"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn calls_after_an_interrupted_one_return_to_the_model_after_a_restart() -> Result<()> {
+    let (tmp, app, r) = setup().await?;
+    let (turn, first) = (uuid(), uuid());
+    let marker = r.cwd.join("second");
+    let command =
+        json!({"op":"bash","command":format!("touch '{}'", marker.display())}).to_string();
+    let output = json!([
+        {"type":"function_call","namespace":"helix","name":"workspace","arguments":command,"call_id":"one"},
+        {"type":"function_call","namespace":"helix","name":"workspace","arguments":command,"call_id":"two"}
+    ]);
+    app.transaction(|db| {
+        db.execute("INSERT INTO turns VALUES(?,?,1,?)", params![turn, r.id, output.to_string()])?;
+        for (id, call, status) in [(first.clone(), "one", "executing"), (uuid(), "two", "pending")] {
+            db.execute("INSERT INTO calls(id,run,turn,call_id,name,args,revision,status) VALUES(?,?,?,?,'workspace',?,1,?)",
+                params![id, r.id, turn, call, command, status])?;
+        }
+        Ok(())
+    })?;
+    std::fs::create_dir_all(app.root.join("spool"))?;
+    std::fs::write(app.root.join("spool").join(&first), "partial output")?;
+    drop(app);
+
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while Run::get(&app.db.lock(), &r.id)?.status != "completed" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    dispatch.abort();
+    assert!(!marker.exists());
+    let source = find(
+        &app.db.lock(),
+        "SELECT id FROM memory_blocks WHERE event_key=?",
+        [&first],
+    )?
+    .context("Partial output was not saved")?;
+    let seen = history(&app, &r)?;
+    assert!(seen.contains("Interrupted by service restart") && seen.contains(&source));
+    assert!(seen.contains("Not run. A service restart"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_service_stop_during_a_call_skips_the_rest_of_its_batch() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let bash = |command: &str| json!({"name":"workspace","args":{"op":"bash","command":command}});
+    let script = json!([[bash("touch first; sleep 30"), bash("touch second")]]);
+    let args = json!({"thread":uuid(),"text":format!("fixture:{script}")});
+    let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
+    let r = Run::get(&app.db.lock(), required(&started, "run")?)?;
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !r.cwd.join("first").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        app.shutdown.cancel();
+        while !app.active.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    dispatch.await?;
+    let statuses = rows(
+        &app.db.lock(),
+        "SELECT json_quote(status) FROM calls ORDER BY rowid",
+        [],
+    )?;
+    assert_eq!(statuses.last(), Some(&json!("skipped")), "{statuses:?}");
+    assert!(!r.cwd.join("second").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_notes_follow_the_history_and_leave_instructions_unchanged() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let at = |turns: i64| {
+        app.transaction(|db| {
+            db.execute(
+                "UPDATE runs SET turns=?,budget=100 WHERE id=?",
+                params![turns, r.id],
+            )?;
+            inference::request(&Run::get(db, &r.id)?, db, &app)
+        })
+    };
+    let base = at(19)?;
+    let history = base["input"].as_array().unwrap();
+    for turns in [20, 21, 95, 96, 97, 98, 99] {
+        let body = at(turns)?;
+        assert_eq!(body["instructions"], base["instructions"]);
+        assert_eq!(body["tools"], base["tools"]);
+        let input = body["input"].as_array().unwrap();
+        assert!(input.starts_with(history));
+        if turns == 21 {
+            assert_eq!(input.len(), history.len());
+            continue;
+        }
+        assert_eq!(input.len(), history.len() + 1);
+        let note = input.last().unwrap();
+        assert_eq!(note["role"], "assistant");
+        let text = s(&note["content"]);
+        assert!(text.starts_with("[Helix Runtime]\n"));
+        assert!(
+            text.contains(&format!("request budget: {}.", 100 - turns)),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_identical_calls_get_a_note_and_then_pause_the_task() -> Result<()> {
+    let patch = json!({"name":"workspace","args":{"op":"patch",
+        "patch":"--- a/none.txt\n+++ b/none.txt\n@@ -1 +1 @@\n-a\n+b\n"}});
+    let (_tmp, app, run) = play(json!(vec![json!([patch]); 12])).await?;
+    assert_eq!((run.status.as_str(), run.turns), ("paused", 8));
+    assert_eq!(history(&app, &run)?.matches("repeated_calls").count(), 1);
+    let reason = one(
+        &app.db.lock(),
+        "SELECT json_quote(text) FROM events WHERE run=? AND kind='error'",
+        [&run.id],
+    )?;
+    assert!(s(&reason).contains("Applying a patch") && s(&reason).contains("8 times"));
+    commands::handle(&app, "resume", &json!({"run":run.id}), &uuid()).await?;
+    assert_eq!(Run::get(&app.db.lock(), &run.id)?.status, "ready");
+
+    // An agent has no owner to resume it. Its lead gets the reason instead.
+    let inner = json!(vec![json!([patch]); 12]);
+    let (_tmp, app, lead) = play(json!([
+        [{"name":"agent","args":{"task":format!("fixture:{inner}")}}, {"name":"wait","args":{"for":"child"}}],
+        ["Done."]
+    ]))
+    .await?;
+    assert_eq!(lead.status, "completed");
+    assert!(history(&app, &lead)?.contains("gave the same result 8 times"));
     Ok(())
 }

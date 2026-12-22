@@ -99,7 +99,14 @@ fn trim_job(id: &str, item: &Value) -> Result<Option<Value>> {
         .as_object_mut()
         .context("Invalid job observation.")?;
     let mut removed = Vec::new();
-    for key in ["preview", "output", "image_base64", "stdout", "stderr"] {
+    for key in [
+        "preview",
+        "output",
+        "image_base64",
+        "stdout",
+        "stderr",
+        "diagnostics",
+    ] {
         if data.get(key).is_some_and(Value::is_string) {
             data.remove(key);
             removed.push(key);

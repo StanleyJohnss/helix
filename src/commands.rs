@@ -704,6 +704,23 @@ pub fn cancel_tree(db: &Connection, run: &str, cancel: &mut Vec<String>) -> Resu
     Ok(())
 }
 
+pub fn pause_tree(db: &Connection, run: &str) -> Result<()> {
+    for child in rows(
+        db,
+        "SELECT json_quote(id) FROM runs WHERE (id=? OR root_run=?) AND status IN ('ready','running','waiting')",
+        params![run, run],
+    )? {
+        let id = s(&child);
+        db.execute(
+            "INSERT OR REPLACE INTO suspended SELECT id,status FROM runs WHERE id=?",
+            [id],
+        )?;
+        db.execute("UPDATE runs SET status='paused' WHERE id=?", [id])?;
+        event(db, id, "status", "Paused", json!({}))?;
+    }
+    Ok(())
+}
+
 fn control(
     app: &Service,
     db: &Connection,
@@ -720,21 +737,7 @@ fn control(
     );
     match cmd {
         "cancel" => cancel_tree(db, run, cancel)?,
-        "pause" => {
-            for child in rows(
-                db,
-                "SELECT json_quote(id) FROM runs WHERE (id=? OR root_run=?) AND status IN ('ready','running','waiting')",
-                params![run, run],
-            )? {
-                let id = s(&child);
-                db.execute(
-                    "INSERT OR REPLACE INTO suspended SELECT id,status FROM runs WHERE id=?",
-                    [id],
-                )?;
-                db.execute("UPDATE runs SET status='paused' WHERE id=?", [id])?;
-                event(db, id, "status", "Paused", json!({}))?;
-            }
-        }
+        "pause" => pause_tree(db, run)?,
         "resume" => {
             ensure!(r.status == "paused", "This run is not paused");
             for child in rows(

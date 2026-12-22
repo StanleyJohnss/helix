@@ -114,8 +114,25 @@ pub fn image(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Escapes make whitespace and line endings visible.
+fn quoted(line: &str) -> String {
+    format!("{:?}", &line[..line.floor_char_boundary(200)])
+}
+
+fn excerpt(text: &str, line: usize) -> String {
+    let start = line.saturating_sub(4);
+    text.lines()
+        .enumerate()
+        .skip(start)
+        .take(line + 5 - start)
+        .map(|(i, text)| format!("{}: {}\n", i + 1, &text[..text.floor_char_boundary(200)]))
+        .collect()
+}
+
 pub fn patch(source: &str) -> Result<String> {
-    let patch = Patch::from_str(source)?;
+    let patch = Patch::from_str(source).context(
+        "Invalid unified diff. Use --- a/path, +++ b/path and @@ -start,count +start,count @@ with exact line counts",
+    )?;
     let old = patch.original().context("Missing --- header")?;
     let new = patch.modified().context("Missing +++ header")?;
     ensure!(!patch.hunks().is_empty(), "Missing patch hunks");
@@ -146,23 +163,33 @@ pub fn patch(source: &str) -> Result<String> {
     let mut lines = text.split_inclusive('\n');
     let mut edited = String::with_capacity(text.len());
     let mut cursor = 0usize;
-    for hunk in patch.hunks() {
+    for (number, hunk) in patch.hunks().iter().enumerate() {
+        let number = number + 1;
         let range = hunk.old_range();
         let at = range
             .start()
             .checked_sub(usize::from(!range.is_empty()))
             .context("Invalid patch position")?;
-        ensure!(at >= cursor, "Overlapping edits");
+        ensure!(
+            at >= cursor,
+            "Hunk {number} overlaps the previous hunk or is out of order. No changes were made."
+        );
         while cursor < at {
-            edited.push_str(lines.next().context("Hunk outside the original file")?);
+            edited.push_str(lines.next().with_context(|| {
+                format!("Hunk {number} starts at line {}, but the file has {cursor} lines. No changes were made. Read the file again before retrying.", at + 1)
+            })?);
             cursor += 1;
         }
         for line in hunk.lines() {
             if let Line::Delete(old) | Line::Context(old) = line {
+                let found = lines.next();
                 ensure!(
-                    lines.next() == Some(*old),
-                    "Patch context changed on line {}",
-                    cursor + 1
+                    found == Some(*old),
+                    "Hunk {number} does not match the file on line {}. No changes were made.\nExpected: {}\nFound: {}\nCurrent lines:\n{}Read this part of the file again and send a new patch with exact lines and positions.",
+                    cursor + 1,
+                    quoted(old),
+                    found.map_or("end of file".into(), quoted),
+                    excerpt(&text, cursor)
                 );
                 cursor += 1;
             }

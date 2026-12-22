@@ -87,19 +87,34 @@ pub async fn spool(
 ) -> Result<helix_memory::PreparedFile> {
     let slot = run.history(&app.db.lock(), &app.root).reserve_file()?;
     let path = path.to_owned();
-    let (file, field, body) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let failed = data["ok"] == false;
+    let (file, field, body, diagnostics) = tokio::task::spawn_blocking(move || -> Result<_> {
         if image {
             let bytes = std::fs::read(path)?;
             let output = slot.binary(&bytes)?;
-            Ok((output, "image_base64", STANDARD.encode(bytes)))
+            Ok((output, "image_base64", STANDARD.encode(bytes), None))
         } else {
             let output = slot.copy(&path)?;
             let preview = output.preview()?;
-            Ok((output, "preview", preview))
+            let diagnostics = if failed { output.diagnostics()? } else { None };
+            Ok((output, "preview", preview, diagnostics))
         }
     })
     .await??;
     data[field] = Value::String(body);
+    // "truncated" means the command itself was cut short. This describes only
+    // the preview: the archive has the complete output.
+    let omitted = file.omitted();
+    if omitted > 0 {
+        data["preview_truncated"] = json!(true);
+        data["omitted_bytes"] = json!(omitted);
+        data["preview_note"] = json!(
+            "The preview omits the middle of the output. Read it with memory read and this source_id."
+        );
+    }
+    if let Some(lines) = diagnostics {
+        data["diagnostics"] = json!(lines);
+    }
     Ok(file)
 }
 
