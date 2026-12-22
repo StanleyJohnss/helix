@@ -40,6 +40,9 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         "stop" => return Ok(json!({})),
         "instructions.get" => return Ok(json!({"text":owner_instructions(&app.db.lock())?})),
         "protected.get" => return Ok(json!({"enabled":protected_mode(&app.db.lock())?})),
+        "tip.get" => return tips::command(app, "get", a).await,
+        "tip.set" => return tips::command(app, "set", a).await,
+        "tip.today" => return tips::command(app, "today", a).await,
         "history.before" => return history::before(&app.db.lock(), a),
         "memory.history" => return sources::memory_history(app, a),
         "activity.transcript" => return activity::transcript(&app.db.lock(), a),
@@ -208,6 +211,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
         }
     }
     if matches!(cmd, "thread.delete" | "project.delete") {
+        tips::prune(app)?;
         helix_memory::collect(&app.db.lock(), &app.root)?;
     }
     if cmd.starts_with("schedule.")

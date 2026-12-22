@@ -30,6 +30,8 @@ final class Transport {
             guard !stopped else { throw CocoaError(.fileWriteUnknown) }
             instructions = args["text"] as! String
             return ["text": instructions]
+        case "tip.get":
+            return ["enabled": false]
         case "wake.refresh":
             return [:]
         case "gmail.login":
@@ -142,7 +144,7 @@ struct ConnectionTests {
         // path could start a stopped service or interact with an account.
         host.rootView = settings("background")
         until { transport.serviceChecks > 0 }
-        precondition(transport.sent == ["provider.status", "gmail.status"])
+        precondition(transport.sent == ["provider.status", "tip.get", "gmail.status"])
     }
 
     /// Merely opening Settings or returning from System Settings must not

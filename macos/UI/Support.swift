@@ -14,6 +14,11 @@ extension Dictionary where Key == String, Value == Any {
     var isActive: Bool { ["ready", "running", "waiting", "paused"].contains(string("status")) }
 }
 
+extension Notification.Name {
+    /// The switch for the personal daily tip changed.
+    static let helixDailyTip = Notification.Name("HelixDailyTip")
+}
+
 enum HelixFormat {
     static func elapsed(_ seconds: Int64) -> String {
         let seconds = max(0, seconds)

@@ -18,7 +18,7 @@ The design follows [Instrument](../../docs/design/instrument/CONCEPT.md). Color 
 
 Reduce Motion stops the turning. The canvas runs edge to edge and the sidebar and side panel float over it as rounded panes. The logo is Coil, a spring in four colors in the app icon and empty chat, and in one color in the menu bar.
 
-The empty chat shows a daily card: a pad bound by the coil, with a fact, a number, a tip or a phrase to copy, each on its own paper. The local date picks the page. The arrow turns to the next one, **×** hides the pad and **View → Daily Card** brings it back. News from other chats stays above it, and a small window drops the card first. The cards ship with the app in `DailyCards.swift`, each fact and tip with the source it was checked against. They use no network or model requests. A source opens in your browser when you click it. See the [design](../../docs/design/daily-card/DESIGN.md) for the proposed personal tip and news.
+The empty chat shows a daily card: a pad bound by the coil, with a fact, a number, a tip or a phrase to copy, each on its own paper. The local date picks the page. The arrow turns to the next one, **×** hides the pad and **View → Daily Card** brings it back. News from other chats stays above it, and a small window drops the card first. The cards ship with the app in `DailyCards.swift`, each fact and tip with the source it was checked against. They use no network or model requests. If you turn on **Settings → ChatGPT → Daily tip from your chats**, Astra adds one page a day about your recent work, and **Why this tip?** lists the chats behind it. A source opens in your browser when you click it. See the [design](../../docs/design/daily-card/DESIGN.md) for what the tip sends and for the proposed news.
 
 ## First use
 

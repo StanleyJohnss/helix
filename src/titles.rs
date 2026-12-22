@@ -42,7 +42,7 @@ pub fn queue(db: &Connection, run: &Run, fallback: &str) -> Result<()> {
     Ok(())
 }
 
-fn answer(response: &Value) -> Option<&str> {
+pub fn answer(response: &Value) -> Option<&str> {
     response["output"].as_array()?.iter().find(|item| {
         item["type"] == "message" && item["role"] == "assistant" && item["phase"] != "commentary"
     })?["content"]

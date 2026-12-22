@@ -294,6 +294,8 @@ struct HelixRow: Identifiable {
     let draft: HelixDraft
     @ObservedObject private var daily = HelixDaily.shared
     private var expanded: [String: Bool] { draft.expanded }
+    /// The daily card of this empty chat has been on screen.
+    @State private var dailySeen = false
     @State private var away = false
     @State private var seeking: String?
     /// The part the user has just opened. Only its rows rise into place.
@@ -330,9 +332,24 @@ struct HelixRow: Identifiable {
             greeting(mark: 57)
             greeting(mark: 0)
         }
+        .task(id: "\(daily.shown) \(session.canStart) \(session.connected) \(session.provider.string("account"))") { await prepareTip() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await prepareTip() } }
+        .onReceive(NotificationCenter.default.publisher(for: .helixDailyTip)) { _ in Task { await prepareTip() } }
+        .onChange(of: session.threads.count) { Task { await prepareTip() } }
         .multilineTextAlignment(.center)
         .padding(.horizontal, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// A saved tip is always read. A new one waits until the user looks at the window.
+    private func prepareTip() async {
+        daily.use(account: session.provider.string("account"))
+        guard daily.shown, session.connected, session.canStart || session.needsModelSelection else { return }
+        let opening = !dailySeen
+        dailySeen = true
+        await daily.prepare(opening: opening, ask: session.canStart && (NSApp.isActive || session.fixture)) {
+            try await session.transport.send($0)
+        }
     }
 
     private func greeting(mark: CGFloat, card: Bool = false) -> some View {
@@ -347,7 +364,7 @@ struct HelixRow: Identifiable {
                 .buttonStyle(.helixPrimary)
             }
             HelixSinceLastVisit(session: session)
-            if card { HelixDailyPad().padding(.top, 8).padding(.bottom, 12) }
+            if card { HelixDailyPad { session.openSettings("chatgpt") }.padding(.top, 8).padding(.bottom, 12) }
         }
     }
 
