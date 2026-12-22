@@ -134,13 +134,15 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
     }
     let instructions = with_owner_guidance(db, instructions)?;
     let mut tools = tools::definitions(r);
-    let mut body = json!({"model":r.model,"input":input,"instructions":instructions});
+    let mut body = json!({"model":r.model});
+    body["input"] = Value::Array(input);
+    body["instructions"] = Value::String(instructions);
     // Hosted web search sends queries from outside the service's view.
     if !r.protected {
         tools.push(json!({"type":"web_search"}));
         body["include"] = json!(["web_search_call.action.sources"]);
     }
-    body["tools"] = json!(tools);
+    body["tools"] = Value::Array(tools);
     if r.mode == "persistent" {
         body["reasoning"] = json!({"experimental":{"persistent":{"deadline":"24h"}}});
     } else if let Some(effort) = &r.effort {
@@ -272,18 +274,14 @@ impl Stream {
                     } else {
                         "assistant"
                     };
-                    event_once(
-                        db,
-                        &r.id,
-                        kind,
-                        "",
-                        json!({"streaming":true}),
-                        Some(&source),
-                    )?;
-                    db.execute(
-                        "UPDATE events SET text=text||? WHERE run=? AND source=?",
-                        params![text, r.id, source],
-                    )?;
+                    // An UPSERT would override record_edit's conflict policy
+                    // when the same timeline row receives another delta.
+                    let appended = db
+                        .prepare_cached("UPDATE events SET text=text||? WHERE run=? AND source=?")?
+                        .execute(params![text, r.id, source])?;
+                    if appended == 0 {
+                        event_once(db, &r.id, kind, &text, json!({"streaming":true}), Some(&source))?;
+                    }
                 }
             }
             Ok(())
@@ -295,19 +293,30 @@ pub async fn respond(
     app: &App,
     r: &Run,
     turn: &str,
-    request: Value,
+    research: Option<Value>,
     cancel: &CancellationToken,
-    public: bool,
 ) -> Result<Value> {
     let _permit = tokio::select! {
+        biased;
         _ = cancel.cancelled() => bail!("Cancelled"),
         p = app.models.acquire() => p?,
     };
-    let started = chrono::Utc::now().timestamp_millis();
-    app.transaction(|db| {
+    // Waiting agents retain neither replay data nor an early copy of the inbox.
+    // Intake and registration commit together after the run is revalidated.
+    let public = research.is_some();
+    let (request, started) = app.transaction(|db| {
         r.check(db)?;
+        let body = match research {
+            Some(query) => query,
+            None => {
+                runtime::receive(app, db, r)?;
+                request(r, db, app)?
+            }
+        };
+        ensure!(!cancel.is_cancelled(), "Cancelled");
+        let started = chrono::Utc::now().timestamp_millis();
         db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,?,?,?,'pending')", params![turn, r.id, r.revision, if public { "search" } else { "model" }, started])?;
-        Ok(())
+        Ok((body, started))
     })?;
     let (sender, mut rx) = mpsc::channel::<Value>(64);
     let attempts = helix_provider::Attempts::default();
@@ -423,16 +432,23 @@ pub async fn respond(
 /// Close only unfinished presentation records. An interrupted request must
 /// never leave a running search or promote partial text to a final answer.
 pub fn interrupt(db: &Connection, run: Option<&str>, turn: Option<&str>) -> Result<()> {
-    db.execute("UPDATE events SET kind=CASE WHEN kind='assistant' THEN 'commentary' ELSE kind END,
+    // Startup inspects every run. A cancellation should seek just its owner's
+    // records via run_events, which an optional OR predicate would prevent.
+    let scope = if run.is_some() {
+        "run=?1"
+    } else {
+        "?1 IS NULL"
+    };
+    db.execute(&format!("UPDATE events SET kind=CASE WHEN kind='assistant' THEN 'commentary' ELSE kind END,
                 data=json_object('interrupted',json('true'))
-                WHERE (?1 IS NULL OR run=?1) AND (?2 IS NULL OR source LIKE ?2||':%')
-                AND kind IN ('assistant','commentary','summary') AND json_extract(data,'$.streaming')=1",
+                WHERE {scope} AND (?2 IS NULL OR source LIKE ?2||':%')
+                AND kind IN ('assistant','commentary','summary') AND json_extract(data,'$.streaming')=1"),
                 params![run,turn])?;
     db.execute(
-        "UPDATE events SET data=json_set(data,'$.status','cancelled'),text='Web search interrupted'
-                WHERE (?1 IS NULL OR run=?1) AND (?2 IS NULL OR source LIKE ?2||':%')
+        &format!("UPDATE events SET data=json_set(data,'$.status','cancelled'),text='Web search interrupted'
+                WHERE {scope} AND (?2 IS NULL OR source LIKE ?2||':%')
                 AND kind='activity' AND json_extract(data,'$.tool')='web_search'
-                AND json_extract(data,'$.status')='running'",
+                AND json_extract(data,'$.status')='running'"),
         params![run, turn],
     )?;
     Ok(())
@@ -521,14 +537,13 @@ pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bo
             "message" => {
                 let mut text = String::new();
                 let mut citations = vec![];
+                let mut start = 0;
                 for part in item["content"].as_array().into_iter().flatten() {
-                    let start = text.chars().count();
-                    text.push_str(
-                        part["text"]
-                            .as_str()
-                            .or(part["refusal"].as_str())
-                            .unwrap_or_default(),
-                    );
+                    let fragment = part["text"]
+                        .as_str()
+                        .or(part["refusal"].as_str())
+                        .unwrap_or_default();
+                    text.push_str(fragment);
                     for a in part["annotations"].as_array().into_iter().flatten() {
                         if a["type"] == "url_citation" && safe_url(s(&a["url"])) {
                             citations.push(json!({"url":a["url"],"title":a["title"],
@@ -536,6 +551,7 @@ pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bo
                                 "end_index":start+a["end_index"].as_u64().unwrap_or_default() as usize}));
                         }
                     }
+                    start += fragment.chars().count();
                 }
                 let kind = if public || item["phase"] == "commentary" {
                     "commentary"
@@ -580,8 +596,11 @@ mod tests {
         stream.push(
             &json!({"type":"response.reasoning_text.delta","output_index":0,"delta":"private"}),
         );
-        stream.push(&json!({"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"Checking"}));
-        stream.flush(&app, &r, &turn, false)?;
+        // Repeated flushes must edit the same event even after it already has an edit cursor.
+        for delta in ["Checking", " the source", "…"] {
+            stream.push(&json!({"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":delta}));
+            stream.flush(&app, &r, &turn, false)?;
+        }
         let source = format!("{turn}:0");
         let visible = || {
             one(
@@ -590,7 +609,10 @@ mod tests {
                 [&source],
             )
         };
-        assert_eq!(visible()?, json!(["Checking",{"streaming":true}]));
+        assert_eq!(
+            visible()?,
+            json!(["Checking the source…",{"streaming":true}])
+        );
         stream.push(&json!({"type":"response.output_item.done","output_index":0,"item":reasoning}));
         stream.push(&json!({"type":"response.output_item.added","output_index":1,"item":{"type":"web_search_call"}}));
         stream.flush(&app, &r, &turn, false)?;

@@ -652,20 +652,14 @@ async fn work(
     let spool = app.root.join("spool");
     fs::create_dir_all(&spool)?;
     let path = spool.join(id);
+    let op = s(&args["op"]).to_owned();
     let result = worker
-        .execute_with_tools(
-            id,
-            &r.cwd,
-            &path,
-            args.clone(),
-            cancel.clone(),
-            Some(&mut job),
-        )
+        .execute_with_tools(id, &r.cwd, &path, args, cancel.clone(), Some(&mut job))
         .await;
     app.unconfined.lock().remove(id);
     let mut data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
     job.finish(&mut data);
-    let image = args["op"] == "image" && data["ok"] == true;
+    let image = op == "image" && data["ok"] == true;
     let output = if path.is_file() {
         Some(sources::spool(app, r, &path, image, &mut data).await?)
     } else {
@@ -675,7 +669,7 @@ async fn work(
         let state = Run::get(db, &r.id)?;
         let history = state.context(db, &app.root)?;
         if let Some(file) = output {
-            let label = if image { "Image" } else { s(&args["op"]) };
+            let label = if image { "Image" } else { &op };
             data["source_id"] = json!(file.finish(&history, id, label, !image && !r.scheduled)?);
         }
         if let Some(notes) = notes
