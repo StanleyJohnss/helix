@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Helix themes</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#2a2b2f;color:#eee;font:13px/1.45 -apple-system,BlinkMacSystemFont,sans-serif;padding:14px}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+.bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.bar button{padding:5px 11px;border-radius:7px;background:#3a3c42}
+.bar button[aria-pressed=true]{background:#eee;color:#111}
+.bar .gap{width:14px}
+.bar button:disabled{opacity:.35;cursor:default}
+#note{margin:0 0 10px;color:#b9bbc2}
+
+/* ---------- window ---------- */
+.win{--r:12px;--rc:20px;--rrow:10px;--bw:1px;--font:-apple-system,BlinkMacSystemFont,sans-serif;--head:var(--font);--mono:"SF Mono",Menlo,monospace;
+  position:relative;width:1200px;height:760px;border-radius:12px;overflow:hidden;background:var(--canvas);color:var(--ink);font-family:var(--font);
+  box-shadow:0 30px 80px -20px #000}
+.win>*{position:absolute}
+.tex{inset:0;pointer-events:none;background:var(--tex,none);opacity:var(--texo,1)}
+.lights{left:20px;top:20px;display:flex;gap:8px;z-index:3}
+.lights i{width:12px;height:12px;border-radius:50%;background:#ff5f57}.lights i+i{background:#febc2e}.lights i+i+i{background:#28c840}
+
+.pane{background:var(--side);border:var(--bw) solid var(--line);border-radius:var(--r);box-shadow:var(--paneshadow,none)}
+.side{left:8px;top:8px;bottom:8px;width:240px;padding:48px 8px 8px;display:flex;flex-direction:column;gap:2px;z-index:2}
+.row{display:flex;align-items:center;gap:8px;height:30px;padding:0 9px;border-radius:var(--rrow);white-space:nowrap}
+.row.hov{background:var(--hover)}
+.row.sel{background:var(--sel);color:var(--selink,var(--ink));font-weight:500;box-shadow:var(--selshadow,none)}
+.row .t{flex:1;overflow:hidden;text-overflow:ellipsis}
+.row .m{color:var(--muted)}
+.row.sel .m{color:inherit}
+.group{color:var(--muted);font:var(--labelfont,600 11px/1 var(--font));letter-spacing:var(--track,0);text-transform:var(--case,none);padding:14px 9px 6px}
+.dot{width:7px;height:7px;border-radius:var(--dotr,50%);background:var(--mint)}
+
+.main{left:256px;right:324px;top:0;bottom:0}
+.title{position:absolute;left:18px;top:16px;font:600 14px var(--head);letter-spacing:var(--track,0);text-transform:var(--case,none)}
+.thread{position:absolute;left:50%;transform:translateX(-50%);top:58px;width:min(560px,100% - 36px);display:flex;flex-direction:column;gap:14px;font-size:14px;line-height:1.55}
+.user{align-self:flex-end;background:var(--bubble);color:var(--bubbleink,var(--ink));padding:9px 15px;border-radius:var(--bubbler,19px);max-width:80%;clip-path:var(--clip,none)}
+.run{display:flex;flex-direction:column;gap:7px;color:var(--output);font-size:13px}
+.run .h{display:flex;align-items:center;gap:8px;color:var(--ink);font-weight:500}
+.step{display:flex;align-items:center;gap:8px;margin-left:8px;padding-left:14px;border-left:var(--rail,2px solid var(--mint))}
+.thread h3{font:var(--h3,600 16px var(--head));letter-spacing:var(--track,0);text-transform:var(--case,none)}
+pre{background:var(--well);border:var(--bw) solid var(--line);border-radius:var(--rrow);padding:10px 12px;font:12px/1.6 var(--mono);overflow:hidden;clip-path:var(--clip,none)}
+.kw{color:var(--iris)}.st{color:var(--moss)}.cm{color:var(--muted)}.fn{color:var(--azure)}
+
+.dock{position:absolute;left:50%;transform:translateX(-50%);bottom:14px;width:min(590px,100% - 24px)}
+.shelf{margin:0 16px;padding:7px 12px 14px;margin-bottom:-8px;display:flex;align-items:center;gap:10px;background:var(--side);border:var(--bw) solid var(--line);border-radius:var(--r) var(--r) 0 0;font-size:12px;color:var(--output)}
+.chip{display:flex;align-items:center;gap:5px;padding:2px 8px;border-radius:var(--rrow);background:var(--tint)}
+.composer{position:relative;background:var(--composer);border:var(--bw) solid var(--compline);border-radius:var(--rc);padding:14px 10px 8px;box-shadow:var(--compshadow,0 2px 14px rgb(0 0 0/.05));clip-path:var(--clip,none)}
+.ph{color:var(--muted);padding:0 5px 20px;font-size:14px}
+.ctl{display:flex;align-items:center;gap:10px}
+.ctl .plus{font-size:19px;color:var(--muted);width:26px;text-align:center}
+.effort{margin-left:auto;display:flex;align-items:center;gap:9px;font-size:12.5px}
+.gauge{width:26px;height:4px;border-radius:var(--dotr,2px);background:linear-gradient(90deg,var(--mint) 30%,var(--sel) 30%)}
+.track{width:92px;height:var(--trackh,6px);border-radius:var(--dotr,6px);background:var(--trackbg,var(--sel));position:relative;border:var(--trackline,0)}
+.track i{position:absolute;left:0;top:0;bottom:0;width:58%;border-radius:inherit;background:var(--mint)}
+.track b{position:absolute;left:54%;top:50%;width:var(--knobw,14px);height:var(--knobh,14px);transform:translateY(-50%) rotate(var(--knobrot,0deg));border-radius:var(--dotr,50%);background:var(--knob,#fff);border:var(--knobline,1px solid var(--compline));box-shadow:var(--knobshadow,0 1px 3px rgb(0 0 0/.3))}
+.send{width:30px;height:30px;border-radius:var(--sendr,50%);background:var(--sendbg,var(--ink));color:var(--sendink,var(--canvas));display:grid;place-items:center;font-size:15px;clip-path:var(--clip,none)}
+
+.activity{right:8px;top:8px;bottom:8px;width:308px;padding:10px;z-index:2;display:flex;flex-direction:column;gap:10px}
+.tabs{display:flex;gap:4px}
+.tabs span{padding:4px 11px;border-radius:var(--rrow);color:var(--muted);font:var(--labelfont,500 12px var(--font));letter-spacing:var(--track,0);text-transform:var(--case,none)}
+.tabs span.on{background:var(--sel);color:var(--selink,var(--ink))}
+.braid{background:var(--well);border-radius:var(--rrow);height:128px;border:var(--bw) solid var(--line)}
+.item{display:flex;gap:9px;padding:8px;border-radius:var(--rrow);align-items:flex-start}
+.item.hov{background:var(--hover)}
+.item small{display:block;color:var(--muted)}
+
+/* ---------- settings view ---------- */
+.settings{left:256px;right:0;top:0;bottom:0;padding:54px 40px;overflow:hidden;display:none}
+.win[data-view=settings] .main,.win[data-view=settings] .activity{display:none}
+.win[data-view=settings] .settings{display:block}
+.settings h2{font:700 22px var(--head);letter-spacing:var(--track,0);text-transform:var(--case,none);margin-bottom:18px}
+.minis{display:grid;grid-template-columns:repeat(3,200px);gap:16px;margin-bottom:22px}
+.mini{height:92px;border-radius:var(--rrow);border:1px solid var(--line);display:flex;overflow:hidden;margin-bottom:6px}
+.mini.on{border:2px solid var(--mint)}
+.mini .a{width:52px}.mini .b{flex:1;padding:10px;display:flex;flex-direction:column;gap:5px}
+.mini span{display:block;height:4px;border-radius:4px}
+.cap{display:flex;justify-content:space-between;font-size:12px}.cap em{font-style:normal;color:var(--muted)}
+.card{background:var(--surface);border:var(--bw) solid var(--line);border-radius:var(--r);padding:4px 16px;max-width:632px;box-shadow:var(--paneshadow,none)}
+.set{display:flex;justify-content:space-between;align-items:center;padding:11px 0}
+.set+.set{border-top:var(--bw) solid var(--line)}
+.seg{display:flex;gap:2px;padding:2px;background:var(--tint);border-radius:var(--rrow)}
+.seg span{padding:2px 14px;border-radius:var(--rrow)}.seg span.on{background:var(--sel);color:var(--selink,var(--ink))}
+
+.hx{width:22px;height:12px;flex:none;filter:var(--glow,none);color:var(--mint)}
+.hx path{fill:none;stroke:currentColor;stroke-width:var(--strand,1.6);stroke-linecap:var(--cap,round);stroke-dasharray:var(--dash,none)}
+.hx path+path{opacity:.55}
+@media (prefers-reduced-motion:no-preference){.live path{animation:turn 1.4s linear infinite;stroke-dasharray:var(--dash,none)}.live g{animation:slide 1.4s linear infinite}}
+@keyframes slide{to{transform:translateX(-22px)}}
+
+/* ====================== themes: one block of values each ====================== */
+/* Gouache: opaque matte paint on cold-press paper */
+.win[data-theme=gouache]{--font:"PT Serif","Iowan Old Style",serif;--head:"Iowan Old Style",serif;--r:18px 14px 20px 13px;--rc:22px 17px 24px 16px;--rrow:11px 8px 12px 7px;--bubbler:20px 16px 4px 18px;--bw:0px;--strand:2.8;--trackh:9px;--knobw:16px;--knobh:16px;--knobline:0;--knobshadow:2px 2px 0 rgb(40 25 20/.35);--rail:3px solid var(--mint);--h3:italic 700 18px var(--head)}
+.win[data-theme=gouache][data-mode=light]{--canvas:#f4ecdc;--side:#c3d3bd;--surface:#fbf6ea;--composer:#fdf9ef;--well:#eadfc8;--ink:#2a2320;--output:#4d433b;--muted:#574c41;--line:#c9bb9d;--compline:#c9bb9d;--hover:#b6c8b2;--sel:#2f4a9c;--selink:#fdf7e8;--tint:#e8dcc0;--bubble:#f0c9b4;--mint:#0d5747;--azure:#2f4a9c;--iris:#6b3f8f;--rose:#902238;--moss:#40520c;--sendbg:#b5402c;--sendink:#fdf7e8;--paneshadow:4px 5px 0 rgb(120 96 62/.16);--compshadow:4px 6px 0 rgb(120 96 62/.18)}
+.win[data-theme=gouache][data-mode=dark]{--canvas:#1d1b22;--side:#262a3d;--surface:#2a2730;--composer:#2b2832;--well:#15141a;--ink:#f1e7d3;--output:#d3c8b3;--muted:#b0a590;--line:#423e4d;--compline:#4d4859;--hover:#30354c;--sel:#e9c46a;--selink:#1d1b22;--tint:#35313e;--bubble:#5b3a4a;--mint:#6fd3b0;--azure:#8fb1ff;--iris:#c3a3ee;--rose:#ff9aa8;--moss:#b9d36a;--sendbg:#e9c46a;--sendink:#1d1b22;--paneshadow:4px 5px 0 rgb(0 0 0/.35);--compshadow:4px 6px 0 rgb(0 0 0/.4)}
+.win[data-theme=gouache] .tex{--tex:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.75' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .45 0 0 0 0 .36 0 0 0 0 .24 0 0 0 .55 0'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23n)'/%3E%3C/svg%3E");--texo:.55;mix-blend-mode:multiply;z-index:5}
+.win[data-theme=gouache][data-mode=dark] .tex{mix-blend-mode:screen;--texo:.09}
+.win[data-theme=gouache] .title{font-style:italic;font-size:17px}
+/* painted stroke under headings and the chat title */
+.win[data-theme=gouache] :is(.title,.settings h2)::after{content:"";display:block;width:100%;height:7px;margin-top:1px;background:var(--sendbg);opacity:.85;border-radius:40% 60% 30% 70%/60% 40% 70% 30%;transform:rotate(-.6deg)}
+.win[data-theme=gouache] .settings h2{display:inline-block}
+
+/* Cyberpunk: dark only, chamfers, two neon channels, scanlines */
+.win[data-theme=cyber]{--font:-apple-system,sans-serif;--head:"DIN Condensed","DIN Alternate",sans-serif;--mono:Menlo,monospace;--r:0px;--rc:0px;--rrow:0px;--bubbler:0px;--sendr:0px;--dotr:0px;--track:.09em;--case:uppercase;--labelfont:11px/1 Menlo,monospace;--h3:700 20px var(--head);
+  --clip:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,12px 100%,0 calc(100% - 12px));--glow:drop-shadow(0 0 3px currentColor);--strand:1.8;--cap:butt;--rail:2px solid var(--mint);--knobw:8px;--knobh:18px;--knobline:0;--knob:var(--sendbg);--knobshadow:0 0 8px var(--sendbg);
+  --canvas:#090a12;--side:#10121f;--surface:#121422;--composer:#10121f;--well:#05060b;--ink:#eaf6ff;--output:#b8c4dd;--muted:#8e9abb;--line:#26304f;--compline:#2bd9f0;--hover:#171b2e;--sel:#f7e93d;--selink:#090a12;--tint:#1a2038;--bubble:#2a1030;--bubbleink:#ffe9f6;--mint:#3cf5c4;--azure:#38c6ff;--iris:#b58cff;--rose:#ff4d9d;--moss:#c4f53c;--sendbg:#f7e93d;--sendink:#090a12}
+.win[data-theme=cyber] .tex{--tex:repeating-linear-gradient(0deg,rgb(120 200 255/.05) 0 1px,transparent 1px 3px),radial-gradient(60% 45% at 100% 0,rgb(43 217 240/.10),transparent),radial-gradient(50% 45% at 0 100%,rgb(255 77 157/.11),transparent);z-index:0}
+.win[data-theme=cyber] .side{border:0;border-right:2px solid var(--rose)}
+.win[data-theme=cyber] .activity{border:0;border-left:2px solid var(--compline)}
+.win[data-theme=cyber] .title{font-size:19px;text-shadow:-2px 0 rgb(255 77 157/.7),2px 0 rgb(43 217 240/.7)}
+.win[data-theme=cyber] .user{border-right:3px solid var(--rose)}
+
+/* Blueprint: drafting table, dashed rails, square corners, registration ticks */
+.win[data-theme=blue]{--font:"DIN Alternate",-apple-system,sans-serif;--head:"DIN Alternate",sans-serif;--mono:Menlo,monospace;--r:2px;--rc:2px;--rrow:2px;--bubbler:2px;--sendr:2px;--dotr:0px;--track:.12em;--case:uppercase;--labelfont:600 10.5px/1 "DIN Alternate",sans-serif;--h3:600 14px var(--head);--strand:1.2;--dash:4 2;--rail:1px dashed var(--mint);--trackh:2px;--knobw:10px;--knobh:10px;--knobrot:45deg;--knobline:1.5px solid var(--ink);--knob:var(--canvas);--knobshadow:none;--compshadow:none;--bubbleink:var(--ink)}
+.win[data-theme=blue][data-mode=dark]{--canvas:#10335c;--side:#0d2b4f;--surface:#123a67;--composer:#10335c;--well:#0b2747;--ink:#eef6ff;--output:#cfe0f5;--muted:#a3bddd;--line:#3a618f;--compline:#8fb0d6;--hover:#153d6b;--sel:#dcecff;--selink:#0d2b4f;--tint:#1a4474;--bubble:#1a4474;--mint:#66f0d0;--azure:#8fd0ff;--iris:#c6bbff;--rose:#ffa9cf;--moss:#d2ee85;--sendbg:#eef6ff;--sendink:#10335c;--grid:rgb(190 220 255/.09)}
+.win[data-theme=blue][data-mode=light]{--canvas:#f3f7fb;--side:#e7eff8;--surface:#fbfdff;--composer:#fbfdff;--well:#e9f0f9;--ink:#0f3461;--output:#294a73;--muted:#4f6a8f;--line:#a9bfdc;--compline:#41679b;--hover:#dbe7f5;--sel:#12427c;--selink:#f3f7fb;--tint:#dfe9f6;--bubble:#dfe9f6;--mint:#00705e;--azure:#1461b8;--iris:#5546bd;--rose:#ab2f70;--moss:#486d0e;--sendbg:#12427c;--sendink:#f3f7fb;--grid:rgb(20 80 160/.09)}
+.win[data-theme=blue] .tex{--tex:linear-gradient(var(--grid) 1px,transparent 1px) 0 0/24px 24px,linear-gradient(90deg,var(--grid) 1px,transparent 1px) 0 0/24px 24px}
+.win[data-theme=blue] :is(.composer,.card,pre){background-image:linear-gradient(var(--ink),var(--ink)),linear-gradient(var(--ink),var(--ink)),linear-gradient(var(--ink),var(--ink)),linear-gradient(var(--ink),var(--ink));background-size:9px 1px,1px 9px,9px 1px,1px 9px;background-position:0 0,0 0,100% 100%,100% 100%;background-repeat:no-repeat}
+.win[data-theme=blue] .user{border:1px dashed var(--compline);background:transparent}
+
+/* Zine: two-ink print on newsprint. Light only */
+.win[data-theme=zine]{--font:"Avenir Next",sans-serif;--head:"Superclarendon","Rockwell",serif;--mono:Menlo,monospace;--r:6px;--rc:8px;--rrow:5px;--bubbler:8px;--bw:2px;--sendr:6px;--h3:800 16px var(--head);--strand:2.4;--rail:3px dotted var(--mint);--knobline:2px solid var(--ink);--knobshadow:2px 2px 0 var(--pink);--trackh:10px;--trackline:2px solid var(--ink);--trackbg:#fff;
+  --pink:#ff5aa5;--canvas:#f7f4ea;--side:#ffe4ef;--surface:#fffdf6;--composer:#fffdf6;--well:#ebe8dc;--ink:#17216b;--output:#2c367c;--muted:#535c99;--line:#17216b;--compline:#17216b;--hover:#ffd3e6;--sel:#17216b;--selink:#fffdf6;--tint:#ffdcea;--bubble:#ffcbe1;--mint:#006e63;--azure:#1b4fd1;--iris:#6d32b5;--rose:#c01f66;--moss:#4f6a00;--sendbg:#17216b;--sendink:#fffdf6;--paneshadow:4px 4px 0 var(--pink);--compshadow:5px 5px 0 var(--pink)}
+.win[data-theme=zine] .tex{--tex:radial-gradient(rgb(23 33 107/.13) 1px,transparent 1.4px) 0 0/6px 6px;-webkit-mask:linear-gradient(135deg,#000,transparent 28%,transparent 72%,#000)}
+.win[data-theme=zine] .title{font-size:17px;text-shadow:2px 2px 0 var(--pink)}
+.win[data-theme=zine] .settings h2{text-shadow:2px 2px 0 var(--pink)}
+
+/* Ledger: an editor's page. Serif, hairlines, no boxes around talk, no motion */
+.win[data-theme=ledger]{--font:"Iowan Old Style","Charter",serif;--head:"Iowan Old Style",serif;--mono:"PT Mono",Menlo,monospace;--r:0px;--rc:3px;--rrow:2px;--bubbler:0px;--sendr:3px;--labelfont:italic 12.5px var(--head);--h3:italic 500 19px var(--head);--strand:1.1;--rail:1px solid var(--line);--trackh:1px;--knobw:3px;--knobh:16px;--knob:var(--ink);--knobline:0;--knobshadow:none;--compshadow:none;--dotr:0px}
+.win[data-theme=ledger][data-mode=light]{--canvas:#f7f5ef;--side:#f7f5ef;--surface:#fbfaf6;--composer:#fbfaf6;--well:#eeebe2;--ink:#181711;--output:#3f3d35;--muted:#635f55;--line:#d6d1c4;--compline:#8d887a;--hover:#efece3;--sel:#e4e0d3;--tint:#ece9df;--bubble:transparent;--mint:#176b54;--azure:#2b4fae;--iris:#5c479c;--rose:#98365f;--moss:#57661c;--sendbg:#181711;--sendink:#f7f5ef}
+.win[data-theme=ledger][data-mode=dark]{--canvas:#141412;--side:#141412;--surface:#191916;--composer:#191916;--well:#1e1e1a;--ink:#ece8dd;--output:#c6c2b6;--muted:#9d998e;--line:#31302a;--compline:#6c695f;--hover:#20201c;--sel:#2b2a24;--tint:#22221d;--bubble:transparent;--mint:#7ccfb2;--azure:#9db8f5;--iris:#bfaef0;--rose:#eea0bf;--moss:#bccd7e;--sendbg:#ece8dd;--sendink:#141412}
+.win[data-theme=ledger] :is(.side,.activity){border-width:0;top:0;bottom:0;box-shadow:none}
+.win[data-theme=ledger] .side{left:0;width:248px;border-right:1px solid var(--line);padding-top:56px}
+.win[data-theme=ledger] .lights{left:14px}
+.win[data-theme=ledger] .activity{right:0;width:316px;border-left:1px solid var(--line);padding-top:18px}
+.win[data-theme=ledger] .user{align-self:stretch;max-width:none;padding:0 0 12px;border-bottom:1px solid var(--line);font:italic 19px/1.4 var(--head)}
+.win[data-theme=ledger] .thread{font-size:15px}
+.win[data-theme=ledger] .live path,.win[data-theme=ledger] .live g{animation-duration:4s}
+
+.row.sel .hx{color:currentColor}
+.paint{inset:0;pointer-events:none;display:none}
+.paint i{position:absolute;display:block;filter:url(#rough)}
+/* gouache: fills are painted layers with torn brush edges, text stays crisp on top */
+.win[data-theme=gouache] :is(.side,.activity,.composer,.user,.row.sel,.send,.card,pre,.shelf,.tabs span.on){background:transparent;border-color:transparent;box-shadow:none;isolation:isolate}
+.win[data-theme=gouache] :is(.composer,.user,.row.sel,.send,.card,pre,.shelf,.tabs span.on){position:relative}
+.win[data-theme=gouache] :is(.side,.activity,.composer,.user,.row.sel,.send,.card,pre,.shelf,.tabs span.on)::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:var(--fill);filter:url(#rough) drop-shadow(var(--drop,0 0 transparent))}
+.win[data-theme=gouache] .side{--fill:var(--side);--drop:4px 5px 0 rgb(90 70 40/.22)}
+.win[data-theme=gouache] .activity{--fill:var(--side);--drop:4px 5px 0 rgb(90 70 40/.22)}
+.win[data-theme=gouache] .composer{--fill:var(--composer);--drop:5px 7px 0 rgb(90 70 40/.28)}
+.win[data-theme=gouache] .card{--fill:var(--surface);--drop:4px 5px 0 rgb(90 70 40/.2)}
+.win[data-theme=gouache] .user{--fill:var(--bubble)}
+.win[data-theme=gouache] .row.sel{--fill:var(--sel)}
+.win[data-theme=gouache] .send{--fill:var(--sendbg)}
+.win[data-theme=gouache] pre{--fill:var(--well)}
+.win[data-theme=gouache] .shelf{--fill:var(--tint)}
+.win[data-theme=gouache] .tabs span.on{--fill:var(--sel)}
+.win[data-theme=gouache] .row.sel::after{content:"";position:absolute;left:-4px;top:5px;bottom:5px;width:5px;background:var(--sendbg);filter:url(#rough)}
+.win[data-theme=gouache] .paint{display:block}
+.win[data-theme=gouache] .paint i:nth-child(1){right:250px;top:-60px;width:300px;height:100px;background:#e3a72f;opacity:.55;border-radius:30% 60% 50% 40%;transform:rotate(-7deg)}
+.win[data-theme=gouache] .paint i:nth-child(2){right:330px;top:-46px;width:150px;height:74px;background:#2f4a9c;opacity:.75;border-radius:50% 30% 60% 40%;transform:rotate(9deg)}
+.win[data-theme=gouache] .paint i:nth-child(3){left:236px;bottom:96px;width:56px;height:220px;background:#14705c;opacity:.28;border-radius:60% 40% 50% 50%;transform:rotate(8deg)}
+.win[data-theme=gouache][data-mode=dark] .paint i{opacity:.3}
+
+/* cyberpunk HUD furniture: decorative only */
+.win[data-theme=cyber] .row.sel{clip-path:polygon(0 0,calc(100% - 9px) 0,100% 9px,100% 100%,0 100%)}
+.win[data-theme=cyber] .composer::before{content:"";position:absolute;left:0;right:0;top:0;height:4px;background:repeating-linear-gradient(-45deg,var(--sendbg) 0 7px,transparent 7px 14px)}
+.win[data-theme=cyber] .title::before{content:"// RUN 07";display:block;font:10px/1.2 var(--mono);letter-spacing:.2em;color:var(--rose);text-shadow:none}
+.win[data-theme=cyber] .title{top:9px}
+.win[data-theme=cyber] .main::before,.win[data-theme=cyber] .main::after{content:"";position:absolute;width:22px;height:22px;border:2px solid var(--compline);opacity:.7}
+.win[data-theme=cyber] .main::before{right:10px;top:10px;border-left:0;border-bottom:0}
+.win[data-theme=cyber] .main::after{left:10px;bottom:10px;border-right:0;border-top:0}
+.win[data-theme=cyber] .send{box-shadow:none;width:38px}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute"><filter id="rough" x="-5%" y="-10%" width="110%" height="120%"><feTurbulence type="fractalNoise" baseFrequency=".045" numOctaves="3" seed="7"/><feDisplacementMap in="SourceGraphic" scale="9" xChannelSelector="R" yChannelSelector="G"/></filter></svg>
+<div class="bar" id="bar"></div>
+<p id="note"></p>
+<div class="win" id="win" data-theme="instrument" data-mode="dark" data-view="chat">
+  <div class="paint"><i></i><i></i><i></i></div>
+  <div class="tex"></div>
+  <div class="lights"><i></i><i></i><i></i></div>
+  <nav class="side pane">
+    <div class="row"><span class="m">✎</span><span class="t">New Chat</span></div>
+    <div class="row"><span class="m">⌕</span><span class="t">Search</span></div>
+    <div class="row"><span class="m">◷</span><span class="t">Scheduled Tasks</span></div>
+    <div class="group">Projects</div>
+    <div class="row"><span class="m">▸</span><span class="t">helix</span></div>
+    <div class="group">Chats</div>
+    <div class="row sel"><span class="t">Benchmark the replay path</span><svg class="hx live" viewBox="0 0 22 12"></svg></div>
+    <div class="row hov"><span class="t">Сравнить два периода</span><b style="color:var(--amber,#e0a020)">?</b></div>
+    <div class="row"><span class="t">Release notes draft</span><i class="dot"></i></div>
+    <div class="row"><span class="t">Fix flaky updater test</span></div>
+    <div style="flex:1"></div>
+    <div class="row"><span class="m">⚙</span><span class="t">Account</span></div>
+  </nav>
+  <section class="main">
+    <div class="title">Benchmark the replay path</div>
+    <div class="thread">
+      <div class="user">Почему replay стал медленнее? Проверь и исправь.</div>
+      <div class="run">
+        <div class="h"><svg class="hx live" viewBox="0 0 22 12"></svg>Working · 2m 14s · 2 agents</div>
+        <div class="step">Read <code>src/journal.rs</code></div>
+        <div class="step"><svg class="hx" viewBox="0 0 22 12" style="color:var(--azure)"></svg>Azure is profiling the reader</div>
+        <div class="step"><svg class="hx" viewBox="0 0 22 12" style="color:var(--iris)"></svg>Iris is checking the last release</div>
+      </div>
+      <h3>What slowed it down</h3>
+      <div>Every event reopens the index file. Keeping one handle per run cuts replay from 840&nbsp;ms to 190&nbsp;ms on the fixture.</div>
+      <pre><span class="kw">fn</span> <span class="fn">replay</span>(run: RunId) -&gt; Result&lt;()&gt; {
+    <span class="kw">let</span> index = Index::<span class="fn">open</span>(run)?; <span class="cm">// once per run</span>
+    <span class="fn">log</span>(<span class="st">"replay ready"</span>);
+}</pre>
+    </div>
+    <div class="dock">
+      <div class="shelf">Running tests · 0:42 <span class="chip"><i class="dot" style="background:var(--azure)"></i>Azure</span><span class="chip"><i class="dot" style="background:var(--iris)"></i>Iris</span><span class="chip">1 command</span></div>
+      <div class="composer">
+        <div class="ph">Send a follow-up</div>
+        <div class="ctl"><span class="plus">+</span><span class="effort"><span class="gauge"></span>6.3 Astra<span class="track"><i></i><b></b></span>High</span><span class="send">↑</span></div>
+      </div>
+    </div>
+  </section>
+  <aside class="activity pane">
+    <div class="tabs"><span class="on">Activity</span><span>Memory</span></div>
+    <svg class="braid" viewBox="0 0 288 128" preserveAspectRatio="none" style="fill:none;stroke-width:var(--strand,1.6);filter:var(--glow,none)">
+      <path stroke="var(--mint)" d="M8 30Q28 10 48 30T88 30T128 30T168 30T208 30T248 30T280 30"/>
+      <path stroke="var(--mint)" opacity=".5" d="M8 30Q28 50 48 30T88 30T128 30T168 30T208 30T248 30T280 30"/>
+      <path stroke="var(--azure)" d="M70 30C90 30 86 68 108 68Q128 52 148 68T188 68T228 68T268 68"/>
+      <path stroke="var(--iris)" d="M112 30C132 30 128 104 150 104Q170 88 190 104T230 104C250 104 246 30 268 30"/>
+      <path stroke="var(--muted)" stroke-dasharray="4 4" d="M180 120H280"/>
+    </svg>
+    <div class="item hov"><svg class="hx live" viewBox="0 0 22 12" style="color:var(--azure)"></svg><div>Azure<small>Profiling the reader · 1m 02s</small></div></div>
+    <div class="item"><svg class="hx" viewBox="0 0 22 12" style="color:var(--iris)"></svg><div>Iris<small>Done · compared 2 builds</small></div></div>
+    <div class="item"><svg class="hx" viewBox="0 0 22 12" style="color:var(--rose)"></svg><div>Rose<small>Waiting for Azure</small></div></div>
+    <div class="item"><svg class="hx" viewBox="0 0 22 12" style="color:var(--moss)"></svg><div>Moss<small>Queued</small></div></div>
+    <div class="item"><span style="color:var(--muted)">┄</span><div>cargo test replay<small>Command · 0:42</small></div></div>
+  </aside>
+  <section class="settings">
+    <h2>Appearance</h2>
+    <div class="minis" id="minis"></div>
+    <div class="card">
+      <div class="set">Mode<span class="seg" id="seg"></span></div>
+      <div class="set">Chat font<span class="seg"><span class="on">Theme</span><span>Inter</span><span>System</span></span></div>
+      <div class="set">Size<span>14 pt</span></div>
+    </div>
+  </section>
+</div>
+<script>
+const THEMES = [
+  {id:'instrument',name:'Instrument',modes:['light','dark'],note:'The current default. Cool neutrals, mint Astra, rounded floating panes.'},
+  {id:'gouache',name:'Gouache',modes:['light','dark'],note:'Opaque matte paint on cold-press paper: ultramarine selection, vermilion send, uneven painted corners, hard offset shadows, serif text.'},
+  {id:'cyber',name:'Cyberpunk',modes:['dark'],note:'Dark only. Cut corners, cyan structure, magenta state, acid selection, condensed caps, static scanlines, glowing strands.'},
+  {id:'blue',name:'Blueprint',modes:['light','dark'],note:'A drafting sheet: 24 pt grid, dashed strands and rails, square corners, registration ticks, DIN lettering.'},
+  {id:'zine',name:'Zine',modes:['light'],note:'Light only. Two-ink print: navy and pink, heavy outlines, offset shadows, halftone in the corners, slab headings.'},
+  {id:'ledger',name:'Ledger',modes:['light','dark'],note:'An edited page: serif everywhere, hairlines instead of panes, the prompt as a headline, very slow strand.'}
+];
+/* the default is a value like any other */
+const style = document.createElement('style');
+style.textContent = `.win[data-theme=instrument][data-mode=light]{--canvas:#fff;--side:#f5f6f8;--surface:#fff;--composer:#fff;--well:#eef0f3;--ink:#17191d;--output:#4a4e57;--muted:#656a74;--line:rgb(20 26 40/.08);--compline:rgb(20 26 40/.14);--hover:rgb(20 26 40/.04);--sel:rgb(20 26 40/.085);--tint:rgb(20 26 40/.05);--bubble:rgb(20 26 40/.05);--mint:#00846a;--azure:#1f6fd6;--iris:#6552dc;--rose:#bf3a82;--moss:#527d12}
+.win[data-theme=instrument][data-mode=dark]{--canvas:#131417;--side:#1b1d21;--surface:#212328;--composer:#212328;--well:#0e0f11;--ink:#eeeff2;--output:#b4b7bf;--muted:#9195a0;--line:rgb(255 255 255/.07);--compline:rgb(255 255 255/.12);--hover:rgb(255 255 255/.045);--sel:rgb(255 255 255/.11);--tint:rgb(255 255 255/.06);--bubble:rgb(255 255 255/.06);--mint:#4fe0bf;--azure:#6db3ff;--iris:#aa9dff;--rose:#ff8fc6;--moss:#b6d968}`;
+document.head.append(style);
+
+const wave = (p) => `M${-22+p} 6Q${-16.5+p} ${1} ${-11+p} 6T${p} 6T${11+p} 6T${22+p} 6T${33+p} 6T${44+p} 6`;
+const flip = (d) => d.replace('Q' , 'Q').replace(/Q([-\d.]+) 1 /, 'Q$1 11 ');
+document.querySelectorAll('.hx').forEach(s => s.innerHTML = `<g><path d="${wave(0)}"/><path d="${flip(wave(0))}"/></g>`);
+
+const win = document.getElementById('win'), bar = document.getElementById('bar');
+const q = new URLSearchParams(location.search);
+let theme = q.get('theme') || 'instrument', mode = q.get('mode') || 'dark', view = q.get('view') || 'chat';
+function btn(label, on, act, off) {
+  const b = document.createElement('button'); b.textContent = label; b.setAttribute('aria-pressed', on); b.disabled = !!off; b.onclick = act; bar.append(b);
+}
+function render() {
+  const t = THEMES.find(x => x.id === theme);
+  const shown = t.modes.includes(mode) ? mode : t.modes[0];
+  Object.assign(win.dataset, {theme, mode:shown, view});
+  win.style.zoom = Math.min(1, (innerWidth - 28) / 1200);
+  bar.replaceChildren();
+  THEMES.forEach(x => btn(x.name, x.id === theme, () => { theme = x.id; render(); }));
+  bar.insertAdjacentHTML('beforeend', '<span class="gap"></span>');
+  ['light','dark'].forEach(m => btn(m, shown === m, () => { mode = m; render(); }, !t.modes.includes(m)));
+  bar.insertAdjacentHTML('beforeend', '<span class="gap"></span>');
+  ['chat','settings'].forEach(v => btn(v, view === v, () => { view = v; render(); }));
+  document.getElementById('note').textContent = t.note;
+  document.getElementById('seg').innerHTML = ['System','Light','Dark'].map(s => `<span class="${s.toLowerCase() === shown ? 'on' : ''}">${s}</span>`).join('');
+  document.getElementById('minis').innerHTML = THEMES.map(x => {
+    const m = x.modes.includes(shown) ? shown : x.modes[0];
+    return `<div><div class="win-mini" data-t="${x.id}" data-m="${m}"></div><div class="cap">${x.name}<em>${x.modes.length === 1 ? x.modes[0] + ' only' : ''}</em></div></div>`;
+  }).join('');
+  /* each miniature reads its own theme's values */
+  document.querySelectorAll('.win-mini').forEach(el => {
+    const probe = document.createElement('div'); probe.className = 'win'; probe.dataset.theme = el.dataset.t; probe.dataset.mode = el.dataset.m;
+    probe.style.cssText = 'position:absolute;visibility:hidden'; document.body.append(probe);
+    const c = getComputedStyle(probe), v = n => c.getPropertyValue(n);
+    el.className = 'mini' + (el.dataset.t === theme ? ' on' : '');
+    el.style.background = v('--canvas'); el.style.borderRadius = v('--rrow');
+    el.innerHTML = `<div class="a" style="background:${v('--side')};border-right:1px solid ${v('--line')}"></div><div class="b"><span style="width:50px;height:11px;align-self:flex-end;background:${v('--bubble') === 'transparent' ? v('--line') : v('--bubble')}"></span><span style="background:${v('--ink')}"></span><span style="width:60%;background:${v('--muted')}"></span><span style="width:40%;background:${v('--mint')}"></span><span style="margin-top:auto;height:15px;border:1px solid ${v('--compline')};background:${v('--composer')};border-radius:${v('--rrow')}"></span></div>`;
+    probe.remove();
+  });
+}
+render();
+addEventListener('resize', render);
+window.show = (t, m, v) => { theme = t; mode = m; view = v; render(); };
+</script>
+</body>
+</html>
