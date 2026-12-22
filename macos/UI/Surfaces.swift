@@ -302,10 +302,4 @@ struct HelixTitle: ViewModifier {
 
 extension View {
     func helixTitle(_ size: CGFloat) -> some View { modifier(HelixTitle(size: size)) }
-
-    /// The theme's hard shadow, on a filled shape behind the content.
-    func helixLift() -> some View {
-        let lift = HelixStyle.current.lift
-        return shadow(color: lift?.color ?? .clear, radius: 0, x: lift?.x ?? 0, y: lift?.y ?? 0)
-    }
 }

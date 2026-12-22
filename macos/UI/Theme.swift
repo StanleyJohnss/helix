@@ -39,7 +39,7 @@ struct HelixStyle: Identifiable, Equatable {
     var texture = Texture.none
     var decor = Decor.none
     var mark = Mark.none
-    /// Hard shadow under panes and the composer. The default keeps its soft one.
+    /// Hard shadow under the composer. The default keeps its soft one.
     var lift: HelixLift?
     /// Copies of the title behind it: a print offset, a split channel.
     var echo: [HelixEcho] = []
