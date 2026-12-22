@@ -601,7 +601,8 @@ struct BrowserChecks {
             throw HelixBrowserError("The second field has no click coordinates.")
         }
         if capture {
-            let screenshot = try await run("snapshot", ["rect": ["x": 50, "y": height - 75, "width": 200, "height": 60]])
+            let area = ["x": 50, "y": height - 75, "width": 200, "height": 60]
+            let screenshot = try await run("snapshot", ["rect": area, "compare": "start"])
             try require(screenshot["image_base64"] is HelixSnapshotPayload && screenshot["width"] as? Int == 200 &&
                         screenshot["height"] as? Int == 60,
                         (screenshot["error"] as? String) ?? "Unexpected screenshot dimensions")
@@ -612,6 +613,9 @@ struct BrowserChecks {
                   center.greenComponent > 0.8, center.redComponent < 0.65, center.blueComponent < 0.65 else {
                 throw HelixBrowserError("Snapshot pixels missed the window-relative scroll target")
             }
+            guard let token = screenshot["snapshot_id"] as? String else { throw HelixBrowserError("No snapshot ID") }
+            let repeated = try await run("snapshot", ["rect": area, "compare": token])
+            try require(repeated["unchanged"] as? Bool == true, "The static scroll target changed")
             print("Verified live — 200 × 60 crop from an isolated window with more than 320 controls")
         }
         let wheel = try await run("scroll", ["x": 150, "y": height - 45, "dx": -12, "dy": 48, "element": NSNull()])

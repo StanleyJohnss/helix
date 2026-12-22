@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CryptoKit
 import ScreenCaptureKit
 
 struct HelixMacFocus<Element: Equatable>: Equatable {
@@ -70,12 +71,45 @@ final class HelixMacControl {
     private var selections: [String: HelixMacSelection<AXUIElement>] = [:]
     private var observed: Target?
     private var captured: ScreenWindow?
+    // Keep one comparison token per control session. No pixels or capture
+    // resources survive the request. A missing baseline always gives a PNG.
+    private struct Comparison: Equatable {
+        let window: ScreenWindow
+        let area: CGRect
+        let format: CGBitmapInfo
+        let space: CGColorSpace
+        let pixels: SHA256.Digest
+
+        @concurrent static func make(_ image: CGImage, window: ScreenWindow, area: CGRect) async -> Self? {
+            guard !Task.isCancelled, image.bitsPerPixel == 32, image.bitsPerComponent == 8,
+                  image.width == Int(area.width), image.height == Int(area.height),
+                  image.decode == nil, let space = image.colorSpace, space.model == .rgb,
+                  let bytes = image.dataProvider?.data, CFDataGetLength(bytes) >= image.height * image.bytesPerRow
+                else { return nil }
+            // ScreenCaptureKit pads both the rows and the end of an IOSurface.
+            // Only visible pixels should affect this comparison.
+            let width = image.width * 4
+            let data = Data(referencing: bytes as NSData)
+            var hash = SHA256()
+            if width == image.bytesPerRow {
+                hash.update(data: data.prefix(width * image.height))
+            } else {
+                for y in 0..<image.height {
+                    let offset = y * image.bytesPerRow
+                    hash.update(data: data[offset..<(offset + width)])
+                }
+            }
+            return Self(window: window, area: area, format: image.bitmapInfo, space: space, pixels: hash.finalize())
+        }
+    }
+    private var comparison: (id: String, frame: Comparison)?
     private let focusError = HelixBrowserError("The app, window or field changed. Read the foreground window again.")
 
     func reset() {
         selections.removeAll()
         observed = nil
         captured = nil
+        comparison = nil
     }
 
     private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -488,8 +522,21 @@ final class HelixMacControl {
         func current() -> Bool { active() && frontWindow(bundle) == target }
         let image = try await captureImage(target, rect, current)
         guard active() else { throw CancellationError() }
-        var result = try await HelixBrowserSafety.png(image, rect: rect)
+        let token = request["compare"] as? String
+        let frame = token == nil ? nil : await Comparison.make(image, window: target, area: rect)
+        guard active() else { throw CancellationError() }
+        var result: [String: Any]
+        if let frame, let comparison, token == comparison.id, comparison.frame == frame {
+            result = ["ok": true, "unchanged": true, "snapshot_id": comparison.id]
+        } else {
+            result = try await HelixBrowserSafety.png(image, rect: rect)
+        }
         guard current() else { throw focusError }
+        if let frame, result["snapshot_id"] == nil {
+            let id = UUID().uuidString
+            comparison = (id, frame)
+            result["snapshot_id"] = id
+        }
         observed = nil
         captured = target
         result["window_width"] = target.frame.width
