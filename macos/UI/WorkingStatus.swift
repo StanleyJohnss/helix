@@ -34,9 +34,49 @@ struct HelixWait {
         return wake.formatted(date: Calendar.current.isDateInToday(wake) ? .omitted : .abbreviated, time: .shortened)
     }
 
-    var title: String {
+    var title: String { title(naming: nil) }
+
+    func title(naming target: String?) -> String {
+        let reason = target.map { "Waiting for “\($0)”" } ?? reason
         guard let time = wakeTime else { return reason }
-        return timerOnly ? "Resumes at " + time : reason + " · until " + time
+        return timerOnly ? "Waiting until " + time : reason + " · until " + time
+    }
+}
+
+/// What the run is doing now. The header, the last line of the strand and the
+/// line over the composer all read it, so they can never disagree.
+@MainActor struct HelixRunStatus {
+    let wait: HelixWait
+    let progress: HelixRunProgress
+    let state: HelixState
+    /// A wait costs nothing unless agents work through it.
+    let quiet: Bool
+
+    init(_ run: HelixObject, in session: HelixSession) {
+        wait = HelixWait(run)
+        let agents = session.snapshot.rows("subagents").contains { $0.string("status") == "running" }
+        quiet = ["waiting", "paused"].contains(run.string("status")) && !agents
+        switch run.string("status") {
+        case _ where !session.connected:
+            (progress, state) = (.init(label: "Reconnecting"), .queue)
+        case "paused":
+            (progress, state) = (.init(label: "Paused"), .wait)
+        case "waiting" where wait.forAnswer:
+            (progress, state) = (.init(label: "Waiting for your answer"), .ask)
+        case "waiting":
+            (progress, state) = (.init(label: wait.title(naming: Self.awaited(run, in: session)), detail: wait.note), .wait)
+        case let status:
+            progress = .live(run, history: session.snapshot.rows("events"), background: HelixWorkingStatus.background(in: session))
+            state = status == "running" ? .run : .queue
+        }
+    }
+
+    /// The agent or command a wait names, by its title.
+    private static func awaited(_ run: HelixObject, in session: HelixSession) -> String? {
+        let parts = run.string("wait_for").split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2, let kind = ["child": HelixActivityItem.Kind.subagent, "job": .command][parts[0]],
+              let row = session.snapshot.rows(kind.rawValue).first(where: { $0.recordID == parts[1] }) else { return nil }
+        return HelixActivityItem(kind: kind, record: row, thread: run.string("thread")).title
     }
 }
 
@@ -67,49 +107,29 @@ struct HelixWait {
         return labels.joined(separator: " · ")
     }
 
-    private func status(_ wait: HelixWait) -> (progress: HelixRunProgress, state: HelixState) {
-        if !session.connected { return (.init(label: "Reconnecting"), .queue) }
-        if paused { return (.init(label: "Paused"), .wait) }
-        if waiting {
-            if wait.forAnswer { return (.init(label: "Waiting for your answer"), .ask) }
-            return (.init(label: wait.title, detail: wait.note), .wait)
-        }
-        let progress = HelixRunProgress.live(run, history: session.snapshot.rows("events"),
-                                             background: Self.background(in: session))
-        return (progress, run.string("status") == "ready" ? .queue : .run)
-    }
-
     var body: some View {
-        let wait = HelixWait(run)
-        let (progress, state) = status(wait)
-        let agents = HelixActivityItem.items(.subagent, in: session).filter(\.running)
-        let commands = HelixActivityItem.items(.command, in: session).filter(\.running).count
+        let status = HelixRunStatus(run, in: session)
+        let busy = HelixActivityItem.items(.subagent, in: session).filter(\.running)
+            + HelixActivityItem.items(.command, in: session).filter(\.running)
         HStack(spacing: 8) {
             Button { details.toggle() } label: {
                 HStack(spacing: 9) {
-                    HelixStrand(state: state)
-                    HelixLiveLabel(progress: progress)
+                    HelixStrand(state: status.state)
+                    HelixLiveLabel(progress: status.progress).helixLit(status.state == .run)
                     Group {
-                        // A wait costs nothing unless agents work through it.
-                        if waiting || paused {
-                            if agents.isEmpty { Text("no model requests").lineLimit(1) }
-                        } else { HelixElapsed(started: run.number("started")) }
+                        if status.quiet { Text("no model requests").lineLimit(1) }
+                        else { HelixElapsed(started: run.number("started")) }
                     }
                     .font(type.regular(12)).foregroundStyle(Color.helixMuted)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(progress.detail.isEmpty ? "Show task status" : progress.detail)
-            .popover(isPresented: $details, arrowEdge: .top) { summary(wait, progress: progress) }
-            Spacer(minLength: 4)
-            if !agents.isEmpty {
-                chip(agents.count == 1 ? "1 agent" : "\(agents.count) agents") { HelixPips(hues: agents.map(\.hue)) }
-            }
-            if commands > 0 {
-                chip(commands == 1 ? "1 command" : "\(commands) commands") { HelixPips(hues: [.machine]) }
-            }
-            if session.connected && (paused || (waiting && wait.canWake)) {
+            .help(status.progress.detail.isEmpty ? "Show task status" : status.progress.detail)
+            .popover(isPresented: $details, arrowEdge: .top) { summary(status.wait, progress: status.progress) }
+            Spacer(minLength: 4).layoutPriority(-2)
+            if !busy.isEmpty { chips(busy).layoutPriority(-1) }
+            if session.connected && (paused || (waiting && status.wait.canWake)) {
                 Button(paused ? "Resume" : "Wake") { session.wake(run) }
                     .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
                     .fixedSize()
@@ -120,17 +140,29 @@ struct HelixWait {
         .font(type.regular(13))
         .foregroundStyle(Color.helixConversation)
         .padding(.leading, 14).padding(.trailing, 6)
-        .frame(height: 36)
+        .frame(height: 38)
     }
 
-    private func chip<Mark: View>(_ label: String, @ViewBuilder mark: () -> Mark) -> some View {
-        Button { session.showActivity() } label: {
-            HStack(spacing: 6) { mark(); Text(label).monospacedDigit() }
+    /// Every running agent and command has its own way in. Titles give way
+    /// to the strands, and the strands to a count, as the room gets smaller.
+    private func chips(_ items: [HelixActivityItem]) -> some View {
+        ViewThatFits(in: .horizontal) {
+            if items.count < 4 { HStack(spacing: 4) { ForEach(items) { HelixWorkChip(item: $0, titled: true, open: open) } } }
+            if items.count < 7 { HStack(spacing: 2) { ForEach(items) { HelixWorkChip(item: $0, titled: false, open: open) } } }
+            Button { session.showActivity() } label: {
+                HStack(spacing: 6) {
+                    HelixPips(hues: Array(items.prefix(3).map(\.hue)))
+                    Text(String(items.count)).monospacedDigit()
+                }
+            }
+            .buttonStyle(HelixSoftButtonStyle(ink: .helixOutput))
+            .fixedSize()
+            .help("Show activity")
+            .accessibilityLabel("Show activity, \(items.count) running")
         }
-        .buttonStyle(HelixSoftButtonStyle(ink: .helixOutput))
-        .fixedSize()
-        .help("Show activity")
     }
+
+    private func open(_ item: HelixActivityItem) { session.showActivity(item) }
 
     private func summary(_ wait: HelixWait, progress: HelixRunProgress) -> some View {
         VStack(alignment: .leading, spacing: 11) {
@@ -163,5 +195,33 @@ struct HelixWait {
         }
         .font(type.regular(13))
         .padding(16).frame(width: 326)
+    }
+}
+
+private struct HelixWorkChip: View {
+    @Environment(\.helixType) private var type
+    let item: HelixActivityItem
+    let titled: Bool
+    let open: (HelixActivityItem) -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button { open(item) } label: {
+            HStack(spacing: 7) {
+                HelixStrand(state: .run, hue: item.hue)
+                if titled { Text(verbatim: item.title.count > 24 ? item.title.prefix(23) + "…" : item.title).fixedSize() }
+            }
+            .font(type.regular(12.5))
+            .foregroundStyle(hover ? Color.helixConversation : .helixOutput)
+            .padding(.leading, titled ? 8 : 6).padding(.trailing, titled ? 10 : 6)
+            .frame(height: 26)
+            .background(hover ? Color.helixPress : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .modifier(HelixEntrance(active: true))
+        .help(item.title)
+        .accessibilityLabel(item.title + ", working")
     }
 }

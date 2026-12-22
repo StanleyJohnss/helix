@@ -43,11 +43,11 @@ struct PlannerList<Create: View>: View {
     let changing: Bool
     let runNow: (PlannerSchedule) -> Void
     let delete: (PlannerSchedule) -> Void
+    let setActive: (PlannerSchedule, Bool) -> Void
     @ViewBuilder let create: () -> Create
 
     private var narrow: Bool { width < 650 }
-    private var inset: CGFloat { min(42, max(16, width * 0.04)) }
-    private var column: CGFloat { min(225, (width - 2 * inset) * 0.25) }
+    private var inset: CGFloat { max(min(42, max(16, width * 0.04)), (width - 744) / 2) }
 
     var body: some View {
         let matches = tasks.filter { query.matches($0, in: context) }.sorted(by: query.precedes)
@@ -55,7 +55,7 @@ struct PlannerList<Create: View>: View {
         let past = matches.filter(\.ended)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
-                Text("Scheduled")
+                Text("Schedules")
                     .font(type.medium(narrow ? 21 : 24))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
@@ -64,6 +64,12 @@ struct PlannerList<Create: View>: View {
             }
             .padding(.horizontal, inset)
             .padding(.top, narrow ? 10 : 18)
+            Text("The service runs these with the window closed. A missed run catches up once.")
+                .font(type.regular(13))
+                .foregroundStyle(Color.helixMuted)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, inset)
+                .padding(.top, 4)
             if narrow && !tasks.isEmpty {
                 controls.padding(.horizontal, inset).padding(.top, 16)
             }
@@ -83,17 +89,6 @@ struct PlannerList<Create: View>: View {
                     Button("Clear filters") { query = PlannerQuery() }
                 }
             } else {
-                if !narrow {
-                    HStack(spacing: 16) {
-                        Text("Task").frame(maxWidth: .infinity, alignment: .leading)
-                        Text("Next run").frame(width: column, alignment: .leading)
-                        Text("Schedule").frame(width: column, alignment: .leading)
-                    }
-                    .foregroundStyle(Color.helixOutput)
-                    .font(type.medium(13))
-                    .padding(.horizontal, inset + 12)
-                    .padding(.top, 22)
-                }
                 TimelineView(.everyMinute) { tick in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
@@ -123,8 +118,9 @@ struct PlannerList<Create: View>: View {
 
     private func rows(_ tasks: [PlannerSchedule], now: Date) -> some View {
         ForEach(tasks) { task in
-            PlannerRow(task: task, context: context, column: narrow ? nil : column,
-                       now: now, selected: selected == task.id) {
+            PlannerRow(task: task, context: context, narrow: narrow, now: now,
+                       selected: selected == task.id, changing: changing,
+                       setActive: { setActive(task, $0) }) {
                 selected = task.id
             }
             .contextMenu {
@@ -189,17 +185,21 @@ private struct PlannerRow: View {
     @Environment(\.helixType) private var type
     let task: PlannerSchedule
     let context: PlannerContext
-    let column: CGFloat?
+    let narrow: Bool
     let now: Date
     let selected: Bool
+    let changing: Bool
+    let setActive: (Bool) -> Void
     let open: () -> Void
     @State private var hover = false
 
     private var issue: String? { task.status == "active" ? context.planIssue(for: task) : nil }
+    private var off: Bool { task.ended || task.status == "paused" }
+    private var icon: HelixIcon { task.gmail != nil ? .inbox : task.wake ? .moon : .clock }
 
     private var next: String {
         if task.activeRun != nil { return task.last?.status.capitalized ?? "In progress" }
-        if task.ended || task.status == "paused" { return task.status.capitalized }
+        if off { return task.status.capitalized }
         if issue != nil { return "Needs setup" }
         if task.blocked != nil { return "Waiting" }
         if task.pending != nil { return "Pending" }
@@ -208,57 +208,59 @@ private struct PlannerRow: View {
 
     var body: some View {
         let warning = issue ?? task.blocked
-        let timing = task.timing + (task.zone == TimeZone.current.identifier ? "" : " · " + task.zone)
-        Button(action: open) {
-            HStack(alignment: .firstTextBaseline, spacing: 16) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(verbatim: task.title)
-                        .font(type.regular(14))
-                        .foregroundStyle(Color.helixConversation)
-                        .lineLimit(2)
-                    if column == nil {
-                        Text(next + " · " + timing)
-                            .foregroundStyle(warning == nil ? Color.helixOutput : Color.helixAmber)
+        let timing = [task.timing + (task.zone == TimeZone.current.identifier ? "" : ", " + task.zone),
+                      task.wake ? "asks the Mac to wake" : nil,
+                      context.projects.isEmpty ? nil : context.projectName(task.project)]
+            .compactMap { $0 }.joined(separator: ", ")
+        let nextText = Text(next)
+            .font(type.regular(12))
+            .foregroundStyle(warning != nil ? Color.helixAmber : off ? .helixMuted : .helixOutput)
+        HStack(spacing: 14) {
+            Button(action: open) {
+                HStack(spacing: 14) {
+                    HelixGlyph(icon).foregroundStyle(Color.helixMuted)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: task.title)
+                            .font(type.medium(13))
+                            .foregroundStyle(off ? Color.helixMuted : .helixConversation)
                             .lineLimit(2)
-                    }
-                    if !context.projects.isEmpty {
-                        Text(verbatim: context.projectName(task.project))
+                        Text(verbatim: timing)
                             .font(type.regular(12))
-                            .lineLimit(1)
+                            .foregroundStyle(Color.helixMuted)
+                            .lineLimit(2)
+                        if narrow { nextText }
+                        if task.last?.status == "failed", task.last?.revision == task.revision {
+                            Label("Last run failed", systemImage: "exclamationmark.circle")
+                                .font(.callout).foregroundStyle(Color.helixAmber)
+                        }
                     }
-                    if task.last?.status == "failed", task.last?.revision == task.revision {
-                        Label("Last run failed", systemImage: "exclamationmark.circle")
-                            .font(.callout).foregroundStyle(Color.helixAmber)
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if !narrow { nextText }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                if let column {
-                    Text(next)
-                        .foregroundStyle(warning == nil ? Color.helixOutput : Color.helixAmber)
-                        .frame(width: column, alignment: .leading)
-                    Text(timing).frame(width: column, alignment: .leading)
-                }
+                .multilineTextAlignment(.leading)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
             }
-            .foregroundStyle(Color.helixOutput)
-            .multilineTextAlignment(.leading)
-            .font(type.regular(13))
-            .padding(.horizontal, 12)
-            .padding(.vertical, column == nil ? 10 : 16)
-            .frame(minHeight: 54)
-            .background(selected ? Color.helixPanel : hover ? Color.helixTint : .clear,
-                        in: RoundedRectangle(cornerRadius: 11))
-            .overlay {
-                if selected {
-                    RoundedRectangle(cornerRadius: 11).strokeBorder(Color.helixOutput.opacity(0.6), lineWidth: 1)
-                }
-            }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            Toggle(task.title, isOn: Binding(get: { task.status == "active" }, set: setActive))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(Color.helixMint)
+                .labelsHidden()
+                // Pausing cancels a current run, so that stays in the details.
+                .disabled(changing || !task.canEdit || task.activeRun != nil)
+                .accessibilityLabel("Run " + task.title + " on schedule")
+                .help(task.activeRun != nil ? "Open the task to change it while it runs"
+                      : task.status == "paused" ? "Resume this schedule" : "Pause this schedule")
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 56)
+        .background(selected ? Color.helixSelection : hover ? Color.helixHover : .clear,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onHover { hover = $0 }
         .help(warning ?? task.title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .padding(.vertical, 3)
+        .padding(.vertical, 2)
         .overlay(alignment: .bottom) { Color.helixLine.frame(height: 0.5) }
     }
 }

@@ -33,6 +33,29 @@ extension View {
     }
 }
 
+/// Lets a new row arrive without animating the layout around it, so a long
+/// chat keeps its scroll position.
+struct HelixEntrance: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var shown: Bool
+    private let rise: CGFloat
+
+    init(active: Bool, rise: CGFloat = 6) {
+        _shown = State(initialValue: !active)
+        self.rise = rise
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(shown || reduceMotion ? 1 : 0)
+            .offset(y: shown || reduceMotion ? 0 : rise)
+            .onAppear {
+                guard !shown else { return }
+                withAnimation(reduceMotion ? nil : HelixMotion.out) { shown = true }
+            }
+    }
+}
+
 private struct HelixMotionModifier<V: Equatable>: ViewModifier {
     let animation: Animation
     let value: V

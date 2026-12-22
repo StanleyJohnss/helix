@@ -183,8 +183,8 @@ def scenario(home):
         {"cmd": "inspect"},
         {"cmd": "pressQuestion", "control": "back"},
         {"cmd": "pressQuestion", "control": "option-1"},
-        {"cmd": "pressQuestion", "control": "submit"},
-        {"cmd": "pressQuestion", "control": "skip"},
+        # One click answers and turns the page.
+        {"cmd": "pressQuestion", "control": "skip-last"},
         {"cmd": "wait", "status": "completed"},
     ], accessibility=True)
     restored, reading, older = [row for row in second if "pending" in row]

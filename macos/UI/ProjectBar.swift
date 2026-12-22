@@ -34,8 +34,7 @@ import SwiftUI
                         dismiss()
                         session.assignProject(nil, to: threadID)
                     } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .medium))
+                        HelixGlyph(.x, size: 14)
                             .frame(width: 23, height: 23)
                             .contentShape(Rectangle())
                     }
@@ -67,7 +66,7 @@ import SwiftUI
             pinned.toggle()
         } label: {
             HStack(spacing: 6) {
-                if !inHeader || project == nil { Image(systemName: "folder") }
+                if !inHeader || project == nil { HelixGlyph(.folder) }
                 if !inHeader || project != nil || taskID != nil {
                     Text(title).lineLimit(1).truncationMode(.middle)
                 }
@@ -153,14 +152,14 @@ private struct HelixProjectChoice: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: "folder")
+                HelixGlyph(.folder)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.string("name")).lineLimit(1)
                     Text(item.string("path")).font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 0)
-                if selected { Image(systemName: "checkmark").foregroundStyle(Color.helixMint) }
+                if selected { HelixGlyph(.check).foregroundStyle(Color.helixMint) }
             }
             .padding(.horizontal, 9)
             .frame(height: 42)

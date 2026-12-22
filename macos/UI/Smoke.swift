@@ -182,7 +182,7 @@ import SwiftUI
                     HelixBrowserBroker.shared.toggle()
                 case "shortcut":
                     let key = step.string("key")
-                    let codes: [String: UInt16] = ["f": 3, "1": 18, "w": 13, ".": 47]
+                    let codes: [String: UInt16] = ["f": 3, "k": 40, "1": 18, "w": 13, ".": 47]
                     if key == "w" {
                         guard let web = HelixBrowserBroker.shared.current?.web, web.window === window,
                               window.makeFirstResponder(web) else { throw Failure("Missing browser focus.") }

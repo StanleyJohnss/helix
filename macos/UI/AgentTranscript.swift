@@ -41,7 +41,9 @@ struct HelixAgentHistory {
 @MainActor struct HelixAgentTranscript: View {
     @ObservedObject var session: HelixSession
     let item: HelixActivityItem
-    var compact = false
+    /// The detail page's own sections, scrolled together with the transcript.
+    private let head: AnyView
+    private let tail: AnyView
 
     @State private var history = HelixAgentHistory()
     @State private var before: Int64?
@@ -49,9 +51,18 @@ struct HelixAgentHistory {
     @State private var failedBefore: Int64?
     @State private var retry = 0
     @State private var away = false
-    @State private var following = true
+    @State private var following: Bool
     @State private var jump = 0
     @State private var latestPage = 0
+
+    /// A finished agent opens at its task and result, a running one at its end.
+    init(session: HelixSession, item: HelixActivityItem, head: AnyView, tail: AnyView) {
+        self.session = session
+        self.item = item
+        self.head = head
+        self.tail = tail
+        _following = State(initialValue: item.active)
+    }
 
     private var selected: Bool {
         guard session.current, session.threadID == item.thread, session.activityPresented, case let .activity(current) = session.activityPanel
@@ -83,12 +94,18 @@ struct HelixAgentHistory {
             }
             if selected && history.loaded {
                 conversation
-            } else if selected && error == nil && session.connected {
-                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                Spacer()
+                HelixFadingScroll {
+                    VStack(alignment: .leading, spacing: 12) {
+                        head
+                        if selected && error == nil && session.connected {
+                            ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+                        }
+                        tail
+                    }
+                    .padding(.horizontal, 16).padding(.top, 8)
+                }
             }
-            footer
         }
         .task(id: revision) { await load(before: nil) }
         .task(id: before) {
@@ -120,12 +137,22 @@ struct HelixAgentHistory {
     }
 
     private var conversation: some View {
-        let entries = HelixRow.activity(history.events)
-        return GeometryReader { area in
+        // The task has its own section above.
+        var entries = HelixRow.activity(history.events).filter {
+            $0.string("kind") != "activity" || $0.object("data").string("tool") != "agent"
+        }
+        // So does the final answer of a finished agent.
+        let answer = item.status == "completed" ? item.record.string("summary") : ""
+        if !answer.isEmpty, let last = entries.last, last.string("kind") == "assistant", last.string("text") == answer {
+            entries.removeLast()
+        }
+        return GeometryReader { [entries] area in
             let height = area.size.height
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
+                        head
+                        Text("Transcript").font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
                         if history.hasEarlier {
                             Button(before == nil ? "Show earlier messages" : "Loading earlier messages…") {
                                 following = false
@@ -136,11 +163,12 @@ struct HelixAgentHistory {
                             .frame(maxWidth: .infinity)
                         }
                         if entries.isEmpty {
-                            Text("No messages yet").foregroundStyle(.secondary)
+                            Text(item.active ? "No messages yet" : "Nothing else was recorded").foregroundStyle(.secondary)
                         }
                         ForEach(entries, id: \.transcriptID) { event in
                             HelixAgentMessage(session: session, event: event, item: item) { following = false }
                         }
+                        tail
                         Color.clear.frame(height: 1).id("end")
                     }
                     .padding(.horizontal, 16).padding(.top, 8)
@@ -152,6 +180,8 @@ struct HelixAgentHistory {
                     }, action: { away = $0 })
                 }
                 .coordinateSpace(name: "agent-messages")
+                .overlay(alignment: .bottom) { HelixEdgeFade(edge: .bottom, visible: away) }
+                .overlay(alignment: .bottomTrailing) { if away { jumpButton } }
                 .onChange(of: entries.first?.transcriptID) { old, next in
                     guard let old, let next, next < old else { return }
                     if let anchor = entries.first(where: { $0.transcriptID >= old }) {
@@ -168,36 +198,14 @@ struct HelixAgentHistory {
         }
     }
 
-    @ViewBuilder private var footer: some View {
-        let run = session.runs.first { $0.recordID == item.run && !$0.string("parent").isEmpty }
-        if (!compact && run != nil) || away {
-            Divider()
-            HStack(spacing: 8) {
-                if !compact, let run {
-                    Button("Show Working Folder") {
-                        // A chat may have moved to another project since this run.
-                        guard let current = session.runs.first(where: { $0.recordID == run.recordID }),
-                              let folder = HelixLocalFolder.existing(current.string("cwd")) else {
-                            session.failure = "This working folder is unavailable."
-                            return
-                        }
-                        NSWorkspace.shared.activateFileViewerSelecting([folder])
-                    }
-                    .help(run.string("cwd"))
-                }
-                Spacer(minLength: 0)
-                if away {
-                    HelixIconButton("arrow.down", "Jump to latest message", size: compact ? 24 : 28, circular: true) {
-                        following = true
-                        jump += 1
-                    }
-                    .background(Color.helixSurface, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.helixComposerLine))
-                }
-            }
-            .padding(.horizontal, 14)
-            .frame(height: compact ? 30 : 44)
+    private var jumpButton: some View {
+        HelixIconButton("arrow.down", "Jump to latest message", size: 28, circular: true) {
+            following = true
+            jump += 1
         }
+        .background(Color.helixSurface, in: Circle())
+        .overlay(Circle().strokeBorder(Color.helixComposerLine))
+        .padding(10)
     }
 }
 
@@ -217,9 +225,7 @@ private extension Dictionary where Key == String, Value == Any {
         let text = event.string("text")
         let data = event.object("data")
         let kind = event.string("kind")
-        if kind == "activity" && data.string("tool") == "agent" {
-            bubble("Assignment", text)
-        } else if kind == "user" || kind == "answer" {
+        if kind == "user" || kind == "answer" {
             bubble("You", text, copy: true)
         } else if kind == "assistant" || kind == "commentary" {
             HelixMarkdown(text: text, citations: data.rows("citations"),

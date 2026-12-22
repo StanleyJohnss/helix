@@ -67,7 +67,8 @@ private struct MarkdownAnswer: View, Equatable {
         var groups: [SectionGroup] = []
         for (index, block) in blocks.enumerated() {
             let previous = index > 0 ? blocks[index - 1] : nil
-            let section = MarkdownSection(block: block, previous: previous, type: type, commentary: commentary)
+            let section = MarkdownSection(block: block, previous: previous, type: type, commentary: commentary,
+                                          caret: streaming && index == blocks.count - 1)
             let hosted: Bool
             switch block.kind {
             case .code, .table: hosted = false
@@ -126,11 +127,13 @@ private struct MarkdownSection: View, Equatable {
     let block: MarkdownBlock
     let type: HelixTypography
     let commentary: Bool
+    let caret: Bool
     let gap: CGFloat
     let continuedQuotes: Int
 
-    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, commentary: Bool) {
+    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, commentary: Bool, caret: Bool = false) {
         self.block = block
+        self.caret = caret
         self.type = type
         self.commentary = commentary
         guard let previous else { gap = 0; continuedQuotes = 0; return }
@@ -190,7 +193,8 @@ private struct MarkdownSection: View, Equatable {
     @ViewBuilder private var content: some View {
         switch block.kind {
         case .paragraph:
-            Text(type.styled(block.content, at: type.size))
+            (Text(type.styled(block.content, at: type.size))
+                + Text(verbatim: caret ? "\u{2060}▍" : "").foregroundColor(.helixMint))
                 .font(type.body).lineSpacing(type.leading)
                 .foregroundStyle(commentary || block.nesting.quoteIDs.isEmpty ? ink : .helixOutput)
                 .fixedSize(horizontal: false, vertical: true)

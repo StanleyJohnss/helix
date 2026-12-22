@@ -3,9 +3,10 @@ import SwiftUI
 
 struct HelixRow: Identifiable {
     enum Kind {
-        case user, step, note, summary, answer, research, question, artifact, error, wake
+        case user, said, step, asked, note, summary, answer, research, question, artifact, error, wake, halt, tail
         case header(summary: String, disclosure: Bool)
         case agent(HelixActivityItem)
+        case returned(HelixActivityItem)
         case group(HelixOperationGroup)
         case command(HelixOperation, nested: Bool)
     }
@@ -16,10 +17,11 @@ struct HelixRow: Identifiable {
     /// Steps of one run hang on Astra's strand. It joins only real neighbors.
     var joinsPrevious = false
     var joinsNext = false
+    var rail = HelixRail.Segment()
 
     var isStep: Bool {
         switch kind {
-        case .step, .note, .summary, .wake, .agent, .group, .command: true
+        case .said, .step, .asked, .note, .summary, .wake, .agent, .returned, .group, .command, .halt, .tail: true
         case .user, .answer, .research, .question, .artifact, .error, .header: false
         }
     }
@@ -197,6 +199,10 @@ struct HelixRow: Identifiable {
                         flushCommands()
                         add(.agent(agent), "agent-" + agentID, agent.event, detail: true)
                     }
+                    if isRoot && kind == "job" && ["completed", "failed", "cancelled"].contains(data.string("status")) {
+                        flushCommands()
+                        add(.returned(agent), "return-" + agentID, event, detail: true)
+                    }
                     if !["ask", "artifact", "error"].contains(kind) { continue }
                 }
                 if let operation = HelixOperation(event, runStatus: statuses[runID] ?? "") {
@@ -211,14 +217,15 @@ struct HelixRow: Identifiable {
                 let key = "event-\(id)-\(event.number("id"))"
                 switch kind {
                 case "user" where isRoot:
-                    if first?.number("id") != event.number("id") { add(.user, key, event) }
-                case "answer" where isRoot: add(.user, key, event)
+                    if first?.number("id") != event.number("id") { add(visible ? .said : .user, key, event) }
+                case "answer" where isRoot: add(visible ? .said : .user, key, event)
                 case "assistant" where isRoot: add(.answer, key, event)
                 case "error": add(.error, key, event, detail: !isRoot)
                 case "ask":
                     let question = data.string("question", data.string("question_id"))
                     if let match = answers.first(where: { $0.recordID == question }) {
-                        add(.question, "question-" + question, match, detail: match.string("status") == "answered")
+                        add(visible ? .asked : .question, "question-" + question, match,
+                            detail: match.string("status") == "answered")
                     }
                 case "artifact":
                     let artifact = data.string("artifact_id")
@@ -250,12 +257,19 @@ struct HelixRow: Identifiable {
                     add(.question, "question-" + item.recordID, item, detail: item.string("status") == "answered")
                 }
             }
+            if run.string("status") == "cancelled" && disclosure { add(.halt, "halt-" + id, run, detail: true) }
+            // The live line continues the strand. Text that is arriving
+            // already shows progress at the same place.
+            if run.isActive, rows.count > start, rows[rows.count - 1].isStep, !(run.string("stage") == "streaming" && history.last?.object("data").flag("streaming") == true) {
+                add(.tail, "tail-" + id, run)
+            }
             for item in objects { add(.artifact, "artifact-" + item.string("artifact_id"), item) }
             if !run.string("error").isEmpty && !history.contains(where: { $0.string("kind") == "error" && $0.string("run") == id }) {
                 add(.error, "failure-" + id, ["text": run.string("error")])
             }
             if run.isActive || disclosure || ["failed", "cancelled"].contains(run.string("status")) {
                 let helpers = runs.lazy.filter { $0.string("parent") == id }.count
+                HelixRail.lay(&rows, from: start)
                 // The first page of a long chat holds only part of an old run's steps.
                 let summary = [helpers == 0 ? "" : helpers == 1 ? "1 agent" : "\(helpers) agents",
                                commands == 0 || session.hasEarlier ? "" : commands == 1 ? "1 command" : "\(commands) commands"]
@@ -281,6 +295,8 @@ struct HelixRow: Identifiable {
     private var expanded: [String: Bool] { draft.expanded }
     @State private var away = false
     @State private var seeking: String?
+    /// The part the user has just opened. Only its rows rise into place.
+    @State private var unfolded = Date.distantPast
 
     var body: some View {
         GeometryReader { area in
@@ -503,13 +519,25 @@ struct HelixRow: Identifiable {
     @ViewBuilder private func rail(_ row: HelixRow) -> some View {
         if row.isStep {
             render(row)
-                .padding(.leading, 24)
+                .padding(.leading, row.rail.gutter)
                 .overlay(alignment: .topLeading) {
                     HelixRail(row: row).allowsHitTesting(false).accessibilityHidden(true)
                 }
+                .modifier(HelixEntrance(active: arrives(row)))
         } else {
-            render(row)
+            render(row).modifier(HelixEntrance(active: arrives(row)))
         }
+    }
+
+    private func arrives(_ row: HelixRow) -> Bool {
+        if case .header = row.kind { return false }
+        return Date.now.timeIntervalSince(unfolded) < 0.4
+            || abs(Date.now.timeIntervalSince1970 - Double(row.record.number("at"))) < 2.5
+    }
+
+    private func toggle(_ row: HelixRow) {
+        unfolded = .now
+        row.toggle(session: session, draft: draft)
     }
 
     @ViewBuilder private func render(_ row: HelixRow) -> some View {
@@ -519,45 +547,68 @@ struct HelixRow: Identifiable {
         case .user:
             HelixUserMessage(text: item.string("text"), files: item.object("data").strings("files"))
         case .header(let summary, let disclosure):
+            let status = HelixRunStatus(item, in: session)
             if disclosure {
                 let open = expanded[row.owner] ?? item.isActive
                 Button {
-                    row.toggle(session: session, draft: draft)
+                    toggle(row)
                 } label: {
-                    HelixRunHeader(run: item, summary: summary, open: open)
+                    HelixRunHeader(run: item, summary: summary, status: status, open: open)
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint(open ? "Hide activity" : "Show activity")
             } else {
-                HelixRunHeader(run: item, summary: summary)
+                HelixRunHeader(run: item, summary: summary, status: status)
+            }
+        case .tail:
+            let status = HelixRunStatus(item, in: session)
+            HStack(spacing: 9) {
+                HelixStrand(state: status.state)
+                HelixLiveLabel(progress: status.progress).helixLit(status.state == .run)
+                if status.quiet { Text("no model requests").font(type.regular(12)).foregroundStyle(Color.helixMuted) }
+            }
+            .font(type.regular(13)).frame(minHeight: 22)
+        case .halt:
+            let cut = session.runs.lazy.filter { $0.string("parent") == item.recordID && $0.string("status") == "cancelled" }.count
+            HelixStepLine(icon: .stop, title: "Run stopped",
+                          detail: cut == 0 ? "" : cut == 1 ? "1 agent stopped with it" : "\(cut) agents stopped with it")
+        case .said:
+            VStack(alignment: .leading, spacing: 6) {
+                HelixStepLine(icon: .goal, title: item.string("kind") == "answer" ? "Your answer" : "Your message joined this run",
+                              ink: .helixConversation, at: item.number("at"))
+                HelixSaid(text: item.string("text"), files: item.object("data").strings("files"))
+            }
+        case .asked:
+            let answered = item.string("status") == "answered"
+            let answers = item.object("answers")
+            VStack(alignment: .leading, spacing: 6) {
+                HelixStepLine(icon: .ask, title: child ? "An agent asked you" : "Asked you",
+                              detail: answered ? "" : "no longer needed", ink: .helixConversation, at: item.number("at"))
+                ForEach(item.rows("items"), id: \.recordID) { part in
+                    Text(verbatim: part.string("title")).foregroundStyle(Color.helixOutput)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    // The chat records its own answers as the user's step.
+                    if child, let answer = answers[part.recordID] as? String { HelixSaid(text: answer) }
+                }
+                .font(type.regular(13)).padding(.leading, 25)
+            }
+        case .returned(let agent):
+            HelixReturnRow(agent: agent, result: item.object("data")) {
+                draft.expanded[row.owner] = true
+                session.showActivity(agent)
             }
         case .wake:
             HelixWakeEvent(event: item)
         case .agent(let agent):
-            let detail = agent.progress?.detail ?? ""
-            Button {
+            HelixAgentRow(agent: agent) {
                 draft.expanded[row.owner] = true
                 session.showActivity(agent)
-            } label: {
-                HStack(spacing: 9) {
-                    HelixStrand(state: agent.glyph, hue: agent.hue)
-                    Text(verbatim: agent.title).lineLimit(1).foregroundStyle(Color.helixConversation)
-                    Spacer(minLength: 8)
-                    Text(detail.isEmpty ? agent.state : detail).font(.callout).lineLimit(1)
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
-                }
-                .foregroundStyle(Color.helixMuted)
-                .frame(minHeight: 22)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .help("View agent activity")
-            .accessibilityLabel("Agent · " + agent.title)
-            .accessibilityValue(detail.isEmpty ? agent.state : agent.state + ", " + detail)
         case .group(let group):
             HelixLogButton(icon: group.icon, title: prefix(child, item) + group.title, open: group.open,
-                           failed: group.failed, active: group.running) {
-                row.toggle(session: session, draft: draft)
+                           failed: group.failed, active: group.running,
+                           time: group.failed ? "\(group.failures) failed" : "") {
+                toggle(row)
             }
         case .command(let operation, let nested):
             HelixCommandRow(session: session, operation: operation, open: expanded[row.id] == true,
@@ -603,92 +654,349 @@ struct HelixRow: Identifiable {
     }
 }
 
-/// The strand beside the steps of a run. An agent leaves it as a curve in
-/// the agent's own color and carries that color to its row in the panel.
-private struct HelixRail: View {
+/// The strand beside the steps of a run. An agent leaves it as a lane in its
+/// own color, runs beside it while it works and merges where its result came
+/// back. Each row draws only its own part, so lazy rows stay independent.
+struct HelixRail: View {
     static let spacing: CGFloat = 13
+    private static let y: CGFloat = 11, x: CGFloat = 9
+    private static func lane(_ index: Int) -> CGFloat { 18 + CGFloat(min(index, 5)) * 9 }
+
+    enum Mark { case dot, message, wait, halt, none }
+    struct Lane { let id: String, index: Int, hue: HelixHue }
+    struct Segment {
+        var mark = Mark.dot
+        /// Lanes that cross the row, start on it or end on it.
+        var through: [Lane] = []
+        var opens: Lane?
+        var closes: Lane?
+        /// An agent without a loaded result only marks where it started.
+        var stub = false
+        var gutter: CGFloat = 24
+    }
+
     let row: HelixRow
+
+    static func lay(_ rows: inout [HelixRow], from start: Int) {
+        var open: [Lane] = [], width = 0
+        var closing = Set<String>()
+        for row in rows[start...] {
+            if case .returned(let agent) = row.kind { closing.insert(agent.run) }
+        }
+        for index in rows.indices[start...] {
+            var part = Segment()
+            switch rows[index].kind {
+            case .agent(let agent):
+                let taken = Set(open.map(\.index))
+                let lane = Lane(id: agent.run, index: (0...).first { !taken.contains($0) } ?? 0, hue: agent.hue)
+                part.opens = lane
+                part.through = open
+                part.stub = !agent.active && !closing.contains(agent.run)
+                width = max(width, min(lane.index, 5) + 1)
+                if !part.stub { open.append(lane) }
+            case .returned(let agent):
+                part.closes = open.first { $0.id == agent.run }
+                open.removeAll { $0.id == agent.run }
+                part.through = open
+            case .said, .asked: part = Segment(mark: .message, through: open)
+            case .wake:
+                let waits = rows[index].record.object("data").string("phase") == "waiting"
+                part = Segment(mark: waits ? .wait : .dot, through: open)
+            case .halt: part = Segment(mark: .halt, through: open)
+            case .tail: part = Segment(mark: .none, through: open)
+            default: part.through = open
+            }
+            rows[index].rail = part
+        }
+        for index in rows.indices[start...] { rows[index].rail.gutter = 24 + CGFloat(width) * 9 }
+    }
 
     var body: some View {
         Canvas { context, size in
-            let x: CGFloat = 9, y: CGFloat = 11
-            func line(_ from: CGFloat, _ to: CGFloat) {
+            let x = Self.x, y = Self.y, part = row.rail
+            func line(_ x: CGFloat, _ from: CGFloat, _ to: CGFloat, _ color: Color, dashed: Bool = false) {
                 var path = Path()
                 path.move(to: CGPoint(x: x, y: from))
                 path.addLine(to: CGPoint(x: x, y: to))
-                context.stroke(path, with: .color(.helixMint.opacity(0.5)), lineWidth: 1.5)
+                context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 1.5, lineCap: dashed ? .round : .butt,
+                                                                            dash: dashed ? [1, 4] : []))
             }
-            if row.joinsPrevious { line(0, y) }
-            if row.joinsNext { line(y, size.height) }
-            switch row.kind {
-            case .agent(let agent):
-                var branch = Path()
-                branch.move(to: CGPoint(x: x, y: max(0, y - 9)))
-                branch.addCurve(to: CGPoint(x: 23, y: y), control1: CGPoint(x: x, y: y), control2: CGPoint(x: 14, y: y))
-                context.stroke(branch, with: .color(agent.hue.color), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-            case .wake:
-                let ring = Path(ellipseIn: CGRect(x: x - 3, y: y - 3, width: 6, height: 6))
-                context.fill(ring, with: .color(.helixCanvas))
-                context.stroke(ring, with: .color(.helixMint), lineWidth: 1.5)
-            default:
-                context.fill(Path(ellipseIn: CGRect(x: x - 2.5, y: y - 2.5, width: 5, height: 5)), with: .color(.helixMint))
+            func bend(_ from: CGFloat, _ to: CGFloat, _ color: Color) {
+                var path = Path()
+                path.move(to: CGPoint(x: from, y: 0))
+                path.addCurve(to: CGPoint(x: to, y: y), control1: CGPoint(x: from, y: 8), control2: CGPoint(x: to, y: 3))
+                context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+            }
+            func dot(_ x: CGFloat, _ radius: CGFloat, _ color: Color, ring: Bool = false) {
+                let path = Path(ellipseIn: CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2))
+                context.fill(path, with: .color(ring ? .helixCanvas : color))
+                if ring { context.stroke(path, with: .color(color), lineWidth: 1.5) }
+            }
+            if row.joinsPrevious { line(x, 0, y, .helixMint.opacity(0.5)) }
+            if row.joinsNext { line(x, y, size.height, .helixMint.opacity(part.mark == .wait ? 0.9 : 0.5), dashed: part.mark == .wait) }
+            for lane in part.through {
+                let halted = part.mark == .halt
+                line(Self.lane(lane.index), 0, halted ? y : size.height, lane.hue.color)
+                if halted { square(context, Self.lane(lane.index), 5, lane.hue.color) }
+            }
+            if let lane = part.opens {
+                let to = Self.lane(lane.index)
+                bend(x, to, lane.hue.color)
+                if !part.stub { line(to, y, size.height, lane.hue.color) }
+                dot(to, 2.5, lane.hue.color)
+            } else if let lane = part.closes {
+                bend(Self.lane(lane.index), x, lane.hue.color)
+                dot(x, 2.5, lane.hue.color)
+            } else {
+                switch part.mark {
+                case .dot: dot(x, 2.5, .helixMint)
+                case .wait: dot(x, 3, .helixMint, ring: true)
+                case .halt: square(context, x, 6, .helixMint)
+                case .message:
+                    var path = Path()
+                    path.addLines([CGPoint(x: x, y: y - 4), CGPoint(x: x + 4, y: y), CGPoint(x: x, y: y + 4), CGPoint(x: x - 4, y: y)])
+                    path.closeSubpath()
+                    context.fill(path, with: .color(.helixCanvas))
+                    context.stroke(path, with: .color(.helixMint), style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+                case .none: break
+                }
             }
         }
-        .frame(width: 24)
+        .frame(width: row.rail.gutter)
         .padding(.bottom, row.joinsNext ? -Self.spacing : 0)
+    }
+
+    private func square(_ context: GraphicsContext, _ x: CGFloat, _ side: CGFloat, _ color: Color) {
+        context.fill(Path(roundedRect: CGRect(x: x - side / 2, y: Self.y - side / 2, width: side, height: side), cornerRadius: 1.3),
+                     with: .color(color))
     }
 }
 
-/// Finished work and open questions from other chats, shown where the next
-/// task starts. Nothing appears when there is nothing new.
+/// One plain step: what happened, a quieter detail and its time.
+struct HelixStepLine: View {
+    @Environment(\.helixType) private var type
+    let icon: HelixIcon
+    let title: String
+    var detail = ""
+    var ink = Color.helixOutput
+    var at: Int64 = 0
+
+    var body: some View {
+        HStack(spacing: 9) {
+            HelixGlyph(icon).foregroundStyle(Color.helixMuted)
+            Text(verbatim: title).foregroundStyle(ink).lineLimit(1)
+            if !detail.isEmpty { Text(verbatim: detail).foregroundStyle(Color.helixMuted).lineLimit(1) }
+            Spacer(minLength: 8)
+            if at > 0 {
+                Text(Date(timeIntervalSince1970: Double(at)), style: .time)
+                    .font(type.regular(12)).monospacedDigit().foregroundStyle(Color.helixMuted).fixedSize()
+            }
+        }
+        .font(type.regular(13))
+        .frame(minHeight: 22)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The user's own words inside a run.
+private struct HelixSaid: View {
+    @Environment(\.helixType) private var type
+    let text: String
+    var files: [String] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(files.indices, id: \.self) { index in
+                Label(files[index], systemImage: "paperclip").font(.callout.monospaced()).foregroundStyle(.secondary)
+            }
+            if !text.isEmpty {
+                (Text("You").font(type.regular(11)).foregroundColor(.helixMuted) + Text(verbatim: "  " + text).font(type.regular(13)))
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+        }
+        .foregroundStyle(Color.helixConversation)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .contextMenu { if !text.isEmpty { Button("Copy Message") { HelixFormat.copy(text) } } }
+        .padding(.leading, 25)
+    }
+}
+
+/// A row that opens its agent. The time gives way to a chevron on hover.
+private struct HelixAgentRow: View {
+    @Environment(\.helixType) private var type
+    let agent: HelixActivityItem
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        let progress = agent.progress
+        let detail = progress.map { $0.detail.isEmpty ? $0.label : $0.detail } ?? (agent.status == "completed" ? "Agent returned" : agent.state)
+        Button(action: action) {
+            HStack(spacing: 9) {
+                HelixStrand(state: agent.glyph, hue: agent.hue)
+                Text(verbatim: agent.title).font(type.medium(13)).foregroundStyle(Color.helixConversation)
+                    .lineLimit(1).layoutPriority(1)
+                Text(verbatim: detail).foregroundStyle(agent.running ? Color.helixOutput : .helixMuted)
+                    .lineLimit(1).helixLit(agent.running)
+                    .frame(minWidth: 104, alignment: .leading)
+                Spacer(minLength: 8)
+                ZStack(alignment: .trailing) {
+                    Group {
+                        if agent.active { HelixElapsed(started: agent.record.number("started")) }
+                        else { Text(HelixFormat.elapsed(agent.record.number("ended") - agent.record.number("started"))) }
+                    }
+                    .font(type.regular(12)).monospacedDigit().opacity(hover ? 0 : 1)
+                    HelixGlyph(.chevr, size: 12).opacity(hover ? 1 : 0).offset(x: hover ? 0 : -4)
+                }
+                .fixedSize().layoutPriority(3)
+                .foregroundStyle(Color.helixMuted)
+            }
+            .font(type.regular(13))
+            .frame(minHeight: 22)
+            .helixRowHover(hover)
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .helixMotion(HelixMotion.quick, value: hover)
+        .help("View agent activity")
+        .accessibilityLabel("Agent · " + agent.title)
+        .accessibilityValue(agent.state + ", " + detail)
+    }
+}
+
+/// Where an agent's lane joins the strand again, with what it brought back.
+private struct HelixReturnRow: View {
+    @Environment(\.helixType) private var type
+    let agent: HelixActivityItem
+    let result: HelixObject
+    let action: () -> Void
+    @State private var hover = false
+
+    private var text: AttributedString {
+        switch result.string("status") {
+        case "cancelled": return AttributedString("“\(agent.title)” stopped. Its edits stay in the project.")
+        case "failed":
+            let reason = result.string("error")
+            return AttributedString("“\(agent.title)” failed" + (reason.isEmpty ? "." : ": " + reason))
+        default:
+            let summary = result.string("summary").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !summary.isEmpty else { return AttributedString("“\(agent.title)” returned without a summary.") }
+            let lead = String(summary.prefix(600)).components(separatedBy: "\n\n")
+                .first { !$0.hasPrefix("#") } ?? String(summary.prefix(600))
+            return (try? AttributedString(markdown: lead, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+                ?? AttributedString(lead)
+        }
+    }
+
+    var body: some View {
+        let status = result.string("status")
+        Button(action: action) {
+            HStack(alignment: .top, spacing: 9) {
+                HelixGlyph(status == "cancelled" ? .stop : .merge)
+                    .foregroundStyle(status == "failed" ? Color.helixBad : status == "cancelled" ? .helixMuted : agent.hue.color)
+                    .frame(height: 19)
+                Text(text).foregroundStyle(status == "cancelled" ? Color.helixOutput : .helixConversation)
+                    .lineSpacing(3).lineLimit(4).multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HelixGlyph(.chevr, size: 12).foregroundStyle(Color.helixMuted)
+                    .frame(height: 19).opacity(hover ? 1 : 0).offset(x: hover ? 0 : -4)
+            }
+            .font(type.regular(13))
+            .padding(.vertical, 1.5)
+            .helixRowHover(hover)
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .helixMotion(HelixMotion.quick, value: hover)
+        .help("View agent activity")
+        .accessibilityLabel("Result of " + agent.title)
+        .accessibilityValue(Text(text))
+    }
+}
+
+extension View {
+    /// Step rows light up a little wider than their text.
+    func helixRowHover(_ hover: Bool) -> some View {
+        contentShape(Rectangle())
+            .background {
+                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(hover ? Color.helixHover : .clear)
+                    .padding(.horizontal, -8).padding(.vertical, -4)
+            }
+    }
+}
+
+/// What other chats need, finished or still do, shown where the next task
+/// starts. Nothing appears when there is nothing new.
 @MainActor private struct HelixSinceLastVisit: View {
     @ObservedObject var session: HelixSession
 
+    private func news(_ thread: HelixObject) -> (state: HelixState, note: String, rank: Int)? {
+        if let question = session.preferredQuestion(in: thread.recordID) {
+            return (.ask, question.rows("items").first?.string("title", "Needs an answer") ?? "Needs an answer", 0)
+        }
+        if session.hasApproval(in: thread.recordID) { return (.ask, "Needs your approval", 0) }
+        if session.hasUnreadResult(thread) {
+            return (.done, "Finished " + HelixFormat.date(thread.number("updated")) + ", not read yet", 1)
+        }
+        guard thread.isActive else { return nil }
+        let state = HelixState(thread.string("status")), wait = HelixWait(thread)
+        return (state, state == .wait ? wait.wakeTime == nil ? "Waiting" : wait.title : state.label, 2)
+    }
+
     var body: some View {
-        let asking = Set(session.questions.map { $0.string("thread") })
-        let news = session.threads.filter { asking.contains($0.recordID) || session.hasUnreadResult($0) }
-        if !news.isEmpty {
+        let rows = session.threads.compactMap { thread in news(thread).map { (thread: thread, news: $0) } }
+            .sorted { $0.news.rank < $1.news.rank }
+        if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Since you were last here")
-                    .font(.system(size: 11, weight: .medium)).foregroundStyle(Color.helixMuted)
-                    .padding(.horizontal, 10).frame(height: 24)
-                ForEach(news.prefix(4), id: \.recordID) { thread in
-                    let asks = asking.contains(thread.recordID)
-                    HelixNewsRow(title: thread.string("title", "New Chat"), state: asks ? .ask : .done,
-                                 at: thread.number("updated")) {
-                        if let question = session.preferredQuestion(in: thread.recordID) { session.showQuestion(question) }
-                        else { session.show(.chat(thread.recordID)) }
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.helixMuted)
+                    .padding(.horizontal, 12).frame(height: 26)
+                ForEach(rows.prefix(4), id: \.thread.recordID) { row in
+                    HelixNewsRow(title: row.thread.string("title", "New Chat"), note: row.news.note, state: row.news.state,
+                                 agents: (row.thread["agents"] as? [NSNumber])?.map { HelixHue.agent($0.intValue) } ?? []) {
+                        if let question = session.preferredQuestion(in: row.thread.recordID) { session.showQuestion(question) }
+                        else { session.show(.chat(row.thread.recordID)) }
                     }
                 }
             }
-            .frame(maxWidth: 420)
-            .padding(.top, 14)
+            .frame(maxWidth: 460)
+            .padding(.top, 12)
         }
     }
 }
 
 private struct HelixNewsRow: View {
     let title: String
+    let note: String
     let state: HelixState
-    let at: Int64
+    let agents: [HelixHue]
     let action: () -> Void
     @State private var hover = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 9) {
+            HStack(spacing: 12) {
                 HelixStrand(state: state)
-                Text(verbatim: title).lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: title).font(.system(size: 13, weight: .medium))
+                    Text(verbatim: note).font(.system(size: 12)).foregroundStyle(Color.helixMuted)
+                }
+                .lineLimit(1).multilineTextAlignment(.leading)
                 Spacer(minLength: 8)
-                Text(state == .ask ? "Needs an answer" : HelixFormat.date(at))
-                    .font(.system(size: 11).monospacedDigit()).foregroundStyle(Color.helixMuted)
+                if !agents.isEmpty { HelixPips(hues: agents) }
+                HelixGlyph(.chevr, size: 12).foregroundStyle(Color.helixMuted)
+                    .opacity(hover ? 1 : 0).offset(x: hover ? 0 : -4)
             }
-            .padding(.horizontal, 10).frame(height: 32)
-            .background(hover ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 12).frame(height: 50)
+            .background(hover ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
+        .helixMotion(HelixMotion.quick, value: hover)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -784,27 +1092,18 @@ struct HelixReasoningSummary: View {
 }
 
 struct HelixWakeEvent: View {
-    @Environment(\.helixType) private var type
     let event: HelixObject
 
     var body: some View {
         let data = event.object("data")
         let waiting = data.string("phase") == "waiting"
         let note = data.string("wait_note")
-        let caption = waiting && !note.isEmpty ? "Wait · " + note : event.string("text")
+        let caption = waiting && !note.isEmpty ? note : event.string("text")
         let late = data.number("late_by")
-        let timestamp = Date(timeIntervalSince1970: Double(event.number("at")))
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Image(systemName: waiting ? "clock" : "clock.arrow.circlepath")
-                .frame(width: 16).accessibilityHidden(true)
-            Text(timestamp, style: .time).monospacedDigit().fixedSize()
-            Text(verbatim: caption + (late >= 60 ? " · " + HelixFormat.elapsed(late) + " late" : ""))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .font(type.regular(13))
-        .foregroundStyle(Color.helixOutput)
-        .help(HelixFormat.date(event.number("at")))
+        HelixStepLine(icon: waiting ? .wait : .resume, title: caption,
+                      detail: waiting ? "no model requests" : late >= 60 ? HelixFormat.elapsed(late) + " late" : "",
+                      at: event.number("at"))
+            .help(HelixFormat.date(event.number("at")))
     }
 }
 

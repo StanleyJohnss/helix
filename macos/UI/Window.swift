@@ -5,13 +5,13 @@ import SwiftUI
 struct HelixWindow: View {
     @ObservedObject var session: HelixSession
     @ObservedObject private var browser = HelixBrowserBroker.shared
+    @ObservedObject private var quickOpen = HelixQuickOpenState.shared
     @State private var preferredBrowserWidth: CGFloat?
     @AppStorage("HelixSidebarWidth") private var savedSidebarWidth = 264.0
     @State private var dragStart: CGFloat?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.displayScale) private var scale
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var typography: HelixTypography {
         var type = session.typography
@@ -89,7 +89,8 @@ struct HelixWindow: View {
                             .overlay(alignment: .trailing) {
                                 if !compact {
                                     resizer("Sidebar width", width: sidebarWidth,
-                                            range: Self.sidebarRange.lowerBound...limit, grows: 1) {
+                                            range: Self.sidebarRange.lowerBound...limit, grows: 1,
+                                            reset: { savedSidebarWidth = 264 }) {
                                         savedSidebarWidth = Double($0)
                                     }
                                     .offset(x: 5)
@@ -100,8 +101,12 @@ struct HelixWindow: View {
                     }
                 }
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: panel != nil)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: session.sidebar)
+            .accessibilityHidden(quickOpen.presented)
+            .helixMotion(HelixMotion.slide, value: panel != nil)
+            .helixMotion(HelixMotion.slide, value: session.sidebar)
+            .overlay {
+                if quickOpen.presented { HelixQuickOpen(session: session, size: proxy.size) }
+            }
             .onChange(of: compact, initial: true) { _, value in
                 if value && session.sidebar {
                     // A window resize already moves the sidebar. Do not run a
@@ -120,6 +125,7 @@ struct HelixWindow: View {
                 }
             }
             .onChange(of: session.page) {
+                quickOpen.close()
                 if compact { session.sidebar = false }
             }
             .onChange(of: session.inspector != nil) { _, open in
@@ -150,12 +156,13 @@ struct HelixWindow: View {
     }
 
     private func resizer(_ label: String, width: CGFloat, range: ClosedRange<CGFloat>, grows: CGFloat,
-                         set: @escaping (CGFloat) -> Void) -> some View {
+                         reset: (() -> Void)? = nil, set: @escaping (CGFloat) -> Void) -> some View {
         func clamped(_ value: CGFloat) -> CGFloat { min(range.upperBound, max(range.lowerBound, value.rounded())) }
         return Color.clear
             .frame(width: 7)
             .contentShape(Rectangle())
             .background(HelixResizeCursor())
+            .onTapGesture(count: 2) { reset?() }
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
                     if dragStart == nil { dragStart = width }
@@ -188,7 +195,9 @@ struct HelixWindow: View {
                 HelixIconButton("sidebar.left", "Show Sidebar (⌘B)") { session.sidebar = true }
             }
             if let thread = session.thread {
-                if !session.composingNewChat && !thread.flag("empty") {
+                if session.composingNewChat || thread.flag("empty") {
+                    Text("New chat").fontWeight(.semibold)
+                } else {
                     HelixProjectBar(session: session, draft: session.draft(thread.recordID),
                                     threadID: thread.recordID, inHeader: true)
                         .frame(maxWidth: 144, alignment: .leading)
@@ -200,7 +209,7 @@ struct HelixWindow: View {
                 }
             } else {
                 switch session.page {
-                case .scheduled: EmptyView()
+                case .scheduled: Text("Schedules").fontWeight(.semibold)
                 case .questions: Text("Questions").fontWeight(.semibold)
                 default: EmptyView()
                 }
@@ -407,7 +416,7 @@ private struct HelixDragRegion: NSViewRepresentable {
                 .disabled(!session.connected)
                 if searching {
                     HStack(spacing: 9) {
-                        Image(systemName: "magnifyingglass").frame(width: 18).foregroundStyle(Color.helixMuted)
+                        HelixGlyph(.search).frame(width: 18).foregroundStyle(Color.helixMuted)
                         TextField("Find chats", text: $filter)
                             .textFieldStyle(.plain)
                             .focused($focused)
@@ -421,7 +430,7 @@ private struct HelixDragRegion: NSViewRepresentable {
                 } else {
                     HelixNavRow("Search", "magnifyingglass", hint: "⌘F") { search(true) }
                 }
-                HelixNavRow("Scheduled Tasks", "calendar", selected: session.page == .scheduled, hint: "⌘2") {
+                HelixNavRow("Schedules", "clock", selected: session.page == .scheduled, hint: "⌘2") {
                     session.show(.scheduled)
                 }
                 .disabled(!session.connected)
@@ -458,10 +467,14 @@ private struct HelixDragRegion: NSViewRepresentable {
     @State private var hover = false
 
     private var working: [HelixObject] {
-        session.threads.filter { ["running", "ready"].contains($0.string("status")) }
+        session.threads.filter { ["running", "ready"].contains($0.string("status")) || Self.hasAgents($0) }
     }
     private var waiting: [HelixObject] {
-        session.threads.filter { ["waiting", "paused"].contains($0.string("status")) }
+        session.threads.filter { ["waiting", "paused"].contains($0.string("status")) && !Self.hasAgents($0) }
+    }
+    /// A chat that waits for its own agents is still working.
+    private static func hasAgents(_ thread: HelixObject) -> Bool {
+        !((thread["agents"] as? [NSNumber]) ?? []).isEmpty
     }
     private var schedules: [HelixObject] {
         session.snapshot.rows("schedules").filter { !["finished", "cancelled"].contains($0.string("status")) }
@@ -485,22 +498,37 @@ private struct HelixDragRegion: NSViewRepresentable {
         return parts.joined(separator: ", ")
     }
 
+    private var liveSchedules: Int { schedules.filter { $0.string("status") != "paused" }.count }
+
+    private var stopEffect: String {
+        var parts: [String] = []
+        let runs = working.count + waiting.count
+        if runs > 0 { parts.append("Interrupts " + Self.count(runs, "chat", "chats")) }
+        if liveSchedules > 0 { parts.append((parts.isEmpty ? "Pauses " : "pauses ") + Self.count(liveSchedules, "schedule", "schedules")) }
+        return parts.joined(separator: ", ")
+    }
+
     private var state: HelixState {
         session.stopped || !session.connected ? .stop : !working.isEmpty ? .run : waiting.isEmpty ? .done : .wait
     }
 
     var body: some View {
         Button { presented.toggle() } label: {
-            HStack(spacing: 9) {
+            HStack(spacing: 10) {
                 HelixStrand(state: state, hue: state == .run ? .mint : .machine)
-                Text(title).lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    if !detail.isEmpty {
+                        Text(detail).font(.system(size: 11)).foregroundStyle(Color.helixMuted).lineLimit(1)
+                    }
+                }
                 Spacer(minLength: 4)
-                Text(detail).font(.system(size: 11)).foregroundStyle(Color.helixMuted).lineLimit(1)
+                HelixGlyph(.chevu, size: 12).foregroundStyle(Color.helixFaint)
             }
             .padding(.horizontal, 9)
-            .frame(height: 32)
+            .frame(minHeight: 44)
             .background(presented ? Color.helixSelection : hover ? .helixHover : .clear,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -509,58 +537,56 @@ private struct HelixDragRegion: NSViewRepresentable {
         .accessibilityLabel("Background work")
         .accessibilityValue([title, detail].filter { !$0.isEmpty }.joined(separator: ", "))
         .help("What Helix is doing in every chat")
-        .popover(isPresented: $presented, arrowEdge: .trailing) { details }
+        .popover(isPresented: $presented, arrowEdge: .top) { details }
     }
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 2) {
             let chats = working + waiting
-            if chats.isEmpty {
-                Text(session.stopped ? "The service is stopped. Schedules won’t run." : "Nothing is running.")
+            VStack(alignment: .leading, spacing: 1) {
+                Text("In the background").fontWeight(.semibold).accessibilityAddTraits(.isHeader)
+                Text(session.stopped ? "The service is stopped. Schedules won’t run." : "Keeps going with the window closed")
+                    .font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 9).padding(.vertical, 5)
+            if chats.isEmpty && !session.stopped {
+                Text("Nothing is running.")
                     .foregroundStyle(Color.helixOutput).padding(.horizontal, 9).padding(.vertical, 6)
             }
             ForEach(chats.prefix(8), id: \.recordID) { chat in
+                let agents = (chat["agents"] as? [NSNumber])?.map(\.intValue) ?? []
                 HelixPopoverRow(action: { close { session.show(.chat(chat.recordID)) } }) {
                     HelixStrand(state: HelixState(chat.string("status")))
-                    Text(verbatim: chat.string("title", "New Chat")).lineLimit(1)
+                    explained(chat.string("title", "New Chat"), note(chat, agents: agents.count))
                     Spacer(minLength: 6)
-                    if let time = HelixWait(chat).wakeTime {
-                        Text(time).font(.system(size: 11).monospacedDigit()).foregroundStyle(Color.helixMuted)
-                    }
+                    HelixPips(hues: agents.map(HelixHue.agent))
                 }
             }
-            if let next = schedules.filter({ $0.number("next_due") > 0 }).min(by: { $0.number("next_due") < $1.number("next_due") }) {
+            if let next = schedules.filter({ $0.number("next_due") > 0 && $0.string("status") != "paused" })
+                .min(by: { $0.number("next_due") < $1.number("next_due") }) {
                 HelixPopoverRow(action: { close { session.show(.scheduled) } }) {
-                    Image(systemName: "calendar").frame(width: 18).foregroundStyle(Color.helixMuted)
-                    Text(verbatim: next.string("title")).lineLimit(1)
-                    Spacer(minLength: 6)
-                    Text(plannerStamp(next.number("next_due"), zone: TimeZone.current.identifier))
-                        .font(.system(size: 11).monospacedDigit()).foregroundStyle(Color.helixMuted).lineLimit(1)
+                    HelixGlyph(.clock).frame(width: 18).foregroundStyle(Color.helixMuted)
+                    explained(next.string("title"), "Next run " + stamp(next.number("next_due")))
                 }
             }
             let wake = session.snapshot.object("wake")
             if wake.string("status") == "scheduled", wake.number("at") > 0 {
-                HStack(spacing: 9) {
-                    Image(systemName: "moon").frame(width: 18)
-                    Text(session.fixture ? "Simulated wake" : "Mac wake requested")
-                    Spacer(minLength: 6)
-                    Text(plannerStamp(wake.number("at"), zone: TimeZone.current.identifier))
-                        .font(.system(size: 11).monospacedDigit()).lineLimit(1)
+                let at = wake.number("at")
+                let task = schedules.first { $0.flag("wake") && [at, at + 60].contains($0.number("next_due")) }
+                HelixPopoverRow(action: { close { session.show(.scheduled) } }) {
+                    HelixGlyph(.power).frame(width: 18).foregroundStyle(Color.helixMuted)
+                    explained(session.fixture ? "Simulated wake" : "Mac wake requested",
+                              stamp(at) + (task.map { " for “" + $0.string("title") + "”" } ?? "") + ", not guaranteed")
                 }
-                .foregroundStyle(Color.helixMuted)
-                .padding(.horizontal, 9).frame(height: 30)
             }
             Color.helixLine.frame(height: 1).padding(.vertical, 5)
-            Text("Work continues in the service when the window is closed.")
-                .font(.system(size: 11)).foregroundStyle(Color.helixMuted)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 9).padding(.bottom, 4)
-            action("Close Window", "⌘W") { NSApp.mainWindow?.performClose(nil) }
-            action("Quit Interface", "⌘Q") { NSApp.terminate(nil) }
+            action("Close Window", hint: "⌘W") { NSApp.mainWindow?.performClose(nil) }
+            action("Quit Interface", note: "The service keeps running", hint: "⌘Q") { NSApp.terminate(nil) }
             if session.stopped {
                 action("Start Helix Service") { session.start() }
             } else {
-                action("Stop Helix Service…", ink: .helixBad) { session.confirmStop() }
+                action("Stop Helix Service…", note: stopEffect, ink: .helixBad) { session.confirmStop() }
             }
         }
         .font(.system(size: 13))
@@ -570,10 +596,32 @@ private struct HelixDragRegion: NSViewRepresentable {
         .background(Color.helixPopover)
     }
 
-    private func action(_ title: String, _ hint: String = "", ink: Color = .helixConversation,
+    private func note(_ chat: HelixObject, agents: Int) -> String {
+        switch chat.string("status") {
+        case "waiting": HelixWait(chat).title
+        case "paused": "Paused"
+        default: agents > 0 ? "Working with " + Self.count(agents, "agent", "agents") : "Working"
+        }
+    }
+
+    private func stamp(_ time: Int64) -> String {
+        plannerStamp(time, zone: TimeZone.current.identifier)
+    }
+
+    private func explained(_ title: String, _ note: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(verbatim: title).lineLimit(1)
+            if !note.isEmpty {
+                Text(verbatim: note).font(.system(size: 11)).foregroundStyle(Color.helixMuted).lineLimit(2)
+            }
+        }
+        .padding(.vertical, note.isEmpty ? 0 : 4)
+    }
+
+    private func action(_ title: String, note: String = "", hint: String = "", ink: Color = .helixConversation,
                         perform: @escaping () -> Void) -> some View {
         HelixPopoverRow(action: { close(perform) }) {
-            Text(title).foregroundStyle(ink)
+            explained(title, note).foregroundStyle(ink)
             Spacer(minLength: 6)
             Text(hint).font(.system(size: 11)).foregroundStyle(Color.helixMuted)
         }
@@ -625,8 +673,8 @@ private struct HelixNavRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 9) {
-                Image(systemName: icon).frame(width: 18).foregroundStyle(Color.helixMuted)
-                Text(title).lineLimit(1)
+                HelixGlyph(icon).frame(width: 18).foregroundStyle(Color.helixMuted)
+                Text(title).lineLimit(1).fontWeight(selected ? .medium : .regular)
                 Spacer(minLength: 2)
                 Text(hint)
                     .font(.system(size: 11)).foregroundStyle(Color.helixMuted)
@@ -652,36 +700,43 @@ private struct HelixNavRow: View {
     @ObservedObject private var accountNames = HelixAccountNames.shared
     @ObservedObject var session: HelixSession
     @State private var hover = false
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let provider = session.provider
         let signedIn = provider.flag("connected") && !provider.flag("pending_removal")
         let title = session.fixture ? "Test session" : accountNames.name(for: provider)
-        Button {
-            hover = false
-            session.openSettings("chatgpt")
-        } label: {
-            HStack(spacing: 9) {
-                if signedIn {
-                    Text(verbatim: String(title.prefix(2)).uppercased())
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .frame(width: 24, height: 24)
-                        .background(Color.helixPress, in: Circle())
-                        .accessibilityHidden(true)
+        let dark = scheme == .dark
+        HStack(spacing: 2) {
+            Button {
+                hover = false
+                session.openSettings("chatgpt")
+            } label: {
+                HStack(spacing: 9) {
+                    if signedIn {
+                        Text(verbatim: String(title.prefix(2)).uppercased())
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .background(Color.helixPress, in: Circle())
+                            .accessibilityHidden(true)
+                    }
+                    Text(verbatim: title).lineLimit(1)
+                    Spacer(minLength: 4)
                 }
-                Text(verbatim: title).lineLimit(1)
-                Spacer(minLength: 4)
-                Image(systemName: "gearshape").accessibilityHidden(true)
+                .foregroundStyle(hover ? Color.helixConversation : .helixOutput)
+                .padding(.horizontal, 9)
+                .frame(height: 36)
+                .background(hover ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
             }
-            .foregroundStyle(hover ? Color.helixConversation : .helixOutput)
-            .padding(.horizontal, 9)
-            .frame(height: 36)
-            .background(hover ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .onHover { hover = $0 }
+            .onDisappear { hover = false }
+            .accessibilityLabel(signedIn ? "Settings for " + title : title)
+            HelixIconButton("circle.lefthalf.filled", dark ? "Switch to Light Appearance" : "Switch to Dark Appearance") {
+                session.appearance.theme = dark ? .light : .dark
+            }
+            .foregroundStyle(Color.helixMuted)
         }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
-        .onDisappear { hover = false }
-        .accessibilityLabel(signedIn ? "Settings for " + title : title)
     }
 }

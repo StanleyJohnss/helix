@@ -381,6 +381,10 @@ enum HelixRestartError: LocalizedError {
         edit.addItem(.separator())
         edit.addItem(withTitle: "Find Chats", action: #selector(findChats), keyEquivalent: "f").target = self
         let view = submenu("View")
+        view.addItem(withTitle: "Quick Open…", action: #selector(quickOpen), keyEquivalent: "k").target = self
+        let activity = view.addItem(withTitle: "Toggle Activity", action: #selector(toggleActivity), keyEquivalent: "i")
+        activity.target = self
+        activity.keyEquivalentModifierMask = [.option, .command]
         view.addItem(withTitle: "Toggle Sidebar", action: #selector(toggleSidebar), keyEquivalent: "b").target = self
         let alternate = view.addItem(withTitle: "Toggle Sidebar", action: #selector(toggleSidebar), keyEquivalent: "s")
         alternate.target = self
@@ -388,7 +392,7 @@ enum HelixRestartError: LocalizedError {
         alternate.isHidden = true
         alternate.allowsKeyEquivalentWhenHidden = true
         view.addItem(withTitle: "Chat", action: #selector(showChat), keyEquivalent: "1").target = self
-        view.addItem(withTitle: "Scheduled Tasks", action: #selector(scheduled), keyEquivalent: "2")
+        view.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "2")
         view.addItem(withTitle: "Questions", action: #selector(showQuestions), keyEquivalent: "3")
         view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
@@ -485,7 +489,7 @@ enum HelixRestartError: LocalizedError {
         let serviceTitle = session.stopped ? "Start Helix Service" : "Stop Helix Service…"
         serviceAction?.title = serviceTitle
         menu.addItem(withTitle: "Show Helix", action: #selector(showMain), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Scheduled Tasks", action: #selector(scheduled), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "").target = self
         item.button?.toolTip = "Helix · \(active.count) active · \(session.questions.count) questions · \(session.approvals.count) approvals"
         if !session.stopped {
             for (title, rows) in [("Questions", session.questions), ("Active chats", active)] where !rows.isEmpty {
@@ -544,7 +548,7 @@ enum HelixRestartError: LocalizedError {
     }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(showMemory): return session.current
+        case #selector(showMemory), #selector(toggleActivity): return session.current
         case #selector(showChanges): return session.current && session.project != nil
         case #selector(stopTask): return session.connected && session.active != nil
         case #selector(takeControl): return HelixBrowserBroker.shared.hasControl
@@ -560,6 +564,12 @@ enum HelixRestartError: LocalizedError {
 
     @objc private func showChat() { session.showChat() }
     @objc private func findChats() { session.findChat() }
+    @objc private func quickOpen() { showMain(); HelixQuickOpenState.shared.toggle() }
+    @objc private func toggleActivity() {
+        guard session.current else { return }
+        showMain()
+        if session.activityPresented { session.closeActivity() } else { session.showActivity() }
+    }
     @objc private func stopTask() {
         guard session.current, let run = session.active else { return }
         session.stopTask(run)

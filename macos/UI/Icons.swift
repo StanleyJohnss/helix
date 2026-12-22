@@ -97,6 +97,7 @@ enum HelixIcon: String, CaseIterable {
         case "globe": self = .globe
         case "doc.text": self = .file
         case "terminal": self = .term
+        case "book": self = .file
         case "pencil": self = .edit
         case "books.vertical": self = .memory
         case "questionmark.bubble": self = .ask

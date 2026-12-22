@@ -36,7 +36,7 @@ enum HelixReply: Codable, Equatable {
 extension View {
     @MainActor func questionControl(_ id: String) -> some View {
         #if HELIX_UI_TESTING
-        background(HelixQuestionProbe(id: id))
+        background(HelixQuestionProbe(id: id).id(id))
         #else
         self
         #endif
@@ -92,6 +92,7 @@ extension View {
     @State private var page: Int
     @Binding private var collapsed: Bool
     @State private var moreBelow = false
+    @State private var picked: String?
     @FocusState private var headerFocused: Bool
     @FocusState private var activeReply: String?
 
@@ -280,26 +281,9 @@ extension View {
             ForEach(options.indices, id: \.self) { index in
                 let option = options[index]
                 let chosen = answers[item.recordID] == .text(option)
-                Button {
-                    choose(chosen ? "" : option, for: item)
-                } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(chosen ? Color.helixConversation : Color.helixControl)
-                            .accessibilityHidden(true)
-                        Text(verbatim: option)
-                            .font(promptType.body)
-                            .foregroundStyle(Color.helixConversation)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if item["recommended"] as? String == option {
-                            Text("Recommended").font(.caption).foregroundStyle(Color.helixOutput)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 9).padding(.vertical, 6)
-                    .background(chosen ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 9))
-                    .contentShape(Rectangle())
+                Button { pick(option, for: item) } label: {
+                    HelixOption(title: option, chosen: chosen, recommended: item["recommended"] as? String == option,
+                                font: promptType.body)
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(chosen ? .isSelected : [])
@@ -309,54 +293,78 @@ extension View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// An answer in the user's own words looks like one more option.
     private func reply(_ item: HelixObject) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
-        return HStack(spacing: 8) {
-            Image(systemName: "pencil")
-                .font(.system(size: 14))
-                .foregroundStyle(Color.helixControl)
-                .accessibilityHidden(true)
-            TextField("Reply…", text: Binding(
-                get: { answers[item.recordID]?.input ?? "" },
-                set: { choose($0, for: item) }
-            ), prompt: Text("Reply…").font(promptType.body).foregroundStyle(Color.helixControl), axis: .vertical)
-            .font(promptType.body)
-            .textFieldStyle(.plain)
-            .lineLimit(1...(answerHeight < 180 ? 2 : 4))
-            .foregroundStyle(Color.helixConversation)
-            .accessibilityLabel(item.string("title"))
-            .focused($activeReply, equals: item.recordID)
-            .focusEffectDisabled()
-            .onSubmit { advance(item) }
-            .disabled(sending)
-            if page > 0 {
-                Button("Back") { go(to: page - 1) }
-                    .buttonStyle(.plain)
-                    .disabled(sending)
-                    .fixedSize()
-                    .questionControl("back")
+        let options = item.strings("options")
+        let own = hasText(item) && !options.contains(answers[item.recordID]?.input ?? "")
+        let editing = activeReply == item.recordID
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 10) {
+                HelixRadio(chosen: own, lit: editing)
+                TextField(options.isEmpty ? "Your answer" : "Something else", text: Binding(
+                    get: { ownText(item) },
+                    // Leaving the field writes its text back once more. That
+                    // must not erase the option the click has just chosen.
+                    set: { if $0 != ownText(item) { choose($0, for: item) } }
+                ), prompt: Text(options.isEmpty ? "Your answer" : "Something else").font(promptType.body)
+                    .foregroundStyle(Color.helixMuted), axis: .vertical)
+                .font(promptType.body)
+                .textFieldStyle(.plain)
+                .lineLimit(1...(answerHeight < 180 ? 2 : 4))
+                .foregroundStyle(Color.helixConversation)
+                .accessibilityLabel(item.string("title"))
+                .focused($activeReply, equals: item.recordID)
+                .focusEffectDisabled()
+                .onSubmit { advance(item) }
+                .disabled(sending)
+                if hasText(item) || sending { submitButton(item).questionControl("submit") }
             }
-            Button {
-                advance(item, skipping: true)
-            } label: {
-                Text(last && page > 0 ? "Skip & Send" : "Skip")
-                    .foregroundStyle(Color.helixConversation)
-                    .padding(.horizontal, 10).frame(height: 28)
-                    .overlay(Capsule(style: .circular).strokeBorder(Color.helixComposerLine))
-                    .contentShape(Capsule(style: .circular))
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .frame(minHeight: 34)
+            .background(editing ? Color.helixPress : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            HStack(spacing: 14) {
+                Text(busy ? "Everything else keeps going." : "The rest is done.")
+                    .foregroundStyle(Color.helixMuted).lineLimit(1)
+                Spacer(minLength: 0)
+                if page > 0 {
+                    Button("Back") { go(to: page - 1) }
+                        .disabled(sending)
+                        .questionControl("back")
+                }
+                Button(last && page > 0 ? "Skip and send" : "Skip") { advance(item, skipping: true) }
+                    .disabled(!canAdvance || hasText(item))
+                    .questionControl(last && page > 0 ? "skip-last" : "skip")
+                    .help(hasText(item) ? "Clear the reply to skip this question" : "Skip this question without choosing an answer")
             }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .disabled(!canAdvance || hasText(item))
-            .questionControl("skip")
-            .help(hasText(item) ? "Clear the reply to skip this question" : "Skip this question without choosing an answer")
-            submitButton(item).questionControl("submit")
+            .buttonStyle(HelixTextButtonStyle())
+            .font(type.regular(12))
+            .padding(.horizontal, 9).frame(height: 22)
         }
         .font(type.regular(13))
-        .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 7)
-        .background(Color.helixSurface, in: shape)
-        .overlay(shape.strokeBorder(activeReply == item.recordID ? Color.helixConversation : Color.helixComposerLine, lineWidth: 1)
-            .allowsHitTesting(false))
+    }
+
+    private func ownText(_ item: HelixObject) -> String {
+        let answer = answers[item.recordID]?.input ?? ""
+        return item.strings("options").contains(answer) ? "" : answer
+    }
+
+    private var busy: Bool {
+        (session.snapshot.rows("subagents") + session.snapshot.rows("background_commands"))
+            .contains { $0.string("status") == "running" }
+    }
+
+    /// One click answers. The filled circle stays visible for a moment, and
+    /// Back returns to any earlier page before the last answer is sent.
+    private func pick(_ option: String, for item: HelixObject) {
+        guard !sending, picked == nil else { return }
+        choose(option, for: item)
+        activeReply = nil
+        picked = item.recordID
+        Task {
+            try? await Task.sleep(for: .milliseconds(240))
+            picked = nil
+            if answers[item.recordID] == .text(option) { advance(item) }
+        }
     }
 
     private func go(to index: Int) {
@@ -442,5 +450,50 @@ extension View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 17))
+    }
+}
+
+private struct HelixRadio: View {
+    let chosen: Bool
+    var lit = false
+
+    var body: some View {
+        Circle().strokeBorder(chosen || lit ? Color.helixMint : .helixControl, lineWidth: chosen ? 4.5 : 1.4)
+            .frame(width: 14, height: 14)
+            .helixMotion(value: chosen)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct HelixOption: View {
+    let title: String
+    let chosen: Bool
+    let recommended: Bool
+    let font: Font
+    @State private var hover = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HelixRadio(chosen: chosen, lit: hover)
+            Text(verbatim: title).font(font).foregroundStyle(Color.helixConversation)
+                .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if recommended { Text("Recommended").font(.system(size: 11)).foregroundStyle(Color.helixMuted).fixedSize() }
+        }
+        .padding(.horizontal, 9).padding(.vertical, 6)
+        .frame(minHeight: 32)
+        .background(hover || chosen ? Color.helixPress : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+    }
+}
+
+private struct HelixTextButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.fontWeight(.medium).fixedSize()
+            .foregroundStyle(configuration.isPressed ? Color.helixConversation : .helixOutput)
+            .opacity(enabled ? 1 : 0.45)
+            .frame(height: 22).contentShape(Rectangle())
     }
 }

@@ -28,6 +28,14 @@ enum HelixFormat {
         Date(timeIntervalSince1970: TimeInterval(stamp)).formatted(date: .abbreviated, time: .standard)
     }
 
+    /// The time alone for today, with the day for anything older.
+    static func moment(_ stamp: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(stamp))
+        let time = date.formatted(date: .omitted, time: .shortened)
+        return Calendar.current.isDateInToday(date) ? time
+            : date.formatted(.dateTime.month(.abbreviated).day()) + " at " + time
+    }
+
     static func json(_ value: Any) -> String {
         if let value = value as? String { return value }
         guard let data = try? JSONSerialization.data(
@@ -115,6 +123,17 @@ struct HelixPrimaryButtonStyle: ButtonStyle {
 
 extension ButtonStyle where Self == HelixPrimaryButtonStyle {
     static var helixPrimary: HelixPrimaryButtonStyle { .init() }
+}
+
+/// An icon button that gives a little under the finger.
+struct HelixPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
+            .animation(reduceMotion ? nil : HelixMotion.quick, value: configuration.isPressed)
+    }
 }
 
 /// A quiet filled button for the secondary action in a row or a card.

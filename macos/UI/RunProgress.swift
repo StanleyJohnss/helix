@@ -76,8 +76,10 @@ struct HelixLiveLabel: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(verbatim: progress.label).lineLimit(1).layoutPriority(1)
-            if !progress.detail.isEmpty {
+            // While work runs, the action itself is the news.
+            let action = progress.label == "Working" && !progress.detail.isEmpty
+            Text(verbatim: action ? progress.detail : progress.label).lineLimit(1).layoutPriority(1)
+            if !action && !progress.detail.isEmpty {
                 Text(verbatim: "· " + progress.detail).lineLimit(1).help(progress.detail)
             }
         }
@@ -101,13 +103,15 @@ struct HelixRunHeader: View {
     @Environment(\.helixType) private var type
     let run: HelixObject
     let summary: String
+    let status: HelixRunStatus
     var open: Bool?
+    @State private var hover = false
 
     private var label: String {
         let elapsed = HelixFormat.elapsed(run.number("ended") - run.number("started"))
         switch run.string("status") {
         case "running": return "Working"
-        case "waiting": return "Waiting"
+        case "waiting": return status.state == .ask ? "Needs your answer" : status.wait.timerOnly ? status.wait.title : "Waiting"
         case "paused": return "Paused"
         case "ready": return "Queued"
         case "failed": return "Failed after " + elapsed
@@ -118,18 +122,27 @@ struct HelixRunHeader: View {
 
     var body: some View {
         HStack(spacing: 9) {
-            HelixStrand(state: HelixState(run.string("status")))
-            Text(label).font(type.medium(13)).foregroundStyle(Color.helixOutput).monospacedDigit()
-            if !summary.isEmpty { Text(summary).font(type.regular(12)) }
+            HelixStrand(state: run.isActive ? status.state : HelixState(run.string("status")))
+            Text(label).font(type.medium(13)).foregroundStyle(Color.helixConversation).monospacedDigit().lineLimit(1)
+            Group {
+                if status.quiet { Text("no model requests") }
+                else if run.isActive { HelixElapsed(started: run.number("started")) }
+                if !summary.isEmpty { Text(summary).lineLimit(1) }
+            }
+            .font(type.regular(12))
             if let open {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
+                HelixGlyph(.chevr, size: 12)
                     .rotationEffect(.degrees(open ? 90 : 0))
+                    .helixMotion(HelixMotion.quick, value: open)
             }
         }
         .foregroundStyle(Color.helixMuted)
         .frame(height: 30)
+        .padding(.trailing, 10).padding(.leading, 6)
+        .background(hover && open != nil ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .padding(.leading, -6)
         .contentShape(Rectangle())
+        .onHover { hover = $0 }
         .accessibilityElement(children: .combine)
     }
 }

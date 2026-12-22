@@ -1,0 +1,243 @@
+import AppKit
+import SwiftUI
+
+/// Whether Quick Open is up, and where the keyboard was before it.
+@MainActor final class HelixQuickOpenState: ObservableObject {
+    static let shared = HelixQuickOpenState()
+
+    @Published private(set) var presented = false
+    private weak var window: NSWindow?
+    private weak var responder: NSResponder?
+
+    func toggle() {
+        guard !presented else { close(); return }
+        window = NSApp.mainWindow ?? NSApp.keyWindow
+        guard window?.attachedSheet == nil else { return }
+        responder = window?.firstResponder
+        // A text field edits through a shared editor; remember the field.
+        if let editor = responder as? NSTextView, editor.isFieldEditor { responder = editor.delegate as? NSView }
+        presented = true
+    }
+
+    /// Focus goes back first, so an action that moves it elsewhere still wins.
+    func close(then action: (() -> Void)? = nil) {
+        guard presented else { return }
+        presented = false
+        DispatchQueue.main.async { [self] in
+            if let view = responder as? NSView, view.window === window { window?.makeFirstResponder(view) }
+            action?()
+        }
+    }
+}
+
+private struct HelixQuickItem: Identifiable {
+    let id: String
+    let section: String
+    let title: String
+    var detail = ""
+    var hint = ""
+    var icon = HelixIcon.chat
+    var strand: (state: HelixState, hue: HelixHue)?
+    let action: () -> Void
+
+    /// Prefix, then the start of a word, then anywhere.
+    func rank(_ query: String) -> Int? {
+        guard !query.isEmpty else { return 0 }
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        var range = title.startIndex..<title.endIndex
+        var found = false
+        while let hit = title.range(of: query, options: options, range: range) {
+            if hit.lowerBound == title.startIndex { return 0 }
+            let before = title[title.index(before: hit.lowerBound)]
+            if !before.isLetter && !before.isNumber { return 1 }
+            found = true
+            range = title.index(after: hit.lowerBound)..<title.endIndex
+        }
+        return found ? 2 : nil
+    }
+}
+
+@MainActor struct HelixQuickOpen: View {
+    @ObservedObject var session: HelixSession
+    let size: CGSize
+    @State private var query = ""
+    @State private var index = 0
+    @FocusState private var focused: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    private var state: HelixQuickOpenState { .shared }
+
+    private var commands: [HelixQuickItem] {
+        var items: [HelixQuickItem] = []
+        func add(_ title: String, _ hint: String, _ icon: HelixIcon, _ action: @escaping () -> Void) {
+            items.append(HelixQuickItem(id: title, section: "Commands", title: title, hint: hint, icon: icon, action: action))
+        }
+        if session.connected {
+            add("New chat", "⌘N", .compose) { session.newChat() }
+            add("Schedules", "⌘2", .clock) { session.show(.scheduled) }
+        }
+        add("Settings", "⌘,", .edit) { session.openSettings("chatgpt") }
+        if session.current {
+            let shown = session.activityPresented
+            add(shown ? "Hide activity" : "Show activity", "⌥⌘I", .panel) {
+                if shown { session.closeActivity() } else { session.showActivity() }
+            }
+            add("Working memory", "", .memory) { session.inspector = .memory(.current) }
+        }
+        add("Toggle sidebar", "⌘B", .sidebar) { session.sidebar.toggle() }
+        add("Toggle browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
+        add("Find chats", "⌘F", .search) { session.findChat() }
+        return items
+    }
+
+    private var work: [HelixQuickItem] {
+        [HelixActivityItem.Kind.subagent, .command].flatMap { HelixActivityItem.items($0, in: session) }.map { item in
+            HelixQuickItem(id: "work-" + item.id, section: "Agents and commands", title: item.title, detail: item.state,
+                           strand: (item.glyph, item.hue)) {
+                if let current = item.latest(in: session) { session.showActivity(current) }
+            }
+        }
+    }
+
+    private var chats: [HelixQuickItem] {
+        let content = HelixSidebarContent(projects: session.projects, threads: session.threads, filter: "")
+        return (content.pinned + content.projects.flatMap(\.threads) + content.chats).map { thread in
+            HelixQuickItem(id: "chat-" + thread.recordID, section: "Chats", title: thread.string("title", "New Chat"),
+                           detail: content.projectNames[thread.string("project")] ?? "") {
+                session.show(.chat(thread.recordID))
+            }
+        }
+    }
+
+    private var results: [HelixQuickItem] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [commands, work, chats].flatMap { section in
+            section.enumerated().compactMap { offset, item in item.rank(text).map { (rank: $0, offset: offset, item: item) } }
+                .sorted { ($0.rank, $0.offset) < ($1.rank, $1.offset) }
+                .map(\.item)
+        }
+    }
+
+    var body: some View {
+        let items = results
+        let selected = min(index, max(0, items.count - 1))
+        let top = (size.height * 0.14).rounded()
+        ZStack(alignment: .top) {
+            Color.black.opacity(scheme == .dark ? 0.3 : 0.08)
+                .onTapGesture { state.close() }
+                .accessibilityHidden(true)
+            VStack(spacing: 0) {
+                field(items, selected)
+                Color.helixLine.frame(height: 1)
+                list(items, selected, height: max(96, min(340, size.height - top - 72)))
+            }
+            .frame(width: min(560, size.width * 0.9))
+            .background(Color.helixPopover)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.helixComposerLine, lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.3), radius: 30, y: 16)
+            .padding(.top, top)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Quick open")
+            .accessibilityAddTraits(.isModal)
+            .accessibilityAction(.escape) { state.close() }
+        }
+        .foregroundStyle(Color.helixConversation)
+        .task {
+            await Task.yield()
+            focused = true
+        }
+        .onChange(of: query) { index = 0 }
+    }
+
+    private func field(_ items: [HelixQuickItem], _ selected: Int) -> some View {
+        HStack(spacing: 10) {
+            HelixGlyph(.search, size: 17).foregroundStyle(Color.helixMuted)
+            TextField("Search chats and commands…", text: $query)
+                .textFieldStyle(.plain)
+                .font(.system(size: 16))
+                .focused($focused)
+                .accessibilityLabel("Search chats and commands")
+                .onSubmit { if items.indices.contains(selected) { run(items[selected]) } }
+                .onExitCommand { state.close() }
+                .onKeyPress(.downArrow) { move(1, items, selected) }
+                .onKeyPress(.upArrow) { move(-1, items, selected) }
+                // The field is the only keyboard stop while this is up.
+                .onKeyPress(.tab) { .handled }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 48)
+    }
+
+    private func list(_ items: [HelixQuickItem], _ selected: Int, height: CGFloat) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if items.isEmpty { heading("No matches") }
+                    ForEach(Array(items.enumerated()), id: \.element.id) { offset, item in
+                        if offset == 0 || items[offset - 1].section != item.section { heading(item.section) }
+                        row(item, selected: offset == selected)
+                    }
+                }
+                .padding(6)
+            }
+            .frame(height: height)
+            .onChange(of: index) {
+                if items.indices.contains(selected) { proxy.scrollTo(items[selected].id) }
+            }
+        }
+    }
+
+    private func heading(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .medium)).foregroundStyle(Color.helixMuted)
+            .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 4)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func row(_ item: HelixQuickItem, selected: Bool) -> some View {
+        Button { run(item) } label: {
+            HStack(spacing: 10) {
+                Group {
+                    if let strand = item.strand { HelixStrand(state: strand.state, hue: strand.hue) }
+                    else { HelixGlyph(item.icon, size: 15).foregroundStyle(Color.helixMuted) }
+                }
+                .frame(width: 18)
+                Text(verbatim: item.title).lineLimit(1)
+                Spacer(minLength: 8)
+                if !item.detail.isEmpty {
+                    Text(verbatim: item.detail).font(.system(size: 11.5)).foregroundStyle(Color.helixMuted).lineLimit(1)
+                }
+                if !item.hint.isEmpty {
+                    Text(item.hint).font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(selected ? Color.helixSelection : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .id(item.id)
+        .accessibilityLabel(item.title)
+        .accessibilityValue(item.detail)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func move(_ step: Int, _ items: [HelixQuickItem], _ selected: Int) -> KeyPress.Result {
+        guard !items.isEmpty else { return .handled }
+        index = (selected + step + items.count) % items.count
+        // Focus stays in the field, so say which row is chosen.
+        if let window = NSApp.mainWindow {
+            NSAccessibility.post(element: window, notification: .announcementRequested, userInfo: [
+                .announcement: items[index].title, .priority: NSAccessibilityPriorityLevel.high.rawValue
+            ])
+        }
+        return .handled
+    }
+
+    private func run(_ item: HelixQuickItem) {
+        state.close(then: item.action)
+    }
+}

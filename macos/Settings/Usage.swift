@@ -11,6 +11,8 @@ private struct ContextReading {
     let cached: Int64?
     let cacheShare: Double?
     let window: Int64?
+    /// Room the service keeps free before it calls the window nearly full.
+    let limit: Int64?
     let reference: Bool
 
     init(_ state: HelixObject) {
@@ -19,6 +21,8 @@ private struct ContextReading {
         cached = (last["cached_tokens"] as? NSNumber)?.int64Value
         cacheShare = (last["cache_share"] as? NSNumber)?.doubleValue
         window = (last["context_window"] as? NSNumber)?.int64Value
+        let reserve = (last["reserve"] as? NSNumber)?.int64Value
+        limit = window.flatMap { size in reserve.flatMap { $0 > 0 && $0 < size ? size - $0 : nil } }
         reference = last.string("window_source") == "reference"
     }
 
@@ -106,8 +110,9 @@ struct HelixUsageControl: View {
                 presented.toggle()
             } label: {
                 HStack(spacing: 7) {
-                    gauge
-                    if let limit = windows.min(by: { $0.remaining < $1.remaining }) {
+                    let limit = windows.min { $0.remaining < $1.remaining }
+                    gauge(limit)
+                    if let limit {
                         Text(limit.percent)
                             .font(.system(size: 12)).monospacedDigit()
                             .foregroundStyle(paused || limit.remaining < 10 ? Color.helixAmber : Color.helixMuted)
@@ -133,12 +138,15 @@ struct HelixUsageControl: View {
         .onChange(of: account) { presented = false }
     }
 
-    /// How much of the context window the last request used.
-    private var gauge: some View {
-        let fraction = min(1, max(0, reading.fraction ?? 0))
+    /// The plan limit left, the same value as the number beside it. Without
+    /// limits, the context the last request used. Amber when either runs out.
+    private func gauge(_ limit: UsageSource.Window?) -> some View {
+        let context = reading.fraction ?? 0
+        let fraction = min(1, max(0, limit.map { Double($0.remaining) / 100 } ?? context))
+        let low = context >= 0.85 || (limit?.remaining ?? 100) < 10
         return Capsule().fill(Color.helixPress)
             .overlay(alignment: .leading) {
-                Capsule().fill(fraction >= 0.85 ? Color.helixAmber : Color.helixOutput)
+                Capsule().fill(low ? Color.helixAmber : Color.helixOutput)
                     .frame(width: fraction > 0.001 ? max(4, 22 * fraction) : 0)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
             }
@@ -157,9 +165,9 @@ struct HelixUsageControl: View {
                         if let used = reading.used { Text(used).fontWeight(.medium) }
                     }
                     contextBar
-                    if reading.input != nil {
+                    if let input = reading.input {
+                        legend(input)
                         measure("Input tokens", value: reading.tokens)
-                        measure("Cached input", value: reading.cache)
                         Text(reading.reference ? "Last request · Astra reference window" : "Last request")
                             .foregroundStyle(.secondary).font(.callout)
                     } else {
@@ -231,25 +239,59 @@ struct HelixUsageControl: View {
         }
     }
 
+    private static let cachedShade = Color.helixMint.opacity(0.55)
+
     private var contextBar: some View {
         let used = min(1, max(0, reading.fraction ?? 0))
         let cached = used * min(1, max(0, reading.cacheShare ?? 0))
+        let full = used >= 0.85
+        let mark = reading.limit.flatMap { limit in reading.window.map { Double(limit) / Double($0) } }
         return GeometryReader { track in
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.helixLine)
+                Color.helixLine
                 if used > 0 {
-                    Capsule().fill(used >= 0.85 ? Color.helixAmber : Color.helixMint)
+                    (full ? Color.helixAmber : .helixMint)
                         .frame(width: max(4, track.size.width * used))
                 }
                 if cached > 0 {
-                    Capsule().fill(Color.white.opacity(0.35))
-                        .frame(width: max(3, track.size.width * cached))
+                    // The cached part of the input is the lighter shade.
+                    Color.helixPopover.opacity(0.45)
+                        .frame(width: track.size.width * cached)
                 }
             }
             .clipShape(Capsule())
+            .overlay(alignment: .leading) {
+                if let mark { Self.marker.offset(x: track.size.width * mark) }
+            }
         }
         .frame(height: 6)
         .accessibilityHidden(true)
+    }
+
+    private static var marker: some View {
+        Capsule().fill(Color.helixMuted).frame(width: 1.5, height: 11)
+    }
+
+    private func legend(_ input: Int64) -> some View {
+        func short(_ count: Int64) -> String { count.formatted(.number.notation(.compactName)) }
+        func key(_ shade: Color, _ text: String) -> some View {
+            HStack(spacing: 5) {
+                RoundedRectangle(cornerRadius: 2).fill(shade).frame(width: 6, height: 6).accessibilityHidden(true)
+                Text(text)
+            }
+        }
+        return HStack(spacing: 12) {
+            key(.helixMint, "Used " + short(input))
+            if let cached = reading.cached {
+                key(Self.cachedShade, "Cached " + short(cached)).help("Cached input: " + reading.cache)
+            }
+            Spacer(minLength: 0)
+            if let limit = reading.limit { Text("Near limit at " + short(limit)) }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(Color.helixMuted)
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
     }
 
     private func measure(_ label: String, value: String) -> some View {
@@ -301,6 +343,12 @@ private struct UsageBar: View {
     let limit: UsageSource.Window
     let now: Date
 
+    /// The share of the window still to run, to compare with what is left.
+    private var time: Double? {
+        guard let reset = limit.resetsAt, let minutes = limit.windowMinutes, reset > now else { return nil }
+        return min(1, reset.timeIntervalSince(now) / Double(minutes * 60))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -312,13 +360,20 @@ private struct UsageBar: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.helixLine)
                     if limit.remaining > 0 {
-                        Capsule().fill(limit.remaining < 10 ? Color.helixAmber : Color.helixMint)
+                        Capsule().fill(limit.remaining < 10 ? Color.helixAmber : Color.helixOutput)
                             .frame(width: max(4, track.size.width * limit.remaining / 100))
                     }
                 }
                 .clipShape(Capsule())
+                .overlay(alignment: .leading) {
+                    if let time {
+                        Capsule().fill(Color.helixMuted).frame(width: 1.5, height: 11)
+                            .offset(x: track.size.width * time)
+                    }
+                }
             }
             .frame(height: 6)
+            .help(time == nil ? "" : "The line marks the time left in this window")
             .accessibilityHidden(true)
             if let date = limit.resetsAt, let countdown = limit.countdown(at: now) {
                 let stamp = date.formatted(.dateTime.month(.abbreviated).day().hour().minute())

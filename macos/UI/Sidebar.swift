@@ -79,12 +79,19 @@ struct HelixSidebarContent {
     }
 }
 
+private struct HelixListFrame: PreferenceKey {
+    static let defaultValue = CGRect.zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+}
+
 @MainActor struct HelixSidebarList: View {
     @ObservedObject var session: HelixSession
     @ObservedObject private var preferences = HelixSidebarPreferences.shared
     let filter: String
     let createChat: (String) -> Void
     @State private var foldedMatches = Set<String>()
+    @State private var moreAbove = false
+    @State private var moreBelow = false
 
     private var searching: Bool { !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -104,49 +111,69 @@ struct HelixSidebarContent {
 
     var body: some View {
         let content = HelixSidebarContent(projects: session.projects, threads: session.threads, filter: filter)
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 1) {
-                if !content.pinned.isEmpty {
-                    header("Pinned", "pinned", count: content.pinned.count)
-                    if !collapsed("pinned") {
-                        ForEach(content.pinned, id: \.recordID) { item in
-                            HelixThreadRow(session: session, thread: item, projectName: content.projectNames[item.string("project")])
-                                .equatable()
+        GeometryReader { port in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    if !content.pinned.isEmpty {
+                        header("Pinned", "pinned", count: content.pinned.count)
+                        if !collapsed("pinned") {
+                            ForEach(content.pinned, id: \.recordID) { item in
+                                HelixThreadRow(session: session, thread: item, projectName: content.projectNames[item.string("project")])
+                                    .equatable()
+                            }
                         }
                     }
-                }
-                if !searching || !content.projects.isEmpty {
-                    header("Projects", "projects", count: content.projects.count)
-                    if !collapsed("projects") {
-                        if content.projects.isEmpty { empty("No projects yet") }
-                        ForEach(content.projects) { project in
-                            HelixProjectRow(session: session, project: project.record, collapsed: collapsed(project.id),
-                                            toggle: { toggle(project.id) }, create: { createChat(project.id) })
-                            if !collapsed(project.id) {
-                                ForEach(project.threads, id: \.recordID) { item in
-                                    HelixThreadRow(session: session, thread: item, nested: true).equatable()
+                    if !searching || !content.projects.isEmpty {
+                        header("Projects", "projects", count: content.projects.count)
+                        if !collapsed("projects") {
+                            if content.projects.isEmpty { empty("No projects yet") }
+                            ForEach(content.projects) { project in
+                                HelixProjectRow(session: session, project: project.record, collapsed: collapsed(project.id),
+                                                toggle: { toggle(project.id) }, create: { createChat(project.id) })
+                                if !collapsed(project.id) {
+                                    ForEach(project.threads, id: \.recordID) { item in
+                                        HelixThreadRow(session: session, thread: item, nested: true).equatable()
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                if !content.chats.isEmpty || (!searching && content.projects.isEmpty && content.pinned.isEmpty) {
-                    header("Chats", "chats", count: content.chats.count)
-                    if !collapsed("chats") {
-                        if content.chats.isEmpty { empty("No chats yet") }
-                        ForEach(content.chats, id: \.recordID) { item in
-                            HelixThreadRow(session: session, thread: item).equatable()
+                    if !content.chats.isEmpty || (!searching && content.projects.isEmpty && content.pinned.isEmpty) {
+                        header("Chats", "chats", count: content.chats.count)
+                        if !collapsed("chats") {
+                            if content.chats.isEmpty { empty("No chats yet") }
+                            ForEach(content.chats, id: \.recordID) { item in
+                                HelixThreadRow(session: session, thread: item).equatable()
+                            }
                         }
                     }
+                    if searching && content.pinned.isEmpty && content.projects.isEmpty && content.chats.isEmpty {
+                        empty("No matching chats or projects.").padding(.top, 12)
+                    }
                 }
-                if searching && content.pinned.isEmpty && content.projects.isEmpty && content.chats.isEmpty {
-                    empty("No matching chats or projects.").padding(.top, 12)
+                .padding(.bottom, 12)
+                .background(GeometryReader { list in
+                    Color.clear.preference(key: HelixListFrame.self, value: list.frame(in: .named("sidebar")))
+                })
+            }
+            .coordinateSpace(name: "sidebar")
+            .onPreferenceChange(HelixListFrame.self) { frame in
+                moreAbove = frame.minY < -2
+                moreBelow = frame.maxY > port.size.height + 2
+            }
+            .helixCleanScroll()
+            .scrollIndicators(.automatic)
+            // A list that continues past an edge fades out there.
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.black.opacity(moreAbove ? 0 : 1), .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 20)
+                    Color.black
+                    LinearGradient(colors: [.black, .black.opacity(moreBelow ? 0 : 1)], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 44)
                 }
             }
-            .padding(.bottom, 12)
         }
-        .helixCleanScroll()
-        .scrollIndicators(.automatic)
         .disabled(session.stopped)
         .onChange(of: filter) { foldedMatches.removeAll() }
     }
@@ -162,9 +189,9 @@ struct HelixSidebarContent {
             Button { toggle(id) } label: {
                 HStack(spacing: 5) {
                     Text(title).font(.system(size: 11, weight: .medium))
-                    if hidden {
-                        Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
-                    }
+                    HelixGlyph(.chevd, size: 10)
+                        .rotationEffect(.degrees(hidden ? -90 : 0))
+                        .helixMotion(HelixMotion.quick, value: hidden)
                     Spacer(minLength: 0)
                     if hidden && count > 0 {
                         Text(count.formatted()).font(.system(size: 11)).monospacedDigit()
@@ -238,21 +265,26 @@ struct HelixSidebarContent {
     /// Agents keep their colors here, so a chat shows who is at work without
     /// being opened. Never color a waiting chat as if it were busy.
     @ViewBuilder private var indicator: some View {
-        if presentation.question {
-            HelixStrand(state: .ask)
-        } else if thread.isActive {
+        if presentation.question || thread.isActive {
             HStack(spacing: 6) {
                 if ["running", "ready"].contains(presentation.status) || !presentation.agents.isEmpty {
-                    HelixPips(hues: presentation.agents.map(HelixHue.agent))
-                } else if let time = HelixWait(thread).wakeTime {
+                    HelixPips(hues: presentation.agents.map(HelixHue.agent)).transition(.opacity)
+                } else if !presentation.question, let time = wakeLabel {
                     Text(time).font(.system(size: 11).monospacedDigit()).foregroundStyle(Color.helixMuted).lineLimit(1)
                 }
-                HelixStrand(state: HelixState(presentation.status))
+                HelixStrand(state: presentation.question ? .ask : HelixState(presentation.status))
             }
-            .fixedSize()
+            .helixMotion(value: presentation.agents)
         } else {
             Circle().fill(Color.helixMint).frame(width: 7, height: 7).padding(.trailing, 5)
         }
+    }
+
+    /// Short enough to sit beside a title: the time today, the date later.
+    private var wakeLabel: String? {
+        guard let wake = HelixWait(thread).wake else { return nil }
+        return wake.timeIntervalSinceNow < 86_400 ? wake.formatted(date: .omitted, time: .shortened)
+            : wake.formatted(.dateTime.month(.abbreviated).day())
     }
 
     var body: some View {
@@ -267,9 +299,13 @@ struct HelixSidebarContent {
             else { session.show(.chat(thread.recordID)) }
         } label: {
             HStack(spacing: 6) {
+                if !presentation.nested && !pinned {
+                    HelixGlyph(.chat).frame(width: 18).foregroundStyle(Color.helixMuted)
+                        .padding(.trailing, 3)
+                }
                 Text(verbatim: title)
                     .lineLimit(1)
-                    .fontWeight(question ? .medium : .regular)
+                    .fontWeight(question || selected ? .medium : .regular)
                 Spacer(minLength: 0)
                 if pinned, let project = presentation.projectName {
                     Text(verbatim: project)
@@ -280,7 +316,9 @@ struct HelixSidebarContent {
                         .background(Color.helixTint, in: Capsule())
                         .layoutPriority(1).accessibilityHidden(true)
                 }
-                if question || thread.isActive || unread { indicator.accessibilityHidden(true) }
+                if question || thread.isActive || unread {
+                    indicator.fixedSize().padding(.leading, 6).layoutPriority(1).accessibilityHidden(true)
+                }
             }
                 .padding(.leading, presentation.nested ? 32 : 9)
                 .padding(.trailing, 9)
@@ -336,14 +374,14 @@ struct HelixSidebarContent {
         HStack(spacing: 2) {
             Button(action: toggle) {
                 HStack(spacing: 9) {
-                    Image(systemName: "folder")
+                    HelixGlyph(.folder)
                         .frame(width: 18)
                         .foregroundStyle(Color.helixMuted)
                     Text(project.string("name")).lineLimit(1)
                     Spacer(minLength: 0)
                     if hover || collapsed {
-                        Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
+                        HelixGlyph(collapsed ? .chevr : .chevd, size: 10)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.leading, 9)

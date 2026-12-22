@@ -21,63 +21,50 @@ import SwiftUI
 @MainActor struct HelixMemoryInspector: View {
     @ObservedObject var session: HelixSession
     let page: HelixMemoryPage
-    @State private var openedHistory = false
 
     var body: some View {
         let context = session.snapshot.object("context_state")
         let latest = context.number("revision")
         let history = page == .history
         VStack(spacing: 0) {
-            Picker("Working memory", selection: Binding(
-                get: { history },
-                set: { session.inspector = .memory($0 ? .history : .current) }
-            )) {
-                Text("memory.md").tag(false)
-                Text("Version history").tag(true)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(14)
-
             if !session.connected {
                 empty("Waiting for the Helix service", icon: "wifi.slash")
             } else if let thread = session.threadID, session.current, !session.composingNewChat,
                       let run = context["run"] as? String, latest > 0 {
                 let reader = MemoryReader(transport: session.transport, thread: thread, run: run)
-                ZStack(alignment: .top) {
-                    // Retain the reading position when returning from an old version.
-                    if openedHistory || history {
-                        MemoryVersions(reader: reader, latest: latest) { version in
-                            session.inspector = .memory(version == latest ? .current : .version(version))
+                let version = if case let .version(value) = page { value } else { latest }
+                ScrollViewReader { proxy in
+                    HelixFadingScroll {
+                        VStack(alignment: .leading, spacing: 20) {
+                            Color.clear.frame(height: 0).id("top")
+                            if !history {
+                                MemoryNote(reader: reader, version: version, latest: latest) {
+                                    session.inspector = .memory(.current)
+                                }
+                                .id(version)
+                            }
+                            MemoryChanges(reader: reader, latest: latest, shown: history ? nil : version) { picked in
+                                session.inspector = .memory(picked == latest ? .current : .version(picked))
+                            }
+                            .id(latest)
                         }
-                        .id(latest)
-                        .opacity(history ? 1 : 0)
-                        .accessibilityHidden(!history)
-                        .allowsHitTesting(history)
-                        .disabled(!history)
-                        .onAppear { openedHistory = true }
+                        .padding(.horizontal, 16).padding(.bottom, 24)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    if !history {
-                        let version = if case let .version(value) = page { value } else { latest }
-                        MemoryNote(reader: reader, version: version, latest: latest) {
-                            session.inspector = .memory(.current)
-                        }
-                        .id(version)
-                    }
+                    .onChange(of: version) { proxy.scrollTo("top", anchor: .top) }
                 }
             } else {
-                empty(history ? "No versions yet" : "No working notes yet",
-                      icon: history ? "clock.arrow.circlepath" : "doc.text",
+                empty("No working notes", icon: "doc.text",
                       detail: "Helix saves a version when it updates this chat’s notes or context.")
             }
         }
     }
 
     private func empty(_ title: String, icon: String, detail: String? = nil) -> some View {
-        VStack(spacing: 9) {
-            Image(systemName: icon).font(.title).foregroundStyle(.secondary)
-            Text(title).font(.headline)
-            if let detail { Text(detail).foregroundStyle(.secondary) }
+        VStack(spacing: 6) {
+            Image(systemName: icon).font(.title2).foregroundStyle(Color.helixMuted).accessibilityHidden(true)
+            Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(Color.helixOutput)
+            if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(Color.helixMuted) }
         }
         .multilineTextAlignment(.center)
         .padding(24)
@@ -97,44 +84,41 @@ import SwiftUI
     @Environment(\.helixType) private var type
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 6) {
-                    Text("Version \(version)").fontWeight(.medium)
-                    if version == latest {
-                        Text("· Current").foregroundStyle(.secondary)
-                    } else {
-                        Button("Show Latest", action: showCurrent).buttonStyle(.link)
-                    }
-                    Spacer()
-                    if let note, !note.isEmpty {
-                        HelixCopyButton(text: note, label: "Copy notes")
-                        HelixIconButton(source ? "eye" : "chevron.left.forwardslash.chevron.right",
-                                        source ? "Preview Markdown" : "Show Markdown source", size: 24) {
-                            source.toggle()
-                        }
-                    }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("Helix’s notes").font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                Text("Version \(version)").font(.system(size: 11.5)).monospacedDigit()
+                    .foregroundStyle(Color.helixMuted).lineLimit(1)
+                if version != latest {
+                    Button("Show Latest", action: showCurrent).buttonStyle(.link).font(.system(size: 11.5))
                 }
-                .font(.callout)
-                if let note {
-                    if note.isEmpty {
-                        Text("This version has no notes.").foregroundStyle(.secondary)
-                    } else if source {
-                        Text(verbatim: note).font(.system(size: type.monoSize, design: .monospaced))
-                            .lineSpacing(3).textSelection(.enabled)
-                    } else {
-                        HelixMarkdown(text: note, citations: [], showsCopyButton: false)
+                if let note, !note.isEmpty {
+                    HelixCopyButton(text: note, label: "Copy notes")
+                    HelixIconButton(source ? "eye" : "chevron.left.forwardslash.chevron.right",
+                                    source ? "Preview Markdown" : "Show Markdown source", size: 24) {
+                        source.toggle()
                     }
-                } else if let failure {
-                    Text(failure).foregroundStyle(.secondary)
-                    Button("Retry") { retry += 1 }
-                } else {
-                    ProgressView().controlSize(.small)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 18).padding(.bottom, 20)
+            .frame(minHeight: 24)
+            if let note {
+                if note.isEmpty {
+                    Text("This version has no notes.").foregroundStyle(.secondary)
+                } else if source {
+                    Text(verbatim: note).font(.system(size: type.monoSize, design: .monospaced))
+                        .lineSpacing(3).textSelection(.enabled)
+                } else {
+                    HelixMarkdown(text: note, citations: [], showsCopyButton: false)
+                }
+            } else if let failure {
+                Text(failure).foregroundStyle(.secondary)
+                Button("Retry") { retry += 1 }
+            } else {
+                ProgressView().controlSize(.small)
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: retry) {
             failure = nil
             do {
@@ -150,9 +134,11 @@ import SwiftUI
     }
 }
 
-@MainActor private struct MemoryVersions: View {
+@MainActor private struct MemoryChanges: View {
     let reader: MemoryReader
     let latest: Int64
+    /// The version whose notes are on screen.
+    let shown: Int64?
     let select: (Int64) -> Void
     @State private var versions: [HelixObject] = []
     @State private var before: Int64?
@@ -163,50 +149,25 @@ import SwiftUI
     @State private var hovered: Int64?
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(versions.indices, id: \.self) { index in
-                    let row = versions[index]
-                    let version = row.number("revision")
-                    Button {
-                        hovered = nil
-                        select(version)
-                    } label: {
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack(spacing: 5) {
-                                    Text("Version \(version)").fontWeight(.medium)
-                                    if version == latest { Text("· Current").foregroundStyle(.secondary) }
-                                }
-                                Text("\(action(row)) · \(HelixFormat.date(row.number("changed")))")
-                                    .font(.callout).foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.right").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 8).padding(.vertical, 10)
-                        .background(hovered == version ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 8))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { inside in
-                        if inside { hovered = version }
-                        else if hovered == version { hovered = nil }
-                    }
-                    .onDisappear { if hovered == version { hovered = nil } }
-                    Divider().padding(.horizontal, 8)
-                }
-                if let failure {
-                    Text(failure).foregroundStyle(.secondary).padding(.vertical, 12)
-                    Button("Retry") { retry += 1 }
-                } else if loading {
-                    ProgressView().controlSize(.small).padding(.vertical, 12)
-                } else if let next {
-                    Button("Show Earlier Versions") { before = next }
-                        .buttonStyle(.link).padding(.vertical, 14)
-                }
+        LazyVStack(alignment: .leading, spacing: 1) {
+            Text("Changes by Helix").font(.system(size: 12, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+                .padding(.bottom, 5)
+            ForEach(versions.indices, id: \.self) { index in
+                change(versions[index])
             }
-            .padding(.horizontal, 10).padding(.bottom, 20)
+            if let failure {
+                Text(failure).foregroundStyle(.secondary).padding(.vertical, 12)
+                Button("Retry") { retry += 1 }
+            } else if loading {
+                ProgressView().controlSize(.small).padding(.vertical, 12)
+            } else if let next {
+                Button("Show Earlier Versions") { before = next }
+                    .buttonStyle(.link).padding(.vertical, 10)
+            }
+            Text("Helix hides and restores these itself and keeps every version.")
+                .font(.system(size: 11.5)).foregroundStyle(Color.helixMuted)
+                .padding(.top, 5)
         }
         .task(id: "\(before ?? 0)/\(retry)") {
             failure = nil
@@ -227,14 +188,51 @@ import SwiftUI
         }
     }
 
-    private func action(_ row: HelixObject) -> String {
+    private func change(_ row: HelixObject) -> some View {
+        let version = row.number("revision")
+        let (name, icon) = action(row)
+        let hidden = row.number("hidden_count"), kept = row.number("excerpt_count")
+        var parts = ["Version \(version)"]
+        if hidden > 0 { parts.append("\(hidden) hidden") }
+        if kept > 0 { parts.append("\(kept) kept") }
+        let detail = parts.joined(separator: ", ")
+        return Button {
+            hovered = nil
+            select(version)
+        } label: {
+            HStack(spacing: 12) {
+                HelixGlyph(icon).foregroundStyle(Color.helixMuted)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    Text(detail).font(.system(size: 12)).foregroundStyle(Color.helixMuted).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text(HelixFormat.date(row.number("changed")))
+                    .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(Color.helixMuted).lineLimit(1)
+            }
+            .padding(.horizontal, 10).frame(minHeight: 42)
+            .background(shown == version ? Color.helixSelection : hovered == version ? .helixHover : .clear,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, -10)
+        .accessibilityAddTraits(shown == version ? .isSelected : [])
+        .onHover { inside in
+            if inside { hovered = version }
+            else if hovered == version { hovered = nil }
+        }
+        .onDisappear { if hovered == version { hovered = nil } }
+    }
+
+    private func action(_ row: HelixObject) -> (String, HelixIcon) {
         switch row.string("operation") {
-        case "compact": return "Compacted"
-        case "files": return "Edited in workspace"
+        case "compact": return ("Compacted", .archive)
+        case "files": return ("Edited in workspace", .edit)
         case "undo", "restore":
             let version = row.number("restored_from")
-            return version > 0 ? "Restored version \(version)" : "Reset to original"
-        default: return "Edited"
+            return (version > 0 ? "Restored version \(version)" : "Reset to original", .reset)
+        default: return ("Edited notes", .memory)
         }
     }
 }

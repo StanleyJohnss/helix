@@ -34,6 +34,9 @@ struct HelixComposer: View {
     @State private var editorHeight: CGFloat = 40
     @State private var hoveringFiles = false
     @State private var writingMessage = false
+    @State private var focused = false
+    /// Only a shelf that appears while the chat is open rises into place.
+    @State private var settled = false
 
     private var active: HelixObject? { session.active }
     private var modelName: String {
@@ -139,6 +142,10 @@ struct HelixComposer: View {
             writingMessage = false
             if hasMessage, let id = session.selectedQuestion?.recordID { draft.foldedRequests.insert(id) }
         }
+        .task {
+            try? await Task.sleep(for: .milliseconds(600))
+            settled = true
+        }
         .onChange(of: draft.sending) { if draft.sending { writingMessage = false } }
         .onChange(of: draft.pendingPaste > 0 || !draft.files.isEmpty) { _, attaching in
             if attaching || draft.text.isEmpty { writingMessage = attaching }
@@ -186,6 +193,7 @@ struct HelixComposer: View {
             }
             .padding(.horizontal, 12)
             .padding(.bottom, -20)
+            .modifier(HelixEntrance(active: settled, rise: 28))
         }
     }
 
@@ -201,7 +209,7 @@ struct HelixComposer: View {
                             .foregroundStyle(Color.helixPlaceholder)
                             .allowsHitTesting(false)
                     }
-                    HelixMessageEditor(draft: draft, height: $editorHeight, writing: $writingMessage,
+                    HelixMessageEditor(draft: draft, height: $editorHeight, writing: $writingMessage, focused: $focused,
                                        attach: attach, paste: { session.attachPaste($0, to: draft) }) { submit() }
                         .frame(height: height)
                 }
@@ -216,8 +224,9 @@ struct HelixComposer: View {
                 .shadow(color: .black.opacity(0.05), radius: 7, y: 2)
         }
         .overlay {
-            border.strokeBorder(hoveringFiles ? Color.helixMint : Color.helixComposerLine,
+            border.strokeBorder(hoveringFiles ? Color.helixMint : focused && !answering ? .helixConversation.opacity(0.25) : .helixComposerLine,
                                 lineWidth: hoveringFiles ? 2 : 1)
+                .helixMotion(HelixMotion.quick, value: focused)
                 .allowsHitTesting(false)
         }
         .dropDestination(for: URL.self) { urls, _ in
@@ -262,6 +271,7 @@ struct HelixComposer: View {
             .help(canChange ? "Choose a model and reasoning effort" : "Model and effort are fixed for this task.")
             .accessibilityLabel("Model and reasoning effort")
             .accessibilityValue(modelName + ", " + HelixEffortPicker.label(selectedEffort) + (fast ? ", Fast" : ""))
+            .keyboardShortcut("e", modifiers: [.command, .shift])
             .popover(isPresented: $showModel, arrowEdge: .top) {
                 HelixEffortPicker(
                     model: session.selectedModel, models: session.provider.rows("models"),
@@ -274,58 +284,67 @@ struct HelixComposer: View {
 
             Spacer().frame(width: 8)
 
-            if let run = active {
-                let quiet = ["waiting", "paused"].contains(run.string("status")) &&
-                    !HelixActivityItem.items(.command, in: session).contains(where: \.active) &&
-                    !HelixActivityItem.items(.subagent, in: session).contains(where: \.active)
-                Button {
-                    session.stopTask(run)
-                } label: {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(quiet ? Color.helixOutput : Color.helixCanvas)
-                        .frame(width: 10, height: 10)
+            if let run = active, !stopButton {
+                // With text in the field the main button sends it, so Stop
+                // steps aside and stays reachable.
+                Button { session.stopTask(run) } label: {
+                    RoundedRectangle(cornerRadius: 3).fill(Color.helixOutput).frame(width: 10, height: 10)
                         .frame(width: 30, height: 30)
-                        .background(quiet ? Color.helixTint : Color.helixConversation,
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HelixPressStyle())
                 .disabled(session.working.contains("control-" + run.recordID) || !session.connected)
                 .help("Stop task")
                 .accessibilityLabel("Stop task")
                 .questionControl("stop")
-                .padding(.trailing, stopButton ? 0 : 7)
+                .padding(.trailing, 7)
+                .transition(.opacity)
             }
-            if !stopButton {
-                Button { submit() } label: {
-                    Group {
-                        if sendingWakesTimer {
-                            Text("Wake & Send").font(type.medium(12)).fixedSize().padding(.horizontal, 10)
-                        } else {
-                            Image(systemName: active == nil ? "arrow.up" : "text.append")
-                                .font(.system(size: 14, weight: .semibold)).frame(width: 30)
-                        }
-                    }
-                    .foregroundStyle(canSend ? Color.helixCanvas : .helixMuted).frame(height: 30)
-                    .background(canSend ? Color.helixConversation : Color.helixTint,
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
-                .accessibilityLabel(active == nil ? "Send message" : sendingWakesTimer ? "Wake and send" : "Queue message for the next step")
-                .help(active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesTimer
-                      ? "Send now and end the current timer." : "Queue for the next step. Right-click to interrupt instead.")
-                .contextMenu {
-                    if let run = active {
-                        Button(sendingWakesTimer ? "Wake & Send" : "Queue for Next Step") { submit() }
-                        Button("Interrupt and Send", role: .destructive) { submit(interrupting: run) }
-                    }
-                }
-            }
+            if active != nil || !stopButton { mainButton(stops: stopButton) }
         }
         .font(type.regular(13))
         .foregroundStyle(Color.helixConversation)
         .frame(height: 30)
+    }
+
+    /// One button. The arrow folds into the stop square when a run owns it.
+    private func mainButton(stops: Bool) -> some View {
+        let enabled = stops ? session.connected && !session.working.contains("control-" + (active?.recordID ?? "")) : canSend
+        let title = stops ? "Stop task" : active == nil ? "Send message"
+            : sendingWakesTimer ? "Wake and send" : "Queue message for the next step"
+        return Button {
+            if stops { if let active { session.stopTask(active) } } else { submit() }
+        } label: {
+            ZStack {
+                if sendingWakesTimer && !stops {
+                    Text("Wake & Send").font(type.medium(12)).fixedSize().padding(.horizontal, 10)
+                } else {
+                    HelixGlyph(.send)
+                        .scaleEffect(stops ? 0.3 : 1).opacity(stops ? 0 : 1)
+                        .frame(width: 30)
+                }
+                RoundedRectangle(cornerRadius: 3).frame(width: 10, height: 10)
+                    .scaleEffect(stops ? 1 : 0.2).opacity(stops ? 1 : 0)
+            }
+            .foregroundStyle(enabled ? Color.helixCanvas : .helixMuted).frame(height: 30)
+            .background(enabled ? Color.helixConversation : Color.helixTint,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HelixPressStyle())
+        .helixMotion(HelixMotion.spring, value: stops)
+        .disabled(!enabled)
+        .accessibilityLabel(title)
+        .help(stops ? "Stop task" : active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesTimer
+              ? "Send now and end the current timer." : "Queue for the next step. Right-click to interrupt instead.")
+        .questionControl(stops ? "stop" : "send")
+        .contextMenu {
+            if !stops, let run = active {
+                Button(sendingWakesTimer ? "Wake & Send" : "Queue for Next Step") { submit() }
+                Button("Interrupt and Send", role: .destructive) { submit(interrupting: run) }
+            }
+        }
     }
 
     private var queueHeight: CGFloat {
@@ -473,6 +492,7 @@ private struct HelixMessageEditor: NSViewRepresentable {
     @ObservedObject var draft: HelixDraft
     @Binding var height: CGFloat
     @Binding var writing: Bool
+    @Binding var focused: Bool
     let attach: ([URL]) -> Void
     let paste: (Data) -> Void
     let send: () -> Void
@@ -488,6 +508,7 @@ private struct HelixMessageEditor: NSViewRepresentable {
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         guard let text = scroll.documentView as? HelixDraftTextView else { return scroll }
+        text.focusChanged = { [weak coordinator = context.coordinator] on in coordinator?.parent.focused = on }
         text.attach = { [weak coordinator = context.coordinator] urls in coordinator?.parent.attach(urls) }
         text.pasteImage = { [weak coordinator = context.coordinator] data in coordinator?.parent.paste(data) }
         text.drawsBackground = false
@@ -502,7 +523,7 @@ private struct HelixMessageEditor: NSViewRepresentable {
         text.textContainer?.lineFragmentPadding = 0
         text.font = type.editor
         text.textColor = NSColor(Color.helixConversation)
-        text.insertionPointColor = NSColor(Color.helixConversation)
+        text.insertionPointColor = NSColor(Color.helixMint)
         text.string = draft.text
         text.setAccessibilityLabel("Message Helix")
         text.delegate = context.coordinator
@@ -515,7 +536,7 @@ private struct HelixMessageEditor: NSViewRepresentable {
         coordinator.parent = self
         text.isEditable = !draft.sending
         text.textColor = NSColor(Color.helixConversation)
-        text.insertionPointColor = NSColor(Color.helixConversation)
+        text.insertionPointColor = NSColor(Color.helixMint)
         if !text.hasMarkedText(), text.font != type.editor {
             text.font = type.editor
         }
@@ -567,7 +588,20 @@ private struct HelixMessageEditor: NSViewRepresentable {
 private final class HelixDraftTextView: NSTextView {
     var attach: (([URL]) -> Void)?
     var pasteImage: ((Data) -> Void)?
+    var focusChanged: ((Bool) -> Void)?
     private static let images: [NSPasteboard.PasteboardType] = [.png, .tiff, .init(UTType.jpeg.identifier)]
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { DispatchQueue.main.async { [weak self] in self?.focusChanged?(true) } }
+        return accepted
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let accepted = super.resignFirstResponder()
+        if accepted { DispatchQueue.main.async { [weak self] in self?.focusChanged?(false) } }
+        return accepted
+    }
 
     override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
         [.fileURL] + Self.images + super.readablePasteboardTypes

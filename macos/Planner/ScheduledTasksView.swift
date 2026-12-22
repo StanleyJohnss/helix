@@ -55,7 +55,8 @@ struct ScheduledTasksView: View {
                         if task == nil || split {
                             PlannerList(tasks: tasks, context: context, width: listWidth, query: $query,
                                         selected: $selected, scrollPosition: $listPosition, changing: changing,
-                                        runNow: { change($0, "run_now") }, delete: { deleting = $0 }) { createTask }
+                                        runNow: { change($0, "run_now") }, delete: { deleting = $0 },
+                                        setActive: { change($0, $1 ? "resume" : "pause") }) { createTask }
                                 .frame(width: listWidth)
                         }
                         if let task {

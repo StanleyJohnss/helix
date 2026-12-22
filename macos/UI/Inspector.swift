@@ -5,6 +5,7 @@ import SwiftUI
     @ObservedObject var session: HelixSession
     let inspector: HelixInspector
     var compact = false
+    @State private var forward = true
 
     private var selected: HelixActivityItem? {
         guard case let .activity(item) = inspector, item.thread == session.threadID else { return nil }
@@ -13,20 +14,13 @@ import SwiftUI
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 7) {
-                if selected != nil {
-                    HelixIconButton("chevron.left", "Back to activity", size: 26) {
-                        session.showActivity()
-                    }
-                }
+            HStack(spacing: 6) {
                 switch inspector {
                 case .usage: title("Usage and activity")
                 case .shell(let operation): title(operation.title)
                 case .changes: title("Changes")
-                case .activity: title(selected?.title ?? "Activity").help(selected?.title ?? "")
-                case .activityList, .memory:
-                    tab("Activity", selected: inspector.isActivity) { session.showActivity() }
-                    tab("Memory", selected: !inspector.isActivity) { session.inspector = .memory(.current) }
+                case .activity, .activityList, .memory:
+                    if selected != nil && inspector.isActivity { detailHeader } else { tabs }
                 }
                 Spacer(minLength: 0)
                 HelixIconButton("xmark", inspector.isActivity ? "Hide activity" : "Close Details", size: 26) {
@@ -36,8 +30,8 @@ import SwiftUI
                 }
             }
             .foregroundStyle(Color.helixConversation)
-            .padding(.horizontal, 10)
-            .frame(height: compact ? 34 : 44)
+            .padding(.horizontal, 8)
+            .frame(height: compact ? 34 : 48)
             switch inspector {
             case .activity, .activityList: activityPanel
             case .shell(let saved): shell(saved).id(saved.id)
@@ -58,71 +52,75 @@ import SwiftUI
     }
 
     private func title(_ text: String) -> some View {
-        Text(verbatim: text).font(.system(size: 13, weight: .semibold)).lineLimit(1).padding(.leading, 4)
+        Text(verbatim: text).font(.system(size: 13, weight: .semibold)).lineLimit(1).padding(.leading, 6)
     }
 
-    private func tab(_ label: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(selected ? Color.helixConversation : .helixMuted)
-                .padding(.horizontal, 10).frame(height: 26)
-                .background(selected ? Color.helixSelection : .clear, in: Capsule())
-                .contentShape(Capsule())
+    private var tabs: some View {
+        HelixSegments(items: [(value: true, title: "Activity", icon: HelixIcon.strand),
+                              (value: false, title: "Memory", icon: HelixIcon.memory)],
+                      selection: Binding(get: { inspector.isActivity }, set: { activity in
+                          if activity { session.showActivity() } else { session.inspector = .memory(.current) }
+                      }))
+    }
+
+    @ViewBuilder private var detailHeader: some View {
+        Button { session.showActivity() } label: {
+            HStack(spacing: 4) {
+                HelixGlyph(.chevl, size: 14)
+                Text("Activity").font(.system(size: 13, weight: .medium))
+            }
+            .padding(.leading, 6).padding(.trailing, 10).frame(height: 28)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .foregroundStyle(Color.helixOutput)
+        .help("Back to activity (Esc)")
+        .accessibilityLabel("Back to activity")
+        Spacer(minLength: 0)
+        HelixIconButton("chevron.up", "Previous task (⌥↑)", size: 26) { step(-1) }
+        HelixIconButton("chevron.down", "Next task (⌥↓)", size: 26) { step(1) }
+    }
+
+    private func step(_ offset: Int) {
+        let items = HelixActivityList.ordered(in: session)
+        guard items.count > 1, let index = items.firstIndex(where: { $0.id == selected?.id }) else { return }
+        forward = offset > 0
+        HelixActivityList.open(items[(index + offset + items.count) % items.count], in: session)
     }
 
     private var activityPanel: some View {
         ZStack(alignment: .top) {
-            // Keep the list's scroll position and disclosure choices on Back.
-            ScrollView { HelixActivityList(session: session) }
+            // Keep the list's scroll position on Back.
+            HelixFadingScroll { HelixActivityList(session: session) }
                 .id(session.threadID)
                 .opacity(selected == nil ? 1 : 0)
+                .offset(x: selected == nil ? 0 : -18)
                 .accessibilityHidden(selected != nil)
                 .disabled(selected != nil)
                 .allowsHitTesting(selected == nil)
             if let selected {
-                if let item = selected.latest(in: session) {
-                    activity(item).id(item.id)
-                } else {
-                    Text("This item is no longer in the recent list. Check the chat history for its result.")
-                        .foregroundStyle(.secondary)
-                        .padding(18)
-                }
+                page(selected)
+                    .id(selected.id)
+                    .transition(HelixMotion.page(forward))
             }
         }
+        .helixMotion(value: selected?.id)
+        .onChange(of: selected?.id) { _, id in if id == nil { forward = true } }
     }
 
-    private func activity(_ item: HelixActivityItem) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 9) {
-                HelixStrand(state: item.glyph, hue: item.hue)
-                if let progress = item.progress { HelixLiveLabel(progress: progress) }
-                else { Text(item.state) }
-                Spacer(minLength: 4)
-                Text(HelixFormat.date(item.record.number("started")))
-                    .font(.system(size: 11).monospacedDigit()).foregroundStyle(Color.helixMuted)
-                if HelixStopButton.available(item, in: session) { HelixStopButton(session: session, item: item) }
-            }
-            .foregroundStyle(Color.helixOutput)
-            .padding(.leading, 16).padding(.trailing, 10)
-            .frame(height: compact ? 30 : 38)
-            Color.helixLine.frame(height: 1)
-            switch item.kind {
-            case .subagent:
-                HelixAgentTranscript(session: session, item: item, compact: compact)
-            case .command:
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HelixStep(session: session, event: item.event)
-                    }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
+    private func page(_ selected: HelixActivityItem) -> some View {
+        Group {
+            if let item = selected.latest(in: session) {
+                HelixActivityDetail(session: session, item: item, compact: compact)
+            } else {
+                Text("This item is no longer in the recent list. Check the chat history for its result.")
+                    .foregroundStyle(.secondary)
+                    .padding(18)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
+        .background(HelixDetailKeys(back: { if session.dialog == nil { session.showActivity() } },
+                                    step: { if session.dialog == nil { step($0) } }))
     }
 
     @ViewBuilder private func shell(_ saved: HelixOperation) -> some View {
@@ -240,6 +238,10 @@ import SwiftUI
     let event: HelixObject
     var readOnly = false
     var attachmentsOnly = false
+    /// The detail page has its own Interrupt and Terminate buttons.
+    var signals = ["INT", "TERM", "KILL"]
+    /// Keep the output of a running command at its latest lines.
+    var tail = false
     @State private var source: HelixObject = [:]
     @State private var loading = false
     @State private var input = ""
@@ -296,6 +298,7 @@ import SwiftUI
         if !output.isEmpty, output != data.string("error") {
             HelixOutputBlock(label: data.string("tool") == "help" ? "Documentation" : "Output preview",
                              text: output, documentation: data.string("tool") == "help", literal: literal)
+                .defaultScrollAnchor(tail ? .bottom : .top)
         }
         if let error = data["error"] as? String { Text(verbatim: error).foregroundStyle(Color.helixBad).textSelection(.enabled) }
     }
@@ -366,7 +369,7 @@ import SwiftUI
                 }
             }
             Menu("Signal") {
-                ForEach(["INT", "TERM", "KILL"], id: \.self) { signal in
+                ForEach(signals, id: \.self) { signal in
                     Button("SIG" + signal) {
                         guard liveJob != nil else { return }
                         session.request("job.control", ["run": run, "job": job, "signal": signal])
