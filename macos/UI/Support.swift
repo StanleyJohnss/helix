@@ -176,8 +176,7 @@ struct HelixIconButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: size < 26 ? 12 : 14, weight: .medium))
+            HelixGlyph(icon, size: size < 26 ? 14 : 16)
                 .frame(width: size, height: size)
                 .background {
                     if hover && isEnabled {

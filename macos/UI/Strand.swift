@@ -54,6 +54,7 @@ enum HelixState {
 struct HelixStrand: View {
     let state: HelixState
     var hue = HelixHue.mint
+    var large = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var color: Color {
@@ -63,14 +64,18 @@ struct HelixStrand: View {
     }
 
     var body: some View {
-        Group {
+        // Only a change of state animates: the strand flattens, then the new
+        // shape is drawn over it. A row that scrolls in shows its final shape.
+        ZStack {
             if state == .run {
                 HelixTurning(hue: hue, moving: !reduceMotion)
+                    .transition(.modifier(active: HelixFlat(amount: 0), identity: HelixFlat(amount: 1)))
             } else if state == .ask {
                 ZStack {
                     Circle().fill(color).frame(width: 12, height: 12)
                     Text(verbatim: "?").font(.system(size: 9, weight: .bold)).foregroundStyle(Color.helixSidebar)
                 }
+                .transition(.scale(scale: 0.6).combined(with: .opacity))
             } else {
                 HelixStrandMark(state: state, machine: hue == .machine)
                     .stroke(color, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
@@ -79,10 +84,29 @@ struct HelixStrand: View {
                             RoundedRectangle(cornerRadius: 1.2).fill(color).frame(width: 5, height: 5).offset(x: 4.2)
                         }
                     }
+                    .id(state)
+                    .transition(.asymmetric(insertion: .modifier(active: HelixDrawn(amount: 0), identity: HelixDrawn(amount: 1)),
+                                            removal: .opacity))
             }
         }
         .frame(width: 18, height: 12)
+        .helixMotion(.timingCurve(0.16, 1, 0.3, 1, duration: 0.45), value: state)
+        .scaleEffect(large ? 2 : 1)
+        .frame(width: large ? 36 : 18, height: large ? 24 : 12)
         .accessibilityHidden(true)
+    }
+}
+
+private struct HelixFlat: ViewModifier {
+    let amount: CGFloat
+    func body(content: Content) -> some View { content.scaleEffect(x: 1, y: max(0.02, amount)).opacity(amount) }
+}
+
+/// Uncovers a mark from its leading edge, like a pen stroke.
+private struct HelixDrawn: ViewModifier {
+    let amount: CGFloat
+    func body(content: Content) -> some View {
+        content.mask(alignment: .leading) { Rectangle().padding(-3).scaleEffect(x: amount, y: 1, anchor: .leading) }
     }
 }
 
