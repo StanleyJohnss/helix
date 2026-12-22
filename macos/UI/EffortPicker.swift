@@ -1,9 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// Keep the button center (and therefore the popover anchor) still when an
-/// effort label changes width. Only the model name may truncate in a split view.
+/// As wide as its text. The trailing edge stays put in the composer, and the
+/// popover hangs from `anchorWidth` there, so a longer effort grows to the left
+/// without moving it. Only the model name may truncate in a split view.
 struct HelixEffortLabel: View {
+    static let anchorWidth: CGFloat = 120
     let model: String
     let effort: String
     let presented: Bool
@@ -14,24 +16,16 @@ struct HelixEffortLabel: View {
     var body: some View {
         HStack(spacing: 7) {
             Text(verbatim: HelixFormat.modelName(model)).lineLimit(1).truncationMode(.tail)
-            ZStack(alignment: .leading) {
-                ForEach(EffortScale.fixedLevels + ["persistent", ""], id: \.self) { level in
-                    Text(HelixEffortPicker.label(level)).hidden()
+            HStack(spacing: 4) {
+                if effort == "persistent" {
+                    Image(systemName: "infinity").foregroundStyle(Color.helixPersistent)
+                } else if fast {
+                    Image(systemName: "bolt.fill").font(.system(size: 10)).foregroundStyle(Color.helixAmber)
                 }
-                // Room for the mark keeps the button, and the popover, still.
-                HStack(spacing: 4) { Image(systemName: "infinity"); Text("Persistent") }.hidden()
-                HStack(spacing: 4) {
-                    if effort == "persistent" {
-                        Image(systemName: "infinity").foregroundStyle(Color.helixPersistent)
-                    } else if fast {
-                        Image(systemName: "bolt.fill").font(.system(size: 10)).foregroundStyle(Color.helixAmber)
-                    }
-                    Text(HelixEffortPicker.label(effort))
-                }
-                    .foregroundStyle(effort == "persistent" ? Color.helixPersistent : .helixControl)
-                    .contentTransition(.opacity)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: effort)
+                Text(HelixEffortPicker.label(effort))
             }
+            .foregroundStyle(effort == "persistent" ? Color.helixPersistent : .helixControl)
+            .contentTransition(.opacity)
             .fixedSize()
         }
         .font(.system(size: 13))
@@ -43,6 +37,7 @@ struct HelixEffortLabel: View {
                 .opacity(hovering || presented ? 1 : 0)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering || presented)
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: effort)
         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onHover { hovering = $0 }
         .onChange(of: presented) { _, open in if !open { hovering = false } }

@@ -272,14 +272,17 @@ struct HelixComposer: View {
             .accessibilityLabel("Model and reasoning effort")
             .accessibilityValue(modelName + ", " + HelixEffortPicker.label(selectedEffort) + (fast ? ", Fast" : ""))
             .keyboardShortcut("e", modifiers: [.command, .shift])
-            .popover(isPresented: $showModel, arrowEdge: .top) {
-                HelixEffortPicker(
-                    model: session.selectedModel, models: session.provider.rows("models"),
-                    selection: Binding(get: { active == nil ? draft.effort : selectedEffort },
-                                       set: { if active == nil { draft.effort = $0 } }),
-                    canChange: canChange,
-                    fast: Binding(get: { fast }, set: { if active == nil { draft.fast = $0 } }), chooseModel: session.selectModel
-                )
+            .overlay(alignment: .trailing) {
+                Color.clear.frame(width: HelixEffortLabel.anchorWidth).allowsHitTesting(false).accessibilityHidden(true)
+                    .popover(isPresented: $showModel, arrowEdge: .top) {
+                        HelixEffortPicker(
+                            model: session.selectedModel, models: session.provider.rows("models"),
+                            selection: Binding(get: { active == nil ? draft.effort : selectedEffort },
+                                               set: { if active == nil { draft.effort = $0 } }),
+                            canChange: canChange,
+                            fast: Binding(get: { fast }, set: { if active == nil { draft.fast = $0 } }), chooseModel: session.selectModel
+                        )
+                    }
             }
 
             Spacer().frame(width: 8)

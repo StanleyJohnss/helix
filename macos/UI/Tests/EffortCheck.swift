@@ -1,8 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// The popover follows the center of its button. Changing its own height
-/// also moves the track under the pointer. Measure both without opening a window.
+/// The popover hangs from a fixed strip at the button's trailing edge, and a
+/// change of its own size moves the track under the pointer. The button itself
+/// is as wide as its text. Measure both without opening a window.
 @main @MainActor private struct EffortCheck {
     static func main() {
         _ = NSApplication.shared
@@ -18,9 +19,13 @@ import SwiftUI
             let picker = HelixEffortPicker(model: model, models: [model], selection: .constant(effort)) { _ in }
             return [NSHostingView(rootView: label).fittingSize, NSHostingView(rootView: picker).fittingSize]
         }
-        let initial = sizes("")
+        let initial = sizes("low")
         for effort in levels + ["persistent"] {
-            precondition(sizes(effort) == initial, "Changing effort to \(effort) moved the popover or its track")
+            let size = sizes(effort)
+            precondition(size[1] == initial[1], "Changing effort to \(effort) moved the track")
+            precondition(size[0].height == initial[0].height && size[0].width >= HelixEffortLabel.anchorWidth,
+                         "The \(effort) button is too small for the popover's anchor")
         }
+        precondition(sizes("persistent")[0].width > initial[0].width + 20, "The button keeps room for a longer effort")
     }
 }
