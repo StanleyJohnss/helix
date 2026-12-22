@@ -73,12 +73,9 @@ struct HelixWait {
         }
     }
 
-    /// The run lost ChatGPT and has not got through since.
+    /// The run lost ChatGPT and nothing has arrived since.
     private static func offline(_ run: HelixObject, in session: HelixSession) -> Bool {
-        let last = session.snapshot.rows("events").last {
-            $0.string("run") == run.recordID && $0.string("kind") == "status"
-                && ["offline", "online"].contains($0.object("data").string("phase"))
-        }
+        let last = session.snapshot.rows("events").last { $0.string("run") == run.recordID }
         return last?.object("data").string("phase") == "offline"
     }
 

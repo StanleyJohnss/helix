@@ -198,6 +198,8 @@ def scenario(home):
         results = [e["data"] for e in result["events"] if e["kind"] == "result"]
         assert len(results) == 2 and all("42" in (r["output"] or "") and r["exit_code"] == 0 for r in results)
         print("Bundled Code Mode edited and checked a file, bundled rg found the saved value")
+        # Mail is unavailable in protected mode, the default for this test home.
+        call(home, "protected.set", enabled=False)
         code_callbacks(home, project)
 
 

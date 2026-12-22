@@ -240,7 +240,7 @@ private extension Dictionary where Key == String, Value == Any {
             }
             let titles = question?.rows("items").map { $0.string("title") }.joined(separator: "\n")
             bubble("Question", titles ?? text)
-        } else if kind == "status", ["waiting", "resume", "timer", "offline", "online"].contains(data.string("phase")) {
+        } else if kind == "status", ["waiting", "resume", "timer", "offline"].contains(data.string("phase")) {
             HelixWakeEvent(event: event)
         } else if let operation = HelixOperation(event, runStatus: item.status) {
             HelixCommandRow(session: session, operation: operation, open: expanded, nested: false,
