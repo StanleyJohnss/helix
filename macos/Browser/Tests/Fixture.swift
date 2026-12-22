@@ -237,6 +237,27 @@ struct BrowserChecks {
         let unavailable = controls?.first { $0["label"] as? String == "Unavailable" }
         try require(unavailable?["disabled"] as? Bool == true && unavailable?["id"] == nil,
                     "A control in a disabled fieldset appeared usable")
+        _ = try await tab.web.evaluateJavaScript("""
+            const card = document.createElement('div');
+            card.style.cssText = 'position:relative;width:200px;height:50px';
+            card.setAttribute('role', 'button');
+            card.setAttribute('aria-label', 'Card');
+            card.innerHTML = '<button style="width:100%;height:100%">Inside</button>';
+            card.onclick = () => card.dataset.opened = 'yes';
+            document.body.append(card);
+            card.insertAdjacentHTML('afterend',
+                '<div style="width:240px;text-indent:190px;font:20px/48px monospace">' +
+                '<a role="link" aria-label="Wrapped">ABC DEF</a></div>');
+            """)
+        let nested = try await action("click", extra: ["element": handle("Card")])
+        try require(nested["ok"] as? Bool == false, "Clicked through an independent child button")
+        _ = try await tab.web.evaluateJavaScript("card.firstChild.style.width = '65%'; void 0")
+        let partial = try await action("click", extra: ["element": handle("Card")])
+        try require(partial["ok"] as? Bool == true, "A partially covered card was unreachable")
+        let openedCard = try await tab.web.evaluateJavaScript("card.dataset.opened")
+        try require(openedCard as? String == "yes", "The visible card did not receive the click")
+        let wrapped = try await action("click", extra: ["element": handle("Wrapped")])
+        try require(wrapped["ok"] as? Bool == true, "Missed a link wrapping across two lines")
         let details = try await handle("Details")
         _ = try await tab.web.evaluateJavaScript("document.querySelector('#details').value += 'y'; void 0")
         let expanded = try await action("type", extra: ["element": details, "text": "Wrong replacement"])

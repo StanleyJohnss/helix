@@ -17,6 +17,7 @@ function helixPage(request) {
             element.getAttribute("title") || element.getAttribute("placeholder") ||
             (content ?? element.innerText) || element.getAttribute("name") || "").trim().slice(0, 180);
     };
+    const selector = "a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[contenteditable]:not([contenteditable=false])";
     const hidden = "[hidden],[inert],[aria-hidden=true]";
     const omitText = hidden + ",textarea,script,style,noscript,template,[contenteditable]";
     const visibleStyle = element => {
@@ -54,7 +55,6 @@ function helixPage(request) {
         const elements = [];
         globalThis.__helixBindings = {handles, href: location.href, lease: request.lease,
             created: performance.now()};
-        const selector = "a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[contenteditable]:not([contenteditable=false])";
         let scanned = 0;
         let truncated = false;
         for (const el of document.querySelectorAll(selector)) {
@@ -136,11 +136,25 @@ function helixPage(request) {
     };
     if (!usable()) return fail("The control changed. Read the tab again.");
     el.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
-    const r = el.getBoundingClientRect();
-    const x = (Math.max(r.left, 0) + Math.min(r.right, innerWidth)) / 2;
-    const y = (Math.max(r.top, 0) + Math.min(r.bottom, innerHeight)) / 2;
-    const hit = document.elementFromPoint(x, y);
-    if (!hit || !el.contains(hit) || !usable()) return fail("The control is covered or out of view.");
+    // A wrapped link has multiple boxes and a sticky header can cover the
+    // center. Only accept points whose topmost control is the saved element.
+    const reachable = () => {
+        const hits = (x, y) => {
+            const hit = document.elementFromPoint(x, y);
+            return hit === el || hit?.closest(selector) === el;
+        };
+        for (const box of el.getClientRects()) {
+            const left = Math.max(box.left, 0), right = Math.min(box.right, innerWidth);
+            const top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight);
+            if (right <= left || bottom <= top) continue;
+            const x = (left + right) / 2, y = (top + bottom) / 2;
+            if (hits(x, y)) return true;
+            if (bottom - top > 2 && (hits(x, top + 1) || hits(x, bottom - 1))) return true;
+            if (right - left > 2 && (hits(left + 1, y) || hits(right - 1, y))) return true;
+        }
+        return false;
+    };
+    if (!reachable() || !usable()) return fail("The control is covered or out of view.");
     if (action === "key" && request.kind === "webkit") {
         el.focus({preventScroll: true});
         return document.activeElement === el && usable()
