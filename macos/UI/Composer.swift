@@ -50,6 +50,10 @@ struct HelixComposer: View {
         }
         return draft.effort.isEmpty ? fallback : draft.effort
     }
+    private var fast: Bool {
+        guard selectedEffort != "persistent" else { return false }
+        return active?.flag("fast") ?? (draft.fast && session.selectedModel.flag("fast_available"))
+    }
     private var hasMessage: Bool {
         !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.files.isEmpty
     }
@@ -252,18 +256,19 @@ struct HelixComposer: View {
                 .padding(.trailing, 4)
 
             Button { showModel = true } label: {
-                HelixEffortLabel(model: modelName, effort: selectedEffort, presented: showModel)
+                HelixEffortLabel(model: modelName, effort: selectedEffort, presented: showModel, fast: fast)
             }
             .buttonStyle(.plain)
             .help(canChange ? "Choose a model and reasoning effort" : "Model and effort are fixed for this task.")
             .accessibilityLabel("Model and reasoning effort")
-            .accessibilityValue(modelName + ", " + HelixEffortPicker.label(selectedEffort))
+            .accessibilityValue(modelName + ", " + HelixEffortPicker.label(selectedEffort) + (fast ? ", Fast" : ""))
             .popover(isPresented: $showModel, arrowEdge: .top) {
                 HelixEffortPicker(
                     model: session.selectedModel, models: session.provider.rows("models"),
                     selection: Binding(get: { active == nil ? draft.effort : selectedEffort },
                                        set: { if active == nil { draft.effort = $0 } }),
-                    canChange: canChange, chooseModel: session.selectModel
+                    canChange: canChange,
+                    fast: Binding(get: { fast }, set: { if active == nil { draft.fast = $0 } }), chooseModel: session.selectModel
                 )
             }
 

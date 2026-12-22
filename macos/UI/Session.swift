@@ -49,6 +49,7 @@ enum HelixDialog: Identifiable {
     @Published var foldedRequests = Set<String>()
     @Published var model = ""
     @Published var effort = ""
+    @Published var fast = false
     fileprivate var selectionLoaded = false
     var mode: String { effort == "persistent" ? "persistent" : "local" }
     @Published var sending = false
@@ -257,6 +258,7 @@ enum HelixDialog: Identifiable {
         if let last = runs.last(where: { $0.string("parent").isEmpty }) {
             draft.model = last.string("model")
             draft.effort = last.string("mode") == "persistent" ? "persistent" : last.string("effort")
+            draft.fast = last.flag("fast")
         }
     }
 
@@ -780,6 +782,7 @@ enum HelixDialog: Identifiable {
                 "model": model, "files": files
             ]
             if draft.mode == "local" && !draft.effort.isEmpty { args["effort"] = draft.effort }
+            if draft.mode == "local" && draft.fast && selectedModel.flag("fast_available") { args["fast"] = true }
             let initial = composingNewChat
             if initial || thread.flag("empty") { args["auto_title"] = true }
             if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
@@ -984,7 +987,7 @@ extension HelixSession {
                 text: draft.text, files: draft.files, mode: draft.mode,
                 row: draft.pinned ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
                 effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String,
-                model: draft.selectionLoaded ? draft.model : nil
+                model: draft.selectionLoaded ? draft.model : nil, fast: draft.fast
             )
         }
         let pending = Set(questions.map(\.recordID))
@@ -1015,6 +1018,7 @@ extension HelixSession {
                 draft.model = item.model ?? ""
                 draft.selectionLoaded = item.model != nil || item.unsent == true || !(item.effort ?? "").isEmpty
                 draft.effort = item.effort ?? (item.mode == "persistent" ? "persistent" : "")
+                draft.fast = item.fast ?? false
                 draft.expanded = item.expanded
                 draft.questionID = item.question
                 draft.visibleRow = item.row

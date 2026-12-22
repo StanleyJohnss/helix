@@ -7,6 +7,7 @@ struct HelixEffortLabel: View {
     let model: String
     let effort: String
     let presented: Bool
+    var fast = false
     @State private var hovering = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -17,7 +18,16 @@ struct HelixEffortLabel: View {
                 ForEach(EffortScale.fixedLevels + ["persistent", ""], id: \.self) { level in
                     Text(HelixEffortPicker.label(level)).hidden()
                 }
-                Text(HelixEffortPicker.label(effort))
+                // Room for the mark keeps the button, and the popover, still.
+                HStack(spacing: 4) { Image(systemName: "infinity"); Text("Persistent") }.hidden()
+                HStack(spacing: 4) {
+                    if effort == "persistent" {
+                        Image(systemName: "infinity").foregroundStyle(Color.helixPersistent)
+                    } else if fast {
+                        Image(systemName: "bolt.fill").font(.system(size: 10)).foregroundStyle(Color.helixAmber)
+                    }
+                    Text(HelixEffortPicker.label(effort))
+                }
                     .foregroundStyle(effort == "persistent" ? Color.helixPersistent : .helixControl)
                     .contentTransition(.opacity)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: effort)
@@ -48,11 +58,13 @@ struct HelixEffortPicker: View {
     let models: [HelixObject]
     @Binding var selection: String
     var canChange = true
+    var fast: Binding<Bool> = .constant(false)
     let chooseModel: (String) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     @GestureState private var drag: EffortScale.Point?
     @State private var returnEffort: String?
+    @State private var motion = HelixSkyMotion()
     @FocusState private var focused: Bool
 
     nonisolated static func label(_ value: String) -> String {
@@ -82,24 +94,28 @@ struct HelixEffortPicker: View {
         if model.flag("unavailable") { return "Choose an available model." }
         if scale.unavailable { return "Choose an available effort." }
         if scale.persistent == false { return scale.persistentHint }
-        return "Keeps working through long tasks"
+        return "Up to 24 hours"
     }
+    private var fastAvailable: Bool { model.flag("fast_available") }
 
     var body: some View {
         let scale = scale
         let point = enabled ? drag ?? scale.rest : scale.rest
         let persistent = point.value == "persistent" && scale.persistent != false
-        let ink = persistent ? Color.white : .helixConversation
-        let secondary = persistent ? Color.white.opacity(0.78) : .helixMuted
+        // The sky covers the text before the pull latches.
+        let reveal = persistent ? 1 : point.stretch * 0.85
+        let night = reveal >= 0.6
+        let ink = night ? Color.white : .helixConversation
+        let secondary = night ? Color.white.opacity(0.78) : .helixMuted
 
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 modelMenu(ink: ink)
                 Spacer(minLength: 0)
-                HelixIconButton("arrow.counterclockwise", "Reset to model default", size: 26) { choose("") }
+                HelixIconButton("arrow.counterclockwise", "Reset to model default", size: 26) { choose(""); fast.wrappedValue = false }
                     .foregroundStyle(secondary)
-                    .disabled(!enabled || selection.isEmpty)
-                    .opacity(selection.isEmpty ? 0 : 1)
+                    .disabled(!enabled || selection.isEmpty && !fast.wrappedValue)
+                    .opacity(selection.isEmpty && !fast.wrappedValue ? 0 : 1)
                     .focusEffectDisabled()
             }
             .frame(height: 28)
@@ -113,33 +129,29 @@ struct HelixEffortPicker: View {
             .font(.system(size: 13))
             .padding(.top, 10)
 
-            track(scale, point: point, persistent: persistent)
+            track(scale, point: point, persistent: night)
                 .padding(.top, 6)
                 .opacity(enabled ? 1 : 0.6)
-            ticks(scale, point: point, persistent: persistent)
+            ticks(scale, point: point, persistent: night)
 
-            Rectangle().fill(persistent ? Color.white.opacity(0.14) : .helixLine)
+            Rectangle().fill(night ? Color.white.opacity(0.14) : .helixLine)
                 .frame(height: 1).padding(.top, 10)
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Persistent").font(.system(size: 13)).foregroundStyle(ink)
-                    Text(verbatim: note).font(.system(size: 11)).foregroundStyle(secondary)
-                        .lineLimit(1).truncationMode(.tail).help(note)
-                }
-                Spacer(minLength: 0)
-                Toggle("Persistent", isOn: Binding(get: { selection == "persistent" }, set: { on in
-                    haptic()
-                    let previous = returnEffort.flatMap { scale.steps.contains($0) ? $0 : nil }
-                    choose(on ? "persistent" : previous ?? "")
-                }))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .tint(.helixSwitch)
-                .disabled(!enabled || scale.persistent == false)
+            option("Fast", icon: "bolt.fill", tint: .helixAmber,
+                   note: persistent ? "Off while Persistent is on"
+                       : fastAvailable ? "Quicker replies, more usage" : "Not available for this model",
+                   isOn: Binding(get: { fast.wrappedValue && fastAvailable && !persistent },
+                                 set: { haptic(); fast.wrappedValue = $0 }),
+                   allowed: fastAvailable && !persistent, night: night)
+                .help(model.string("fast_note"))
+                .padding(.top, 5)
+            option("Persistent", icon: "infinity", tint: .helixSwitch, note: note,
+                   isOn: Binding(get: { selection == "persistent" }, set: { on in
+                       haptic()
+                       let previous = returnEffort.flatMap { scale.steps.contains($0) ? $0 : nil }
+                       choose(on ? "persistent" : previous ?? "")
+                   }),
+                   allowed: scale.persistent != false, night: night)
                 .help(scale.persistentHint)
-            }
-            .frame(height: 46)
         }
         .padding(.horizontal, EffortScale.inset)
         .padding(.top, 9).padding(.bottom, 5)
@@ -147,21 +159,61 @@ struct HelixEffortPicker: View {
         .background {
             Color.helixPopover
             // The night opens from the knob, so it reads as pulling through Max.
-            PersistentSky(active: persistent)
-                .mask {
-                    Circle().frame(width: 720, height: 720)
-                        .scaleEffect(persistent ? 1 : 0.055 * point.stretch)
-                        .position(x: EffortScale.inset + min(point.x, EffortScale.end), y: 91)
+            ZStack {
+                LinearGradient(colors: [Color(red: 0.04, green: 0.06, blue: 0.16), Color(red: 0.08, green: 0.07, blue: 0.25)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                if HelixSky.Renderer.pipeline != nil {
+                    HelixSky(motion: motion, active: reveal > 0, still: reduceMotion)
                 }
+            }
+            .mask {
+                RadialGradient(stops: [.init(color: .black, location: 0.86), .init(color: .clear, location: 1)],
+                               center: .center, startRadius: 0, endRadius: 640)
+                    .frame(width: 1280, height: 1280)
+                    .scaleEffect(max(0.001, persistent ? 1 : reveal * 0.75))
+                    .position(x: EffortScale.inset + min(point.x, EffortScale.end), y: 91)
+            }
+            .opacity(min(1, reveal * 1.6))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .clipped()
-        .environment(\.colorScheme, persistent ? .dark : scheme)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.36), value: persistent)
-        .onAppear { focused = enabled }
+        .environment(\.colorScheme, night ? .dark : scheme)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.32), value: persistent)
+        .animation(reduceMotion || drag != nil ? nil : .easeOut(duration: 0.32), value: point.stretch)
+        .onAppear {
+            focused = enabled
+            motion.origin = CGPoint(x: EffortScale.inset + min(point.x, EffortScale.end), y: 91)
+        }
+        .onChange(of: point.x) { _, x in motion.origin.x = EffortScale.inset + min(x, EffortScale.end) }
+        .onChange(of: point.stretch) { _, pull in motion.pull = Float(pull) * 0.45 }
+        .onChange(of: selection) { _, value in if value == "persistent" { motion.burst() } }
         .onChange(of: model.string("slug")) { returnEffort = nil }
         .onChange(of: point.value) { old, new in
             if drag != nil && old != new { haptic() }
         }
+    }
+
+    private func option(_ title: String, icon: String, tint: Color, note: String, isOn: Binding<Bool>,
+                        allowed: Bool, night: Bool) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon).font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isOn.wrappedValue ? (night ? Color.white : tint) : night ? .white.opacity(0.8) : .helixOutput)
+                .frame(width: 26, height: 26)
+                .background(night ? Color.white.opacity(0.12) : isOn.wrappedValue ? tint.opacity(0.16) : .helixTint,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(night ? Color.white : .helixConversation)
+                Text(verbatim: note).font(.system(size: 11)).foregroundStyle(night ? Color.white.opacity(0.78) : .helixMuted)
+                    .lineLimit(1).truncationMode(.tail)
+            }
+            Spacer(minLength: 0)
+            Toggle(title, isOn: isOn).labelsHidden().toggleStyle(.switch).controlSize(.small).tint(tint)
+                .disabled(!enabled || !allowed)
+        }
+        .frame(height: 40)
+        .opacity(allowed ? 1 : 0.55)
     }
 
     /// A native menu opens over the popover and leaves its size alone.
@@ -222,7 +274,12 @@ struct HelixEffortPicker: View {
         return ZStack(alignment: .leading) {
             Capsule().fill(persistent ? Color.white.opacity(0.22) : .helixPress)
                 .frame(width: EffortScale.width, height: 4)
-            Capsule().fill(persistent ? Color.white.opacity(0.85) : .helixConversation)
+            Capsule().fill(Color.helixConversation)
+                .overlay {
+                    LinearGradient(colors: [Color(red: 0.5, green: 0.7, blue: 1), Color(red: 0.56, green: 0.53, blue: 1),
+                                            Color(red: 0.76, green: 0.64, blue: 1)], startPoint: .leading, endPoint: .trailing)
+                        .opacity(point.value == "persistent" ? 1 : point.stretch).clipShape(Capsule())
+                }
                 .frame(width: min(EffortScale.width, max(0, point.x)), height: 4)
             ForEach(scale.steps.indices, id: \.self) { index in
                 let x = scale.x(of: index)
@@ -232,12 +289,13 @@ struct HelixEffortPicker: View {
                     .opacity(abs(x - point.x) < knob / 2 ? 0 : 1)
                     .offset(x: x - 1.25)
             }
-            Circle()
+            // The knob stretches like a drop while it is pulled past Max.
+            Capsule()
                 .fill(Color.white)
-                .overlay(Circle().strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5))
+                .overlay(Capsule().strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5))
                 .shadow(color: .black.opacity(0.24), radius: 2.5, y: 1)
-                .frame(width: knob, height: knob)
-                .offset(x: point.x - knob / 2)
+                .frame(width: knob + (drag == nil ? 0 : point.stretch * 10), height: knob)
+                .offset(x: point.x - knob / 2 - (drag == nil ? 0 : point.stretch * 10))
         }
         .frame(width: EffortScale.width, height: EffortScale.height, alignment: .leading)
         .contentShape(Rectangle())
@@ -363,70 +421,5 @@ private struct EffortScale {
         let x = max(Self.start, min(end, raw))
         let index = Int(((x - Self.start) / Self.span * CGFloat(steps.count - 1)).rounded())
         return Point(x: x, value: steps[index])
-    }
-}
-
-/// A stationary deep-space starfield with breathing nebula washes. Only this
-/// background redraws while Persistent is visible; controls stay crisp above it.
-private struct PersistentSky: View {
-    let active: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.03, green: 0.06, blue: 0.17),
-                    Color(red: 0.09, green: 0.07, blue: 0.25),
-                    Color(red: 0.03, green: 0.04, blue: 0.14),
-                ],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
-            RadialGradient(
-                colors: [Color(red: 0.54, green: 0.24, blue: 0.88).opacity(0.50), .clear],
-                center: UnitPoint(x: 0.88, y: 0.82), startRadius: 2, endRadius: 150
-            )
-            RadialGradient(
-                colors: [Color(red: 0.14, green: 0.45, blue: 0.96).opacity(0.46), .clear],
-                center: UnitPoint(x: 0.14, y: 0.96), startRadius: 0, endRadius: 135
-            )
-            RadialGradient(
-                colors: [Color(red: 0.24, green: 0.20, blue: 0.68).opacity(0.28), .clear],
-                center: UnitPoint(x: 0.50, y: 0.10), startRadius: 0, endRadius: 120
-            )
-            TimelineView(.animation(minimumInterval: 1 / 24, paused: !active || reduceMotion)) { frame in
-                Canvas { context, size in
-                    let time = reduceMotion ? 0 : frame.date.timeIntervalSinceReferenceDate
-                    for index in 0..<118 {
-                        let x = CGFloat((index * 71 + index * index * 31) % 293) / 293 * size.width
-                        let y = CGFloat((index * 97 + index * index * 53) % 211) / 211 * size.height
-                        let phase = time * (1.1 + 0.24 * Double(index % 7)) + Double(index * 3)
-                        let light = 0.42 + 0.48 * (0.5 + 0.5 * sin(phase))
-                        let r: CGFloat = index.isMultiple(of: 13) ? 1.15 : (index.isMultiple(of: 4) ? 0.78 : 0.48)
-                        let tint = index.isMultiple(of: 9)
-                            ? Color(red: 0.76, green: 0.88, blue: 1.0)
-                            : (index.isMultiple(of: 11) ? Color(red: 0.90, green: 0.78, blue: 1.0) : Color.white)
-                        let dot = CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r)
-                        context.fill(Path(ellipseIn: dot), with: .color(tint.opacity(light)))
-                    }
-                    for (x, y, scale) in [(40.0, 48.0, 1.0), (222.0, 22.0, 0.9), (168.0, 108.0, 0.85), (252.0, 62.0, 1.05)] {
-                        let light = 0.56 + sin(time * 1.6 + x) * 0.34
-                        let arm = 4.2 * scale
-                        let mid = 3.1 * scale
-                        let star = Path { path in
-                            let center = CGPoint(x: x, y: y)
-                            path.move(to: CGPoint(x: x, y: y - arm))
-                            path.addQuadCurve(to: CGPoint(x: x + mid, y: y), control: center)
-                            path.addQuadCurve(to: CGPoint(x: x, y: y + arm), control: center)
-                            path.addQuadCurve(to: CGPoint(x: x - mid, y: y), control: center)
-                            path.addQuadCurve(to: CGPoint(x: x, y: y - arm), control: center)
-                        }
-                        context.fill(star, with: .color(.white.opacity(light)))
-                    }
-                }
-            }
-        }
-        .accessibilityHidden(true)
-        .allowsHitTesting(false)
     }
 }

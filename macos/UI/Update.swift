@@ -15,6 +15,7 @@ struct HelixRestartState: Codable {
         let unsent: Bool?
         let project: String?
         var model: String? = nil
+        var fast: Bool? = nil
         // An older interface saved search details outside the draft text.
         // Preserve the owner's unsent words in the editor during an upgrade.
         var topic: String? = nil
