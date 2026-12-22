@@ -680,6 +680,53 @@ async fn only_a_successful_check_again_clears_quota_and_web_refusal() -> Result<
 }
 
 #[tokio::test]
+async fn checking_limits_reads_fresh_metadata_without_resuming_or_changing_models() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    let args = json!({"account":account.id});
+    server.models();
+    provider.command("models", args.clone()).await?;
+    server.push(
+        429,
+        json!({"error":{"code":"subscription_sharing_usage_limit_exceeded"}}),
+    );
+    assert!(run(&provider, &account, json!({"input":[]})).await.is_err());
+    let before = provider.status();
+    assert_eq!(before["usage_limited"], true);
+    assert!(
+        provider
+            .command("limits", json!({"account":"other"}))
+            .await
+            .is_err()
+    );
+
+    server.push_headers(
+        200,
+        json!({"models":[], "rate_limits":{"secondary":{"used_percent":12,"window_minutes":10080}}}),
+        "x-codex-primary-used-percent: 40\r\nx-codex-primary-window-minutes: 300\r\n".into(),
+    );
+    let checked = provider.command("limits", args.clone()).await?;
+    assert_eq!(checked["limits_reported"], true);
+    assert_eq!(checked["limits"]["account"], account.id);
+    assert_eq!(checked["limits"]["windows"][0]["remaining"], 60.0);
+    assert_eq!(checked["limits"]["windows"][1]["remaining"], 88.0);
+    server.models();
+    let absent = provider.command("limits", args).await?;
+    assert_eq!(absent["limits_reported"], false);
+    assert_eq!(absent["limits"], checked["limits"]);
+    assert_eq!(absent["usage_limited"], true);
+    assert_eq!(absent["models"], before["models"]);
+    assert_eq!(absent["usage"], before["usage"]);
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert!(
+        calls[2..]
+            .iter()
+            .all(|call| call.path == "/v1/models" && !call.auth.is_empty())
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_catalog_quota_error_with_an_elapsed_reset_does_not_block_inference() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
     server.push(

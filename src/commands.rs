@@ -281,6 +281,11 @@ async fn account(app: &App, kind: &str, op: &str, a: &Value) -> Result<Value> {
             return Ok(app.profiles.lock()["provider"].clone());
         }
         let result = p.command(op, a.clone()).await;
+        if op == "limits" {
+            // A reading arriving during sign-out cannot reconnect the account.
+            availability::refresh_after_request(app);
+            return result;
+        }
         {
             let mut profiles = app.profiles.lock();
             profiles["provider"] = p.status();
@@ -833,22 +838,11 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
         FROM runs WHERE thread=? ORDER BY rowid",
         [thread],
     )?;
-    let mut metrics = db.prepare_cached(
-        "SELECT coalesce(sum(attempts),0),coalesce(sum(duration_ms),0),
-        (SELECT input FROM requests WHERE run=?1 AND kind='model' AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1)
-        FROM requests WHERE run=?1",
-    )?;
+    let chat_usage = usage::summarize(&db, &mut runs)?;
     for run in &mut runs {
         if let Some(stage) = activity::stage(&db, run)? {
             run["stage"] = json!(stage);
         }
-        let (count, duration, last): (i64, i64, Option<i64>) = metrics
-            .query_row([s(&run["id"])], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-        run["usage"]["requests"] = json!(count);
-        run["usage"]["duration_ms"] = json!(duration);
-        run["usage"]["last_input"] = json!(last);
     }
     let context = if let Some(root) = runs.iter().rev().find(|r| r["parent"].is_null()) {
         // While a follow-up is starting, keep showing the last measured input
@@ -868,7 +862,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
             "SELECT coalesce(max(revision),0) FROM memory_revisions
              WHERE thread=?1 AND project=(SELECT coalesce(project,'chat:'||id) FROM threads WHERE id=?1)",
             [thread], |row| row.get(0))?;
-        json!({"run":root["id"],"revision":revision,"last_request":last})
+        json!({"run":root["id"],"revision":revision,"last_request":last,"chat_usage":chat_usage})
     } else {
         Value::Null
     };

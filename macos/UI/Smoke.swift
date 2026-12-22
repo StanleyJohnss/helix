@@ -71,7 +71,7 @@ import SwiftUI
                     try await Task.sleep(for: .milliseconds(350))
                     let output = root.appendingPathComponent(name + ".png")
                     let surface = step.string("surface")
-                    if ["usage", "activity", "effort", "setup", "account", "section", "tabs"].contains(surface) {
+                    if ["usage", "context", "activity", "effort", "setup", "account", "section", "tabs"].contains(surface) {
                         let view = Group {
                             if surface == "setup" {
                                 HelixSetupView(transport: session.transport,
@@ -92,8 +92,10 @@ import SwiftUI
                             } else if surface == "activity" {
                                 HelixSidePanel(session: session, inspector: session.activityPanel ?? .activityList)
                                     .frame(width: 376, height: 620)
+                            } else if surface == "context" {
+                                HelixUsageControl(session: session).contextDetails
                             } else {
-                                HelixUsageControl(session: session).details
+                                HelixUsageControl(session: session).usageDetails
                             }
                         }.background(Color(nsColor: .windowBackgroundColor))
                         let host = NSHostingView(rootView: view)

@@ -46,6 +46,7 @@ mod titles;
 mod tools;
 mod updates;
 mod uploads;
+mod usage;
 mod waits;
 
 use store::*;

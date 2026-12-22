@@ -586,6 +586,50 @@ async fn context_usage_excludes_research_and_preserves_unknown_cache() -> Result
 }
 
 #[tokio::test]
+async fn chat_cost_prices_each_request_and_never_guesses_missing_usage() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    let args = json!({"thread":run.thread});
+    let snapshot = || commands::handle(&app, "snapshot", &args, "read");
+    assert!(snapshot().await?["context_state"]["chat_usage"].is_null());
+    app.transaction(|db| {
+        db.execute(
+            "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached,output) VALUES
+             ('short',?1,1,'model',0,'completed',272000,72000,1000),
+             ('long',?1,1,'search',1,'completed',272001,200000,2000)",
+            [&run.id],
+        )?;
+        db.execute(
+            "UPDATE runs SET input=544001,cached=272000,output=3000 WHERE id=?",
+            [&run.id],
+        )?;
+        Ok(())
+    })?;
+    let state = snapshot().await?;
+    let chat = &state["context_state"]["chat_usage"];
+    assert_eq!(chat["cached_tokens"], 272000);
+    assert_eq!(chat["cache_share"], 272000.0 / 544001.0);
+    // The short request costs $1.6688 and the long one $1.432016.
+    assert!((chat["estimated_cost_usd"].as_f64().unwrap() - 3.100816).abs() < 1e-9);
+    app.transaction(|db| {
+        db.execute("UPDATE runs SET model='unpriced' WHERE id=?", [&run.id])?;
+        Ok(())
+    })?;
+    assert!(snapshot().await?["context_state"]["chat_usage"]["estimated_cost_usd"].is_null());
+    app.transaction(|db| {
+        db.execute(
+            "UPDATE runs SET model='gpt-6.3-astra',missing=1 WHERE id=?",
+            [&run.id],
+        )?;
+        Ok(())
+    })?;
+    let partial = snapshot().await?;
+    let chat = &partial["context_state"]["chat_usage"];
+    assert!(chat["estimated_cost_usd"].is_null() && chat["cache_share"].is_null());
+    assert_eq!(chat["missing"], 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn requested_schedule_is_bound_to_its_project_and_operation() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     let token = CancellationToken::new();
