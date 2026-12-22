@@ -17,6 +17,13 @@ extension Dictionary where Key == String, Value == Any {
     }
 }
 
+// Only locally encoded bytes can go directly between JSON string quotes.
+struct HelixSnapshotPayload {
+    let base64: Data
+
+    init(png: NSData) { base64 = png.base64EncodedData() }
+}
+
 enum HelixBrowserSafety {
     // The broker's 16 MiB JSON frame also carries the operation ID, tab and result metadata.
     static let payloadBytes = 16 * 1024 * 1024 - 4096
@@ -87,27 +94,35 @@ enum HelixBrowserSafety {
     }
 
     @MainActor static func png(_ image: CGImage, rect: CGRect) async throws -> [String: Any] {
-        let (width, height, payload) = try await Task.detached { try encode(image) }.value
+        let (width, height, payload) = try await encode(image)
         return ["ok": true, "mime_type": "image/png", "image_base64": payload,
                 "width": width, "height": height,
                 "scale_x": CGFloat(width) / rect.width, "scale_y": CGFloat(height) / rect.height,
                 "rect": ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]]
     }
 
-    private static func encode(_ original: CGImage) throws -> (Int, Int, String) {
+    // Run ImageIO off the main actor while inheriting cancellation from the broker.
+    @concurrent private static func encode(_ original: CGImage) async throws -> (Int, Int, HelixSnapshotPayload) {
         // Transport sends base64 without escaping slashes.
         let available = payloadBytes / 4 * 3
         let failure = HelixBrowserError("The snapshot couldn’t be encoded. Try a smaller area.")
+        // Sub and Up predict horizontal and vertical runs in UI pixels.
+        let filters = IMAGEIO_PNG_FILTER_SUB | IMAGEIO_PNG_FILTER_UP
+        let options = [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGCompressionFilter: filters]] as CFDictionary
         var image = original
         while true {
-            let data = NSMutableData()
-            guard let writer = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else { throw failure }
-            CGImageDestinationAddImage(writer, image, nil)
-            guard CGImageDestinationFinalize(writer) else { throw failure }
-            if data.length <= available {
-                return (image.width, image.height, data.base64EncodedString())
+            try Task.checkCancellation()
+            // Release the writer and oversized PNG before allocating the resize buffer.
+            let (size, payload) = try autoreleasepool { () throws -> (Int, HelixSnapshotPayload?) in
+                let data = NSMutableData()
+                guard let writer = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else { throw failure }
+                CGImageDestinationAddImage(writer, image, options)
+                guard CGImageDestinationFinalize(writer) else { throw failure }
+                try Task.checkCancellation()
+                return (data.length, data.length <= available ? HelixSnapshotPayload(png: data) : nil)
             }
-            let scale = sqrt(Double(available) / Double(data.length)) * 0.95
+            if let payload { return (image.width, image.height, payload) }
+            let scale = sqrt(Double(available) / Double(size)) * 0.95
             let width = max(1, Int(Double(image.width) * scale))
             let height = max(1, Int(Double(image.height) * scale))
             guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,

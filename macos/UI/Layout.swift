@@ -21,6 +21,7 @@ enum HelixPanelTab: String, CaseIterable {
         var order: [String]?
         var hidden: [String]?
         var compact: Bool?
+        var markers: [String: String]?
         var tabs: [String]?
         var hiddenTabs: [String]?
         var visits: [Visit]?
@@ -64,6 +65,16 @@ enum HelixPanelTab: String, CaseIterable {
 
     var compact: Bool { saved.compact ?? false }
     func setCompact(_ compact: Bool) -> Bool { change { $0.compact = compact } }
+
+    func marker(_ group: String) -> String? { saved.markers?[group] }
+
+    func mark(_ group: String, color: String?) -> Bool {
+        change { saved in
+            var markers = saved.markers ?? [:]
+            markers[group] = color
+            saved.markers = markers.isEmpty ? nil : markers
+        }
+    }
 
     func isHidden(_ group: String) -> Bool { (saved.hidden ?? Self.hiddenAtFirst).contains(group) }
 
@@ -114,6 +125,7 @@ enum HelixPanelTab: String, CaseIterable {
             saved.order = nil
             saved.hidden = nil
             saved.compact = nil
+            saved.markers = nil
         }
     }
 

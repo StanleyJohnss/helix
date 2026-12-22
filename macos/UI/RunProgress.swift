@@ -87,14 +87,37 @@ struct HelixLiveLabel: View {
     }
 }
 
+/// Schedule only boundaries that can change HelixFormat.elapsed. The
+/// minute and hour boundaries are relative to the run, not the wall clock.
+private struct ElapsedSchedule: TimelineSchedule {
+    let started: Int64
+
+    func entries(from startDate: Date, mode: Mode) -> some Sequence<Date> {
+        sequence(first: startDate) { date in
+            let seconds = Int64(date.timeIntervalSince1970) - started
+            let interval: Int64 = seconds >= 86400 ? 3600 : seconds >= 3600 ? 60 : 1
+            return Date(timeIntervalSince1970: Double(started + (seconds / interval + 1) * interval))
+        }
+    }
+}
+
 struct HelixElapsed: View {
     let started: Int64
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            let seconds = Int64(context.date.timeIntervalSince1970) - started
-            Text(HelixFormat.elapsed(seconds)).monospacedDigit().fixedSize()
+        HelixVisibleMotion { visible in
+            if visible {
+                TimelineView(ElapsedSchedule(started: started)) { context in
+                    label(at: context.date)
+                }
+            } else {
+                label(at: .now)
+            }
         }
+    }
+
+    private func label(at date: Date) -> some View {
+        Text(HelixFormat.elapsed(Int64(date.timeIntervalSince1970) - started)).monospacedDigit().fixedSize()
     }
 }
 

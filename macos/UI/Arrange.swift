@@ -54,7 +54,7 @@ extension HelixPanelTab {
         .goal: "Flag", .bolt: "Bolt", .clock: "Clock", .file: "File", .term: "Terminal", .globe: "Globe",
         .inbox: "Inbox", .edit: "Pencil", .moon: "Moon", .evidence: "Check", .merge: "Merge", .memory: "Layers"
     ]
-    static let hues = ["gray", "mint", "azure", "iris", "rose", "moss"]
+    static let hues = ["gray"] + HelixChatSection.hues.reversed()
 
     static func color(_ name: String?) -> Color {
         switch name {
@@ -267,6 +267,16 @@ private struct HelixArrangeRow<Mark: View>: View {
     }
 }
 
+struct HelixSectionMark: View {
+    let icon: HelixIcon?
+    let color: Color
+
+    var body: some View {
+        if let icon { HelixGlyph(icon).foregroundStyle(color) }
+        else { Circle().fill(color).frame(width: 7, height: 7) }
+    }
+}
+
 /// The icon of a section, which opens its look.
 private struct HelixSectionButton: View {
     let section: HelixChatSection
@@ -275,8 +285,7 @@ private struct HelixSectionButton: View {
 
     var body: some View {
         Button { open.toggle() } label: {
-            HelixGlyph(HelixSectionLook.icon(section.icon) ?? .ring)
-                .foregroundStyle(HelixSectionLook.color(section.color))
+            HelixSectionMark(icon: HelixSectionLook.icon(section.icon), color: HelixSectionLook.color(section.color))
                 .frame(width: 26, height: 26)
                 .background(open || hover ? Color.helixPress : .clear, in: HelixShape(7, .continuous))
                 .contentShape(Rectangle())
@@ -328,7 +337,7 @@ private struct HelixSectionButton: View {
                     ForEach(HelixSectionLook.hues, id: \.self) { hue in
                         let on = (section.color ?? "gray") == hue
                         HelixSwatchButton(label: hue.capitalized, on: on, wash: nil) {
-                            failed = !sections.style(id, icon: section.icon ?? HelixIcon.goal.rawValue, color: hue)
+                            failed = !sections.style(id, icon: section.icon, color: hue)
                         } content: {
                             Circle().fill(HelixSectionLook.color(hue)).frame(width: 14, height: 14)
                                 .padding(3)

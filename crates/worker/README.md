@@ -4,17 +4,21 @@ The Rust service calls `Worker::with_private_root`, then `execute_with_tools`. T
 
 ## Operations
 
+Call `help` with `{"name":"workspace","topic":"code"}` for a Code Mode example and job behavior. Omit `topic` for the full reference. A foreground call returns a result with fields such as `ok`, `exit_code`, `preview` and `source_id`. Use `memory` with `{"op":"read","source_id":"ID"}` to read omitted output.
+
 | Operation | Arguments and behavior |
 |---|---|
 | `bash` | `command`, optional `stdin` and `interactive`. Helix finds Bash on `PATH` and starts it with `-e -o pipefail` in the project. Send later input through `jobs` with `job`, `stdin` and optional `eof`. `signal` accepts `INT`, `TERM` or `KILL`. Stdin is a pipe. |
-| `code` | `script` is a JavaScript async function body in QuickJS. `bash(command)` returns combined text. `patch(diff)` returns an edit summary. `tool(name, args)` calls a Helix tool in the same run. Use `print(value)` or `return`. Call network clients, Node.js or other installed programs through `bash()`. |
+| `code` | `script` is a JavaScript async function body in QuickJS. `bash(command)` returns combined text. `patch(diff)` returns an edit summary. `tool(name, args)` calls a Helix tool in the same run. Use `print(value)` or `return`. Use `bash()` for installed programs such as Node.js. |
 | `patch` | `patch` is a unified diff for one existing UTF-8 project file. Supply `--- a/path` and `+++ b/path`. Each hunk must still match at its old location. Atomic replacement follows a symbolic link to its target and preserves basic permission bits. Other hard links keep the original file. Extended attributes and ACLs may change. |
-| `image` | `path` names a PNG, JPEG, WebP or GIF up to 12 MiB. Decode under limits before returning the original bytes, dimensions and MIME type. |
+| `image` | `path` names a PNG, JPEG, WebP or GIF up to 12 MiB. Helix decodes the image in the foreground and returns the original bytes, dimensions and MIME type. |
 | `wait_file` | `path` names a regular file. The file and its parent directory can appear after registration. Two matching observations 250 ms apart report readiness. A writer that pauses longer can appear finished. Prefer a final rename by the producer. |
 
-`image` and `wait_file` accept absolute paths and paths relative to the project, including `..`. Use `$HELIX_SCRATCH/plot.png` for a run's private file, `$TMPDIR/plot.png` for an ordinary temporary file and `~/Desktop/plot.png` or `$HOME/Desktop/plot.png` for a file on the Desktop. Helix expands these directory prefixes without interpreting filenames as shell commands. It resolves links and checks the destination before reading.
+For `image` and `wait_file`, use a project path or a run file such as `$HELIX_SCRATCH/plot.png`. With Protected Mode off, you can also reach other files through absolute paths, `..`, `$TMPDIR/plot.png`, `~/Desktop/plot.png` or `$HOME/Desktop/plot.png`. Helix expands these directory prefixes without interpreting filenames as shell commands. It resolves links and checks the destination before reading.
 
-Use `background: true` to create a separate service job. A shell process detached with `&` cannot be relied on after that job ends. Set `timeout_secs` to a positive integer to request a wall-clock timeout. Without one, a command can run until it finishes, fails or is cancelled. Optional JSON fields set to `null` behave like omitted fields. When provided, `HELIX_CONTEXT_DIR` contains the current checkout of `memory.md` and `context.json`. The service validates and versions edits separately.
+Use `background: true` to create a separate service job. Interactive Bash and `wait_file` always start jobs. With the returned `job` ID, call `wait` with `{"for":"job:ID"}` to resume on completion. Use `jobs` with `{"job":"ID"}` to retrieve a result later. A shell process detached with `&` cannot be relied on after that job ends.
+
+Set `timeout_secs` to a positive integer to request a wall-clock timeout. Without one, a command can run until it finishes, fails or is cancelled. Optional JSON fields set to `null` behave like omitted fields. When provided, `HELIX_CONTEXT_DIR` contains the current checkout of `memory.md` and `context.json`. The service validates and versions edits separately.
 
 For a temporary project containing `sample.txt` with one line `old`, compare a patch followed by a separate check with this single Code Mode call.
 
@@ -29,15 +33,13 @@ A failed check leaves any already completed edit in place. Read back the result 
 
 ## Helix tools in Code Mode
 
-`tool(name, args = {})` runs one Helix function synchronously and returns its JSON result. Pass the same arguments as in a direct call, including an optional `status` for the activity feed. Use `tool("help", {name: "screen"})` for a tool's fields. To work on several tasks at once, start background jobs or agents and keep their IDs.
+`tool(name, args = {})` runs one Helix function synchronously and returns its JSON result. Pass the same arguments as in a direct call, including an optional `status` for the activity feed. For example, with Protected Mode off, `tool("help", {name: "screen", topic: "mac"})` returns the Mac controls. To work on several tasks at once, start background jobs or agents and keep their IDs.
 
 ```js
 const stats = tool("memory", {op: "stats"});
-const catalog = tool("extensions", {op: "catalog"});
 return {
   cached: stats.last_request.cached_tokens,
-  jobs: tool("jobs").jobs,
-  servers: catalog.servers
+  jobs: tool("jobs").jobs
 };
 ```
 
@@ -53,13 +55,13 @@ Use `bash()` to inspect edits staged in the current `$HELIX_CONTEXT_DIR` before 
 
 ## Downloads
 
-For a long download, use an ordinary command. Query parameters and redirects follow the HTTP client's rules.
+With Protected Mode on, Bash runs offline. For Rust dependencies, use `{"op":"fetch","tool":"cargo"}`. Helix checks the manifests, requests approval when needed and fetches from crates.io without running project code. Set `update: true` only when locked versions need to change. Build and test offline.
+
+With Protected Mode off, use an ordinary command for a long download. Query parameters and redirects follow the HTTP client's rules. Ordinary shell rules apply to output paths and overwrites.
 
 ```json
 {"op":"bash","command":"curl -fL -o report.csv 'https://example.org/report.csv?year=2026'","background":true}
 ```
-
-After the service returns a job ID, call `wait` with `{"for":"job:ID"}` to resume on completion. Use the actual job ID in place of `ID`. Ordinary shell rules apply to output paths and overwrites.
 
 ## Temporary files
 
@@ -70,19 +72,21 @@ work=$(mktemp -d "$HELIX_SCRATCH/helix-XXXXXXXX")
 printf 'temporary data\n' > "$work/input.txt"
 ```
 
-For tools that use Unix sockets, `$TMPDIR` keeps the normal temporary path from the environment, with `/tmp` as a fallback. Helix leaves cleanup of that directory to the tools and macOS.
+In Protected Mode, each job has a private `$TMPDIR` that disappears on exit. Otherwise, `$TMPDIR` keeps the normal temporary path from the environment, with `/tmp` as a fallback. Helix leaves cleanup of that directory to the tools and macOS.
 
 Keep deliverables in the project. Once per UTC calendar month, the running service checks for scratch directories belonging to runs that finished more than 30 days ago. It catches up when available, without a model call or a Mac wake request. Paused, waiting, active and leased work stays in place. Cleanup uses the registered directory's filesystem identity and skips unrecognized or replaced folders. Links inside temporary data are removed without following their targets. This policy does not apply to project files, chat history, evidence, attachments or artifacts.
 
 ## Process environment
 
-Bash, Code Mode and stdio MCP servers run as the current macOS user. They have ordinary network, proxy and filesystem access, including Git metadata, dotfiles and linked files. A project selects the starting directory. Shell commands can also access files elsewhere on the Mac. Subagents use the same project, so coordinate edits to shared files. A standalone chat starts in its own `chats/<UUID>/workspace` folder.
+Protected Mode confines jobs to the project and temporary storage, with read access to system and developer tools. Git metadata and `$HELIX_CONTEXT_DIR` are read-only. Use the `memory` tool for notes. MCP is unavailable.
+
+The following environment applies with Protected Mode off. Bash, Code Mode and stdio MCP servers run as the current macOS user. They have ordinary network, proxy and filesystem access, including Git metadata, dotfiles and linked files. A project selects the starting directory. Shell commands can also access files elsewhere on the Mac. Subagents use the same project, so coordinate edits to shared files. A standalone chat starts in its own `chats/<UUID>/workspace` folder.
 
 The first shell or MCP launch in the production service reads exported variables once from an interactive login shell in the user's home. Login shell exports take precedence over launchd defaults, including proxy and locale settings. PATH preserves custom prefixes and adds missing Cargo and Homebrew directories before `/usr/bin` and `/bin`. It retains inherited paths and uses the bundled ripgrep directory as a final fallback. Each Bash command uses that environment without rerunning startup files. Restart the service to pick up profile changes. If the shell fails or takes more than ten seconds, Helix uses the inherited environment and fallback paths. Shell aliases and functions local to another terminal session need to be defined in the command itself.
 
 Bash, Code Mode and stdio MCP servers start with umask `022`. Ordinary files default to `0644` and directories to `0755` unless a tool requests stricter permissions. The service keeps umask `077` for its private data.
 
-Helix keeps its own OAuth credentials in Keychain. The launcher closes inherited service descriptors and removes the one-time update handshake from tool environments. Avoid printing private data. Command output flows unchanged to a private file with an 8 KiB preview. Code Mode holds the result of each nested Bash call in memory, so direct large downloads to files. Normal process and disk limits apply. Interactive input uses a queue of eight and a three-second delivery deadline. A timed-out write may leave partial input.
+Helix keeps its own OAuth credentials in Keychain. The launcher closes inherited service descriptors and removes the one-time update handshake from tool environments. Avoid printing private data. Command output flows unchanged to a private file with an 8 KiB preview. Code Mode holds the result of each nested Bash call in memory, so direct large downloads to files. Helix stops jobs whose output exceeds 128 MiB. Interactive input uses a queue of eight and a three-second delivery deadline. A timed-out write may leave partial input.
 
 The project picker and patch helper exclude the app, update channel and service database as direct targets. These checks do not constrain arbitrary Bash commands. Each job has a process group. The helper monitors the service and the service stops the group before reaping its leader. Cancellation never uses a PID loaded from disk. A process that creates its own session can outlive the job. On completion, timeout or cancellation, Helix saves the output already in the pipes and closes its read ends without waiting for detached writers.
 

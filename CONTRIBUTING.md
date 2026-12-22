@@ -4,10 +4,29 @@ Start with the [source build](README.md#build-from-source) on a Mac. Each develo
 
 ## Make a change
 
-1. Check [open issues](https://github.com/StanleyJohnss/helix/issues) and [pull requests](https://github.com/StanleyJohnss/helix/pulls) for related work. Start a branch from the latest `main`.
+1. Check [open issues](https://github.com/StanleyJohnss/helix/issues) and [pull requests](https://github.com/StanleyJohnss/helix/pulls) for related work. Start a branch from the latest `main` unless the task targets a specific PR or commit. [Verify the base](#verify-the-base) before editing.
 2. To keep your email private, copy your own `noreply` address from [GitHub email settings](https://github.com/settings/emails). Set it for this clone with `git config --local user.email "YOUR_NOREPLY_ADDRESS"` before committing.
 3. Keep each change focused. Update the relevant guide and run the checks that exercise the change. For a regression, reproduce the failure before applying the fix when practical.
 4. Review `git status` and `git diff`, stage files by name and inspect `git diff --cached`. Push the branch and open a pull request against `main`. Write code, comments, commits and pull requests in English.
+
+## Verify the base
+
+Run `git status --short --branch` and `git worktree list` before making changes. For a new task on main, fetch with `git fetch origin main` and create the task branch from `origin/main`. Run `scripts/check-base.sh` in the task worktree. It prints the checkout, branch and commits and checks that the current history includes the GitHub tip.
+
+For a task based on a pull request, get the full commit with `gh pr view NUMBER --repo StanleyJohnss/helix --json headRefOid --jq .headRefOid`. Fetch it with `git fetch origin refs/pull/NUMBER/head` and verify that `git rev-parse FETCH_HEAD` matches the agreed SHA. Give each concurrent session a separate `git worktree add -b BRANCH PATH SHA`. In each worktree run `scripts/check-base.sh NUMBER SHA`. The check reports a changed PR head, a different repository or a missing ancestor without rewriting local work. If the PR moves, coordinate the next shared commit before porting further changes.
+
+## Check for conflicts
+
+Before handoff, rerun the base check and compare the committed task branch with the latest `main`. Repeat on the integration branch after combining parallel changes. A clean PR can still conflict once local commits are included.
+
+```sh
+git fetch origin main &&
+main=$(git rev-parse FETCH_HEAD) &&
+git rev-parse HEAD "$main" &&
+git merge-tree --write-tree --name-only HEAD "$main"
+```
+
+The preview uses the fetched commit even if another worktree updates `origin/main`. It leaves the index and working tree alone. Exit status 0 means Git can combine the commits automatically. Status 1 lists conflicts. Resolve them on the task or integration branch and rerun the affected checks. Share both commit IDs with the other sessions and keep the agreed base until everyone coordinates a move.
 
 ## Check your work
 

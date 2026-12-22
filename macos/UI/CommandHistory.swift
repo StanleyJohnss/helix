@@ -39,7 +39,7 @@ struct HelixOperation: Identifiable {
     @MainActor func latest(in session: HelixSession, run: HelixObject) -> Self {
         let number = event.number("id")
         let operation = data.string("operation_id")
-        var records = session.snapshot.rows("events").filter { row in
+        var records = session.events.filter { row in
             guard row.string("run") == run.recordID else { return false }
             let fields = row.object("data")
             return row.number("id") == number || (!operation.isEmpty &&

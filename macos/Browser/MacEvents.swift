@@ -5,6 +5,7 @@ import Carbon.HIToolbox
 /// Each down/up pair is complete before the next cancellation point.
 @MainActor struct HelixMacEvents {
     let pid: pid_t
+    let windowID: CGWindowID?
 
     private let source = CGEventSource(stateID: .privateState)
     private let eventError = HelixBrowserError("macOS couldn’t create an input event.")
@@ -75,7 +76,8 @@ import Carbon.HIToolbox
 
     /// WindowServer lists the frontmost matching window first, even when
     /// two windows in the foreground app occupy the same frame.
-    func windowNumber(in frame: CGRect) throws -> Int {
+    private func windowNumber(in frame: CGRect) throws -> Int {
+        if let windowID { return Int(windowID) }
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                   as? [[String: Any]],
               let match = windows.first(where: { item in
