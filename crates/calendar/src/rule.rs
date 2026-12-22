@@ -48,11 +48,23 @@ fn wall_time(text: &str) -> Result<Time> {
     Ok(time)
 }
 
-/// Resolve a one-off chat wait using the Mac's current zone and the same
-/// daylight-saving rules as Scheduled Tasks. Store the resulting instant.
-pub fn next_local(text: &str, now: i64) -> Result<i64> {
-    let zone = TimeZone::try_system_with_tz_env(None)
-        .context("Cannot read the Mac’s time zone. Use a timestamp with a UTC offset.")?;
+fn named_zone(name: &str) -> Result<TimeZone> {
+    let zone = TimeZone::get(name).context("Choose a valid IANA time zone.")?;
+    ensure!(
+        !zone.is_unknown() && zone.iana_name() == Some(name),
+        "Choose a valid IANA time zone."
+    );
+    Ok(zone)
+}
+
+/// Resolve a one-off chat wait with the same daylight-saving rules as
+/// Scheduled Tasks. Without a named zone, use the Mac's current zone.
+pub fn next_local(text: &str, now: i64, zone: Option<&str>) -> Result<i64> {
+    let zone = match zone {
+        Some(name) => named_zone(name)?,
+        None => TimeZone::try_system_with_tz_env(None)
+            .context("Cannot read the Mac’s time zone. Use a timestamp with a UTC offset.")?,
+    };
     let time = wall_time(text)?;
     let today = zone.to_datetime(Timestamp::from_second(now)?).date();
     let due = instant(&zone, today.to_datetime(time))?;
@@ -67,11 +79,7 @@ impl Rule {
     pub fn first(&self, since: i64) -> Result<i64> {
         ensure!(self.date.year() > 0, "Choose a four-digit year.");
         let time = wall_time(&self.time)?;
-        let zone = TimeZone::get(&self.zone).context("Choose a valid IANA time zone.")?;
-        ensure!(
-            !zone.is_unknown() && zone.iana_name() == Some(self.zone.as_str()),
-            "Choose a valid IANA time zone."
-        );
+        let zone = named_zone(&self.zone)?;
         if self.repeat == Repeat::Once {
             return instant(&zone, self.date.to_datetime(time));
         }

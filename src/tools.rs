@@ -43,8 +43,8 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool(
             "wait",
-            "Suspend after this turn without polling. for: job:ID, child:ID, job, child, answer or any (default). Sleep: {for:'timer',seconds:60} or {until:'21:00'} Mac time. Optional note.",
-            json!({"for":text,"seconds":{"type":"integer"},"until":text}),
+            "Pause this run after this turn without polling. Set for to job:ID, child:ID, job, child, answer or any (default). Sleep with {for:'timer',seconds:60} or {until:'21:00'} (next HH:MM in an IANA zone or Mac time, or RFC3339 with offset). Include a brief next step in note in the user's language.",
+            json!({"for":text,"seconds":{"type":"integer"},"until":text,"zone":text,"note":text}),
         ),
         tool(
             "jobs",
@@ -263,7 +263,8 @@ pub async fn execute_with_preview(
                 "local_time":chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
                 "persistent_deadline":r.deadline,
                 "event":"Set for to job, job:ID, child, child:ID, answer or any. Use the returned job or child ID. No polling.",
-                "timer":"Sleep with {for:'timer',seconds:60} or {until:'21:00'} (next local HH:MM or RFC3339 with offset). Use one time field, up to one year and before the Persistent deadline.",
+                "timer":"Use {for:'timer',seconds:60}, {until:'19:00',zone:'Europe/Kyiv'} or until with an RFC3339 offset. HH:MM defaults to Mac time. Only HH:MM accepts an IANA zone. Choose one time field, up to one year and before the Persistent deadline.",
+                "checks":"For repeated checks, anchor each wait to the original cadence and skip missed slots. Check the cutoff before waiting again. A past HH:MM rolls over to tomorrow.",
                 "behavior":"seconds alone waits for any event or timeout. An event with a timeout resumes on the first. User input may wake the chat early. This never wakes the Mac.",
                 "note":"Briefly tell the user what you will do next in their language. Omit private details."
             }),
