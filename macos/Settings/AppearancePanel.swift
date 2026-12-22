@@ -9,7 +9,7 @@ struct AppearancePanel: View {
     @Environment(\.displayScale) private var scale
 
     private var preview: HelixTypography {
-        var type = appearance.typography
+        var type = appearance.typography.themed(appearance.style)
         type.soften = scheme == .dark && contrast == .standard && scale >= 2
         return type
     }

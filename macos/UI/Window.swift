@@ -15,11 +15,7 @@ struct HelixWindow: View {
     @Environment(\.displayScale) private var scale
 
     private var typography: HelixTypography {
-        var type = session.typography
-        type.face = HelixStyle.current.textFace
-        type.head = HelixStyle.current.headFace
-        type.headScale = HelixStyle.current.headScale
-        type.mono = HelixStyle.current.monoFace
+        var type = session.typography.themed(.current)
         type.soften = scheme == .dark && contrast == .standard && scale >= 2
         return type
     }
@@ -347,7 +343,7 @@ struct HelixWindow: View {
                 HelixInbox(session: session)
             case .scheduled:
                 ScheduledTasksView(
-                    transport: session.transport, snapshot: session.snapshot,
+                    state: session.scheduleState, transport: session.transport, snapshot: session.snapshot,
                     onChange: session.reload, onRun: session.showRun, onSettings: session.openSettings
                 )
             }

@@ -89,7 +89,7 @@ struct HelixColors {
     var ink, output, muted, faint: Color
     var line, frame, composerLine: Color
     var hover, press, selection, tint: Color
-    var rowSelection, rowSelectionInk, bubble, send, sendInk, knob: Color
+    var rowSelection, rowSelectionInk, rowSelectionMark, bubble, send, sendInk, knob: Color
     var mint, azure, iris, rose, moss, machine: Color
     var bad, amber, accentText, toggle: Color
     var syntaxString, syntaxLiteral, syntaxKeyword, syntaxName, syntaxRemoved: Color
@@ -150,7 +150,7 @@ extension HelixColors {
         line = raised(\.line, to: \.muted); frame = raised(\.frame, to: \.muted)
         composerLine = raised(\.frame, to: \.output)
         hover = c(\.hover); press = wash(0.12, 0.14); selection = wash(0.1, 0.12); tint = wash(0.06, 0.07)
-        rowSelection = c(\.row); rowSelectionInk = c(\.rowInk); bubble = c(\.bubble)
+        rowSelection = c(\.row); rowSelectionInk = c(\.rowInk); rowSelectionMark = c(\.rowInk); bubble = c(\.bubble)
         send = c(\.send); sendInk = c(\.sendInk); knob = c(\.surface)
         mint = c(\.mint); azure = c(\.azure); iris = c(\.iris); rose = c(\.rose); moss = c(\.moss)
         machine = c(\.muted); bad = c(\.bad); amber = c(\.amber); accentText = c(\.mint); toggle = c(\.azure)
@@ -184,7 +184,7 @@ extension HelixColors {
             line: line, frame: line, composerLine: t(0x141A28, 0xFFFFFF, 0.14, 0.12, contrast: 0x8A8E98),
             hover: t(0x141A28, 0xFFFFFF, 0.04, 0.045), press: t(0x141A28, 0xFFFFFF, 0.08, 0.09),
             selection: selection, tint: tint,
-            rowSelection: selection, rowSelectionInk: ink, bubble: tint, send: ink, sendInk: canvas,
+            rowSelection: selection, rowSelectionInk: ink, rowSelectionMark: muted, bubble: tint, send: ink, sendInk: canvas,
             knob: t(0xFFFFFF, 0xFFFFFF),
             mint: mint, azure: t(0x1F6FD6, 0x6DB3FF), iris: iris, rose: t(0xBF3A82, 0xFF8FC6),
             moss: t(0x527D12, 0xB6D968), machine: t(0x6D727C, 0x9A9EAA),

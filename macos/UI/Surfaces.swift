@@ -194,19 +194,26 @@ struct HelixBackdrop: View {
 private struct HelixDecor: View {
     let kind: HelixStyle.Decor
     let dark: Bool
+    /// The widest the message column gets.
+    private static let column: CGFloat = 744
 
     var body: some View {
         switch kind {
         case .none: EmptyView()
         case .swatches:
-            // Two loose strokes of paint at the top edge, clear of the reading column.
+            // Loose strokes of paint in the gutters beside the reading column,
+            // never under it. A narrow pane has no room, so they go.
             Canvas { context, size in
+                let gutter = (size.width - HelixDecor.column) / 2 - 12
+                guard gutter >= 40 else { return }
                 func blot(_ rect: CGRect, _ hex: Int, _ alpha: CGFloat) {
                     context.fill(Path(ellipseIn: rect), with: .color(Color(nsColor: HelixTone.srgb(hex, alpha: alpha))))
                 }
-                blot(CGRect(x: size.width - 250, y: -74, width: 270, height: 100), 0xE3A72F, dark ? 0.18 : 0.42)
-                blot(CGRect(x: size.width - 190, y: -52, width: 140, height: 72), 0x2F4A9C, dark ? 0.3 : 0.5)
-                blot(CGRect(x: -46, y: size.height - 150, width: 70, height: 210), 0x14705C, dark ? 0.2 : 0.2)
+                let wide = min(135, gutter)
+                blot(CGRect(x: size.width - wide, y: -50, width: wide * 2, height: 100), 0xE3A72F, dark ? 0.18 : 0.42)
+                blot(CGRect(x: size.width - wide * 0.7, y: -36, width: wide * 1.2, height: 68), 0x2F4A9C, dark ? 0.3 : 0.5)
+                let narrow = min(35, gutter)
+                blot(CGRect(x: -narrow, y: size.height - 150, width: narrow * 2, height: 210), 0x14705C, 0.2)
             }
             .allowsHitTesting(false)
         case .glow:

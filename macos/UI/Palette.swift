@@ -20,6 +20,7 @@ extension Color {
     static var helixTint: Color { HelixStyle.current.colors.tint }
     static var helixRowSelection: Color { HelixStyle.current.colors.rowSelection }
     static var helixRowSelectionInk: Color { HelixStyle.current.colors.rowSelectionInk }
+    static var helixRowSelectionMark: Color { HelixStyle.current.colors.rowSelectionMark }
     static var helixBubble: Color { HelixStyle.current.colors.bubble }
     static var helixSend: Color { HelixStyle.current.colors.send }
     static var helixSendInk: Color { HelixStyle.current.colors.sendInk }

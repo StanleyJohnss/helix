@@ -272,13 +272,15 @@ private struct HelixListFrame: PreferenceKey {
                 if ["running", "ready"].contains(presentation.status) || !presentation.agents.isEmpty {
                     HelixPips(hues: presentation.agents.map(HelixHue.agent)).transition(.opacity)
                 } else if !presentation.question, let time = wakeLabel {
-                    Text(time).font(.system(size: 11).monospacedDigit()).foregroundStyle(Color.helixMuted).lineLimit(1)
+                    Text(time).font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(presentation.selected ? Color.helixRowSelectionMark : .helixMuted).lineLimit(1)
                 }
                 HelixStrand(state: presentation.question ? .ask : HelixState(presentation.status))
             }
             .helixMotion(value: presentation.agents)
         } else {
-            Circle().fill(Color.helixMint).frame(width: 7, height: 7).padding(.trailing, 5)
+            Circle().fill(presentation.selected && HelixStyle.current.inks ? Color.helixRowSelectionMark : .helixMint)
+                .frame(width: 7, height: 7).padding(.trailing, 5)
         }
     }
 
@@ -302,7 +304,7 @@ private struct HelixListFrame: PreferenceKey {
         } label: {
             HStack(spacing: 6) {
                 if !presentation.nested && !pinned {
-                    HelixGlyph(.chat).frame(width: 18).foregroundStyle(selected ? Color.helixRowSelectionInk : .helixMuted)
+                    HelixGlyph(.chat).frame(width: 18).foregroundStyle(selected ? Color.helixRowSelectionMark : .helixMuted)
                         .padding(.trailing, 3)
                 }
                 Text(verbatim: title)
@@ -311,7 +313,8 @@ private struct HelixListFrame: PreferenceKey {
                 Spacer(minLength: 0)
                 if pinned, let project = presentation.projectName {
                     Text(verbatim: project)
-                        .font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(selected && HelixStyle.current.inks ? AnyShapeStyle(Color.helixRowSelectionMark) : AnyShapeStyle(.secondary))
                         .lineLimit(1).truncationMode(.middle)
                         .frame(maxWidth: 56).fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 5).padding(.vertical, 2)

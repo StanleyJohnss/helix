@@ -15,6 +15,12 @@ struct HelixTypography: Equatable {
     var headScale: CGFloat = 1
     var mono: String?
 
+    func themed(_ style: HelixStyle) -> HelixTypography {
+        var type = self
+        (type.face, type.head, type.mono, type.headScale) = (style.textFace, style.headFace, style.monoFace, style.headScale)
+        return type
+    }
+
     /// These process-local faces also cover the native AppKit message editor.
     static func register(in directory: URL?) {
         guard let directory else { return }

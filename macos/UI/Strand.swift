@@ -288,11 +288,12 @@ private struct HelixTurning: NSViewRepresentable {
 /// Small dots for the agents at work in a chat that isn't open.
 struct HelixPips: View {
     let hues: [HelixHue]
+    @Environment(\.helixOnSelection) private var onSelection
 
     var body: some View {
         HStack(spacing: 3) {
             ForEach(Array(hues.prefix(5).enumerated()), id: \.offset) { item in
-                Circle().fill(item.element.color).frame(width: 5, height: 5)
+                Circle().fill(onSelection ?? item.element.color).frame(width: 5, height: 5)
             }
         }
         .accessibilityHidden(true)

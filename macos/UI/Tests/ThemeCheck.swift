@@ -69,6 +69,8 @@ struct ThemeCheck {
                 check("bubble text", colors.ink, on: over(value(colors.bubble), canvas))
                 check("selected row", colors.rowSelectionInk,
                       on: over(value(colors.rowSelection), surfaces[1].1))
+                check("selected row marks", colors.rowSelectionMark,
+                      on: over(value(colors.rowSelection), surfaces[1].1))
                 check("send button", colors.sendInk, on: over(value(colors.send), surfaces[2].1))
                 let hues = [colors.mint, colors.azure, colors.iris, colors.rose, colors.moss].map(value)
                 for first in hues.indices {

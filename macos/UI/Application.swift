@@ -101,6 +101,15 @@ enum HelixRestartError: LocalizedError {
                 UserDefaults.standard.set(style.id, forKey: HelixAppearance.styleKey)
                 #endif
             }
+        // Forced and chosen modes name a contrast variant, so pick it again.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let appearance = self?.session.appearance else { return }
+                NSApp.appearance = appearance.theme.appearance(in: appearance.style)
+            }
+        }
         NSApp.mainMenu = mainMenu()
         appearanceChanges = session.appearance.$typography.removeDuplicates().dropFirst().sink { [weak self] type in
             guard let self else { return }
