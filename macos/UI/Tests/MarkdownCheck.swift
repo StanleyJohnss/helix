@@ -84,6 +84,7 @@ import SwiftUI
         verifyCitationBoundary()
         verifyPartialLink()
         verifyStreamReplacement()
+        verifyReplyFlow()
         print("PASS · Native Markdown, restricted links, Unicode citations and streaming fences")
     }
 
@@ -191,6 +192,27 @@ import SwiftUI
         let sources = [["url": "https://example.invalid", "start_index": 0, "end_index": 6] as HelixObject]
         let block = HelixMarkdown.parse("Отчёт готов.", sources: sources.enumerated().compactMap(MarkdownSource.init)).first
         guard block?.text == "Отчёт\u{202f}[1] готов." else { fail("A citation joined the next word.") }
+    }
+
+    static func verifyReplyFlow() {
+        let flow = MarkdownFlow()
+        let start = Date(timeIntervalSinceReferenceDate: 0)
+        func update(_ text: String, _ seconds: Double, streaming: Bool = true) -> [Int: [MarkdownReveal]] {
+            flow.update(HelixMarkdown.parse(text, streaming: streaming), streaming: streaming,
+                        now: start.addingTimeInterval(seconds))
+        }
+        let text = "Текст **без** рывков 👩‍💻"
+        let first = update(text, 0)[0] ?? []
+        let next = update(text + " и пауз.", 0.1)[0] ?? []
+        let last = update(text + " и пауз.\n\nГотово.", 0.2, streaming: false)
+        let deadline = start.addingTimeInterval(0.65)
+        guard first.reduce(0, { $0 + $1.count }) == "Текст без рывков 👩‍💻".count,
+              first.first?.opacity(at: start.addingTimeInterval(0.07)) == 0.5,
+              first.last?.opacity(at: start.addingTimeInterval(0.07)) == 0,
+              next.first == first.first,
+              let end = last[1]?.last, end.opacity(at: deadline) == 1 else {
+            fail("Bursty updates replayed visible text or left the final paragraph behind.")
+        }
     }
 
     static func verifyStreamReplacement() {
