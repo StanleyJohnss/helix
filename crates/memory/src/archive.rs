@@ -276,7 +276,7 @@ fn object_path(root: &Path, id: &str) -> Result<PathBuf> {
 
 /// Searchable representation. Protocol-only reasoning is preserved exclusively
 /// for the provider. No model-facing operation exposes encrypted reasoning.
-fn searchable(items: &[Value]) -> Vec<u8> {
+fn searchable<'a>(items: impl IntoIterator<Item = &'a Value>) -> Vec<u8> {
     let mut out = Vec::new();
     let mut append = |text: &str| {
         if !out.is_empty() && !out.ends_with(b"\n") {
@@ -343,7 +343,7 @@ impl Write for Writer<'_> {
 }
 
 impl Memory<'_> {
-    pub(super) fn record(&self, key: &str, kind: &str, items: &[Value]) -> Result<String> {
+    pub(super) fn record(&self, key: &str, kind: &str, items: &[&Value]) -> Result<String> {
         let blob = Blob {
             kind,
             label: kind,
@@ -353,7 +353,7 @@ impl Memory<'_> {
             items: Some(serde_json::to_string(items)?),
         };
         let id = self.save(key, blob, |file| {
-            file.write_all(&searchable(items))?;
+            file.write_all(&searchable(items.iter().copied()))?;
             Ok(())
         })?;
         if matches!(kind, "signal" | "user") {

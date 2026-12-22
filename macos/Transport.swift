@@ -209,12 +209,11 @@ final class Transport {
             while !Task.isCancelled {
                 guard let self else { return }
                 do {
+                    // The service waits for work or the next heartbeat. Re-arm immediately.
                     let value = try await self.exchange("broker.next", [:])
                     try Task.checkCancellation()
                     if let message = value as? [String: Any], !message.isEmpty {
                         self.receive(message)
-                    } else {
-                        try await Task.sleep(for: .milliseconds(250))
                     }
                 } catch {
                     guard !Task.isCancelled else { return }

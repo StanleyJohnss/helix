@@ -162,7 +162,7 @@ enum Repeated {
 
 impl Repeats {
     fn observe(&mut self, calls: &[Value], polling: bool) -> Repeated {
-        let key = digest(json!(calls).to_string());
+        let key = digest(serde_json::to_vec(calls).expect("JSON values are serializable"));
         if key != self.last {
             *self = Self {
                 last: key,
@@ -188,12 +188,12 @@ impl Repeats {
 }
 
 /// One call and its outcome, without fields that differ on every attempt.
-fn observation(name: &Value, args: &Value, result: &Value) -> Value {
-    let mut args: Value = serde_json::from_str(s(args)).unwrap_or_else(|_| args.clone());
+fn observation(name: &str, args: &str, mut result: Value) -> Value {
+    let mut args: Value =
+        serde_json::from_str(args).unwrap_or_else(|_| Value::String(args.to_owned()));
     if let Some(fields) = args.as_object_mut() {
         fields.remove("status");
     }
-    let mut result = result.clone();
     if let Some(fields) = result.as_object_mut() {
         for key in [
             "operation_id",
@@ -205,7 +205,7 @@ fn observation(name: &Value, args: &Value, result: &Value) -> Value {
             fields.remove(key);
         }
     }
-    json!([name, args, result])
+    Value::Array(vec![Value::String(name.to_owned()), args, result])
 }
 
 /// Text outside commentary or a refusal ends a task. A message without an
@@ -494,26 +494,7 @@ async fn execute_turn(
     app.transaction(|db| {
         r.check(db)?;
         let output = one(db, "SELECT output FROM turns WHERE id=?", [turn])?;
-        let mut results = vec![];
-        let mut wait_note = None;
-        let mut observed = vec![];
-        for row in rows(db, "SELECT json_array(call_id,json(result),name,args) FROM calls WHERE turn=? ORDER BY rowid", [turn])? {
-            let result = &row[1];
-            ensure!(!result.is_null(), "Missing tool result");
-            observed.push(observation(&row[2], &row[3], result));
-            if matches!(s(&row[2]), "wait" | "workspace") && result["waiting_for"].is_string() {
-                wait_note = result["wait_note"].as_str().map(str::to_owned);
-            }
-            let output = if result["image_base64"].is_string() {
-                let mut meta = result.clone();
-                let image = meta.as_object_mut().unwrap().remove("image_base64").unwrap();
-                json!([{"type":"input_text","text":meta.to_string()},
-                    {"type":"input_image","image_url":format!("data:{};base64,{}",s(&meta["mime_type"]),s(&image))}])
-            } else {
-                json!(result.to_string())
-            };
-            results.push(json!({"type":"function_call_output","call_id":row[0],"output":output}));
-        }
+        let TurnResults { results, observed, wait_note } = turn_results(db, turn)?;
         let output = output.as_array().context("Invalid output")?;
         r.history(db, &app.root).exchange(turn, output, &results)?;
         db.execute("DELETE FROM turns WHERE id=?", [turn])?;
@@ -553,6 +534,67 @@ async fn execute_turn(
             finish(db, &r.id, "completed", None)?;
         }
         Ok(false)
+    })
+}
+
+struct TurnResults {
+    results: Vec<Value>,
+    observed: Vec<Value>,
+    wait_note: Option<String>,
+}
+
+fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
+    // Read one result directly from SQLite. Wrapping an image in json_array
+    // first would reparse and reserialize its entire base64 payload.
+    let mut statement =
+        db.prepare("SELECT call_id,result,name,args FROM calls WHERE turn=? ORDER BY rowid")?;
+    let mut rows = statement.query([turn])?;
+    let mut results = Vec::new();
+    let mut observed = Vec::new();
+    let mut wait_note = None;
+    while let Some(row) = rows.next()? {
+        let raw = row
+            .get_ref(1)?
+            .as_str_or_null()?
+            .context("Missing tool result")?;
+        let mut result: Value = serde_json::from_str(raw)?;
+        ensure!(!result.is_null(), "Missing tool result");
+        let name = row.get_ref(2)?.as_str()?;
+        if matches!(name, "wait" | "workspace") && result["waiting_for"].is_string() {
+            wait_note = result["wait_note"].as_str().map(str::to_owned);
+        }
+
+        // Move large strings into their final slots. json! serializes its
+        // arguments by reference, which would copy the image at each level.
+        let mut item = json!({"type":"function_call_output","call_id":row.get_ref(0)?.as_str()?});
+        item["output"] = if let Value::Object(meta) = &mut result
+            && let Some(Value::String(image)) = meta.get("image_base64")
+        {
+            let mime = meta
+                .get("mime_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mut url = format!("data:{mime};base64,");
+            url.push_str(image);
+            // Keep the original in replay. Loop detection only needs to
+            // distinguish the image content across successive turns.
+            let fingerprint = digest(image);
+            meta.remove("image_base64");
+            let text = result.to_string();
+            result["image_base64"] = Value::String(fingerprint);
+            let mut picture = json!({"type":"input_image"});
+            picture["image_url"] = Value::String(url);
+            Value::Array(vec![json!({"type":"input_text","text":text}), picture])
+        } else {
+            Value::String(result.to_string())
+        };
+        observed.push(observation(name, row.get_ref(3)?.as_str()?, result));
+        results.push(item);
+    }
+    Ok(TurnResults {
+        results,
+        observed,
+        wait_note,
     })
 }
 
@@ -712,13 +754,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_keeps_image_bytes_while_repetition_tracks_content() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args);")?;
+        let capture = |id: &str, bytes: &str| -> Result<TurnResults> {
+            let result = json!({"image_base64":bytes,"mime_type":"image/png","source_id":id});
+            db.execute(
+                "INSERT INTO calls VALUES(?, 'call', ?, 'screen', '{}')",
+                params![id, result.to_string()],
+            )?;
+            turn_results(&db, id)
+        };
+        let first = capture("one", "AQ==")?;
+        let output = &first.results[0]["output"];
+        assert_eq!(output[1]["image_url"], "data:image/png;base64,AQ==");
+        let meta: Value = serde_json::from_str(s(&output[0]["text"]))?;
+        assert_eq!(meta, json!({"source_id":"one","mime_type":"image/png"}));
+        assert_eq!(first.observed, capture("two", "AQ==")?.observed);
+        assert_ne!(first.observed, capture("three", "Ag==")?.observed);
+        Ok(())
+    }
+
+    #[test]
     fn only_an_unbroken_series_of_identical_turns_counts_as_repetition() {
         let call = |id: usize, preview: &str| {
             let args = json!(
                 json!({"op":"bash","command":"make","status":format!("Try {id}")}).to_string()
             );
             let result = json!({"ok":false,"preview":preview,"source_id":id,"operation_id":id});
-            [observation(&json!("workspace"), &args, &result)]
+            [observation("workspace", s(&args), result)]
         };
         let mut repeats = Repeats::default();
         let mut run = |preview: &dyn Fn(usize) -> String, polling: bool| {

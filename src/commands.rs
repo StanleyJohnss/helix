@@ -4,7 +4,13 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 
+#[cfg(test)]
 pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> {
+    dispatch(app, cmd, a.clone(), id).await
+}
+
+pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
+    let a = &args;
     if cmd == "service.status" {
         return Ok(json!({"running": !app.shutdown.is_cancelled()}));
     }
@@ -35,7 +41,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
             app.broker.arrived(app)?;
             return Ok(app.broker.next(app).await);
         }
-        "broker.reply" => return app.broker.reply(a),
+        "broker.reply" => return app.broker.reply(args),
         "wake.refresh" => return calendar::refresh(app).await,
         "stop" => return Ok(json!({})),
         "instructions.get" => return Ok(json!({"text":owner_instructions(&app.db.lock())?})),

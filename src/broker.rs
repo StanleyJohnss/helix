@@ -58,9 +58,15 @@ impl Broker {
         Ok(())
     }
     pub async fn next(&self, app: &App) -> Value {
+        // Subscribe before checking the queue. notify_waiters wakes this poll
+        // without leaving a permit for the next one when work is already queued.
         let ready = self.ready.notified();
-        if self.queue.lock().messages.is_empty() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), ready).await;
+        if self.queue.lock().messages.is_empty()
+            && tokio::time::timeout(Duration::from_millis(2250), ready)
+                .await
+                .is_err()
+        {
+            return json!({});
         }
         // Match release()'s lock order. Waiting for the input lease or an
         // interface never creates a durable intent. Only dispatch does.
@@ -107,10 +113,11 @@ impl Broker {
             }
         }
     }
-    pub fn reply(&self, a: &Value) -> Result<Value> {
-        let id = required(a, "id")?;
-        if let Some(send) = self.queue.lock().replies.remove(id) {
-            let _ = send.send(a["result"].clone());
+    pub fn reply(&self, mut args: Value) -> Result<Value> {
+        let id = required(&args, "id")?;
+        let sender = self.queue.lock().replies.remove(id);
+        if let Some(send) = sender {
+            let _ = send.send(args["result"].take());
         }
         Ok(json!({}))
     }
@@ -121,7 +128,7 @@ impl Broker {
                 |m| !matches!(m, Pending::Action{request, ..} if request["owner"] == owner),
             );
             q.messages.push_front(Pending::Cancel(owner.to_owned()));
-            self.ready.notify_one();
+            self.ready.notify_waiters();
         }
     }
     pub async fn execute(
@@ -154,8 +161,8 @@ impl Broker {
                 token: cancel.clone(),
             });
             queue.replies.insert(id.clone(), tx);
+            self.ready.notify_waiters();
         }
-        self.ready.notify_one();
         let result = tokio::select! {
             biased;
             res = tokio::time::timeout(Duration::from_secs(120), rx) => match res {

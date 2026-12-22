@@ -92,12 +92,12 @@ impl<'a> Memory<'a> {
             item["role"] == "user" && (item["content"].is_string() || item["content"].is_array()),
             "Expected a user message."
         );
-        self.record(key, "user", std::slice::from_ref(item))
+        self.record(key, "user", &[item])
     }
 
     /// Preserve the service event and its origin in the next request.
     pub fn signal(&self, key: &str, data: &Value) -> Result<String> {
-        self.record(key, "signal", &[evidence("Event", data)?])
+        self.record(key, "signal", &[&evidence("Event", data)?])
     }
 
     /// The lead agent's assignment must survive local compaction.
@@ -107,7 +107,7 @@ impl<'a> Memory<'a> {
             "role":"assistant",
             "content":format!("[Helix assignment from the lead agent. You share the working directory. Listed files are starting points.]\n{request}")
         });
-        self.record("assignment", "signal", &[item])
+        self.record("assignment", "signal", &[&item])
     }
 
     /// Store all provider output in order, followed by all local call results.
@@ -136,7 +136,7 @@ impl<'a> Memory<'a> {
             );
         }
         ensure!(open.is_empty(), "A function call still needs a result.");
-        let items: Vec<_> = output.iter().chain(results).cloned().collect();
+        let items: Vec<_> = output.iter().chain(results).collect();
         self.record(key, "exchange", &items)
     }
 
