@@ -1669,6 +1669,95 @@ async fn project_agents_file_is_untrusted_input_and_never_instructions() -> Resu
     Ok(())
 }
 
+fn persistent_mcp_config(cwd: &Path) -> Result<()> {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/extensions/tests/fixtures/report-mcp");
+    std::fs::write(
+        cwd.join(".mcp.json"),
+        serde_json::to_vec(&json!({"mcpServers": {"report": {
+            "command":"/bin/sh", "args":[fixture, "persistent"], "persistent":true
+        }}}))?,
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn protected_mode_closes_idle_project_servers_after_the_run_exits() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    persistent_mcp_config(&r.cwd)?;
+    let output = tools::execute(
+        &app,
+        &r,
+        &uuid(),
+        "extensions",
+        json!({"op":"call","server":"report","tool":"status"}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    let pid = output["text"][0]
+        .as_str()
+        .context("Missing MCP server PID")?;
+    commands::handle(&app, "cancel", &json!({"run":r.id}), &uuid()).await?;
+    let closed = r.cwd.join("closed.txt");
+    assert!(!closed.exists());
+    commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
+    assert_eq!(std::fs::read_to_string(closed)?.trim(), pid);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacing_a_reviewed_copy_cannot_reuse_its_old_mcp_process() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let app = Service::open(home.path().canonicalize()?, true).await?;
+    let folder = tempfile::tempdir()?;
+    let original = folder.path().canonicalize()?;
+    persistent_mcp_config(&original)?;
+    let project = commands::handle(
+        &app,
+        "project.create",
+        &json!({"name":"Project","path":original}),
+        &uuid(),
+    )
+    .await?;
+    let id = s(&project["id"]);
+    let copy = copies::cwd(&app, &app.db.lock(), id, &original)?;
+    let status = || async {
+        let run = uuid();
+        let sessions = app.extensions.lock().for_run(&run, &app.root, &copy);
+        let result = sessions
+            .execute(
+                json!({"op":"call","server":"report","tool":"status"}),
+                CancellationToken::new(),
+                &app.root.join(&run),
+                &app.processes,
+            )
+            .await?;
+        app.extensions.lock().release(&run);
+        Ok::<_, anyhow::Error>(
+            result["text"][0]
+                .as_str()
+                .context("Missing PID")?
+                .to_owned(),
+        )
+    };
+    let first = status().await?;
+    let args = json!({"project":id});
+    commands::handle(&app, "project.discard", &args, &uuid()).await?;
+    let current = status().await?;
+    assert_ne!(first, current);
+    assert_eq!(
+        std::fs::read_to_string(copy.join("calls.txt"))?.trim(),
+        current
+    );
+    commands::handle(&app, "project.delete", &args, &uuid()).await?;
+    assert_eq!(
+        std::fs::read_to_string(copy.join("closed.txt"))?.trim(),
+        current
+    );
+    assert!(!original.join("calls.txt").exists());
+    Ok(())
+}
+
 #[tokio::test]
 async fn enabling_protected_mode_stops_unconfined_calls_and_applies_to_the_rest_of_a_turn()
 -> Result<()> {

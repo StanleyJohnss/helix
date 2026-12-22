@@ -100,6 +100,45 @@ fn original(db: &Connection, id: &str) -> Result<PathBuf> {
         .context("Unknown project")
 }
 
+/// Stop servers before replacing their working folder. Recheck the project
+/// after each await so a new task can never lose its working copy.
+async fn retire_copy(app: &Service, id: &str, layout: &Layout, discard: bool) -> Result<()> {
+    loop {
+        let pending = {
+            let db = app.db.lock();
+            ensure!(original(&db, id)? == layout.original, "Project changed");
+            if active(&db, id)? {
+                ensure!(
+                    !discard,
+                    "Stop the tasks in this project before discarding its changes"
+                );
+                return Ok(());
+            }
+            if !discard && !trusted(app, id) {
+                return Ok(());
+            }
+            let pending = app.extensions.lock().drain_project(&layout.work);
+            let Some(pending) = pending else {
+                // Hold the project lock before releasing the database so no
+                // task can start in the copy while it is replaced.
+                let lock = project_lock(id);
+                let _guard = lock.lock();
+                drop(db);
+                if discard {
+                    copy::reset(layout)?;
+                } else if copy::changes(layout).is_ok_and(|(files, _)| files.is_empty()) {
+                    // A copy without changes would only go stale.
+                    let _ = fs::remove_dir_all(&layout.work);
+                    let _ = fs::remove_dir_all(&layout.base);
+                }
+                return Ok(());
+            };
+            pending
+        };
+        pending.await;
+    }
+}
+
 pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
     let id = required(a, "project")?.to_owned();
     let path = original(&app.db.lock(), &id)?;
@@ -156,17 +195,7 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
             json!({"applied":done.applied,"skipped":skipped})
         }
         "project.discard" => {
-            let db = app.db.lock();
-            ensure!(
-                !active(&db, &id)?,
-                "Stop the tasks in this project before discarding its changes"
-            );
-            // Hold the project lock before releasing the database, so no new
-            // run can start in the copy while it is replaced.
-            let lock = project_lock(&id);
-            let _guard = lock.lock();
-            drop(db);
-            copy::reset(&layout)?;
+            retire_copy(app, &id, &layout, true).await?;
             json!({})
         }
         "project.trust" => {
@@ -177,16 +206,8 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
             if on {
                 fs::create_dir_all(project_dir(app, &id))?;
                 fs::write(&marker, b"")?;
-                // A copy without changes would only go stale.
-                let db = app.db.lock();
-                let lock = project_lock(&id);
-                let _guard = lock.lock();
-                if has_copy
-                    && !active(&db, &id)?
-                    && copy::changes(&layout).is_ok_and(|(files, _)| files.is_empty())
-                {
-                    let _ = fs::remove_dir_all(&layout.work);
-                    let _ = fs::remove_dir_all(&layout.base);
+                if has_copy {
+                    retire_copy(app, &id, &layout, false).await?;
                 }
             } else if marker.exists() {
                 fs::remove_file(&marker)?;
@@ -211,6 +232,10 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
             })?;
             for run in cancel {
                 app.cancel_tasks(&run);
+            }
+            if !on {
+                let closing = app.extensions.lock().release_project(&layout.original);
+                closing.await;
             }
             json!({"trusted":on})
         }

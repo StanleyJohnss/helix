@@ -77,6 +77,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         return account(app, kind, op, a).await;
     }
     let mut cancel = vec![];
+    let mut retired = vec![];
     let value = app.transaction(|db| {
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
@@ -120,7 +121,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             "thread.assign" => chats::assign(app, db, a)?,
             "thread.pin" => chats::pin(db, a)?,
             "thread.rename" => chats::rename(db, a)?,
-            "project.delete" | "thread.delete" => remove(app, db, a, cmd == "project.delete")?,
+            "project.delete" | "thread.delete" => remove(app, db, a, cmd == "project.delete", &mut retired)?,
             "send" => new_run(app, db, a, false)?,
             "context.compact" => compact_context(app, db, a)?,
             "followup.queue" => followups::queue(app, db, a, id)?,
@@ -212,11 +213,26 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         }
         let runs: Vec<String> = app.active.lock().keys().cloned().collect();
         for run in runs {
-            app.extensions.lock().release(&run);
             app.broker.release(&run);
         }
+        // Project servers can outlive every active run. Drain the whole pool
+        // without holding its lock while waiting for processes to exit.
+        let extensions = std::mem::take(&mut *app.extensions.lock());
+        extensions.shutdown().await;
     }
     if matches!(cmd, "thread.delete" | "project.delete") {
+        // Detach the original and its reviewed copy together. A new project
+        // can be opened at the same path while the old processes exit.
+        let closing: Vec<_> = {
+            let mut pool = app.extensions.lock();
+            retired
+                .iter()
+                .map(|folder| pool.release_project(folder))
+                .collect()
+        };
+        for closed in closing {
+            closed.await;
+        }
         tips::prune(app)?;
         helix_memory::collect(&app.db.lock(), &app.root)?;
     }
@@ -440,7 +456,13 @@ pub fn new_thread(db: &Connection, project: &str, title: &str) -> Result<Value> 
     chats::create(db, &json!(project), title)
 }
 
-fn remove(app: &Service, db: &Connection, a: &Value, project: bool) -> Result<Value> {
+fn remove(
+    app: &Service,
+    db: &Connection,
+    a: &Value,
+    project: bool,
+    retired: &mut Vec<PathBuf>,
+) -> Result<Value> {
     let (term, id) = if project {
         ("t.project", required(a, "project")?)
     } else {
@@ -461,10 +483,20 @@ fn remove(app: &Service, db: &Connection, a: &Value, project: bool) -> Result<Va
         );
     }
     if project {
+        if let Some(path) = find(db, "SELECT path FROM projects WHERE id=?", [id])? {
+            let copy = app.root.join("projects").join(id).join("workspace");
+            if copy != Path::new(&path) {
+                retired.push(copy);
+            }
+            retired.push(PathBuf::from(path));
+        }
         helix_calendar::delete_project(db, id)?;
         helix_memory::delete_project(db, &app.root, id)?;
         db.execute("DELETE FROM projects WHERE id=?", [id])?;
     } else {
+        // A chat may also have a private folder from before it joined a
+        // project. Its project and scheduled task folders can still be shared.
+        retired.push(app.root.join("chats").join(id).join("workspace"));
         let project = chats::scope(
             id,
             &one(

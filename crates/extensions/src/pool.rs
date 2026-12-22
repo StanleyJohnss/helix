@@ -60,13 +60,20 @@ impl Pool {
     /// Detach every server in a canonical working folder. Wait outside the
     /// pool lock for exit handlers to finish before deleting the fork.
     pub fn release_project(&mut self, cwd: &Path) -> impl Future<Output = ()> + Send + use<> {
-        self.release_matching(|_, path| path == cwd);
-        let pending = self.draining.get(cwd).cloned();
+        let closing = self.drain_project(cwd);
         async move {
-            if let Some(pending) = pending {
-                pending.closed().await;
+            if let Some(closing) = closing {
+                closing.await;
             }
         }
+    }
+
+    /// None means the folder can be replaced under the caller's current lock.
+    /// After an asynchronous shutdown the caller must check for new runs again.
+    pub fn drain_project(&mut self, cwd: &Path) -> Option<impl Future<Output = ()> + Send + use<>> {
+        self.release_matching(|_, path| path == cwd);
+        let pending = self.draining.get(cwd)?.clone();
+        Some(async move { pending.closed().await })
     }
 
     pub async fn shutdown(mut self) {

@@ -333,6 +333,11 @@ pub async fn execute(
             let sessions = {
                 let db = app.db.lock();
                 r.check_effect(&db)?;
+                // A mode switch can occur between authorization and pool admission.
+                ensure!(
+                    !protected_mode(&db)?,
+                    "Extensions unavailable in Protected Mode"
+                );
                 app.extensions.lock().for_run(&r.id, &app.root, &r.cwd)
             };
             let spool = app.root.join("spool");
