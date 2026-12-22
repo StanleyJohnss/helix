@@ -56,7 +56,7 @@ impl PlanLimits {
         resets_at: Option<i64>,
         now: i64,
         plan_or_model: bool,
-    ) {
+    ) -> bool {
         // Window length and reset are optional. An empty slot can carry a
         // zero placeholder. Reject impossible dates and unbounded durations.
         if !(0.0..=100.0).contains(&used)
@@ -65,7 +65,7 @@ impl PlanLimits {
             || resets_at
                 .is_some_and(|s| s <= now || s > now + minutes.unwrap_or(MAX_MINUTES) * 60 + 60)
         {
-            return;
+            return false;
         }
         let period = match minutes {
             Some(300) => "fiveHours",
@@ -92,14 +92,18 @@ impl PlanLimits {
                     && now < other.expires_at()
             })
         {
-            return;
+            return false;
         }
         // The same period can move between slots on a plan change.
         windows.retain(|_, w| w.period != period);
         windows.insert(slot, window);
+        true
     }
 
-    pub fn headers(&self, headers: &HeaderMap) {
+    /// An explicit check needs to distinguish a fresh reading from a snapshot
+    /// retained from an earlier request, even within the same second.
+    pub fn headers(&self, headers: &HeaderMap) -> bool {
+        let mut reported = false;
         let now = Utc::now().timestamp();
         for slot in SLOTS {
             let name = |field: &str| format!("x-codex-{slot}-{field}");
@@ -125,8 +129,9 @@ impl PlanLimits {
             {
                 continue;
             }
-            self.observe(slot, minutes, used, reset, now, true);
+            reported |= self.observe(slot, minutes, used, reset, now, true);
         }
+        reported
     }
 
     /// Accept provider metadata only. Tool arguments and generated content
@@ -139,9 +144,13 @@ impl PlanLimits {
             }
             _ => return,
         };
+        self.metadata(envelope, Some(model));
+    }
+
+    pub fn metadata(&self, envelope: &Value, model: Option<&str>) -> bool {
         let limits = &envelope["rate_limits"];
         if !limits.is_object() {
-            return;
+            return false;
         }
         let mut named = false;
         let mut selected = false;
@@ -159,12 +168,15 @@ impl PlanLimits {
                 {
                     named = true;
                     selected |= name.eq_ignore_ascii_case("codex")
-                        || name.replace(' ', "-").eq_ignore_ascii_case(model)
-                        || (astra(model) && astra(name));
+                        || model.is_some_and(|model| {
+                            name.replace(' ', "-").eq_ignore_ascii_case(model)
+                                || (astra(model) && astra(name))
+                        });
                 }
             }
         }
         let now = Utc::now().timestamp();
+        let mut reported = false;
         for slot in SLOTS {
             let w = &limits[slot];
             let Some(used) = w["used_percent"].as_f64() else {
@@ -180,8 +192,9 @@ impl PlanLimits {
             {
                 continue;
             }
-            self.observe(slot, minutes, used, reset, now, !named || selected);
+            reported |= self.observe(slot, minutes, used, reset, now, !named || selected);
         }
+        reported
     }
 
     /// Called only after an explicit plan-usage refusal. A nonempty window

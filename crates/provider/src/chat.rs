@@ -844,6 +844,7 @@ pub(super) enum Catalog {
     IfStale,
     Refresh,
     CheckAgain,
+    LimitsOnly,
 }
 
 #[derive(Default)]
@@ -886,15 +887,18 @@ impl AdmissionRetries {
 }
 
 impl Provider {
-    pub(super) async fn catalog(&self, account: &Account, refresh: Catalog) -> Result<()> {
+    /// Returns whether this catalog response supplied a usable plan reading.
+    pub(super) async fn catalog(&self, account: &Account, refresh: Catalog) -> Result<bool> {
         let mut last = account.session.catalog.lock().await;
         self.current(account)?;
         if refresh == Catalog::IfStale
             && last.is_some_and(|time| time.elapsed() < Duration::from_secs(900))
         {
-            return Ok(());
+            return Ok(false);
         }
-        *last = None;
+        if refresh != Catalog::LimitsOnly {
+            *last = None;
+        }
         let mut credentials = self.credentials(account).await?;
         let mut retries = AdmissionRetries::default();
         let http = &self.0.http;
@@ -908,7 +912,7 @@ impl Provider {
                 .send()
                 .await
                 .map_err(|e| network_error("ChatGPT model catalog is unreachable.", e))?;
-            account.session.limits.headers(response.headers());
+            let mut reported = account.session.limits.headers(response.headers());
             if !response.status().is_success() {
                 let (error, _) = admission(response, &credentials).await;
                 if let Some(next) = retries.retry(self, account, &error, credentials).await? {
@@ -922,8 +926,15 @@ impl Provider {
                 }
                 return Err(error.into());
             }
-            let mut visible = models(&decode(response).await?)?;
+            let body = decode(response).await?;
+            let mut visible = models(&body)?;
             self.current(account)?;
+            reported |= account.session.limits.metadata(&body, None);
+            // Checking usage must neither lift a pause nor change the user's
+            // models, capability checks or the age of the saved catalog.
+            if refresh == Catalog::LimitsOnly {
+                return Ok(reported);
+            }
             self.0.state.update(account, |a| {
                 if a.display_name.is_none() {
                     a.display_name = credentials.saved_display_name(a);
@@ -973,7 +984,7 @@ impl Provider {
                 }
             })?;
             *last = Some(Instant::now());
-            return Ok(());
+            return Ok(reported);
         }
     }
 

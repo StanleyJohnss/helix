@@ -1,6 +1,44 @@
 import CryptoKit
 import Foundation
 
+/// Sum the session’s merged runs only when the popover is open. A snapshot
+/// delta can omit unchanged runs or replace a run after a late title request.
+struct ChatUsage {
+    let input, cached, output: Int64?
+    let partial: Bool
+    let share, estimate: Double?
+
+    init?(_ runs: [[String: Any]]) {
+        var total: Int64 = 0, hits: Int64 = 0, generated: Int64 = 0
+        var cost: Double? = 0
+        var incomplete = false, hasCache = false
+        for run in runs {
+            guard let usage = run["usage"] as? [String: Any] else { continue }
+            let read = (usage["input"] as? NSNumber)?.int64Value ?? 0
+            let written = (usage["output"] as? NSNumber)?.int64Value ?? 0
+            let known = usage["cache_reported"] as? Bool == true
+            if (usage["missing"] as? NSNumber)?.intValue ?? 0 > 0 { incomplete = true }
+            guard known || read > 0 || written > 0 else { continue }
+            total += read
+            generated += written
+            if known {
+                hasCache = true
+                hits += (usage["cached"] as? NSNumber)?.int64Value ?? 0
+            } else { incomplete = true }
+            if let usd = usage["estimated_cost_usd"] as? NSNumber {
+                cost = cost.map { $0 + usd.doubleValue }
+            } else { cost = nil }
+        }
+        guard hasCache || incomplete else { return nil }
+        partial = incomplete || hits > total
+        input = partial && total == 0 ? nil : total
+        cached = hasCache ? hits : nil
+        output = partial && generated == 0 ? nil : generated
+        share = partial || total == 0 ? nil : Double(hits) / Double(total)
+        estimate = partial ? nil : cost
+    }
+}
+
 /// A passive snapshot from the selected ChatGPT registration. Token totals,
 /// activity in other apps and prior web sessions cannot establish a balance.
 struct UsageSource: Decodable {

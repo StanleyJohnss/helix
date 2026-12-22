@@ -24,11 +24,15 @@ Open the model menu in a chat to choose a model available to your account. GPT-6
 
 ## Usage limits
 
-The bar beside the model shows the last input reported for this chat as a share of the model’s context window. Click it for input tokens and the cached share. Cached tokens are included in input. When the catalog omits Astra’s window, Helix labels its published size as a reference. If the reading or capacity is unknown, the bar stays empty.
+The **Context** bar beside the model shows the last input reported for this chat as a share of the model’s context window. Click it for input tokens and the cached share. Cached tokens are included in input. When the catalog omits Astra’s window, Helix labels its published size as a reference. If the reading or capacity is unknown, the bar stays empty.
 
 **Compact context** rebuilds the next input locally. It keeps your instructions, working notes, selected excerpts and pointers to the originals. Your draft, pending questions and running tools stay in place. The token reading updates with the next reported request. **Working memory** opens the notes and version history.
 
-- The separate percentage badge shows the lowest remaining balance reported for the selected ChatGPT account in response headers or streamed events. Hover for all periods or click for the report time, available reset times and countdowns. Opening this panel never sends a model request.
+Open **Usage** to the left of **Context**. You can check the selected account even before you send the first message.
+
+- **ChatGPT limits** shows the periods ChatGPT reports, including five-hour and weekly limits when available. The button shows the lowest remaining percentage. Hover for all periods or open the panel for reset times and countdowns.
+- **Check limits** (the refresh arrow) requests the model catalog with your existing ChatGPT sign-in. ChatGPT can omit the percentages. The check leaves any pause in place and sends no prompt. Opening the panel uses only local data.
+- **This chat** includes all recorded requests for the conversation, including subagents, research and the chat title. The cache hit rate is cached input divided by total input. **Est. token cost** compares those tokens at [Standard API rates](https://developers.openai.com/api/docs/pricing) in USD. It excludes speed, tool and cache-write premiums. Your ChatGPT plan or credits still apply. A dash means there is no reliable measurement or price.
 - Each percentage leaves the composer after 15 minutes or at its reset, whichever comes first. A dated reading with a future reset stays under **Last reported** until that reset.
 - **Manage usage** opens [ChatGPT Usage](https://chatgpt.com/settings/usage) in your default browser. Verify the account there. Your browser can be signed in to a different account.
 - Earlier versions could store a separate Usage web session. When that account’s old store exists, **Settings → ChatGPT → Remove old Usage data…** lets you remove it after confirmation. Removing it leaves your ChatGPT connection, chats and browser data intact.

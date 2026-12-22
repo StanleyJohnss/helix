@@ -15,7 +15,7 @@ The interface asks for `snapshot` with `windowed:true`, optionally a thread ID. 
                   cached_tokens?,output_tokens?,cache_share?,remaining?,reserve?,near_limit?}},
   projects:[{id,name,path,created}], threads:[{id,project,standalone,task_folder?,can_assign,empty,title,updated,status,last_run?,pinned,pinned_at}],
   runs:[{id,thread,parent?,root_run,revision,status,stage?,started,ended?,mode,model?,effort?,account,gmail?,cwd,error?,deadline?,
-         wait_for?,wake_at?,wait_note?,wait_id?,usage:{input,output,cached,missing,requests,duration_ms,last_input?}}],
+         wait_for?,wake_at?,wait_note?,wait_id?,usage:{input,output,cached,missing,requests,duration_ms,last_input?,cache_reported,estimated_cost_usd?}}],
   events:[{id,run,kind,text,at,data}],
   subagents:[{id,run,parent,status,title,summary,started,ended,event,timeline}],
   followups:[{id,run,account,revision,text,files?,status,at}], pending_pastes:[path],
@@ -68,7 +68,7 @@ The interface asks for `snapshot` with `windowed:true`, optionally a thread ID. 
 | `source`, `command.full` | Supply run and source ID. Text source offsets are one-based line numbers. Full commands must match an archived command reference. The service verifies files off the database lock and checks ownership again before returning data. [Archive scope](../crates/memory/README.md) includes shared project conversations, research, ancestor sources and descendant files. |
 | `artifact_state` | Supply artifact ID, revision and validated local view state. No agent call results from a view change. |
 | `schedule.*`, `run.thread`, `wake.refresh` | See [schedule operations](../crates/calendar/README.md). On creation an omitted or null project uses `task-folder`. `schedule.run_now` returns task, run and thread IDs. `schedule.delete` removes a past task and its calendar history while retaining chats and working files. `schedule.history` adds a result preview and `usage` (input, output, cached, missing) for the scheduled run and its children. Later turns in the same chat have separate totals. Resolve a run to its thread or reconcile the existing wake plan. |
-| `provider.*`, `gmail.*` | See [ChatGPT](../crates/provider/README.md) and [Gmail](../crates/gmail/README.md). The [usage indicator](../macos/Settings/README.md) only reads the selected profile’s snapshot. |
+| `provider.*`, `gmail.*` | See [ChatGPT](../crates/provider/README.md) and [Gmail](../crates/gmail/README.md). Opening [Usage](../macos/Settings/README.md) reads the selected profile’s snapshot. An explicit `provider.limits` check takes `account` and returns status with `limits_reported`. |
 | `broker.next`, `broker.reply` | Transport polls for session-bound native requests and cancellation and returns only the matching response. A mutating action enters the effects journal at dispatch. An explicit refusal records `rejected`. Missing confirmation after dispatch records `unknown`. No UI means no desktop input. |
 | `update.check`, `update.install`, `update.cancel`, `update.healthy` | Check a signed channel, wait for a safe restart point, cancel a queued restart, or acknowledge that the replacement window has applied its first snapshot. The service reads the caller PID from the verified socket. [Update protocol](../crates/updater/README.md). |
 | `service.status` | Return `{running}` for the current session. The interface probes the existing socket without starting a service, registering a login item or asking for account data. |

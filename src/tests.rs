@@ -586,6 +586,50 @@ async fn context_usage_excludes_research_and_preserves_unknown_cache() -> Result
 }
 
 #[tokio::test]
+async fn chat_cost_prices_each_request_and_never_guesses_missing_usage() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    let args = json!({"thread":run.thread});
+    let snapshot = || commands::handle(&app, "snapshot", &args, "read");
+    assert!(snapshot().await?["runs"][0]["usage"]["estimated_cost_usd"].is_null());
+    app.transaction(|db| {
+        db.execute(
+            "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached,output) VALUES
+             ('short',?1,1,'model',0,'completed',272000,72000,1000),
+             ('long',?1,1,'search',1,'completed',272001,200000,2000)",
+            [&run.id],
+        )?;
+        db.execute(
+            "UPDATE runs SET input=544001,cached=272000,output=3000 WHERE id=?",
+            [&run.id],
+        )?;
+        Ok(())
+    })?;
+    let state = snapshot().await?;
+    let chat = &state["runs"][0]["usage"];
+    assert_eq!(chat["cached"], 272000);
+    assert_eq!(chat["cache_reported"], true);
+    // The short request costs $1.6688 and the long one $1.432016.
+    assert!((chat["estimated_cost_usd"].as_f64().unwrap() - 3.100816).abs() < 1e-9);
+    app.transaction(|db| {
+        db.execute("UPDATE runs SET model='unpriced' WHERE id=?", [&run.id])?;
+        Ok(())
+    })?;
+    assert!(snapshot().await?["runs"][0]["usage"]["estimated_cost_usd"].is_null());
+    app.transaction(|db| {
+        db.execute(
+            "UPDATE runs SET model='gpt-6.3-astra',missing=1 WHERE id=?",
+            [&run.id],
+        )?;
+        Ok(())
+    })?;
+    let partial = snapshot().await?;
+    let chat = &partial["runs"][0]["usage"];
+    assert!(chat["estimated_cost_usd"].is_null());
+    assert_eq!(chat["missing"], 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn requested_schedule_is_bound_to_its_project_and_operation() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     let token = CancellationToken::new();
@@ -2517,6 +2561,15 @@ async fn window_delta_keeps_edits_appends_and_late_usage_in_the_right_chat() -> 
             "UPDATE events SET text='Final' WHERE id=last_insert_rowid()",
             [],
         )?;
+        db.execute(
+            "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached,output)
+             VALUES(?,?,1,'model',0,'completed',100,40,20)",
+            params![uuid(), r.id],
+        )?;
+        db.execute(
+            "UPDATE runs SET input=100,cached=40,output=20 WHERE id=?",
+            [&r.id],
+        )?;
         finish(db, &r.id, "completed", None)
     })?;
     let next = commands::handle(&app, "snapshot", &delta(&first), &uuid()).await?;
@@ -2532,12 +2585,15 @@ async fn window_delta_keeps_edits_appends_and_late_usage_in_the_right_chat() -> 
         Ok(())
     })?;
     let late = commands::handle(&app, "snapshot", &args, &uuid()).await?;
-    assert_eq!(late["runs"][0]["usage"]["requests"], 1);
+    assert_eq!(late["runs"][0]["usage"]["requests"], 2);
+    assert!(late["runs"][0]["usage"]["estimated_cost_usd"].is_number());
     app.changed();
     let mut unchanged = args.clone();
     unchanged["cursor"] = late["cursor"].clone();
     let page = commands::handle(&app, "snapshot", &unchanged, &uuid()).await?;
     assert_eq!(page["runs"], json!([]));
+    assert_eq!(page["context_state"]["last_request"]["input_tokens"], 100);
+    assert_eq!(page["context_state"], late["context_state"]);
     unchanged["cursor"] = json!(app.instance - 1);
     let full = commands::handle(&app, "snapshot", &unchanged, &uuid()).await?;
     assert!(full["runs_after"].is_null());

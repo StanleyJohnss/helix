@@ -364,7 +364,7 @@ private final class LocalWire: @unchecked Sendable {
         let seconds: Int = switch cmd {
         case "service.status": 2
         case "provider.login", "gmail.login", "provider.probe": 600
-        case "provider.models", "provider.select", "provider.logout", "gmail.logout": 150
+        case "provider.models", "provider.limits", "provider.select", "provider.logout", "gmail.logout": 150
         case "broker.next": 10
         default: 45
         }

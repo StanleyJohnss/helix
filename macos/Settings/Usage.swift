@@ -60,41 +60,37 @@ private struct ContextReading {
 @MainActor
 struct HelixUsageControl: View {
     typealias Compaction = @MainActor () async throws -> Bool
+    typealias CheckLimits = @MainActor () async throws -> Bool
     private let account: String?
     private let report: UsageSource?
     private let paused: Bool
+    private let check: CheckLimits?
+    private let reset: Date?
+    private let runs: [HelixObject]
     private let reading: ContextReading
     private let compact: Compaction?
     private let showMemory: (() -> Void)?
-    @State private var presented = false
-    @State private var hovering = false
+    @State private var contextOpen = false
+    @State private var usageOpen = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(provider: HelixObject, context: HelixObject, compact: Compaction?, showMemory: (() -> Void)? = nil) {
+    init(provider: HelixObject, context: HelixObject, runs: [HelixObject], compact: Compaction?,
+         check: CheckLimits? = nil, showMemory: (() -> Void)? = nil) {
         let connected = provider.flag("connected") && !provider.flag("pending_removal")
         account = connected ? provider["account"] as? String : nil
         paused = connected && provider.flag("usage_limited")
         report = UsageSource.report(for: provider)
+        let seconds = provider.number("usage_resets_at")
+        reset = seconds > 0 ? Date(timeIntervalSince1970: Double(seconds)) : nil
+        self.check = check
+        self.runs = runs
         reading = ContextReading(context)
         self.compact = compact
         self.showMemory = showMemory
     }
 
-    @ViewBuilder private func live<Content: View>(
-        @ViewBuilder _ content: @escaping ([UsageSource.Window], Date) -> Content
-    ) -> some View {
-        if let report {
-            TimelineView(.explicit(report.ticks)) { _ in
-                let now = Date.now
-                content(report.current(at: now), now)
-            }
-        } else {
-            content([], .now)
-        }
-    }
-
     private func hint(_ windows: [UsageSource.Window], now: Date) -> String {
-        var lines = [reading.hint]
+        var lines = ["Usage · ChatGPT plan"]
         if paused { lines.append("Helix requests are paused.") }
         for window in windows {
             var label = window.label + " · " + window.percent + " left"
@@ -105,57 +101,36 @@ struct HelixUsageControl: View {
     }
 
     var body: some View {
-        live { windows, now in
-            let label = hint(windows, now: now)
-            // Hidden until the first request: there is nothing to measure yet.
-            if paused || presented || !windows.isEmpty || reading.input != nil {
-                Button {
-                    presented.toggle()
-                } label: {
-                    HStack(spacing: 7) {
-                        let limit = windows.min { $0.remaining < $1.remaining }
-                        gauge(limit)
-                        if let limit {
-                            Text(limit.percent)
-                                .font(.system(size: 12)).monospacedDigit()
-                                .foregroundStyle(paused || limit.remaining < 10 ? Color.helixAmber : Color.helixMuted)
-                        } else {
-                            // Named, because the number is otherwise the plan limit left.
-                            Text(["Context", reading.share].compactMap { $0 }.joined(separator: " "))
-                                .font(.system(size: 12)).monospacedDigit()
-                                .foregroundStyle(paused ? Color.helixAmber : Color.helixMuted)
-                        }
+        HStack(spacing: 0) {
+            if account != nil || !runs.isEmpty {
+                TimelineView(.explicit(report?.ticks ?? [.now])) { _ in
+                    let now = Date.now
+                    let windows = report?.current(at: now) ?? []
+                    let limit = windows.min { $0.remaining < $1.remaining }
+                    MeterButton(title: "Usage", value: limit.map { $0.percent + " left" },
+                                hint: account == nil ? "Usage for this chat" : hint(windows, now: now),
+                                warning: paused || (limit?.remaining ?? 100) < 10, open: $usageOpen) {
+                        HelixGlyph(.gauge, size: 16)
                     }
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 28)
-                    .background(presented ? Color.helixSelection : hovering ? .helixHover : .clear,
-                                in: HelixShape(8, .continuous))
-                    .fixedSize()
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .help(label)
-                .accessibilityLabel("Context window and usage")
-                .accessibilityValue(label)
-                .onHover { hovering = $0 }
-                .onChange(of: presented) { _, open in if !open { hovering = false } }
-                .onDisappear { hovering = false }
+                .popover(isPresented: $usageOpen, arrowEdge: .top) { usageDetails }
+            }
+            if reading.input != nil || contextOpen {
+                MeterButton(title: "Context", value: reading.share, hint: reading.hint,
+                            warning: (reading.fraction ?? 0) >= 0.85, open: $contextOpen) {
+                    gauge
+                }
+                .popover(isPresented: $contextOpen, arrowEdge: .top) { contextDetails }
             }
         }
-        .popover(isPresented: $presented, arrowEdge: .top) { details }
-        .onChange(of: account) { presented = false }
+        .onChange(of: account) { usageOpen = false; contextOpen = false }
     }
 
-    /// The plan limit left, the same value as the number beside it. Without
-    /// limits, the context the last request used. Amber when either runs out.
-    private func gauge(_ limit: UsageSource.Window?) -> some View {
-        let context = reading.fraction ?? 0
-        let fraction = min(1, max(0, limit.map { Double($0.remaining) / 100 } ?? context))
-        let low = context >= 0.85 || (limit?.remaining ?? 100) < 10
+    private var gauge: some View {
+        let fraction = min(1, max(0, reading.fraction ?? 0))
         return Capsule().fill(Color.helixPress)
             .overlay(alignment: .leading) {
-                Capsule().fill(low ? Color.helixAmber : Color.helixOutput)
+                Capsule().fill(fraction >= 0.85 ? Color.helixAmber : Color.helixOutput)
                     .frame(width: fraction > 0.001 ? max(4, 22 * fraction) : 0)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
             }
@@ -163,89 +138,91 @@ struct HelixUsageControl: View {
             .accessibilityHidden(true)
     }
 
-    var details: some View {
-        live { windows, now in
-            let previous = report?.previous(at: now) ?? []
-            VStack(alignment: .leading, spacing: 13) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Context window").font(.headline)
-                        Spacer()
-                        if let used = reading.used { Text(used).fontWeight(.medium) }
-                    }
-                    contextBar
-                    if let input = reading.input {
-                        legend(input)
-                        measure("Input tokens", value: reading.tokens)
-                        Text(reading.reference ? "Last request · Astra reference window" : "Last request")
-                            .foregroundStyle(.secondary).font(.callout)
-                    } else {
-                        Text("No input tokens reported yet.").foregroundStyle(.secondary)
-                    }
+    var contextDetails: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Context window").font(.headline)
+                    Spacer()
+                    if let used = reading.used { Text(used).fontWeight(.medium) }
                 }
-                .monospacedDigit()
-                CompactContext(action: compact, showMemory: showMemory.map { show in
-                    { presented = false; show() }
-                })
-                if paused || !windows.isEmpty || !previous.isEmpty {
-                    Divider()
-                    HStack {
-                        Text("ChatGPT limits").font(.headline)
-                        Spacer()
-                        if let report, let latest = windows.map({ $0.observedAt ?? report.observedAt }).max() {
-                            Text("Updated \(latest, style: .time)")
-                                .foregroundStyle(.secondary).font(.caption).monospacedDigit()
-                        }
-                    }
-                    if paused {
-                        Label("Helix requests are paused.", systemImage: "pause.circle")
-                            .foregroundStyle(Color.helixAmber)
-                    }
-                    ForEach(windows) { limit in
-                        UsageBar(limit: limit, now: now)
-                    }
-                    if let report, !previous.isEmpty {
-                        Text("Last reported").font(.subheadline.weight(.medium))
-                        ForEach(previous) { limit in
-                            VStack(alignment: .leading, spacing: 4) {
-                                measure(limit.label, value: limit.percent + " left")
-                                Text((limit.observedAt ?? report.observedAt)
-                                    .formatted(date: .abbreviated, time: .shortened))
-                                    .font(.callout).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-                if account != nil {
-                    Divider()
-                    if !paused && windows.isEmpty && previous.isEmpty {
-                        Text("Plan limit percentages appear here when returned by ChatGPT.")
-                            .foregroundStyle(.secondary).font(.callout)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Button {
-                        #if !HELIX_UI_TESTING
-                        presented = false
-                        HelixFormat.manageUsage()
-                        #endif
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text("Manage usage")
-                            Image(systemName: "arrow.up.right").font(.caption)
-                        }
-                    }
-                    .buttonStyle(.link)
-                    .help("Open ChatGPT usage in your default browser")
-                    #if HELIX_UI_TESTING
-                    .disabled(true)
-                    #endif
+                contextBar
+                if let input = reading.input {
+                    legend(input)
+                    measure("Input tokens", value: reading.tokens)
+                    Text(reading.reference ? "Last request · Astra reference window" : "Last request")
+                        .foregroundStyle(.secondary).font(.callout)
+                } else {
+                    Text("No input tokens reported yet.").foregroundStyle(.secondary)
                 }
             }
-            .font(.system(size: 13))
-            .padding(16)
-            .frame(width: 310, alignment: .leading)
-            .background(Color.helixSurface)
+            .monospacedDigit()
+            CompactContext(action: compact, showMemory: showMemory.map { show in
+                { contextOpen = false; show() }
+            })
         }
+        .meterPanel()
+    }
+
+    var usageDetails: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            if let account {
+                PlanReading(report: report, paused: paused, reset: reset, check: check)
+                    .id(account)
+            }
+            if let chat = ChatUsage(runs) {
+                if account != nil { Divider() }
+                chatDetails(chat)
+            }
+            if account != nil {
+                Divider()
+                Button {
+                    #if !HELIX_UI_TESTING
+                    usageOpen = false
+                    HelixFormat.manageUsage()
+                    #endif
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("Manage usage")
+                        Image(systemName: "arrow.up.right").font(.caption)
+                    }
+                }
+                .buttonStyle(.link)
+                .help("Open ChatGPT usage in your default browser")
+                #if HELIX_UI_TESTING
+                .disabled(true)
+                #endif
+            }
+        }
+        .meterPanel()
+    }
+
+    private func chatDetails(_ chat: ChatUsage) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("This chat").font(.headline)
+                Spacer()
+                if chat.partial {
+                    Text("Partial data").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            measure("Input tokens", value: chat.input?.formatted() ?? "—")
+            measure("Cached input", value: chat.cached?.formatted() ?? "—")
+            measure("Cache hit rate", value: chat.share?.formatted(.percent.precision(.fractionLength(0...1))) ?? "—")
+            measure("Output tokens", value: chat.output?.formatted() ?? "—")
+            measure("Est. token cost", value: chat.estimate.map(Self.dollars) ?? "—")
+            if chat.estimate != nil {
+                Text("At Standard API rates").font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .monospacedDigit()
+    }
+
+    private static func dollars(_ amount: Double) -> String {
+        let style = FloatingPointFormatStyle<Double>.Currency.currency(code: "USD")
+        guard amount > 0 && amount < 0.01 else { return amount.formatted(style) }
+        let small = style.precision(.fractionLength(2...4))
+        return amount < 0.0001 ? "<" + 0.0001.formatted(small) : amount.formatted(small)
     }
 
     private static var cachedShade: Color { .helixMint.opacity(0.55) }
@@ -312,6 +289,139 @@ struct HelixUsageControl: View {
     }
 }
 
+private extension View {
+    func meterPanel() -> some View {
+        font(.system(size: 13))
+            .padding(16)
+            .frame(width: 310, alignment: .leading)
+            .background(Color.helixSurface)
+    }
+}
+
+private struct MeterButton<Icon: View>: View {
+    let title: String
+    let value: String?
+    let hint: String
+    let warning: Bool
+    @Binding var open: Bool
+    @ViewBuilder let icon: () -> Icon
+    @State private var hovering = false
+
+    var body: some View {
+        Button { open.toggle() } label: {
+            HStack(spacing: 6) {
+                icon()
+                ViewThatFits(in: .horizontal) {
+                    Text([title, value].compactMap { $0 }.joined(separator: " ")).fixedSize()
+                    if let value { Text(value).fixedSize() }
+                    Color.clear.frame(width: 0, height: 1)
+                }
+            }
+            .font(.system(size: 12)).monospacedDigit()
+            .foregroundStyle(warning ? Color.helixAmber : Color.helixMuted)
+            .padding(.horizontal, 8)
+            .frame(minHeight: 28)
+            .background(open ? Color.helixSelection : hovering ? .helixHover : .clear,
+                        in: HelixShape(8, .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .help(hint)
+        .accessibilityLabel(title)
+        .accessibilityValue(hint)
+        .onHover { hovering = $0 }
+        .onChange(of: open) { _, open in if !open { hovering = false } }
+        .onDisappear { hovering = false }
+    }
+}
+
+@MainActor
+private struct PlanReading: View {
+    let report: UsageSource?
+    let paused: Bool
+    let reset: Date?
+    let check: HelixUsageControl.CheckLimits?
+    @State private var checking = false
+    @State private var message: String?
+
+    private var refresh: some View {
+        Button {
+            guard let check, !checking else { return }
+            checking = true
+            message = nil
+            Task {
+                defer { checking = false }
+                do {
+                    let reported = try await check()
+                    if !reported { message = "ChatGPT returned no limit data." }
+                } catch { message = "Couldn’t check limits. Try again." }
+            }
+        } label: {
+            if checking {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: "arrow.clockwise")
+            }
+        }
+        .frame(width: 18, height: 18)
+        .buttonStyle(.plain)
+        .help("Check limits with ChatGPT")
+        .accessibilityLabel(checking ? "Checking limits" : "Check limits")
+        .disabled(checking || check == nil)
+    }
+
+    var body: some View {
+        TimelineView(.explicit(report?.ticks ?? [.now])) { _ in
+            let now = Date.now
+            let windows = report?.current(at: now) ?? []
+            let previous = report?.previous(at: now) ?? []
+            VStack(alignment: .leading, spacing: 13) {
+                HStack {
+                    Text("ChatGPT limits").font(.headline)
+                    Spacer()
+                    if let report, let latest = windows.map({ $0.observedAt ?? report.observedAt }).max() {
+                        Text("Updated \(latest, style: .time)")
+                            .foregroundStyle(.secondary).font(.caption).monospacedDigit()
+                    }
+                    refresh
+                }
+                if paused {
+                    Label {
+                        if let reset, reset > now {
+                            Text("Requests paused until " + reset.formatted(date: .abbreviated, time: .shortened))
+                        } else {
+                            Text("Helix requests are paused.")
+                        }
+                    } icon: { Image(systemName: "pause.circle") }
+                    .foregroundStyle(Color.helixAmber)
+                }
+                ForEach(windows) { limit in
+                    UsageBar(limit: limit, now: now, fill: .helixMint)
+                }
+                if let report, !previous.isEmpty {
+                    Text("Last reported").font(.subheadline.weight(.medium))
+                    ForEach(previous) { limit in
+                        VStack(alignment: .leading, spacing: 4) {
+                            LabeledContent(limit.label, value: limit.percent + " left")
+                            Text((limit.observedAt ?? report.observedAt)
+                                .formatted(date: .abbreviated, time: .shortened))
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if let message {
+                    Text(message).foregroundStyle(.secondary).font(.callout)
+                } else if !paused && windows.isEmpty && previous.isEmpty {
+                    Text(checking ? "Checking limits…" : "No limits reported")
+                        .foregroundStyle(.secondary).font(.callout)
+                }
+            }
+        }
+        .onChange(of: report?.observedAt) { message = nil }
+    }
+}
+
 private struct CompactContext: View {
     let action: HelixUsageControl.Compaction?
     let showMemory: (() -> Void)?
@@ -375,6 +485,7 @@ struct HelixPlanLimits: View {
 private struct UsageBar: View {
     let limit: UsageSource.Window
     let now: Date
+    var fill: Color = .helixOutput
 
     /// The share of the window still to run, to compare with what is left.
     private var time: Double? {
@@ -393,7 +504,7 @@ private struct UsageBar: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.helixLine)
                     if limit.remaining > 0 {
-                        Capsule().fill(limit.remaining < 10 ? Color.helixAmber : Color.helixOutput)
+                        Capsule().fill(limit.remaining < 10 ? Color.helixAmber : fill)
                             .frame(width: max(4, track.size.width * limit.remaining / 100))
                     }
                 }

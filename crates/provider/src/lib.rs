@@ -118,13 +118,22 @@ impl Provider {
             }
             "models" => {
                 self.catalog(&state.selected(&args)?, chat::Catalog::CheckAgain)
-                    .await?
+                    .await?;
+            }
+            "limits" => {
+                let account = state.selected(&Value::Null)?;
+                ensure!(args["account"] == account.id, "ChatGPT account changed.");
+                let reported = self.catalog(&account, chat::Catalog::LimitsOnly).await?;
+                let mut status = self.status();
+                ensure!(status["account"] == account.id, "ChatGPT account changed.");
+                status["limits_reported"] = reported.into();
+                return Ok(status);
             }
             // The picker asks each time it opens. A plan can change at any
             // moment, and a recent catalog answers without a request.
             "refresh" => {
                 self.catalog(&state.selected(&args)?, chat::Catalog::IfStale)
-                    .await?
+                    .await?;
             }
             "acknowledge" => state.acknowledge()?,
             "resume" => {

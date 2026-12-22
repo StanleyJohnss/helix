@@ -287,6 +287,11 @@ async fn account(app: &App, kind: &str, op: &str, a: &Value) -> Result<Value> {
             return Ok(app.profiles.lock()["provider"].clone());
         }
         let result = p.command(op, a.clone()).await;
+        if op == "limits" {
+            // A reading arriving during sign-out cannot reconnect the account.
+            availability::refresh_after_request(app);
+            return result;
+        }
         {
             let mut profiles = app.profiles.lock();
             profiles["provider"] = p.status();
@@ -861,22 +866,11 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     } else {
         rows(&db, &query, [thread])?
     };
-    let mut metrics = db.prepare_cached(
-        "SELECT coalesce(sum(attempts),0),coalesce(sum(duration_ms),0),
-        (SELECT input FROM requests WHERE run=?1 AND kind='model' AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1)
-        FROM requests WHERE run=?1",
-    )?;
+    usage::measure(&db, &mut runs)?;
     for run in &mut runs {
         if let Some(stage) = activity::stage(&db, run)? {
             run["stage"] = json!(stage);
         }
-        let (count, duration, last): (i64, i64, Option<i64>) = metrics
-            .query_row([s(&run["id"])], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-        run["usage"]["requests"] = json!(count);
-        run["usage"]["duration_ms"] = json!(duration);
-        run["usage"]["last_input"] = json!(last);
     }
     // The most recent measured model can belong to an older, unchanged
     // root. Do not derive the context ring from a partial run list.
