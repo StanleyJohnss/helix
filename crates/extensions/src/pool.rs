@@ -1,78 +1,187 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex as MapLock},
 };
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde_json::Value;
 use tokio::{
-    sync::{Mutex, OwnedMutexGuard, Semaphore},
+    sync::{Mutex, Notify, OwnedMutexGuard, Semaphore, SemaphorePermit, watch},
     task::JoinSet,
+    time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::mcp::Session;
+use crate::{config::Directory, mcp::Session};
 
-/// Owned by the service. A run keeps its sessions while waiting or paused.
+type ServerSlot = Arc<Mutex<Option<Session>>>;
+type ServerKey = (PathBuf, String);
+
+/// Owned by the service. One run may use Code Mode in several working folders.
 /// Closing a run never holds the service's database lock across an await.
 #[derive(Default)]
 pub struct Pool {
-    runs: HashMap<String, Arc<RunSessions>>,
+    runs: HashMap<(String, PathBuf), Arc<RunSessions>>,
+    projects: Arc<Projects>,
     closing: JoinSet<()>,
+    draining: HashMap<PathBuf, watch::Sender<()>>,
 }
 
 impl Pool {
     pub fn for_run(&mut self, run: &str, root: &Path, cwd: &Path) -> Arc<RunSessions> {
-        if self
-            .runs
-            .get(run)
-            .is_some_and(|s| s.root != root || s.cwd != cwd)
-        {
+        // The idle monitor stays in this set until shutdown.
+        if self.closing.is_empty() {
+            self.closing.spawn(self.projects.clone().monitor());
+        }
+        let key = (run.to_owned(), cwd.to_owned());
+        if self.runs.get(&key).is_some_and(|s| s.root != root) {
             self.release(run);
         }
         self.runs
-            .entry(run.to_owned())
-            .or_insert_with(|| Arc::new(RunSessions::new(root, cwd)))
+            .entry(key)
+            .or_insert_with(|| {
+                Arc::new(RunSessions {
+                    id: run.to_owned(),
+                    root: root.to_owned(),
+                    cwd: cwd.to_owned(),
+                    projects: self.projects.clone(),
+                    queues: Mutex::default(),
+                    closed: CancellationToken::new(),
+                })
+            })
             .clone()
     }
 
     pub fn release(&mut self, run: &str) {
-        while self.closing.try_join_next().is_some() {}
-        if let Some(sessions) = self.runs.remove(run) {
-            sessions.closed.cancel();
-            self.closing.spawn(async move { sessions.close().await });
+        self.release_matching(|owner, _| owner == Some(run));
+    }
+
+    /// Detach every server in a canonical working folder. Wait outside the
+    /// pool lock for exit handlers to finish before deleting the fork.
+    pub fn release_project(&mut self, cwd: &Path) -> impl Future<Output = ()> + Send + use<> {
+        self.release_matching(|_, path| path == cwd);
+        let pending = self.draining.get(cwd).cloned();
+        async move {
+            if let Some(pending) = pending {
+                pending.closed().await;
+            }
         }
     }
 
     pub async fn shutdown(mut self) {
-        for sessions in self.runs.into_values() {
-            sessions.closed.cancel();
-            self.closing.spawn(async move { sessions.close().await });
-        }
+        self.release_matching(|_, _| true);
+        self.projects.stop.cancel();
         while self.closing.join_next().await.is_some() {}
+    }
+
+    fn release_matching(&mut self, matches: impl Fn(Option<&str>, &Path) -> bool) {
+        while self.closing.try_join_next().is_some() {}
+        self.draining.retain(|_, pending| !pending.is_closed());
+        for (_, sessions) in self.runs.extract_if(|(id, cwd), _| matches(Some(id), cwd)) {
+            sessions.closed.cancel();
+        }
+        // Use the resolved directory of each actual server. A link supplied
+        // to for_run can point at different folders on subsequent requests.
+        let mut retired = Vec::new();
+        for ((cwd, _), server) in self.projects.servers.lock().unwrap().iter_mut() {
+            for (_, slot) in server
+                .sessions
+                .extract_if(|owner, _| matches(owner.as_deref(), cwd))
+            {
+                retired.push((cwd.clone(), slot));
+            }
+        }
+        for (cwd, slot) in retired {
+            // Each closing task holds a receiver. Discard also waits for
+            // run-scoped servers already shutting down after release(run).
+            let active = self
+                .draining
+                .entry(cwd)
+                .or_insert_with(|| watch::channel(()).0)
+                .subscribe();
+            self.closing.spawn(async move {
+                let _active = active;
+                let _ = close(slot).await;
+            });
+        }
+        self.projects.changed.notify_one();
     }
 }
 
-type ServerSlot = Arc<Mutex<Option<Session>>>;
+async fn close(slot: ServerSlot) -> Result<()> {
+    if let Some(session) = slot.lock().await.take() {
+        session.close(true).await?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ServerSessions {
+    // Admission orders configuration changes and persistent calls. Never
+    // hold this lock while waiting for an unrelated command to finish.
+    admission: Arc<Mutex<()>>,
+    configuration: Option<String>,
+    // None is the project session. Named entries belong to individual runs.
+    sessions: HashMap<Option<String>, ServerSlot>,
+}
+
+#[derive(Default)]
+struct Projects {
+    // Only map access is synchronous. Process I/O and queueing use per-server locks.
+    servers: MapLock<HashMap<ServerKey, ServerSessions>>,
+    changed: Notify,
+    stop: CancellationToken,
+}
+
+impl Projects {
+    async fn monitor(self: Arc<Self>) {
+        let mut closing = JoinSet::new();
+        loop {
+            let mut next: Option<Instant> = None;
+            let now = Instant::now();
+            self.servers.lock().unwrap().retain(|_, server| {
+                if let Some(slot) = server.sessions.get(&None)
+                    && let Ok(mut idle) = slot.clone().try_lock_owned()
+                    && let Some(at) = idle.as_ref().and_then(|s| s.idle_until)
+                {
+                    if at <= now {
+                        // Hold the slot until the old process releases its index.
+                        closing.spawn(async move {
+                            if let Some(expired) = idle.take() {
+                                let _ = expired.close(true).await;
+                            }
+                        });
+                    } else {
+                        next = Some(next.map_or(at, |other| other.min(at)));
+                    }
+                }
+                server.sessions.retain(|_, slot| {
+                    Arc::get_mut(slot).is_none_or(|slot| slot.get_mut().is_some())
+                });
+                !server.sessions.is_empty() || Arc::strong_count(&server.admission) > 1
+            });
+            tokio::select! {
+                _ = self.stop.cancelled() => break,
+                _ = self.changed.notified() => (),
+                _ = async { sleep_until(next.unwrap()).await }, if next.is_some() => (),
+                Some(_) = closing.join_next(), if !closing.is_empty() => (),
+            }
+        }
+        while closing.join_next().await.is_some() {}
+    }
+}
 
 pub struct RunSessions {
+    id: String,
     root: PathBuf,
     cwd: PathBuf,
-    servers: Mutex<HashMap<String, ServerSlot>>,
+    queues: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    projects: Arc<Projects>,
     closed: CancellationToken,
 }
 
 impl RunSessions {
-    fn new(root: &Path, cwd: &Path) -> Self {
-        Self {
-            root: root.to_owned(),
-            cwd: cwd.to_owned(),
-            servers: Mutex::default(),
-            closed: CancellationToken::new(),
-        }
-    }
-
     pub async fn execute(
         &self,
         args: Value,
@@ -102,26 +211,131 @@ impl RunSessions {
         }
     }
 
-    pub(super) async fn acquire(&self, name: &str) -> OwnedMutexGuard<Option<Session>> {
-        let slot = self
-            .servers
+    pub(super) async fn reserve(&self, name: &str) -> Reservation<'_> {
+        // Enter the run's FIFO before resolving paths on a blocking thread.
+        // Otherwise concurrent filesystem tasks could reorder two calls.
+        let queue = self
+            .queues
             .lock()
             .await
             .entry(name.to_owned())
             .or_default()
             .clone();
-        slot.lock_owned().await
+        Reservation {
+            owner: self,
+            key: (self.cwd.clone(), name.to_owned()),
+            _order: queue.lock_owned().await,
+            admission: None,
+        }
+    }
+}
+
+pub(super) struct Reservation<'a> {
+    owner: &'a RunSessions,
+    key: ServerKey,
+    _order: OwnedMutexGuard<()>,
+    admission: Option<OwnedMutexGuard<()>>,
+}
+
+impl Reservation<'_> {
+    pub(super) async fn enter(
+        &mut self,
+        permit: &mut Option<SemaphorePermit<'_>>,
+    ) -> Result<Directory> {
+        let root = self.owner.root.clone();
+        let cwd = self.owner.cwd.clone();
+        let directory = tokio::task::spawn_blocking(move || Directory::new(&root, &cwd)).await??;
+        self.key.0 = directory.cwd.clone();
+        let admission = {
+            let mut projects = self.owner.projects.servers.lock().unwrap();
+            ensure!(
+                !self.owner.closed.is_cancelled(),
+                "Extension request cancelled"
+            );
+            projects
+                .entry(self.key.clone())
+                .or_default()
+                .admission
+                .clone()
+        };
+        self.admission = Some(match admission.clone().try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                // Another run got here while this call was waiting on its
+                // command budget. Leave that budget free for other servers.
+                permit.take();
+                admission.lock_owned().await
+            }
+        });
+        Ok(directory)
     }
 
-    async fn close(&self) {
-        let mut closing = JoinSet::new();
-        for (_, slot) in self.servers.lock().await.drain() {
-            closing.spawn(async move {
-                if let Some(session) = slot.lock().await.take() {
-                    let _ = session.close(true).await;
-                }
-            });
+    pub(super) fn leave(&mut self) {
+        self.admission.take();
+        self.owner.projects.changed.notify_one();
+    }
+
+    /// An observed configuration change retires every session for this
+    /// server. Restoring an earlier config must never resurrect old state.
+    pub(super) fn configure(
+        &self,
+        version: Option<String>,
+    ) -> Option<impl Future<Output = Result<()>> + '_> {
+        let stale: Vec<_> = {
+            let mut servers = self.owner.projects.servers.lock().unwrap();
+            let server = servers.get_mut(&self.key).unwrap();
+            if server.configuration == version {
+                return None;
+            }
+            if server.sessions.is_empty() {
+                server.configuration = version;
+                return None;
+            }
+            server.sessions.values().cloned().collect()
+        };
+        // Leave the entries visible to shutdown until all processes exit.
+        Some(async move {
+            for slot in stale {
+                close(slot).await?;
+            }
+            let mut servers = self.owner.projects.servers.lock().unwrap();
+            let server = servers.get_mut(&self.key).unwrap();
+            server.sessions.clear();
+            server.configuration = version;
+            Ok(())
+        })
+    }
+
+    pub(super) async fn select(
+        &mut self,
+        persistent: bool,
+    ) -> Result<OwnedMutexGuard<Option<Session>>> {
+        let slot = {
+            let mut servers = self.owner.projects.servers.lock().unwrap();
+            ensure!(
+                !self.owner.closed.is_cancelled(),
+                "Extension request cancelled"
+            );
+            let owner = (!persistent).then(|| self.owner.id.clone());
+            servers
+                .get_mut(&self.key)
+                .unwrap()
+                .sessions
+                .entry(owner)
+                .or_default()
+                .clone()
+        };
+        let session = slot.lock_owned().await;
+        if !persistent {
+            // Independent run sessions need not wait on each other's I/O.
+            self.admission.take();
         }
-        while closing.join_next().await.is_some() {}
+        Ok(session)
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.leave();
     }
 }

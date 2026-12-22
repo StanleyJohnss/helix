@@ -1,4 +1,4 @@
-//! Run-scoped MCP Streamable HTTP. The session ID is used only by legacy
+//! MCP Streamable HTTP. The session ID is used only by legacy
 //! servers and never appears in catalog metadata or the agent's result.
 use std::collections::{BTreeMap, HashSet, VecDeque};
 

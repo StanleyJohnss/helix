@@ -37,6 +37,10 @@ pub struct Server {
     pub cwd: Option<String>,
     projects: Option<Vec<PathBuf>>,
     pub timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub persistent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle_timeout_secs: Option<u64>,
     disabled: bool,
     enabled: Option<bool>,
     #[serde(skip_deserializing)]
@@ -44,6 +48,10 @@ pub struct Server {
 }
 
 impl Server {
+    pub fn idle_timeout_secs(&self) -> u64 {
+        self.idle_timeout_secs.unwrap_or(1800)
+    }
+
     fn transport(&self) -> Result<&'static str> {
         let transport = match (&self.command, &self.url, self.kind.as_deref()) {
             (Some(command), None, None | Some("stdio")) if !command.trim().is_empty() => "stdio",
@@ -148,11 +156,15 @@ impl Directory {
         }
         let mut servers = Vec::new();
         for (name, server) in self.servers(&mut issues) {
-            servers.push(json!({
+            let mut entry = json!({
                 "name":name, "description":server.description,
                 "version":server.version()?, "source":server.source,
-                "transport":server.transport()?
-            }));
+                "transport":server.transport()?, "persistent":server.persistent
+            });
+            if server.persistent {
+                entry["idle_timeout_secs"] = json!(server.idle_timeout_secs());
+            }
+            servers.push(entry);
         }
         Ok(json!({"skills":skills, "servers":servers, "issues":issues}))
     }
@@ -160,8 +172,7 @@ impl Directory {
     fn servers(&self, issues: &mut Vec<String>) -> BTreeMap<String, Server> {
         let mut servers = BTreeMap::new();
         let mut user_names = std::collections::BTreeSet::new();
-        // More specific configuration wins. A disabled project entry also
-        // hides a server with the same name in the user configuration.
+        // User names are reserved. The last project entry wins among project files.
         for (source, path) in [
             ("user/mcp.json", self.base.join("mcp.json")),
             ("project/.mcp.json", self.cwd.join(".mcp.json")),
@@ -196,6 +207,12 @@ impl Directory {
                     continue;
                 };
                 if !server.active(&self.cwd) {
+                    continue;
+                }
+                if server.idle_timeout_secs == Some(0) {
+                    issues.push(format!(
+                        "Set a positive idle_timeout_secs for {name} in {source}."
+                    ));
                     continue;
                 }
                 if name.trim().is_empty() || server.transport().is_err() {

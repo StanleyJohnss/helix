@@ -2,7 +2,10 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{File, OpenOptions},
     io::Write,
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    },
     path::Path,
     time::Duration,
 };
@@ -30,6 +33,28 @@ use crate::{
 struct ServerProcess(Child);
 
 impl ServerProcess {
+    // Like the worker, observe exit without reaping. The leader's PID must
+    // stay reserved until we have stopped helpers in its process group.
+    fn running(&self) -> bool {
+        let Some(pid) = self.0.id() else { return false };
+        // SAFETY: waitid inspects our direct child. A zero-initialized
+        // siginfo_t has a zero PID if WNOHANG finds no exit to report.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let status = libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            );
+            if status == 0 {
+                info.si_pid() == 0
+            } else {
+                std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            }
+        }
+    }
+
     fn stop(&self) {
         if let Some(id) = self.0.id() {
             // SAFETY: the unreaped child still owns this process group ID.
@@ -40,14 +65,16 @@ impl ServerProcess {
     }
 
     async fn finish(mut self, graceful: bool) -> Result<()> {
-        if !graceful
-            || timeout(Duration::from_millis(500), self.0.wait())
-                .await
-                .is_err()
-        {
-            self.stop();
-            self.0.wait().await.context("Could not stop MCP server")?;
+        if graceful {
+            let _ = timeout(Duration::from_millis(500), async {
+                while self.running() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
         }
+        self.stop();
+        self.0.wait().await.context("Could not stop MCP server")?;
         Ok(())
     }
 }
@@ -60,6 +87,8 @@ impl Drop for ServerProcess {
 
 pub(super) struct Session {
     configuration: String,
+    schemas: Option<String>,
+    pub(super) idle_until: Option<Instant>,
     wire: Wire,
     identity: Value,
     process: Option<ServerProcess>,
@@ -76,12 +105,10 @@ impl Session {
         Ok(())
     }
 
-    fn current(&mut self, configuration: &str) -> bool {
+    fn current(&self, configuration: &str) -> bool {
         self.configuration == configuration
-            && self
-                .process
-                .as_mut()
-                .is_none_or(|p| matches!(p.0.try_wait(), Ok(None)))
+            && self.idle_until.is_none_or(|until| Instant::now() < until)
+            && self.process.as_ref().is_none_or(ServerProcess::running)
     }
 }
 
@@ -110,53 +137,94 @@ pub(super) async fn run(
     if let Some(stale) = previous.take_if(|s| !s.current(&configuration)) {
         stale.close(true).await?;
     }
-    let mut session = if let Some(mut session) = previous {
-        session.wire.begin(cancel.clone(), server.timeout_secs);
-        session
+    let mut diagnostics = if let Some(session) = &mut previous {
+        session.diagnostics.take()
     } else {
-        let mut diagnostics = server
+        server
             .command
             .as_ref()
             .map(|_| Diagnostics::new())
-            .transpose()?;
-        let connected = connect(dir, server, cancel.clone(), diagnostics.as_ref()).await;
-        let (wire, identity, process) = match connected {
-            Ok(connected) => connected,
-            Err(error) => return attach_diagnostics(&mut diagnostics, spool, Err(error)).await,
-        };
-        Session {
-            configuration,
-            wire,
-            identity,
-            process,
-            diagnostics,
-        }
+            .transpose()?
     };
-    let result = dispatch(
-        &mut session.wire,
-        &session.configuration,
-        request,
-        &session.identity,
-    )
-    .await;
-    let mut diagnostics = session.diagnostics.take();
+    let persistent = server.persistent && slot.is_some();
+    // A cold connection starts its timer after resolving the login environment.
+    // A replacement after schema discovery inherits the running call's budget.
+    let until = previous
+        .as_ref()
+        .and_then(|_| deadline(server.timeout_secs));
+    // Only the read-only tool list can trigger a reconnect. Never replay a
+    // tools/call, even when the transport fails before producing a reply.
+    let (mut session, result) = loop {
+        let mut session = if let Some(mut session) = previous.take() {
+            session.wire.begin(cancel.clone(), until);
+            session
+        } else {
+            let connected = connect(dir, server, cancel.clone(), diagnostics.as_ref(), until).await;
+            let (mut wire, identity, process) = match connected {
+                Ok(connected) => connected,
+                Err(error) => return attach_diagnostics(&mut diagnostics, spool, Err(error)).await,
+            };
+            wire.persistent = persistent;
+            Session {
+                configuration: configuration.clone(),
+                schemas: None,
+                idle_until: None,
+                wire,
+                identity,
+                process,
+                diagnostics: None,
+            }
+        };
+        let tools = match list(&mut session.wire).await {
+            Ok(tools) => tools,
+            Err(error) => break (session, Err(error)),
+        };
+        if persistent {
+            let schemas: Vec<_> = tools
+                .iter()
+                .map(|(name, tool)| (name, &tool["inputSchema"], &tool["outputSchema"]))
+                .collect();
+            let fingerprint = digest(&serde_json::to_vec(&schemas)?);
+            if session
+                .schemas
+                .as_ref()
+                .is_some_and(|known| *known != fingerprint)
+            {
+                session.close(true).await?;
+                continue;
+            }
+            session.schemas = Some(fingerprint);
+        }
+        let result = dispatch(
+            &mut session.wire,
+            &configuration,
+            request,
+            &session.identity,
+            tools,
+        )
+        .await;
+        break (session, result);
+    };
+    let result = if cancel.is_cancelled() {
+        Err(anyhow!("MCP request cancelled"))
+    } else {
+        result
+    };
     if let Some(slot) = slot
         && session.wire.reusable()
-        && !cancel.is_cancelled()
+        && (persistent || !cancel.is_cancelled())
     {
         let result = attach_diagnostics(&mut diagnostics, spool, result).await;
         session.diagnostics = diagnostics;
+        if persistent {
+            session.idle_until = deadline(Some(server.idle_timeout_secs()));
+        }
         *slot = Some(session);
         return result;
     }
     session
         .close(result.is_ok() && !cancel.is_cancelled())
         .await?;
-    let result = if cancel.is_cancelled() {
-        Err(anyhow!("MCP request cancelled"))
-    } else {
-        result
-    };
     attach_diagnostics(&mut diagnostics, spool, result).await
 }
 
@@ -165,10 +233,12 @@ async fn connect(
     server: &Server,
     cancel: CancellationToken,
     diagnostics: Option<&Diagnostics>,
+    until: Option<Instant>,
 ) -> Result<(Wire, Value, Option<ServerProcess>)> {
+    let launch_deadline = || until.or_else(|| deadline(server.timeout_secs));
     if let Some(url) = &server.url {
         let http = Http::new(url, &server.headers).await?;
-        let mut wire = Wire::http(http, server.timeout_secs, cancel);
+        let mut wire = Wire::http(http, launch_deadline(), cancel);
         return match wire.discover().await {
             Ok(identity) => Ok((wire, identity, None)),
             Err(error) => {
@@ -191,10 +261,14 @@ async fn connect(
         cmd.env(key, expand(value).await?);
     }
     let diagnostics = diagnostics.context("Missing MCP diagnostics file")?;
-    let deadline = deadline(server.timeout_secs);
+    let deadline = launch_deadline();
     let mut initialize_first = false;
     loop {
         ensure!(!cancel.is_cancelled(), "MCP request cancelled");
+        ensure!(
+            deadline.is_none_or(|at| at > Instant::now()),
+            "MCP request timed out before server launch"
+        );
         let process = cmd
             .stderr(diagnostics.file.try_clone()?)
             .spawn()
@@ -255,12 +329,16 @@ async fn attach_diagnostics(
     let Some(diagnostics) = diagnostics else {
         return result;
     };
-    let end = diagnostics.file.metadata()?.len();
+    let metadata = diagnostics.file.metadata()?;
+    let end = metadata.len();
     let start = std::mem::replace(&mut diagnostics.offset, end);
     let length = end.saturating_sub(start);
     if length == 0 {
         return result;
     }
+    let size = length.min(if result.is_ok() { 8192 } else { 1500 });
+    let mut tail = vec![0; size as usize];
+    diagnostics.file.read_exact_at(&mut tail, end - size)?;
     if let Some(mut spool) = spool {
         let file = diagnostics.file.try_clone()?;
         tokio::task::spawn_blocking(move || {
@@ -272,13 +350,27 @@ async fn attach_diagnostics(
                 spool.write_all(&buffer[..size])?;
                 offset += size as u64;
             }
+            // Reclaim fully archived blocks without moving the child's file
+            // offset or disturbing bytes it wrote after our snapshot. Volumes
+            // without hole punching keep the temporary file until exit.
+            let block = metadata.blksize().max(1);
+            let first = start / block * block;
+            let last = end / block * block;
+            if last > first {
+                let hole = libc::fpunchhole_t {
+                    fp_flags: 0,
+                    reserved: 0,
+                    fp_offset: first as libc::off_t,
+                    fp_length: (last - first) as libc::off_t,
+                };
+                // SAFETY: the fd remains open and hole describes a range
+                // within the prefix just copied to the caller's spool.
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) };
+            }
             Ok::<_, std::io::Error>(())
         })
         .await??;
     }
-    let size = length.min(if result.is_ok() { 8192 } else { 1500 });
-    let mut tail = vec![0; size as usize];
-    diagnostics.file.read_exact_at(&mut tail, end - size)?;
     let text = String::from_utf8_lossy(&tail);
     let mut value = result.map_err(|e| anyhow!("{e}\n{text}"))?;
     value["stderr"] = json!(text);
@@ -291,8 +383,8 @@ async fn dispatch(
     configuration: &str,
     request: Request,
     identity: &Value,
+    tools: BTreeMap<String, Value>,
 ) -> Result<Value> {
-    let tools = list(wire).await?;
     let summary = |tool: &Value| -> Result<Value> {
         let version = digest(&serde_json::to_vec(&(configuration, identity, tool))?);
         Ok(json!({
@@ -401,4 +493,66 @@ fn validator(schema: &Value) -> Result<Validator> {
         .offline()
         .build(schema)
         .map_err(|_| anyhow!("Unsupported or invalid MCP tool schema"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn expired_rotation_budget_prevents_another_launch() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("data");
+        let cwd = temp.path().join("workspace");
+        std::fs::create_dir(&data)?;
+        std::fs::create_dir(&cwd)?;
+        let directory = Directory::new(&data, &cwd)?;
+        // An attempted spawn would return ENOENT instead of the budget error.
+        let server: Server = serde_json::from_value(json!({"command":cwd.join("missing")}))?;
+        let diagnostics = Diagnostics::new()?;
+        let error = connect(
+            &directory,
+            &server,
+            CancellationToken::new(),
+            Some(&diagnostics),
+            Some(Instant::now()),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archived_diagnostics_release_disk_blocks_and_keep_the_child_write_offset() -> Result<()>
+    {
+        let mut diagnostics = Some(Diagnostics::new()?);
+        let mut writer = diagnostics.as_ref().unwrap().file.try_clone()?;
+        let data = vec![b'X'; 512 * 1024 + 47];
+        writer.write_all(&data)?;
+        let allocated = writer.metadata()?.blocks();
+        let spool = tempfile::tempfile()?;
+        let result =
+            attach_diagnostics(&mut diagnostics, Some(spool.try_clone()?), Ok(json!({}))).await?;
+        assert_eq!(result["stderr_bytes"], data.len());
+        let mut copy = vec![0; data.len()];
+        spool.read_exact_at(&mut copy, 0)?;
+        assert_eq!(copy, data);
+        // Check reclamation on APFS. Other filesystems may legitimately
+        // lack hole punching and must still keep both archives intact.
+        let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: the fd is open and fstatfs initializes volume on success.
+        let filesystem = unsafe {
+            assert_eq!(libc::fstatfs(writer.as_raw_fd(), volume.as_mut_ptr()), 0);
+            volume.assume_init().f_fstypename.map(|c| c as u8)
+        };
+        if filesystem.starts_with(b"apfs\0") {
+            assert!(writer.metadata()?.blocks() < allocated);
+        }
+        writer.write_all(b"new bytes")?;
+        let result = attach_diagnostics(&mut diagnostics, None, Ok(json!({}))).await?;
+        assert_eq!(result["stderr"], "new bytes");
+        Ok(())
+    }
 }
