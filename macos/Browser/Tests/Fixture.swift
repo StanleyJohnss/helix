@@ -246,7 +246,7 @@ struct BrowserChecks {
         let changedTarget = try await action("click", extra: ["element": submitter])
         try require(changedTarget["ok"] as? Bool == false, "Accepted a changed form destination")
         let form = try await action("snapshot", extra: ["rect": NSNull()])
-        try require(form["image_base64"] is String, "A visible masked password field blocked the screenshot")
+        try require(form["image_base64"] is HelixSnapshotPayload, "A visible masked password field blocked the screenshot")
         let link = try await handle("Action")
         let clickedAction = try await action("click", extra: ["element": link])
         try require(clickedAction["ok"] as? Bool == true, "A JavaScript link could not be clicked")
@@ -274,7 +274,7 @@ struct BrowserChecks {
         let checked = try await action("read")
         try require((checked["text"] as? String)?.contains("Correct field") == true, "The form did not confirm its values")
         let shot = try await action("snapshot", extra: ["rect": ["x": 0, "y": 0, "width": 150, "height": 100]])
-        try require(shot["image_base64"] is String, "No image from the controlled area")
+        try require(shot["image_base64"] is HelixSnapshotPayload, "No image from the controlled area")
         print("Verified live — WebKit form, editable region, stale control rejection, protected field, iframe snapshot")
         func waitForPage(_ path: String) async throws {
             for _ in 0..<200 {
@@ -570,10 +570,11 @@ struct BrowserChecks {
         }
         if capture {
             let screenshot = try await run("snapshot", ["rect": ["x": 50, "y": height - 75, "width": 200, "height": 60]])
-            try require(screenshot["image_base64"] is String && screenshot["width"] as? Int == 200 &&
+            try require(screenshot["image_base64"] is HelixSnapshotPayload && screenshot["width"] as? Int == 200 &&
                         screenshot["height"] as? Int == 60,
                         (screenshot["error"] as? String) ?? "Unexpected screenshot dimensions")
-            guard let payload = screenshot["image_base64"] as? String, let bytes = Data(base64Encoded: payload),
+            guard let payload = screenshot["image_base64"] as? HelixSnapshotPayload,
+                  let bytes = Data(base64Encoded: payload.base64),
                   let bitmap = NSBitmapImageRep(data: bytes),
                   let center = bitmap.colorAt(x: 100, y: 30)?.usingColorSpace(.sRGB),
                   center.greenComponent > 0.8, center.redComponent < 0.65, center.blueComponent < 0.65 else {

@@ -307,12 +307,47 @@ private final class LocalWire: @unchecked Sendable {
         }
     }
 
-    func request(_ cmd: String, _ args: [String: Any], id: String) throws -> Any {
+    // Serialize the envelope as usual, then send the base64 bytes in place
+    // of a unique marker. The service still reads one newline-delimited object.
+    private static func frame(_ cmd: String, _ args: [String: Any], id: String) throws -> [Data] {
+        var args = args
+        var image: (marker: Data, bytes: Data)?
+        if cmd == "broker.reply", var result = args["result"] as? [String: Any],
+           let payload = result["image_base64"] as? HelixSnapshotPayload {
+            let marker = UUID().uuidString
+            image = (Data(marker.utf8), payload.base64)
+            result["image_base64"] = marker
+            args["result"] = result
+        }
         let packet: [String: Any] = ["cmd": cmd, "args": args, "id": id]
         guard JSONSerialization.isValidJSONObject(packet) else { throw LinkError.invalid }
         var data = try JSONSerialization.data(withJSONObject: packet, options: [.withoutEscapingSlashes])
         data.append(10)
-        guard data.count <= 16 * 1024 * 1024 else { throw LinkError.size }
+        let limit = 16 * 1024 * 1024
+        guard let image else {
+            guard data.count <= limit else { throw LinkError.size }
+            return [data]
+        }
+        guard let slot = data.range(of: image.marker),
+              slot == data.range(of: image.marker, options: .backwards) else { throw LinkError.invalid }
+        guard data.count - slot.count + image.bytes.count <= limit else { throw LinkError.size }
+        return [data[..<slot.lowerBound], image.bytes, data[slot.upperBound...]]
+    }
+
+    private func write(_ data: Data, to fd: Int32) throws {
+        try data.withUnsafeBytes { bytes in
+            var sent = 0
+            while sent < bytes.count {
+                let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: sent), bytes.count - sent)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { throw LinkError.disconnected }
+                sent += n
+            }
+        }
+    }
+
+    func request(_ cmd: String, _ args: [String: Any], id: String) throws -> Any {
+        let parts = try Self.frame(cmd, args, id: id)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw LinkError.disconnected }
         defer {
@@ -344,15 +379,7 @@ private final class LocalWire: @unchecked Sendable {
         try connectService(fd)
         try verify(fd)
         if lock.withLock({ cancelled }) { throw CancellationError() }
-        try data.withUnsafeBytes { bytes in
-            var sent = 0
-            while sent < bytes.count {
-                let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: sent), bytes.count - sent)
-                if n < 0 && errno == EINTR { continue }
-                guard n > 0 else { throw LinkError.disconnected }
-                sent += n
-            }
-        }
+        for part in parts { try write(part, to: fd) }
         let response = try readReply(fd)
         guard let body = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
               let ok = body["ok"] as? Bool else { throw LinkError.invalid }

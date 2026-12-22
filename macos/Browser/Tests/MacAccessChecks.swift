@@ -47,7 +47,7 @@ struct MacAccessChecks {
         })
         let request: [String: Any] = ["bundle": bundle, "rect": ["x": 5, "y": 7, "width": 40, "height": 30]]
         let shot = try await control.run("snapshot", request: request, active: { true })
-        try require(!access.accessibility && shot["image_base64"] is String &&
+        try require(!access.accessibility && shot["image_base64"] is HelixSnapshotPayload &&
                     shot["width"] as? Int == 40 && shot["height"] as? Int == 30,
                     "Screen Recording alone did not allow a snapshot")
         changeWindow = true

@@ -17,6 +17,13 @@ extension Dictionary where Key == String, Value == Any {
     }
 }
 
+// Only locally encoded bytes can go directly between JSON string quotes.
+struct HelixSnapshotPayload {
+    let base64: Data
+
+    init(png: NSData) { base64 = png.base64EncodedData() }
+}
+
 enum HelixBrowserSafety {
     // The broker's 16 MiB JSON frame also carries the operation ID, tab and result metadata.
     static let payloadBytes = 16 * 1024 * 1024 - 4096
@@ -95,7 +102,7 @@ enum HelixBrowserSafety {
     }
 
     // Run ImageIO off the main actor while inheriting cancellation from the broker.
-    @concurrent private static func encode(_ original: CGImage) async throws -> (Int, Int, String) {
+    @concurrent private static func encode(_ original: CGImage) async throws -> (Int, Int, HelixSnapshotPayload) {
         // Transport sends base64 without escaping slashes.
         let available = payloadBytes / 4 * 3
         let failure = HelixBrowserError("The snapshot couldn’t be encoded. Try a smaller area.")
@@ -106,13 +113,13 @@ enum HelixBrowserSafety {
         while true {
             try Task.checkCancellation()
             // Release the writer and oversized PNG before allocating the resize buffer.
-            let (size, payload) = try autoreleasepool { () throws -> (Int, String?) in
+            let (size, payload) = try autoreleasepool { () throws -> (Int, HelixSnapshotPayload?) in
                 let data = NSMutableData()
                 guard let writer = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else { throw failure }
                 CGImageDestinationAddImage(writer, image, options)
                 guard CGImageDestinationFinalize(writer) else { throw failure }
                 try Task.checkCancellation()
-                return (data.length, data.length <= available ? data.base64EncodedString() : nil)
+                return (data.length, data.length <= available ? HelixSnapshotPayload(png: data) : nil)
             }
             if let payload { return (image.width, image.height, payload) }
             let scale = sqrt(Double(available) / Double(size)) * 0.95
