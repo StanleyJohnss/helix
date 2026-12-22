@@ -18,7 +18,15 @@ pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
               SELECT 1 FROM runs r WHERE r.thread=t.id
               AND (r.scheduled OR r.status IN ('ready','running','paused','waiting'))
           ),'false','true')),
-          'status',coalesce(last.status,'idle'),'last_run',last.id)
+          'status',coalesce(last.status,'idle'),'last_run',last.id,
+          'wake_at',iif(last.status='waiting',last.wake_at,NULL),
+          -- Start order picks an agent's color, so it must not depend on who has finished.
+          'agents',json(iif(last.status IN ('ready','running','paused','waiting'),(
+              SELECT json_group_array(place) FROM (
+                  SELECT r.status,row_number() OVER (ORDER BY r.rowid)-1 AS place
+                  FROM runs r WHERE r.thread=t.id AND r.parent IS NOT NULL
+              ) WHERE status='running'
+          ),'[]')))
          FROM threads t LEFT JOIN runs last ON last.rowid=(
              SELECT r.rowid FROM runs r WHERE r.thread=t.id AND r.parent IS NULL
              ORDER BY r.rowid DESC LIMIT 1
@@ -193,4 +201,44 @@ pub fn workspace(
         );
     }
     Ok(part)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_keeps_agent_start_positions_and_exposes_wake_only_while_waiting() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch(include_str!("migration_002.sql"))?;
+        db.execute_batch(include_str!("migration_003.sql"))?;
+        db.execute_batch(include_str!("migration_004.sql"))?;
+        db.execute_batch(
+            "INSERT INTO projects VALUES('p','Example','/test',0);
+             INSERT INTO threads(id,project,title,updated) VALUES('a','p','One',0),('b','p','Two',0);
+             INSERT INTO runs(id,thread,parent,root_run,cwd,account,mode,grants,status,wake_at,started,budget,instructions)
+             VALUES ('lead','a',NULL,'lead','/test','test','local','[]','running',42,0,1,''),
+                    ('other','b',NULL,'other','/test','test','local','[]','running',NULL,0,1,''),
+                    ('elsewhere','b','other','other','/test','test','local','[]','running',NULL,0,1,''),
+                    ('first','a','lead','lead','/test','test','local','[]','completed',NULL,0,1,''),
+                    ('second','a','lead','lead','/test','test','local','[]','running',NULL,0,1,''),
+                    ('third','a','lead','lead','/test','test','local','[]','waiting',NULL,0,1,''),
+                    ('fourth','a','lead','lead','/test','test','local','[]','running',NULL,0,1,'');",
+        )?;
+        let running = get(&db, "a")?;
+        assert_eq!(running["agents"], json!([1, 3]));
+        assert_eq!(running["wake_at"], Value::Null);
+
+        db.execute("UPDATE runs SET status='waiting' WHERE id='lead'", [])?;
+        let waiting = get(&db, "a")?;
+        assert_eq!(waiting["agents"], json!([1, 3]));
+        assert_eq!(waiting["wake_at"], 42);
+
+        db.execute("UPDATE runs SET status='completed' WHERE id='lead'", [])?;
+        let completed = get(&db, "a")?;
+        assert_eq!(completed["agents"], json!([]));
+        assert_eq!(completed["wake_at"], Value::Null);
+        Ok(())
+    }
 }
