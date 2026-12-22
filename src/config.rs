@@ -122,6 +122,25 @@ async fn subagent_limit_counts_unfinished_work_before_reserving_budget() -> Resu
         children.push(s(&spawn().await?["child"]).to_owned());
     }
     assert!(spawn().await.unwrap_err().to_string().contains("limit 4"));
+    let refused = tools::execute(
+        &app,
+        &lead,
+        &uuid(),
+        "agent",
+        json!({"task":"Read.", "workspace":"fork"}),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(refused.unwrap_err().to_string().contains("limit 4"));
+    let allocated: usize = app.db.lock().query_row(
+        "SELECT count(*) FROM workspace_forks WHERE discarded IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        allocated, 0,
+        "A rejected delegation must not leave a workspace fork"
+    );
     assert_eq!(Run::get(&app.db.lock(), &lead.id)?.budget, lead.budget - 4);
 
     fs::write(app.root.join("config.json"), r#"{"max_subagents":2}"#)?;

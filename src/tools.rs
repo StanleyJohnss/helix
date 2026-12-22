@@ -503,23 +503,14 @@ async fn spawn_child(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let config = &args["workspace"];
-    let mut receipt = if config.is_null() || config == "shared" {
-        workspace::baseline(app, parent, cancel).await?;
-        json!({"workspace":"shared"})
-    } else if config == "fork" || config["mode"] == "fork" {
-        let mut fork = workspace::agent_fork(app, parent, id, config, cancel).await?;
-        fork["workspace"] = json!("fork");
-        fork
-    } else {
-        bail!("Use workspace shared, fork or {{mode:'fork',from?:id}}")
-    };
-    let selected = workspace::Selection::new(app, parent, &receipt)?;
-    let result = app.transaction(|db| {
-        ensure!(!cancel.is_cancelled(), "Cancelled");
-        parent.check(db)?;
-        // Count and reserve together, including calls from concurrent Code Mode jobs.
-        let limit = config::load(&app.root)?.max_subagents;
-        ensure!(limit > 0, "Subagents are disabled. Continue the task yourself.");
+    // Check before cloning, then check again in the transaction that
+    // reserves the budget. Concurrent Code Mode calls can fill the last slot.
+    fn available(db: &Connection, root: &Path, parent: &Run) -> Result<i64> {
+        let limit = config::load(root)?.max_subagents;
+        ensure!(
+            limit > 0,
+            "Subagents are disabled. Continue the task yourself."
+        );
         let active: usize = db.query_row(
             "SELECT count(*) FROM runs WHERE parent=? AND status IN ('ready','running','waiting','paused')",
             [&parent.id],
@@ -537,29 +528,62 @@ async fn spawn_child(
             remaining > 0,
             "No request budget left to share with an agent"
         );
-        let budget = requested.map_or((remaining / 2).max(1), |n| n.min(remaining));
-        // Reserve the child's share so the lead and all children together
-        // never exceed the lead's original budget.
-        let reserved = db.execute(
-            "UPDATE runs SET budget=budget-?1 WHERE id=?2 AND budget-turns-?1>=1",
-            params![budget, parent.id],
-        )?;
-        ensure!(
-            reserved == 1,
-            "Not enough request budget left to start an agent"
-        );
-        db.execute(
+        Ok(remaining)
+    }
+    available(&app.db.lock(), &app.root, parent)?;
+    let publish = {
+        let (app, parent, id, cancel) =
+            (app.clone(), parent.clone(), id.to_owned(), cancel.clone());
+        let (task, files) = (task.to_owned(), files.to_vec());
+        move |db: &Connection, mut receipt: Value| {
+            ensure!(!cancel.is_cancelled(), "Cancelled");
+            parent.check(db)?;
+            let remaining = available(db, &app.root, &parent)?;
+            let id = id.as_str();
+            let cwd = receipt["path"].as_str().or_else(|| parent.cwd.to_str());
+            let fork = receipt["fork"].as_str().or(parent.fork.as_deref());
+            let budget = requested.map_or((remaining / 2).max(1), |n| n.min(remaining));
+            // Reserve the child's share so the lead and all children together
+            // never exceed the lead's original budget.
+            let reserved = db.execute(
+                "UPDATE runs SET budget=budget-?1 WHERE id=?2 AND budget-turns-?1>=1",
+                params![budget, parent.id],
+            )?;
+            ensure!(
+                reserved == 1,
+                "Not enough request budget left to start an agent"
+            );
+            db.execute(
             "INSERT INTO runs(id,thread,parent,root_run,cwd,account,gmail,mode,effort,model,context_window,grants,status,started,budget,instructions,scheduled,fork)
              SELECT ?1,thread,id,root_run,?5,account,gmail,mode,effort,model,context_window,'[]','ready',?2,?3,instructions,scheduled,?6 FROM runs WHERE id=?4",
-            params![id, now(), budget, parent.id, selected.run.cwd.to_str(), selected.run.fork],
+            params![id, now(), budget, parent.id, cwd, fork],
         )?;
-        let child = Run::get(db, id)?;
-        child.history(db, &app.root).assignment(&parent.id, task, files)?;
-        event(db, id, "activity", task, json!({"tool":"agent","parent":parent.id,"title":progress,"fork":child.fork}))?;
-        receipt["child"] = json!(id);
-        receipt["budget"] = json!(budget);
-        Ok(receipt)
-    })?;
+            let child = Run::get(db, id)?;
+            child
+                .history(db, &app.root)
+                .assignment(&parent.id, &task, &files)?;
+            event(
+                db,
+                id,
+                "activity",
+                &task,
+                json!({"tool":"agent","parent":parent.id,"title":progress,"fork":child.fork}),
+            )?;
+            receipt["child"] = json!(id);
+            receipt["budget"] = json!(budget);
+            Ok(receipt)
+        }
+    };
+    let result = if config.is_null() || config == "shared" {
+        workspace::baseline(app, parent, cancel).await?;
+        app.transaction(|db| publish(db, json!({"workspace":"shared"})))?
+    } else if config == "fork" || config["mode"] == "fork" {
+        let mut fork = workspace::agent_fork(app, parent, id, config, cancel, publish).await?;
+        fork["workspace"] = json!("fork");
+        fork
+    } else {
+        bail!("Use workspace shared, fork or {{mode:'fork',from?:id}}")
+    };
     app.dispatch.notify_one();
     Ok(result)
 }

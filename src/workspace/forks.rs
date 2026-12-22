@@ -65,6 +65,7 @@ impl Workspace<'_> {
         from: Option<&str>,
         agent: Option<&str>,
         snapshot_only: bool,
+        publish: impl FnOnce(&Connection, Value) -> Result<Value>,
     ) -> Result<Value> {
         let (source, target) = match from {
             Some(id)
@@ -125,7 +126,9 @@ impl Workspace<'_> {
                     )? == 1,
                     "Fork allocation changed"
                 );
-                Ok(json!({"fork":id,"path":path,"base_snapshot":base}))
+                // Publishing an agent and its fork is one transaction. A late
+                // admission failure leaves a pending clone for the cleanup below.
+                publish(db, json!({"fork":id,"path":path,"base_snapshot":base}))
             })
         })();
         if result.is_err() {
