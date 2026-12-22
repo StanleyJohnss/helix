@@ -1,0 +1,228 @@
+use super::*;
+use std::{
+    os::unix::fs::{PermissionsExt, symlink},
+    time::SystemTime,
+};
+
+#[test]
+fn raw_dirty_files_and_split_index_are_preserved() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let project = root.join("project");
+    fs::create_dir(&project)?;
+    run(git(&project).args(["init", "--template=", "-q"]))?;
+    fs::create_dir(project.join("src"))?;
+    let source = project.join("src/test.txt");
+    fs::write(&source, b"original\n")?;
+    run(git(&project).args(["add", "src/test.txt"]))?;
+    run(git(&project).args([
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "-qm",
+        "Initial",
+    ]))?;
+    let head = line(git(&project).args(["rev-parse", "HEAD"]))?;
+    for name in ["staged.bin", "unstaged.bin"] {
+        fs::File::create(project.join(name))?.set_len(5 * 1024 * 1024 + 1)?;
+    }
+    run(git(&project).args(["add", "staged.bin"]))?;
+    run(git(&project).args(["update-index", "--split-index"]))?;
+    fs::write(&source, b"dirty\r\n$Id: no substitution$\r\n")?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o755))?;
+    fs::write(
+        project.join("src/.gitattributes"),
+        b"*.txt text eol=lf ident working-tree-encoding=UTF-16 filter=test\n",
+    )?;
+    run(git(&project).args(["config", "filter.test.clean", "touch filter-ran"]))?;
+    symlink("missing", project.join("link"))?;
+
+    let admin = project.join(".git");
+    let metadata = || -> Result<BTreeMap<PathBuf, (SystemTime, Vec<u8>)>> {
+        let mut state = BTreeMap::new();
+        let mut dirs = vec![admin.clone()];
+        while let Some(dir) = dirs.pop() {
+            for item in fs::read_dir(dir)? {
+                let path = item?.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    state.insert(
+                        path.clone(),
+                        (path.metadata()?.modified()?, fs::read(path)?),
+                    );
+                }
+            }
+        }
+        Ok(state)
+    };
+    let before = metadata()?;
+    assert!(before.keys().any(|p| {
+        p.file_name()
+            .unwrap()
+            .as_bytes()
+            .starts_with(b"sharedindex.")
+    }));
+    let shadow = Shadow::open(&root.join("shadow.git"))?;
+    let capture = shadow.capture(&project)?;
+    assert_eq!(capture.head.as_ref(), Some(&head));
+    assert_eq!(capture.skipped_large_files, ["unstaged.bin"]);
+    let entries = shadow.entries(&capture.tree)?;
+    assert!(entries.contains_key(Path::new("staged.bin")));
+    assert!(!entries.contains_key(Path::new("unstaged.bin")));
+    assert!(!project.join("filter-ran").exists());
+    assert_eq!(metadata()?, before);
+
+    let mut reader = shadow.reader()?;
+    let text = &entries[Path::new("src/test.txt")];
+    assert_eq!(text.mode, 0o100755);
+    assert_eq!(reader.blob(&text.oid)?, fs::read(&source)?);
+    let link = &entries[Path::new("link")];
+    assert_eq!(link.mode, 0o120000);
+    assert_eq!(reader.blob(&link.oid)?, b"missing");
+    Ok(())
+}
+
+#[test]
+fn nested_ignores_literal_paths_and_retained_trees_survive_gc() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let project = root.join("plain");
+    let nested = project.join("nested");
+    fs::create_dir_all(&nested)?;
+    run(git(&nested).args(["init", "--template=", "-q"]))?;
+    fs::write(project.join(".gitignore"), "*.log\n!keep.log\n!target/\n")?;
+    fs::write(nested.join(".gitignore"), "secret\n")?;
+    for name in [
+        "nested/rebuild.log",
+        "nested/secret",
+        "nested/keep.log",
+        "nested/target/cache",
+        "node_modules/cache",
+    ] {
+        let file = project.join(name);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, "initial\n")?;
+    }
+    let literal = ":file[1]\t\n";
+    fs::write(project.join(literal), "start\n")?;
+    let shadow = Shadow::open(&root.join("shadow.git"))?;
+    let base = shadow.capture(&project)?;
+    let files = shadow.entries(&base.tree)?;
+    assert_eq!(files.len(), 4, "{files:?}");
+    assert!(files.contains_key(Path::new("nested/keep.log")));
+    assert!(files.contains_key(Path::new(literal)));
+    assert_eq!(
+        shadow.diff(None, &base.tree, &[], false)?["changed_files"],
+        4
+    );
+    shadow.keep("base", &base.tree)?;
+
+    fs::write(project.join(literal), "end\nnew\n")?;
+    fs::remove_file(nested.join("keep.log"))?;
+    let recorded = shadow.record(&project, &[literal.into()])?;
+    let next = shadow.capture(&project)?;
+    assert_eq!(
+        recorded[Path::new(literal)],
+        shadow.entries(&next.tree)?[Path::new(literal)]
+    );
+    let diff = shadow.diff(Some(&base.tree), &next.tree, &[literal.into()], true)?;
+    assert_eq!(diff["files"], json!([literal]));
+    assert_eq!(diff["insertions"], 2);
+    assert_eq!(diff["deletions"], 1);
+    assert!(
+        diff["patch"]
+            .as_str()
+            .unwrap()
+            .contains("-start\n+end\n+new")
+    );
+    shadow.keep("next", &next.tree)?;
+    shadow.forget("next")?;
+    shadow.keep("orphan", &next.tree)?;
+    shadow.reconcile(&BTreeSet::from(["base".into()]))?;
+    assert_eq!(
+        line(shadow.git().args(["for-each-ref", "--format=%(refname)"]))?,
+        "refs/helix/base"
+    );
+    shadow.gc()?;
+    assert_eq!(shadow.entries(&base.tree)?, files);
+    Ok(())
+}
+
+#[test]
+fn self_ignoring_rules_retain_only_omitted_names_and_pruned_prefixes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let project = root.join("plain");
+    for name in [
+        "target/data",
+        "node_modules/private",
+        "private/nested/secret",
+        "keep.rs",
+        "source/hidden.log",
+        "source/build/target/cache",
+        "source/public.rs",
+    ] {
+        let file = project.join(name);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, name)?;
+    }
+    fs::write(
+        project.join(".gitignore"),
+        "*\n!keep.rs\n!source/\n!source/build/\n!source/public.rs\n",
+    )?;
+    let shadow = Shadow::open(&root.join("shadow.git"))?;
+    let capture = shadow.capture(&project)?;
+    assert_eq!(
+        capture.ignored,
+        [".gitignore", "private/", "source/hidden.log"]
+    );
+    let files = shadow.entries(&capture.tree)?;
+    assert_eq!(files.len(), 2);
+    assert!(files.contains_key(Path::new("keep.rs")));
+    assert!(files.contains_key(Path::new("source/public.rs")));
+
+    // An unignored directory containing only ignored files is not a rule:
+    // a future restore must still be able to delete a different file in it.
+    fs::create_dir(project.join("assets"))?;
+    fs::write(project.join("assets/test.png"), "hidden")?;
+    fs::write(project.join(".gitignore"), "*.png\n")?;
+    assert_eq!(shadow.capture(&project)?.ignored, ["assets/test.png"]);
+    fs::write(project.join(".gitignore"), "assets/\n")?;
+    assert_eq!(shadow.capture(&project)?.ignored, ["assets/"]);
+    Ok(())
+}
+
+#[test]
+fn unreadable_directories_never_look_like_deletions() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let project = root.join("plain");
+    let src = project.join("src");
+    fs::create_dir_all(&src)?;
+    fs::write(src.join("original.rs"), "keep")?;
+    let shadow = Shadow::open(&root.join("shadow.git"))?;
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o000))?;
+    let result = shadow.capture(&project);
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o700))?;
+    assert!(result.is_err_and(|err| err.to_string().contains("src")));
+
+    let rule = project.join(".gitignore");
+    fs::write(&rule, "*.rs")?;
+    fs::set_permissions(&rule, fs::Permissions::from_mode(0o000))?;
+    let ignored = shadow.ignored(&project, &["src/original.rs".into()]);
+    fs::set_permissions(&rule, fs::Permissions::from_mode(0o600))?;
+    assert!(ignored.is_err_and(|err| err.to_string().contains(".gitignore")));
+
+    // Git deliberately skips a symlinked ignore file when walking. The
+    // link and ordinary files in the working tree are still valid sources.
+    fs::rename(&rule, project.join("rules"))?;
+    symlink("rules", &rule)?;
+    let capture = shadow.capture(&project)?;
+    let entries = shadow.entries(&capture.tree)?;
+    assert_eq!(entries[Path::new(".gitignore")].mode, 0o120000);
+    assert!(entries.contains_key(Path::new("src/original.rs")));
+    Ok(())
+}

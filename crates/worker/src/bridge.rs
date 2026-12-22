@@ -20,6 +20,15 @@ pub struct ToolReply {
 
 /// The service supplies the owner, revision, operation IDs and account bindings.
 pub trait CodeTools: Send {
+    /// A local bash() or patch() is about to run in this worker. Pure JS
+    /// and tool() callbacks never need a preimage of the caller's directory.
+    fn before_local<'a>(
+        &'a mut self,
+        _cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn call<'a>(
         &'a mut self,
         name: String,
@@ -64,17 +73,24 @@ impl<'a> Bridge<'a> {
                     None => break,
                 }
             };
-            let mut response = match serde_json::from_str::<(String, Value)>(&line) {
-                Ok((name, args)) => {
-                    let reply = self.tools.call(name, args, &cancel).await;
-                    match reply.result {
-                        Ok(value) => serde_json::to_vec(&(true, value))?,
-                        Err(error) => {
-                            serde_json::to_vec(&(false, error.to_string(), reply.operation_id))?
+            let mut response = if line == r#"{"local":true}"# {
+                match self.tools.before_local(&cancel).await {
+                    Ok(()) => serde_json::to_vec(&(true, ""))?,
+                    Err(error) => serde_json::to_vec(&(false, error.to_string()))?,
+                }
+            } else {
+                match serde_json::from_str::<(String, Value)>(&line) {
+                    Ok((name, args)) => {
+                        let reply = self.tools.call(name, args, &cancel).await;
+                        match reply.result {
+                            Ok(value) => serde_json::to_vec(&(true, value))?,
+                            Err(error) => {
+                                serde_json::to_vec(&(false, error.to_string(), reply.operation_id))?
+                            }
                         }
                     }
+                    Err(error) => serde_json::to_vec(&(false, error.to_string()))?,
                 }
-                Err(error) => serde_json::to_vec(&(false, error.to_string()))?,
             };
             response.push(b'\n');
             tokio::select! {

@@ -45,30 +45,51 @@ fn claim(app: &App) -> Result<()> {
             // every active run without materializing the entire ready backlog.
             let active = app.active.lock();
             let mut query = db.prepare_cached(
-                "SELECT id FROM runs WHERE status='ready' ORDER BY started,rowid LIMIT ?",
+                "SELECT id,fork_pending FROM (
+                    SELECT id,0 AS fork_pending,started,rowid AS seq FROM runs WHERE status='ready'
+                    UNION ALL
+                    SELECT id,1,started,rowid FROM runs WHERE fork_pending
+                ) ORDER BY started,seq LIMIT ?",
             )?;
-            let mut ready = query.query([available + active.len()])?;
+            let jobs = app.jobs.lock();
+            let mut ready = query.query([available + active.len() + jobs.len()])?;
             while let Some(row) = ready.next()? {
                 let id = row.get_ref(0)?.as_str()?;
-                if !active.contains_key(id) {
-                    selected.push(id.to_owned());
-                    if selected.len() == available {
-                        break;
+                let publishing: bool = row.get(1)?;
+                if active.contains_key(id) {
+                    continue;
+                }
+                // A terminal agent can still be reaping its last process.
+                if publishing {
+                    let prefix = format!("{id}:");
+                    if jobs.keys().any(|key| key.starts_with(&prefix)) {
+                        continue;
                     }
+                }
+                selected.push((id.to_owned(), publishing));
+                if selected.len() == available {
+                    break;
                 }
             }
         }
-        for id in &selected {
+        for (id, publishing) in &selected {
+            if *publishing {
+                continue;
+            }
             db.execute("UPDATE runs SET status='running' WHERE id=?", [id])?;
         }
         Ok(selected)
     })?;
-    for id in ready {
+    for (id, publishing) in ready {
         let token = app.shutdown.child_token();
         app.active.lock().insert(id.clone(), token.clone());
         let app = app.clone();
         tokio::spawn(async move {
-            let result = drive(&app, &id, &token).await;
+            let result = if publishing {
+                workspace::publish(&app, &id).await
+            } else {
+                drive(&app, &id, &token).await
+            };
             if let Err(error) = result
                 && !token.is_cancelled()
             {

@@ -558,6 +558,8 @@ fn refused(world: &World, foreign_source: &str) -> Vec<Value> {
         patch("linked.txt"),
         json!({"name":"workspace","args":{"op":"image","path":world.vault.join("secret.png")}}),
         json!({"name":"workspace","args":{"op":"image","path":"picture.png"}}),
+        json!({"name":"workspace","args":{"op":"snapshot","action":"restore","id":foreign_source}}),
+        json!({"name":"workspace","args":{"op":"fork","action":"apply","fork":foreign_source}}),
         json!({"name":"workspace","args":{"op":"fetch","tool":"npm"}}),
         json!({"name":"workspace","args":{"op":"fetch","tool":"cargo; true"}}),
         json!({"name":"memory","args":{"op":"read","id":foreign_source}}),

@@ -1,0 +1,759 @@
+use super::*;
+use crate::tests::setup;
+use std::os::unix::fs::symlink;
+
+async fn call(app: &App, r: &Run, a: Value) -> Result<Value> {
+    tools::execute(app, r, &uuid(), "workspace", a, &app.shutdown).await
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<()> {
+    let status = shadow::git(dir)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .status()?;
+    ensure!(status.success(), "Git setup failed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn baseline_recovers_dirty_and_untracked_sources_without_touching_the_project_index()
+-> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = &r.cwd;
+    git(root, &["init", "--quiet", "--template="])?;
+    let source = root.join("source");
+    fs::write(&source, "committed\n")?;
+    git(root, &["add", "source"])?;
+    git(root, &["commit", "-qm", "Original"])?;
+    fs::write(&source, "staged\n")?;
+    git(root, &["add", "source"])?;
+    fs::write(&source, "owner dirty\ncontext\nother\n")?;
+    fs::write(root.join("untracked"), "owner\n")?;
+    fs::write(root.join(".gitignore"), ".env\n")?;
+    for name in ["target", "node_modules"] {
+        fs::create_dir(root.join(name))?;
+        fs::write(root.join(name).join("cached"), "keep")?;
+    }
+    fs::write(root.join(".env"), "local")?;
+    File::create(root.join("large.bin"))?.set_len(5 * 1024 * 1024 + 1)?;
+    let index = fs::read(root.join(".git/index"))?;
+    let head = fs::read(root.join(".git/HEAD"))?;
+    assert!(baseline_id(&app.db.lock(), &r.id)?.is_none());
+    // Concurrent first actions share a single checkpoint.
+    tokio::try_join!(
+        baseline(&app, &r, &app.shutdown),
+        baseline(&app, &r, &app.shutdown)
+    )?;
+    let start = call(&app, &r, json!({"op":"snapshot","action":"list"})).await?;
+    let baseline = &start["baseline"];
+    assert!(baseline.is_string());
+    let list = start["snapshots"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["kind"], "baseline");
+    assert_eq!(list[0]["changed_files"], 3);
+    assert_eq!(list[0]["skipped_large_files"], json!(["large.bin"]));
+    let before = Observation::start(&app, &r, &app.shutdown).await?.unwrap();
+    fs::write(&source, "command\ncontext\nother\n")?;
+    fs::remove_file(root.join("untracked"))?;
+    fs::write(root.join("added"), "agent")?;
+    before.finish(&app, &r).await?;
+    fs::write(&source, "command\ncontext\nowner later\n")?;
+    fs::write(root.join(".env"), "local later")?;
+    let result = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"restore","id":baseline}),
+    )
+    .await?;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["head_changed"], false);
+    assert_eq!(
+        fs::read_to_string(&source)?,
+        "owner dirty\ncontext\nowner later\n"
+    );
+    assert_eq!(fs::read_to_string(root.join("untracked"))?, "owner\n");
+    assert!(!root.join("added").exists());
+    assert_eq!(fs::read_to_string(root.join(".env"))?, "local later");
+    assert_eq!(fs::read(root.join(".git/index"))?, index);
+    assert_eq!(fs::read(root.join(".git/HEAD"))?, head);
+    let undo = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"restore","id":result["safety_snapshot"]}),
+    )
+    .await?;
+    assert_eq!(undo["ok"], true, "{undo}");
+    assert_eq!(
+        fs::read_to_string(&source)?,
+        "command\ncontext\nowner later\n"
+    );
+    assert!(root.join("added").exists() && !root.join("untracked").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_history_branches_keeps_json_and_reports_restore_conflicts_and_head_changes()
+-> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let path = r.cwd.join("trial");
+    git(&r.cwd, &["init", "--quiet", "--template="])?;
+    fs::write(&path, "first\n")?;
+    let first = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"create","label":"first",
+        "metadata":{"score":3,"params":[true,"a"]}}),
+    )
+    .await?;
+    let id = &first["id"];
+    let edit = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"metadata","id":id,"metadata":{"score":4}}),
+    )
+    .await?;
+    assert_eq!(edit["metadata"], json!({"score":4,"params":[true,"a"]}));
+    call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"pin","id":id,"pinned":true}),
+    )
+    .await?;
+    fs::write(&path, "second\n")?;
+    let next = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+    assert_eq!(next["parent"], *id);
+    assert_eq!(next["insertions"], 1);
+    assert_eq!(next["deletions"], 1);
+    let branch = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"create","parent":id}),
+    )
+    .await?;
+    assert_eq!(branch["parent"], *id);
+    let tree = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"list","format":"tree","metadata":true}),
+    )
+    .await?;
+    let parent = &tree["tree"][1];
+    assert_eq!(parent["depth"], 1);
+    assert_eq!(parent["children"], json!([next["id"], branch["id"]]));
+    assert_eq!(parent["children"].as_array().unwrap().len(), 2);
+    assert_eq!(parent["metadata"], edit["metadata"]);
+    assert_eq!(parent["pinned"], true);
+    let diff = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"diff","from":id,"to":next["id"],"format":"patch"}),
+    )
+    .await?;
+    assert!(s(&diff["patch"]).contains("+second"));
+    fs::write(&path, "owner\n")?;
+    git(&r.cwd, &["add", "trial"])?;
+    git(&r.cwd, &["commit", "-qm", "Owner"])?;
+    let undo = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"restore","id":id}),
+    )
+    .await?;
+    assert_eq!(undo["conflicts"], json!(["trial"]));
+    assert_eq!(undo["head_changed"], true);
+    assert_eq!(fs::read_to_string(&path)?, "owner\n");
+    assert!(undo["safety_snapshot"].is_string());
+    Ok(())
+}
+
+#[test]
+fn refuse_home_and_volume_root_before_enumerating_files() -> Result<()> {
+    for root in [
+        PathBuf::from("/"),
+        std::env::home_dir().unwrap().canonicalize()?,
+    ] {
+        assert!(check_root(&root).unwrap_err().to_string().contains("$HOME"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn independent_forks_transfer_only_selected_sources_and_preserve_owner_edits() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let project = &r.cwd;
+    fs::create_dir(project.join("node_modules"))?;
+    fs::write(project.join("node_modules/a"), "dependency")?;
+    fs::write(project.join(".gitignore"), ".env\n")?;
+    fs::write(project.join(".env"), "local")?;
+    fs::write(project.join("one"), "old\nb\nc\n")?;
+    fs::write(project.join("two"), "old\n")?;
+    let old = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+    fs::write(project.join("one"), "a\nb\nc\n")?;
+    fs::write(project.join("newer"), "new")?;
+    let from = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"restore","id":old["id"],"mode":"fork"}),
+    )
+    .await?;
+    let old_copy = Path::new(required(&from, "path")?);
+    assert_eq!(fs::read_to_string(old_copy.join("one"))?, "old\nb\nc\n");
+    assert!(!old_copy.join("newer").exists());
+    assert_eq!(
+        fs::read_to_string(old_copy.join("node_modules/a"))?,
+        "dependency"
+    );
+    assert_eq!(fs::read_to_string(old_copy.join(".env"))?, "local");
+    let copy = call(&app, &r, json!({"op":"fork","action":"create"})).await?;
+    let fork = &copy["fork"];
+    let path = Path::new(required(&copy, "path")?);
+    fs::write(path.join("one"), "A\nb\nc\n")?;
+    fs::write(path.join("two"), "fork\n")?;
+    fs::write(path.join("node_modules/a"), "never copy")?;
+    fs::write(path.join(".env"), "fork config")?;
+    fs::write(path.join("added"), "from fork\n")?;
+    let nested = call(&app, &r, json!({"op":"fork","action":"create","from":fork})).await?;
+    assert_eq!(
+        fs::read_to_string(Path::new(required(&nested, "path")?).join("two"))?,
+        "fork\n"
+    );
+    let summary = call(&app, &r, json!({"op":"fork","action":"diff","fork":fork})).await?;
+    assert_eq!(summary["files"], json!(["added", "one", "two"]));
+    let patch=call(&app,&r,json!({"op":"fork","action":"diff","from":from["fork"],"to":fork,"format":"patch","files":["one"]})).await?;
+    assert_eq!(patch["changed_files"], 1);
+    assert!(s(&patch["patch"]).contains("-old"));
+    fs::write(project.join("one"), "a\nB\nc\n")?;
+    fs::write(project.join("unrelated"), "unrelated")?;
+    let first = call(
+        &app,
+        &r,
+        json!({"op":"fork","action":"apply","fork":fork,"files":["one"]}),
+    )
+    .await?;
+    assert_eq!(first["files"], json!(["one"]), "{first}");
+    assert_eq!(fs::read_to_string(project.join("one"))?, "A\nB\nc\n");
+    assert_eq!(fs::read_to_string(project.join("two"))?, "old\n");
+    assert!(!project.join("added").exists());
+    let full = call(&app, &r, json!({"op":"fork","action":"apply","fork":fork})).await?;
+    assert_eq!(full["ok"], true, "{full}");
+    assert_eq!(fs::read_to_string(project.join("two"))?, "fork\n");
+    assert_eq!(fs::read_to_string(project.join("added"))?, "from fork\n");
+    assert_eq!(fs::read_to_string(project.join(".env"))?, "local");
+    assert_eq!(
+        fs::read_to_string(project.join("node_modules/a"))?,
+        "dependency"
+    );
+    let undo = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"restore","id":first["safety_snapshot"]}),
+    )
+    .await?;
+    assert_eq!(undo["ok"], true, "{undo}");
+    assert_eq!(fs::read_to_string(project.join("one"))?, "a\nB\nc\n");
+    assert_eq!(fs::read_to_string(project.join("unrelated"))?, "unrelated");
+    assert!(!project.join("added").exists());
+    fs::write(project.join("one"), "owner\nb\nc\n")?;
+    let conflict = call(&app, &r, json!({"op":"fork","action":"apply","fork":fork})).await?;
+    assert_eq!(conflict["conflicts"], json!(["one"]));
+    assert_eq!(fs::read_to_string(project.join("one"))?, "owner\nb\nc\n");
+    let list = call(&app, &r, json!({"op":"fork","action":"list"})).await?;
+    assert_eq!(list["forks"].as_array().unwrap().len(), 3);
+    assert!(list["forks"][0]["size_bytes"].is_number());
+    Ok(())
+}
+
+#[tokio::test]
+async fn filtering_is_not_a_deletion_and_a_replaced_parent_cannot_redirect_an_apply() -> Result<()>
+{
+    let (_tmp, app, r) = setup().await?;
+    let outside = app.root.join("untouched");
+    fs::create_dir(&outside)?;
+    fs::write(outside.join("file"), "owner")?;
+    fs::write(r.cwd.join("hidden"), "keep")?;
+    fs::write(r.cwd.join("binary"), "keep")?;
+    fs::write(r.cwd.join("pipe"), "keep")?;
+    fs::create_dir(r.cwd.join("dir"))?;
+    fs::write(r.cwd.join("dir/file"), "source")?;
+    let fork = call(&app, &r, json!({"op":"fork","action":"create"})).await?;
+    let path = Path::new(required(&fork, "path")?);
+    fs::write(path.join(".gitignore"), ".gitignore\nhidden\n")?;
+    File::create(path.join("binary"))?.set_len(6 * 1024 * 1024)?;
+    fs::write(path.join("dir/file"), "new")?;
+    fs::remove_file(path.join("pipe"))?;
+    assert!(
+        std::process::Command::new("/usr/bin/mkfifo")
+            .arg(path.join("pipe"))
+            .status()?
+            .success()
+    );
+    fs::rename(r.cwd.join("dir"), r.cwd.join("old"))?;
+    symlink(&outside, r.cwd.join("dir"))?;
+    let result = call(
+        &app,
+        &r,
+        json!({"op":"fork","action":"apply","fork":fork["fork"]}),
+    )
+    .await?;
+    assert_eq!(result["conflicts"], json!(["dir/file"]), "{result}");
+    assert_eq!(result["excluded"], json!(["binary", "hidden", "pipe"]));
+    assert_eq!(fs::read_to_string(r.cwd.join("pipe"))?, "keep");
+    assert_eq!(fs::read_to_string(r.cwd.join("hidden"))?, "keep");
+    assert_eq!(fs::read_to_string(r.cwd.join("binary"))?, "keep");
+    assert_eq!(fs::read_to_string(outside.join("file"))?, "owner");
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_keeps_a_waiting_fork_and_publishes_its_result_once_before_discard() -> Result<()> {
+    let (tmp, app, r) = setup().await?;
+    fs::write(r.cwd.join("one"), "old\n")?;
+    let child = uuid();
+    let receipt = tools::execute(
+        &app,
+        &r,
+        &child,
+        "agent",
+        json!({"task":"Edit","workspace":"fork"}),
+        &app.shutdown,
+    )
+    .await?;
+    let fork = &receipt["fork"];
+    let path = PathBuf::from(required(&receipt, "path")?);
+    let discard = json!({"op":"fork","action":"discard","fork":fork});
+    let before = app.transaction(|db| {
+        db.execute(
+            "UPDATE runs SET status='waiting',wait_for='answer' WHERE id=?",
+            [&child],
+        )?;
+        db.execute(
+            "UPDATE runs SET status='waiting',wait_for='child' WHERE id=?",
+            [&r.id],
+        )?;
+        baseline_id(db, &r.id)
+    })?;
+    drop(app);
+    let home = tmp.path().canonicalize()?;
+    let app = Service::open(home.clone(), true).await?;
+    let parent = app.transaction(|db| {
+        let run = Run::get(db, &child)?;
+        assert_eq!(run.fork.as_deref(), fork.as_str());
+        assert_eq!(run.cwd, path);
+        assert_eq!(run.status, "waiting");
+        assert_eq!(baseline_id(db, &r.id)?, before);
+        db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
+        Run::get(db, &r.id)
+    })?;
+    assert!(
+        call(&app, &parent, discard.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("active agent")
+    );
+    fs::write(path.join("one"), "new\n")?;
+    app.transaction(|db| {
+        db.execute(
+            "UPDATE runs SET status='waiting',wait_for='child' WHERE id=?",
+            [&r.id],
+        )?;
+        finish(db, &child, "completed", None)?;
+        assert!(waits::outstanding(db, &r, "child")?);
+        assert_eq!(Run::get(db, &r.id)?.status, "waiting");
+        Ok(())
+    })?;
+    // Lose the parent receipt after the result snapshot has committed.
+    app.db.lock().execute_batch(
+        "CREATE TEMP TRIGGER lose_child_event BEFORE INSERT ON inbox
+        WHEN NEW.kind='child' BEGIN SELECT raise(abort,'lost receipt'); END;",
+    )?;
+    assert!(publish(&app, &child).await.is_err());
+    let saved = find(
+        &app.db.lock(),
+        "SELECT id FROM workspace_snapshots WHERE run=? AND kind='result'",
+        [&child],
+    )?
+    .unwrap();
+    drop(app);
+    fs::write(path.join("late"), "new data")?;
+    let app = Service::open(home, true).await?;
+    publish(&app, &child).await?;
+    let job = uuid();
+    let parent = app.transaction(|db| {
+        assert_eq!(Run::get(db,&r.id)?.status, "ready");
+        let messages = rows(db,"SELECT payload FROM inbox WHERE run=? AND kind='child'",[&r.id])?;
+        assert_eq!(messages.len(),1);
+        let message = &messages[0];
+        assert_eq!(message["fork"], *fork);
+        assert_eq!(message["base_snapshot"],receipt["base_snapshot"]);
+        assert_eq!(message["result_snapshot"],saved);
+        assert_eq!(message["files"],json!(["one"]));
+        assert_eq!(message["insertions"],1);
+        assert_eq!(message["deletions"],1);
+        db.execute("UPDATE runs SET status='running' WHERE id=?",[&r.id])?;
+        db.execute(
+            "INSERT INTO jobs(id,run,revision,args,status,started,fork) VALUES(?,?,1,'{}','queued',?,?)",
+            params![job,r.id,now(),fork.as_str()])?;
+        Run::get(db,&r.id)
+    })?;
+    let jobs = tools::execute(&app, &parent, &uuid(), "jobs", json!({}), &app.shutdown).await?;
+    assert_eq!(jobs["jobs"][0]["fork"], *fork);
+    assert_eq!(jobs["agents"][0]["fork"], *fork);
+    assert!(
+        call(&app, &parent, discard.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("job")
+    );
+    app.db
+        .lock()
+        .execute("UPDATE jobs SET status='completed' WHERE id=?", [job])?;
+    let lease = Selection::new(&app, &parent, &discard)?;
+    assert!(call(&app, &parent, discard.clone()).await.is_err());
+    drop(lease);
+    assert_eq!(call(&app, &parent, discard).await?["discarded"], true);
+    assert!(!path.exists());
+    assert_eq!(fs::read_to_string(r.cwd.join("one"))?, "old\n");
+    assert!(Selection::new(&app, &parent, &receipt).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn collection_respects_live_work_pins_and_referenced_bases() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let create = json!({"op":"fork","action":"create"});
+    let first = call(&app, &r, create.clone()).await?;
+    let second = call(&app, &r, create).await?;
+    let version = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"create","fork":first["fork"]}),
+    )
+    .await?;
+    call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"pin","id":version["id"],"pinned":true}),
+    )
+    .await?;
+    let a = Path::new(required(&first, "path")?);
+    let b = Path::new(required(&second, "path")?);
+    let at = now() + 32 * 86_400;
+    let cleanup = |time| {
+        let service = app.clone();
+        tokio::task::spawn_blocking(move || collect(&service, time))
+    };
+    app.db
+        .lock()
+        .execute("UPDATE runs SET status='paused' WHERE id=?", [&r.id])?;
+    cleanup(at).await??;
+    assert!(a.is_dir() && b.is_dir());
+    app.transaction(|db| finish(db, &r.id, "completed", None))?;
+    cleanup(at + 86_400).await??;
+    assert!(a.is_dir() && !b.exists());
+    let project = project(&app.db.lock(), &r)?;
+    {
+        let db = app.db.lock();
+        let retained: usize =
+            db.query_row("SELECT count(*) FROM workspace_snapshots", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(retained, 2);
+        assert_eq!(
+            find(
+                &db,
+                "SELECT base_snapshot FROM workspace_forks WHERE id=?",
+                [first["fork"].as_str()]
+            )?
+            .as_deref(),
+            first["base_snapshot"].as_str()
+        );
+        assert!(
+            rows(
+                &db,
+                "SELECT json_array(\"table\",rowid) FROM pragma_foreign_key_check",
+                []
+            )?
+            .is_empty()
+        );
+        db.execute("UPDATE workspace_snapshots SET pinned=0", [])?;
+    }
+
+    // A failed prune must be retried even after all history has expired.
+    let repo = repository(&app, &project);
+    let saved = repo.with_extension("unavailable");
+    fs::rename(&repo, &saved)?;
+    fs::write(&repo, "unavailable")?;
+    cleanup(at + 2 * 86_400).await??;
+    assert!(!a.exists());
+    let pending = || find(&app.db.lock(), "SELECT project FROM workspace_prune", []);
+    assert_eq!(pending()?.as_ref(), Some(&project));
+    assert!(find(&app.db.lock(), "SELECT id FROM workspace_snapshots", [])?.is_none());
+    fs::remove_file(&repo)?;
+    fs::rename(&saved, &repo)?;
+    cleanup(at + 3 * 86_400).await??;
+    assert!(pending()?.is_none());
+    let refs = shadow::git(&repo).arg("for-each-ref").output()?;
+    assert!(refs.status.success() && refs.stdout.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_conflicts_keep_the_original_file_and_unrelated_metadata() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    fs::create_dir(r.cwd.join("docs"))?;
+    fs::write(r.cwd.join("docs/intro"), "important")?;
+    fs::write(r.cwd.join("title"), "original")?;
+    let updated = r.cwd.join("updated");
+    fs::write(&updated, "original")?;
+    let attr = std::process::Command::new("/usr/bin/xattr")
+        .args(["-w", "org.helix.fixture", "keep"])
+        .arg(&updated)
+        .status()?;
+    ensure!(attr.success(), "Could not prepare test file metadata");
+    let fork = call(&app, &r, json!({"op":"fork","action":"create"})).await?;
+    let path = Path::new(required(&fork, "path")?);
+    fs::rename(path.join("title"), path.join("Title"))?;
+    fs::remove_file(path.join("docs/intro"))?;
+    fs::remove_dir(path.join("docs"))?;
+    fs::write(path.join("docs"), "replacement")?;
+    fs::write(path.join("updated"), "changed")?;
+    fs::write(r.cwd.join("docs/local"), "local")?;
+    let result = call(
+        &app,
+        &r,
+        json!({"op":"fork","action":"apply","fork":fork["fork"]}),
+    )
+    .await?;
+    assert!(
+        result["conflicts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("docs"))
+    );
+    assert_eq!(fs::read_to_string(r.cwd.join("docs/intro"))?, "important");
+    assert_eq!(fs::read_to_string(r.cwd.join("docs/local"))?, "local");
+    assert!(r.cwd.join("title").is_file() || r.cwd.join("Title").is_file());
+    assert_eq!(fs::read_to_string(&updated)?, "changed");
+    let attr = std::process::Command::new("/usr/bin/xattr")
+        .args(["-p", "org.helix.fixture"])
+        .arg(updated)
+        .output()?;
+    assert_eq!(attr.stdout, b"keep\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_transfer_can_restore_its_safety_version_without_replaying_the_apply()
+-> Result<()> {
+    let (tmp, app, r) = setup().await?;
+    fs::write(r.cwd.join("one"), "owner\n")?;
+    fs::write(r.cwd.join("two"), "original\n")?;
+    let fork = call(&app, &r, json!({"op":"fork","action":"create"})).await?;
+    let path = PathBuf::from(required(&fork, "path")?);
+    fs::write(path.join("one"), "fork\n")?;
+    fs::write(path.join("two"), "fork\n")?;
+    // Interrupt the bookkeeping transaction after the filesystem writes.
+    app.db.lock().execute_batch(
+        "CREATE TEMP TRIGGER lose_receipt BEFORE INSERT ON workspace_edits WHEN NEW.safety=''
+        BEGIN SELECT raise(abort,'lost receipt'); END;",
+    )?;
+    let failed = call(
+        &app,
+        &r,
+        json!({"op":"fork","action":"apply","fork":fork["fork"]}),
+    )
+    .await;
+    assert!(failed.is_err());
+    assert_eq!(fs::read_to_string(r.cwd.join("one"))?, "fork\n");
+    drop(app);
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let safety = app.transaction(|db| {
+        db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
+        Ok(find(
+            db,
+            "SELECT id FROM workspace_snapshots WHERE kind='safety'",
+            [],
+        )?
+        .unwrap())
+    })?;
+    fs::write(r.cwd.join("two"), "owner after restart\n")?;
+    let result = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"restore","id":safety}),
+    )
+    .await?;
+    assert_eq!(fs::read_to_string(r.cwd.join("one"))?, "owner\n");
+    assert_eq!(
+        fs::read_to_string(r.cwd.join("two"))?,
+        "owner after restart\n"
+    );
+    assert_eq!(result["conflicts"], json!(["two"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_history_tree_fits_in_a_single_tool_result_without_deep_json_nesting() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    baseline(&app, &r, &app.shutdown).await?;
+    app.transaction(|db|{
+        let mut parent=baseline_id(db,&r.id)?.unwrap();
+        for _ in 0..150 {
+            let next=uuid();
+            db.execute("INSERT INTO workspace_snapshots(id,project,run,parent,kind,created,tree,metadata,skipped,ignored,changed_files,insertions,deletions)
+                SELECT ?1,project,run,id,'manual',created,tree,metadata,skipped,ignored,0,0,0 FROM workspace_snapshots WHERE id=?2",
+                params![next,parent])?;
+            parent=next;
+        }
+        Ok(())
+    })?;
+    let tree = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"list","format":"tree"}),
+    )
+    .await?;
+    let result: Value = serde_json::from_str(&tree.to_string())?;
+    assert_eq!(result["baseline"], tree["baseline"]);
+    assert_eq!(result["tree"][150]["depth"], 150);
+    Ok(())
+}
+
+#[tokio::test]
+async fn undo_keeps_an_owner_edit_that_predates_a_later_command_in_the_same_file() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let name = r.cwd.join("shared.txt");
+    fs::write(&name, "one\ntwo\nthree\n")?;
+    baseline(&app, &r, &app.shutdown).await?;
+    let id = baseline_id(&app.db.lock(), &r.id)?.unwrap();
+    fs::write(&name, "one\nowner\nthree\n")?;
+    let before = Observation::start(&app, &r, &app.shutdown).await?.unwrap();
+    fs::write(&name, "one\nowner\ncommand\n")?;
+    before.finish(&app, &r).await?;
+    let result = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"restore","id":id}),
+    )
+    .await?;
+    assert_eq!(result["conflicts"], json!([]));
+    assert_eq!(fs::read_to_string(name)?, "one\nowner\nthree\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unfinished_allocations_and_discards_are_reconciled_by_identity() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let incomplete = call(&app, &r, json!({"op":"fork","action":"create"})).await?;
+    let path = Path::new(required(&incomplete, "path")?);
+    let allocation = path.parent().unwrap();
+    let removed = call(&app, &r, json!({"op":"fork","action":"create"})).await?;
+    let discarded = Path::new(required(&removed, "path")?);
+    fs::remove_dir(discarded)?;
+    let replaced = call(&app, &r, json!({"op":"fork","action":"create"})).await?;
+    let moved = Path::new(required(&replaced, "path")?);
+    fs::rename(moved, moved.with_file_name("original"))?;
+    fs::create_dir(moved)?;
+    fs::write(moved.join("keep"), "owner")?;
+    app.transaction(|db| {
+        db.execute(
+            "UPDATE workspace_forks SET pending='clone',identity=?,base_snapshot=NULL WHERE id=?",
+            params![apfs::identify(allocation)?, incomplete["fork"].as_str()],
+        )?;
+        db.execute(
+            "UPDATE workspace_forks SET pending='discard' WHERE id IN (?,?)",
+            params![removed["fork"].as_str(), replaced["fork"].as_str()],
+        )?;
+        Ok(())
+    })?;
+    forks::recover(&app)?;
+    assert!(!allocation.exists());
+    assert_eq!(fs::read_to_string(moved.join("keep"))?, "owner");
+    assert!(
+        find(
+            &app.db.lock(),
+            "SELECT id FROM workspace_forks WHERE id=? AND discarded IS NOT NULL",
+            [removed["fork"].as_str()]
+        )?
+        .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_leaves_the_project_queue_while_another_scan_is_running() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let project = project(&app.db.lock(), &r)?;
+    let gate = app.workspaces.gate(&project);
+    let held = gate.try_lock().unwrap();
+    let cancel = CancellationToken::new();
+    let request = baseline(&app, &r, &cancel);
+    tokio::pin!(request);
+    tokio::select! {
+        biased;
+        _ = &mut request => panic!("Baseline did not wait for the project"),
+        _ = tokio::task::yield_now() => {}
+    }
+    cancel.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), request).await;
+    drop(held);
+    assert_eq!(result?.unwrap_err().to_string(), "Cancelled");
+    assert!(baseline_id(&app.db.lock(), &r.id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn workspace_upgrade_preserves_both_schema_sevens_and_existing_preferences() -> Result<()> {
+    for source in ["workspace", "settings", "approvals"] {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("history.sqlite3");
+        let db = Connection::open(&path)?;
+        for migration in [
+            include_str!("../schema.sql"),
+            include_str!("../migration_002.sql"),
+            include_str!("../migration_003.sql"),
+            include_str!("../migration_004.sql"),
+            include_str!("../migration_005.sql"),
+            include_str!("../migration_006.sql"),
+        ] {
+            db.execute_batch(migration)?;
+        }
+        if source == "workspace" {
+            // This is exactly the schema of the pre-release workspace branch,
+            // whose user_version number collided with the settings migration.
+            db.execute_batch(include_str!("../migration_009.sql"))?;
+            db.execute_batch("PRAGMA user_version=7;
+                INSERT INTO workspace_snapshots(id,project,kind,created,tree,metadata,ignored,skipped,changed_files,insertions,deletions)
+                VALUES('s','test','manual',0,'tree','{}','[]','[]',0,0,0)")?;
+        } else {
+            db.execute_batch(include_str!("../migration_007.sql"))?;
+            db.execute("UPDATE service_settings SET protected=0", [])?;
+            if source == "approvals" {
+                db.execute_batch(include_str!("../migration_008.sql"))?;
+            }
+        }
+        drop(db);
+        for _ in 0..2 {
+            let mut db = Connection::open(&path)?;
+            store::init(&mut db, home.path())?.commit(&db, home.path())?;
+            assert_eq!(
+                db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+                9
+            );
+            assert_eq!(protected_mode(&db)?, source == "workspace");
+            assert!(db.table_exists(None, "approvals")?);
+            assert_eq!(
+                find(&db, "SELECT tree FROM workspace_snapshots WHERE id='s'", [])?.as_deref(),
+                (source == "workspace").then_some("tree")
+            );
+        }
+    }
+    Ok(())
+}

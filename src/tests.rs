@@ -841,7 +841,7 @@ fn failed_update_before_window_health_does_not_commit_a_new_schema() -> Result<(
     let _startup = store::init(&mut db, tmp.path())?;
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        8
+        9
     );
     drop(db);
     let restored = Connection::open(file)?;
@@ -1887,7 +1887,23 @@ async fn project_folders_run_in_a_working_copy_until_changes_are_applied() -> Re
         std::fs::read_to_string(run.cwd.join("notes.txt"))?,
         "before\n"
     );
-    std::fs::write(run.cwd.join("notes.txt"), "after\n")?;
+    // A fork's project is the reviewed copy. Applying a fork may not
+    // modify the linked original before the owner applies this change.
+    app.db
+        .lock()
+        .execute("UPDATE runs SET status='running' WHERE id=?", [&run.id])?;
+    let fork = workspace(&app, &run, json!({"op":"fork","action":"create"})).await?;
+    std::fs::write(
+        Path::new(required(&fork, "path")?).join("notes.txt"),
+        "after\n",
+    )?;
+    let merged = workspace(
+        &app,
+        &run,
+        json!({"op":"fork","action":"apply","fork":fork["fork"]}),
+    )
+    .await?;
+    assert_eq!(merged["files"], json!(["notes.txt"]));
 
     let changes =
         commands::handle(&app, "project.changes", &json!({"project":id}), &uuid()).await?;
@@ -2089,6 +2105,31 @@ async fn unknown_tools_and_operations_are_refused_and_logged() -> Result<()> {
             assert_ne!(class, policy::Class::Unknown, "{tool}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_download_approval_stays_bound_to_the_selected_fork() -> Result<()> {
+    let (_tmp, app, r) = asking().await?;
+    let fork = workspace(&app, &r, json!({"op":"fork","action":"create"})).await?;
+    let id = &fork["fork"];
+    let fetch = workspace(&app, &r, json!({"op":"fetch","tool":"cargo","fork":id})).await?;
+    assert!(asks(&fetch));
+    assert!(
+        workspace(&app, &r, json!({"op":"fork","action":"discard","fork":id}))
+            .await
+            .is_err()
+    );
+    // Changing the approved fork's lock file must fail even when the
+    // main folder still matches the graph shown to the owner.
+    std::fs::write(
+        Path::new(required(&fork, "path")?).join("Cargo.lock"),
+        format!("{LOCK}\n"),
+    )?;
+    decide(&app, &fetch, "once").await?;
+    let (status, result) = job_done(&app, &fetch).await;
+    assert_eq!(status, "failed");
+    assert!(result.contains("changed after this request"), "{result}");
     Ok(())
 }
 

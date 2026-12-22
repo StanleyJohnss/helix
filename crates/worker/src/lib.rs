@@ -59,6 +59,24 @@ fn scratch_relative(path: &Path) -> Option<&Path> {
         .find_map(|prefix| path.strip_prefix(prefix).ok())
 }
 
+/// Route durable operations to the same service dispatcher for direct
+/// requests and Code Mode callbacks, before starting a command process.
+#[derive(PartialEq, Eq)]
+pub enum Operation {
+    Version,
+    Edit,
+    Read,
+}
+
+pub fn operation(args: &Value) -> Result<Operation> {
+    match text(args, "op")? {
+        "snapshot" | "fork" => Ok(Operation::Version),
+        "bash" | "code" | "patch" | "fetch" => Ok(Operation::Edit),
+        "image" | "wait_file" => Ok(Operation::Read),
+        _ => bail!("Unknown workspace operation"),
+    }
+}
+
 /// Only request a per-run temporary directory when a file operation uses it.
 pub fn needs_scratch(args: &Value) -> bool {
     match args["op"].as_str() {
@@ -212,6 +230,13 @@ impl Worker {
     ) -> Result<Value> {
         ensure!(!job_id.is_empty(), "Missing job ID");
         ensure!(!cancel.is_cancelled(), "Job cancelled before launch");
+        if operation(&args)? == Operation::Version {
+            return tools
+                .context("Workspace history requires the Helix service")?
+                .call("workspace".into(), args, &cancel)
+                .await
+                .result;
+        }
         let root = launch::workspace(cwd, self.private.as_deref())?;
         if let Some(scratch) = &self.scratch {
             scratch.verify(
@@ -525,7 +550,25 @@ pub fn help() -> Value {
         "patch":"{op:'patch',patch:diff} edits one existing UTF-8 file. Use --- a/path, +++ b/path and ordered @@ -start,count +start,count @@ hunks. Match line numbers, counts and whitespace exactly. Create, rename or delete with Bash.",
         "image":"{op:'image',path} foreground only. PNG, JPEG, GIF or WebP up to 12 MiB.",
         "wait_file":"{op:'wait_file',path} queues a job until a regular file is stable for 250 ms.",
-        "paths":"Use project paths or $HELIX_SCRATCH across jobs. Outside protected mode, image and wait_file also accept absolute paths, .., ~, $HOME and $TMPDIR.",
+        "paths":"Pass fork:ID to select a working copy. Nested calls inherit it. Use project paths or $HELIX_SCRATCH across jobs. Outside protected mode, image and wait_file also accept absolute paths, .., ~, $HOME and $TMPDIR.",
+        "snapshot": {
+            "op":"snapshot",
+            "create":"action:create, optional label, parent, fork and any JSON metadata. Returns id, parent, changed_files, insertions, deletions and skipped_large_files. Defaults to the current context's base or latest snapshot.",
+            "list":"action:list, optional fork, format:json (default) or tree and metadata:true. Returns this run's baseline plus snapshots[] or depth-first tree[] with depth and child IDs in children. Example in Code Mode: return tool('workspace',{op:'snapshot',action:'list',metadata:true}).snapshots.filter(s=>s.metadata?.passed)",
+            "diff":"action:diff with from and to snapshot IDs or fork:ID against its base. Use format:summary (default) or patch and optional files:[relative paths].",
+            "restore":"action:restore with id and mode:fork for a fresh copy, or mode:project (default) to merge into the main project. Check safety_snapshot, files, conflicts, excluded, preserved, errors and head_changed. Restore the safety ID to undo. Uncheckpointed background and editor changes stay on the live side of the merge.",
+            "pin":"action:pin with id and pinned:true or false. Protects a snapshot from cleanup.",
+            "metadata":"action:metadata with id and metadata. Objects update top-level keys. Other JSON values replace the previous value.",
+            "scope":"The baseline precedes the first command. Snapshots include dirty and untracked sources, excluding .git, .gitignore matches, rebuild directories and untracked binaries over 5 MiB. No snapshots or forks for $HOME or /."
+        },
+        "fork": {
+            "op":"fork",
+            "create":"action:create, optional from:snapshotOrForkId. Defaults to the current directory. Returns fork, path and base_snapshot. Requires the same APFS volume as Helix data. Includes local dependencies and configuration.",
+            "list":"action:list returns forks with base_snapshot, run, agent, status and size_bytes including shared blocks.",
+            "diff":"action:diff with fork:ID against its base or from and to fork IDs. Use format:summary or patch and optional files:[relative paths].",
+            "apply":"action:apply with fork:ID and optional files:[relative paths] merges source changes into the main project after a safety snapshot. Conflicting files stay untouched. Inspect conflicts and errors even after partial success.",
+            "discard":"action:discard with fork:ID removes an idle working copy. Finish its agents and jobs first. Unpinned inactive versions and forks are eligible for cleanup after 30 days."
+        },
         "fetch":"{op:'fetch',tool:'cargo'} downloads Rust dependencies without running project code. In protected mode, fetch from crates.io and set update:true only for changes to locked versions.",
         "context":"If set, $HELIX_CONTEXT_DIR holds memory.md and context.json. Use the memory tool to edit protected notes.",
         "output":"Check ok, exit_code and preview. Use memory read with source_id for omitted text. Jobs stop above 128 MiB of output or, in protected mode, on low disk space."

@@ -27,7 +27,7 @@ impl Startup {
 pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(version <= 8, "This database needs a newer Helix version");
+    ensure!(version <= 9, "This database needs a newer Helix version");
     let mut tx = db.transaction()?;
     if version == 0 {
         tx.execute_batch(include_str!("schema.sql"))?;
@@ -47,11 +47,20 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     if version < 6 {
         tx.execute_batch(include_str!("migration_006.sql"))?;
     }
-    if version < 7 {
+    // An experimental build used schema 7 for workspaces before the
+    // protected-mode migration landed. Keep its snapshots and apply
+    // the missing settings and approvals in this same transaction.
+    let versioned = version == 7 && tx.table_exists(None, "workspace_snapshots")?;
+    if version < 7 || (versioned && !tx.table_exists(None, "service_settings")?) {
         tx.execute_batch(include_str!("migration_007.sql"))?;
     }
     if version < 8 {
         tx.execute_batch(include_str!("migration_008.sql"))?;
+    }
+    if versioned {
+        tx.execute_batch("PRAGMA user_version=9")?;
+    } else if version < 9 {
+        tx.execute_batch(include_str!("migration_009.sql"))?;
     }
     if version == 0 {
         // Protected mode is optional: a new install starts with it off. An
@@ -68,6 +77,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     titles::init(&tx)?;
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS calls_turn ON calls(turn);
+         CREATE INDEX IF NOT EXISTS pending_fork_results ON runs(started) WHERE fork_pending;
          CREATE INDEX IF NOT EXISTS runs_parent ON runs(parent);
          CREATE INDEX IF NOT EXISTS inbox_run ON inbox(run);
          CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(run) WHERE consumed=0;
@@ -105,7 +115,7 @@ fn upgrade_active_tasks(db: &Connection, root: &Path) -> Result<()> {
     }
     db.execute(
         "UPDATE runs AS child SET cwd=owner.cwd,gmail=owner.gmail
-         FROM runs AS owner WHERE owner.id=child.root_run AND child.parent IS NOT NULL
+         FROM runs AS owner WHERE owner.id=child.root_run AND child.parent IS NOT NULL AND child.fork IS NULL
          AND child.status IN ('ready','running','waiting','paused') AND child.cwd<>owner.cwd",
         [],
     )?;
@@ -128,7 +138,8 @@ fn recover(tx: &Connection, root: &Path) -> Result<Vec<PathBuf>> {
     upgrade_active_tasks(tx, root)?;
     inference::interrupt(tx, None, None)?;
     tx.execute_batch(
-        "UPDATE runs SET status='ready' WHERE status='running';
+        "UPDATE workspace_forks SET agent=NULL WHERE agent IS NOT NULL AND NOT EXISTS(SELECT 1 FROM runs WHERE id=workspace_forks.agent);
+        UPDATE runs SET status='ready' WHERE status='running';
         UPDATE runs SET missing=missing+(SELECT count(*) FROM requests q WHERE q.run=runs.id AND q.status='pending')
           WHERE id IN (SELECT run FROM requests WHERE status='pending');
         UPDATE requests SET status='interrupted',stage=NULL WHERE status='pending';
@@ -328,6 +339,8 @@ pub struct Run {
     pub root_run: String,
     pub parent: Option<String>,
     pub cwd: PathBuf,
+    #[serde(default)]
+    pub fork: Option<String>,
     pub account: String,
     pub model: Option<String>,
     pub context_window: Option<u64>,
@@ -365,7 +378,7 @@ impl Run {
                     r.revision,r.deadline,r.instructions,r.turns,r.budget,r.scheduled,
                     (SELECT coalesce(json_extract(e.data,'$.speed'),if(json_extract(e.data,'$.fast'),'priority'))
                      FROM events e WHERE e.run=r.root_run AND e.kind='user' ORDER BY e.id LIMIT 1),
-                    coalesce((SELECT protected FROM service_settings WHERE singleton=1),1)
+                    coalesce((SELECT protected FROM service_settings WHERE singleton=1),1),r.fork
              FROM runs r JOIN threads t ON r.thread=t.id WHERE r.id=?",
         )?
         .query_row([id], |row| {
@@ -391,6 +404,7 @@ impl Run {
                 scheduled: row.get(18)?,
                 speed: row.get(19)?,
                 protected: row.get(20)?,
+                fork: row.get(21)?,
                 job: None,
             })
         })
@@ -527,19 +541,36 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
     if let Some(e) = error {
         event(db, run, "error", e, json!({}))?;
     }
-    if let Some(parent) = find(
-        db,
-        "SELECT parent FROM runs WHERE id=? AND parent IS NOT NULL",
+    // Snapshotting an agent's tree can take time. Keep its result pending
+    // across restarts without walking files under the database lock.
+    if db.execute(
+        "UPDATE runs SET fork_pending=1 WHERE id=? AND parent IS NOT NULL AND fork IS NOT NULL",
         [run],
-    )? {
+    )? == 0
+    {
+        child_result(db, run, json!({}))?;
+    }
+    Ok(())
+}
+
+pub fn child_result(db: &Connection, run: &str, mut result: Value) -> Result<()> {
+    let row = one(
+        db,
+        "SELECT json_array(parent,status,error) FROM runs WHERE id=?",
+        [run],
+    )?;
+    if let Some(parent) = row[0].as_str() {
         let summary = find(
             db,
             "SELECT text FROM events WHERE run=? AND kind='assistant' ORDER BY id DESC LIMIT 1",
             [run],
         )?;
-        let result = json!({"child":run,"status":state,"error":error,"summary":summary.map(|t|clip(&t,8192))});
-        event(db, &parent, "job", "Agent finished", result.clone())?;
-        notify(db, &parent, &format!("child:{run}"), "child", &result)?;
+        result["child"] = json!(run);
+        result["status"] = row[1].clone();
+        result["error"] = row[2].clone();
+        result["summary"] = json!(summary.map(|t| clip(&t, 8192)));
+        event(db, parent, "job", "Agent finished", result.clone())?;
+        notify(db, parent, &format!("child:{run}"), "child", &result)?;
     }
     Ok(())
 }

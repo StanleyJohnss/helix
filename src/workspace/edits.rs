@@ -1,0 +1,172 @@
+//! A mutable merge base for commands between explicit snapshots. A command
+//! can edit arbitrary paths, including untracked files. Compare file identities
+//! on either side and retain only the latest changed entries, never a tree,
+//! history row or ref. A later save by the owner stays on the live side of
+//! the three-way merge. Code Mode suspends observation during service calls.
+use super::*;
+use std::{ffi::OsStr, os::unix::fs::MetadataExt};
+
+#[derive(PartialEq)]
+struct Stamp {
+    inode: u64,
+    size: u64,
+    mode: u32,
+    change: (i64, i64),
+}
+
+pub struct Observation {
+    stamps: BTreeMap<PathBuf, Stamp>,
+    recent: BTreeMap<PathBuf, Entry>,
+}
+
+impl Observation {
+    fn read(ws: &Workspace<'_>) -> Result<BTreeMap<PathBuf, Stamp>> {
+        let root = ws.main();
+        let mut stamps = BTreeMap::new();
+        for path in ws.git.paths(root)? {
+            let meta = match fs::symlink_metadata(root.join(&path)) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if meta.is_file() || meta.is_symlink() {
+                stamps.insert(
+                    path,
+                    Stamp {
+                        inode: meta.ino(),
+                        size: meta.size(),
+                        mode: meta.mode(),
+                        change: (meta.ctime(), meta.ctime_nsec()),
+                    },
+                );
+            }
+        }
+        Ok(stamps)
+    }
+
+    pub async fn start(app: &App, r: &Run, cancel: &CancellationToken) -> Result<Option<Self>> {
+        if r.fork.is_some() {
+            return Ok(None);
+        }
+        serialized(app, r, cancel, |ws| {
+            // Only paths whose inode changed since launch can have an
+            // intervening owner edit. ctime filters the candidates. Actual
+            // attribution uses three file versions, never timestamps.
+            let started: i64 = ws.app.db.lock().query_row(
+                "SELECT started FROM runs WHERE id=?",
+                [&ws.run.root_run],
+                |row| row.get(0),
+            )?;
+            let stamps = Self::read(ws)?;
+            let paths: Vec<_> = stamps
+                .iter()
+                .filter(|(_, v)| v.change.0 >= started)
+                .map(|(p, _)| p.clone())
+                .collect();
+            let recent = if paths.is_empty() {
+                BTreeMap::new()
+            } else {
+                ws.git.record(ws.main(), &paths)?
+            };
+            Ok(Some(Self { stamps, recent }))
+        })
+        .await
+    }
+
+    pub async fn finish(self, app: &App, r: &Run) -> Result<()> {
+        serialized(app, r, &app.shutdown, move |ws| {
+            let current = Self::read(ws)?;
+            let changed: Vec<_> = current
+                .iter()
+                .filter(|(p, stamp)| self.stamps.get(*p) != Some(*stamp))
+                .map(|(p, _)| p.to_owned())
+                .collect();
+            let mut delta = BTreeMap::new();
+            for old in self.stamps.keys().filter(|p| !current.contains_key(*p)) {
+                // A changed .gitignore can hide a file that still exists.
+                if !ws.main().join(old).try_exists()? {
+                    delta.insert(old.clone(), None);
+                }
+            }
+            if !changed.is_empty() {
+                delta.extend(
+                    ws.git
+                        .record(ws.main(), &changed)?
+                        .into_iter()
+                        .map(|(p, e)| (p, Some(e))),
+                );
+            }
+            if delta.keys().any(|path| self.recent.contains_key(path)) {
+                let id = ws.latest(None)?.context("Missing project baseline")?;
+                let known = ws.expected(&ws.snapshot(&id)?.tree, "")?;
+                for (path, result) in &mut delta {
+                    if let Some(prior) = self.recent.get(path)
+                        && Some(prior) != known.get(path)
+                    {
+                        *result = ws.project_edit(prior, known.get(path), result.as_ref())?;
+                    }
+                }
+            }
+            if !delta.is_empty() {
+                ws.app.transaction(|db| ws.record_edits(db, "", &delta))?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl Workspace<'_> {
+    pub(super) fn record_edits(
+        &self,
+        db: &Connection,
+        safety: &str,
+        delta: &BTreeMap<PathBuf, Option<Entry>>,
+    ) -> Result<()> {
+        if find(
+            db,
+            "SELECT id FROM runs WHERE id=? AND status IN ('ready','running','paused','waiting')",
+            [&self.run.root_run],
+        )?
+        .is_none()
+        {
+            return Ok(());
+        }
+        let mut statement = db.prepare(
+            "INSERT OR REPLACE INTO workspace_edits(owner,path,mode,oid,safety) VALUES(?,?,?,?,?)",
+        )?;
+        for (path, entry) in delta {
+            statement.execute(params![
+                self.run.root_run,
+                path.as_os_str().as_bytes(),
+                entry.as_ref().map(|e| e.mode),
+                entry.as_ref().map(|e| &e.oid),
+                safety
+            ])?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn expected(&self, tree: &str, undo: &str) -> Result<BTreeMap<PathBuf, Entry>> {
+        let mut entries = self.git.entries(tree)?;
+        let db = self.app.db.lock();
+        let mut statement =
+            db.prepare("SELECT path,mode,oid FROM workspace_edits WHERE owner=? AND safety IN ('',?) ORDER BY safety")?;
+        let mut rows = statement.query(params![self.run.root_run, undo])?;
+        while let Some(row) = rows.next()? {
+            let path = PathBuf::from(OsStr::from_bytes(row.get_ref(0)?.as_blob()?));
+            if let Some(oid) = row.get(2)? {
+                entries.insert(
+                    path,
+                    Entry {
+                        oid,
+                        mode: row.get(1)?,
+                    },
+                );
+            } else {
+                entries.remove(&path);
+            }
+        }
+        Ok(entries)
+    }
+}

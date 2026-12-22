@@ -3,9 +3,11 @@ use rquickjs::{
     CatchResultExt, Context, Ctx, Exception, Function, Promise, Runtime, function::MutFn,
 };
 use std::{
+    cell::RefCell,
     io::{self, BufRead, BufReader, Read, Write},
     os::{fd::FromRawFd, unix::net::UnixStream},
     process::Stdio,
+    rc::Rc,
 };
 
 fn channel() -> Result<Option<BufReader<UnixStream>>> {
@@ -39,20 +41,29 @@ fn call(socket: Option<&mut BufReader<UnixStream>>, request: &str) -> Result<Str
 
 // QuickJS and its nested Bash commands run in the same worker process group.
 pub fn run(source: &str) -> Result<()> {
-    let mut socket = channel()?;
+    let socket = Rc::new(RefCell::new(channel()?));
     let runtime = Runtime::new()?;
     let context = Context::full(&runtime)?;
     context.with(|ctx| -> Result<()> {
         let globals = ctx.globals();
         for (name, callback) in [("bash", shell as fn(&str) -> Result<String>),
             ("patch", super::local::patch)] {
+            let socket = socket.clone();
             let operation = Function::new(ctx.clone(), move |context: Ctx<'_>, input: String| {
-                callback(&input).map_err(|e| Exception::throw_message(&context, &format!("{e:#}")))
+                let execute = || -> Result<String> {
+                    if let Some(socket) = socket.borrow_mut().as_mut() {
+                        let reply = call(Some(socket), r#"{"local":true}"#)?;
+                        let (ok,error): (bool,String) = serde_json::from_str(&reply)?;
+                        ensure!(ok, "{error}");
+                    }
+                    callback(&input)
+                };
+                execute().map_err(|e| Exception::throw_message(&context, &format!("{e:#}")))
             })?;
             globals.set(name, operation)?;
         }
         let dispatch = Function::new(ctx.clone(), MutFn::new(move |context: Ctx<'_>, request: String| {
-            call(socket.as_mut(), &request).map_err(|e| Exception::throw_message(&context, &format!("{e:#}")))
+            call(socket.borrow_mut().as_mut(), &request).map_err(|e| Exception::throw_message(&context, &format!("{e:#}")))
         }))?;
         globals.set("dispatchTool", dispatch)?;
         globals.set("writeLine", Function::new(ctx.clone(), |line: String| println!("{line}"))?)?;

@@ -28,7 +28,7 @@ fn app_bundle(executable: &Path) -> Option<&Path> {
     })
 }
 
-// Chat and scratch directories use a single UUID path component.
+// Chat, fork and scratch directories use a single UUID path component.
 pub(super) fn directory_id(name: &str) -> bool {
     name.split('-').map(str::len).eq([8, 4, 4, 4, 12])
         && name.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit())
@@ -93,14 +93,14 @@ pub(super) fn workspace(cwd: &Path, private_root: Option<&Path>) -> Result<PathB
             "Project includes Helix private data"
         );
         if let Ok(subdir) = resolved.strip_prefix(private) {
-            // Support old child folders for existing runs. New children use the
-            // same working directory as their parent.
+            // Keep legacy child folders usable. Explicit APFS forks live
+            // alongside managed project, chat and schedule workspaces.
             let parts: Vec<_> = subdir.iter().map(|s| s.to_str().unwrap_or("")).collect();
             ensure!(
                 matches!(
                     parts.as_slice(),
                     ["projects", _, "workspace"] | ["children", _]
-                ) || matches!(parts.as_slice(), ["chats" | "schedules", id, "workspace"] if directory_id(id)),
+                ) || matches!(parts.as_slice(), ["chats" | "schedules" | "forks.noindex", id, "workspace"] if directory_id(id)),
                 "Choose a working folder outside Helix service storage"
             );
         }

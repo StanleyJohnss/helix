@@ -102,6 +102,7 @@ fn classify(protected: bool, name: &str, args: &Value) -> Class {
             Class::Unconfined
         }
         ("workspace", Some("fetch")) => Class::Fetch,
+        ("workspace", Some("snapshot" | "fork")) => Class::Internal,
         ("workspace", Some("bash" | "code" | "patch" | "image" | "wait_file")) => Class::Confined,
         ("research" | "gmail" | "screen" | "schedule" | "extensions", _) => Class::Effect,
         _ => Class::Unknown,
@@ -208,7 +209,7 @@ fn allow(p: Prepared) -> Authorized {
 
 /// Consume an approved request exactly once, just before it runs. The stored
 /// arguments are executed, never a new request from the model.
-pub fn approved(db: &Connection, id: &str) -> Result<(Run, Authorized)> {
+pub fn approved(db: &Connection, id: &str, root: &Path) -> Result<(Run, Authorized)> {
     let consumed = db.execute(
         "UPDATE approvals SET status='consumed' WHERE id=? AND status='approved'",
         [id],
@@ -231,7 +232,17 @@ pub fn approved(db: &Connection, id: &str) -> Result<(Run, Authorized)> {
     // The row stays as the grant and the record of the decision. The exact
     // text is needed only until now.
     db.execute("UPDATE approvals SET args='{}',detail='' WHERE id=?", [id])?;
-    let r = Run::get(db, &run)?;
+    let mut r = Run::get(db, &run)?;
+    // A nested Code Mode request may have selected a different fork. The
+    // original request's digest must still match before consuming the grant.
+    if let Some(fork) = find(
+        db,
+        "SELECT fork FROM jobs WHERE id=? AND fork IS NOT NULL",
+        [id],
+    )? {
+        r.cwd = root.join("forks.noindex").join(&fork).join("workspace");
+        r.fork = Some(fork);
+    }
     ensure!(
         r.revision == revision && matches!(r.status.as_str(), "ready" | "running" | "waiting"),
         "The task changed after this approval"
