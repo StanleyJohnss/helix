@@ -700,6 +700,34 @@ async fn links_left_behind_do_not_redirect_later_work() -> Result<()> {
     assert!(next.instructions.contains("Could not read"));
     assert_eq!(world.sprung()?, Names::new());
 
+    // The owner picks a name in the folder, not what a link there points to.
+    let cwd = &first.cwd;
+    let capture = |path: PathBuf| uploads::capture(&world.app.root, cwd, &json!({"files":[path]}));
+    symlink(world.vault.join("secret.txt"), cwd.join("report.txt"))?;
+    symlink(&world.vault, cwd.join("reports"))?;
+    symlink("planted", cwd.join("inside.txt"))?;
+    let shortcut = world.vault.join("shortcut");
+    symlink(cwd, &shortcut)?;
+    for path in [
+        cwd.join("report.txt"),
+        cwd.join("reports/secret.txt"),
+        cwd.join("reports"),
+        shortcut.join("report.txt"),
+    ] {
+        let error = capture(path.clone()).err().context("Followed a link")?;
+        assert!(error.to_string().contains("Attach the original"), "{error}");
+    }
+    for path in [
+        cwd.join("planted"),
+        cwd.join("inside.txt"),
+        world.vault.join("secret.txt"),
+    ] {
+        assert_eq!(capture(path)?.len(), 1);
+    }
+    // A job can also place the link between the check and the read.
+    assert!(commands::read_local(&cwd.join("report.txt"), 1024).is_err());
+    assert!(commands::read_local(&cwd.join("reports/secret.txt"), 1024).is_err());
+
     // A link from before this was prevented is refused as well.
     let moved = world.app.root.join("moved");
     fs::rename(&first.cwd, &moved)?;

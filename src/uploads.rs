@@ -54,6 +54,8 @@ pub fn capture(root: &Path, cwd: &Path, args: &Value) -> Result<Vec<Upload>> {
         .as_array()
         .context("Expected a list of attachments.")?;
     ensure!(files.len() <= 8, "Attach up to eight items");
+    // Jobs can write in these folders, so a link there is not the owner's.
+    let shared = [cwd, root].map(|p| p.canonicalize().unwrap_or_else(|_| p.to_owned()));
     let mut total = 0;
     let mut saved = Vec::with_capacity(files.len());
     for entry in files {
@@ -66,6 +68,16 @@ pub fn capture(root: &Path, cwd: &Path, args: &Value) -> Result<Vec<Upload>> {
             .canonicalize()
             .with_context(|| format!("Could not open {}", requested.display()))?;
         helix_worker::check_install_path(&path)?;
+        // Resolve each parent, because the given spelling may itself use links.
+        for folder in requested.ancestors().filter_map(|p| p.canonicalize().ok()) {
+            ensure!(
+                shared
+                    .iter()
+                    .all(|area| !folder.starts_with(area) || path.starts_with(area)),
+                "{} is a link to a file outside its folder. Attach the original file.",
+                requested.display()
+            );
+        }
         let paste = path
             .strip_prefix(root.join("draft-images"))
             .ok()

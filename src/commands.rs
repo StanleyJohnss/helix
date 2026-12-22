@@ -463,12 +463,12 @@ fn remove(app: &Service, db: &Connection, a: &Value, project: bool) -> Result<Va
     Ok(json!({}))
 }
 
+/// Reads a resolved path. A link that appears in it after the caller's checks
+/// is refused.
 pub fn read_local(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let path = path.canonicalize()?;
-    helix_worker::check_install_path(&path)?;
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY)
         .open(path)?;
     let meta = file.metadata()?;
     ensure!(

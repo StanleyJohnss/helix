@@ -106,6 +106,38 @@ private final class OfflineCheck: NSObject, WKScriptMessageHandler, WKNavigation
     """#
 }
 
+/// Notices lookups of a `.local` name, which macOS sends as multicast.
+private final class LookupTrap {
+    private let fd = socket(AF_INET, SOCK_DGRAM, 0)
+    let name = "helix-" + UUID().uuidString.lowercased()
+
+    init() {
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = UInt16(5353).bigEndian
+        _ = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        var group = ip_mreq(imr_multiaddr: in_addr(s_addr: inet_addr("224.0.0.251")), imr_interface: in_addr())
+        setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &group, socklen_t(MemoryLayout<ip_mreq>.size))
+        _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+    }
+
+    deinit { close(fd) }
+
+    func sprung() -> Bool {
+        var bytes = [UInt8](repeating: 0, count: 9000), hit = false
+        while case let count = recv(fd, &bytes, bytes.count, 0), count >= 0 {
+            if Data(bytes.prefix(count)).range(of: Data(name.utf8)) != nil { hit = true }
+        }
+        return hit
+    }
+}
+
 /// Loopback listeners that notice any packet or connection from a page.
 private final class NetworkTrap {
     private let udp = NetworkTrap.open(SOCK_DGRAM), tcp = NetworkTrap.open(SOCK_STREAM)
@@ -314,10 +346,12 @@ private struct Checks {
     /// the listeners, otherwise this check proves nothing.
     static func checkNetwork() async throws {
         let trap = NetworkTrap()
-        let page: [String: Any] = [
+        // One name per page, because the system repeats and caches lookups.
+        let control = LookupTrap(), lookups = LookupTrap()
+        func hostile(_ host: String) -> [String: String] { [
             "html": """
             <link rel="preconnect" href="http://127.0.0.1:\(trap.tcpPort)/">
-            <link rel="dns-prefetch" href="http://127.0.0.1:\(trap.tcpPort)/">
+            <link rel="dns-prefetch" href="http://\(host).local/">
             <img src="http://127.0.0.1:\(trap.tcpPort)/image"><main>Offline</main>
             """,
             "js": """
@@ -336,35 +370,44 @@ private struct Checks {
             attempt(() => navigator.sendBeacon(`http://127.0.0.1:${port}/beacon`, 'x'));
             attempt(() => { location.href = `http://127.0.0.1:${port}/navigate` });
             attempt(() => window.open(`http://127.0.0.1:${port}/open`));
+            window.helixArtifact?.save({done: true}, 'done');
             """
-        ]
-        let html = page["html"] as! String, js = page["js"] as! String
+        ] }
+        let plain = hostile(control.name), html = plain["html"]!, js = plain["js"]!
         let open = WKWebView(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
         open.loadHTMLString("<body>\(html)<script>\(js)</script>", baseURL: nil)
         try await Task.sleep(for: .seconds(3))
         guard trap.sprung() == (true, true) else {
             throw CheckFailure(message: "The network trap does not work")
         }
+        // Without a network interface there is no multicast to observe.
+        let observed = control.sprung()
         open.stopLoading()
         open.loadHTMLString("", baseURL: nil)
         try await Task.sleep(for: .seconds(1))
         _ = trap.sprung()
 
         let manifest: [String: Any] = [
-            "type": "html", "title": "Network", "description": "Tries to reach the network.", "data": page,
+            "type": "html", "title": "Network", "description": "Tries to reach the network.", "data": hostile(lookups.name),
             "entrypoint": "webkit.html", "resources": [], "state_version": 1, "exports": ["html", "png"]
         ]
         let doc = try Artifact(["artifact_id": "net", "revision": 1, "manifest": manifest])
         guard let browser = ArtifactBrowser(document: doc, state: try doc.restore([:])) else {
             throw CheckFailure(message: "Missing network page")
         }
+        var ran = false
+        browser.onState = { _ in ran = true }
         try await Task.sleep(for: .seconds(4))
-        guard !browser.loading else { throw CheckFailure(message: "The network page did not run") }
-        let hit = trap.sprung()
-        guard hit == (false, false) else {
-            throw CheckFailure(message: "An artifact reached the network, UDP \(hit.udp), TCP \(hit.tcp)")
+        let hit = trap.sprung(), lookup = lookups.sprung()
+        guard hit == (false, false), !lookup else {
+            throw CheckFailure(message: "An artifact reached the network, UDP \(hit.udp), TCP \(hit.tcp), DNS \(lookup)")
         }
-        print("Verified custom HTML · no WebRTC, link hints or requests leave the page")
+        // Silence proves nothing unless the script reached its last line.
+        guard ran, browser.issue == nil else {
+            throw CheckFailure(message: "The network page did not run: \(browser.issue ?? "no result")")
+        }
+        print("Verified custom HTML · no WebRTC, link hints or requests leave the page"
+              + (observed ? "" : " (name lookups could not be observed here)"))
     }
 
     // A small change on top of a large value used to round every tick to 105.

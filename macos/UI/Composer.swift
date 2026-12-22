@@ -218,6 +218,8 @@ struct HelixComposer: View {
                 panel.canChooseDirectories = true
                 panel.canChooseFiles = true
                 panel.allowsMultipleSelection = true
+                // The service must see a link to refuse one that leaves the project.
+                panel.resolvesAliases = false
                 panel.prompt = "Attach"
                 if panel.runModal() == .OK { attach(panel.urls) }
             }
