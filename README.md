@@ -39,7 +39,7 @@ Choose **Continue with ChatGPT** and finish signing in through your browser. Hel
 > [!IMPORTANT]
 > Open projects you trust. Shell commands and project MCP servers run with your Mac account’s file and network access. Helix stores history locally and can send tool output to the model.
 
-For an existing installation, keep the original checkout’s `.helix-local/update/` directory. It holds the signing key for that Mac. See [updates and rollback](desktop/README.md#one-click-updates).
+The update signing key for your macOS account is in `~/Library/Application Support/org.helix.signing/update/`. For an existing installation, back it up and keep the original checkout’s `.helix-local/update/` directory, which holds the installation record and build counter. See [updates and rollback](desktop/README.md#one-click-updates).
 
 ## Inside Helix
 

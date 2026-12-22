@@ -57,6 +57,7 @@ def scenario(scratch):
         result = subprocess.run(args, cwd=checkout, env=env, capture_output=True)
         if (result.returncode != 0) != rejected:
             raise RuntimeError(f"Unexpected result from {args[0]} (exit {result.returncode})")
+        return result
 
     package = ["/usr/bin/python3", "-I", "-B", "desktop/package.py", build, tools, "false", "false"]
     install = "scripts/install.sh"
@@ -65,8 +66,31 @@ def scenario(scratch):
     live = apps / "Helix.app"
     feed = apps / ".helix-update-feed.noindex"
     private = checkout / ".helix-local/update"
+    keys = support / "org.helix.signing/update"
+    key, legacy = keys / "channel.key", private / "channel.key"
     run(*package)
     inode = original.stat().st_ino
+    assert not legacy.exists() and key.stat().st_mode & 0o777 == 0o600
+    assert all(p.stat().st_mode & 0o777 == 0o700 for p in (keys.parent, keys))
+
+    # A key left in the checkout moves out unchanged. --check only asks for a build.
+    public = run(build / "helix-update", "key", keys).stdout
+    key.rename(legacy)
+    run(install, "--check", rejected=True)
+    assert legacy.is_file() and not key.exists()
+    run(*package)
+    assert not legacy.exists() and run(build / "helix-update", "key", keys).stdout == public
+
+    # Two copies are refused, whether identical or not, and neither is touched.
+    seed = key.read_bytes()
+    for other in (seed, bytes(b ^ 1 for b in seed)):
+        legacy.touch(mode=0o600)
+        legacy.write_bytes(other)
+        run(*package, rejected=True)
+        run(install, rejected=True)
+        assert legacy.read_bytes() == other and key.read_bytes() == seed and not apps.exists()
+        legacy.unlink()
+    print("Verified the signing key migration and refusal to replace either of two keys.")
     run(install, "--check")
     assert not apps.exists() and not (private / "installation.json").exists()
     # Reject an indirect target, an existing app, an unrelated feed and a changed signature.
@@ -99,17 +123,16 @@ def scenario(scratch):
 
     lock = feed / ".stage.lock"
     lock.symlink_to(home / "outside-channel")
-    run(build / "helix-update", "stage", private, live, feed, rejected=True)
+    run(build / "helix-update", "stage", keys, live, feed, rejected=True)
     assert not (home / "outside-channel").exists() and not (feed / "latest.json").exists()
     lock.unlink()
 
     # A checkout that lost its signing key must never silently adopt another one.
-    key = private / "channel.key"
-    saved = private / "test-saved.key"
+    saved = keys / "test-saved.key"
     key.rename(saved)
     run(*package, rejected=True)
     assert not key.exists()
-    run(build / "helix-update", "key", private)
+    run(build / "helix-update", "key", keys)
     run(*package, rejected=True)
     assert not original.exists() and not (feed / "latest.json").exists()
     saved.replace(key)

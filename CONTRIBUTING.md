@@ -1,6 +1,6 @@
 # Working on Helix
 
-Start with the [source build](README.md#build-from-source) on a Mac. Each developer uses their own ChatGPT sign-in and local update key. Keep `.helix-local/`, account data and raw logs out of Git, issues and pull requests.
+Start with the [source build](README.md#build-from-source) on a Mac. Each developer uses their own ChatGPT sign-in and local update key, stored in `~/Library/Application Support/org.helix.signing/`. Keep that key, `.helix-local/`, account data and raw logs out of Git, issues and pull requests.
 
 ## Make a change
 

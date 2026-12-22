@@ -26,7 +26,7 @@ open "$HOME/Applications/Helix.app"
 
 The check verifies the stopped application, bundle ownership, code signature, signing key and destination. Installation moves it from `dist/Helix.app` to `~/Applications/Helix.app` on the same volume. It refuses to overwrite another app or follow a symlink. No second copy or alias is left in `dist`. It does not activate login items, request permissions, register browser extensions or move account data.
 
-The checkout records the choice in `.helix-local/update/installation.json`. Subsequent `scripts/build.sh` commands prepare optimized updates for the installed copy, even while the app is closed. The hidden channel is `~/Applications/.helix-update-feed.noindex`. Keep this directory, the installation record and the private signing key. The script stops if the installed copy, key or channel no longer matches. Fixtures keep their separate paths.
+The checkout records the choice in `.helix-local/update/installation.json`. Subsequent `scripts/build.sh` commands prepare optimized updates for the installed copy, even while the app is closed. The hidden channel is `~/Applications/.helix-update-feed.noindex`. Keep this directory, the installation record and the [private signing key](#one-click-updates). The script stops if the installed copy, key or channel no longer matches. Fixtures keep their separate paths.
 
 To reverse the move, stop the service, quit the interface and run `scripts/install.sh --undo`. This returns the currently installed build to an unused `dist/Helix.app` path and restores checkout-local builds. It preserves application data, update files and the signing key. A rollback to an older version is a [separate operation](#manual-replacement-and-rollback).
 
@@ -40,7 +40,7 @@ scripts/build.sh --release --update
 
 This writes a signed `latest.json` and a versioned ZIP beside it. A checkout build uses `dist/Updates`. A user installation uses the hidden channel described above. The service verifies and unpacks the update in the background. Choose **Update & Restart** once ready, or **Update When Ready** during active work. **Helix → Check for Updates…** requests a fresh check. No compiler runs during installation.
 
-The first build creates the local Ed25519 signing key at `.helix-local/update/channel.key` with mode 0600 in a mode 0700 directory. Keep a private backup of the directory, including the monotonic build counter. Git ignores it. Only the public key goes in the bundle. A missing or changed key requires a manual install to trust a new channel. Existing builds from before update support also need a one-time manual replacement.
+The first build creates the local Ed25519 signing key at `~/Library/Application Support/org.helix.signing/update/channel.key` with mode 0600 in mode 0700 directories. Each macOS user has one key, shared by that user’s checkouts and kept outside them. Keep a private backup of this folder and of the monotonic build counter, `.helix-local/update/last-build`. A build moves a key left in `.helix-local/update/` to the new folder. It stops without changing either file if both places hold a key. Only the public key goes in the bundle. A missing or changed key requires a manual install to trust a new channel. Existing builds from before update support also need a one-time manual replacement.
 
 For an existing HTTPS feed, set `HELIX_UPDATE_FEED` to the absolute URL of its `latest.json` for the initial build and every replacement. Use HTTPS without a username, password, query or fragment. The app will check this URL instead of the sibling directory. Building and staging are always local. Neither command uploads files.
 
@@ -75,7 +75,7 @@ After a release build, `/usr/bin/python3 -B scripts/test_install.py` packages th
 
 `scripts/build.sh --fixture` writes a separate ad hoc app under `dist/.fixture.noindex/Helix.app`. **Helix Fixture** has bundle ID `org.helix.desktop.fixture`, runs without a Dock icon and stays in a hidden directory excluded from Spotlight. Use the command below for an interactive test session. The build leaves existing copies in other locations untouched.
 
-Add `--update` to stage a local test archive under `dist/.fixture.noindex/Updates`. This channel uses its own `.helix-local/update-fixture/channel.key` and ignores the HTTPS feed. The fixture uses a temporary data directory, test provider and test power adapter. It cannot check a real ChatGPT account or the Mac's ability to wake.
+Add `--update` to stage a local test archive under `dist/.fixture.noindex/Updates`. This channel uses its own `~/Library/Application Support/org.helix.signing/update-fixture/channel.key` and ignores the HTTPS feed. The fixture uses a temporary data directory, test provider and test power adapter. It cannot check a real ChatGPT account or the Mac's ability to wake.
 
 ```sh
 test_home=$(mktemp -d)

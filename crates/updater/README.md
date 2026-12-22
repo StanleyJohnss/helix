@@ -14,7 +14,7 @@ The default source is `Updates/latest.json` next to the running application, typ
 
 When an HTTPS channel is configured at build time, `HELIX_UPDATE_FEED` identifies the manifest instead. The service checks it about hourly and on request. The archive name is a fixed relative filename for this build and architecture. Credentials in URLs and redirects are refused. Local checks run about every seven seconds. No hosting, upload or background registration is part of the build. Fixture bundles are local only and use their own channel.
 
-The build stores the private signing seed at `.helix-local/update/channel.key` with mode 0600 under a private directory. The test channel uses `.helix-local/update-fixture`. Keep these directories out of Git and back up the production seed privately before removing the checkout. New builds need the original key. Loss of the key requires a manual installation of a newly trusted build. Only a public key is embedded in Helix.
+The build stores the private signing seed outside the checkout, at `~/Library/Application Support/org.helix.signing/update/channel.key`, with mode 0600 under private directories. The test channel uses `org.helix.signing/update-fixture`. Each macOS user has one key per channel. Back up the `org.helix.signing/update` folder privately, along with the build counter in `.helix-local/update/last-build`. Other build records also stay in `.helix-local`, which belongs outside Git. New builds need the original key. Loss of the key requires a manual installation of a newly trusted build. Only a public key is embedded in Helix.
 
 ## Activation and recovery
 

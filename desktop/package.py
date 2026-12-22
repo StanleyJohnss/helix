@@ -77,6 +77,51 @@ def owned_folder(path, *, private=False):
         raise ValueError(f"Expected an unlinked directory owned by this user at {path}.")
 
 
+def signing_directory(channel, create=False):
+    """The private key lives outside every checkout, one per user and channel."""
+    support = Path.home() / "Library/Application Support"
+    root = support / "org.helix.signing"
+    keys = root / channel
+    if create:
+        support.mkdir(parents=True, exist_ok=True)
+        directory(root)
+        directory(keys)
+    for path in (root, keys):
+        if path.exists() or path.is_symlink():
+            owned_folder(path, private=True)
+    if (keys / "channel.key").is_symlink():
+        raise ValueError("The update signing files cannot be symbolic links.")
+    return keys
+
+
+def key_bytes(path):
+    meta = path.lstat()
+    if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1
+            or stat.S_IMODE(meta.st_mode) != 0o600 or meta.st_size != 32):
+        raise ValueError(f"Expected a user-owned, unlinked 32-byte key with mode 0600 at {path}.")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        return source.read(33)
+
+
+def move_legacy_key(private, keys, modify):
+    """Move a key left in the checkout. Neither copy is ever overwritten or deleted."""
+    legacy, key = private / "channel.key", keys / "channel.key"
+    if not legacy.exists():
+        return
+    secret = key_bytes(legacy)
+    if key.exists():
+        if key_bytes(key) == secret:
+            raise ValueError(f"The signing key is already at {key}. Remove the checkout copy at {legacy}.")
+        raise ValueError(f"This checkout belongs to another update channel than {key}. Nothing was changed.")
+    if not modify:
+        raise ValueError("Run scripts/build.sh first to move the signing key out of the checkout.")
+    signing_directory(private.name, create=True)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renamex_np(bytes(legacy), bytes(key), 0x04 | 0x10):
+        raise OSError(ctypes.get_errno(), "Could not move the signing key without overwriting another file")
+    print("Moved the update signing key to", key)
+
+
 def record_matches(path, expected):
     meta = path.lstat()
     if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1
@@ -84,9 +129,9 @@ def record_matches(path, expected):
         raise ValueError("This installation belongs to another user, location or signing key.")
 
 
-def verified_record(updater, private, app):
+def verified_record(updater, keys, app):
     owned_folder(app)
-    team = subprocess.check_output([updater, "check-user-build", private, app]).decode().strip()
+    team = subprocess.check_output([updater, "check-user-build", keys, app]).decode().strip()
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     return {"schema": 1, "app": str(Path.home() / "Applications/Helix.app"),
             "key": info["HelixUpdatePublicKey"], "team": team}
@@ -97,7 +142,7 @@ def check_user_feed(feed, receipt):
     record_matches(feed / ".channel.json", receipt)
 
 
-def user_install(updater, private, operation):
+def user_install(updater, private, keys, operation):
     """Move the exact verified build. Neither a marker nor a CLI flag can select a path."""
     if os.geteuid() == 0 or operation not in ("install", "--undo", "--check"):
         raise ValueError("Use scripts/install.sh [--check | --undo] as the current login user.")
@@ -117,7 +162,7 @@ def user_install(updater, private, operation):
     if active(source) or active(destination):
         raise ValueError("Stop Helix Service and quit the interface before moving Helix.")
     before = source.lstat()
-    receipt = verified_record(updater, private, source)
+    receipt = verified_record(updater, keys, source)
     record = private / INSTALL_RECORD
     feed = app_dir / USER_FEED
     if undo or record.exists():
@@ -243,7 +288,7 @@ def pending_inputs(private, feed, installed):
     return None
 
 
-def package(build, tools, out, private, fixture, requested, installed_copy):
+def package(build, tools, out, private, keys, fixture, requested, installed_copy):
     app = out / "Helix.app"
     feed = out / (USER_FEED if installed_copy else "Updates")
     updater = build / "helix-update"
@@ -266,7 +311,7 @@ def package(build, tools, out, private, fixture, requested, installed_copy):
         owned_folder(out)
         if (ROOT / "dist/Helix.app").exists() or (ROOT / "dist/Helix.app").is_symlink():
             raise ValueError("Another Helix.app exists in dist. Check both copies before updating.")
-        receipt = verified_record(updater, private, app)
+        receipt = verified_record(updater, keys, app)
         record_matches(private / INSTALL_RECORD, receipt)
         check_user_feed(feed, receipt)
     old = {}
@@ -277,7 +322,7 @@ def package(build, tools, out, private, fixture, requested, installed_copy):
         old = plistlib.loads((app / "Contents/Info.plist").read_bytes())
         if old.get("CFBundleIdentifier") != info["CFBundleIdentifier"]:
             raise ValueError("Refusing to replace an unrecognized app bundle.")
-    public = subprocess.check_output([updater, "key", private]).decode().strip()
+    public = subprocess.check_output([updater, "key", keys]).decode().strip()
     if len(base64.b64decode(public, validate=True)) != 32:
         raise ValueError("The update helper returned an invalid public key.")
     info["HelixUpdatePublicKey"] = public
@@ -318,13 +363,13 @@ def package(build, tools, out, private, fixture, requested, installed_copy):
             raise ValueError("Helix changed while building. Run the build again.")
         if update or (app.exists() and active(app)):
             if installed_copy:
-                if verified_record(updater, private, candidate) != receipt:
+                if verified_record(updater, keys, candidate) != receipt:
                     raise ValueError("The new build must use the installed app's signing team and channel.")
                 check_user_feed(feed, receipt)
             if old and old.get("HelixUpdatePublicKey") != public:
                 raise ValueError("The installed copy uses another update key or predates updates. "
                                  "Stop Helix Service and quit the interface before rebuilding it.")
-            run(updater, "stage", private, candidate, feed)
+            run(updater, "stage", keys, candidate, feed)
             manifest = feed / "latest.json"
             filename = json.loads(manifest.read_text())["release"]["file"]
             write_private(private / "staged.json", dict(digest=digest, build=number, file=filename,
@@ -357,15 +402,18 @@ def main():
     lock = os.open(private / "build.lock", flags if installing else flags | os.O_CREAT, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        keys = signing_directory(private.name)
+        move_legacy_key(private, keys, not installing or sys.argv[3] in ("install", "--undo"))
         if installing:
-            user_install(Path(sys.argv[2]), private, sys.argv[3])
+            user_install(Path(sys.argv[2]), private, keys, sys.argv[3])
             return
+        signing_directory(private.name, create=True)
         build, tools = map(Path, sys.argv[1:3])
         installed_copy = not fixture and (private / INSTALL_RECORD).exists()
         out = Path.home() / "Applications" if installed_copy else directory(ROOT / "dist")
         if fixture:
             out = directory(out / ".fixture.noindex")
-        package(build.resolve(), tools.resolve(), out, private, fixture, sys.argv[4] == "true", installed_copy)
+        package(build.resolve(), tools.resolve(), out, private, keys, fixture, sys.argv[4] == "true", installed_copy)
     finally:
         os.close(lock)
 
