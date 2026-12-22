@@ -560,7 +560,18 @@ struct BrowserChecks {
         }
         try await Task.sleep(for: .milliseconds(300))
         let capture = CommandLine.arguments.contains("--capture-fixture") && CGPreflightScreenCaptureAccess()
-        let id = try await field("Original")
+        let first = try await run("read")
+        guard let firstHeight = first["window_height"] as? CGFloat else { throw HelixBrowserError("Missing form size") }
+        let secure = try await run("inspect", ["x": 150, "y": firstHeight - 69])
+        let masked = secure["elements"] as? [[String: Any]]
+        try require(masked?.count == 1 && masked?.first?["role"] as? String == "protected" &&
+                    masked?.first?["id"] == nil && masked?.first?["value"] == nil,
+                    "A point inspection exposed a protected field")
+        let inspected = try await run("inspect", ["x": 150, "y": firstHeight - 149])
+        guard let items = inspected["elements"] as? [[String: Any]], items.count == 1,
+              items[0]["value"] as? String == "Original", let id = items[0]["id"] as? String else {
+            throw HelixBrowserError("Point inspection missed the first field")
+        }
         let changed = try await run("type", ["element": id, "text": "Ada"])
         try require(changed["matches"] as? Bool == true, "Actual AX change not confirmed")
         let controls = try await run("read")["elements"] as? [[String: Any]]
