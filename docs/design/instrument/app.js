@@ -815,7 +815,10 @@ function renderIns() {
   const o2 = $('#out'); if (o2 && follow) o2.scrollTop = o2.scrollHeight;
   if ($('#map') && !braid) { braid = new Braid($('#map'), () => mapModel(S.chat), openItem); braid.onFocus = id => $$('.wk', body).forEach(w => w.classList.toggle('hot', w.dataset.w === id)); }
   if (braid) { braid.draw(0); drive(); }
+  edges();
 }
+const edges = () => [$('#insBody'), $('.tree')].forEach(el => { el.classList.toggle('more-up', el.scrollTop > 2); el.classList.toggle('more-down', el.scrollHeight - el.scrollTop - el.clientHeight > 2); });
+[$('#insBody'), $('.tree')].forEach(el => { el.addEventListener('scroll', edges, { passive: true }); new ResizeObserver(edges).observe(el); });
 function openItem(id) { if (!findItem(id)) return; S.item = id; S.tab = 'run'; S.ins = true; renderIns(); }
 function closeItem() { const id = S.item; S.item = null; renderIns(); $(`.wk [data-open="${id}"]`)?.focus({ preventScroll: true }); }
 function stepItem(d) { const l = itemsIn(S.chat); const i = l.findIndex(x => x.id === S.item); if (i < 0) return; openItem(l[(i + d + l.length) % l.length].id); }

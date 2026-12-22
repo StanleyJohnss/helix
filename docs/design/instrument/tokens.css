@@ -109,8 +109,8 @@ i[data-i]{display:contents}
 .hx.m .tick{opacity:0;stroke-dasharray:4 2.5}
 .hx.m[data-s=run] .tick{opacity:1;animation:tick .9s linear infinite}
 @keyframes tick{to{stroke-dashoffset:-13}}
-.hx.lg{width:36px;height:24px}
-.hx.lg svg{stroke-width:1.1}
+.hx.big{width:36px;height:24px}
+.hx.big svg{stroke-width:1.1}
 
 /* ---------- controls ---------- */
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:28px;padding:0 12px;border-radius:var(--r2);background:var(--fillc);font-weight:500;white-space:nowrap;transition:background-color var(--t1),scale var(--t1) var(--out)}
