@@ -26,6 +26,9 @@ struct HelixMarkdown: View {
 
 private struct MarkdownAnswer: View, Equatable {
     @State private var stream = MarkdownStream()
+    @State private var flow = MarkdownFlow()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var hover = MarkdownHover()
     let text: String
     let sources: [MarkdownSource]
@@ -72,11 +75,12 @@ private struct MarkdownAnswer: View, Equatable {
     // under the cursor. Keep the leading page and interactive blocks inline.
     // Only extend the last run so streaming preserves IDs and selections.
     private func groups(_ blocks: [MarkdownBlock]) -> [SectionGroup] {
+        let reveals = flow.update(blocks, streaming: streaming)
         var groups: [SectionGroup] = []
         for (index, block) in blocks.enumerated() {
             let previous = index > 0 ? blocks[index - 1] : nil
             let section = MarkdownSection(block: block, previous: previous, type: type, commentary: commentary,
-                                          caret: streaming && index == blocks.count - 1)
+                                          reveal: reduceMotion || voiceOver ? nil : reveals[index])
             let hosted: Bool
             switch block.kind {
             case .code, .table: hosted = false
@@ -135,13 +139,13 @@ private struct MarkdownSection: View, Equatable {
     let block: MarkdownBlock
     let type: HelixTypography
     let commentary: Bool
-    let caret: Bool
+    let reveal: MarkdownReveal?
     let gap: CGFloat
     let continuedQuotes: Int
 
-    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, commentary: Bool, caret: Bool = false) {
+    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, commentary: Bool, reveal: MarkdownReveal? = nil) {
         self.block = block
-        self.caret = caret
+        self.reveal = reveal
         self.type = type
         self.commentary = commentary
         guard let previous else { gap = 0; continuedQuotes = 0; return }
@@ -201,14 +205,14 @@ private struct MarkdownSection: View, Equatable {
     @ViewBuilder private var content: some View {
         switch block.kind {
         case .paragraph:
-            (Text(type.styled(block.content, at: type.size))
-                + Text(verbatim: caret ? "\u{2060}▍" : "").foregroundColor(.helixMint))
+            let color: Color = commentary || block.nesting.quoteIDs.isEmpty ? ink : .helixOutput
+            MarkdownInk(content: type.styled(block.content, at: type.size), ink: color, reveal: reveal)
                 .font(type.body).lineSpacing(type.leading)
-                .foregroundStyle(commentary || block.nesting.quoteIDs.isEmpty ? ink : .helixOutput)
+                .foregroundStyle(color)
                 .fixedSize(horizontal: false, vertical: true)
         case .heading(let level):
             let size = type.size + [6, 4, 2, 1, 0, 0][min(5, max(0, level - 1))]
-            Text(type.styled(block.content, at: size))
+            MarkdownInk(content: type.styled(block.content, at: size), ink: ink, reveal: reveal)
                 .font(type.heading(size)).lineSpacing(3)
                 .foregroundStyle(ink)
                 .fixedSize(horizontal: false, vertical: true)
