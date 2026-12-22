@@ -379,7 +379,7 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Questions", action: #selector(showQuestions), keyEquivalent: "3")
         view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
-        view.addItem(withTitle: "Usage and Activity", action: #selector(showUsage), keyEquivalent: "u")
+        view.addItem(withTitle: "Usage Details…", action: #selector(showUsage), keyEquivalent: "u")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Working Memory", action: #selector(showMemory), keyEquivalent: "").target = self
         view.addItem(withTitle: "Review Changes", action: #selector(showChanges), keyEquivalent: "").target = self
@@ -517,7 +517,7 @@ enum HelixRestartError: LocalizedError {
     @objc private func showUsage() {
         guard session.current else { return }
         showMain()
-        session.inspector = .usage
+        session.showUsage()
     }
     @objc private func showChanges() {
         guard session.current, let project = session.project else { return }

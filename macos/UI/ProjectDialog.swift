@@ -38,6 +38,12 @@ import SwiftUI
                     .keyboardShortcut(.defaultAction)
                     .disabled(!session.connected || directories == project.folderPaths || session.working.contains("folders"))
                 }
+            case .usage:
+                HelixUsageDetails(session: session)
+                HStack {
+                    Spacer()
+                    Button("Done") { session.dialog = nil }.keyboardShortcut(.defaultAction)
+                }
             case .update:
                 HelixUpdateDetails(session: session)
             case .deleteProject(let project):

@@ -373,7 +373,7 @@ import SwiftUI
                     case "questions": session.show(.questions)
                     case "scheduled": session.show(.scheduled)
                     case "settings": session.openSettings(step.string("pane"))
-                    case "usage": session.inspector = .usage
+                    case "usage": session.showUsage()
                     case "changes": session.inspector = .changes(session.projects.first?.recordID ?? "")
                     case "memory":
                         let version = step.number("revision")

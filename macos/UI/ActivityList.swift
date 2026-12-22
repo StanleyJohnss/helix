@@ -160,7 +160,7 @@ struct HelixActivityItem: Identifiable {
         .onDisappear { hover = false }
         .accessibilityLabel(presented ? "Hide panel" : "Show panel")
         .accessibilityValue("\(count) active")
-        .help(presented ? "Hide panel" : "Show activity, changes, memory and usage")
+        .help(presented ? "Hide panel" : "Show activity, changes and memory")
     }
 }
 

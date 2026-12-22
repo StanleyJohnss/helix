@@ -46,20 +46,11 @@ import SwiftUI
             case .shell(let saved): shell(saved).id(saved.id)
             case .changes(let project): HelixChangesPanel(session: session, project: project).id(project)
             // Until the chat has loaded, empty notes and zeros would be wrong.
-            case .memory where loading, .usage where loading:
+            case .memory where loading:
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             case .memory(let page):
                 HelixMemoryInspector(session: session, page: page)
                     .id(session.threadID)
-            case .usage:
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 15) {
-                        usage
-                    }
-                    .labeledContentStyle(HelixFigure())
-                    .padding(18)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
             }
         }
     }
@@ -164,19 +155,28 @@ import SwiftUI
                 .foregroundStyle(.secondary).padding(16)
         }
     }
+}
+
+@MainActor struct HelixUsageDetails: View {
+    @ObservedObject var session: HelixSession
+
+    var body: some View {
+        Text("Usage Details").font(.title2.weight(.semibold))
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                usage
+            }
+            .labeledContentStyle(HelixFigure())
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(height: 320)
+    }
 
     @ViewBuilder private var usage: some View {
         let runs = session.runs
         let records = runs.map { $0.object("usage") }
-        let input = records.reduce(0) { $0 + $1.number("input") }
-        let cached = records.reduce(0) { $0 + $1.number("cached") }
-        let output = records.reduce(0) { $0 + $1.number("output") }
-        let missing = records.reduce(0) { $0 + $1.number("missing") }
-        HStack {
-            Text("This chat").font(.headline)
-            Spacer()
-            if !session.fixture { Button("Manage usage") { HelixFormat.manageUsage() }.buttonStyle(.link) }
-        }
+        let chat = ChatUsage(runs)
+        Text("This chat").font(.headline)
         if records.contains(where: { $0["requests"] != nil }) {
             let requests = records.reduce(0) { $0 + $1.number("requests") }
             let duration = records.reduce(0) { $0 + $1.number("duration_ms") }
@@ -184,17 +184,16 @@ import SwiftUI
             LabeledContent("Combined request time", value: duration < 1000
                            ? "\(duration) ms" : HelixFormat.elapsed(duration / 1000))
         }
-        LabeledContent("Input tokens", value: input.formatted())
-        LabeledContent("Cached input", value: cached.formatted())
-        LabeledContent("Output tokens", value: output.formatted())
-        if missing == 0 && input > 0 {
-            let ratio = Double(cached) / Double(input)
-            LabeledContent("Cache share", value: ratio.formatted(.percent.precision(.fractionLength(1))))
+        LabeledContent("Input tokens", value: chat?.input?.formatted() ?? "—")
+        LabeledContent("Cached input", value: chat?.cached?.formatted() ?? "—")
+        LabeledContent("Output tokens", value: chat?.output?.formatted() ?? "—")
+        if let ratio = chat?.share {
+            LabeledContent("Cache hit rate", value: ratio.formatted(.percent.precision(.fractionLength(0...1))))
         }
         Text("Includes child agents. Cached tokens are part of input.")
             .font(.callout).foregroundStyle(.secondary)
-        if missing > 0 {
-            Text("Some usage data is missing for \(missing) requests. Totals may be incomplete.")
+        if chat?.partial == true {
+            Text("Some usage data is missing. Totals may be incomplete.")
                 .font(.callout).foregroundStyle(.secondary)
         }
         let tip = HelixDaily.shared.usage
@@ -233,7 +232,8 @@ import SwiftUI
                 if let last = counters["last_input"] as? NSNumber {
                     Text("Last model request · \(last.int64Value.formatted()) input tokens").font(.callout)
                 }
-                Text("\(counters.number("input")) in · \(counters.number("cached")) cached · \(counters.number("output")) out")
+                let totals = ChatUsage([run])
+                Text("\(totals?.input?.formatted() ?? "—") in · \(totals?.cached?.formatted() ?? "—") cached · \(totals?.output?.formatted() ?? "—") out")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -242,7 +242,7 @@ import SwiftUI
     }
 }
 
-/// A label with its value at the right edge, as in the Run section of Activity.
+/// A label with its value at the right edge.
 private struct HelixFigure: LabeledContentStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -310,15 +310,12 @@ private struct HelixFigure: LabeledContentStyle {
         } else if output.isEmpty && data.string("error").isEmpty {
             if !data.string("op").isEmpty {
                 Text(verbatim: data.string("op")).textSelection(.enabled)
-            } else if data.string("tool") == "help" {
-                Text("This older entry has no saved documentation.").foregroundStyle(.secondary)
             } else {
                 Text(verbatim: event.string("text")).textSelection(.enabled)
             }
         }
         if !output.isEmpty, output != data.string("error") {
-            HelixOutputBlock(label: data.string("tool") == "help" ? "Documentation" : "Output preview",
-                             text: output, documentation: data.string("tool") == "help", literal: literal)
+            HelixOutputBlock(label: "Output preview", text: output, literal: literal)
                 .defaultScrollAnchor(tail ? .bottom : .top)
         }
         if let error = data["error"] as? String { Text(verbatim: error).foregroundStyle(Color.helixBad).textSelection(.enabled) }
@@ -450,8 +447,34 @@ private struct HelixFigure: LabeledContentStyle {
     var body: some View {
         let data = event.object("data")
         let status = effectiveStatus
+        if data.string("tool") == "help" {
+            documentation(data, status: status)
+        } else {
+            disclosure(data, status: status)
+        }
+    }
+
+    private func documentation(_ data: HelixObject, status: String) -> some View {
+        let topic = data.string("topic")
+        let subject = topic.isEmpty || topic == "tools" ? "tool documentation" : topic + " documentation"
+        let label = switch status {
+        case "running": "Reading " + subject
+        case "cancelled": "Stopped reading " + subject
+        case "failed", "unknown": "Couldn’t read " + subject
+        default: "Read " + subject
+        }
+        return HStack(spacing: 8) {
+            HelixGlyph(.file).frame(width: 18)
+            Text(verbatim: label).font(.system(size: 13)).lineLimit(1)
+        }
+        .foregroundStyle(status == "failed" ? Color.helixBad : Color.helixMuted)
+        .frame(minHeight: 20)
+        .help(data.string("error"))
+    }
+
+    private func disclosure(_ data: HelixObject, status: String) -> some View {
         let running = status == "running"
-        VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: 9) {
             HelixLogButton(icon: HelixFormat.icon(event), title: readOnly && running ? data.string("title", title) : title,
                            open: expanded, failed: status == "failed", active: running, toggle: toggle)
             if expanded {
@@ -479,21 +502,15 @@ private struct HelixOutputBlock: View {
     @Environment(\.helixType) private var type
     let label: String
     let text: String
-    var documentation = false
     var literal = true
-    @State private var raw = false
     @State private var copied = false
 
     var body: some View {
-        let fields = documentation ? (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? HelixObject : nil
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text(label)
                 Spacer()
-                if fields != nil {
-                    Button(raw ? "Overview" : "JSON") { raw.toggle() }.buttonStyle(.plain)
-                }
-                let copyLabel = label == "Command" ? "Copy command" : documentation ? "Copy documentation" : "Copy output"
+                let copyLabel = label == "Command" ? "Copy command" : "Copy output"
                 HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : copyLabel, size: 22) {
                     HelixFormat.copy(text)
                     copied = true
@@ -508,8 +525,8 @@ private struct HelixOutputBlock: View {
             .font(type.medium(12))
             .foregroundStyle(Color.helixOutput)
             ViewThatFits(in: .vertical) {
-                content(fields).fixedSize(horizontal: false, vertical: true)
-                ScrollView { content(fields).padding(.trailing, 10) }
+                content.fixedSize(horizontal: false, vertical: true)
+                ScrollView { content.padding(.trailing, 10) }
                     .scrollBounceBehavior(.basedOnSize)
             }
             .frame(maxHeight: 218, alignment: .top)
@@ -517,34 +534,10 @@ private struct HelixOutputBlock: View {
         }
     }
 
-    @ViewBuilder private func content(_ fields: HelixObject?) -> some View {
-        if let fields, !raw {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(fields.keys.sorted(), id: \.self) { key in
-                    if let value = fields[key] {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(verbatim: key).font(type.medium(12.5))
-                                .foregroundStyle(Color.helixConversation)
-                            Text(verbatim: description(value)).font(type.regular(13))
-                                .foregroundStyle(Color.helixOutput)
-                        }
-                    }
-                }
-            }
-            .textSelection(.enabled)
+    private var content: some View {
+        Text(verbatim: text)
+            .font(literal ? .system(size: type.monoSize, design: .monospaced) : type.body)
+            .lineSpacing(3).textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            Text(verbatim: text)
-                .font(raw || literal ? .system(size: type.monoSize, design: .monospaced) : type.body)
-                .lineSpacing(3).textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func description(_ value: Any) -> String {
-        guard let object = value as? HelixObject else { return HelixFormat.json(value) }
-        return object.keys.sorted().filter { $0 != "op" }.compactMap { key in
-            object[key].map { key + " · " + HelixFormat.json($0) }
-        }.joined(separator: "\n")
     }
 }

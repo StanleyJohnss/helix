@@ -12,7 +12,6 @@ enum HelixMemoryPage: Equatable {
 enum HelixInspector {
     case activity(HelixActivityItem)
     case activityList
-    case usage
     case memory(HelixMemoryPage)
     case shell(HelixOperation)
     case changes(String)
@@ -25,7 +24,7 @@ enum HelixInspector {
     var isActivity: Bool {
         switch self {
         case .activityList, .activity: true
-        case .usage, .memory, .shell, .changes: false
+        case .memory, .shell, .changes: false
         }
     }
 
@@ -35,7 +34,6 @@ enum HelixInspector {
         switch self {
         case .activityList, .activity: .activity
         case .memory: .memory
-        case .usage: .usage
         case .changes(let id): !project.isEmpty && id == project ? .changes : nil
         case .shell: nil
         }
@@ -43,9 +41,11 @@ enum HelixInspector {
 }
 
 enum HelixDialog: Identifiable {
+    case usage
     case newProject, linkProject(String), projectFolders(HelixObject), update, deleteProject(HelixObject), deleteThread(HelixObject)
     var id: String {
         switch self {
+        case .usage: return "usage"
         case .newProject: return "new"
         case .linkProject(let id): return "link-" + id
         case .projectFolders(let record): return "folders-" + record.recordID
@@ -197,7 +197,6 @@ enum HelixDialog: Identifiable {
         case .activity: showActivity()
         case .changes: inspector = .changes(projectID)
         case .memory: inspector = .memory(.current)
-        case .usage: inspector = .usage
         }
     }
 
@@ -250,6 +249,13 @@ enum HelixDialog: Identifiable {
         inspector = nil
         closeActivity()
     }
+
+    func showUsage() {
+        guard current, dialog == nil else { return }
+        closeSettings()
+        dialog = .usage
+    }
+
     @Published var dialog: HelixDialog?
     @Published var sidebar = true
     @Published var searchRequest: UUID?

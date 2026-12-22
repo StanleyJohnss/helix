@@ -42,7 +42,6 @@ extension HelixPanelTab {
         case .activity: .strand
         case .changes: .merge
         case .memory: .memory
-        case .usage: .gauge
         }
     }
 }

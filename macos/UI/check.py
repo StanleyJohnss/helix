@@ -148,22 +148,22 @@ def standalone(home):
         section("add", name="Later"), layout("move", group="projects", to=0), layout("hide", group="pinned"),
         layout("show", group="running"), layout("edit", on=True), {"cmd": "escape"},
         {"cmd": "show", "thread": linked["thread"]}, layout("tab", group="changes"), view,
-        {"cmd": "show", "thread": other["thread"]}, view, layout("tab", group="usage"), view,
+        {"cmd": "show", "thread": other["thread"]}, view, layout("tab", group="memory"), view,
         {"cmd": "show", "thread": linked["thread"]}, view,
         {"cmd": "assignProject"}, view, {"cmd": "assignProject", "args": project},
         layout("moveTab", group="memory", to=0), layout("hideTab", group="activity"),
     ])
-    changes, plain, usage, returned, unlinked = [v for v in arranged if "panel_tabs" in v]
+    changes, plain, memory, returned, unlinked = [v for v in arranged if "panel_tabs" in v]
     assert changes["order"][0] == "projects" and changes["order"][2] == "needs" and "running" in changes["order"]
     assert "pinned" not in changes["order"] and len(changes["order"]) == 5
-    assert changes["tab"] == returned["tab"] == "changes" and usage["tab"] == "usage"
+    assert changes["tab"] == returned["tab"] == "changes" and memory["tab"] == "memory"
     assert plain["tab"] not in ("", "changes") and "changes" not in plain["panel_tabs"]
     assert unlinked["tab"] == "activity" and "changes" not in unlinked["panel_tabs"]
     kept, usual = [v for v in interface(home, [
         {"cmd": "show", "thread": other["thread"]}, view, section("remove", section="Later"), layout("reset"),
         layout("moveTab", group="activity", to=0), layout("showTab", group="activity"), view,
     ]) if "panel_tabs" in v]
-    assert kept["order"] == changes["order"] and kept["panel_tabs"] == ["memory", "usage"]
+    assert kept["order"] == changes["order"] and kept["panel_tabs"] == ["memory"]
     assert usual["order"] == ["needs", "pinned", "projects", "chats"]
     # The open chat gives way when it is put away, Undo opens it again, and a new task brings a chat back.
     away = {"cmd": "archive", "args": {"thread": other["thread"]}}
@@ -180,7 +180,7 @@ def standalone(home):
     assert kept["sidebar_archived"] == [other["thread"]] and kept["thread"] != other["thread"], (kept["thread"], kept["sidebar_archived"], other["thread"], linked["thread"])
     assert not back["sidebar_archived"] and other["thread"] in back["sidebar_chats"]
     print("Passed the archive with Undo, a relaunch and a new message")
-    assert usual["panel_tabs"] == ["activity", "memory", "usage"]
+    assert usual["panel_tabs"] == ["activity", "memory"]
     print("Passed arranged sidebar groups, panel tabs and the tab of each chat")
     # Settings cover the chat in the same window and give it back unchanged.
     covered = interface(home, [
@@ -354,10 +354,10 @@ def tool_history(home, project):
         {"cmd": "history", "level": "step", "align": False},
         {"cmd": "inspect"}])
     detail, chat = result[-3:-1]
-    assert detail["id"] in chat["inline_details"] and not chat["inspector"]
-    assert chat["pinned"], "Expanding a tool unexpectedly stopped following the task"
+    assert detail["id"] not in chat["inline_details"] and not chat["inspector"]
+    assert chat["pinned"], "A documentation row unexpectedly stopped following the task"
     assert "timeout_secs" in detail["output"]
-    print("Passed inline tool disclosure with the returned documentation")
+    print("Passed noninteractive help row with the original documentation preserved")
 
 
 def agent_history(home, project):

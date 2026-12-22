@@ -673,8 +673,9 @@ pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bo
                 } else {
                     "assistant"
                 };
-                let data =
-                    json!({"citations":citations,"phase":item["phase"],"public_research":public});
+                // The first streamed fragment already has its own event time.
+                let data = json!({"citations":citations,"phase":item["phase"],
+                    "public_research":public,"completed_at":now()});
                 event_once(db, &r.id, kind, &text, data.clone(), Some(&source))?;
                 db.execute(
                     "UPDATE events SET kind=?,text=?,data=? WHERE run=? AND source=?",

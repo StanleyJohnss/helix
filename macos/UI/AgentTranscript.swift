@@ -237,7 +237,7 @@ private extension Dictionary where Key == String, Value == Any {
             bubble("You", text, copy: true)
         } else if kind == "assistant" || kind == "commentary" {
             HelixMarkdown(text: text, citations: data.rows("citations"),
-                          commentary: kind == "commentary", streaming: data.flag("streaming"))
+                          commentary: kind == "commentary", streaming: data.flag("streaming"), answeredAt: event.answeredAt)
         } else if kind == "summary" {
             HelixReasoningSummary(event: event, onInspect: onInspect)
         } else if kind == "error" {

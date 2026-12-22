@@ -11,6 +11,10 @@ extension Dictionary where Key == String, Value == Any {
     func rows(_ key: String) -> [HelixObject] { self[key] as? [HelixObject] ?? [] }
     func strings(_ key: String) -> [String] { self[key] as? [String] ?? [] }
     var recordID: String { string("id") }
+    var answeredAt: Int64 {
+        let completed = object("data").number("completed_at")
+        return completed > 0 ? completed : number("at")
+    }
     var isActive: Bool { ["ready", "running", "waiting", "paused"].contains(string("status")) }
 }
 
@@ -31,14 +35,6 @@ enum HelixFormat {
 
     static func date(_ stamp: Int64) -> String {
         Date(timeIntervalSince1970: TimeInterval(stamp)).formatted(date: .abbreviated, time: .standard)
-    }
-
-    static func json(_ value: Any) -> String {
-        if let value = value as? String { return value }
-        guard let data = try? JSONSerialization.data(
-            withJSONObject: value, options: [.prettyPrinted, .fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]
-        ) else { return "" }
-        return String(decoding: data, as: UTF8.self)
     }
 
     static func webURL(_ string: String) -> URL? {

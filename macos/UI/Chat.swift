@@ -38,6 +38,7 @@ struct HelixRow: Identifiable {
             draft.expanded[owner] = true
             draft.expanded[id] = newState
         case .command, .step:
+            guard record.object("data").string("tool") != "help" else { return }
             newState = open ?? !(draft.expanded[id] == true)
             draft.expanded[owner] = true
             draft.expanded[id] = newState
@@ -603,9 +604,6 @@ struct HelixRow: Identifiable {
             switch data.string("tool") {
             case "memory": return "Saved context"
             case "jobs": return "Background work"
-            case "help":
-                let topic = data.string("topic")
-                return topic.isEmpty ? "Tool details" : "Read " + topic + " documentation"
             case "extensions": return "Extension"
             case "schedule": return "Schedule"
             default: break
@@ -723,7 +721,8 @@ struct HelixRow: Identifiable {
         case .note, .answer:
             let data = item.object("data")
             HelixMarkdown(text: item.string("text"), citations: data.rows("citations"),
-                          commentary: item.string("kind") == "commentary", streaming: data.flag("streaming"))
+                          commentary: item.string("kind") == "commentary", streaming: data.flag("streaming"),
+                          answeredAt: item.answeredAt)
                 .padding(.top, row.isStep ? 0 : 8)
         case .research:
             let links = item.object("data").rows("citations")
