@@ -63,12 +63,36 @@ private struct HelixMotionModifier<V: Equatable>: ViewModifier {
     func body(content: Content) -> some View { content.animation(reduceMotion ? nil : animation, value: value) }
 }
 
+extension EnvironmentValues {
+    @Entry var helixWindowVisible = true
+}
+
+/// Some stacks deliberately keep offscreen rows mounted for scroll stability
+/// and keyboard navigation. Only loop while the mark can be seen.
+struct HelixVisibleMotion<Content: View>: View {
+    @ViewBuilder let content: (Bool) -> Content
+    @Environment(\.helixWindowVisible) private var windowVisible
+    @State private var inViewport = true
+
+    var body: some View {
+        content(windowVisible && inViewport)
+            .onGeometryChange(for: Bool.self) { geometry in
+                guard let viewport = geometry.bounds(of: .scrollView) else { return true }
+                return viewport.intersects(CGRect(origin: .zero, size: geometry.size))
+            } action: { inViewport = $0 }
+    }
+}
+
 private struct HelixLitModifier: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func body(content: Content) -> some View {
         content.overlay {
             if !reduceMotion {
-                HelixSweep().mask { content }.allowsHitTesting(false).accessibilityHidden(true)
+                HelixVisibleMotion { visible in
+                    if visible { HelixSweep().mask { content } } else { Color.clear }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
     }

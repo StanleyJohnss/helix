@@ -16,12 +16,14 @@ import SwiftUI
         _following = State(initialValue: item.active)
     }
 
-    private var root: HelixObject? { session.runs.last { $0.string("parent").isEmpty } }
+    private var root: HelixObject? { session.latestRoot }
 
     /// The agent that started this work, or nil when Helix did.
     private var owner: HelixActivityItem? {
         let id = item.kind == .command ? item.run : item.record.string("parent")
-        return HelixActivityItem.items(.subagent, in: session).first { $0.id == id && $0.id != item.id }
+        guard session.current, !session.composingNewChat, session.threadID == item.thread, id != item.id,
+              let row = session.snapshot.rows("subagents").first(where: { $0.recordID == id }) else { return nil }
+        return HelixActivityItem(kind: .subagent, record: row, thread: item.thread)
     }
 
     var body: some View {
@@ -159,7 +161,7 @@ import SwiftUI
     private var origin: String {
         if let owner { return "Started by “\(owner.title)”" }
         if item.kind == .subagent, let model = root?.string("model"), !model.isEmpty,
-           session.runs.first(where: { $0.recordID == item.run })?.string("model") == model {
+           session.run(id: item.run)?.string("model") == model {
             return "Same model as Helix"
         }
         return "Started by Helix"
@@ -175,7 +177,7 @@ import SwiftUI
             .foregroundStyle(Color.helixMuted)
             .frame(maxWidth: .infinity, alignment: .leading)
             if item.kind == .subagent, !compact,
-               let child = session.runs.first(where: { $0.recordID == item.run }), !child.string("cwd").isEmpty {
+               let child = session.run(id: item.run), !child.string("cwd").isEmpty {
                 HelixIconButton("folder", "Show Working Folder", size: 26) { reveal(child) }
                     .help(child.string("cwd"))
             }
@@ -214,7 +216,7 @@ import SwiftUI
 
     private func reveal(_ child: HelixObject) {
         // A chat may have moved to another project since this run.
-        guard let current = session.runs.first(where: { $0.recordID == child.recordID }),
+        guard let current = session.run(id: child.recordID),
               let folder = HelixLocalFolder.existing(current.string("cwd")) else {
             session.failure = "This working folder is unavailable."
             return

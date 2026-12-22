@@ -81,9 +81,30 @@ enum HelixDialog: Identifiable {
             questionsByThread = Dictionary(grouping: questions) { $0.string("thread") }
             approvals = HelixApprovals.pending(snapshot)
             approvalsByThread = Dictionary(grouping: approvals) { $0.string("thread") }
+            let priorCount = currentRuns.count
             currentRuns = snapshot.rows("runs")
-            agentHues = Dictionary(currentRuns.lazy.filter { !$0.string("parent").isEmpty }.enumerated()
-                .map { ($0.element.recordID, HelixHue.agent($0.offset)) }, uniquingKeysWith: { first, _ in first })
+            if snapshot["runs_after"] as? NSNumber == nil || currentRuns.count < priorCount {
+                runPositions.removeAll()
+                rootPositions.removeAll()
+                agentHues.removeAll()
+                childCounts.removeAll()
+                familyPositions.removeAll()
+            }
+            // Run IDs, parents and insertion order are immutable within a chat.
+            for index in runPositions.count..<currentRuns.count {
+                let run = currentRuns[index]
+                runPositions[run.recordID] = index
+                let parent = run.string("parent")
+                if parent.isEmpty {
+                    rootPositions.append(index)
+                } else {
+                    childCounts[parent, default: 0] += 1
+                    familyPositions[run.string("root_run", parent), default: []].append(index)
+                    agentHues[run.recordID] = HelixHue.agent(agentHues.count)
+                }
+            }
+            events = snapshot.rows("events")
+            snapshotVersion &+= 1
         }
     }
     private(set) var projects: [HelixObject] = []
@@ -93,6 +114,12 @@ enum HelixDialog: Identifiable {
     private(set) var approvals: [HelixObject] = []
     private var approvalsByThread: [String: [HelixObject]] = [:]
     private var currentRuns: [HelixObject] = []
+    private var runPositions: [String: Int] = [:]
+    private var familyPositions: [String: [Int]] = [:]
+    private(set) var childCounts: [String: Int] = [:]
+    private(set) var rootPositions: [Int] = []
+    private(set) var events: [HelixObject] = []
+    private(set) var snapshotVersion: UInt64 = 0
     /// An agent keeps the color of its place in the chat, including after a
     /// restart and after it leaves the recent activity list.
     private(set) var agentHues: [String: HelixHue] = [:]
@@ -237,7 +264,21 @@ enum HelixDialog: Identifiable {
     var hasEarlier: Bool { current && !composingNewChat && snapshot.flag("has_earlier") }
     var runs: [HelixObject] { current && !composingNewChat ? currentRuns : [] }
     var followups: [HelixObject] { current && !composingNewChat ? snapshot.rows("followups") : [] }
-    var active: HelixObject? { runs.last { $0.isActive && $0.string("parent").isEmpty } }
+    var active: HelixObject? {
+        guard current, !composingNewChat, let index = rootPositions.last(where: { currentRuns[$0].isActive }) else { return nil }
+        return currentRuns[index]
+    }
+
+    func run(id: String) -> HelixObject? {
+        guard current, !composingNewChat, let index = runPositions[id] else { return nil }
+        return currentRuns[index]
+    }
+
+    func family(of root: String) -> [HelixObject] {
+        guard let lead = run(id: root) else { return [] }
+        return [lead] + (familyPositions[root] ?? []).map { currentRuns[$0] }
+    }
+
     var connected: Bool { !snapshot.isEmpty && !stopped && offline == nil }
     var selectedModel: HelixObject {
         let choice = active?.string("model") ?? threadID.flatMap { drafts[$0]?.model } ?? ""
@@ -351,7 +392,10 @@ enum HelixDialog: Identifiable {
         if composingNewChat { args["draft"] = true }
         if !force, let cursor {
             args["cursor"] = cursor
-            if current, !composingNewChat, let last = snapshot.rows("events").last { args["after_event"] = last.number("id") }
+            if current, !composingNewChat, let last = events.last {
+                args["after_event"] = last.number("id")
+                args["run_deltas"] = true
+            }
         }
         do {
             let value = try await transport.send("snapshot", args)
@@ -384,12 +428,32 @@ enum HelixDialog: Identifiable {
                       let first = next.rows("events").first?.number("id") {
                 // Only retain a prefix if the pages have a known shared event.
                 // A connection gap larger than a page must not hide a hole.
-                let previous = snapshot.rows("events")
+                let previous = events
                 if let overlap = previous.firstIndex(where: { $0.number("id") == first }) {
                     next["events"] = Array(previous.prefix(overlap)) + next.rows("events")
                     next["artifacts"] = artifacts(snapshot, adding: next)
                     next["has_earlier"] = hasEarlier
                 }
+            }
+            // While following a long run, move cold pages back behind Show
+            // earlier activity. Never drop a reader's anchor or an interactive
+            // document whose live page can contain unsaved state.
+            let pageSize = Int(next.number("page_events"))
+            if let id = threadID, current, next.string("thread") == id,
+               !loadingEarlier, locating == nil, drafts[id]?.pinned == true,
+               pageSize > 0, let merged = next["events"] as? [HelixObject],
+               merged.count / 2 >= pageSize, merged.last?.number("id") != events.last?.number("id"),
+               next.rows("artifacts").isEmpty {
+                next["events"] = Array(merged.suffix(pageSize))
+                next["has_earlier"] = true
+            }
+            if let since = (next["runs_after"] as? NSNumber)?.int64Value {
+                guard current, threadID == next.string("thread"),
+                      since == (args["cursor"] as? Int64), next["events_after"] is NSNumber else {
+                    reload()
+                    return
+                }
+                next["runs"] = mergeRuns(next.rows("runs"))
             }
             apply(next)
             if !updateHealthy, next["update"] != nil {
@@ -416,10 +480,25 @@ enum HelixDialog: Identifiable {
         }
     }
 
+    // Service rows are in insertion order. An existing run keeps its slot,
+    // including late usage updates after completion. Index each ID once.
+    private func mergeRuns(_ delta: [HelixObject]) -> [HelixObject] {
+        guard !delta.isEmpty else { return currentRuns }
+        var result = currentRuns
+        for run in delta {
+            if let index = runPositions[run.recordID] {
+                result[index] = run
+            } else {
+                result.append(run)
+            }
+        }
+        return result
+    }
+
     /// Streams can revise earlier events as well as append events. A delta
     /// with the wrong boundary must never be applied to a different history.
     private func merge(_ delta: [HelixObject], after boundary: Int64) -> [HelixObject]? {
-        var events = snapshot.rows("events")
+        var events = self.events
         guard events.last?.number("id") == boundary else { return nil }
         for event in delta {
             let id = event.number("id")
@@ -460,13 +539,13 @@ enum HelixDialog: Identifiable {
     @discardableResult
     func loadEarlier() async -> Bool {
         guard let id = threadID, connected, hasEarlier, !loadingEarlier, !restarting,
-              let before = snapshot.rows("events").first?.number("id") else { return false }
+              let before = self.events.first?.number("id") else { return false }
         loadingEarlier = true
         defer { loadingEarlier = false }
         do {
             let response = try await transport.send("history.before", ["thread": id, "before": before])
             guard !Task.isCancelled, current, threadID == id, !stopped, !restarting,
-                  snapshot.rows("events").first?.number("id") == before else { return false }
+                  self.events.first?.number("id") == before else { return false }
             guard let page = response as? HelixObject, page.string("thread") == id,
                   let events = page["events"] as? [HelixObject], page["artifacts"] is [HelixObject],
                   let earlier = page["has_earlier"] as? Bool, !earlier || !events.isEmpty
@@ -478,7 +557,7 @@ enum HelixDialog: Identifiable {
                 last = number
             }
             var next = snapshot
-            next["events"] = events + snapshot.rows("events")
+            next["events"] = events + self.events
             next["artifacts"] = artifacts(page, adding: snapshot)
             next["has_earlier"] = earlier
             snapshot = next

@@ -1,9 +1,16 @@
 import AppKit
 import SwiftUI
 
+// Occlusion is independent of focus. Background work continues even when
+// another window completely covers the chat.
+@MainActor @Observable final class HelixWindowVisibility {
+    var visible = false
+}
+
 @MainActor
 struct HelixWindow: View {
     @ObservedObject var session: HelixSession
+    let visibility: HelixWindowVisibility
     @ObservedObject private var browser = HelixBrowserBroker.shared
     @ObservedObject private var quickOpen = HelixQuickOpenState.shared
     @State private var preferredBrowserWidth: CGFloat?
@@ -162,6 +169,7 @@ struct HelixWindow: View {
         }
         .font(typography.regular(13))
         .environment(\.helixType, typography)
+        .environment(\.helixWindowVisible, visibility.visible)
         .background(Color.helixCanvas)
         .helixStandardSurface()
         .modifier(HelixInks())

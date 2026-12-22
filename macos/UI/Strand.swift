@@ -82,8 +82,10 @@ struct HelixStrand: View {
         // shape is drawn over it. A row that scrolls in shows its final shape.
         ZStack {
             if state == .run {
-                HelixTurning(hue: hue, tone: onSelection, moving: !reduceMotion)
-                    .transition(.modifier(active: HelixFlat(amount: 0), identity: HelixFlat(amount: 1)))
+                HelixVisibleMotion { visible in
+                    HelixTurning(hue: hue, tone: onSelection, moving: visible && !reduceMotion)
+                }
+                .transition(.modifier(active: HelixFlat(amount: 0), identity: HelixFlat(amount: 1)))
             } else if state == .ask {
                 ZStack {
                     Circle().fill(color).frame(width: 12, height: 12)

@@ -36,12 +36,11 @@ import SwiftUI
     @Environment(\.isEnabled) private var enabled
 
     /// Nil when the chat has no run, or when its work never left the main strand.
-    init?(session: HelixSession, hot: Binding<String?> = .constant(nil), pick: @escaping (String) -> Void = { _ in }) {
-        guard session.current, let run = session.runs.last(where: { $0.string("parent").isEmpty }) else { return nil }
+    init?(session: HelixSession, run: HelixObject, family: [HelixObject], items: [HelixActivityItem],
+          hot: Binding<String?>, pick: @escaping (String) -> Void) {
         let id = run.recordID
-        let family = Set(session.runs.filter { $0.string("root_run", id) == id || $0.recordID == id }.map(\.recordID))
-        let items = (HelixActivityItem.items(.subagent, in: session) + HelixActivityItem.items(.command, in: session))
-            .filter { family.contains($0.run) && $0.record.number("started") >= run.number("started") }
+        let members = Set(family.map(\.recordID))
+        let items = items.filter { members.contains($0.run) && $0.record.number("started") >= run.number("started") }
             .sorted { $0.record.number("started") < $1.record.number("started") }
         guard !items.isEmpty else { return nil }
         let end = run.isActive ? nil : Double(run.number("ended"))
@@ -49,7 +48,7 @@ import SwiftUI
 
         var waits: [ClosedRange<Double>] = []
         var open: Double?
-        for event in session.snapshot.rows("events") where event.string("run") == id {
+        for event in session.events where event.string("run") == id {
             let at = Double(event.number("at"))
             if event.object("data").string("phase") == "waiting" {
                 open = open ?? at
@@ -84,19 +83,28 @@ import SwiftUI
     }
 
     var body: some View {
-        // A fixed start and whole seconds keep other updates from redrawing it.
-        TimelineView(.periodic(from: Date(timeIntervalSince1970: model.start), by: model.end == nil ? 1 : 3600)) { frame in
-            let now = model.end ?? frame.date.timeIntervalSince1970.rounded(.down)
-            ZStack {
-                Canvas { context, size in axis(context, size, now: now) }
-                HelixBraid(model: model, now: now, hot: hot, enabled: enabled, moving: !reduceMotion && enabled,
-                           reduceMotion: reduceMotion, pick: pick)
+        HelixVisibleMotion { visible in
+            if visible && enabled && model.end == nil {
+                // A fixed start and whole seconds keep other updates from redrawing it.
+                TimelineView(.periodic(from: Date(timeIntervalSince1970: model.start), by: 1)) { frame in
+                    chart(at: frame.date.timeIntervalSince1970.rounded(.down), moving: !reduceMotion)
+                }
+            } else {
+                chart(at: model.end ?? Date.now.timeIntervalSince1970.rounded(.down), moving: false)
             }
         }
         .frame(height: 24 + CGFloat(model.rows) * 17 + 20)
         .accessibilityElement()
         .accessibilityLabel("Run timeline")
         .accessibilityValue("\(model.lanes.count) agents and commands")
+    }
+
+    private func chart(at now: Double, moving: Bool) -> some View {
+        ZStack {
+            Canvas { context, size in axis(context, size, now: now) }
+            HelixBraid(model: model, now: now, hot: hot, enabled: enabled, moving: moving,
+                       reduceMotion: reduceMotion, pick: pick)
+        }
     }
 
     private func axis(_ context: GraphicsContext, _ size: CGSize, now: Double) {

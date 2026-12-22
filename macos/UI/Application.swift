@@ -46,6 +46,7 @@ enum HelixRestartError: LocalizedError {
 @MainActor final class HelixDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation {
     let session = HelixSession()
     private var main: NSWindow!
+    private let visibility = HelixWindowVisibility()
     private var item: NSStatusItem?
     private var serviceAction: NSMenuItem?
     private var notificationAction: NSMenuItem?
@@ -139,7 +140,7 @@ enum HelixRestartError: LocalizedError {
         session.readingWindow = { [weak main] in
             main?.isKeyWindow == true && main?.occlusionState.contains(.visible) == true
         }
-        let host = NSHostingView(rootView: HelixWindow(session: session))
+        let host = NSHostingView(rootView: HelixWindow(session: session, visibility: visibility))
         host.safeAreaRegions = []
         host.sizingOptions = []
         host.wantsLayer = true
@@ -280,7 +281,11 @@ enum HelixRestartError: LocalizedError {
         measureControls()
         session.markViewed()
     }
-    func windowDidChangeOcclusionState(_ notification: Notification) { session.markViewed() }
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === main else { return }
+        visibility.visible = window.occlusionState.contains(.visible)
+        session.markViewed()
+    }
 
     func windowWillClose(_ notification: Notification) {
         if let window = notification.object as? NSWindow, window === main {

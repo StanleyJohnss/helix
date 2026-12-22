@@ -54,24 +54,32 @@ struct HelixRow: Identifiable {
         var receipts: [String: HelixObject] = [:], jobs: [String: HelixObject] = [:]
         var tools = Set<String>(), workspace = Set<String>()
         for event in events {
+            let kind = event.string("kind")
+            if kind == "job" {
+                let data = event.object("data")
+                if !data.string("job").isEmpty { jobs[data.string("job")] = data }
+                continue
+            }
+            guard kind == "tool" || kind == "result" else { continue }
             let data = event.object("data")
             let operation = data.string("operation_id")
-            if event.string("kind") == "job" && !data.string("job").isEmpty {
-                jobs[data.string("job")] = data
-            }
             guard !operation.isEmpty else { continue }
-            if event.string("kind") == "result" { receipts[operation] = event }
-            if event.string("kind") == "tool" {
+            if kind == "result" {
+                receipts[operation] = event
+            } else {
                 tools.insert(operation)
                 if data.string("tool") == "workspace" { workspace.insert(operation) }
             }
         }
         return events.compactMap { event in
+            switch event.string("kind") {
+            case "result": return tools.contains(event.object("data").string("operation_id")) ? nil : event
+            case "job": return workspace.contains(event.object("data").string("job")) ? nil : event
+            case "tool": break
+            default: return event
+            }
             var data = event.object("data")
             let operation = data.string("operation_id")
-            if event.string("kind") == "result" && tools.contains(operation) { return nil }
-            if event.string("kind") == "job" && workspace.contains(data.string("job")) { return nil }
-            guard event.string("kind") == "tool" else { return event }
             if data.string("tool") == "research" && receipts[operation] == nil { return nil }
             var merged = event
             if let receipt = receipts[operation] {
@@ -100,16 +108,27 @@ struct HelixRow: Identifiable {
     @MainActor private static func agentItems(_ session: HelixSession) -> [String: HelixActivityItem] {
         guard session.current, let thread = session.threadID else { return [:] }
         var items = Dictionary(uniqueKeysWithValues: HelixActivityItem.items(.subagent, in: session).map { ($0.run, $0) })
-        let older = session.runs.filter {
-            !$0.string("parent").isEmpty && $0.string("thread") == thread && items[$0.recordID] == nil
-        }
-        guard !older.isEmpty else { return items }
+        guard session.runs.count > session.rootPositions.count + items.count else { return items }
+        // A cold run only needs a row if this page refers to it. In particular
+        // a parent receipt can be visible without the original assignment.
+        var referenced = Set<String>()
         var assignments: [String: HelixObject] = [:]
-        for event in session.snapshot.rows("events")
-        where event.string("kind") == "activity" && event.object("data").string("tool") == "agent" {
-            assignments[event.string("run")] = event
+        for event in session.events {
+            let id = event.string("run")
+            referenced.insert(id)
+            switch event.string("kind") {
+            case "activity" where event.object("data").string("tool") == "agent":
+                assignments[id] = event
+            case "job":
+                referenced.insert(event.object("data").string("child"))
+            case "tool", "result":
+                referenced.insert(event.object("data").string("operation_id"))
+            default: break
+            }
         }
-        for var child in older {
+        for id in referenced where !id.isEmpty && items[id] == nil {
+            guard var child = session.run(id: id), !child.string("parent").isEmpty,
+                  child.string("thread") == thread else { continue }
             if let assignment = assignments[child.recordID] {
                 child["event"] = assignment
                 child["title"] = assignment.string("text")
@@ -125,26 +144,48 @@ struct HelixRow: Identifiable {
     @MainActor static func make(_ session: HelixSession, expanded: [String: Bool]) -> [HelixRow] {
         guard session.current, !session.composingNewChat else { return [] }
         let runs = session.runs
-        let parents = Dictionary(uniqueKeysWithValues: runs.map { ($0.recordID, $0.string("parent")) })
-        let statuses = Dictionary(uniqueKeysWithValues: runs.map { ($0.recordID, $0.string("status")) })
+        var owners: [String: String] = [:]
         func root(_ run: String) -> String {
+            if let owner = owners[run] { return owner }
             var owner = run
             for _ in 0..<16 {
-                guard let parent = parents[owner], !parent.isEmpty else { break }
+                guard let parent = session.run(id: owner)?.string("parent"), !parent.isEmpty else { break }
                 owner = parent
             }
+            owners[run] = owner
             return owner
         }
-        let events = Dictionary(grouping: session.snapshot.rows("events")) { root($0.string("run")) }
+        let agents = agentItems(session)
+        // The assignment anchors a single child row. Leave the child's tool
+        // payloads and receipts in its own transcript instead of merging and
+        // immediately discarding them here. A page missing the assignment
+        // still needs normal receipt matching to find its first visible row.
+        var assigned = Set<String>()
+        var events: [String: [HelixObject]] = [:]
+        for event in session.events {
+            let run = event.string("run")
+            if assigned.contains(run) {
+                switch event.string("kind") {
+                case "ask", "artifact", "error": break
+                default: continue
+                }
+            } else if agents[run] != nil, event.string("kind") == "activity", event.object("data").string("tool") == "agent",
+                      session.run(id: root(run))?.string("stage") != "streaming" {
+                // A streaming root uses the last merged event to choose whether
+                // to draw its live tail, even when that event belongs to a child.
+                assigned.insert(run)
+            }
+            events[root(run), default: []].append(event)
+        }
         // Open decisions live with the composer, including when the original
         // event has scrolled out of the service's current window.
         let questions = Dictionary(grouping: session.snapshot.rows("questions").filter {
             $0.string("status") != "open"
         }) { root($0.string("run")) }
         let artifacts = Dictionary(grouping: session.snapshot.rows("artifacts")) { root($0.string("run")) }
-        let agents = agentItems(session)
         var rows: [HelixRow] = []
-        for run in runs where run.string("parent").isEmpty {
+        for index in session.rootPositions {
+            let run = runs[index]
             let id = run.recordID
             if session.hasEarlier && !run.isActive && events[id] == nil && artifacts[id] == nil { continue }
             let visible = expanded[id] ?? run.isActive
@@ -205,7 +246,7 @@ struct HelixRow: Identifiable {
                     }
                     if !["ask", "artifact", "error"].contains(kind) { continue }
                 }
-                if let operation = HelixOperation(event, runStatus: statuses[runID] ?? "") {
+                if let operation = HelixOperation(event, runStatus: isRoot ? run.string("status") : session.run(id: runID)?.string("status") ?? "") {
                     disclosure = true
                     if !operation.isWeb { commands += 1 }
                     if !visible { continue }
@@ -268,7 +309,7 @@ struct HelixRow: Identifiable {
                 add(.error, "failure-" + id, ["text": run.string("error")])
             }
             if run.isActive || disclosure || ["failed", "cancelled"].contains(run.string("status")) {
-                let helpers = runs.lazy.filter { $0.string("parent") == id }.count
+                let helpers = session.childCounts[id] ?? 0
                 HelixRail.lay(&rows, from: start)
                 // The first page of a long chat holds only part of an old run's steps.
                 let summary = [helpers == 0 ? "" : helpers == 1 ? "1 agent" : "\(helpers) agents",
@@ -287,6 +328,23 @@ struct HelixRow: Identifiable {
     }
 }
 
+/// Geometry and local controls can redraw many times between snapshots.
+/// Keep just the current chat's last projection for the lifetime of its view.
+@MainActor private final class HelixTranscriptRows {
+    private var revision: UInt64?
+    private var expanded: [String: Bool] = [:]
+    private var rows: [HelixRow] = []
+
+    func current(_ session: HelixSession, expanded: [String: Bool]) -> [HelixRow] {
+        if revision != session.snapshotVersion || self.expanded != expanded {
+            rows = HelixRow.make(session, expanded: expanded)
+            revision = session.snapshotVersion
+            self.expanded = expanded
+        }
+        return rows
+    }
+}
+
 @MainActor struct HelixChat: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
@@ -296,6 +354,7 @@ struct HelixRow: Identifiable {
     private var expanded: [String: Bool] { draft.expanded }
     /// The daily card of this empty chat has been on screen.
     @State private var dailySeen = false
+    @State private var transcript = HelixTranscriptRows()
     @State private var away = false
     @State private var seeking: String?
     /// The part the user has just opened. Only its rows rise into place.
@@ -369,7 +428,7 @@ struct HelixRow: Identifiable {
     }
 
     private var conversation: some View {
-        let rows = HelixRow.make(session, expanded: expanded)
+        let rows = transcript.current(session, expanded: expanded)
         // A single tall answer can dwarf its prompt. Re-estimating the prompt
         // as it leaves a lazy stack changes the scroll range mid-gesture.
         // Keep large histories and offscreen interactive pages lazy.
@@ -453,7 +512,7 @@ struct HelixRow: Identifiable {
                     // point behind the initial page. Never page for an Ask.
                     while !Task.isCancelled, session.threadID == threadID, !draft.pinned,
                           session.hasEarlier, await session.loadEarlier() {
-                        if targetRow(target, in: HelixRow.make(session, expanded: expanded)) != nil {
+                        if targetRow(target, in: transcript.current(session, expanded: expanded)) != nil {
                             session.locating = target
                             break
                         }
@@ -518,7 +577,7 @@ struct HelixRow: Identifiable {
             // be restored by requesting older pages.
             if row.hasPrefix("event-") || row.hasPrefix("operation-") || row.hasPrefix("group-operation-"),
                let suffix = row.split(separator: "-").last, let id = Int64(suffix),
-               let first = session.snapshot.rows("events").first, id >= first.number("id") { return }
+               let first = session.events.first, id >= first.number("id") { return }
             seeking = row
         }
     }

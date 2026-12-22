@@ -1,5 +1,12 @@
 import SwiftUI
 
+extension HelixSession {
+    var latestRoot: HelixObject? {
+        guard current, !composingNewChat, let index = rootPositions.last else { return nil }
+        return runs[index]
+    }
+}
+
 /// Activity comes from the thread snapshot, including work that began before
 /// the visible page of messages. Resolve the ID again before showing controls.
 struct HelixActivityItem: Identifiable {
@@ -31,15 +38,26 @@ struct HelixActivityItem: Identifiable {
     @MainActor static func items(_ kind: Kind, in session: HelixSession) -> [Self] {
         guard session.current, !session.composingNewChat, let thread = session.threadID else { return [] }
         // The service returns active items first, then recent results.
-        return session.snapshot.rows(kind.rawValue).map { Self(kind: kind, record: $0, thread: thread).updated(in: session) }
+        var items = session.snapshot.rows(kind.rawValue).map { Self(kind: kind, record: $0, thread: thread) }
+        guard kind == .subagent else { return items }
+        // Partition the page once, only when several live stages need it.
+        let parallel = items.lazy.filter(\.running).prefix(2).count > 1
+        lazy var history = Dictionary(grouping: session.events) { $0.string("run") }
+        for index in items.indices {
+            let id = items[index].run
+            items[index].hue = session.agentHues[id] ?? .azure
+            guard items[index].running, let run = session.run(id: id) else { continue }
+            items[index].progress = .live(run, history: parallel ? history[id] ?? [] : session.events)
+        }
+        return items
     }
 
     @MainActor private func updated(in session: HelixSession) -> Self {
         guard kind == .subagent else { return self }
         var item = self
         item.hue = session.agentHues[run] ?? .azure
-        guard running, let task = session.runs.last(where: { $0.recordID == run }) else { return item }
-        item.progress = .live(task, history: session.snapshot.rows("events"))
+        guard running, let task = session.run(id: run) else { return item }
+        item.progress = .live(task, history: session.events)
         return item
     }
 
@@ -52,9 +70,8 @@ struct HelixActivityItem: Identifiable {
         }
         // A reader may still be looking at an agent when newer completions
         // push it out of the recent list. Keep it only while the chat owns it.
-        guard kind == .subagent, let row = session.runs.first(where: {
-            $0.recordID == run && $0.string("thread") == thread && !$0.string("parent").isEmpty
-        }) else { return nil }
+        guard kind == .subagent, let row = session.run(id: run),
+              row.string("thread") == thread, !row.string("parent").isEmpty else { return nil }
         return Self(kind: kind, record: row, thread: thread).updated(in: session)
     }
 
@@ -147,16 +164,35 @@ struct HelixActivityItem: Identifiable {
     }
 }
 
-@MainActor struct HelixActivityList: View {
-    @ObservedObject var session: HelixSession
+@MainActor struct HelixActivityList: View, Equatable {
+    let session: HelixSession
+    private let revision: UInt64?
+    private let wakeDisabled: Bool
     @State private var hot: String?
     @FocusState private var focus: String?
+
+    init(session: HelixSession, hidden: Bool) {
+        self.session = session
+        revision = hidden ? nil : session.snapshotVersion
+        wakeDisabled = hidden || !session.connected || session.latestRoot.map {
+            session.working.contains("control-" + $0.recordID)
+        } == true
+    }
+
+    // Keep the mounted list's scroll position behind a transcript without
+    // rebuilding its map and rows every time a sibling sends an update.
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.session === rhs.session && lhs.revision == rhs.revision && lhs.wakeDisabled == rhs.wakeDisabled
+    }
 
     /// Running agents and commands, then finished ones, newest first. Rows and
     /// the detail page step through the same order.
     static func ordered(in session: HelixSession) -> [HelixActivityItem] {
-        let all = HelixActivityItem.items(.subagent, in: session) + HelixActivityItem.items(.command, in: session)
-        return all.filter(\.active) + all.filter { !$0.active }.sorted {
+        ordered(HelixActivityItem.items(.subagent, in: session) + HelixActivityItem.items(.command, in: session))
+    }
+
+    private static func ordered(_ all: [HelixActivityItem]) -> [HelixActivityItem] {
+        all.filter(\.active) + all.filter { !$0.active }.sorted {
             $0.record.number("ended") > $1.record.number("ended")
         }
     }
@@ -179,16 +215,18 @@ struct HelixActivityItem: Identifiable {
     }
 
     var body: some View {
-        let items = Self.ordered(in: session)
+        let all = HelixActivityItem.items(.subagent, in: session) + HelixActivityItem.items(.command, in: session)
+        let items = Self.ordered(all)
         let agents = items.filter { $0.active && $0.kind == .subagent }
         let commands = items.filter { $0.active && $0.kind == .command }
         let finished = items.filter { !$0.active }
         let entries: [Entry] = [("Agents", agents), ("Commands", commands), ("Finished", finished)].flatMap { title, rows in
             rows.isEmpty ? [] : [Entry.header(title, rows.count)] + rows.map { Entry.row($0) }
         }
-        let root = session.runs.last { $0.string("parent").isEmpty }
+        let root = session.latestRoot
+        let family = root.map { session.family(of: $0.recordID) } ?? []
         VStack(alignment: .leading, spacing: 0) {
-            if let map = HelixRunMap(session: session, hot: $hot, pick: { id in
+            if let root, let map = HelixRunMap(session: session, run: root, family: family, items: all, hot: $hot, pick: { id in
                 if let item = items.first(where: { $0.id == id }) { Self.open(item, in: session) }
             }) {
                 map.padding(.top, 6).padding(.bottom, 10)
@@ -210,7 +248,7 @@ struct HelixActivityItem: Identifiable {
             if items.isEmpty { empty }
             if let root {
                 goal(root)
-                facts(root)
+                facts(root, family: family)
             }
         }
         .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 24)
@@ -278,7 +316,7 @@ struct HelixActivityItem: Identifiable {
                 Button("Wake") { session.wake(run) }
                     .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
                     .fixedSize()
-                    .disabled(!session.connected || session.working.contains("control-" + run.recordID))
+                    .disabled(wakeDisabled)
                     .help("Continue now without stopping background work")
             }
             .padding(.vertical, 10)
@@ -287,7 +325,7 @@ struct HelixActivityItem: Identifiable {
 
     /// The user's own words, from the events the chat has loaded.
     @ViewBuilder private func goal(_ run: HelixObject) -> some View {
-        let messages = session.snapshot.rows("events").filter {
+        let messages = session.events.filter {
             $0.string("run") == run.recordID && $0.string("kind") == "user"
         }
         if !messages.isEmpty {
@@ -312,9 +350,7 @@ struct HelixActivityItem: Identifiable {
         }
     }
 
-    private func facts(_ run: HelixObject) -> some View {
-        let id = run.recordID
-        let family = session.runs.filter { $0.string("root_run", id) == id || $0.recordID == id }
+    private func facts(_ run: HelixObject, family: [HelixObject]) -> some View {
         let usage = family.map { $0.object("usage") }
         let requests: Int64? = usage.contains { $0["requests"] != nil }
             ? usage.reduce(0) { $0 + $1.number("requests") } : nil

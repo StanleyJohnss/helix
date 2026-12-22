@@ -68,14 +68,14 @@ struct HelixWait {
         case "running" where Self.offline(run, in: session):
             (progress, state) = (.init(label: "Waiting for the connection"), .queue)
         case let status:
-            progress = .live(run, history: session.snapshot.rows("events"), background: HelixWorkingStatus.background(in: session))
+            progress = .live(run, history: session.events, background: HelixWorkingStatus.background(in: session))
             state = status == "running" ? .run : .queue
         }
     }
 
     /// The run lost ChatGPT and nothing has arrived since.
     private static func offline(_ run: HelixObject, in session: HelixSession) -> Bool {
-        let last = session.snapshot.rows("events").last { $0.string("run") == run.recordID }
+        let last = session.events.last { $0.string("run") == run.recordID }
         return last?.object("data").string("phase") == "offline"
     }
 

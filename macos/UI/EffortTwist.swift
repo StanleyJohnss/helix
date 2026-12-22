@@ -286,13 +286,14 @@ struct HelixWindingTrack: View {
     let night: CGFloat
     @State private var motion = HelixWindingMotion()
     @State private var live = false
+    @Environment(\.helixWindowVisible) private var windowVisible
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
 
     private var turning: Bool { stop == "persistent" && !reduceMotion }
 
     var body: some View {
-        TimelineView(.animation(paused: !live)) { timeline in
+        TimelineView(.animation(paused: !live || !windowVisible)) { timeline in
             let coil = motion.step(timeline.date, target: x, width: size.width, stop: stop, stretch: stretch, night: night,
                                    held: held, turning: turning, still: reduceMotion)
             Canvas { context, _ in
