@@ -15,6 +15,19 @@ Run `git status --short --branch` and `git worktree list` before making changes.
 
 For a task based on a pull request, get the full commit with `gh pr view NUMBER --repo StanleyJohnss/helix --json headRefOid --jq .headRefOid`. Fetch it with `git fetch origin refs/pull/NUMBER/head` and verify that `git rev-parse FETCH_HEAD` matches the agreed SHA. Give each concurrent session a separate `git worktree add -b BRANCH PATH SHA`. In each worktree run `scripts/check-base.sh NUMBER SHA`. The check reports a changed PR head, a different repository or a missing ancestor without rewriting local work. If the PR moves, coordinate the next shared commit before porting further changes.
 
+## Check for conflicts
+
+Before handoff, rerun the base check and compare the committed task branch with the latest `main`. Repeat on the integration branch after combining parallel changes. A clean PR can still conflict once local commits are included.
+
+```sh
+git fetch origin main &&
+main=$(git rev-parse FETCH_HEAD) &&
+git rev-parse HEAD "$main" &&
+git merge-tree --write-tree --name-only HEAD "$main"
+```
+
+The preview uses the fetched commit even if another worktree updates `origin/main`. It leaves the index and working tree alone. Exit status 0 means Git can combine the commits automatically. Status 1 lists conflicts. Resolve them on the task or integration branch and rerun the affected checks. Share both commit IDs with the other sessions and keep the agreed base until everyone coordinates a move.
+
 ## Check your work
 
 - For Rust changes, start with `cargo fmt --all -- --check` and run the relevant tests from the [verification log](docs/progress.md#reproduce).

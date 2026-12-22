@@ -1,11 +1,12 @@
 # Helix
 
-[StanleyJohnss/helix](https://github.com/StanleyJohnss/helix) is the home of the standalone macOS app. Use Git for source and GitHub or `gh` for issues and pull requests. Base new work on `main` unless the task targets a different branch.
+Do all Helix work exclusively through Git in [StanleyJohnss/helix](https://github.com/StanleyJohnss/helix). Use a task branch in a checkout whose `origin` points to this repository. Exchange changes between sessions by commit SHA. Use `gh` for GitHub issues and pull requests.
 
 ## Choose the checkout before editing
 
-- Check the Git root, origin, branch and status. A sidebar label or a matching app name can point to an older fork. Use a worktree of `StanleyJohnss/helix` and leave unrelated checkouts intact.
+- Check the Git root, origin, branch and status. A sidebar label or a matching app name can point to an older fork. Leave other repositories and loose copies untouched. Start from the latest `origin/main` unless the task specifies another base.
 - Follow the [base check](CONTRIBUTING.md#verify-the-base) before starting work. For a task targeting a PR, verify its head even if the PR is a draft. Parallel sessions share the full base SHA, each with its own branch and worktree. Record the base and overlapping files in the task handoff.
+- Before handoff, [check the committed result against current main](CONTRIBUTING.md#check-for-conflicts), including the combined branch for parallel work. GitHub checks only the commits already on the PR.
 
 ## Start here
 
