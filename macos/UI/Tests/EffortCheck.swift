@@ -22,6 +22,8 @@ import SwiftUI
         // Rows follow the catalog, and a speed never resizes the popover.
         func height(_ tiers: [String], persistent: Bool? = nil, speed: String = "") -> CGFloat {
             var offered = model
+            offered["slug"] = "gpt-6.2-astra"
+            offered["display_name"] = "GPT-6.2 Astra"
             offered["speed_tiers"] = tiers.map { ["id": $0, "name": $0.capitalized, "note": ""] as HelixObject }
             offered["persistent_available"] = persistent
             let picker = HelixEffortPicker(model: offered, models: [offered], selection: .constant("low"), speed: .constant(speed)) { _ in }
@@ -31,6 +33,13 @@ import SwiftUI
         precondition(bare < one && one < height(["fast", "ultrafast"], persistent: false), "A speed row is missing")
         precondition(bare < height([]), "A model without Persistent keeps its row")
         precondition(height(["fast", "ultrafast"]) == height(["fast", "ultrafast"], speed: "ultrafast"), "A speed moved the track")
+        let speeds = HelixSpeed.offered(by: ["speed_tiers": [
+            ["id": "ultrafast", "name": "Ultrafast"], ["id": "priority", "name": "Fast"]
+        ]])
+        precondition(speeds.map(\.ultrafast) == [true, false], "The two bolts must follow Ultrafast even when listed first")
+        precondition(speeds[0].detail(model: "gpt-6.2-astra").contains("4.5×") &&
+                     speeds[1].detail(model: "gpt-6.2-astra").contains("1.5×") &&
+                     !speeds[1].detail(model: "gpt-6.3-astra").contains("1.5×"), "Speeds belong to one model and tier")
         let initial = sizes("low")
         for effort in levels + ["persistent"] {
             let size = sizes(effort)

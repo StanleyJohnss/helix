@@ -1555,14 +1555,17 @@ async fn unsupported_optional_fields_retry_only_before_work_without_changing_the
 #[tokio::test]
 async fn speeds_come_from_the_catalog_and_a_refusal_continues_at_normal_speed() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
-    server.push(200,json!({"models":[{"visibility":"list","slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra",
+    server.push(
+        200,
+        json!({"models":[{"visibility":"list","slug":"gpt-6.2-astra","display_name":"GPT-6.2 Astra",
         "service_tiers":[{"id":"default","name":"Standard"},
-            {"id":"priority","name":"Fast","description":"2x speed, increased usage"},
-            {"id":"ultrafast","name":"Ultrafast"},{"id":"ultrafast","name":"Again"},{"name":"No id"}]}]}));
+            {"id":"priority","name":"Fast","description":"1.5x speed, more usage"},
+            {"id":"ultrafast"},{"id":"ultrafast","name":"Again"},{"name":"No id"}]}]}),
+    );
     let status = provider.command("models", json!({})).await?;
     assert_eq!(
         status["models"][0]["speed_tiers"],
-        json!([{"id":"priority","name":"Fast","note":"2x speed, increased usage"},
+        json!([{"id":"priority","name":"Fast","note":"1.5x speed, more usage"},
             {"id":"ultrafast","name":"Ultrafast","note":""}])
     );
     let output = json!([{"type":"message","content":[{"text":"Done"}]}]);
@@ -1574,7 +1577,7 @@ async fn speeds_come_from_the_catalog_and_a_refusal_continues_at_normal_speed() 
     for _ in 0..3 {
         server.complete(output.clone(), Value::Null);
     }
-    let body = json!({"input":[],"service_tier":"priority"});
+    let body = json!({"input":[],"model":"gpt-6.2-astra","service_tier":"priority"});
     for _ in 0..3 {
         run(&provider, &account, body.clone()).await?;
     }
@@ -1582,7 +1585,7 @@ async fn speeds_come_from_the_catalog_and_a_refusal_continues_at_normal_speed() 
     run(
         &provider,
         &account,
-        json!({"input":[],"service_tier":"ultrafast"}),
+        json!({"input":[],"model":"gpt-6.2-astra","service_tier":"ultrafast"}),
     )
     .await?;
     assert_eq!(

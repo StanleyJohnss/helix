@@ -80,9 +80,16 @@ fn speeds(tiers: &Value) -> Vec<SpeedTier> {
     let mut found: Vec<SpeedTier> = vec![];
     for tier in tiers.as_array().into_iter().flatten() {
         let text = |key: &str| tier[key].as_str().unwrap_or_default().trim().to_owned();
-        let (id, name) = (text("id"), text("name"));
+        let id = text("id");
+        // Keep the exact wire ID, including legacy Fast IDs. Only fill a
+        // missing label for an explicitly listed, recognized tier.
+        let name = match text("name") {
+            name if !name.is_empty() => name,
+            _ if id == "fast" || id == "priority" => "Fast".into(),
+            _ if id == "ultrafast" => "Ultrafast".into(),
+            _ => continue,
+        };
         if id.is_empty()
-            || name.is_empty()
             || ["auto", "default", "standard"].contains(&id.as_str())
             || found.iter().any(|t| t.id == id)
         {

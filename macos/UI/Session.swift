@@ -63,6 +63,7 @@ enum HelixDialog: Identifiable {
     @Published var model = ""
     @Published var effort = ""
     @Published var speed = ""
+    @Published var speedReset = false
     fileprivate var selectionLoaded = false
     var mode: String { effort == "persistent" ? "persistent" : "local" }
     @Published var sending = false
@@ -397,7 +398,9 @@ enum HelixDialog: Identifiable {
 
     /// A speed costs more, so one that left the picker never returns by itself.
     private func dropSpeed(_ draft: HelixDraft, for model: HelixObject) {
-        if !HelixSpeed.offered(by: model).contains(where: { $0.id == draft.speed }) { draft.speed = "" }
+        guard !draft.speed.isEmpty, !HelixSpeed.offered(by: model).contains(where: { $0.id == draft.speed }) else { return }
+        draft.speed = ""
+        draft.speedReset = true
     }
 
     func selectModel(_ slug: String) {
@@ -409,6 +412,7 @@ enum HelixDialog: Identifiable {
             ? model["persistent_available"] as? Bool != false
             : model.strings("effort_levels").contains(draft.effort)
         if !supported { draft.effort = "" }
+        draft.speedReset = false
         dropSpeed(draft, for: model)
         draft.model = slug
     }
@@ -749,7 +753,10 @@ enum HelixDialog: Identifiable {
                 page = .home
             }
         }
-        if current, let id = threadID, let draft = drafts[id] { loadSelection(draft) }
+        if current, let id = threadID, let draft = drafts[id] {
+            loadSelection(draft)
+            if !draft.speed.isEmpty, !otherAccount, hasModel { dropSpeed(draft, for: selectedModel) }
+        }
         collectPastes()
         markViewed()
         refreshMenu()
@@ -1087,6 +1094,7 @@ enum HelixDialog: Identifiable {
             if let connectedMailbox { args["gmail"] = connectedMailbox }
             _ = try await transport.send(initial ? "chat.start" : "send", args)
             draft.model = model
+            draft.speedReset = false
             if initial, threadID == id { try? id.write(to: selectionFile, atomically: true, encoding: .utf8) }
         }
         if draft.text == text { draft.text = "" }
