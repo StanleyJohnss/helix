@@ -8,61 +8,83 @@
 <link rel="stylesheet" href="tokens.css">
 <style>
 body{line-height:1.5}
-.pg{max-width:1040px;margin:0 auto;padding:40px 32px 96px}
+.pg{max-width:1120px;margin:0 auto;padding:36px 32px 96px}
 header{display:flex;align-items:center;gap:12px}
 header h1{flex:1;margin:0;font-size:22px;font-weight:600;letter-spacing:-.012em}
-.btn{text-decoration:none;color:var(--ink)}
-.hero{display:flex;align-items:center;justify-content:center;gap:clamp(24px,7vw,88px);flex-wrap:wrap;padding:56px 0 64px}
-.lock{display:flex;align-items:center;gap:0;font-size:64px;font-weight:600;letter-spacing:-.035em;line-height:1}
-.lock svg{display:block;translate:0 4px}
-.hero svg{max-width:100%;height:auto}
-section{display:grid;align-items:start;grid-template-columns:220px minmax(0,1fr);gap:16px 48px;padding:36px 0;border-top:1px solid var(--hair)}
-h2{margin:0 0 6px;font-size:17px;font-weight:600}
-section p{margin:0 0 10px;color:var(--ink3);text-wrap:pretty}
-.row{display:flex;flex-wrap:wrap;align-items:flex-end;gap:28px}
-figure{margin:0;display:grid;justify-items:center;gap:10px}
-figcaption{font-size:12px;color:var(--ink3);text-align:center;max-width:180px}
-.bar{display:flex;align-items:center;justify-content:flex-end;gap:16px;height:28px;padding:0 14px;border-radius:var(--r2);font-weight:500}
+.all{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:24px;padding:36px 0 56px}
+.all a{display:grid;gap:12px;color:var(--ink);text-decoration:none;text-align:center;font-weight:500;border-radius:24px}
+.all svg{width:100%;height:auto;display:block;transition:translate var(--t2) var(--out)}
+.all a:hover svg{translate:0 -3px}
+.one{display:grid;grid-template-columns:260px minmax(0,1fr);gap:20px 56px;align-items:center;padding:44px 0;border-top:1px solid var(--hair);scroll-margin-top:16px}
+.one>svg{width:100%;height:auto;display:block}
+.word{display:block;font-size:64px;line-height:1.1;margin-bottom:14px}
+.one h2{margin:0 0 4px;font-size:17px;font-weight:600}
+.one p{margin:0 0 18px;max-width:58ch;color:var(--ink3);text-wrap:pretty}
+.sz{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.sz svg{display:block}
+.bar{display:flex;align-items:center;height:28px;padding:0 14px;border-radius:var(--r2)}
 .bar.l{background:#e9ebef;color:#17191d}.bar.d{background:#26282e;color:#f2f3f5}
-.bars{display:grid;gap:10px}
-.opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:28px 20px}
-.opts figure{align-content:start}.opts b{display:block;font-weight:500;color:var(--ink)}
-.opts img,.opts svg{display:block}
-@media (max-width:760px){section{grid-template-columns:minmax(0,1fr)}.pg{padding:28px 16px 64px}.lock{font-size:48px}}
+@media (max-width:760px){.pg{padding:28px 16px 64px}.all{grid-template-columns:repeat(2,minmax(0,1fr))}.one{grid-template-columns:minmax(0,1fr)}.one>svg{max-width:220px}.word{font-size:48px}}
 </style>
 </head>
 <body>
 <div class="pg">
-  <header><h1>Helix logo</h1><button type="button" class="ib" id="th" aria-label="Switch appearance"><i data-i="contrast"></i></button><a class="btn" href="system.html">Design system</a></header>
-  <div class="hero"><span id="icon"></span><div class="lock"><span id="lk"></span>Helix</div></div>
-
-  <section><div><h2>Idea</h2><p>Two strands trade sides. The crossing is the bar of an H.</p><p>Mint is Astra, as everywhere in the app. The second strand is you: it takes the text color.</p></div><div class="row" id="grounds"></div></section>
-  <section><div><h2>Dock and Finder</h2><p>One drawing down to 32 px. At 16 px the small cut takes over.</p></div><div class="row" id="sizes"></div></section>
-  <section><div><h2>Menu bar</h2><p>One color, so macOS can tint it. Stems sit on whole pixels and the gap is wider.</p></div><div class="bars" id="bars"></div></section>
-  <section><div><h2>Other options</h2><p>Drawn from the same two strands, next to the icon the app ships today.</p></div><div class="opts" id="opts"></div></section>
+  <header><h1>Helix logo, five styles</h1><button type="button" class="ib" id="th" aria-label="Switch appearance"><i data-i="contrast"></i></button></header>
+  <div class="all" id="all"></div>
+  <div id="list"></div>
 </div>
 <script src="kit.js"></script>
 <script>
-const { logo, appIcon, icon, hydrate } = HX, $ = s => document.querySelector(s); hydrate();
-$('#icon').innerHTML = appIcon(232); $('#lk').innerHTML = logo({ size: 84 });
-const fig = (h, c) => `<figure>${h}<figcaption>${c}</figcaption></figure>`;
-$('#grounds').innerHTML = fig(logo({ size: 96 }), 'On the page') + fig(logo({ size: 96, front: 'var(--ink)' }), 'One color');
-// 16 px tile: small cut on the same dark ground
-const tiny = '<span style="display:grid;place-items:center;width:16px;height:16px;border-radius:4px;background:#1c1e23">' + logo({ size: 12, cut: 'small', front: '#4fe0bf', back: '#f4f5f7' }) + '</span>';
-$('#sizes').innerHTML = [128, 64, 32].map(s => fig(appIcon(s * 1.24), s + ' px')).join('') + fig(tiny, '16 px');
-$('#bars').innerHTML = ['l', 'd'].map(c => `<div class="bar ${c}">${logo({ size: 18, cut: 'small', front: 'currentColor', back: 'currentColor' })}<span class="num">Tue 22 Dec&ensp;01:17</span></div>`).join('');
-
-// alternatives
+const $ = s => document.querySelector(s); HX.hydrate();
 let n = 0;
-function weave(segs, w, g, eyes = '') {
-  let o = ''; segs.forEach(([d, c, over]) => { const id = 'w' + ++n; o += `<mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><path fill="#fff" d="M0 0h64v64H0z"/>${over ? `<path d="${over}" stroke="#000" stroke-width="${w + 2 * g}"/>` : ''}</mask><g mask="url(#${id})"><path d="${d}" stroke="${c}" stroke-width="${w}"/></g>`; });
-  return `<svg width="112" height="112" viewBox="0 0 64 64" fill="none" stroke-linecap="round" aria-hidden="true"><rect width="64" height="64" rx="14.4" fill="#1c1e23"/><g transform="translate(7 7) scale(.78)">${o}${eyes}</g></svg>`;
-}
-const M = '#5fe5c5', W = '#f4f5f7', eye = x => `<rect x="${x}" y="28" width="5.4" height="10" rx="2.7" fill="${W}"/>`;
-const turn = (a1, a2, b1, b2, w, g, e) => weave([[b1, W, a1], [a2, M, b2], [a1, M], [b2, W]], w, g, e);
-const creature = turn('M23 10C23 18 53 18 53 33', 'M53 33C53 48 23 46 23 54', 'M41 10C41 18 11 18 11 33', 'M11 33C11 48 41 46 41 54', 7, 2.2, eye(23.6) + eye(35));
-const full = turn('M22 9C22 20 42 21 42 32', 'M42 32C42 43 22 44 22 55', 'M42 9C42 20 22 21 22 32', 'M22 32C22 43 42 44 42 55', 7, 2.2);
-$('#opts').innerHTML = fig(creature, '<b>Creature</b>Keeps the eyes of today’s mascot. Gets muddy below 24 px') + fig(full, '<b>Full turn</b>The literal helix. Reads as DNA') + fig('<img src="logo/current.png" width="112" height="112" alt="White cloud with two eyes on black">', '<b>Today</b>The cloud says nothing about strands or H');
+const uid = () => 'l' + ++n;
+
+// 1. Coil: a rendered object. The menu bar gets a flat drawing of the same three turns.
+const coilMono = c => `<path d="M12 17C12 7 52 9 52 19S12 25 12 34S52 36 52 45S20 56 13 51" stroke="${c}" stroke-width="7.5" stroke-linecap="round"/>`;
+const coil = () => { const i = uid(); return `<defs><linearGradient id="${i}" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fbfaff"/><stop offset="1" stop-color="#dcd7f5"/></linearGradient><radialGradient id="${i}s"><stop stop-color="#4b3a9c" stop-opacity=".34"/><stop offset="1" stop-color="#4b3a9c" stop-opacity="0"/></radialGradient></defs><rect width="64" height="64" fill="url(#${i})"/><ellipse cx="33" cy="54.5" rx="20" ry="4" fill="url(#${i}s)"/><image href="logo/coil.png" x="6" y="4" width="52" height="52"/>`; };
+
+// 2. Pixel: a double helix on a 16 grid, so the 16 px icon is drawn dot for dot
+const PX = (() => {
+  const g = Array.from({ length: 16 }, () => Array(16).fill('.')), X = (y, s) => Math.round(7 + s * 4.6 * Math.cos((y - 1) / 13 * Math.PI * 2));
+  const strand = (s, c, y0, y1) => { for (let y = y0; y <= y1; y++) { const x = X(y, s), nx = y < 14 ? X(y + 1, s) : x; for (let k = Math.min(x, nx + (nx < x ? 1 : 0)); k <= Math.max(x, nx - (nx > x ? 1 : 0)) + 1; k++) g[y][k] = c; } };
+  for (const y of [2, 6, 9, 13]) { const a = X(y, 1), b = X(y, -1); for (let x = Math.min(a, b) + 2; x < Math.max(a, b); x++) g[y][x] = '-'; }
+  strand(-1, 'B', 1, 14); strand(1, 'A', 1, 14); strand(-1, 'B', 8, 14);
+  return g;
+})();
+const pixel = (a, b, r) => PX.map((row, y) => row.map((c, x) => c === '.' ? '' : `<path shape-rendering="crispEdges" fill="${c === 'A' ? a : c === 'B' ? b : r}" d="M${x * 4} ${y * 4}h4v4h-4z"/>`).join('')).join('');
+
+// 3. Stairs: flat bars turning around one axis, thick where the step points at you
+const stairs = (c, k, thin, thick, top, h, R) => Array.from({ length: k }, (_, i) => { const p = i / (k - 1) * Math.PI * 2, x = Math.max(1.6, Math.abs(Math.cos(p)) * R), y = top + h * i / (k - 1), e = Math.sin(p) ** 2; return `<path d="M${(32 - x).toFixed(2)} ${y.toFixed(2)}H${(32 + x).toFixed(2)}" stroke="${c}" stroke-width="${(thin + (thick - thin) * e).toFixed(2)}" stroke-linecap="butt"/>`; }).join('');
+
+// 4. Blocks: half discs that swap color at every crossing
+const blocks = (a, b, r = 16) => { const x = 32, L = (cy, c) => `<path fill="${c}" d="M${x} ${cy - r}A${r} ${r} 0 0 0 ${x} ${cy + r}Z"/>`, Rr = (cy, c) => `<path fill="${c}" d="M${x} ${cy - r}A${r} ${r} 0 0 1 ${x} ${cy + r}Z"/>`; return L(0, a) + Rr(0, b) + L(32, b) + Rr(32, a) + L(64, a) + Rr(64, b); };
+
+// 5. Critter: a worm that bends itself into a lowercase h
+const worm = (body, line, spot, mono) => {
+  const back = 'M20 40C20 26 46 25 46 41V52', stem = 'M20 18V52', w = 13;
+  const p = (d, c, W) => `<path d="${d}" stroke="${c}" stroke-width="${W}" stroke-linecap="round"/>`;
+  if (mono) return p(back, body, w) + p(stem, body, w) + `<circle cx="20" cy="17" r="10.5" fill="${body}"/><circle cx="23.5" cy="16" r="4.6" fill="${mono}"/>`;
+  return p(back, line, w + 5) + p(stem, line, w + 5) + `<circle cx="21" cy="17" r="13" fill="${line}"/>` + p(back, body, w) + p(stem, body, w) + `<circle cx="21" cy="17" r="10.5" fill="${body}"/>` +
+    [[36.6, 25.2, 35.6, 30.2], [44.8, 28.4, 41.4, 32.2], [51.2, 36.4, 46.6, 38], [52, 45.5, 47.2, 45.5]].map(([a, b, c, d]) => p(`M${a} ${b}L${c} ${d}`, spot, 2.6)).join('') + p('M14.6 35.5H19.4M14.6 42H19.4M14.6 48.5H19.4', spot, 2.6) +
+    `<circle cx="24.5" cy="13.4" r="5.8" fill="#fff" stroke="${line}" stroke-width="2.2"/><circle cx="26.2" cy="13.5" r="2.7" fill="${line}"/>` + p('M20 22.2Q24.5 25.4 28.4 21.6', line, 2.1);
+};
+
+const LOGOS = [
+  { id: 'coil', name: 'Coil', font: '600 1em/1.1 -apple-system,BlinkMacSystemFont,Inter,sans-serif;letter-spacing:-.04em', text: 'A glossy object. One tube wound into a coil, with color running from ice to pink along its length. Feels at home in the Dock, and a coil is what the word helix means.',
+    art: coil, mono: c => coilMono(c) },
+  { id: 'pixel', name: 'Pixel', font: '700 .86em/1.1 ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:-.06em', text: 'Terminal culture. A double helix on a pixel grid in the greens of an old handheld screen. At 16 px every dot is one pixel. Technical and a little nostalgic.',
+    art: () => `<rect width="64" height="64" fill="#c5d49a"/>` + pixel('#1d3326', '#5b8250', '#9db376'), mono: c => pixel(c, c, 'none') },
+  { id: 'stairs', name: 'Stairs', font: '400 1.06em/1.1 ui-serif,"New York",Georgia,serif;letter-spacing:-.03em', text: 'Pure black and white. Bars turn around one axis like a spiral staircase seen from the side. The strictest of the five, close to a museum or a record label.',
+    art: px => `<rect width="64" height="64" fill="#fff"/>` + (px < 20 ? stairs('#000', 9, 3.2, 4.6, 8, 48, 24) : px < 40 ? stairs('#000', 13, 2, 3, 9, 46, 23) : stairs('#000', 25, .9, 1.75, 10, 44, 21)), mono: c => stairs(c, 9, 3.6, 5.4, 6, 52, 27) },
+  { id: 'blocks', name: 'Blocks', font: '700 1em/1.1 Futura,"Avenir Next","Century Gothic",sans-serif;letter-spacing:-.045em', text: 'A poster cut from paper. Half discs swap color at every crossing and run off the edge of the tile. The loudest one across a room.',
+    art: () => `<rect width="64" height="64" fill="#0b4a3f"/>` + blocks('#ffb1d3', '#b9f26b'), mono: c => { const i = uid(); return `<clipPath id="${i}"><path d="M8 3h48v58H8z"/></clipPath><g clip-path="url(#${i})" fill="${c}"><path d="M32 -17V13A15 15 0 0 1 17 -2ZM32 15A17 17 0 0 1 32 49ZM32 81V51A15 15 0 0 0 17 66Z"/><path opacity=".45" d="M32 -17V13A15 15 0 0 0 47 -2ZM32 15A17 17 0 0 0 32 49ZM32 81V51A15 15 0 0 1 47 66Z"/></g>`; } },
+  { id: 'worm', name: 'Worm', font: '800 1em/1.1 ui-rounded,"SF Pro Rounded","Arial Rounded MT Bold",sans-serif;letter-spacing:-.035em', text: 'A cartoon character. A worm bends itself into a lowercase h and looks where the work goes. The warmest one, good for stickers and empty screens.',
+    art: () => `<rect width="64" height="64" fill="#8fd0ff"/><g transform="translate(-1 .5)">${worm('#7a4dff', '#1c0f45', '#b79bff')}</g>`, mono: (c, bg) => worm(c, c, c, bg) }
+];
+const icon = (l, px) => { const i = uid(); return `<svg width="${px}" height="${px}" viewBox="0 0 64 64" fill="none" role="img" aria-label="${l.name}"><clipPath id="${i}"><rect width="64" height="64" rx="14.4"/></clipPath><g clip-path="url(#${i})">${l.art(px)}</g><rect x=".25" y=".25" width="63.5" height="63.5" rx="14.15" stroke="#808080" stroke-opacity=".28" stroke-width=".5"/></svg>`; };
+const mono = (l, c, bg) => `<svg width="18" height="18" viewBox="0 0 64 64" fill="none" aria-hidden="true">${l.mono(c, bg)}</svg>`;
+$('#all').innerHTML = LOGOS.map(l => `<a href="#${l.id}">${icon(l, 200)}${l.name}</a>`).join('');
+$('#list').innerHTML = LOGOS.map(l => `<section class="one" id="${l.id}">${icon(l, 260)}<div><span class="word"><span style='font:${l.font}'>Helix</span></span><h2>${l.name}</h2><p>${l.text}</p><div class="sz">${icon(l, 64)}${icon(l, 32)}${icon(l, 16)}<div class="bar l">${mono(l, '#17191d', '#e9ebef')}</div><div class="bar d">${mono(l, '#f2f3f5', '#26282e')}</div></div></div></section>`).join('');
 const r = document.documentElement; try { const t = new URLSearchParams(location.search).get('theme') || localStorage.getItem('hx-theme'); if (t) r.dataset.theme = t; } catch {}
 $('#th').onclick = () => { const d = (r.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')) === 'dark'; r.dataset.theme = d ? 'light' : 'dark'; try { localStorage.setItem('hx-theme', r.dataset.theme); } catch {} };
 </script>

@@ -55,13 +55,14 @@ evidence with the time and file version, chat timers that never wake the Mac.
 
 ## Logo
 
-Two strands trade sides, and the crossing is the bar of an H. Mint is Astra, the
-other strand takes the text color. `logo.html` has the app icon, the menu bar cut
-and two other options. The drawing lives in `kit.js` (`logo`, `appIcon`).
+Not decided. The mockup shows two strands crossing into an H (`logo` and
+`appIcon` in `kit.js`). `logo.html` has five other styles: coil, pixel, stairs,
+blocks, worm. `creature.html` has a creature with three faces.
+`logo/render-coil.mjs` renders the coil.
 
 ## Needs a decision or service work before SwiftUI
 
-- **Logo** replaces the cloud mascot in the Dock, menu bar, sidebar and README.
+- **Logo**, once chosen, replaces the cloud mascot in the Dock, menu bar, sidebar and README.
   The shipped files in `assets/macos` are unchanged.
 
 - **Stop Agent** assumes `cancel` accepts a child run. The current interface has
