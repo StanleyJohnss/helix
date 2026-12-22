@@ -74,13 +74,14 @@ struct PlannerList<Create: View>: View {
                 controls.padding(.horizontal, inset).padding(.top, 16)
             }
             if tasks.isEmpty {
-                ContentUnavailableView {
-                    Label("No scheduled tasks", systemImage: "calendar.badge.clock")
-                } description: {
+                VStack(spacing: 6) {
+                    Text("No scheduled tasks").font(type.medium(15)).foregroundStyle(Color.helixConversation)
                     Text("Schedule a one-time task or repeat it daily, on weekdays or weekly.")
-                } actions: {
-                    create()
+                        .font(type.regular(13)).foregroundStyle(Color.helixMuted)
+                        .multilineTextAlignment(.center)
+                    create().padding(.top, 10)
                 }
+                .padding(.horizontal, inset).padding(.bottom, 60)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if matches.isEmpty {
                 ContentUnavailableView {

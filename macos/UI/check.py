@@ -105,7 +105,7 @@ def standalone(home):
     ])
     old, opened, closed, unpinned = [v for v in reopened if "sidebar_pins" in v]
     assert old["folded"] == ["projects"] and old["sidebar_pins"] == [linked["thread"]]
-    assert old["sidebar_order"] == ["pinned", "projects", "chats"]
+    assert not old["sidebar_needs"] and old["order"] == ["needs", "pinned", "projects", "chats"]
     assert linked["thread"] not in old["sidebar_nested"] and other["thread"] in old["sidebar_chats"]
     assert opened["browser"] and opened["browser_attached"] and opened["editor"] and not opened["folded"]
     assert closed["tabs"] == 1 and not closed["browser"] and not closed["browser_attached"]
@@ -141,6 +141,47 @@ def standalone(home):
     assert linked["thread"] in removed["sidebar_nested"] and other["thread"] in removed["sidebar_chats"]
     call(home, "thread.delete", thread=sent["thread"])
     print("Passed chat sections across projects, pins, a new chat and a relaunch")
+    # The arrangement survives a relaunch, and each chat returns to its own tab.
+    def layout(action, **args):
+        return {"cmd": "layout", "action": action, "args": args}
+    arranged = interface(home, [
+        section("add", name="Later"), layout("move", group="projects", to=0), layout("hide", group="pinned"),
+        layout("show", group="running"), layout("edit", on=True), {"cmd": "escape"},
+        {"cmd": "show", "thread": linked["thread"]}, layout("tab", group="changes"), view,
+        {"cmd": "show", "thread": other["thread"]}, view, layout("tab", group="usage"), view,
+        {"cmd": "show", "thread": linked["thread"]}, view,
+        {"cmd": "assignProject"}, view, {"cmd": "assignProject", "args": project},
+        layout("moveTab", group="memory", to=0), layout("hideTab", group="activity"),
+    ])
+    changes, plain, usage, returned, unlinked = [v for v in arranged if "panel_tabs" in v]
+    assert changes["order"][0] == "projects" and changes["order"][2] == "needs" and "running" in changes["order"]
+    assert "pinned" not in changes["order"] and len(changes["order"]) == 5
+    assert changes["tab"] == returned["tab"] == "changes" and usage["tab"] == "usage"
+    assert plain["tab"] not in ("", "changes") and "changes" not in plain["panel_tabs"]
+    assert unlinked["tab"] == "activity" and "changes" not in unlinked["panel_tabs"]
+    kept, usual = [v for v in interface(home, [
+        {"cmd": "show", "thread": other["thread"]}, view, section("remove", section="Later"), layout("reset"),
+        layout("moveTab", group="activity", to=0), layout("showTab", group="activity"), view,
+    ]) if "panel_tabs" in v]
+    assert kept["order"] == changes["order"] and kept["panel_tabs"] == ["memory", "usage"]
+    assert usual["order"] == ["needs", "pinned", "projects", "chats"]
+    # The open chat gives way when it is put away, Undo opens it again, and a new task brings a chat back.
+    away = {"cmd": "archive", "args": {"thread": other["thread"]}}
+    seen = [v for v in interface(home, [
+        {"cmd": "show", "thread": other["thread"]}, away, view, {"cmd": "undoArchive"}, view, away,
+    ]) if "sidebar_archived" in v]
+    assert seen[0]["sidebar_archived"] == [other["thread"]] and other["thread"] not in seen[0]["sidebar_chats"]
+    assert seen[0]["thread"] != other["thread"] and seen[1]["thread"] == other["thread"]
+    assert not seen[1]["sidebar_archived"] and other["thread"] in seen[1]["sidebar_chats"]
+    kept, back = [v for v in interface(home, [
+        view, {"cmd": "show", "thread": other["thread"]}, {"cmd": "compose", "text": "One more thing"},
+        {"cmd": "wait", "status": "completed"}, view,
+    ]) if "sidebar_archived" in v]
+    assert kept["sidebar_archived"] == [other["thread"]] and kept["thread"] != other["thread"], (kept["thread"], kept["sidebar_archived"], other["thread"], linked["thread"])
+    assert not back["sidebar_archived"] and other["thread"] in back["sidebar_chats"]
+    print("Passed the archive with Undo, a relaunch and a new message")
+    assert usual["panel_tabs"] == ["activity", "memory", "usage"]
+    print("Passed arranged sidebar groups, panel tabs and the tab of each chat")
     # Settings cover the chat in the same window and give it back unchanged.
     covered = interface(home, [
         {"cmd": "show", "thread": linked["thread"]}, {"cmd": "editor", "text": draft},
@@ -202,7 +243,7 @@ def scenario(home):
     before, after = [row for row in first if "pending" in row]
     assert not before["editor"] and not after["editor"]
     assert before["question"] and after["question"] == before["question"]
-    assert before["sidebar_order"][0] == "needs"
+    assert before["order"][0] == "needs"
     assert before["sidebar_needs"] == [before["thread"]] and before["thread"] not in before["sidebar_nested"]
     for view in [before, after]:
         assert view["pending"] == 1 and not view["open_rows"]
@@ -242,8 +283,10 @@ def scenario(home):
         # One click answers and turns the page.
         {"cmd": "pressQuestion", "control": "skip-last"},
         {"cmd": "wait", "status": "completed"},
+        {"cmd": "inspect"},
     ], accessibility=True)
-    restored, reading, older = [row for row in second if "pending" in row]
+    restored, reading, older, answered = [row for row in second if "pending" in row]
+    assert not answered["sidebar_needs"] and before["thread"] in answered["sidebar_nested"]
     above, bottom = [row for row in second if "gap" in row]
     assert not above["pinned"] and above["gap"] > 60, above
     assert bottom["pinned"] and bottom["gap"] <= 60, bottom

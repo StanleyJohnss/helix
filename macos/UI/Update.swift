@@ -90,8 +90,16 @@ struct HelixRestartState: Codable {
             .help("Restart Helix when active work can pause safely. Your drafts will reopen.")
         case "deferred":
             HStack {
-                Label("Update queued", systemImage: "clock.arrow.circlepath")
-                Spacer()
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("Update queued", systemImage: "clock.arrow.circlepath")
+                    // With no task at work, an unanswered macOS prompt is the usual cause.
+                    if !session.hasActiveWork {
+                        Text("If macOS asks for Keychain access, answer it to continue.")
+                            .font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 4)
                 HelixIconButton("xmark", "Cancel queued update", size: 24) { session.cancelUpdate() }
             }
             .help("Helix will restart when active work can pause safely.")

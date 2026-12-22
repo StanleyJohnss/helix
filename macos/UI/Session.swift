@@ -28,6 +28,18 @@ enum HelixInspector {
         case .usage, .memory, .shell, .changes: false
         }
     }
+
+    /// The tab this belongs to in a chat of `project`. A command and the
+    /// changes of another project have a page of their own.
+    func tab(in project: String) -> HelixPanelTab? {
+        switch self {
+        case .activityList, .activity: .activity
+        case .memory: .memory
+        case .usage: .usage
+        case .changes(let id): !project.isEmpty && id == project ? .changes : nil
+        case .shell: nil
+        }
+    }
 }
 
 enum HelixDialog: Identifiable {
@@ -81,6 +93,7 @@ enum HelixDialog: Identifiable {
             questionsByThread = Dictionary(grouping: questions) { $0.string("thread") }
             approvals = HelixApprovals.pending(snapshot)
             approvalsByThread = Dictionary(grouping: approvals) { $0.string("thread") }
+            pendingThreadIDs = Set(questionsByThread.keys).union(approvalsByThread.keys)
             let priorCount = currentRuns.count
             currentRuns = snapshot.rows("runs")
             if snapshot["runs_after"] as? NSNumber == nil || currentRuns.count < priorCount {
@@ -113,6 +126,7 @@ enum HelixDialog: Identifiable {
     private var questionsByThread: [String: [HelixObject]] = [:]
     private(set) var approvals: [HelixObject] = []
     private var approvalsByThread: [String: [HelixObject]] = [:]
+    private(set) var pendingThreadIDs: Set<String> = []
     private var currentRuns: [HelixObject] = []
     private var runPositions: [String: Int] = [:]
     private var familyPositions: [String: [Int]] = [:]
@@ -133,7 +147,13 @@ enum HelixDialog: Identifiable {
     @Published private(set) var loadingEarlier = false
     @Published var failure: String?
     /// Everything that opens a panel beside a chat also leaves Settings.
-    @Published var inspector: HelixInspector? { didSet { if inspector != nil { closeSettings() } } }
+    @Published var inspector: HelixInspector? {
+        didSet {
+            guard let inspector else { return }
+            closeSettings()
+            if let tab = inspector.tab(in: projectID) { remember(tab) }
+        }
+    }
     @Published var activityPanel: HelixInspector?
     /// Beside the chat the panel costs nothing. In a narrow window it covers
     /// the chat, so there it opens only on request and closes on navigation.
@@ -153,6 +173,81 @@ enum HelixDialog: Identifiable {
         inspector = nil
         activityRequested = true
         activityPanel = item.map(HelixInspector.activity) ?? .activityList
+        remember(.activity)
+    }
+
+    // MARK: The panel's tabs
+
+    private var projectID: String { thread?.string("project") ?? "" }
+    /// A tab that a visit to a chat restores is not a choice.
+    private var restoringTab = false
+
+    /// Changes appears only where there is a project to change.
+    var panelTabs: [HelixPanelTab] { HelixLayout.shared.shownTabs.filter { $0 != .changes || !projectID.isEmpty } }
+    var panelTab: HelixPanelTab? { threadID == nil ? nil : shownPanel?.tab(in: projectID) }
+
+    private func remember(_ tab: HelixPanelTab) {
+        guard !restoringTab, let threadID else { return }
+        HelixLayout.shared.remember(tab, in: threadID)
+    }
+
+    func openTab(_ tab: HelixPanelTab) {
+        switch tab {
+        case .activity: showActivity()
+        case .changes: inspector = .changes(projectID)
+        case .memory: inspector = .memory(.current)
+        case .usage: inspector = .usage
+        }
+    }
+
+    /// The tab this chat showed last, or the first one.
+    private var usualTab: HelixPanelTab {
+        let tabs = panelTabs
+        if let id = threadID, let tab = HelixLayout.shared.tab(in: id), tabs.contains(tab) { return tab }
+        return tabs.first ?? .activity
+    }
+
+    func openPanel() {
+        restoringTab = true
+        defer { restoringTab = false }
+        // Under an open browser there is room for Activity only.
+        openTab(HelixBrowserBroker.shared.isPresented ? .activity : usualTab)
+        // Nothing waits below, or it would appear when this tab closes.
+        if inspector != nil { activityPanel = nil }
+    }
+
+    /// The tab that the browser took the place of.
+    var coveredPanel: HelixPanelTab?
+
+    /// Opening the browser can report itself twice; the first report still
+    /// sees the tab.
+    func coverPanel() {
+        if coveredPanel == nil { coveredPanel = panelTab }
+        inspector = nil
+    }
+
+    /// The panel returns when the browser closes. Activity may have stood in
+    /// for another tab below it.
+    func uncoverPanel(wide: Bool) {
+        defer { coveredPanel = nil }
+        // Without a chat there is nothing to show, and an agent opened below
+        // the browser is newer than the covered tab.
+        guard let coveredPanel, wide, threadID != nil, !settingsOpen, inspector == nil,
+              activityPanel?.isActivityDetail != true,
+              shownPanel == nil || coveredPanel != .activity else { return }
+        openPanel()
+    }
+
+    /// The changes on show belonged to the project this chat has just left.
+    func leftProject(_ old: String) {
+        guard case .changes(let id) = inspector, id == old else { return }
+        inspector = nil
+        openPanel()
+    }
+
+    func closePanel() {
+        inspector = nil
+        closeActivity()
     }
     @Published var dialog: HelixDialog?
     @Published var sidebar = true
@@ -633,14 +728,20 @@ enum HelixDialog: Identifiable {
             restoreAfterUpdate()
             valid.formUnion(pendingChats.keys)
             let saved = try? String(contentsOf: selectionFile, encoding: .utf8)
-            if lastThread == nil, let saved, valid.contains(saved) { lastThread = saved }
+            // The new chat that followed an archived one is not saved until it is sent.
+            if lastThread == nil, let saved, valid.contains(saved),
+               !threads.contains(where: { $0.recordID == saved && HelixArchive.shared.contains($0) }) { lastThread = saved }
         }
         if let lastThread, !valid.contains(lastThread) { self.lastThread = nil }
         if page == .home || threadID.map({ !valid.contains($0) }) == true {
-            let nextID = lastThread ?? new["thread"] as? String ?? threads.first?.recordID
+            let offered = (new["thread"] as? String).flatMap { id in threads.first { $0.recordID == id } }
+            let nextID = lastThread ?? offered.flatMap { HelixArchive.shared.contains($0) ? nil : $0.recordID } ?? latestChat
             if let nextID, valid.contains(nextID) {
+                let open = !narrow && !HelixBrowserBroker.shared.isPresented && (activityPanel != nil || inspector != nil)
+                inspector = nil
                 page = .chat(nextID)
                 lastThread = nextID
+                if open { openPanel() }
                 if composingNewChat { clearTranscript() }
                 if new.string("thread") != nextID { reload() }
             } else {
@@ -653,8 +754,37 @@ enum HelixDialog: Identifiable {
         refreshMenu()
     }
 
+    /// An archived chat opens only when it is asked for.
+    private var latestChat: String? {
+        threads.first { !HelixArchive.shared.contains($0) }?.recordID
+    }
+
+    /// Puts a chat away. The open one gives way to a new chat, as nothing in
+    /// the list would show where the user is.
+    @discardableResult
+    func archive(_ thread: HelixObject) -> Bool {
+        let id = thread.recordID, open = page == .chat(id)
+        // A row can hold an older copy, without the chat's last task.
+        guard let thread = threads.first(where: { $0.recordID == id }), !thread.isActive else { return false }
+        guard HelixArchive.shared.add(thread, open: open, among: threads) else {
+            failure = "Helix couldn’t save the archive. Nothing was changed."
+            return false
+        }
+        if lastThread == id, !open || connected { lastThread = nil }
+        if open, connected { newChat() }
+        return true
+    }
+
+    func unarchive(_ chats: [String], open: String? = nil) {
+        guard HelixArchive.shared.remove(chats) else {
+            failure = "Helix couldn’t save the archive. Nothing was changed."
+            return
+        }
+        if let open, threads.contains(where: { $0.recordID == open }) { show(.chat(open)) }
+    }
+
     func showChat() {
-        if let id = lastThread ?? threads.first?.recordID {
+        if let id = lastThread ?? latestChat {
             show(.chat(id))
         } else {
             show(.home)
@@ -668,11 +798,36 @@ enum HelixDialog: Identifiable {
         searchRequest = UUID()
     }
 
+    func customizeSidebar() {
+        closeSettings()
+        openWindow()
+        sidebar = true
+        HelixLayout.shared.editing = true
+    }
+
+    func browseArchive() {
+        closeSettings()
+        openWindow()
+        sidebar = true
+        HelixLayout.shared.editing = false
+        HelixArchive.shared.browsing = true
+    }
+
     func show(_ target: HelixPage, row: String? = nil) {
         let covered = settingsOpen
         if covered { uncover() }
-        inspector = nil
+        // The panel stays open from chat to chat. In a narrow window it covers
+        // the chat, and a browser takes its place, so there it closes.
+        let tab = inspector?.tab(in: projectID)
+        let open = !narrow && !HelixBrowserBroker.shared.isPresented && (activityPanel != nil || tab != nil)
+        if !open || target != page || tab == nil { inspector = nil }
         if target != page {
+            if open { activityPanel = .activityList }
+            HelixLayout.shared.editing = false
+            // Reading archived chats keeps their list open. Anything else leaves it.
+            if !threads.contains(where: { target == .chat($0.recordID) && HelixArchive.shared.contains($0) }) {
+                HelixArchive.shared.browsing = false
+            }
             activityRequested = false
             if activityPanel != nil { activityPanel = .activityList }
         }
@@ -691,6 +846,7 @@ enum HelixDialog: Identifiable {
                 clearTranscript()
             }
             page = target
+            if open, threadID != nil { openPanel() }
             reload()
         }
         openWindow()
@@ -1134,7 +1290,7 @@ extension HelixSession {
         let pending = Set(questions.map(\.recordID))
         let state = HelixRestartState(
             page: page == .scheduled ? "scheduled" : page == .questions ? "questions" : "chat",
-            thread: threadID ?? lastThread, sidebar: sidebar, activityVisible: activityPanel != nil, drafts: saved,
+            thread: threadID ?? lastThread, sidebar: sidebar, activityVisible: activityPanel != nil || inspector?.tab(in: projectID) != nil, drafts: saved,
             answers: answerDrafts.filter { pending.contains($0.key) }
         )
         try state.save(Transport.root, preflight: preflight)

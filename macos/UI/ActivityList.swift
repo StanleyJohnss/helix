@@ -133,12 +133,12 @@ struct HelixActivityItem: Identifiable {
     @State private var hover = false
 
     var body: some View {
-        let presented = session.activityPresented
+        let presented = session.panelTab != nil
         let count = session.current && !session.composingNewChat ? [HelixActivityItem.Kind.subagent, .command].reduce(0) { total, kind in
             total + session.snapshot.rows(kind.rawValue).lazy.filter(HelixActivityItem.isActive).count
         } : 0
         Button {
-            if presented { session.closeActivity() } else { session.showActivity() }
+            if presented { session.closePanel() } else { session.openPanel() }
         } label: {
             HStack(spacing: 7) {
                 if count > 0 {
@@ -158,9 +158,9 @@ struct HelixActivityItem: Identifiable {
         .onHover { hover = $0 }
         .onChange(of: presented) { _, open in if !open { hover = false } }
         .onDisappear { hover = false }
-        .accessibilityLabel(presented ? "Hide activity" : "Show agents and commands")
+        .accessibilityLabel(presented ? "Hide panel" : "Show panel")
         .accessibilityValue("\(count) active")
-        .help(presented ? "Hide activity" : "Show agents and commands")
+        .help(presented ? "Hide panel" : "Show activity, changes, memory and usage")
     }
 }
 
@@ -245,11 +245,11 @@ struct HelixActivityItem: Identifiable {
             .helixMotion(HelixMotion.slide, value: entries.map(\.id))
             .onKeyPress(.downArrow) { move(1, in: items) }
             .onKeyPress(.upArrow) { move(-1, in: items) }
-            if items.isEmpty { empty }
             if let root {
                 goal(root)
                 facts(root, family: family)
             }
+            if items.isEmpty { empty.padding(.top, root == nil ? 0 : 12) }
         }
         .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 24)
     }
@@ -270,9 +270,9 @@ struct HelixActivityItem: Identifiable {
 
     private var empty: some View {
         VStack(spacing: 6) {
-            Text("No agents or commands").font(.system(size: 13, weight: .medium))
+            Text("Nothing in the background").font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Color.helixOutput)
-            Text("When Helix splits work or starts something long, it shows up here and keeps going without the window.")
+            Text("Agents and long commands show up here and keep going without the window.")
                 .font(.system(size: 12)).foregroundStyle(Color.helixMuted)
         }
         .multilineTextAlignment(.center)
@@ -357,9 +357,7 @@ struct HelixActivityItem: Identifiable {
         let started = run.number("started"), ended = run.number("ended")
         return VStack(alignment: .leading, spacing: 6) {
             header("Run").padding(.bottom, -1)
-            if !run.string("mode").isEmpty {
-                fact("Mode") { Text(run.string("mode") == "persistent" ? "Persistent" : "Local continuation") }
-            }
+            if run.string("mode") == "persistent" { fact("Mode") { Text("Persistent") } }
             if started > 0 {
                 if run.isActive {
                     fact("Elapsed") { HelixElapsed(started: started) }

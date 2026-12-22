@@ -36,7 +36,16 @@ import SwiftUI
         self.project = project
     }
 
+    /// Helix created this project's folder, so tasks edit it directly and the
+    /// service refuses to compare it.
+    var stored: Bool {
+        guard let path = session.projects.first(where: { $0.recordID == project })?.string("path"), !path.isEmpty else { return false }
+        let root = Transport.root.resolvingSymlinksInPath().path + "/"
+        return URL(fileURLWithPath: path).resolvingSymlinksInPath().path.hasPrefix(root)
+    }
+
     func refresh() async {
+        guard !stored else { error = nil; return }
         loading = true
         defer { loading = false }
         do {
@@ -151,30 +160,33 @@ import SwiftUI
             }
             Spacer(minLength: 0)
             if model.loading { ProgressView().controlSize(.small) }
-            HelixIconButton("arrow.clockwise", "Refresh", size: 25) { Task { await model.refresh() } }
-                .disabled(model.loading || !session.connected)
+            if !model.stored {
+                HelixIconButton("arrow.clockwise", "Refresh", size: 25) { Task { await model.refresh() } }
+                    .disabled(model.loading || !session.connected)
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
     @ViewBuilder private var content: some View {
-        if !model.loaded {
+        if model.stored {
+            inPlace("Tasks edit the project’s own folder in Helix, so there is nothing to review here.")
+        } else if !model.loaded {
             if model.error == nil { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
             else { Spacer() }
         } else if !model.copy {
-            ContentUnavailableView {
-                Label(model.trusted ? "This project works in place" : "No working copy", systemImage: "folder")
-            } description: {
-                Text(model.trusted
-                     ? "Tasks edit the original folder directly, so there is nothing to review here."
-                     : "Changes appear here once a task has edited this project.")
+            if model.trusted {
+                inPlace("Tasks edit the original folder directly, so there is nothing to review here.")
+            } else {
+                HelixEmptyPage("No working copy", icon: "folder",
+                               detail: "Changes appear here once a task has edited this project.")
             }
         } else if model.files.isEmpty {
             VStack(spacing: 10) {
-                ContentUnavailableView("No changes", systemImage: "checkmark.circle")
+                HelixEmptyPage("No changes", icon: "checkmark.circle")
                 notices
-                Spacer(minLength: 0)
             }
+            .padding(.bottom, 12)
         } else {
             VStack(spacing: 0) {
                 list
@@ -184,6 +196,10 @@ import SwiftUI
                 footer
             }
         }
+    }
+
+    private func inPlace(_ note: String) -> some View {
+        HelixEmptyPage("This project works in place", icon: "folder", detail: note)
     }
 
     private var list: some View {

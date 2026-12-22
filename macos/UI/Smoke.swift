@@ -71,7 +71,7 @@ import SwiftUI
                     try await Task.sleep(for: .milliseconds(350))
                     let output = root.appendingPathComponent(name + ".png")
                     let surface = step.string("surface")
-                    if ["usage", "activity", "effort", "setup", "account"].contains(surface) {
+                    if ["usage", "activity", "effort", "setup", "account", "section", "tabs"].contains(surface) {
                         let view = Group {
                             if surface == "setup" {
                                 HelixSetupView(transport: session.transport,
@@ -80,6 +80,10 @@ import SwiftUI
                                     firstRun: true) { _ in }
                             } else if surface == "account" {
                                 HelixAccountMenu(session: session) {}
+                            } else if surface == "tabs" {
+                                HelixTabEditor(session: session)
+                            } else if surface == "section" {
+                                HelixSectionStyle(id: HelixSections.shared.all.first?.id ?? "")
                             } else if surface == "effort" {
                                 HelixEffortPicker(model: session.selectedModel, models: session.provider.rows("models"),
                                                   selection: .constant(step.string("effort", "persistent")),
@@ -202,6 +206,31 @@ import SwiftUI
                     default: false
                     }
                     guard success else { throw Failure("Could not change the sections.") }
+                case "archive":
+                    guard let thread = session.threads.first(where: { $0.recordID == args.string("thread") }),
+                          session.archive(thread) else { throw Failure("Could not archive the chat.") }
+                case "undoArchive":
+                    guard let recent = HelixArchive.shared.recent else { throw Failure("Nothing to undo.") }
+                    session.unarchive(recent.chats, open: recent.open)
+                case "layout":
+                    let layout = HelixLayout.shared, sections = HelixSections.shared
+                    let ids = sections.all.map(\.id), name = args.string("group")
+                    let group = sections.all.first { $0.name == name }?.id ?? name
+                    let success = switch step.string("action") {
+                    case "move": layout.move(group, to: Int(args.number("to")), sections: ids)
+                    case "hide": layout.setHidden(group, true)
+                    case "show": layout.setHidden(group, false)
+                    case "compact": layout.setCompact(args.flag("on"))
+                    case "reset": layout.reset()
+                    case "style": sections.style(group, icon: args["icon"] as? String, color: args["color"] as? String)
+                    case "edit": { args.flag("on") ? session.customizeSidebar() : (layout.editing = false); return true }()
+                    case "tab": { HelixPanelTab(rawValue: name).map(session.openTab) != nil }()
+                    case "moveTab": HelixPanelTab(rawValue: name).map { layout.move($0, to: Int(args.number("to"))) } ?? false
+                    case "hideTab": HelixPanelTab(rawValue: name).map { layout.setHidden($0, true) } ?? false
+                    case "showTab": HelixPanelTab(rawValue: name).map { layout.setHidden($0, false) } ?? false
+                    default: false
+                    }
+                    guard success else { throw Failure("Could not change the layout.") }
                 case "toggleBrowser":
                     HelixBrowserBroker.shared.toggle()
                 case "controls":
@@ -542,12 +571,15 @@ import SwiftUI
                                    "row": draft?.visibleRow ?? "", "pinned": draft?.pinned ?? false]
         report["unread"] = session.threads.filter(session.hasUnreadResult).map(\.recordID)
         report["sidebar_needs"] = sidebar.needs.map(\.recordID)
-        report["sidebar_archived"] = sidebar.archived.map(\.recordID)
-        report["sidebar_order"] = sidebar.visible
         report["sidebar_pins"] = sidebar.pinned.map(\.recordID)
         report["sidebar_chats"] = sidebar.chats.map(\.recordID)
+        report["sidebar_archived"] = sidebar.archived.map(\.recordID)
         report["sidebar_nested"] = sidebar.projects.flatMap(\.threads).map(\.recordID)
         report["sidebar_sections"] = sidebar.sections.map { ["id": $0.id, "name": $0.name, "chats": $0.threads.map(\.recordID)] as HelixObject }
+        let layout = HelixLayout.shared, groups = HelixSections.shared.all.map(\.id)
+        report["order"] = layout.order(groups).filter { !layout.isHidden($0) }
+        report["tab"] = session.panelTab?.rawValue ?? ""
+        report["panel_tabs"] = session.panelTabs.map(\.rawValue)
         report["folded"] = ["pinned", "projects", "chats"].filter(HelixSidebarPreferences.shared.isCollapsed)
         report["subagents"] = HelixActivityItem.items(.subagent, in: session).map(\.id)
         report["background"] = HelixActivityItem.items(.command, in: session).map(\.id)

@@ -301,7 +301,7 @@ enum HelixRestartError: LocalizedError {
     }
 
     @objc private func revealBrowser(_ note: Notification) {
-        session.inspector = nil
+        session.coverPanel()
         #if HELIX_UI_TESTING
         if ProcessInfo.processInfo.environment["HELIX_UI_SMOKE"] != nil { return }
         #endif
@@ -373,6 +373,7 @@ enum HelixRestartError: LocalizedError {
         alternate.keyEquivalentModifierMask = [.command, .control]
         alternate.isHidden = true
         alternate.allowsKeyEquivalentWhenHidden = true
+        view.addItem(withTitle: "Customize Sidebar…", action: #selector(customizeSidebar), keyEquivalent: "").target = self
         view.addItem(withTitle: "Chat", action: #selector(showChat), keyEquivalent: "1").target = self
         view.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "2")
         view.addItem(withTitle: "Questions", action: #selector(showQuestions), keyEquivalent: "3")
@@ -552,6 +553,7 @@ enum HelixRestartError: LocalizedError {
     }
 
     @objc private func showChat() { session.showChat() }
+    @objc private func customizeSidebar() { session.customizeSidebar() }
     @objc private func findChats() { session.findChat() }
     @objc private func quickOpen() { showMain(); HelixQuickOpenState.shared.toggle() }
     @objc private func toggleActivity() {

@@ -32,7 +32,7 @@ import SwiftUI
 
 private struct HelixQuickItem: Identifiable {
     let id: String
-    let section: String
+    var section: String
     let title: String
     var detail = ""
     var hint = ""
@@ -73,20 +73,31 @@ private struct HelixQuickItem: Identifiable {
             items.append(HelixQuickItem(id: title, section: "Commands", title: title, hint: hint, icon: icon, action: action))
         }
         if session.connected {
-            add("New chat", "⌘N", .compose) { session.newChat() }
+            add("New Chat", "⌘N", .compose) { session.newChat() }
             add("Schedules", "⌘2", .clock) { session.show(.scheduled) }
         }
         add("Settings", "⌘,", .gear) { session.openSettings() }
         if session.current {
             let shown = session.activityPresented
-            add(shown ? "Hide activity" : "Show activity", "⌥⌘I", .panel) {
+            add(shown ? "Hide Activity" : "Show Activity", "⌥⌘I", .panel) {
                 if shown { session.closeActivity() } else { session.showActivity() }
             }
-            add("Working memory", "", .memory) { session.inspector = .memory(.current) }
+            if session.panelTabs.contains(.changes) { add("Review Changes", "", .merge) { session.openTab(.changes) } }
+            add("Working Memory", "", .memory) { session.openTab(.memory) }
+            add("Usage", "", .gauge) { session.openTab(.usage) }
         }
-        if !session.settingsOpen { add("Toggle sidebar", "⌘B", .sidebar) { session.sidebar.toggle() } }
-        add("Toggle browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
-        add("Find chats", "⌘F", .search) { session.findChat() }
+        if let thread = session.thread, !session.composingNewChat, !thread.isActive {
+            if HelixArchive.shared.contains(thread) {
+                add("Unarchive Chat", "", .resume) { session.unarchive([thread.recordID]) }
+            } else {
+                add("Archive Chat", "", .archive) { session.archive(thread) }
+            }
+        }
+        add("Archived Chats", "", .archive) { session.browseArchive() }
+        add("Customize Sidebar", "", .tune) { session.customizeSidebar() }
+        if !session.settingsOpen { add("Toggle Sidebar", "⌘B", .sidebar) { session.sidebar.toggle() } }
+        add("Toggle Browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
+        add("Find Chats", "⌘F", .search) { session.findChat() }
         return items
     }
 
@@ -100,11 +111,13 @@ private struct HelixQuickItem: Identifiable {
     }
 
     private var chats: [HelixQuickItem] {
-        let content = HelixSidebarContent(session, filter: "")
-        let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return (content.threads + (searching ? content.archived : [])).map { thread in
+        let content = HelixSidebarContent(projects: session.projects, threads: session.threads,
+                                          sections: HelixSections.shared.all,
+                                          archived: HelixArchive.shared.chats(in: session.threads), filter: "")
+        let away = Set(content.archived.map(\.recordID))
+        return (content.threads + content.archived).map { thread in
             HelixQuickItem(id: "chat-" + thread.recordID, section: "Chats", title: thread.string("title", "New Chat"),
-                           detail: content.projectNames[thread.string("project")] ?? "") {
+                           detail: away.contains(thread.recordID) ? "Archived" : content.projectNames[thread.string("project")] ?? "") {
                 session.show(.chat(thread.recordID))
             }
         }
@@ -112,6 +125,19 @@ private struct HelixQuickItem: Identifiable {
 
     private var results: [HelixQuickItem] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Before anything is typed, the likeliest step is back to a recent chat.
+        if text.isEmpty {
+            // The service lists chats by their last change; the sidebar does not.
+            let order = Dictionary(session.threads.enumerated().map { ("chat-" + $1.recordID, $0) }) { first, _ in first }
+            let recent = chats.filter { $0.id != "chat-" + (session.threadID ?? "") && $0.detail != "Archived" }
+                .sorted { order[$0.id, default: .max] < order[$1.id, default: .max] }
+            let first = recent.prefix(5).map { item in
+                var item = item
+                item.section = "Recent"
+                return item
+            }
+            return first + work + commands + Array(recent.dropFirst(5))
+        }
         return [commands, work, chats].flatMap { section in
             section.enumerated().compactMap { offset, item in item.rank(text).map { (rank: $0, offset: offset, item: item) } }
                 .sorted { ($0.rank, $0.offset) < ($1.rank, $1.offset) }

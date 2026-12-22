@@ -1,11 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// Which card is on top today. The date picks it, so every launch on the same
-/// day opens the same page. Turning pages lasts until midnight or a relaunch.
+/// Which card is on top. Every launch and every empty chat opens a random page,
+/// and no page repeats until all of them have been on top.
 @MainActor final class HelixDaily: ObservableObject {
     static let shared = HelixDaily()
     private static let preference = "HideDailyCard"
+    private static let deckKey = "DailyCardDeck"
 
     @Published var shown: Bool {
         didSet {
@@ -14,14 +15,20 @@ import SwiftUI
             #endif
         }
     }
-    @Published private(set) var index: Int
+    @Published private var page: HelixDailyCard
     /// Today's tip about the user's own chats, if they turned it on.
     @Published private(set) var tip: HelixDailyTip?
     @Published private(set) var tipOpen = false
     /// The tip has not been on top yet.
     @Published private(set) var tipWaiting = false
     @Published private(set) var usage: HelixObject = [:]
-    private var first: Int
+    private var deck: HelixDailyDeck
+    /// The current page has not been on screen since it was drawn.
+    private var fresh = true
+    /// The page only made room for Settings.
+    private var kept = false
+    /// Pages left until a read tip comes up again.
+    private var rest = 0
     typealias Send = @MainActor (String) async throws -> Any
     private struct Refresh { let opening: Bool, ask: Bool, send: Send }
     private var work: Task<Void, Never>?
@@ -36,13 +43,17 @@ import SwiftUI
     private init() {
         #if HELIX_UI_TESTING
         shown = true
+        var deck = HelixDailyDeck()
         #else
         shown = !UserDefaults.standard.bool(forKey: Self.preference)
+        var deck = HelixDailyDeck(UserDefaults.standard.stringArray(forKey: Self.deckKey) ?? [])
         #endif
-        first = HelixDailyCard.index(on: .now)
-        index = first
+        page = deck.draw()
+        self.deck = deck
+        save()
+        // Yesterday's tip goes away. The page being read stays.
         midnight = NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { _ in
-            Task { @MainActor in HelixDaily.shared.startDay() }
+            Task { @MainActor in HelixDaily.shared.forget() }
         }
         // Settings posts this on the main thread. An empty chat then reads the new state.
         switched = NotificationCenter.default.addObserver(forName: .helixDailyTip, object: nil, queue: nil) { _ in
@@ -52,14 +63,39 @@ import SwiftUI
 
     var card: HelixDailyCard {
         if tipOpen, let tip { return .personal(title: tip.title, text: tip.text) }
-        return HelixDailyCard.all[index]
+        return page
+    }
+
+    func keep() { kept = true }
+
+    /// An empty chat has appeared, so it gets a page of its own.
+    func open() {
+        guard shown else { return }
+        if kept { kept = false; return }
+        if !fresh {
+            tipOpen = false
+            draw()
+        }
+        fresh = false
     }
 
     /// A waiting tip is always the next page. Later it comes up once per round.
     func next() {
         if tipOpen { tipOpen = false; return }
-        index = (index + 1) % HelixDailyCard.all.count
-        if tip != nil, tipWaiting || index == first { openTip() }
+        draw()
+        rest -= 1
+        if tip != nil, tipWaiting || rest <= 0 { openTip() }
+    }
+
+    private func draw() {
+        page = deck.draw(after: page.id)
+        save()
+    }
+
+    private func save() {
+        #if !HELIX_UI_TESTING
+        UserDefaults.standard.set(deck.rest, forKey: Self.deckKey)
+        #endif
     }
 
     /// Reads today's tip and, when `ask` allows it, has the service write one.
@@ -121,18 +157,13 @@ import SwiftUI
     private func openTip() {
         tipOpen = true
         tipWaiting = false
-    }
-
-    private func startDay() {
-        first = HelixDailyCard.index(on: .now)
-        index = first
-        forget()
+        rest = HelixDailyCard.all.count
     }
 
     #if HELIX_UI_TESTING
     func open(_ id: String) -> Bool {
-        guard let place = HelixDailyCard.all.firstIndex(where: { $0.id == id }) else { return false }
-        index = place
+        guard let card = HelixDailyCard.all.first(where: { $0.id == id }) else { return false }
+        page = card
         tipOpen = false
         return true
     }

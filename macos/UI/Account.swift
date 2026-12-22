@@ -120,7 +120,7 @@ private struct HelixInitials: View {
         .foregroundStyle(Color.helixConversation)
         .padding(7)
         .frame(width: 268)
-        .background(Color.helixPopover)
+        .helixPopoverSurface()
     }
 
     /// The tightest plan limit, the same one the composer shows.
