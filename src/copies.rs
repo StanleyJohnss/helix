@@ -68,6 +68,11 @@ pub fn cwd(app: &Service, db: &Connection, id: &str, path: &Path) -> Result<Path
             eprintln!("Unable to refresh a working copy: {error:#}");
         }
     }
+    // A task of an older version could put a link here.
+    ensure!(
+        layout.work.symlink_metadata()?.is_dir(),
+        "The project's working copy was replaced. Discard its changes to start again"
+    );
     Ok(layout.work.canonicalize()?)
 }
 

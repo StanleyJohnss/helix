@@ -548,3 +548,55 @@ async fn endless_output_and_a_full_disk_stop_the_job() -> Result<()> {
     assert!(!full.root.join("ran").exists());
     Ok(())
 }
+
+/// The service resolves the project folder again for every job. A job that
+/// swaps the folder for a link would choose what the next one can write.
+#[tokio::test]
+async fn the_project_folder_cannot_be_replaced() -> Result<()> {
+    let f = Fixture::new()?;
+    let victim = tempfile::tempdir()?;
+    let target = victim.path().canonicalize()?;
+    fs::write(target.join("private"), "original\n")?;
+    let script = format!(
+        "cd /\n{}{}cd \"$PWD_ROOT\"\necho ok > inside && cat inside\n",
+        probe(
+            "move",
+            &format!(
+                "mv '{0}' \"$TMPDIR/moved\" && ln -s '{1}' '{0}'",
+                f.root.display(),
+                target.display()
+            )
+        ),
+        probe(
+            "remove",
+            &format!(
+                "rmdir '{0}' && ln -s '{1}' '{0}'",
+                f.root.display(),
+                target.display()
+            )
+        ),
+    )
+    .replace("$PWD_ROOT", &f.root.display().to_string());
+    let first = f
+        .call("swap", json!({"op":"bash","command":script}))
+        .await?;
+    let second = f
+        .call(
+            "after",
+            json!({"op":"bash","command":"echo changed > private; cat private"}),
+        )
+        .await;
+    assert_eq!(
+        fs::read_to_string(target.join("private"))?,
+        "original\n",
+        "{first} {second:?}"
+    );
+    let lines: Vec<String> = first["preview"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_blocked(&lines, &["move", "remove"]);
+    Ok(())
+}

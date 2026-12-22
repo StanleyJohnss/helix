@@ -560,6 +560,13 @@ pub(crate) fn command(
     if policy.fetch {
         profile.rule("allow file-read* file-write*", "literal", &[lock]);
     }
+    // The service opens these folders again by path for the next job. A link
+    // in their place would choose what that job can read and write.
+    profile.rule(
+        "deny file-write-create file-write-unlink",
+        "literal",
+        &write,
+    );
     profile.params.push(("ROOT".into(), root.clone()));
     profile.text.push_str(GIT_READ_ONLY);
     profile.text.push_str(SIGNING);

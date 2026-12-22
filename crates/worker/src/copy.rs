@@ -210,13 +210,15 @@ fn last_error(what: &str) -> anyhow::Error {
     anyhow::Error::new(std::io::Error::last_os_error()).context(what.to_owned())
 }
 
+/// Never follows a link in place of the folder itself. Resolve the owner's
+/// original first; the copy and its base are never links.
 fn open_root(path: &Path) -> Result<OwnedFd> {
     let path = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: valid path string; the result is checked.
     let fd = unsafe {
         libc::open(
             path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
     ensure!(fd >= 0, last_error("Cannot open folder"));
@@ -571,7 +573,9 @@ fn text_diff(rel: &str, old: &[u8], new: &[u8]) -> Option<String> {
 pub fn changes(layout: &Layout) -> Result<(Vec<Change>, bool)> {
     let base = Tree::open(&layout.base)?;
     let work = Tree::open(&layout.work)?;
-    let original = Tree::open(&layout.original).context("The project folder is missing")?;
+    let original = (layout.original.canonicalize().map_err(anyhow::Error::from))
+        .and_then(|path| Tree::open(&path))
+        .context("The project folder is missing")?;
     let (before, after) = (base.walk()?, work.walk()?);
     let paths: BTreeSet<&PathBuf> = before.keys().chain(after.keys()).collect();
     let mut out = Vec::new();

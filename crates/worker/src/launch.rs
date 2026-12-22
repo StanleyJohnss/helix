@@ -82,6 +82,12 @@ pub(super) fn workspace(cwd: &Path, private_root: Option<&Path>) -> Result<PathB
     ensure!(resolved.is_dir(), "Choose a project folder");
     check_install_path(&resolved)?;
     if let Some(private) = private_root {
+        // Jobs can write inside these folders. Only projects the owner added
+        // from elsewhere may be links.
+        ensure!(
+            !cwd.starts_with(private) || resolved == cwd,
+            "The working folder was replaced with a link"
+        );
         ensure!(
             !private.starts_with(&resolved),
             "Project includes Helix private data"
