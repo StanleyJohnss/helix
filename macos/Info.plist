@@ -26,6 +26,19 @@
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>org.helix.chat</string>
+            <key>UTTypeDescription</key>
+            <string>Helix chat</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+            </array>
+        </dict>
+    </array>
     <key>NSAccessibilityUsageDescription</key>
     <string>Helix can inspect and interact with the app you select.</string>
     <key>NSScreenCaptureUsageDescription</key>

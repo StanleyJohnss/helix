@@ -20,7 +20,7 @@ struct HelixWindow: View {
         return type
     }
 
-    /// Panes float over the canvas with one margin and one radius.
+    /// The room around the content of a side pane. Panes run edge to edge.
     private static let margin: CGFloat = 8
     private static let sidebarRange: ClosedRange<CGFloat> = 220...380
     private static let panelWidth: CGFloat = 376
@@ -34,7 +34,7 @@ struct HelixWindow: View {
             let docked = !compact && sidebarShown
             let limit = min(Self.sidebarRange.upperBound, max(Self.sidebarRange.lowerBound, proxy.size.width - 520))
             let sidebarWidth = min(limit, max(Self.sidebarRange.lowerBound, CGFloat(savedSidebarWidth)))
-            let column = docked ? sidebarWidth + Self.margin : 0
+            let column = docked ? sidebarWidth : 0
             let available = proxy.size.width - column
             let wide = available >= 800
             let panel = session.shownPanel
@@ -79,8 +79,8 @@ struct HelixWindow: View {
                     }
                     HelixSidePanel(session: session, inspector: inspector)
                         .frame(width: min(Self.panelWidth, available - 2 * Self.margin))
-                        .modifier(HelixPane())
                         .padding(.vertical, Self.margin).padding(.trailing, Self.margin)
+                        .modifier(HelixPane(line: .leading))
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
@@ -97,10 +97,9 @@ struct HelixWindow: View {
                                             reset: { savedSidebarWidth = 264 }) {
                                         savedSidebarWidth = Double($0)
                                     }
-                                    .offset(x: 5)
+                                    .offset(x: 3)
                                 }
                             }
-                            .padding(.vertical, Self.margin).padding(.leading, Self.margin)
                             .transition(.move(edge: .leading))
                     }
                 }
@@ -197,8 +196,9 @@ struct HelixWindow: View {
         HelixSidebar(session: session, compact: compact)
             .font(typography.regular(13))
             .foregroundStyle(Color.helixConversation)
+            .padding(.top, Self.margin)
             .frame(width: width)
-            .modifier(HelixPane())
+            .modifier(HelixPane(line: .trailing))
     }
 
     private func dim(_ close: @escaping () -> Void) -> some View {
@@ -374,14 +374,15 @@ private struct HelixEscapeKey: NSViewRepresentable {
     func updateNSView(_ view: Handle, context: Context) { view.action = enabled ? action : nil }
 }
 
-/// The sidebar and the panel share one floating surface.
+/// The sidebar and the panel share one surface, set off from the chat by a line.
 private struct HelixPane: ViewModifier {
+    let line: Alignment
+
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         content
-            .background(Color.helixSidebar, in: shape)
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(Color.helixLine, lineWidth: 1).allowsHitTesting(false))
+            .background(Color.helixSidebar)
+            .clipped()
+            .overlay(alignment: line) { Color.helixLine.frame(width: 1).allowsHitTesting(false) }
     }
 }
 
@@ -459,13 +460,20 @@ private struct HelixDragRegion: NSViewRepresentable {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 7) {
+            HStack(spacing: 3) {
                 if session.controlsInset == 0 {
                     HelixCoil().fill(Color.helixConversation)
                         .frame(width: 18, height: 18).accessibilityHidden(true)
-                    Text("Helix").font(.system(size: 14, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                    Text("Helix").font(.system(size: 14, weight: .semibold)).padding(.leading, 5).accessibilityAddTraits(.isHeader)
                 }
                 Spacer(minLength: 0)
+                if !session.settingsOpen {
+                    HelixIconButton("magnifyingglass", "Search (⌘F)", selected: searching) { search(!searching) }
+                    HelixIconButton("clock", "Schedules (⌘2)", selected: session.page == .scheduled) {
+                        session.show(.scheduled)
+                    }
+                    .disabled(!session.connected)
+                }
                 if compact || !session.settingsOpen {
                     HelixIconButton("sidebar.left", "Hide Sidebar (⌘B)") { session.sidebar = false }
                 }
@@ -508,44 +516,63 @@ private struct HelixDragRegion: NSViewRepresentable {
 
     private var chats: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 1) {
-                HelixNavRow("New Chat", "square.and.pencil", hint: "⌘N") {
-                    search(false)
-                    session.newChat()
+            // Search takes the place of the button, so the list stays still.
+            if searching {
+                HStack(spacing: 6) {
+                    HelixGlyph(.search).frame(width: 20).foregroundStyle(Color.helixMuted)
+                    TextField("Find chats", text: $filter)
+                        .textFieldStyle(.plain)
+                        .focused($focused)
+                        .onExitCommand { search(false) }
+                    HelixIconButton("xmark", "Close search", size: 22) { search(false) }
+                        .foregroundStyle(Color.helixMuted)
                 }
-                .disabled(!session.connected)
-                if searching {
-                    HStack(spacing: 9) {
-                        HelixGlyph(.search).frame(width: 18).foregroundStyle(Color.helixMuted)
-                        TextField("Find chats", text: $filter)
-                            .textFieldStyle(.plain)
-                            .focused($focused)
-                            .onExitCommand { search(false) }
-                        HelixIconButton("xmark", "Close search", size: 22) { search(false) }
-                            .foregroundStyle(Color.helixMuted)
-                    }
-                    .padding(.leading, 9).padding(.trailing, 4)
-                    .frame(height: 30)
-                    .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                } else {
-                    HelixNavRow("Search", "magnifyingglass", hint: "⌘F") { search(true) }
-                }
-                HelixNavRow("Schedules", "clock", selected: session.page == .scheduled, hint: "⌘2") {
-                    session.show(.scheduled)
-                }
-                .disabled(!session.connected)
+                .padding(.leading, 9).padding(.trailing, 5)
+                .frame(height: 32)
+                .background(Color.helixCanvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.helixComposerLine, lineWidth: 1))
+            } else {
+                HelixNewChatButton { session.newChat() }
+                    .disabled(!session.connected)
             }
-            HelixSidebarList(session: session, filter: filter) { project in
+            HelixSidebarList(session: session, filter: filter) { project, section in
                 search(false)
-                session.newChat(in: project)
+                session.newChat(in: project, section: section)
             }
             if !session.stopped { HelixUpdateButton(session: session) }
-            HelixBackgroundButton(session: session)
-                .padding(.vertical, 6)
             Color.helixLine.frame(height: 1).padding(.horizontal, -8)
-            HelixAccountButton(session: session)
-                .padding(.vertical, 6)
+            VStack(spacing: 1) {
+                HelixBackgroundButton(session: session)
+                HelixAccountButton(session: session)
+            }
+            .padding(.vertical, 6)
         }
+    }
+}
+
+/// The one filled row, so the way to start is never mistaken for a chat.
+private struct HelixNewChatButton: View {
+    let action: () -> Void
+    @State private var hover = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                HelixGlyph(.plus).frame(width: 20)
+                Text("New Chat").fontWeight(.medium)
+                Spacer(minLength: 0)
+                Text("⌘N").font(.system(size: 11)).foregroundStyle(Color.helixMuted).opacity(hover && isEnabled ? 1 : 0)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 32)
+            .background(hover && isEnabled ? Color.helixPress : .helixTint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .opacity(isEnabled ? 1 : 0.45)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("New Chat")
+        .onHover { hover = $0 }
     }
 }
 
@@ -616,9 +643,9 @@ private struct HelixDragRegion: NSViewRepresentable {
                 HelixGlyph(.chevu, size: 12).foregroundStyle(Color.helixFaint)
             }
             .padding(.horizontal, 9)
-            .frame(minHeight: 44)
+            .frame(minHeight: detail.isEmpty ? 32 : 42)
             .background(presented ? Color.helixSelection : hover ? .helixHover : .clear,
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

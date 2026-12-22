@@ -190,15 +190,18 @@ struct HelixIconButton: View {
     let label: String
     var size: CGFloat = 29
     var circular = false
+    var selected = false
     var action: () -> Void
     @State private var hover = false
     @Environment(\.isEnabled) private var isEnabled
 
-    init(_ icon: String, _ label: String, size: CGFloat = 29, circular: Bool = false, action: @escaping () -> Void) {
+    init(_ icon: String, _ label: String, size: CGFloat = 29, circular: Bool = false, selected: Bool = false,
+         action: @escaping () -> Void) {
         self.icon = icon
         self.label = label
         self.size = size
         self.circular = circular
+        self.selected = selected
         self.action = action
     }
 
@@ -207,7 +210,9 @@ struct HelixIconButton: View {
             HelixGlyph(icon, size: size < 26 ? 14 : 16)
                 .frame(width: size, height: size)
                 .background {
-                    if hover && isEnabled {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.helixSelection)
+                    } else if hover && isEnabled {
                         if circular {
                             Circle().fill(Color.helixHover)
                         } else {
@@ -220,6 +225,7 @@ struct HelixIconButton: View {
         .buttonStyle(.plain)
         .help(label)
         .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hover = $0 && isEnabled }
         .onChange(of: isEnabled) { _, enabled in if !enabled { hover = false } }
         .onDisappear { hover = false }

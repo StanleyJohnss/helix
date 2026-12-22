@@ -111,6 +111,35 @@ def standalone(home):
     assert opened["activity"] and closed["activity"]
     assert not unpinned["sidebar_pins"] and linked["thread"] in unpinned["sidebar_nested"]
     print("Passed pinned project chat, saved section and right browser panel with draft retention")
+    # A section takes chats from any project, survives a relaunch and gives them back.
+    def section(action, **args):
+        return {"cmd": "section", "action": action, "args": args}
+    made = interface(home, [
+        section("add", name="  Launch\nplan ", thread=linked["thread"]), section("add", name="Reading"),
+        section("assign", thread=other["thread"], section="Reading"), view,
+        {"cmd": "thread.pin", "args": {"thread": other["thread"], "pinned": True}}, view,
+        {"cmd": "thread.pin", "args": {"thread": other["thread"], "pinned": False}},
+        section("chat", section="Reading"), {"cmd": "assignProject", "args": project}, view,
+        # Both the section and the project lead back to the draft, ⌘N does not.
+        {"cmd": "newChat"}, view, section("chat", section="Reading"), view,
+        {"cmd": "newChat"}, {"cmd": "newChat", "args": project}, view, {"cmd": "assignProject"},
+        {"cmd": "compose", "text": "Sort this one"},
+        {"cmd": "wait", "status": "completed"}, view,
+    ])
+    placed, pinned, draft, fresh, again, back, sent = [v for v in made if "sidebar_sections" in v]
+    assert draft["thread"] == again["thread"] == back["thread"] == sent["thread"] != fresh["thread"]
+    assert [(s["name"], s["chats"]) for s in placed["sidebar_sections"]] == [
+        ("Launch plan", [linked["thread"]]), ("Reading", [other["thread"]])]
+    assert linked["thread"] not in placed["sidebar_nested"] and other["thread"] not in placed["sidebar_chats"]
+    assert pinned["sidebar_pins"] == [other["thread"]] and not pinned["sidebar_sections"][1]["chats"]
+    assert sent["standalone"] and set(sent["sidebar_sections"][1]["chats"]) == {other["thread"], sent["thread"]}
+    kept, removed = [v for v in interface(home, [
+        view, section("remove", section="Launch plan"), section("remove", section="Reading"), view,
+    ]) if "sidebar_sections" in v]
+    assert kept["sidebar_sections"] == sent["sidebar_sections"] and not removed["sidebar_sections"]
+    assert linked["thread"] in removed["sidebar_nested"] and other["thread"] in removed["sidebar_chats"]
+    call(home, "thread.delete", thread=sent["thread"])
+    print("Passed chat sections across projects, pins, a new chat and a relaunch")
     # Settings cover the chat in the same window and give it back unchanged.
     covered = interface(home, [
         {"cmd": "show", "thread": linked["thread"]}, {"cmd": "editor", "text": draft},

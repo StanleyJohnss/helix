@@ -100,8 +100,9 @@ private struct HelixQuickItem: Identifiable {
     }
 
     private var chats: [HelixQuickItem] {
-        let content = HelixSidebarContent(projects: session.projects, threads: session.threads, filter: "")
-        return (content.pinned + content.projects.flatMap(\.threads) + content.chats).map { thread in
+        let content = HelixSidebarContent(projects: session.projects, threads: session.threads,
+                                          sections: HelixSections.shared.all, filter: "")
+        return content.threads.map { thread in
             HelixQuickItem(id: "chat-" + thread.recordID, section: "Chats", title: thread.string("title", "New Chat"),
                            detail: content.projectNames[thread.string("project")] ?? "") {
                 session.show(.chat(thread.recordID))

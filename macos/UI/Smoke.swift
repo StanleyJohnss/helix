@@ -185,6 +185,17 @@ import SwiftUI
                     guard HelixSidebarPreferences.shared.toggle(step.string("section")) else {
                         throw Failure("Could not save sidebar layout.")
                     }
+                case "section":
+                    let sections = HelixSections.shared
+                    let id = sections.all.first { $0.name == args.string("section") }?.id
+                    let success = switch step.string("action") {
+                    case "add": sections.add(args.string("name"), chat: args["thread"] as? String)
+                    case "assign": sections.assign(args.string("thread"), to: id)
+                    case "remove": id.map(sections.remove) ?? false
+                    case "chat": { session.newChat(section: id); return id != nil }()
+                    default: false
+                    }
+                    guard success else { throw Failure("Could not change the sections.") }
                 case "toggleBrowser":
                     HelixBrowserBroker.shared.toggle()
                 case "controls":
@@ -294,7 +305,7 @@ import SwiftUI
                     await session.prependActivity()
                 case "newChat", "linkNewProject", "assignProject":
                     if command == "newChat" {
-                        session.newChat(in: args["project"] as? String)
+                        session.newChat(in: args["project"] as? String, section: args["section"] as? String)
                     } else if let id = session.threadID {
                         if command == "linkNewProject" {
                             session.newProject(name: args.string("name"), path: nil, forChat: id)
@@ -489,7 +500,8 @@ import SwiftUI
         let rows = HelixRow.make(session, expanded: draft?.expanded ?? [:])
         let events = session.snapshot.rows("events")
         let ids = events.map { $0.number("id") }
-        let sidebar = HelixSidebarContent(projects: session.projects, threads: session.threads, filter: "")
+        let sidebar = HelixSidebarContent(projects: session.projects, threads: session.threads,
+                                          sections: HelixSections.shared.all, filter: "")
         let broker = HelixBrowserBroker.shared
         var report: HelixObject = [
             "pending": session.pendingQuestions.count, "question": session.selectedQuestion?.recordID ?? "",
@@ -513,6 +525,7 @@ import SwiftUI
         report["sidebar_pins"] = sidebar.pinned.map(\.recordID)
         report["sidebar_chats"] = sidebar.chats.map(\.recordID)
         report["sidebar_nested"] = sidebar.projects.flatMap(\.threads).map(\.recordID)
+        report["sidebar_sections"] = sidebar.sections.map { ["id": $0.id, "name": $0.name, "chats": $0.threads.map(\.recordID)] as HelixObject }
         report["folded"] = ["pinned", "projects", "chats"].filter(HelixSidebarPreferences.shared.isCollapsed)
         report["subagents"] = HelixActivityItem.items(.subagent, in: session).map(\.id)
         report["background"] = HelixActivityItem.items(.command, in: session).map(\.id)

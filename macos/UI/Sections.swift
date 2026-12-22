@@ -1,0 +1,149 @@
+import SwiftUI
+
+/// A group of chats that the user named. It says what the chats are about, and
+/// is independent of the project folder a chat works in.
+struct HelixChatSection: Codable, Equatable, Identifiable {
+    let id: String
+    var name: String
+    var chats: [String]
+}
+
+/// Sections only arrange the sidebar, so they stay with the interface, next to
+/// the saved disclosure state. The service never reads them.
+@MainActor final class HelixSections: ObservableObject {
+    static let nameLimit = 60
+
+    @Published private(set) var all: [HelixChatSection] = []
+    private let file: URL
+    private var writable = true
+
+    init(root: URL) {
+        file = root.appendingPathComponent("sections.json")
+        do {
+            all = try JSONDecoder().decode([HelixChatSection].self, from: Data(contentsOf: file))
+        } catch CocoaError.fileReadNoSuchFile {
+            return
+        } catch {
+            // Keep a file that this version can't read instead of replacing it.
+            let kept = root.appendingPathComponent("sections.unreadable-\(Int(Date.now.timeIntervalSince1970)).json")
+            writable = (try? FileManager.default.moveItem(at: file, to: kept)) != nil
+        }
+    }
+
+    func section(of chat: String) -> String? { all.first { $0.chats.contains(chat) }?.id }
+
+    static func clean(_ name: String) -> String? {
+        let name = name.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? nil : String(name.prefix(nameLimit))
+    }
+
+    /// Every change is on disk before it is shown. False means nothing changed.
+    private func change(_ edit: (inout [HelixChatSection]) -> Void) -> Bool {
+        var next = all
+        edit(&next)
+        guard next != all else { return true }
+        guard writable, let data = try? JSONEncoder().encode(next),
+              (try? data.write(to: file, options: .atomic)) != nil else { return false }
+        all = next
+        return true
+    }
+
+    /// A new section can take the chat it was made for.
+    func add(_ name: String, chat: String? = nil) -> Bool {
+        guard let name = Self.clean(name) else { return true }
+        return change { sections in
+            if let chat { for index in sections.indices { sections[index].chats.removeAll { $0 == chat } } }
+            sections.append(.init(id: UUID().uuidString.lowercased(), name: name, chats: chat.map { [$0] } ?? []))
+        }
+    }
+
+    func rename(_ id: String, to name: String) -> Bool {
+        guard let name = Self.clean(name) else { return true }
+        return change { sections in
+            if let index = sections.firstIndex(where: { $0.id == id }) { sections[index].name = name }
+        }
+    }
+
+    func move(_ id: String, by offset: Int) -> Bool {
+        change { sections in
+            guard let index = sections.firstIndex(where: { $0.id == id }), sections.indices.contains(index + offset) else { return }
+            sections.swapAt(index, index + offset)
+        }
+    }
+
+    /// Its chats return to their project or to Chats.
+    func remove(_ id: String) -> Bool { change { $0.removeAll { $0.id == id } } }
+
+    func assign(_ chat: String, to id: String?) -> Bool {
+        guard section(of: chat) != id else { return true }
+        return change { sections in
+            for index in sections.indices {
+                sections[index].chats.removeAll { $0 == chat }
+                if sections[index].id == id { sections[index].chats.append(chat) }
+            }
+        }
+    }
+}
+
+/// Each chat has a single place in the sidebar: a pin comes first, then the
+/// user's section, then the project. The project of a chat shown elsewhere
+/// remains available to search and in its label.
+struct HelixSidebarContent {
+    struct Project: Identifiable {
+        let record: HelixObject
+        let threads: [HelixObject]
+        var id: String { record.recordID }
+    }
+
+    struct Section: Identifiable {
+        let id, name: String
+        let threads: [HelixObject]
+    }
+
+    let pinned: [HelixObject]
+    let sections: [Section]
+    let projects: [Project]
+    let chats: [HelixObject]
+    let projectNames: [String: String]
+
+    /// In the order of the sidebar.
+    var threads: [HelixObject] { pinned + sections.flatMap(\.threads) + chats + projects.flatMap(\.threads) }
+
+    init(projects: [HelixObject], threads: [HelixObject], sections: [HelixChatSection], filter: String) {
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        func matching(_ name: String) -> Bool { query.isEmpty || name.localizedCaseInsensitiveContains(query) }
+        let names = Dictionary(uniqueKeysWithValues: projects.map { ($0.recordID, $0.string("name")) })
+        let matches = Set(names.compactMap { id, name in matching(name) ? id : nil })
+        let named = Set(sections.compactMap { matching($0.name) ? $0.id : nil })
+        let places = Dictionary(sections.flatMap { section in section.chats.map { ($0, section.id) } }) { first, _ in first }
+        var groups: [String: [HelixObject]] = [:], sorted: [String: [HelixObject]] = [:]
+        var pins: [HelixObject] = [], loose: [HelixObject] = []
+        for thread in threads {
+            // Older versions persisted an empty New Chat before its first send.
+            if thread.flag("empty"), !thread.flag("pinned"), ["New Chat", "New chat"].contains(thread.string("title")) { continue }
+            let project = thread.string("project"), place = places[thread.recordID]
+            guard matches.contains(project) || place.map(named.contains) == true || matching(thread.string("title"))
+            else { continue }
+            if thread.flag("pinned") {
+                pins.append(thread)
+            } else if let place {
+                sorted[place, default: []].append(thread)
+            } else if project.isEmpty {
+                loose.append(thread)
+            } else {
+                groups[project, default: []].append(thread)
+            }
+        }
+        projectNames = names
+        pinned = pins.sorted { $0.number("pinned_at") > $1.number("pinned_at") }
+        chats = loose
+        self.sections = sections.compactMap { section in
+            guard named.contains(section.id) || sorted[section.id] != nil else { return nil }
+            return Section(id: section.id, name: section.name, threads: sorted[section.id] ?? [])
+        }
+        self.projects = projects.compactMap { record in
+            guard matches.contains(record.recordID) || groups[record.recordID] != nil else { return nil }
+            return Project(record: record, threads: groups[record.recordID] ?? [])
+        }
+    }
+}

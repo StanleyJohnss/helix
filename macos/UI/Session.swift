@@ -654,16 +654,26 @@ enum HelixDialog: Identifiable {
         snapshot = empty
     }
 
-    func newChat(in project: String? = nil) {
+    func newChat(in project: String? = nil, section: String? = nil) {
         guard connected else { openWindow(); return }
         // Reopen the unsent draft for this destination. No service-side
         // conversation or filesystem workspace exists until the first send.
-        if let id = pendingChats.first(where: { ($0.value["project"] as? String) == project })?.key {
+        // A draft can have both, and then either + must find it again.
+        let drafts = pendingChats.map { id, chat in
+            (id: id, project: chat["project"] as? String, section: HelixSections.shared.section(of: id))
+        }
+        let match = section != nil ? drafts.first { $0.section == section }
+            : drafts.first { $0.project == project && $0.section == nil }
+                ?? drafts.first { project != nil && $0.project == project }
+        if let id = match?.id {
             show(.chat(id))
             draft(id).focus += 1
             return
         }
         let id = UUID().uuidString.lowercased()
+        if section != nil, !HelixSections.shared.assign(id, to: section) {
+            failure = "Helix couldn’t save your sections. The new chat will appear in Chats."
+        }
         pendingChats[id] = Self.localChat(id: id, project: project)
         show(.chat(id))
     }
