@@ -104,7 +104,7 @@ import SwiftUI
                 Button("Delete \(label)", role: .destructive) {
                     session.request(type + ".delete", [type: item.recordID], key: "delete") { _ in
                         session.dialog = nil
-                        session.inspector = nil
+                        if case .changes(item.recordID) = session.inspector { session.inspector = nil }
                     }
                 }
                 .disabled(session.working.contains("delete") || !session.connected)

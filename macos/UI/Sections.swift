@@ -6,6 +6,10 @@ struct HelixChatSection: Codable, Equatable, Identifiable {
     let id: String
     var name: String
     var chats: [String]
+    /// A Helix icon and one of the theme's hues, by name. Files from before
+    /// either existed have neither, and a name this version doesn't know is kept.
+    var icon: String?
+    var color: String?
 }
 
 /// Sections only arrange the sidebar, so they stay with the interface, next to
@@ -64,10 +68,11 @@ struct HelixChatSection: Codable, Equatable, Identifiable {
         }
     }
 
-    func move(_ id: String, by offset: Int) -> Bool {
+    func style(_ id: String, icon: String?, color: String?) -> Bool {
         change { sections in
-            guard let index = sections.firstIndex(where: { $0.id == id }), sections.indices.contains(index + offset) else { return }
-            sections.swapAt(index, index + offset)
+            guard let index = sections.firstIndex(where: { $0.id == id }) else { return }
+            sections[index].icon = icon
+            sections[index].color = color
         }
     }
 
@@ -98,6 +103,8 @@ struct HelixSidebarContent {
     struct Section: Identifiable {
         let id, name: String
         let threads: [HelixObject]
+        var icon: String?
+        var color: String?
     }
 
     let pinned: [HelixObject]
@@ -139,7 +146,8 @@ struct HelixSidebarContent {
         chats = loose
         self.sections = sections.compactMap { section in
             guard named.contains(section.id) || sorted[section.id] != nil else { return nil }
-            return Section(id: section.id, name: section.name, threads: sorted[section.id] ?? [])
+            return Section(id: section.id, name: section.name, threads: sorted[section.id] ?? [],
+                           icon: section.icon, color: section.color)
         }
         self.projects = projects.compactMap { record in
             guard matches.contains(record.recordID) || groups[record.recordID] != nil else { return nil }

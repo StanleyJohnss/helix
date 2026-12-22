@@ -28,7 +28,7 @@ import SwiftUI
         let history = page == .history
         VStack(spacing: 0) {
             if !session.connected {
-                empty("Waiting for the Helix service", icon: "wifi.slash")
+                HelixEmptyPage("Waiting for the Helix service", icon: "wifi.slash")
             } else if let thread = session.threadID, session.current, !session.composingNewChat,
                       let run = context["run"] as? String, latest > 0 {
                 let reader = MemoryReader(transport: session.transport, thread: thread, run: run)
@@ -54,21 +54,10 @@ import SwiftUI
                     .onChange(of: version) { proxy.scrollTo("top", anchor: .top) }
                 }
             } else {
-                empty("No working notes", icon: "doc.text",
-                      detail: "Helix saves a version when it updates this chat’s notes or context.")
+                HelixEmptyPage("No working notes", icon: "doc.text",
+                               detail: "Helix saves a version when it updates this chat’s notes or context.")
             }
         }
-    }
-
-    private func empty(_ title: String, icon: String, detail: String? = nil) -> some View {
-        VStack(spacing: 6) {
-            Image(systemName: icon).font(.title2).foregroundStyle(Color.helixMuted).accessibilityHidden(true)
-            Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(Color.helixOutput)
-            if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(Color.helixMuted) }
-        }
-        .multilineTextAlignment(.center)
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -234,5 +223,29 @@ import SwiftUI
             return (version > 0 ? "Restored version \(version)" : "Reset to original", .reset)
         default: return ("Edited notes", .memory)
         }
+    }
+}
+
+/// A tab of the panel with nothing in it yet.
+struct HelixEmptyPage: View {
+    let title: String
+    let icon: String
+    let detail: String?
+
+    init(_ title: String, icon: String, detail: String? = nil) {
+        self.title = title
+        self.icon = icon
+        self.detail = detail
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(systemName: icon).font(.title2).foregroundStyle(Color.helixMuted).accessibilityHidden(true)
+            Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(Color.helixOutput)
+            if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(Color.helixMuted) }
+        }
+        .multilineTextAlignment(.center)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

@@ -5,28 +5,35 @@ import SwiftUI
     @ObservedObject var session: HelixSession
     let inspector: HelixInspector
     var compact = false
+    @ObservedObject private var layout = HelixLayout.shared
     @State private var forward = true
+    @State private var arranging = false
 
     private var selected: HelixActivityItem? {
         guard case let .activity(item) = inspector, item.thread == session.threadID else { return nil }
         return item
     }
 
+    private var loading: Bool { session.connected && session.threadID != nil && !session.current }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 switch inspector {
-                case .usage: title("Usage and activity")
                 case .shell(let operation): title(operation.title)
-                case .changes: title("Changes")
-                case .activity, .activityList, .memory:
-                    if selected != nil && inspector.isActivity { detailHeader } else { tabs }
+                case .activity where selected != nil: detailHeader
+                default:
+                    if let tab = session.panelTab { tabs(tab) } else { title("Changes") }
                 }
                 Spacer(minLength: 0)
-                HelixIconButton("xmark", inspector.isActivity ? "Hide activity" : "Close Details", size: 26) {
-                    if case .memory = inspector { session.closeActivity() }
-                    if inspector.isActivity { session.closeActivity() }
-                    else { session.inspector = nil }
+                if selected == nil, session.panelTab != nil {
+                    HelixIconButton("slider.horizontal.3", "Customize Tabs", size: 26, selected: arranging) { arranging.toggle() }
+                        .foregroundStyle(Color.helixMuted)
+                        .popover(isPresented: $arranging, arrowEdge: .bottom) { HelixTabEditor(session: session) }
+                }
+                HelixIconButton("xmark", session.panelTab == nil ? "Close Details" : "Hide panel", size: 26) {
+                    // A command or another project's changes cover the panel.
+                    if session.panelTab == nil { session.inspector = nil } else { session.closePanel() }
                 }
             }
             .foregroundStyle(Color.helixConversation)
@@ -36,6 +43,9 @@ import SwiftUI
             case .activity, .activityList: activityPanel
             case .shell(let saved): shell(saved).id(saved.id)
             case .changes(let project): HelixChangesPanel(session: session, project: project).id(project)
+            // Until the chat has loaded, empty notes and zeros would be wrong.
+            case .memory where loading, .usage where loading:
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             case .memory(let page):
                 HelixMemoryInspector(session: session, page: page)
                     .id(session.threadID)
@@ -44,6 +54,7 @@ import SwiftUI
                     VStack(alignment: .leading, spacing: 15) {
                         usage
                     }
+                    .labeledContentStyle(HelixFigure())
                     .padding(18)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -55,12 +66,16 @@ import SwiftUI
         Text(verbatim: text).font(.system(size: 13, weight: .semibold)).lineLimit(1).padding(.leading, 6)
     }
 
-    private var tabs: some View {
-        HelixSegments(items: [(value: true, title: "Activity", icon: HelixIcon.strand),
-                              (value: false, title: "Memory", icon: HelixIcon.memory)],
-                      selection: Binding(get: { inspector.isActivity }, set: { activity in
-                          if activity { session.showActivity() } else { session.inspector = .memory(.current) }
-                      }))
+    /// All titles while they fit, then only the title of the open tab.
+    private func tabs(_ open: HelixPanelTab) -> some View {
+        // A menu can open a tab that is hidden here.
+        let shown = session.panelTabs + (session.panelTabs.contains(open) ? [] : [open])
+        let items = shown.map { (value: $0, title: $0.title, icon: Optional($0.icon)) }
+        let selection = Binding { open } set: { session.openTab($0) }
+        return ViewThatFits(in: .horizontal) {
+            HelixSegments(items: items, selection: selection).fixedSize()
+            HelixSegments(items: items, selection: selection, tight: true).fixedSize()
+        }
     }
 
     @ViewBuilder private var detailHeader: some View {
@@ -235,6 +250,18 @@ import SwiftUI
             }
             Divider()
         }
+    }
+}
+
+/// A label with its value at the right edge, as in the Run section of Activity.
+private struct HelixFigure: LabeledContentStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            configuration.label.foregroundStyle(Color.helixOutput)
+            Spacer(minLength: 0)
+            configuration.content.monospacedDigit().foregroundStyle(Color.helixConversation)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 

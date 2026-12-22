@@ -116,12 +116,12 @@ struct HelixActivityItem: Identifiable {
     @State private var hover = false
 
     var body: some View {
-        let presented = session.activityPresented
+        let presented = session.panelTab != nil
         let count = session.current && !session.composingNewChat ? [HelixActivityItem.Kind.subagent, .command].reduce(0) { total, kind in
             total + session.snapshot.rows(kind.rawValue).lazy.filter(HelixActivityItem.isActive).count
         } : 0
         Button {
-            if presented { session.closeActivity() } else { session.showActivity() }
+            if presented { session.closePanel() } else { session.openPanel() }
         } label: {
             HStack(spacing: 7) {
                 if count > 0 {
@@ -141,9 +141,9 @@ struct HelixActivityItem: Identifiable {
         .onHover { hover = $0 }
         .onChange(of: presented) { _, open in if !open { hover = false } }
         .onDisappear { hover = false }
-        .accessibilityLabel(presented ? "Hide activity" : "Show agents and commands")
+        .accessibilityLabel(presented ? "Hide panel" : "Show panel")
         .accessibilityValue("\(count) active")
-        .help(presented ? "Hide activity" : "Show agents and commands")
+        .help(presented ? "Hide panel" : "Show activity, changes, memory and usage")
     }
 }
 

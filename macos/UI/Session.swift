@@ -28,6 +28,18 @@ enum HelixInspector {
         case .usage, .memory, .shell, .changes: false
         }
     }
+
+    /// The tab this belongs to in a chat of `project`. A command and the
+    /// changes of another project have a page of their own.
+    func tab(in project: String) -> HelixPanelTab? {
+        switch self {
+        case .activityList, .activity: .activity
+        case .memory: .memory
+        case .usage: .usage
+        case .changes(let id): !project.isEmpty && id == project ? .changes : nil
+        case .shell: nil
+        }
+    }
 }
 
 enum HelixDialog: Identifiable {
@@ -106,7 +118,13 @@ enum HelixDialog: Identifiable {
     @Published private(set) var loadingEarlier = false
     @Published var failure: String?
     /// Everything that opens a panel beside a chat also leaves Settings.
-    @Published var inspector: HelixInspector? { didSet { if inspector != nil { closeSettings() } } }
+    @Published var inspector: HelixInspector? {
+        didSet {
+            guard let inspector else { return }
+            closeSettings()
+            if let tab = inspector.tab(in: projectID) { remember(tab) }
+        }
+    }
     @Published var activityPanel: HelixInspector?
     /// Beside the chat the panel costs nothing. In a narrow window it covers
     /// the chat, so there it opens only on request and closes on navigation.
@@ -126,6 +144,59 @@ enum HelixDialog: Identifiable {
         inspector = nil
         activityRequested = true
         activityPanel = item.map(HelixInspector.activity) ?? .activityList
+        remember(.activity)
+    }
+
+    // MARK: The panel's tabs
+
+    private var projectID: String { thread?.string("project") ?? "" }
+    /// A tab that a visit to a chat restores is not a choice.
+    private var restoringTab = false
+
+    /// Changes appears only where there is a project to change.
+    var panelTabs: [HelixPanelTab] { HelixLayout.shared.shownTabs.filter { $0 != .changes || !projectID.isEmpty } }
+    var panelTab: HelixPanelTab? { threadID == nil ? nil : shownPanel?.tab(in: projectID) }
+
+    private func remember(_ tab: HelixPanelTab) {
+        guard !restoringTab, let threadID else { return }
+        HelixLayout.shared.remember(tab, in: threadID)
+    }
+
+    func openTab(_ tab: HelixPanelTab) {
+        switch tab {
+        case .activity: showActivity()
+        case .changes: inspector = .changes(projectID)
+        case .memory: inspector = .memory(.current)
+        case .usage: inspector = .usage
+        }
+    }
+
+    /// The tab this chat showed last, or the first one.
+    private var usualTab: HelixPanelTab {
+        let tabs = panelTabs
+        if let id = threadID, let tab = HelixLayout.shared.tab(in: id), tabs.contains(tab) { return tab }
+        return tabs.first ?? .activity
+    }
+
+    func openPanel() {
+        restoringTab = true
+        defer { restoringTab = false }
+        // Under an open browser there is room for Activity only.
+        openTab(HelixBrowserBroker.shared.isPresented ? .activity : usualTab)
+        // Nothing waits below, or it would appear when this tab closes.
+        if inspector != nil { activityPanel = nil }
+    }
+
+    /// The changes on show belonged to the project this chat has just left.
+    func leftProject(_ old: String) {
+        guard case .changes(let id) = inspector, id == old else { return }
+        inspector = nil
+        openPanel()
+    }
+
+    func closePanel() {
+        inspector = nil
+        closeActivity()
     }
     @Published var dialog: HelixDialog?
     @Published var sidebar = true
@@ -560,8 +631,11 @@ enum HelixDialog: Identifiable {
         if page == .home || threadID.map({ !valid.contains($0) }) == true {
             let nextID = lastThread ?? new["thread"] as? String ?? threads.first?.recordID
             if let nextID, valid.contains(nextID) {
+                let open = !narrow && !HelixBrowserBroker.shared.isPresented && (activityPanel != nil || inspector != nil)
+                inspector = nil
                 page = .chat(nextID)
                 lastThread = nextID
+                if open { openPanel() }
                 if composingNewChat { clearTranscript() }
                 if new.string("thread") != nextID { reload() }
             } else {
@@ -589,11 +663,24 @@ enum HelixDialog: Identifiable {
         searchRequest = UUID()
     }
 
+    func customizeSidebar() {
+        closeSettings()
+        openWindow()
+        sidebar = true
+        HelixLayout.shared.editing = true
+    }
+
     func show(_ target: HelixPage, row: String? = nil) {
         let covered = settingsOpen
         if covered { uncover() }
-        inspector = nil
+        // The panel stays open from chat to chat. In a narrow window it covers
+        // the chat, and a browser takes its place, so there it closes.
+        let tab = inspector?.tab(in: projectID)
+        let open = !narrow && !HelixBrowserBroker.shared.isPresented && (activityPanel != nil || tab != nil)
+        if !open || target != page || tab == nil { inspector = nil }
         if target != page {
+            if open { activityPanel = .activityList }
+            HelixLayout.shared.editing = false
             activityRequested = false
             if activityPanel != nil { activityPanel = .activityList }
         }
@@ -612,6 +699,7 @@ enum HelixDialog: Identifiable {
                 clearTranscript()
             }
             page = target
+            if open, threadID != nil { openPanel() }
             reload()
         }
         openWindow()
@@ -1055,7 +1143,7 @@ extension HelixSession {
         let pending = Set(questions.map(\.recordID))
         let state = HelixRestartState(
             page: page == .scheduled ? "scheduled" : page == .questions ? "questions" : "chat",
-            thread: threadID ?? lastThread, sidebar: sidebar, activityVisible: activityPanel != nil, drafts: saved,
+            thread: threadID ?? lastThread, sidebar: sidebar, activityVisible: activityPanel != nil || inspector?.tab(in: projectID) != nil, drafts: saved,
             answers: answerDrafts.filter { pending.contains($0.key) }
         )
         try state.save(Transport.root, preflight: preflight)

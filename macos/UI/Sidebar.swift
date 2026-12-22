@@ -20,7 +20,7 @@ private extension UTType { static let helixChat = UTType(exportedAs: "org.helix.
     }
 
     private static func valid(_ id: String) -> Bool {
-        ["pinned", "projects", "chats"].contains(id) || UUID(uuidString: id) != nil
+        HelixLayout.Group(rawValue: id) != nil || UUID(uuidString: id) != nil
     }
 
     func isCollapsed(_ id: String) -> Bool { collapsed.contains(id) }
@@ -44,7 +44,7 @@ private struct HelixListFrame: PreferenceKey {
 }
 
 /// The text field for a section's name, in the place where the name will be.
-private struct HelixSectionField: View {
+struct HelixSectionField: View {
     @State var name: String
     let commit: (String) -> Void
     let cancel: () -> Void
@@ -80,6 +80,7 @@ private struct HelixSectionField: View {
     @ObservedObject var session: HelixSession
     @ObservedObject private var preferences = HelixSidebarPreferences.shared
     @ObservedObject private var sections = HelixSections.shared
+    @ObservedObject private var layout = HelixLayout.shared
     let filter: String
     let createChat: (_ project: String?, _ section: String?) -> Void
     @State private var foldedMatches = Set<String>()
@@ -95,6 +96,8 @@ private struct HelixSectionField: View {
         var chat: String?
     }
     @State private var naming: Naming?
+    /// The section whose icon and color are open.
+    @State private var styling: String?
     @State private var dragged: String?
     @State private var target: String?
 
@@ -112,6 +115,10 @@ private struct HelixSectionField: View {
         } else if !preferences.toggle(id) {
             session.failure = "Helix couldn’t save your sidebar layout. This change will last until you quit."
         }
+    }
+
+    private func arranged(_ success: Bool) {
+        if !success { session.failure = "Helix couldn’t save your sidebar layout. Nothing was changed." }
     }
 
     private func saved(_ success: Bool) {
@@ -152,48 +159,24 @@ private struct HelixSectionField: View {
     var body: some View {
         let content = HelixSidebarContent(projects: session.projects, threads: session.threads,
                                           sections: sections.all, filter: filter)
+        let order = layout.order(sections.all.map(\.id))
+        // A search looks everywhere, and the shortcuts would only repeat it.
+        let shown = searching ? order.filter { !Self.shortcuts.contains($0) } : order.filter { !layout.isHidden($0) }
+        let addAfter = shown.lastIndex { HelixLayout.Group(rawValue: $0) == nil } ?? shown.lastIndex { !["chats", "projects"].contains($0) }
+        let hidden = order.filter { layout.isHidden($0) && !Self.shortcuts.contains($0) && !($0 == "pinned" && content.pinned.isEmpty) }
         GeometryReader { port in
             ScrollViewReader { scroll in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
-                        if !content.pinned.isEmpty {
-                            header("Pinned", "pinned", count: content.pinned.count)
-                            if !collapsed("pinned") {
-                                ForEach(rows(content.pinned, in: "pinned")) { row($0.thread, content) }
-                            }
+                        ForEach(Array(shown.enumerated()), id: \.element) { index, id in
+                            group(id, content)
+                            // A chat found by a search can ask for a new section too.
+                            if index == addAfter, !searching || adding != nil { add }
                         }
-                        ForEach(content.sections) { section in
-                            group(section)
-                            if !collapsed(section.id) {
-                                if section.threads.isEmpty {
-                                    empty(searching ? "No matching chats" : "Drag a chat here")
-                                        .modifier(drop(section.id))
-                                }
-                                ForEach(rows(section.threads, in: section.id)) { row($0.thread, content).modifier(drop(section.id)) }
-                            }
-                        }
-                        // A chat found by a search can ask for a new section too.
-                        if !searching || adding != nil { add }
-                        if !content.chats.isEmpty || (!searching && content.threads.isEmpty) {
-                            header("Chats", "chats", count: content.chats.count).modifier(drop("chats"))
-                            if !collapsed("chats") {
-                                if content.chats.isEmpty { empty("No chats yet") }
-                                ForEach(rows(content.chats, in: "chats")) { row($0.thread, content).modifier(drop("chats")) }
-                            }
-                        }
-                        if !searching || !content.projects.isEmpty {
-                            header("Projects", "projects", count: content.projects.count).modifier(drop("projects"))
-                            if !collapsed("projects") {
-                                if content.projects.isEmpty { empty("No projects yet") }
-                                ForEach(content.projects) { project in
-                                    HelixProjectRow(session: session, project: project.record, collapsed: collapsed(project.id),
-                                                    toggle: { toggle(project.id) }, create: { createChat(project.id, nil) })
-                                        .modifier(drop(project.id))
-                                    if !collapsed(project.id) {
-                                        ForEach(rows(project.threads, in: project.id)) { row($0.thread, content, project: false) }
-                                    }
-                                }
-                            }
+                        if addAfter == nil, !searching || adding != nil { add }
+                        if !searching && !hidden.isEmpty {
+                            HelixHiddenRow(count: hidden.count, news: news(hidden, content)) { layout.editing = true }
+                                .padding(.top, 10)
                         }
                         if searching && content.threads.isEmpty && content.projects.isEmpty && content.sections.isEmpty {
                             empty("No matching chats, sections or projects.").padding(.top, 12)
@@ -231,6 +214,116 @@ private struct HelixSectionField: View {
         .onChange(of: filter) { foldedMatches.removeAll() }
     }
 
+    /// Groups that repeat chats from the others.
+    private static let shortcuts: Set<String> = [HelixLayout.Group.needs.rawValue, HelixLayout.Group.running.rawValue]
+
+    /// Hiding a group must not hide that something happened in it.
+    private func news(_ hidden: [String], _ content: HelixSidebarContent) -> Bool {
+        hidden.contains { id in
+            let threads = switch HelixLayout.Group(rawValue: id) {
+            case .pinned: content.pinned
+            case .chats: content.chats
+            case .projects: content.projects.flatMap(\.threads)
+            default: content.sections.first { $0.id == id }?.threads ?? []
+            }
+            return threads.contains { waits($0) || session.hasUnreadResult($0) }
+        }
+    }
+
+    /// The chat can't go on without the user.
+    private func waits(_ thread: HelixObject) -> Bool {
+        session.preferredQuestion(in: thread.recordID) != nil || session.hasApproval(in: thread.recordID)
+    }
+
+    private func runs(_ thread: HelixObject) -> Bool {
+        ["running", "ready"].contains(thread.string("status")) && !waits(thread)
+    }
+
+    @ViewBuilder private func group(_ id: String, _ content: HelixSidebarContent) -> some View {
+        switch HelixLayout.Group(rawValue: id) {
+        case .needs:
+            let threads = session.threads.filter(waits)
+            if !threads.isEmpty {
+                header("Needs You", id, count: threads.count, counted: true)
+                if !collapsed(id) {
+                    ForEach(rows(threads, in: id)) { HelixNeedRow(session: session, thread: $0.thread, compact: layout.compact) }
+                }
+            }
+        case .running:
+            let threads = session.threads.filter(runs)
+            if !threads.isEmpty {
+                header("Running", id, count: threads.count, counted: true)
+                if !collapsed(id) {
+                    ForEach(rows(threads, in: id)) { row($0.thread, content, shortcut: true) }
+                }
+            }
+        case .pinned:
+            if !content.pinned.isEmpty {
+                header("Pinned", id, count: content.pinned.count)
+                if !collapsed(id) {
+                    ForEach(rows(content.pinned, in: id)) { row($0.thread, content) }
+                }
+            }
+        case .chats:
+            // Nothing to show is worth saying only when there is nothing else.
+            if !content.chats.isEmpty || (!searching && content.threads.isEmpty) {
+                header("Chats", id, count: content.chats.count).modifier(drop(id))
+                if !collapsed(id) {
+                    if content.chats.isEmpty { empty("No chats yet") }
+                    ForEach(rows(content.chats, in: id)) { row($0.thread, content).modifier(drop(id)) }
+                }
+            }
+        case .projects:
+            if !searching || !content.projects.isEmpty {
+                header("Projects", id, count: content.projects.count).modifier(drop(id))
+                if !collapsed(id) {
+                    if content.projects.isEmpty { empty("No projects yet") }
+                    ForEach(content.projects) { project in
+                        HelixProjectRow(session: session, project: project.record, collapsed: collapsed(project.id), compact: layout.compact,
+                                        toggle: { toggle(project.id) }, create: { createChat(project.id, nil) })
+                            .modifier(drop(project.id))
+                        if !collapsed(project.id) {
+                            ForEach(rows(project.threads, in: project.id)) { row($0.thread, content, project: false) }
+                        }
+                    }
+                }
+            }
+        case nil:
+            if let section = content.sections.first(where: { $0.id == id }) {
+                heading(section)
+                if !collapsed(id) {
+                    if section.threads.isEmpty {
+                        empty(searching ? "No matching chats" : "Drag a chat here").modifier(drop(id))
+                    }
+                    ForEach(rows(section.threads, in: id)) { row($0.thread, content).modifier(drop(id)) }
+                }
+            }
+        }
+    }
+
+    /// Groups with nothing in them, which the list leaves out.
+    private var undrawn: Set<String> {
+        let content = HelixSidebarContent(projects: session.projects, threads: session.threads, sections: sections.all, filter: "")
+        var result = Set<String>()
+        if !session.threads.contains(where: waits) { result.insert(HelixLayout.Group.needs.rawValue) }
+        if !session.threads.contains(where: runs) { result.insert(HelixLayout.Group.running.rawValue) }
+        if content.pinned.isEmpty { result.insert(HelixLayout.Group.pinned.rawValue) }
+        if content.chats.isEmpty && !content.threads.isEmpty { result.insert(HelixLayout.Group.chats.rawValue) }
+        return result
+    }
+
+    /// Moves, hides or arranges a group. Every group has these.
+    @ViewBuilder private func arrange(_ id: String) -> some View {
+        let ids = sections.all.map(\.id)
+        let up = layout.neighbor(of: id, by: -1, sections: ids, empty: undrawn)
+        let down = layout.neighbor(of: id, by: 1, sections: ids, empty: undrawn)
+        Button("Move Up") { if let up { arranged(layout.move(id, to: up, sections: ids)) } }.disabled(up == nil)
+        Button("Move Down") { if let down { arranged(layout.move(id, to: down, sections: ids)) } }.disabled(down == nil)
+        Button("Hide Group") { arranged(layout.setHidden(id, true)) }
+        Divider()
+        Button("Customize Sidebar…") { layout.editing = true }
+    }
+
     /// A row is identified by its place too. A lazy stack that sees the same
     /// chat leave one group and enter another keeps the old row and stops
     /// updating it.
@@ -244,10 +337,14 @@ private struct HelixSectionField: View {
     }
 
     /// `project` is false where the row already sits under its project.
-    private func row(_ thread: HelixObject, _ content: HelixSidebarContent, project: Bool = true) -> some View {
+    private func row(_ thread: HelixObject, _ content: HelixSidebarContent, project: Bool = true,
+                     shortcut: Bool = false) -> some View {
         let id = thread.recordID
+        // A shortcut says where the chat lives.
+        let home = shortcut ? sections.all.first { $0.chats.contains(id) }?.name : nil
         return HelixThreadRow(session: session, thread: thread,
-                              projectName: project ? content.projectNames[thread.string("project")] : nil, nested: !project,
+                              projectName: home ?? (project ? content.projectNames[thread.string("project")] : nil), nested: !project,
+                              shortcut: shortcut, compact: layout.compact,
                               sections: sections.all.map { .init(id: $0.id, name: $0.name, current: $0.chats.contains(id)) },
                               assign: { section in place(id, unpin: section != nil) { sections.assign(id, to: section) } },
                               addSection: { addSection(for: id) })
@@ -295,7 +392,12 @@ private struct HelixSectionField: View {
                     place(adding.chat) { sections.add(name, chat: adding.chat) }
                 }
             } else {
-                HelixAddRow(title: "Add Section") { addSection() }
+                HStack(spacing: 2) {
+                    HelixAddRow(title: "Add Section") { addSection() }
+                    HelixIconButton("slider.horizontal.3", "Customize Sidebar", size: 26) { layout.editing = true }
+                        .foregroundStyle(Color.helixMuted)
+                }
+                .padding(.trailing, 3)
             }
         }
         .padding(.top, 10)
@@ -309,42 +411,46 @@ private struct HelixSectionField: View {
             .contentShape(Rectangle())
     }
 
-    @ViewBuilder private func group(_ section: HelixSidebarContent.Section) -> some View {
+    @ViewBuilder private func heading(_ section: HelixSidebarContent.Section) -> some View {
         if let naming, naming.section == section.id {
             field(naming, name: section.name) { saved(sections.rename(section.id, to: $0)) }
                 .padding(.top, 10)
         } else {
-            header(section.name, section.id, count: section.threads.count) {
+            header(section.name, section.id, count: section.threads.count,
+                   icon: HelixSectionLook.icon(section.icon), color: HelixSectionLook.color(section.color)) {
                 HelixIconButton("plus", "New Chat in " + section.name, size: 25) { createChat(nil, section.id) }
                     .disabled(!session.connected)
             }
             .contextMenu {
-                let index = sections.all.firstIndex { $0.id == section.id }
                 Button("New Chat in Section") { createChat(nil, section.id) }.disabled(!session.connected)
                 Button("Rename Section", systemImage: "pencil") { naming = Naming(section: section.id) }
+                Button("Icon and Color…") { styling = section.id }
                 Divider()
-                Button("Move Up") { saved(sections.move(section.id, by: -1)) }.disabled(index == 0)
-                Button("Move Down") { saved(sections.move(section.id, by: 1)) }.disabled(index == sections.all.count - 1)
+                arrange(section.id)
                 Divider()
                 Button("Remove Section") { saved(sections.remove(section.id)) }
             }
+            .popover(isPresented: Binding { styling == section.id } set: { if !$0, styling == section.id { styling = nil } },
+                     arrowEdge: .trailing) { HelixSectionStyle(id: section.id) }
             .modifier(drop(section.id))
         }
     }
 
-    private func header(_ title: String, _ id: String, count: Int) -> some View {
-        header(title, id, count: count) {
+    private func header(_ title: String, _ id: String, count: Int, counted: Bool = false) -> some View {
+        header(title, id, count: count, counted: counted) {
             if id == "projects" {
                 HelixIconButton("plus", "New Project…", size: 25) { session.dialog = .newProject }
                     .disabled(!session.connected)
             }
         }
+        .contextMenu { arrange(id) }
     }
 
-    private func header<Trailing: View>(_ title: String, _ id: String, count: Int,
-                                        @ViewBuilder trailing: () -> Trailing) -> some View {
-        HelixSectionHeader(title: title, count: count, hidden: collapsed(id), toggle: { toggle(id) }, trailing: trailing())
-            .padding(.top, 10)
+    private func header<Trailing: View>(_ title: String, _ id: String, count: Int, counted: Bool = false,
+                                        icon: HelixIcon? = nil, color: Color = .helixMuted, @ViewBuilder trailing: () -> Trailing) -> some View {
+        HelixSectionHeader(title: title, count: count, counted: counted, hidden: collapsed(id), icon: icon, color: color,
+                           compact: layout.compact, toggle: { toggle(id) }, trailing: trailing())
+            .padding(.top, layout.compact ? 7 : 10)
     }
 }
 
@@ -363,7 +469,12 @@ private struct HelixChatDrop: ViewModifier {
 private struct HelixSectionHeader<Trailing: View>: View {
     let title: String
     let count: Int
+    /// The number matters even while the rows are shown.
+    let counted: Bool
     let hidden: Bool
+    let icon: HelixIcon?
+    let color: Color
+    let compact: Bool
     let toggle: () -> Void
     let trailing: Trailing
     @State private var hover = false
@@ -372,9 +483,14 @@ private struct HelixSectionHeader<Trailing: View>: View {
         HStack(spacing: 2) {
             Button(action: toggle) {
                 HStack(spacing: 5) {
+                    // In the column where rows show their state.
+                    if let icon { HelixGlyph(icon).foregroundStyle(color).frame(width: 20).padding(.trailing, 1) }
                     Text(verbatim: title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
                         .textCase(HelixStyle.current.capitals ? .uppercase : nil)
                         .tracking(HelixStyle.current.capitals ? 0.8 : 0)
+                    if counted && !hidden {
+                        Text(count.formatted()).font(.system(size: 11)).monospacedDigit().foregroundStyle(Color.helixMuted)
+                    }
                     HelixGlyph(.chevd, size: 10)
                         .rotationEffect(.degrees(hidden ? -90 : 0))
                         .helixMotion(HelixMotion.quick, value: hidden)
@@ -386,11 +502,11 @@ private struct HelixSectionHeader<Trailing: View>: View {
                     }
                 }
                 .padding(.leading, 9)
-                .frame(height: 28)
+                .frame(height: compact ? 24 : 28)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(title)
+            .accessibilityLabel(counted ? "\(title), \(count)" : title)
             .accessibilityValue(hidden ? "Collapsed" : "Expanded")
             .accessibilityAddTraits(.isHeader)
             .help((hidden ? "Show " : "Hide ") + title)
@@ -403,16 +519,81 @@ private struct HelixSectionHeader<Trailing: View>: View {
     }
 }
 
+/// Says that some groups are out of sight, and whether to look.
+private struct HelixHiddenRow: View {
+    let count: Int
+    let news: Bool
+    let action: () -> Void
+
+    var body: some View {
+        HelixAddRow(title: "\(count) hidden \(count == 1 ? "group" : "groups")", icon: .lid, help: "Show or hide groups", action: action)
+            .overlay(alignment: .trailing) {
+                if news { Circle().fill(Color.helixMint).frame(width: 7, height: 7).padding(.trailing, 13).allowsHitTesting(false) }
+            }
+            .accessibilityValue(news ? "Something new" : "")
+    }
+}
+
+/// A chat that waits for the user, with what it asks. It is a shortcut: the
+/// chat also keeps its own place in the list.
+@MainActor private struct HelixNeedRow: View {
+    @ObservedObject var session: HelixSession
+    let thread: HelixObject
+    let compact: Bool
+    @State private var hover = false
+
+    /// The question itself, or what is waiting for approval.
+    private var ask: String {
+        if let question = session.preferredQuestion(in: thread.recordID) {
+            return question.rows("items").first?.string("title") ?? "Question"
+        }
+        return session.approvals.first { $0.string("thread") == thread.recordID }?.string("title") ?? "Approval needed"
+    }
+
+    private func open() {
+        if let question = session.preferredQuestion(in: thread.recordID) { session.showQuestion(question) }
+        else { session.show(.chat(thread.recordID)) }
+    }
+
+    var body: some View {
+        let title = thread.string("title", "New Chat"), ask = ask
+        Button(action: open) {
+            HStack(alignment: .top, spacing: 6) {
+                HelixStrand(state: .ask).frame(width: 20, height: 17)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: title).fontWeight(.medium).lineLimit(1)
+                    Text(verbatim: ask).font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+                        .lineLimit(compact ? 1 : 2).multilineTextAlignment(.leading)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 9).padding(.vertical, compact ? 4 : 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .foregroundStyle(Color.helixConversation)
+            .background(hover ? Color.helixHover : .clear, in: HelixShape(7, .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help(title + "\n" + ask)
+        .accessibilityLabel(title)
+        .accessibilityValue(ask)
+        .contextMenu { Button("Open Chat", action: open) }
+    }
+}
+
 /// A quiet row that makes something new in the list.
-private struct HelixAddRow: View {
+struct HelixAddRow: View {
     let title: String
+    var icon = HelixIcon.plus
+    var help = "Group chats by what they are about"
     let action: () -> Void
     @State private var hover = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
-                HelixGlyph(.plus, size: 14).frame(width: 20)
+                HelixGlyph(icon, size: 14).frame(width: 20)
                 Text(title).font(.system(size: 12))
                 Spacer(minLength: 0)
             }
@@ -424,7 +605,7 @@ private struct HelixAddRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .help("Group chats by what they are about")
+        .help(help)
     }
 }
 
@@ -439,7 +620,7 @@ private struct HelixAddRow: View {
         let id, title, status: String
         let projectName: String?
         let sections: [Destination]
-        let nested, pinned, selected, question, unread, connected, pinning: Bool
+        let nested, compact, pinned, selected, question, unread, connected, pinning: Bool
         let agents: [Int]
         let wake: Int64
     }
@@ -455,7 +636,8 @@ private struct HelixAddRow: View {
     @State private var renaming = false
     @State private var name = ""
 
-    init(session: HelixSession, thread: HelixObject, projectName: String?, nested: Bool, sections: [Destination],
+    init(session: HelixSession, thread: HelixObject, projectName: String?, nested: Bool, shortcut: Bool = false,
+         compact: Bool, sections: [Destination],
          assign: @escaping (String?) -> Void, addSection: @escaping () -> Void) {
         self.session = session
         self.thread = thread
@@ -464,8 +646,9 @@ private struct HelixAddRow: View {
         let id = thread.recordID
         presentation = Presentation(
             id: id, title: thread.string("title", "New Chat"), status: thread.string("status"),
-            projectName: projectName, sections: sections, nested: nested, pinned: thread.flag("pinned"),
-            selected: id == session.threadID,
+            projectName: projectName, sections: sections, nested: nested, compact: compact, pinned: thread.flag("pinned"),
+            // Only the chat's own place is marked as open.
+            selected: !shortcut && id == session.threadID,
             question: session.preferredQuestion(in: id) != nil || session.hasApproval(in: id),
             unread: session.hasUnreadResult(thread), connected: session.connected,
             pinning: session.working.contains("pin-" + id),
@@ -547,7 +730,7 @@ private struct HelixAddRow: View {
             }
                 .helixMotion(value: presentation.agents)
                 .padding(.leading, presentation.nested ? 21 : 9).padding(.trailing, 9)
-                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: presentation.compact ? 25 : 30, alignment: .leading)
                 .foregroundStyle(selected ? Color.helixRowSelectionInk : .helixConversation)
                 .environment(\.helixOnSelection, selected && HelixStyle.current.inks ? .helixRowSelectionInk : nil)
                 .background(selected ? Color.helixRowSelection : hover ? .helixHover : .clear,
@@ -602,6 +785,7 @@ private struct HelixAddRow: View {
     @ObservedObject var session: HelixSession
     let project: HelixObject
     let collapsed: Bool
+    let compact: Bool
     let toggle: () -> Void
     let create: () -> Void
     @State private var hover = false
@@ -622,7 +806,7 @@ private struct HelixAddRow: View {
                     }
                 }
                 .padding(.leading, 9)
-                .frame(height: 30)
+                .frame(height: compact ? 25 : 30)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

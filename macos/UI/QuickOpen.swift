@@ -84,6 +84,7 @@ private struct HelixQuickItem: Identifiable {
             }
             add("Working memory", "", .memory) { session.inspector = .memory(.current) }
         }
+        add("Customize sidebar", "", .tune) { session.customizeSidebar() }
         if !session.settingsOpen { add("Toggle sidebar", "⌘B", .sidebar) { session.sidebar.toggle() } }
         add("Toggle browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
         add("Find chats", "⌘F", .search) { session.findChat() }
