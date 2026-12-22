@@ -92,9 +92,35 @@ pub(crate) fn diagnostic(message: &str, secrets: &[&str]) -> String {
     result.trim().to_owned()
 }
 
+/// The connection failed. `sent` is false when it was never established, so
+/// ChatGPT cannot have started any work.
+#[derive(Debug)]
+pub(crate) struct NetworkError {
+    pub message: String,
+    pub sent: bool,
+}
+
+impl std::fmt::Display for NetworkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl Error for NetworkError {}
+
+/// For the service's fixture, which has no transport of its own.
+#[doc(hidden)]
+pub fn lost_connection(sent: bool) -> anyhow::Error {
+    NetworkError {
+        message: "The connection was lost.".into(),
+        sent,
+    }
+    .into()
+}
+
 /// Include the complete transport cause (e.g. the underlying OS or TLS
 /// error). URL parameters and request bodies have no place in diagnostics.
 pub(crate) fn network_error(context: &str, error: reqwest::Error) -> anyhow::Error {
+    let sent = !error.is_connect();
     let error = error.without_url();
     let mut current: Option<&dyn Error> = Some(&error);
     let mut causes = Vec::new();
@@ -105,7 +131,11 @@ pub(crate) fn network_error(context: &str, error: reqwest::Error) -> anyhow::Err
         }
         current = cause.source();
     }
-    anyhow!("{context} {}", causes.join(" — "))
+    NetworkError {
+        message: format!("{context} {}", causes.join(" — ")),
+        sent,
+    }
+    .into()
 }
 
 pub(crate) async fn body_bytes(mut response: Response) -> Result<Zeroizing<Vec<u8>>> {

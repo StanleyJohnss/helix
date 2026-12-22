@@ -1,7 +1,9 @@
 use crate::{
     Attempts, Provider,
     limits::{PlanLimits, reset_time},
-    net::{SHORT, backoff, body_bytes, decode, diagnostic, identifier, network_error},
+    net::{
+        NetworkError, SHORT, backoff, body_bytes, decode, diagnostic, identifier, network_error,
+    },
     state::{Account, Availability, Capabilities, Credentials, LIMIT, Model, NO_ASTRA},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -646,6 +648,39 @@ impl std::fmt::Display for Failure {
 }
 impl std::error::Error for Failure {}
 
+/// How far a request got before a failure that can pass on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interruption {
+    /// ChatGPT was not reached or refused before doing any work.
+    BeforeWork,
+    /// The response stopped partway and may have used plan limits.
+    Midway,
+}
+
+/// None means that repeating the request cannot help, for example after a
+/// rejected request, a sign-out or a reached plan limit.
+pub fn interruption(error: &anyhow::Error) -> Option<Interruption> {
+    if let Some(error) = error.downcast_ref::<NetworkError>() {
+        return Some(if error.sent {
+            Interruption::Midway
+        } else {
+            Interruption::BeforeWork
+        });
+    }
+    let error = error.downcast_ref::<Failure>()?;
+    let busy = error.temporary()
+        || !error.quota()
+            && matches!(
+                error.code.as_str(),
+                "server_error" | "temporarily_unavailable"
+            );
+    busy.then_some(if error.before_work {
+        Interruption::BeforeWork
+    } else {
+        Interruption::Midway
+    })
+}
+
 fn request_id(response: &Response) -> Option<String> {
     identifier(
         response
@@ -787,7 +822,11 @@ async fn consume(
             usage,
         });
     }
-    bail!("ChatGPT stream interrupted before response.completed.")
+    Err(NetworkError {
+        message: "ChatGPT stream interrupted before response.completed.".into(),
+        sent: true,
+    }
+    .into())
 }
 
 #[derive(PartialEq)]

@@ -854,11 +854,12 @@ async fn ordinary_errors_include_provider_explanations_without_helix_tokens() ->
 async fn network_errors_explain_the_underlying_cause_without_the_request_url() -> Result<()> {
     let (_root, server, provider, _account) = fixture().await?;
     drop(server);
-    let err = provider
-        .command("models", json!({}))
-        .await
-        .unwrap_err()
-        .to_string();
+    let err = provider.command("models", json!({})).await.unwrap_err();
+    assert_eq!(
+        crate::interruption(&err),
+        Some(crate::Interruption::BeforeWork)
+    );
+    let err = err.to_string();
     assert!(err.contains("os error 2"), "{err}");
     assert!(!err.contains("fixture.invalid"));
     Ok(())
@@ -890,6 +891,10 @@ async fn a_refused_plan_check_stops_after_bounded_retries() -> Result<()> {
         error
             .to_string()
             .contains("subscription_sharing_usage_unavailable")
+    );
+    assert_eq!(
+        crate::interruption(&error),
+        Some(crate::Interruption::BeforeWork)
     );
     assert_eq!(server.calls.lock().unwrap().len(), 4);
     assert_eq!(provider.status()["usage"]["requests"], 3);

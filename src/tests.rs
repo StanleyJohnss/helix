@@ -2069,6 +2069,49 @@ async fn play(script: Value) -> Result<(tempfile::TempDir, App, Run)> {
     Ok((tmp, app, run))
 }
 
+#[tokio::test]
+async fn a_lost_connection_keeps_the_run_and_repeats_only_the_request() -> Result<()> {
+    let step = json!({"name":"workspace","args":{"op":"bash","command":"echo once >> count.txt"}});
+    for (drop, status, turns, failed) in [
+        (json!({"drop":7}), "completed", 2, 7),
+        (json!({"drop":3,"midway":true}), "completed", 2, 3),
+        // Each partial response may use plan limits.
+        (json!({"drop":99,"midway":true}), "failed", 1, 5),
+    ] {
+        let (_tmp, app, run) = play(json!([[step], [drop, "Done."]])).await?;
+        assert_eq!((run.status.as_str(), run.turns), (status, turns), "{drop}");
+        assert_eq!(
+            std::fs::read_to_string(run.cwd.join("count.txt"))?,
+            "once\n"
+        );
+        let db = app.db.lock();
+        let count = |sql: &str| db.query_row(sql, [&run.id], |row| row.get::<_, i64>(0));
+        assert_eq!(
+            count("SELECT count(*) FROM requests WHERE run=? AND status='failed'")?,
+            failed
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM events WHERE run=? AND json_extract(data,'$.phase')='offline'"
+            )?,
+            1
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM events WHERE run=? AND json_extract(data,'$.phase')='online'"
+            )?,
+            i64::from(status == "completed")
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM events WHERE run=? AND kind='assistant' AND text LIKE 'Partial%'"
+            )?,
+            0
+        );
+    }
+    Ok(())
+}
+
 fn history(app: &App, r: &Run) -> Result<String> {
     let db = app.db.lock();
     Ok(json!(r.context(&db, &app.root)?.input()?).to_string())

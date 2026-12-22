@@ -245,8 +245,46 @@ fn request_answer(db: &Connection, r: &Run, root: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// A run survives a lost connection. Its agents and commands keep working
+/// while it tries again, less and less often.
+#[derive(Default)]
+struct Outage {
+    failures: u32,
+    midway: u32,
+    since: Option<std::time::Instant>,
+    next: Option<std::time::Instant>,
+}
+
+impl Outage {
+    const LONGEST: Duration = Duration::from_secs(12 * 3600);
+
+    /// Schedules another attempt, or returns false when the run should fail.
+    /// Time asleep does not count. A response that stops partway uses plan
+    /// limits, so only a few of those in a row are repeated.
+    fn record(&mut self, kind: helix_provider::Interruption, fixture: bool) -> bool {
+        let now = std::time::Instant::now();
+        if kind == helix_provider::Interruption::Midway {
+            self.midway += 1;
+        }
+        self.failures += 1;
+        let since = *self.since.get_or_insert(now);
+        if self.midway > 4 || now.duration_since(since) > Self::LONGEST {
+            return false;
+        }
+        let seconds = [5, 15, 30, 60, 120, 300][(self.failures as usize - 1).min(5)];
+        let delay = if fixture {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_secs(seconds)
+        };
+        self.next = Some(now + delay);
+        true
+    }
+}
+
 async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
     let mut repeats = Repeats::default();
+    let mut outage = Outage::default();
     loop {
         if cancel.is_cancelled() {
             return Ok(());
@@ -278,6 +316,17 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 "The native Persistent deadline has expired. Start a new run with your preferred mode."
             );
         }
+        // Short steps keep Stop, Pause, messages and updates responsive.
+        if let Some(left) = outage
+            .next
+            .and_then(|at| at.checked_duration_since(std::time::Instant::now()))
+        {
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(left.min(Duration::from_secs(2))) => {}
+            }
+            continue;
+        }
         ensure!(
             r.turns < r.budget,
             "The run reached its request budget. Review the activity before continuing."
@@ -288,9 +337,48 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
             inference::request(&r, db, app)
         })?;
         let turn = uuid();
-        let response = inference::respond(app, &r, &turn, request, cancel, false).await?;
+        let response = match inference::respond(app, &r, &turn, request, cancel, false).await {
+            Ok(response) => response,
+            Err(error) => {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let Some(kind) = helix_provider::interruption(&error) else {
+                    return Err(error);
+                };
+                let first = outage.failures == 0;
+                if !outage.record(kind, app.fixture) {
+                    return Err(error);
+                }
+                if first {
+                    let detail = clip(&error.to_string(), 2048);
+                    app.transaction(|db| {
+                        event(
+                            db,
+                            id,
+                            "status",
+                            "Connection to ChatGPT lost. Helix keeps trying.",
+                            json!({"phase":"offline","error":detail}),
+                        )
+                    })?;
+                }
+                continue;
+            }
+        };
         if cancel.is_cancelled() {
             return Ok(());
+        }
+        if outage.failures > 0 {
+            outage = Outage::default();
+            app.transaction(|db| {
+                event(
+                    db,
+                    id,
+                    "status",
+                    "Connection to ChatGPT restored",
+                    json!({"phase":"online"}),
+                )
+            })?;
         }
         app.transaction(|db| {
             let state = Run::get(db, &r.id)?;

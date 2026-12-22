@@ -7,8 +7,10 @@ mod oauth;
 mod state;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+pub use chat::{Interruption, interruption};
 use chrono::Utc;
 use net::Http;
+pub use net::lost_connection;
 use oauth::{Attempt, OAuthError};
 use serde_json::Value;
 pub use state::Attempts;

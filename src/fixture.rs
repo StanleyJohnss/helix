@@ -229,7 +229,22 @@ pub async fn response(
     } else if let Some(script) = prompt.strip_prefix("fixture:") {
         let sequence: Value = serde_json::from_str(script)?;
         for item in sequence[r.turns as usize].as_array().into_iter().flatten() {
-            if let Some(text) = item.as_str() {
+            // Lose the connection this many times before the turn succeeds.
+            if let Some(times) = item["drop"].as_i64() {
+                let failed: i64 = app.db.lock().query_row(
+                    "SELECT count(*) FROM requests WHERE run=? AND status='failed'",
+                    [&r.id],
+                    |row| row.get(0),
+                )?;
+                if failed < times {
+                    if item["midway"] == true {
+                        sender
+                            .send(json!({"type":"response.output_text.delta","output_index":0,"delta":"Partial"}))
+                            .await?;
+                    }
+                    return Err(helix_provider::lost_connection(item["midway"] == true));
+                }
+            } else if let Some(text) = item.as_str() {
                 output.push(message(text, "final_answer"));
             } else if matches!(
                 s(&item["type"]),
