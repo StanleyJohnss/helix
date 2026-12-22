@@ -60,11 +60,10 @@ struct HelixUsageControl: View {
     enum Meter { case usage, context }
     static let panelWidth: CGFloat = 310
     typealias Compaction = @MainActor () async throws -> Bool
-    typealias CheckLimits = @MainActor () async throws -> Bool
     private let account: String?
     private let report: UsageSource?
     private let paused: Bool
-    private let check: CheckLimits?
+    private let showUsage: (() -> Void)?
     private let reset: Date?
     private let runs: [HelixObject]
     private let reading: ContextReading
@@ -82,14 +81,14 @@ struct HelixUsageControl: View {
     }
 
     init(provider: HelixObject, context: HelixObject, runs: [HelixObject], selected: Binding<Meter?>,
-         compact: Compaction?, check: CheckLimits? = nil, showMemory: (() -> Void)? = nil) {
+         compact: Compaction?, showUsage: (() -> Void)? = nil, showMemory: (() -> Void)? = nil) {
         let connected = provider.flag("connected") && !provider.flag("pending_removal")
         account = connected ? provider["account"] as? String : nil
         paused = connected && provider.flag("usage_limited")
         report = UsageSource.report(for: provider)
         let seconds = provider.number("usage_resets_at")
         reset = seconds > 0 ? Date(timeIntervalSince1970: Double(seconds)) : nil
-        self.check = check
+        self.showUsage = showUsage
         self.runs = runs
         _selected = selected
         reading = ContextReading(context)
@@ -171,9 +170,10 @@ struct HelixUsageControl: View {
                     if let used = reading.used { Text(used).fontWeight(.medium) }
                 }
                 contextBar
-                if let input = reading.input {
-                    legend(input)
+                if reading.input != nil {
+                    legend
                     measure("Input tokens", value: reading.tokens)
+                    measure("Cached input", value: reading.cache)
                     Text(reading.reference ? "Last request · Astra reference window" : "Last request")
                         .foregroundStyle(.secondary).font(.callout)
                 } else {
@@ -190,32 +190,43 @@ struct HelixUsageControl: View {
 
     var usageDetails: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let account {
-                PlanReading(report: report, paused: paused, reset: reset, check: check)
-                    .id(account)
+            if account != nil {
+                PlanReading(report: report, paused: paused, reset: reset)
             }
             if let chat = ChatUsage(runs) {
                 if account != nil { Divider() }
                 chatDetails(chat)
             }
-            if account != nil {
+            if account != nil || showUsage != nil {
                 Divider()
-                Button {
-                    #if !HELIX_UI_TESTING
-                    selected = nil
-                    HelixFormat.manageUsage()
-                    #endif
-                } label: {
-                    HStack(spacing: 5) {
-                        Text("Manage usage")
-                        Image(systemName: "arrow.up.right").font(.caption)
+                HStack {
+                    if account != nil {
+                        Button {
+                            #if !HELIX_UI_TESTING
+                            selected = nil
+                            HelixFormat.manageUsage()
+                            #endif
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("Manage usage")
+                                Image(systemName: "arrow.up.right").font(.caption)
+                            }
+                        }
+                        .buttonStyle(.link)
+                        .help("Open ChatGPT usage in your default browser")
+                        #if HELIX_UI_TESTING
+                        .disabled(true)
+                        #endif
+                    }
+                    Spacer()
+                    if let showUsage {
+                        Button("Details…") {
+                            selected = nil
+                            showUsage()
+                        }
+                        .help("Show chat usage details")
                     }
                 }
-                .buttonStyle(.link)
-                .help("Open ChatGPT usage in your default browser")
-                #if HELIX_UI_TESTING
-                .disabled(true)
-                #endif
             }
         }
         .meterPanel()
@@ -282,7 +293,7 @@ struct HelixUsageControl: View {
         Capsule().fill(Color.helixMuted).frame(width: 1.5, height: 11)
     }
 
-    private func legend(_ input: Int64) -> some View {
+    private var legend: some View {
         func short(_ count: Int64) -> String { count.formatted(.number.notation(.compactName)) }
         func key(_ shade: Color, _ text: String) -> some View {
             HStack(spacing: 5) {
@@ -291,10 +302,8 @@ struct HelixUsageControl: View {
             }
         }
         return HStack(spacing: 12) {
-            key(.helixMint, "Used " + short(input))
-            if let cached = reading.cached {
-                key(Self.cachedShade, "Cached " + short(cached)).help("Cached input: " + reading.cache)
-            }
+            key(.helixMint, "Used")
+            if reading.cached != nil { key(Self.cachedShade, "Cached") }
             Spacer(minLength: 0)
             if let limit = reading.limit { Text("Near limit at " + short(limit)) }
         }
@@ -309,6 +318,8 @@ struct HelixUsageControl: View {
             Text(label).foregroundStyle(Color.helixOutput)
             Spacer(minLength: 6)
             Text(value).multilineTextAlignment(.trailing)
+                .contentTransition(.numericText())
+                .helixMotion(HelixMotion.quick, value: value)
         }
     }
 }
@@ -366,35 +377,6 @@ private struct PlanReading: View {
     let report: UsageSource?
     let paused: Bool
     let reset: Date?
-    let check: HelixUsageControl.CheckLimits?
-    @State private var checking = false
-    @State private var message: String?
-
-    private var refresh: some View {
-        Button {
-            guard let check, !checking else { return }
-            checking = true
-            message = nil
-            Task {
-                defer { checking = false }
-                do {
-                    let reported = try await check()
-                    if !reported { message = "ChatGPT returned no limit data." }
-                } catch { message = "Couldn’t check limits. Try again." }
-            }
-        } label: {
-            if checking {
-                ProgressView().controlSize(.small)
-            } else {
-                Image(systemName: "arrow.clockwise")
-            }
-        }
-        .frame(width: 18, height: 18)
-        .buttonStyle(.plain)
-        .help("Check limits with ChatGPT")
-        .accessibilityLabel(checking ? "Checking limits" : "Check limits")
-        .disabled(checking || check == nil)
-    }
 
     var body: some View {
         TimelineView(.explicit(report?.ticks ?? [.now])) { _ in
@@ -409,7 +391,6 @@ private struct PlanReading: View {
                         Text("Updated \(latest, style: .time)")
                             .foregroundStyle(.secondary).font(.caption).monospacedDigit()
                     }
-                    refresh
                 }
                 if paused {
                     Label {
@@ -435,15 +416,12 @@ private struct PlanReading: View {
                         }
                     }
                 }
-                if let message {
-                    Text(message).foregroundStyle(.secondary).font(.callout)
-                } else if !paused && windows.isEmpty && previous.isEmpty {
-                    Text(checking ? "Checking limits…" : "No limits reported")
+                if !paused && windows.isEmpty && previous.isEmpty {
+                    Text("ChatGPT hasn’t reported limits for this account yet.")
                         .foregroundStyle(.secondary).font(.callout)
                 }
             }
         }
-        .onChange(of: report?.observedAt) { message = nil }
     }
 }
 
@@ -473,9 +451,12 @@ private struct CompactContext: View {
                 .help("Use saved instructions, notes and source links on the next request. The original chat stays available.")
                 if let showMemory {
                     Spacer()
-                    Button("Working memory", action: showMemory).buttonStyle(.link)
+                    Button("Working memory", action: showMemory)
+                        .help("Open working notes and version history")
                 }
             }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
             if let message {
                 Text(message).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
