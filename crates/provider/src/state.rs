@@ -126,6 +126,8 @@ pub(crate) struct Capabilities {
     pub persistent: Availability,
     #[serde(default)]
     pub reasoning_summary: Availability,
+    #[serde(default)]
+    pub fast: Availability,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -146,6 +148,9 @@ pub(crate) struct Model {
     pub capabilities: Capabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_reason: Option<String>,
+    /// The catalog's id and description of the tier it calls Fast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_tier: Option<(String, String)>,
 }
 
 impl Model {
@@ -192,6 +197,13 @@ impl Model {
         }
     }
 
+    pub fn fast(&self) -> Option<&str> {
+        self.fast_tier
+            .as_ref()
+            .filter(|_| !matches!(self.capabilities.fast, Availability::Unavailable))
+            .map(|(id, _)| id.as_str())
+    }
+
     fn check_reasoning(&self, reasoning: &Value) -> Result<()> {
         if let Some(effort) = reasoning.get("effort") {
             ensure!(
@@ -217,7 +229,9 @@ impl Model {
             "slug":self.slug,"display_name":self.display_name,
             "effort_levels":efforts,"default_effort":default,
             "context_window":self.context_window,"capabilities":self.capabilities,
-            "persistent_available":self.persistent_available(),"persistent_reason":self.persistent_reason
+            "persistent_available":self.persistent_available(),"persistent_reason":self.persistent_reason,
+            "fast_available":self.fast().is_some(),
+            "fast_note":self.fast_tier.as_ref().map(|(_, note)| note)
         })
     }
 }

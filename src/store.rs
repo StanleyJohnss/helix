@@ -293,6 +293,9 @@ pub struct Run {
     pub gmail: Option<String>,
     pub mode: String,
     pub effort: Option<String>,
+    /// Chosen with the first message and shared by every agent of the task.
+    #[serde(default)]
+    pub fast: bool,
     pub status: String,
     pub revision: i64,
     pub deadline: Option<i64>,
@@ -318,6 +321,8 @@ impl Run {
             "SELECT json_object('id',r.id,'thread',r.thread,'project',coalesce(t.project,'chat:'||t.id),'root_run',r.root_run,
         'parent',r.parent,'cwd',r.cwd,'account',r.account,'model',r.model,'context_window',r.context_window,
         'gmail',r.gmail,'mode',r.mode,'effort',r.effort,'status',r.status,
+        'fast',json(if(coalesce((SELECT json_extract(e.data,'$.fast') FROM events e WHERE e.run=r.root_run
+            AND e.kind='user' ORDER BY e.id LIMIT 1),0),'true','false')),
         'revision',r.revision,'deadline',r.deadline,'instructions',r.instructions,'turns',r.turns,'budget',r.budget,'scheduled',json(if(r.scheduled,'true','false')),
         'protected',json(if(coalesce((SELECT protected FROM service_settings WHERE singleton=1),1),'true','false')))
          FROM runs r JOIN threads t ON r.thread=t.id WHERE r.id=?",

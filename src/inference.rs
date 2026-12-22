@@ -140,6 +140,9 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
     } else if let Some(effort) = &r.effort {
         body["reasoning"] = json!({"effort":effort});
     }
+    if r.fast {
+        body["service_tier"] = json!("fast");
+    }
     if r.effort.as_deref() != Some("none") {
         body["reasoning"]["summary"] = json!("auto");
     }

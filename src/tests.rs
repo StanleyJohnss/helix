@@ -1092,6 +1092,53 @@ async fn first_send_is_atomic_idempotent_and_pins_the_requested_model_and_effort
 }
 
 #[tokio::test]
+async fn fast_covers_the_whole_task_and_needs_a_model_that_offers_it() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let mut args = json!({"thread":uuid(),"project":null,"text":"Read these notes","mode":"persistent",
+        "model":"gpt-6.3-astra","fast":true});
+    for (mode, model) in [("persistent", "gpt-6.3-astra"), ("local", "fixture-mini")] {
+        args["mode"] = json!(mode);
+        args["model"] = json!(model);
+        assert!(
+            commands::handle(&app, "chat.start", &args, &uuid())
+                .await
+                .is_err()
+        );
+    }
+    args["model"] = json!("gpt-6.3-astra");
+    for fast in [true, false] {
+        args["thread"] = json!(uuid());
+        args["fast"] = json!(fast);
+        let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
+        let run = required(&started, "run")?;
+        let owner = app.transaction(|db| {
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [run])?;
+            Run::get(db, run)
+        })?;
+        let child = uuid();
+        tools::execute(
+            &app,
+            &owner,
+            &child,
+            "agent",
+            json!({"task":"Check one note."}),
+            &CancellationToken::new(),
+        )
+        .await?;
+        let db = app.db.lock();
+        for id in [run, &child] {
+            let request = inference::request(&Run::get(&db, id)?, &db, &app)?;
+            assert_eq!(
+                request.get("service_tier"),
+                fast.then(|| json!("fast")).as_ref()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_current_phase_does_not_describe_a_previous_request_as_thinking() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     let thread = json!({"thread":r.thread});

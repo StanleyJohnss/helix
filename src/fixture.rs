@@ -14,9 +14,10 @@ pub fn profiles() -> Value {
         "effort_levels":levels,"default_effort":"high","persistent_available":true,
         "usage_limited":false,"accounts":[account],"model":"gpt-6.3-astra","models":[
             {"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","effort_levels":levels,
-             "default_effort":"high","persistent_available":true,"capabilities":capabilities},
+             "default_effort":"high","persistent_available":true,
+             "fast_available":true,"fast_note":"2x speed, increased usage","capabilities":capabilities},
             {"slug":"fixture-mini","display_name":"Fixture Mini","effort_levels":["minimal","low","high"],
-             "default_effort":"low","persistent_available":false,"context_window":128000,"capabilities":capabilities}],
+             "default_effort":"low","persistent_available":false,"fast_available":false,"context_window":128000,"capabilities":capabilities}],
         "capabilities":capabilities},
         "gmail":{"configured":true,"connected":true,"account":"test@example.invalid","access":"modify"}})
 }

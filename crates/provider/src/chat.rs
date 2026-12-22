@@ -60,6 +60,16 @@ fn models(body: &Value) -> Result<Vec<Model>> {
                 context_window: m["context_window"].as_u64().filter(|n| *n > 0),
                 capabilities: Capabilities::default(),
                 persistent_reason: None,
+                fast_tier: m["service_tiers"].as_array().and_then(|tiers| {
+                    let tier = tiers.iter().find(|t| {
+                        t["name"]
+                            .as_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("fast"))
+                    })?;
+                    let id = tier["id"].as_str().filter(|id| !id.is_empty())?;
+                    let note = tier["description"].as_str().unwrap_or_default();
+                    Some((id.into(), note.into()))
+                }),
                 slug: slug.into(),
                 display_name: m["display_name"]
                     .as_str()
@@ -109,6 +119,20 @@ fn prepare(mut body: Value, model: &Model) -> Result<Value> {
                 && body.pointer("/reasoning/effort").is_none(),
             "Native Persistent requires a 24h deadline and no effort setting."
         );
+    }
+    // Callers ask for Fast by name. Only the catalog knows the tier's id, and a
+    // model that lost the tier continues at its normal speed.
+    if let Some(tier) = body.get("service_tier") {
+        ensure!(
+            tier == "fast" && !persistent,
+            "ChatGPT plan usage supports only the Fast tier, without Persistent."
+        );
+        match model.fast() {
+            Some(id) => body["service_tier"] = json!(id),
+            None => {
+                body.as_object_mut().unwrap().remove("service_tier");
+            }
+        }
     }
     // Use the same catalog choice for routing and self-identification, on every request.
     let name = &model.display_name;
@@ -194,6 +218,7 @@ enum OptionalFeature {
     Summary,
     Search,
     Sources,
+    Fast,
 }
 
 impl OptionalFeature {
@@ -226,6 +251,13 @@ impl OptionalFeature {
                 let count = include.len();
                 include.retain(|v| v != SOURCES);
                 return count != include.len();
+            }
+            Self::Fast => {
+                return body
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("service_tier")
+                    .is_some();
             }
         }
         true
@@ -444,6 +476,13 @@ impl Failure {
         .any(|hint| detail.contains(hint));
         if !unsupported {
             return None;
+        }
+        if body.get("service_tier").is_some()
+            && (field == "service_tier"
+                || detail.contains("service_tier")
+                || detail.contains("service tier"))
+        {
+            return Some(OptionalFeature::Fast);
         }
         if body["reasoning"]["summary"] == "auto"
             && (field == "reasoning.summary"
@@ -858,6 +897,9 @@ impl Provider {
                     if matches!(model.capabilities.web_search, Availability::Unavailable) {
                         model.capabilities.web_search = Availability::NotTested;
                     }
+                    if matches!(model.capabilities.fast, Availability::Unavailable) {
+                        model.capabilities.fast = Availability::NotTested;
+                    }
                     if matches!(model.capabilities.search_sources, Availability::Unavailable) {
                         model.capabilities.search_sources = Availability::NotTested;
                     }
@@ -1010,6 +1052,9 @@ impl Provider {
                         }
                         Some(OptionalFeature::Sources) => {
                             model.capabilities.search_sources = Availability::Unavailable
+                        }
+                        Some(OptionalFeature::Fast) => {
+                            model.capabilities.fast = Availability::Unavailable
                         }
                         None => {}
                     }

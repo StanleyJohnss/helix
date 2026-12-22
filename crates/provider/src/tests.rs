@@ -1445,6 +1445,56 @@ async fn unsupported_optional_fields_retry_only_before_work_without_changing_the
 }
 
 #[tokio::test]
+async fn fast_uses_the_catalog_tier_and_a_refusal_continues_at_normal_speed() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.push(200,json!({"models":[{"visibility":"list","slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra",
+        "service_tiers":[{"id":"priority","name":"Fast","description":"2x speed, increased usage"}]}]}));
+    let status = provider.command("models", json!({})).await?;
+    assert_eq!(status["models"][0]["fast_available"], true);
+    assert_eq!(
+        status["models"][0]["fast_note"],
+        "2x speed, increased usage"
+    );
+    let output = json!([{"type":"message","content":[{"text":"Done"}]}]);
+    server.complete(output.clone(), Value::Null);
+    server.push(
+        400,
+        json!({"error":{"code":"unsupported_parameter","param":"service_tier"}}),
+    );
+    server.complete(output.clone(), Value::Null);
+    server.complete(output, Value::Null);
+    let body = json!({"input":[],"service_tier":"fast"});
+    for _ in 0..3 {
+        run(&provider, &account, body.clone()).await?;
+    }
+    assert!(
+        run(
+            &provider,
+            &account,
+            json!({"input":[],"service_tier":"flex"})
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(provider.status()["models"][0]["fast_available"], false);
+    let calls = server.calls.lock().unwrap();
+    let tiers: Vec<_> = calls[1..]
+        .iter()
+        .map(|c| c.json()["service_tier"].clone())
+        .collect();
+    assert_eq!(
+        tiers,
+        [
+            json!("priority"),
+            json!("priority"),
+            Value::Null,
+            Value::Null
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejecting_the_search_source_list_does_not_disable_web_search() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
     server.models();

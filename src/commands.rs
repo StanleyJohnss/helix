@@ -352,6 +352,16 @@ pub fn validate_accounts(app: &Service, a: &Value) -> Result<(String, Value)> {
             .context("ChatGPT is unavailable.")?
             .model_status(account, requested)?
     };
+    if a["fast"] == true {
+        ensure!(
+            a["mode"] != "persistent",
+            "Fast is unavailable with Persistent."
+        );
+        ensure!(
+            model["fast_available"] == true,
+            "Fast is unavailable for the selected model. Turn it off before sending."
+        );
+    }
     if a["mode"] == "persistent" {
         ensure!(
             a["effort"].is_null(),
@@ -556,8 +566,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     let selection = if a["model"].is_null()
         && let Some(last) = prior.last()
     {
-        inherited =
-            json!({"account":a["account"],"model":last[3],"mode":a["mode"],"effort":a["effort"]});
+        inherited = json!({"account":a["account"],"model":last[3],"mode":a["mode"],"effort":a["effort"],"fast":a["fast"]});
         &inherited
     } else {
         a
@@ -663,7 +672,9 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         &id,
         "user",
         text,
-        json!({"source_id":source,"files":files.iter().map(uploads::Upload::name).collect::<Vec<_>>()}),
+        // Run::get reads the speed back from this message for the whole task.
+        json!({"source_id":source,"files":files.iter().map(uploads::Upload::name).collect::<Vec<_>>(),
+            "fast":a["fast"] == true}),
     )?;
     if !scheduled
         && !text.trim().is_empty()
@@ -799,7 +810,9 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
         &db,
         "SELECT json_object('id',id,'thread',thread,'parent',parent,'status',status,'revision',revision,
         'model',model,'context_window',context_window,
-        'started',started,'ended',ended,'mode',mode,'effort',effort,'account',account,'gmail',gmail,'cwd',cwd,
+        'started',started,'ended',ended,'mode',mode,'effort',effort,
+        'fast',json(if(coalesce((SELECT json_extract(e.data,'$.fast') FROM events e WHERE e.run=runs.root_run
+            AND e.kind='user' ORDER BY e.id LIMIT 1),0),'true','false')),'account',account,'gmail',gmail,'cwd',cwd,
         'wait_for',CASE WHEN status='waiting' THEN wait_for END,'wake_at',CASE WHEN status='waiting' THEN wake_at END,
         'wait_id',CASE WHEN status='waiting' THEN (SELECT max(e.id) FROM events e WHERE e.run=runs.id
             AND e.revision=runs.revision AND e.kind='status' AND json_extract(e.data,'$.phase')='waiting') END,
