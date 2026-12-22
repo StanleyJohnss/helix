@@ -100,13 +100,6 @@ struct UsageSource: Decodable {
         return min(deadline, window.resetsAt ?? .distantFuture)
     }
 
-    // A dated balance can still be useful until reset, but it must never
-    // be presented as a current percentage on the composer.
-    func previous(at now: Date) -> [Window] {
-        guard now + Self.clockTolerance >= observedAt else { return [] }
-        return windows.filter { now >= expiry(of: $0) && ($0.resetsAt ?? .distantPast) > now }
-    }
-
     static func report(for provider: [String: Any]) -> Self? {
         guard provider["connected"] as? Bool == true, provider["pending_removal"] as? Bool != true,
               let account = provider["account"] as? String, !account.isEmpty,
@@ -144,7 +137,6 @@ struct UsageSource: Decodable {
             let end = expiry(of: window)
             if end > observedAt { dates.insert(end) }
             if let reset = window.resetsAt {
-                if reset > observedAt { dates.insert(reset) }
                 for threshold in [86399.0, 3599.0, 59.0] {
                     let change = reset - threshold
                     if change > observedAt && change < end { dates.insert(change) }

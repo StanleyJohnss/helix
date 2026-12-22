@@ -31,9 +31,9 @@ The **Context** bar beside the model shows the last input reported for this chat
 Open **Usage** to the left of **Context**. You can check the selected account even before you send the first message. Click either button to switch panels. Click the same button again, click outside the panel or press Esc to close it.
 
 - **ChatGPT limits** shows the periods ChatGPT reports, including five-hour and weekly limits when available. The button shows the lowest remaining percentage. Hover for all periods or open the panel for reset times and countdowns.
-- The service checks the selected ChatGPT account at startup and about once a minute while signed in, even with the window closed. It reads the model catalog without sending a prompt or resuming paused requests. ChatGPT can omit the percentages. **Updated** shows when ChatGPT last supplied a reading.
+- The service checks the selected ChatGPT account at startup and about once a minute while signed in, even with the window closed. It reads the model catalog without sending a prompt or resuming paused requests. Helix only shows limits when ChatGPT supplies current data.
 - **This chat** includes all recorded requests for the conversation, including subagents, research and the chat title. The cache hit rate is cached input divided by total input. **Est. token cost** compares those tokens at [Standard API rates](https://developers.openai.com/api/docs/pricing) in USD. It excludes speed, tool and cache-write premiums. Your ChatGPT plan or credits still apply. A dash means there is no reliable measurement or price.
-- Each percentage leaves the composer after 15 minutes or at its reset, whichever comes first. A dated reading with a future reset stays under **Last reported** until that reset.
+- Each percentage disappears after 15 minutes or at its reset, whichever comes first.
 - **Details…** opens the chat’s usage breakdown. **Manage usage** opens [ChatGPT Usage](https://chatgpt.com/settings/usage) in your default browser. Verify the account there. Your browser can be signed in to a different account.
 - Earlier versions could store a separate Usage web session. When that account’s old store exists, **Settings → ChatGPT → Remove old Usage data…** lets you remove it after confirmation. Removing it leaves your ChatGPT connection, chats and browser data intact.
 
