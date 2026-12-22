@@ -1,8 +1,6 @@
 import AppKit
 import SwiftUI
-#if !HELIX_UI_TESTING
 import WebKit // Removal of the retired Usage store only.
-#endif
 
 /// The last model request is a measurement, not a running token count.
 /// In particular a local edit cannot predict the next provider reading.
@@ -557,8 +555,18 @@ private struct UsageBar: View {
     }
 }
 
+extension LegacyUsageStore {
+    @MainActor static func contains(_ identifier: UUID) async -> Bool {
+        // On a cold launch WebKit can dispatch to an uninitialized run loop
+        // if the class-level lookup is the first WebKit call in the process.
+        let bootstrap = WKWebsiteDataStore.nonPersistent()
+        defer { withExtendedLifetime(bootstrap) {} }
+        return await WKWebsiteDataStore.allDataStoreIdentifiers.contains(identifier)
+    }
+}
+
 /// Older builds kept a separate Usage website profile per registration.
-/// Only look up the old identifier. Never instantiate a web view or a store.
+/// Only look up the old identifier. Never open the account's store or a web view.
 @MainActor
 struct HelixLegacyUsageRemoval: View {
     let account: String
@@ -599,7 +607,7 @@ private struct LegacyRemovalButton: View {
             }
         }
         .task {
-            let present = await WKWebsiteDataStore.allDataStoreIdentifiers.contains(identifier)
+            let present = await LegacyUsageStore.contains(identifier)
             if !Task.isCancelled { exists = present }
         }
     }
@@ -611,7 +619,7 @@ private struct LegacyRemovalButton: View {
         Task {
             defer { busy = false }
             do {
-                if await WKWebsiteDataStore.allDataStoreIdentifiers.contains(identifier) {
+                if await LegacyUsageStore.contains(identifier) {
                     try await WKWebsiteDataStore.remove(forIdentifier: identifier)
                 }
                 exists = false

@@ -51,6 +51,11 @@ final class Transport {
 struct ConnectionTests {
     static func main() throws {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        // Run this first. Opening a browser elsewhere masks the cold-start crash.
+        var found: Bool?
+        Task { found = await LegacyUsageStore.contains(UUID()) }
+        until { found != nil }
+        precondition(found == false)
         try firstRun()
         try accountNames()
         localNames()
