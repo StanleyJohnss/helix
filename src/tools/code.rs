@@ -13,6 +13,7 @@ pub(super) struct Job<'a> {
     background: bool,
     slots: Option<Slots<'a>>,
     wait: Option<Value>,
+    observation: Option<workspace::Observation>,
     cursor: i64,
 }
 
@@ -41,6 +42,7 @@ impl<'a> Job<'a> {
             background,
             slots: None,
             wait: None,
+            observation: None,
             cursor,
         };
         job.acquire(code, cancel).await?;
@@ -66,7 +68,27 @@ impl<'a> Job<'a> {
         Ok(())
     }
 
-    pub fn finish(self, data: &mut Value) {
+    pub async fn observe(&mut self, cancel: &CancellationToken) -> Result<()> {
+        // A background job can span arbitrary owner edits, including
+        // interactive sessions. Never treat those as command output.
+        if !self.background && self.run.job.is_none() && self.observation.is_none() {
+            self.observation = workspace::Observation::start(self.app, self.run, cancel).await?;
+        }
+        Ok(())
+    }
+
+    async fn record_edits(&mut self) -> Result<()> {
+        if let Some(before) = self.observation.take() {
+            before.finish(self.app, self.run).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn finish(mut self, data: &mut Value) {
+        self.slots = None;
+        if let Err(e) = self.record_edits().await {
+            data["workspace_error"] = json!(format!("Could not record command edits. {e}"));
+        }
         if let Some(wait) = self.wait {
             for key in ["waiting_for", "until", "wait_note"] {
                 data[key] = wait[key].clone();
@@ -90,6 +112,10 @@ impl<'a> Job<'a> {
                 current.revision == self.run.revision,
                 "Task changed during Code Mode"
             );
+            // Preserve the selected directory across nested calls without
+            // replacing the saved run, revision, account or job ownership.
+            current.cwd.clone_from(&self.run.cwd);
+            current.fork.clone_from(&self.run.fork);
             current.job = if self.background {
                 Some(self.id.to_owned())
             } else {
@@ -161,6 +187,13 @@ impl<'a> Job<'a> {
 }
 
 impl helix_worker::CodeTools for Job<'_> {
+    fn before_local<'a>(
+        &'a mut self,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.observe(cancel))
+    }
+
     fn call<'a>(
         &'a mut self,
         name: String,
@@ -172,7 +205,10 @@ impl helix_worker::CodeTools for Job<'_> {
             // request or nested script must be able to use these slots.
             self.slots = None;
             let operation_id = uuid();
-            let result = self.dispatch(&operation_id, name, args, cancel).await;
+            let result = match self.record_edits().await {
+                Ok(()) => self.dispatch(&operation_id, name, args, cancel).await,
+                Err(e) => Err(e),
+            };
             ToolReply {
                 operation_id,
                 result: self.acquire(true, cancel).await.and(result),

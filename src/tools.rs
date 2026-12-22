@@ -50,14 +50,14 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     if r.parent.is_none() {
         list.push(tool(
             "agent",
-            "Delegate a task in the shared workspace. Returns child ID.",
-            json!({"task":text}),
+            "Delegate in the shared folder by default. Set workspace:'fork' for an independent APFS copy. Returns child ID.",
+            json!({"task":text,"workspace":{"type":["string","object"]}}),
         ));
     }
     list.push(tool(
         "workspace",
-        "op:'bash' takes command. op:'code' takes script (QuickJS body), e.g. return bash('pwd'). Sync bash(command), patch(diff), tool(name,args). Return or print selected output. Long commands and downloads: background:true (no &). Use returned job in wait {for:'job:ID'}. Also patch, image, wait_file, fetch (Cargo).",
-        json!({"op":text,"command":text,"script":text,"background":{"type":"boolean"}}),
+        "op:'bash' takes command. op:'code' takes script (QuickJS body), e.g. return bash('pwd'). Sync bash(command), patch(diff), tool(name,args). Return or print selected output. Long commands and downloads: background:true (no &). Use returned job in wait {for:'job:ID'}. Also patch, image, wait_file, fetch (Cargo), snapshot, fork. See help by topic.",
+        json!({"op":text,"command":text,"script":text,"action":text,"fork":text,"background":{"type":"boolean"}}),
     ));
     if r.protected {
         return list;
@@ -106,6 +106,8 @@ pub fn title(name: &str, a: &Value) -> &'static str {
             "bash" => "Running a command",
             "code" => "Executing Code Mode",
             "patch" => "Applying a patch",
+            "snapshot" => "Managing snapshots",
+            "fork" => "Managing workspace forks",
             "image" => "Inspecting an image",
             "wait_file" => "Watching for a file",
             "fetch" => "Downloading dependencies",
@@ -162,6 +164,12 @@ pub async fn execute(
     a.as_object_mut()
         .context("Tool arguments must be a JSON object")?
         .remove("status");
+    // Bind Cargo's approval digest and the worker to the very same folder.
+    // Hold the lease until the command finishes or its job takes ownership.
+    let selection = (name == "workspace" && !matches!(s(&a["op"]), "fork" | "snapshot"))
+        .then(|| workspace::Selection::new(app, r, &a))
+        .transpose()?;
+    let r = selection.as_ref().map_or(r, |selected| &selected.run);
     let mut prepared = policy::prepare(r, name, a);
     let mut plan = None;
     if prepared.class == policy::Class::Fetch {
@@ -209,7 +217,7 @@ pub async fn execute(
                 focused_help(help, topic, shared)
             }
             "jobs" => json!({
-                "list":"Pass {} to see recent jobs with their status, source IDs and a short failure summary, plus subagents, open questions and this task's remaining budget.",
+                "list":"Pass {} to see recent jobs with their status, source IDs and a short failure summary, plus fork IDs, subagents, open questions and this task's remaining budget.",
                 "result":"Pass {job:ID} for one job's full result. Read its complete output with memory read and the source_id.",
                 "input":"Send {job,stdin} to an interactive job. Include a newline when needed. Use {job,eof:true} to close stdin.",
                 "signal":"Use {job,signal} with INT, TERM or KILL to interrupt or stop one of your running jobs.",
@@ -259,7 +267,8 @@ pub async fn execute(
             }
             "extensions" => helix_extensions::help(),
             "agent" => {
-                json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","results":"Use wait with child:ID. Commands and changes affect the same project immediately."})
+                json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","workspace":"shared (default) edits the caller’s directory directly. Use fork or {mode:'fork',from?:snapshotOrForkId} for an independent APFS copy. Omitting from copies the current directory.",
+                       "results":"Wait for child:ID. A fork receipt gives fork, path and base_snapshot. The child event adds result_snapshot and changes. Inspect workspace fork diff, then apply selected files or discard when idle."})
             }
             _ => json!(definitions(r)),
         }),
@@ -303,33 +312,44 @@ pub async fn execute(
             let db = app.db.lock();
             if let Some(job) = job {
                 return Ok(
-                    json!({"jobs":[one(&db,"SELECT json_object('id',id,'status',status,'result',json(result)) FROM jobs WHERE run=? AND id=?",[r.id.as_str(),job])?]}),
+                    json!({"jobs":[one(&db,"SELECT json_object('id',id,'fork',fork,'status',status,'result',json(result)) FROM jobs WHERE run=? AND id=?",[r.id.as_str(),job])?]}),
                 );
             }
             // Other calls of this turn may have changed the budget.
             let r = Run::get(&db, &r.id)?;
             let jobs = rows(
                 &db,
-                "SELECT json_object('id',id,'status',status,'result',json(result)) FROM jobs WHERE run=? ORDER BY rowid DESC LIMIT 30",
+                "SELECT json_object('id',id,'fork',fork,'status',status,'result',json(result)) FROM jobs WHERE run=? ORDER BY rowid DESC LIMIT 30",
                 [&r.id],
             )?;
             Ok(json!({
                 "jobs":jobs.iter().map(job_summary).collect::<Vec<_>>(),
-                "agents":rows(&db,"SELECT json_object('id',id,'status',status,'turns',turns,'budget',budget) FROM runs WHERE parent=?",[&r.id])?,
+                "agents":rows(&db,"SELECT json_object('id',id,'fork',fork,'status',status,'turns',turns,'budget',budget) FROM runs WHERE parent=?",[&r.id])?,
                 "open_questions":rows(&db,"SELECT json_quote(id) FROM questions WHERE run=? AND status='open'",[&r.id])?,
                 "turns_left":r.budget-r.turns,"deadline":r.deadline,"now":now()
             }))
         }
-        "agent" => spawn_child(app, r, id, &a, progress),
+        "agent" => spawn_child(app, r, id, &a, progress, cancel).await,
         "workspace" => {
+            match helix_worker::operation(&a)? {
+                helix_worker::Operation::Version => {
+                    return workspace::execute(app, r, a, cancel).await;
+                }
+                helix_worker::Operation::Edit => workspace::baseline(app, r, cancel).await?,
+                helix_worker::Operation::Read => (),
+            }
+            let selection = selection.context("Missing workspace selection")?;
             if a["background"] == true || a["op"] == "wait_file" || a["interactive"] == true {
                 ensure!(a["op"] != "image", "View images in the foreground");
-                start_job(app, r, id, auth)
+                start_job(app, selection, id, auth)
             } else {
-                work(app, r, id, auth, cancel, false).await
+                work(app, &selection.run, id, auth, cancel, false).await
             }
         }
         "extensions" => {
+            if matches!(s(&a["op"]), "tools" | "schema" | "call") {
+                workspace::baseline(app, r, cancel).await?;
+            }
             let sessions = {
                 let db = app.db.lock();
                 r.check_effect(&db)?;
@@ -381,6 +401,9 @@ fn job_summary(job: &Value) -> Value {
     const FAILURE: usize = 300;
     let result = &job["result"];
     let mut summary = json!({"id":job["id"],"status":job["status"]});
+    if job["fork"].is_string() {
+        summary["fork"] = job["fork"].clone();
+    }
     for key in ["exit_code", "stop_reason", "source_id"] {
         if !result[key].is_null() {
             summary[key] = result[key].clone();
@@ -399,12 +422,13 @@ fn job_summary(job: &Value) -> Value {
     summary
 }
 
-fn spawn_child(
+async fn spawn_child(
     app: &App,
     parent: &Run,
     id: &str,
     args: &Value,
     progress: Option<String>,
+    cancel: &CancellationToken,
 ) -> Result<Value> {
     let task = required(args, "task")?;
     ensure!(task.len() <= 65536, "Subtask is too large");
@@ -426,7 +450,20 @@ fn spawn_child(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let config = &args["workspace"];
+    let mut receipt = if config.is_null() || config == "shared" {
+        workspace::baseline(app, parent, cancel).await?;
+        json!({"workspace":"shared"})
+    } else if config == "fork" || config["mode"] == "fork" {
+        let mut fork = workspace::agent_fork(app, parent, id, config, cancel).await?;
+        fork["workspace"] = json!("fork");
+        fork
+    } else {
+        bail!("Use workspace shared, fork or {{mode:'fork',from?:id}}")
+    };
+    let selected = workspace::Selection::new(app, parent, &receipt)?;
     let result = app.transaction(|db| {
+        ensure!(!cancel.is_cancelled(), "Cancelled");
         parent.check(db)?;
         // Earlier calls of this turn may have reserved or returned requests.
         let current = Run::get(db, &parent.id)?;
@@ -448,14 +485,16 @@ fn spawn_child(
             "Not enough request budget left to start an agent"
         );
         db.execute(
-            "INSERT INTO runs(id,thread,parent,root_run,cwd,account,gmail,mode,effort,model,context_window,grants,status,started,budget,instructions,scheduled)
-             SELECT ?1,thread,id,root_run,cwd,account,gmail,mode,effort,model,context_window,'[]','ready',?2,?3,instructions,scheduled FROM runs WHERE id=?4",
-            params![id, now(), budget, parent.id],
+            "INSERT INTO runs(id,thread,parent,root_run,cwd,account,gmail,mode,effort,model,context_window,grants,status,started,budget,instructions,scheduled,fork)
+             SELECT ?1,thread,id,root_run,?5,account,gmail,mode,effort,model,context_window,'[]','ready',?2,?3,instructions,scheduled,?6 FROM runs WHERE id=?4",
+            params![id, now(), budget, parent.id, selected.run.cwd.to_str(), selected.run.fork],
         )?;
         let child = Run::get(db, id)?;
         child.history(db, &app.root).assignment(&parent.id, task, files)?;
-        event(db, id, "activity", task, json!({"tool":"agent","parent":parent.id,"title":progress}))?;
-        Ok(json!({"child":id,"budget":budget,"workspace":"shared"}))
+        event(db, id, "activity", task, json!({"tool":"agent","parent":parent.id,"title":progress,"fork":child.fork}))?;
+        receipt["child"] = json!(id);
+        receipt["budget"] = json!(budget);
+        Ok(receipt)
     })?;
     app.dispatch.notify_one();
     Ok(result)
@@ -469,29 +508,40 @@ pub async fn control_job(app: &App, run: &str, job: &str, args: &Value) -> Resul
     app.worker.control(job, args.clone()).await
 }
 
-fn start_job(app: &App, r: &Run, id: &str, auth: Authorized) -> Result<Value> {
+fn start_job(
+    app: &App,
+    selection: workspace::Selection,
+    id: &str,
+    auth: Authorized,
+) -> Result<Value> {
+    let r = &selection.run;
     app.transaction(|db| {
         r.check(db)?;
         db.execute(
-            "INSERT INTO jobs(id,run,revision,args,status,started) VALUES(?,?,?,?,'queued',?)",
-            params![id, r.id, r.revision, auth.args().to_string(), now()],
+            "INSERT INTO jobs(id,run,revision,args,status,started,fork) VALUES(?,?,?,?,'queued',?,?)",
+            params![id, r.id, r.revision, auth.args().to_string(), now(), r.fork],
         )?;
         event(
             db,
             &r.id,
             "job",
             "Background job queued",
-            json!({"job":id,"tool":auth.args()["op"],"status":"running"}),
+            json!({"job":id,"tool":auth.args()["op"],"status":"running","fork":r.fork}),
         )?;
         Ok(())
     })?;
-    spawn_job(app, r, id, auth);
-    Ok(json!({"job":id,"status":"queued"}))
+    let receipt = json!({"job":id,"status":"queued","fork":r.fork});
+    spawn_job(app, selection, id, auth);
+    Ok(receipt)
 }
 
 /// Run an owner-approved request as its already recorded job.
 pub fn start_approved(app: &App, id: &str) -> Result<()> {
-    let (run, auth) = match app.transaction(|db| policy::approved(db, id)) {
+    let (selection, auth) = match (|| -> Result<_> {
+        let (run, auth) = app.transaction(|db| policy::approved(db, id, &app.root))?;
+        let selection = workspace::Selection::new(app, &run, auth.args())?;
+        Ok((selection, auth))
+    })() {
         Ok(found) => found,
         Err(e) => {
             // Never leave the job queued without a runner.
@@ -502,27 +552,30 @@ pub fn start_approved(app: &App, id: &str) -> Result<()> {
     app.transaction(|db| {
         event(
             db,
-            &run.id,
+            &selection.run.id,
             "job",
             "Approved job started",
             json!({"job":id,"tool":auth.args()["op"],"status":"running"}),
         )
     })?;
-    spawn_job(app, &run, id, auth);
+    spawn_job(app, selection, id, auth);
     Ok(())
 }
 
-fn spawn_job(app: &App, r: &Run, id: &str, auth: Authorized) {
+fn spawn_job(app: &App, selection: workspace::Selection, id: &str, auth: Authorized) {
+    let r = &selection.run;
     let token = app.shutdown.child_token();
     let key = format!("{}:{id}", r.id);
     app.jobs.lock().insert(key.clone(), token.clone());
-    let (app, run, job) = (app.clone(), r.clone(), id.to_owned());
+    let (app, job) = (app.clone(), id.to_owned());
     tokio::spawn(async move {
+        let run = &selection.run;
         let start = Instant::now();
-        let mut data = work(&app, &run, &job, auth, &token, true)
+        let mut data = work(&app, run, &job, auth, &token, true)
             .await
             .unwrap_or_else(|e| json!({"error":e.to_string()}));
         data["job"] = json!(job);
+        data["fork"] = json!(run.fork);
         data["duration_ms"] = json!(start.elapsed().as_millis());
         let done = app.transaction(|db| {
             let state = Run::get(db, &run.id)?;
@@ -580,6 +633,7 @@ fn spawn_job(app: &App, r: &Run, id: &str, auth: Authorized) {
         if done.is_err() {
             eprintln!("Unable to record a background result");
         }
+        drop(selection);
         app.jobs.lock().remove(&key);
         app.dispatch.notify_one();
     });
@@ -653,12 +707,18 @@ async fn work(
     fs::create_dir_all(&spool)?;
     let path = spool.join(id);
     let op = s(&args["op"]).to_owned();
+    if matches!(op.as_str(), "bash" | "patch" | "fetch") {
+        job.observe(cancel).await?;
+    }
     let result = worker
         .execute_with_tools(id, &r.cwd, &path, args, cancel.clone(), Some(&mut job))
         .await;
     app.unconfined.lock().remove(id);
     let mut data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
-    job.finish(&mut data);
+    job.finish(&mut data).await;
+    if r.fork.is_some() {
+        data["fork"] = json!(r.fork);
+    }
     let image = op == "image" && data["ok"] == true;
     let output = if path.is_file() {
         Some(sources::spool(app, r, &path, image, &mut data).await?)

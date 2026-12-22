@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import plistlib
 import sqlite3
@@ -130,6 +131,59 @@ def code_callbacks(home, project):
     print("A background script observed its own event without changing the chat's wait")
 
 
+def versioned_workspace(home):
+    project = call(home, "project.create", name="Forks")
+    candidate = Path(project["path"], "candidate.txt")
+    candidate.write_text("best\n")
+    # Neither child can finish its edit until both reach the same FIFO outside the clones.
+    gate = home / "agents.pipe"
+    os.mkfifo(gate)
+    script = """
+        const trial = ms => tool('workspace', {op:'snapshot', action:'create', metadata:{metrics:{ms}}});
+        const expected = trial(5).id;
+        bash('echo current > candidate.txt');
+        trial(13);
+        const {snapshots} = tool('workspace', {op:'snapshot', action:'list', format:'json', metadata:true});
+        const [best] = snapshots.filter(s => s.metadata?.metrics)
+            .sort((a,b) => a.metadata.metrics.ms - b.metadata.metrics.ms);
+        const agents = ['left','right'].map((side,i) => {
+            const workspace = i ? 'fork' : {mode:'fork', from:best.id};
+            const command = `test "$(cat candidate.txt)" = ${i ? 'current' : 'best'}
+                echo ${side} > candidate.txt
+                ${i ? 'echo ready >' : 'cat'} "%s"`;
+            const task = 'fixture:' + JSON.stringify([[{name:'workspace',
+                args:{op:'bash', command, timeout_secs:15}}], [side]]);
+            return tool('agent', {task, workspace});
+        });
+        const {job} = tool('workspace', {op:'code', fork:agents[0].fork, background:true,
+            script:`return [bash('pwd -P').trim(), tool('workspace',{op:'bash',command:'pwd -P'}).preview.trim()]`});
+        return {expected, agents, job, fork:tool('jobs').jobs.find(j => j.id === job).fork};
+    """ % gate
+    thread, run = scripted(home, project["id"], [
+        tool("workspace", op="code", script=script), tool("wait", **{"for": "child"})], ["Checked"])
+    result = until(home, thread, "completed", timeout=30)
+    events = result["events"]
+    assert all(e["data"].get("status") != "failed" for e in events), events
+    operation = next(e["data"]["operation_id"] for e in events if e["kind"] == "tool")
+    [report] = [json.loads(e["data"]["output"]) for e in events
+                if e["kind"] == "result" and e["data"]["operation_id"] == operation]
+    agents = report["agents"]
+    assert agents[0]["base_snapshot"] == report["expected"]
+    assert agents[0]["fork"] == report["fork"] != agents[1]["fork"]
+    cwd = {r["id"]: r["cwd"] for r in result["runs"]}
+    assert len(set(cwd.values())) == 3 and candidate.read_text() == "current\n"
+    jobs = [e["data"] for e in events if e["run"] == run and e["kind"] == "job"]
+    [probe] = [j for j in jobs if j.get("job") == report["job"] and j["status"] == "success"]
+    assert json.loads(probe["output"]) == [cwd[agents[0]["child"]]] * 2
+    for agent, side in zip(agents, ("left", "right")):
+        assert Path(cwd[agent["child"]], candidate.name).read_text() == side + "\n"
+        [done] = [j for j in jobs if j.get("child") == agent["child"]]
+        assert done["fork"] == agent["fork"] and done["base_snapshot"] == agent["base_snapshot"]
+        assert done["result_snapshot"] and done["files"] == [candidate.name]
+        assert done["insertions"] == done["deletions"] == 1
+    print("Code Mode selected a snapshot by metric, forked agents edited in parallel and a nested job kept its fork")
+
+
 def scenario(home):
     database = home / "history.sqlite3"
     with service(home):
@@ -204,6 +258,7 @@ def scenario(home):
         print("Bundled Code Mode edited and checked a file, bundled rg found the saved value")
         # Mail is unavailable in protected mode.
         call(home, "protected.set", enabled=False)
+        versioned_workspace(home)
         code_callbacks(home, project)
 
 

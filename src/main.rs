@@ -47,6 +47,7 @@ mod tools;
 mod updates;
 mod uploads;
 mod waits;
+mod workspace;
 
 use store::*;
 type App = Arc<Service>;
@@ -88,6 +89,7 @@ struct Service {
     profiles: Mutex<Value>,
     login: Mutex<HashMap<String, CancellationToken>>,
     worker: helix_worker::Worker,
+    workspaces: workspace::Workspaces,
     extensions: Mutex<helix_extensions::Pool>,
     power: power::Power,
     wake: Mutex<Value>,
@@ -157,6 +159,7 @@ impl Service {
             profiles: Mutex::new(profiles),
             login: Mutex::default(),
             worker,
+            workspaces: workspace::Workspaces::default(),
             extensions: Mutex::default(),
             power,
             wake: Mutex::new(json!({"ok":false,"status":"unavailable"})),

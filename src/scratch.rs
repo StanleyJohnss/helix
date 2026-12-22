@@ -78,6 +78,7 @@ pub async fn monitor(app: App) {
         let result = tokio::task::spawn_blocking(move || -> Result<()> {
             let _activity = service.updates.activity()?;
             if !service.updates.draining() && !service.shutdown.is_cancelled() {
+                crate::workspace::collect(&service, now())?;
                 collect(&service.db, &service.root, now(), |id| {
                     service.active.lock().contains_key(id)
                         || service
@@ -91,7 +92,7 @@ pub async fn monitor(app: App) {
         })
         .await;
         if !matches!(result, Ok(Ok(()))) && !app.shutdown.is_cancelled() {
-            eprintln!("Monthly scratch cleanup could not finish.");
+            eprintln!("Workspace or scratch cleanup could not finish.");
         }
         tokio::select! {
             _ = app.shutdown.cancelled() => break,
@@ -179,33 +180,8 @@ fn purge(root: &Path, token: &str, identity: &str) -> Result<bool> {
         Err(e) => return Err(e.into()),
         Ok(()) => (),
     }
-    unsafe extern "C" {
-        fn removefileat(
-            fd: libc::c_int,
-            path: *const libc::c_char,
-            state: *mut libc::c_void,
-            flags: u32,
-        ) -> libc::c_int;
-    }
-    // macOS removefile.h. Remove entries inside the already verified directory
-    // without following links or opting into crossing mount points. Retain the
-    // top directory until we have rechecked its name and filesystem identity.
-    const RECURSIVE: u32 = 1;
-    const KEEP_PARENT: u32 = 2;
+    clear_directory(space.directory())?;
     let name = CString::new(token)?;
-    // SAFETY: the directory descriptor remains locked and open. "." is a
-    // static NUL-terminated relative path and the optional state is null.
-    if unsafe {
-        removefileat(
-            space.directory().as_raw_fd(),
-            c".".as_ptr(),
-            std::ptr::null_mut(),
-            RECURSIVE | KEEP_PARENT,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error().into());
-    }
     ensure!(
         Scratch::open(root, token)?.identity() == identity,
         "Scratch folder moved"
@@ -223,6 +199,36 @@ fn purge(root: &Path, token: &str, identity: &str) -> Result<bool> {
         return Err(io::Error::last_os_error().into());
     }
     Ok(true)
+}
+
+pub(crate) fn clear_directory(directory: &std::fs::File) -> Result<()> {
+    unsafe extern "C" {
+        fn removefileat(
+            fd: libc::c_int,
+            path: *const libc::c_char,
+            state: *mut libc::c_void,
+            flags: u32,
+        ) -> libc::c_int;
+    }
+    // macOS removefile.h. Remove entries inside the already verified directory
+    // without following links or opting into crossing mount points. Retain the
+    // top directory until we have rechecked its name and filesystem identity.
+    const RECURSIVE: u32 = 1;
+    const KEEP_PARENT: u32 = 2;
+    // SAFETY: the directory descriptor remains locked and open. "." is a
+    // static NUL-terminated relative path and the optional state is null.
+    if unsafe {
+        removefileat(
+            directory.as_raw_fd(),
+            c".".as_ptr(),
+            std::ptr::null_mut(),
+            RECURSIVE | KEEP_PARENT,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

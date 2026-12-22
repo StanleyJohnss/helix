@@ -93,8 +93,8 @@ pub fn request(app: &App, r: &Run, id: &str, p: Prepared, plan: &FetchPlan) -> R
                 p.digest(r), title, detail, at, at + TTL],
         )?;
         db.execute(
-            "INSERT INTO jobs(id,run,revision,args,status,started) VALUES(?,?,?,?,'approval',?)",
-            params![id, r.id, r.revision, p.args.to_string(), at],
+            "INSERT INTO jobs(id,run,revision,args,status,started,fork) VALUES(?,?,?,?,'approval',?,?)",
+            params![id, r.id, r.revision, p.args.to_string(), at, r.fork],
         )?;
         event(
             db,

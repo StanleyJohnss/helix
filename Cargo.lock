@@ -974,6 +974,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "diffy",
  "helix-calendar",
  "helix-extensions",
  "helix-gmail",

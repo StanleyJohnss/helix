@@ -1,6 +1,6 @@
 # Local tools on macOS
 
-The Rust service calls `Worker::with_private_root`, then `execute_with_tools`. The service owns durable jobs, recovery, output history and cancellation. The model supplies only tool arguments. The service supplies the job ID, canonical project path, a fresh private spool path, a cancellation token and the Code Mode tool dispatcher. Standalone worker callers can still use `execute` for local operations. Install the `helix-worker` binary next to the service. The packaged app also puts its independent copy of `rg` there.
+The Rust service calls `Worker::with_private_root`, then `execute_with_tools`. The service owns durable jobs, recovery, output history and cancellation. The model supplies only tool arguments. The service supplies the job ID, canonical project path, a fresh private spool path, a cancellation token and the Code Mode tool dispatcher. Standalone worker callers can use `execute` for local operations. Version history and fork IDs require the service. Install the `helix-worker` binary next to the service. The packaged app also puts its independent copy of `rg` there.
 
 ## Operations
 
@@ -13,6 +13,8 @@ Call `help` with `{"name":"workspace","topic":"code"}` for a Code Mode example a
 | `patch` | `patch` is a unified diff for one existing UTF-8 project file. Supply `--- a/path` and `+++ b/path`. Each hunk must still match at its old location. Atomic replacement follows a symbolic link to its target and preserves basic permission bits. Other hard links keep the original file. Extended attributes and ACLs may change. |
 | `image` | `path` names a PNG, JPEG, WebP or GIF up to 12 MiB. Helix decodes the image in the foreground and returns the original bytes, dimensions and MIME type. |
 | `wait_file` | `path` names a regular file. The file and its parent directory can appear after registration. Two matching observations 250 ms apart report readiness. A writer that pauses longer can appear finished. Prefer a final rename by the producer. |
+
+All five operations accept an optional `fork` ID. The service selects the corresponding directory before launch. Local Code Mode helpers and nested calls, including extensions, inherit that directory. A nested workspace call can select another fork. The `jobs` list retains each job’s fork after completion.
 
 For `image` and `wait_file`, use a project path or a run file such as `$HELIX_SCRATCH/plot.png`. With Protected Mode off, you can also reach other files through absolute paths, `..`, `$TMPDIR/plot.png`, `~/Desktop/plot.png` or `$HOME/Desktop/plot.png`. Helix expands these directory prefixes without interpreting filenames as shell commands. It resolves links and checks the destination before reading.
 
@@ -30,6 +32,42 @@ For a temporary project containing `sample.txt` with one line `old`, compare a p
 ```
 
 A failed check leaves any already completed edit in place. Read back the result before deciding whether to retry.
+
+## Snapshots and forks
+
+Use these operations through `workspace` or `tool("workspace", args)`. The service saves a baseline on demand before a command, edit, extension operation, delegation or request for workspace history. A conversation alone does not scan the project. For projects under review, history and merges operate on the working copy. Applying changes to the original still requires Review Changes. The baseline includes the owner's uncommitted and untracked sources. The private Git store requires `/usr/bin/git`. It records actual bytes, symlink targets and executable bits. Project branches, commits and the index stay unchanged.
+
+| Operation | Action | Fields and result |
+|---|---|---|
+| `snapshot` | `create` | Optional `fork`, `label`, `parent` and any JSON `metadata`. The parent defaults to the current base or latest version in that context. Returns `id`, `parent`, `changed_files`, `insertions`, `deletions` and `skipped_large_files`. |
+| `snapshot` | `list` | Returns `baseline` and the project's `snapshots` in creation order. Pass `format: "tree"` for depth-first `tree` rows with `depth` and child IDs in `children`. Filter by `fork` or include the full metadata with `metadata: true`. |
+| `snapshot` | `diff` | Compare `from` and `to` snapshot IDs or pass `fork` for a live comparison with its base. |
+| `snapshot` | `restore` | Pass `id` and `mode: "fork"` for a new copy. The default `mode: "project"` merges into the main project. |
+| `snapshot` | `pin`, `metadata` | Pass `id` and `pinned: true` or `false` to change retention. With `action: "metadata"`, object keys update at the top level. Other JSON values replace the previous metadata. |
+| `fork` | `create` | Copy the current directory or supply a snapshot or fork ID in `from`. Returns `fork`, `path` and `base_snapshot`. |
+| `fork` | `list` | Inspect `forks`, including owner `run`, optional `agent`, status, base and `size_bytes`. Allocated sizes include blocks shared on APFS. |
+| `fork` | `diff` | Compare `fork` to its base, or `from` to `to` using two fork IDs. |
+| `fork` | `apply`, `discard` | Apply clean changes from `fork` to the main project. Discard removes that working copy once all its agents and jobs have stopped. |
+
+Both diff operations accept `format: "summary"` (default) or `"patch"`. Use `files: ["src/main.rs"]` for a selection in diff or apply. The service excludes `.git`, paths matched by project `.gitignore` files, `target`, `node_modules`, `.venv`, `venv`, `.build`, `DerivedData` and `__pycache__` directories. It reports untracked binaries larger than 5 MiB separately. To detect binary data it checks the first 8 KiB for NUL or invalid UTF-8. Snapshots and forks are disabled for the home directory and filesystem root.
+
+The source tree and Helix data must be on the same APFS volume. The native `clonefile` copy includes dependencies, caches and local settings. Creating a fork from history overlays the chosen sources on that copy. Absolute paths and links can still reach outside it. Use `agent` with `workspace: "fork"` or `workspace: {mode: "fork", from: id}` to run a subagent there. Wait for `child:ID` to get `result_snapshot` and the changes from `base_snapshot`.
+
+```js
+const ws = args => tool("workspace", args);
+const trials = ws({op: "snapshot", action: "list", format: "json", metadata: true});
+const best = trials.snapshots.filter(s => s.metadata?.passed && Number.isFinite(s.metadata.ms))
+  .sort((a, b) => a.metadata.ms - b.metadata.ms)[0];
+if (!best) return "No passing trial";
+const copy = ws({op: "fork", action: "create", from: best.id});
+const check = ws({op: "bash", fork: copy.fork, command: "cargo test"});
+return ws({op: "snapshot", action: "create", fork: copy.fork,
+  label: "recheck", metadata: {passed: check.ok, trial: best.id}});
+```
+
+Before a project restore or apply, Helix saves a `safety_snapshot`. A three-way merge preserves independent owner edits and leaves conflicted files untouched. Inspect `files`, `conflicts`, `excluded`, `preserved`, `errors` and `head_changed`. Other files may already have changed. Restore the safety ID to undo. The merge base for a restore includes foreground command edits since the last project snapshot. Changes observed during one foreground command cannot be attributed to individual writers. Background edits stay on the live side until explicitly captured. Use forks for concurrent work and explicit snapshots for comparison points.
+
+Daily cleanup skips projects with open work. After 30 days of inactivity, unpinned snapshots and completed forks can expire. Pinning a fork snapshot or its base also keeps that fork out of automatic cleanup. See [service recovery](../../docs/runtime.md#снимки-и-форки).
 
 ## Helix tools in Code Mode
 
@@ -80,7 +118,7 @@ Keep deliverables in the project. Once per UTC calendar month, the running servi
 
 Protected Mode confines jobs to the project and temporary storage, with read access to system and developer tools. Git metadata and `$HELIX_CONTEXT_DIR` are read-only. Use the `memory` tool for notes. MCP is unavailable.
 
-The following environment applies with Protected Mode off. Bash, Code Mode and stdio MCP servers run as the current macOS user. They have ordinary network, proxy and filesystem access, including Git metadata, dotfiles and linked files. A project selects the starting directory. Shell commands can also access files elsewhere on the Mac. Subagents use the same project, so coordinate edits to shared files. A standalone chat starts in its own `chats/<UUID>/workspace` folder.
+The following environment applies with Protected Mode off. Bash, Code Mode and stdio MCP servers run as the current macOS user. They have ordinary network, proxy and filesystem access, including Git metadata, dotfiles and linked files. A project selects the starting directory. Shell commands can also access files elsewhere on the Mac. Subagents share the caller’s directory by default. Choose a fork for independent edits. A standalone chat starts in its own `chats/<UUID>/workspace` folder.
 
 The first shell or MCP launch in the production service reads exported variables once from an interactive login shell in the user's home. Login shell exports take precedence over launchd defaults, including proxy and locale settings. PATH preserves custom prefixes and adds missing Cargo and Homebrew directories before `/usr/bin` and `/bin`. It retains inherited paths and uses the bundled ripgrep directory as a final fallback. Each Bash command uses that environment without rerunning startup files. Restart the service to pick up profile changes. If the shell fails or takes more than ten seconds, Helix uses the inherited environment and fallback paths. Shell aliases and functions local to another terminal session need to be defined in the command itself.
 
@@ -92,4 +130,4 @@ The project picker and patch helper exclude the app, update channel and service 
 
 ## Verification
 
-Run `cargo test -p helix-worker` and `cargo clippy -p helix-worker --all-targets -- -D warnings` on macOS. The tests use temporary projects and real processes. They cover Bash and Git, Code Mode downloading from a local redirect with query parameters, patching linked files, scratch sharing, descriptor handling, process cancellation, standalone chats and direct installation path checks in a temporary app layout. After `scripts/build.sh --fixture`, run `/usr/bin/python3 -B scripts/recovery.py` for service callbacks, nested cancellation, background waits and the simulated lost Gmail receipt.
+Run `cargo test -p helix-worker` and `cargo clippy -p helix-worker --all-targets -- -D warnings` on macOS. The tests use temporary projects and real processes. They cover Bash and Git, Code Mode downloading from a local redirect with query parameters, patching linked files, scratch sharing, descriptor handling, process cancellation, standalone chats and direct installation path checks in a temporary app layout. After `scripts/build.sh --fixture`, run `/usr/bin/python3 -B scripts/recovery.py` for service callbacks, nested cancellation, background waits, the simulated lost Gmail receipt and two simultaneous APFS agents selected from Code Mode.
