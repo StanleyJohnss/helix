@@ -247,18 +247,22 @@ import SwiftUI
     @ViewBuilder private var diff: some View {
         if let file = model.files.first(where: { $0.path == model.selection }) {
             if let text = file.diff, !text.isEmpty {
-                ScrollView([.vertical, .horizontal]) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, line in
-                            Text(verbatim: String(line)).font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(Self.color(for: line))
-                                .padding(.horizontal, 8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Self.background(for: line))
+                GeometryReader { area in
+                    ScrollView([.vertical, .horizontal]) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, line in
+                                Text(verbatim: String(line)).font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(Self.color(for: line))
+                                    .padding(.horizontal, 8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Self.background(for: line))
+                            }
                         }
+                        .textSelection(.enabled)
+                        .padding(.vertical, 4)
+                        // A short diff starts at the top left instead of the center.
+                        .frame(minWidth: area.size.width, minHeight: area.size.height, alignment: .topLeading)
                     }
-                    .textSelection(.enabled)
-                    .padding(.vertical, 4)
                 }
                 .frame(maxHeight: .infinity)
             } else {

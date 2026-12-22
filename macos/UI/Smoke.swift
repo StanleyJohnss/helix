@@ -223,9 +223,10 @@ import SwiftUI
                     session.wake(active)
                 case "scrollTranscript":
                     guard let host = window.contentView, let id = session.threadID,
-                          let scroll = views(host).compactMap({ $0 as? NSScrollView }).first(where: {
-                              $0.frame.width > 400 && $0.frame.height > 180 &&
-                              ($0.documentView?.bounds.height ?? 0) > $0.frame.height + 620
+                          let scroll = views(host).compactMap({ $0 as? NSScrollView }).first(where: { (view: NSScrollView) -> Bool in
+                              let size = view.frame.size
+                              let content: CGFloat = view.documentView?.bounds.height ?? 0
+                              return size.width > 400 && size.height > 180 && content > size.height + 620
                           }), let doc = scroll.documentView else { throw Failure("No long transcript.") }
                     let away = CGFloat(step.number("distance"))
                     let end = doc.bounds.height - scroll.documentVisibleRect.height
@@ -275,6 +276,7 @@ import SwiftUI
                     case "questions": session.show(.questions)
                     case "scheduled": session.show(.scheduled)
                     case "usage": session.inspector = .usage
+                    case "changes": session.inspector = .changes(session.projects.first?.recordID ?? "")
                     case "memory":
                         let version = step.number("revision")
                         session.inspector = .memory(version > 0 ? .version(version) : .current)

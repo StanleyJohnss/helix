@@ -35,9 +35,8 @@ pub fn visible(text: &str) -> String {
 
 fn describe(app: &Service, r: &Run, p: &Prepared, plan: &FetchPlan) -> (String, String) {
     let mut text = format!(
-        "cargo fetch{} from crates.io\nin {}\n",
-        if plan.locked { " --locked" } else { "" },
-        r.cwd.display()
+        "cargo fetch{} from crates.io\n",
+        if plan.locked { " --locked" } else { "" }
     );
     let mut list = |title: &str, items: Vec<String>| {
         if !items.is_empty() {
