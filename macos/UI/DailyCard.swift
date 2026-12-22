@@ -25,6 +25,8 @@ import SwiftUI
     private var deck: HelixDailyDeck
     /// The current page has not been on screen since it was drawn.
     private var fresh = true
+    /// The page only made room for Settings.
+    private var kept = false
     /// Pages left until a read tip comes up again.
     private var rest = 0
     typealias Send = @MainActor (String) async throws -> Any
@@ -64,9 +66,12 @@ import SwiftUI
         return page
     }
 
+    func keep() { kept = true }
+
     /// An empty chat has appeared, so it gets a page of its own.
     func open() {
         guard shown else { return }
+        if kept { kept = false; return }
         if !fresh {
             tipOpen = false
             draw()

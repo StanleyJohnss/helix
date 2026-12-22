@@ -682,12 +682,14 @@ enum HelixDialog: Identifiable {
     /// the list would show where the user is.
     @discardableResult
     func archive(_ thread: HelixObject) -> Bool {
-        guard !thread.isActive else { return false }
         let id = thread.recordID, open = page == .chat(id)
+        // A row can hold an older copy, without the chat's last task.
+        guard let thread = threads.first(where: { $0.recordID == id }), !thread.isActive else { return false }
         guard HelixArchive.shared.add(thread, open: open, among: threads) else {
             failure = "Helix couldn’t save the archive. Nothing was changed."
             return false
         }
+        if lastThread == id, !open || connected { lastThread = nil }
         if open, connected { newChat() }
         return true
     }

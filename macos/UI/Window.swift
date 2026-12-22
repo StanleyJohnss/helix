@@ -6,6 +6,7 @@ struct HelixWindow: View {
     @ObservedObject var session: HelixSession
     @ObservedObject private var browser = HelixBrowserBroker.shared
     @ObservedObject private var quickOpen = HelixQuickOpenState.shared
+    @ObservedObject private var layout = HelixLayout.shared
     @State private var preferredBrowserWidth: CGFloat?
     @AppStorage("HelixSidebarWidth") private var savedSidebarWidth = 264.0
     @AppStorage("HelixPanelWidth") private var savedPanelWidth = 376.0
@@ -116,6 +117,12 @@ struct HelixWindow: View {
                             }
                             .transition(.move(edge: .leading))
                     }
+                }
+            }
+            .overlay(alignment: .top) {
+                // The list has its own place for this, when it is on screen.
+                if !session.settingsOpen, !sidebarShown || layout.editing {
+                    HelixArchivedNote(session: session).frame(width: 300).padding(.top, 58)
                 }
             }
             .accessibilityHidden(quickOpen.presented)

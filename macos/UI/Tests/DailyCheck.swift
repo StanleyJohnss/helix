@@ -54,7 +54,11 @@ import SwiftUI
         daily.open()
         precondition(daily.card.id == before, "The first chat skipped a page")
         daily.open()
-        precondition(daily.card.id != before, "A new chat opened the same page")
+        let turned = daily.card.id
+        precondition(turned != before, "A new chat opened the same page")
+        daily.keep()
+        daily.open()
+        precondition(daily.card.id == turned, "Settings turned the page")
         print("Passed \(cards.count) daily cards")
     }
 

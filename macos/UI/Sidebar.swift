@@ -218,9 +218,8 @@ struct HelixSectionField: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if let recent = archive.recent { HelixArchivedNote(session: session, recent: recent) }
+            HelixArchivedNote(session: session).padding(.bottom, 6)
         }
-        .helixMotion(HelixMotion.quick, value: archive.recent)
         .disabled(session.stopped)
         .onChange(of: filter) { foldedMatches.removeAll() }
     }
@@ -341,7 +340,8 @@ struct HelixSectionField: View {
 
     /// Groups with nothing in them, which the list leaves out.
     private var undrawn: Set<String> {
-        let content = HelixSidebarContent(projects: session.projects, threads: session.threads, sections: sections.all, filter: "")
+        let content = HelixSidebarContent(projects: session.projects, threads: session.threads, sections: sections.all,
+                                          archived: archive.chats(in: session.threads), filter: "")
         var result = Set<String>()
         if !session.threads.contains(where: waits) { result.insert(HelixLayout.Group.needs.rawValue) }
         if !session.threads.contains(where: runs) { result.insert(HelixLayout.Group.running.rawValue) }
@@ -380,22 +380,27 @@ struct HelixSectionField: View {
         let id = thread.recordID
         // A shortcut says where the chat lives.
         let home = shortcut ? sections.all.first { $0.chats.contains(id) }?.name : nil
-        return HelixThreadRow(session: session, thread: thread,
+        let element = HelixThreadRow(session: session, thread: thread,
                               projectName: home ?? (project ? content.projectNames[thread.string("project")] : nil), nested: !project,
                               shortcut: shortcut, archived: away, compact: layout.compact,
                               sections: sections.all.map { .init(id: $0.id, name: $0.name, current: $0.chats.contains(id)) },
                               assign: { section in place(id, unpin: section != nil) { sections.assign(id, to: section) } },
                               addSection: { addSection(for: id) })
             .equatable()
-            .onDrag {
-                dragged = id
-                let provider = NSItemProvider()
-                provider.registerDataRepresentation(forTypeIdentifier: UTType.helixChat.identifier, visibility: .ownProcess) { done in
-                    done(Data(id.utf8), nil)
-                    return nil
+        // A move would cost an archived chat the place it returns to.
+        return Group {
+            if away { element } else {
+                element.onDrag {
+                    dragged = id
+                    let provider = NSItemProvider()
+                    provider.registerDataRepresentation(forTypeIdentifier: UTType.helixChat.identifier, visibility: .ownProcess) { done in
+                        done(Data(id.utf8), nil)
+                        return nil
+                    }
+                    return provider
                 }
-                return provider
             }
+        }
     }
 
     /// Outside a section a chat has one place, so only that place takes it.
@@ -676,17 +681,22 @@ private struct HelixMoreRow: View {
 }
 
 /// Says what was just put away and brings it back.
-@MainActor private struct HelixArchivedNote: View {
+@MainActor struct HelixArchivedNote: View {
     let session: HelixSession
-    let recent: HelixArchive.Recent
-    @State private var hover = false
+    @ObservedObject private var archive = HelixArchive.shared
 
-    private var title: String {
+    var body: some View {
+        ZStack { if let recent = archive.recent { note(recent) } }
+            .helixMotion(HelixMotion.quick, value: archive.recent)
+    }
+
+    private func title(_ recent: HelixArchive.Recent) -> String {
         recent.chats.count == 1 ? "Archived “\(recent.title)”" : "Archived \(recent.chats.count) chats"
     }
 
-    var body: some View {
-        HStack(spacing: 8) {
+    private func note(_ recent: HelixArchive.Recent) -> some View {
+        let title = title(recent)
+        return HStack(spacing: 8) {
             Text(verbatim: title).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
             Button("Undo") { session.unarchive(recent.chats, open: recent.open) }
@@ -698,14 +708,9 @@ private struct HelixMoreRow: View {
         .frame(height: 36)
         .background(Color.helixSurface, in: HelixShape(8, .continuous))
         .overlay(HelixShape(8, .continuous).strokeBorder(Color.helixComposerLine, lineWidth: 1))
-        .padding(.bottom, 6)
         .transition(.opacity)
-        .onHover { hover = $0 }
-        // Leaves on its own, but not from under the pointer.
-        .task(id: "\(recent.chats) \(hover)") {
-            guard !hover, (try? await Task.sleep(for: .seconds(7))) != nil else { return }
-            HelixArchive.shared.recent = nil
-        }
+        .onHover { archive.held = $0 }
+        .onDisappear { archive.held = false }
         .onChange(of: title, initial: true) { AccessibilityNotification.Announcement(title).post() }
     }
 }
@@ -906,8 +911,10 @@ private struct HelixMoreRow: View {
         .accessibilityLabel(title)
         .accessibilityValue(context)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityAction(named: Text(pinLabel)) { togglePin() }
-        .accessibilityAction(named: Text(archiveLabel)) { toggleArchive() }
+        .accessibilityActions {
+            if !presentation.archived { Button(pinLabel, action: togglePin) }
+            if canArchive { Button(archiveLabel, action: toggleArchive) }
+        }
         .contextMenu { actions }
         .overlay(alignment: .trailing) { if hover { buttons } }
         .onHover { hover = $0 }

@@ -19,7 +19,10 @@ import Foundation
     }
 
     @Published private var saved: [String: Entry] = [:]
-    @Published var recent: Recent?
+    @Published private(set) var recent: Recent? { didSet { expire() } }
+    /// Undo stays while the pointer is on it.
+    var held = false { didSet { if held != oldValue { expire() } } }
+    private var expiry: Task<Void, Never>?
     private let file: URL
     private var writable = true
 
@@ -33,6 +36,17 @@ import Foundation
             // Keep a file that this version can't read instead of replacing it.
             let kept = root.appendingPathComponent("archive.unreadable-\(Int(Date.now.timeIntervalSince1970)).json")
             writable = (try? FileManager.default.moveItem(at: file, to: kept)) != nil
+        }
+    }
+
+    /// The offer ends on time even where its note isn't on screen, so an old
+    /// one can't bring back chats that were put away later.
+    private func expire() {
+        expiry?.cancel()
+        guard recent != nil, !held else { return }
+        expiry = Task { [weak self] in
+            guard (try? await Task.sleep(for: .seconds(7))) != nil else { return }
+            self?.recent = nil
         }
     }
 
