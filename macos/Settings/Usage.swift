@@ -59,6 +59,8 @@ private struct ContextReading {
 
 @MainActor
 struct HelixUsageControl: View {
+    enum Meter { case usage, context }
+    static let panelWidth: CGFloat = 310
     typealias Compaction = @MainActor () async throws -> Bool
     typealias CheckLimits = @MainActor () async throws -> Bool
     private let account: String?
@@ -70,12 +72,19 @@ struct HelixUsageControl: View {
     private let reading: ContextReading
     private let compact: Compaction?
     private let showMemory: (() -> Void)?
-    @State private var contextOpen = false
-    @State private var usageOpen = false
+    @Binding private var selected: Meter?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(provider: HelixObject, context: HelixObject, runs: [HelixObject], compact: Compaction?,
-         check: CheckLimits? = nil, showMemory: (() -> Void)? = nil) {
+    // A late dismissal must not close the panel the user just switched to.
+    private func presented(_ meter: Meter) -> Binding<Bool> {
+        Binding(get: { selected == meter }, set: { open in
+            if open { selected = meter }
+            else if selected == meter { selected = nil }
+        })
+    }
+
+    init(provider: HelixObject, context: HelixObject, runs: [HelixObject], selected: Binding<Meter?>,
+         compact: Compaction?, check: CheckLimits? = nil, showMemory: (() -> Void)? = nil) {
         let connected = provider.flag("connected") && !provider.flag("pending_removal")
         account = connected ? provider["account"] as? String : nil
         paused = connected && provider.flag("usage_limited")
@@ -84,6 +93,7 @@ struct HelixUsageControl: View {
         reset = seconds > 0 ? Date(timeIntervalSince1970: Double(seconds)) : nil
         self.check = check
         self.runs = runs
+        _selected = selected
         reading = ContextReading(context)
         self.compact = compact
         self.showMemory = showMemory
@@ -109,21 +119,37 @@ struct HelixUsageControl: View {
                     let limit = windows.min { $0.remaining < $1.remaining }
                     MeterButton(title: "Usage", value: limit.map { $0.percent + " left" },
                                 hint: account == nil ? "Usage for this chat" : hint(windows, now: now),
-                                warning: paused || (limit?.remaining ?? 100) < 10, open: $usageOpen) {
+                                warning: paused || (limit?.remaining ?? 100) < 10, open: presented(.usage)) {
                         HelixGlyph(.gauge, size: 16)
                     }
                 }
-                .popover(isPresented: $usageOpen, arrowEdge: .top) { usageDetails }
+                .anchorPreference(key: MeterAnchors.self, value: .bounds) { [.usage: $0] }
             }
-            if reading.input != nil || contextOpen {
+            if reading.input != nil || selected == .context {
                 MeterButton(title: "Context", value: reading.share, hint: reading.hint,
-                            warning: (reading.fraction ?? 0) >= 0.85, open: $contextOpen) {
+                            warning: (reading.fraction ?? 0) >= 0.85, open: presented(.context)) {
                     gauge
                 }
-                .popover(isPresented: $contextOpen, arrowEdge: .top) { contextDetails }
+                .anchorPreference(key: MeterAnchors.self, value: .bounds) { [.context: $0] }
             }
         }
-        .onChange(of: account) { usageOpen = false; contextOpen = false }
+        .onChange(of: account) { selected = nil }
+    }
+
+    func panel(_ anchors: MeterAnchors.Value) -> some View {
+        GeometryReader { room in
+            if let selected, let anchor = anchors[selected] {
+                MeterPopover(button: room[anchor], width: room.size.width, open: presented(selected)) {
+                    switch selected {
+                    case .usage: usageDetails
+                    case .context: contextDetails
+                    }
+                }
+                .id(selected)
+                .transition(.scale(scale: 0.96, anchor: .bottom).combined(with: .opacity))
+            }
+        }
+        .helixMotion(HelixMotion.quick, value: selected)
     }
 
     private var gauge: some View {
@@ -158,14 +184,14 @@ struct HelixUsageControl: View {
             }
             .monospacedDigit()
             CompactContext(action: compact, showMemory: showMemory.map { show in
-                { contextOpen = false; show() }
+                { selected = nil; show() }
             })
         }
         .meterPanel()
     }
 
     var usageDetails: some View {
-        VStack(alignment: .leading, spacing: 13) {
+        VStack(alignment: .leading, spacing: 10) {
             if let account {
                 PlanReading(report: report, paused: paused, reset: reset, check: check)
                     .id(account)
@@ -178,7 +204,7 @@ struct HelixUsageControl: View {
                 Divider()
                 Button {
                     #if !HELIX_UI_TESTING
-                    usageOpen = false
+                    selected = nil
                     HelixFormat.manageUsage()
                     #endif
                 } label: {
@@ -198,7 +224,7 @@ struct HelixUsageControl: View {
     }
 
     private func chatDetails(_ chat: ChatUsage) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("This chat").font(.headline)
                 Spacer()
@@ -293,7 +319,7 @@ private extension View {
     func meterPanel() -> some View {
         font(.system(size: 13))
             .padding(16)
-            .frame(width: 310, alignment: .leading)
+            .frame(width: HelixUsageControl.panelWidth, alignment: .leading)
             .background(Color.helixSurface)
     }
 }
@@ -331,6 +357,7 @@ private struct MeterButton<Icon: View>: View {
         .accessibilityLabel(title)
         .accessibilityValue(hint)
         .onHover { hovering = $0 }
+        .helixMotion(HelixMotion.quick, value: open)
         .onChange(of: open) { _, open in if !open { hovering = false } }
         .onDisappear { hovering = false }
     }
@@ -376,7 +403,7 @@ private struct PlanReading: View {
             let now = Date.now
             let windows = report?.current(at: now) ?? []
             let previous = report?.previous(at: now) ?? []
-            VStack(alignment: .leading, spacing: 13) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("ChatGPT limits").font(.headline)
                     Spacer()

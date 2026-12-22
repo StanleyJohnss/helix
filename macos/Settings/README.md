@@ -28,7 +28,7 @@ The **Context** bar beside the model shows the last input reported for this chat
 
 **Compact context** rebuilds the next input locally. It keeps your instructions, working notes, selected excerpts and pointers to the originals. Your draft, pending questions and running tools stay in place. The token reading updates with the next reported request. **Working memory** opens the notes and version history.
 
-Open **Usage** to the left of **Context**. You can check the selected account even before you send the first message.
+Open **Usage** to the left of **Context**. You can check the selected account even before you send the first message. Click either button to switch panels. Click the same button again, click outside the panel or press Esc to close it.
 
 - **ChatGPT limits** shows the periods ChatGPT reports, including five-hour and weekly limits when available. The button shows the lowest remaining percentage. Hover for all periods or open the panel for reset times and countdowns.
 - **Check limits** (the refresh arrow) requests the model catalog with your existing ChatGPT sign-in. ChatGPT can omit the percentages. The check leaves any pause in place and sends no prompt. Opening the panel uses only local data.
