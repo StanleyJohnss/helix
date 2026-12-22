@@ -141,6 +141,7 @@ impl Service {
             bail!("This build does not contain a test provider")
         };
         let worker = helix_worker::Worker::with_private_root(&root)?;
+        worker.stop_orphans();
         let instance = chrono::Utc::now().timestamp_micros();
         let app = Arc::new(Self {
             root,

@@ -13,10 +13,13 @@ pub enum Class {
     Confined,
     /// Downloads dependencies with HTTPS to registries, no project code.
     Fetch,
-    /// Runs with the owner's full files, network and keychain.
+    /// Runs with the owner's full files, network and keychain. Only exists
+    /// while protected mode is off.
     Unconfined,
     /// Reaches the web, mail, other apps or future runs.
     Effect,
+    /// Not on the list below. Never runs.
+    Unknown,
 }
 
 impl Class {
@@ -27,13 +30,13 @@ impl Class {
             Class::Fetch => "fetch",
             Class::Unconfined => "unconfined",
             Class::Effect => "effect",
+            Class::Unknown => "unknown",
         }
     }
 
     fn parse(name: &str) -> Result<Self> {
         Ok(match name {
             "fetch" => Class::Fetch,
-            "unconfined" => Class::Unconfined,
             _ => bail!("Unknown approval class"),
         })
     }
@@ -60,21 +63,10 @@ impl Prepared {
     }
 }
 
-#[derive(Debug)]
-enum Via {
-    Internal,
-    Unprotected,
-    Sandbox,
-    Grant,
-    Approval,
-}
-
 /// Proof that the policy allowed this exact action.
 #[derive(Debug)]
 pub struct Authorized {
     args: Value,
-    class: Class,
-    via: Via,
 }
 
 impl Authorized {
@@ -84,10 +76,6 @@ impl Authorized {
     pub fn into_args(self) -> Value {
         self.args
     }
-    /// The owner approved this one action outside the protected sandbox.
-    pub fn approved_unconfined(&self) -> bool {
-        self.class == Class::Unconfined && matches!(self.via, Via::Approval)
-    }
 }
 
 pub enum Decision {
@@ -96,63 +84,79 @@ pub enum Decision {
     Deny(String),
 }
 
-/// Classify a call. `r.protected` must be the current setting.
-pub fn prepare(r: &Run, name: &str, mut args: Value) -> Result<Prepared> {
-    let class = match name {
-        "workspace" => {
-            let unconfined = args.get("sandbox") == Some(&Value::Bool(false));
-            if let Some(object) = args.as_object_mut() {
-                object.remove("sandbox");
-            }
-            if !r.protected {
-                Class::Unconfined
-            } else if args["op"] == "fetch" {
-                Class::Fetch
-            } else if unconfined {
-                // The card shows the command; nothing else may feed it input.
-                ensure!(
-                    args["op"] == "bash"
-                        && args["interactive"] != true
-                        && args.get("stdin").is_none_or(Value::is_null),
-                    "Only a bash command without stdin or interactive input can ask to run outside the sandbox"
-                );
-                // Approved requests always run as a job.
-                if let Some(object) = args.as_object_mut() {
-                    object.remove("background");
-                }
-                required(&args, "command")?;
-                Class::Unconfined
-            } else {
-                Class::Confined
-            }
+/// Every tool and operation Helix knows. A new tool or operation without a
+/// line here is refused, so a forgotten class cannot run silently.
+fn classify(protected: bool, name: &str, args: &Value) -> Class {
+    match (name, args["op"].as_str()) {
+        ("help" | "ask" | "artifact" | "wait" | "jobs" | "agent", _) => Class::Internal,
+        (
+            "memory",
+            Some(
+                "index" | "search" | "read" | "bytes" | "image" | "history" | "edit" | "undo"
+                | "restore" | "compact" | "stats" | "help",
+            ),
+        ) => Class::Internal,
+        ("workspace", Some("bash" | "code" | "patch" | "image" | "wait_file" | "fetch"))
+            if !protected =>
+        {
+            Class::Unconfined
         }
-        "research" | "gmail" | "screen" | "schedule" | "extensions" => Class::Effect,
-        _ => Class::Internal,
-    };
-    Ok(Prepared {
+        ("workspace", Some("fetch")) => Class::Fetch,
+        ("workspace", Some("bash" | "code" | "patch" | "image" | "wait_file")) => Class::Confined,
+        ("research" | "gmail" | "screen" | "schedule" | "extensions", _) => Class::Effect,
+        _ => Class::Unknown,
+    }
+}
+
+/// Classify a call. `r.protected` must be the current setting.
+pub fn prepare(r: &Run, name: &str, mut args: Value) -> Prepared {
+    let class = classify(r.protected, name, &args);
+    if class == Class::Fetch {
+        // Only these fields reach the card, the digest and the worker. The
+        // service adds the graph after reading the manifests itself.
+        args = json!({"op":"fetch","tool":args["tool"],"update":args["update"] == true});
+    }
+    Prepared {
         tool: name.to_owned(),
         args,
         class,
-    })
+    }
 }
 
 const ACTIVE: &str = "('ready','running','waiting','paused')";
 
-fn task_grant(db: &Connection, r: &Run, class: Class) -> Result<bool> {
+fn task_grant(db: &Connection, r: &Run, p: &Prepared) -> Result<bool> {
     // A task grant covers the root task and its subagents while the root is
-    // active. Scheduled runs start a new root and never inherit it.
+    // active, for the same project graph. Scheduled runs start a new root.
     Ok(db.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM approvals a JOIN runs root ON root.id=a.root_run
-             WHERE a.root_run=?1 AND a.class=?2 AND a.scope='task' AND a.status='consumed'
-               AND root.status IN {ACTIVE})"
+             WHERE a.root_run=?1 AND a.class=?2 AND a.digest=?3 AND a.scope='task'
+               AND a.status='consumed' AND root.status IN {ACTIVE})"
         ),
+        params![r.root_run, p.class.name(), p.digest(r)],
+        |row| row.get(0),
+    )?)
+}
+
+/// After a denial only the owner reopens the question, by writing in the chat.
+fn denied(db: &Connection, r: &Run, class: Class) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approvals a WHERE a.root_run=?1 AND a.class=?2 AND a.status='denied'
+           AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run=a.root_run AND e.kind='user' AND e.at>a.decided))",
         params![r.root_run, class.name()],
         |row| row.get(0),
     )?)
 }
 
-fn audit(db: &Connection, r: &Run, call: &str, p: &Prepared, decision: &str, via: &str) -> Result<()> {
+fn audit(
+    db: &Connection,
+    r: &Run,
+    call: &str,
+    p: &Prepared,
+    decision: &str,
+    via: &str,
+) -> Result<()> {
     db.execute(
         "INSERT INTO audit(at,run,call,tool,class,decision,via) VALUES(?,?,?,?,?,?,?)",
         params![now(), r.id, call, p.tool, p.class.name(), decision, via],
@@ -162,36 +166,44 @@ fn audit(db: &Connection, r: &Run, call: &str, p: &Prepared, decision: &str, via
 
 /// Decide. Deny wins; anything outside the effective grant needs the owner.
 pub fn authorize(db: &Connection, r: &Run, call: &str, p: Prepared) -> Result<Decision> {
-    let (decision, via) = match p.class {
-        Class::Internal => {
-            return Ok(Decision::Allow(allow(p, Via::Internal)));
-        }
-        _ if !r.protected => ("allow", Via::Unprotected),
-        Class::Confined => ("allow", Via::Sandbox),
+    const HIDDEN: &str = "This tool is unavailable in protected mode";
+    let (decision, via, reason) = match p.class {
+        Class::Internal => return Ok(Decision::Allow(allow(p))),
+        Class::Unknown => (
+            "deny",
+            "policy",
+            "Unknown tool or operation. Use help for the available ones.",
+        ),
+        // Refused rather than ignored: the command text does not show what
+        // the files it runs would do with the owner's full access.
+        Class::Confined if p.args["sandbox"] == false => (
+            "deny",
+            "policy",
+            "Commands cannot leave the sandbox in protected mode. Show the owner the exact command so they can run it themselves, or continue without it.",
+        ),
         // Protected mode hides these tools. Refuse even if a caller names one.
-        Class::Effect => ("deny", Via::Sandbox),
-        Class::Fetch if task_grant(db, r, Class::Fetch)? => ("allow", Via::Grant),
-        Class::Fetch | Class::Unconfined => ("ask", Via::Sandbox),
+        Class::Effect if r.protected => ("deny", "policy", HIDDEN),
+        Class::Effect | Class::Unconfined if !r.protected => ("allow", "unprotected", ""),
+        Class::Confined => ("allow", "policy", ""),
+        Class::Fetch if task_grant(db, r, &p)? => ("allow", "task_grant", ""),
+        Class::Fetch if denied(db, r, p.class)? => (
+            "deny",
+            "owner",
+            "The owner denied downloads for this task. Continue without them until the owner writes again.",
+        ),
+        Class::Fetch => ("ask", "policy", ""),
+        Class::Effect | Class::Unconfined => ("deny", "policy", HIDDEN),
     };
-    let layer = match via {
-        Via::Unprotected => "unprotected",
-        Via::Grant => "task_grant",
-        _ => "policy",
-    };
-    audit(db, r, call, &p, decision, layer)?;
+    audit(db, r, call, &p, decision, via)?;
     Ok(match decision {
-        "allow" => Decision::Allow(allow(p, via)),
+        "allow" => Decision::Allow(allow(p)),
         "ask" => Decision::Ask(p),
-        _ => Decision::Deny("This tool is unavailable in protected mode".into()),
+        _ => Decision::Deny(reason.into()),
     })
 }
 
-fn allow(p: Prepared, via: Via) -> Authorized {
-    Authorized {
-        args: p.args,
-        class: p.class,
-        via,
-    }
+fn allow(p: Prepared) -> Authorized {
+    Authorized { args: p.args }
 }
 
 /// Consume an approved request exactly once, just before it runs. The stored
@@ -202,11 +214,23 @@ pub fn approved(db: &Connection, id: &str) -> Result<(Run, Authorized)> {
         [id],
     )?;
     ensure!(consumed == 1, "This approval is no longer valid");
-    let (run, revision, class, args, stored): (String, i64, String, String, String) = db.query_row(
-        "SELECT run,revision,class,args,digest FROM approvals WHERE id=?",
-        [id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-    )?;
+    let (run, revision, class, args, stored): (String, i64, String, String, String) = db
+        .query_row(
+            "SELECT run,revision,class,args,digest FROM approvals WHERE id=?",
+            [id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+    // The row stays as the grant and the record of the decision. The exact
+    // text is needed only until now.
+    db.execute("UPDATE approvals SET args='{}',detail='' WHERE id=?", [id])?;
     let r = Run::get(db, &run)?;
     ensure!(
         r.revision == revision && matches!(r.status.as_str(), "ready" | "running" | "waiting"),
@@ -219,5 +243,5 @@ pub fn approved(db: &Connection, id: &str) -> Result<(Run, Authorized)> {
     };
     ensure!(p.digest(&r) == stored, "The approved action changed");
     audit(db, &r, id, &p, "execute", "approval")?;
-    Ok((r, allow(p, Via::Approval)))
+    Ok((r, allow(p)))
 }

@@ -2,36 +2,90 @@
 //! a receipt and continues. On approval the service runs the stored action as
 //! that job. Cards exist only in the native UI, which alone sends decisions.
 use crate::*;
-use policy::{Class, Prepared};
+use helix_worker::FetchPlan;
+use policy::Prepared;
 
 /// Pending requests lapse after an hour so a stale card cannot start work.
 const TTL: i64 = 3600;
 const ACTIVE: &str = "('ready','running','waiting','paused')";
 
-fn describe(r: &Run, p: &Prepared) -> (String, String) {
-    let folder = r.cwd.display();
-    match p.class {
-        Class::Fetch => (
-            format!("Download {} dependencies", if p.args["tool"] == "cargo" { "Rust" } else { "project" }),
-            format!("cargo fetch\nin {folder}"),
-        ),
-        _ => {
-            let limit = match p.args["timeout_secs"].as_i64() {
-                Some(secs) => format!("\ntime limit {secs} s"),
-                None => "\nno time limit".into(),
-            };
-            (
-                "Run a command outside the sandbox".into(),
-                format!("{}\n\nin {folder}{limit}", s(&p.args["command"])),
-            )
+/// Open cards per task tree. More would train the owner to click through.
+const MAX_OPEN: i64 = 3;
+
+/// Show characters that could hide or reorder text on the card as codes.
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = (c.is_control() && c != '\n')
+            || (c.is_whitespace() && !matches!(c, ' ' | '\n'))
+            || matches!(c,
+                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}');
+        if hidden {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
         }
     }
+    out
 }
 
-pub fn request(app: &App, r: &Run, id: &str, p: Prepared) -> Result<Value> {
-    let (title, detail) = describe(r, &p);
+fn describe(app: &Service, r: &Run, p: &Prepared, plan: &FetchPlan) -> (String, String) {
+    let mut text = format!(
+        "cargo fetch{} from crates.io\nin {}\n",
+        if plan.locked { " --locked" } else { "" },
+        r.cwd.display()
+    );
+    let mut list = |title: &str, items: Vec<String>| {
+        if !items.is_empty() {
+            text.push_str(&format!(
+                "\n{title} ({}):\n  {}\n",
+                items.len(),
+                items.join("\n  ")
+            ));
+        }
+    };
+    let name = |(name, version): &(String, String)| format!("{name} {version}");
+    list(
+        "Not in Cargo.lock yet, cargo picks the versions and their dependencies",
+        plan.unresolved.iter().map(name).collect(),
+    );
+    // Compare with the state the working copy started from. Tasks cannot
+    // write that folder, unlike anything in the copy itself.
+    match copies::base(app, &r.cwd).map(|base| helix_worker::locked_packages(&base)) {
+        Some(Ok(known)) => {
+            let (old, new): (Vec<_>, Vec<_>) =
+                plan.packages.iter().partition(|p| known.contains(p));
+            list("New in this project", new.into_iter().map(name).collect());
+            list(
+                "Already used by this project",
+                old.into_iter().map(name).collect(),
+            );
+        }
+        _ => list("Packages", plan.packages.iter().map(name).collect()),
+    }
+    if p.args["update"] == true {
+        text.push_str("\nCargo may also change versions in Cargo.lock.\n");
+    }
+    ("Download Rust dependencies".into(), visible(&text))
+}
+
+pub fn request(app: &App, r: &Run, id: &str, p: Prepared, plan: &FetchPlan) -> Result<Value> {
+    let (title, detail) = describe(app, r, &p, plan);
     app.transaction(|db| {
         r.check_effect(db)?;
+        let open: i64 = db.query_row(
+            "SELECT count(*) FROM approvals WHERE root_run=? AND status='pending'",
+            [&r.root_run],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            open < MAX_OPEN,
+            "Too many requests are waiting for the owner. Wait for a decision before asking again."
+        );
         let at = now();
         db.execute(
             "INSERT INTO approvals(id,run,root_run,revision,class,args,digest,title,detail,status,created,expires)
@@ -61,7 +115,7 @@ pub fn request(app: &App, r: &Run, id: &str, p: Prepared) -> Result<Value> {
 /// Close a request that will never run and wake whoever waits on its job.
 fn close(db: &Connection, run: &str, id: &str, status: &str, message: &str) -> Result<()> {
     db.execute(
-        "UPDATE approvals SET status=?,decided=? WHERE id=? AND status='pending'",
+        "UPDATE approvals SET status=?,decided=?,args='{}',detail='' WHERE id=? AND status='pending'",
         params![status, now(), id],
     )?;
     let data = json!({"job":id,"status":"failed","error":message,"executed":false});
@@ -141,10 +195,15 @@ pub async fn decide(app: &App, a: &Value) -> Result<Value> {
 /// An approved request that cannot start fails its job instead of hanging.
 pub fn abandon(db: &Connection, id: &str, reason: &str) -> Result<()> {
     db.execute(
-        "UPDATE approvals SET status='revoked' WHERE id=? AND status='approved'",
+        "UPDATE approvals SET status='revoked',args='{}',detail='' WHERE id=? AND status='approved'",
         [id],
     )?;
-    let Some(run) = find(db, "SELECT run FROM jobs WHERE id=? AND status='queued'", [id])? else {
+    let Some(run) = find(
+        db,
+        "SELECT run FROM jobs WHERE id=? AND status='queued'",
+        [id],
+    )?
+    else {
         return Ok(());
     };
     let data = json!({"job":id,"status":"failed","error":clip(reason, 512),"executed":false});
@@ -152,7 +211,13 @@ pub fn abandon(db: &Connection, id: &str, reason: &str) -> Result<()> {
         "UPDATE jobs SET status='failed',result=?,args='{}' WHERE id=?",
         params![data.to_string(), id],
     )?;
-    event(db, &run, "job", "Approved job could not start", data.clone())?;
+    event(
+        db,
+        &run,
+        "job",
+        "Approved job could not start",
+        data.clone(),
+    )?;
     notify(db, &run, &format!("job:{id}"), "job", &data)
 }
 
@@ -168,7 +233,13 @@ pub fn sweep(app: &App) -> Result<()> {
     }
     app.transaction(|db| {
         for row in &stale {
-            close(db, s(&row[0]), s(&row[1]), "expired", "The approval request expired")?;
+            close(
+                db,
+                s(&row[0]),
+                s(&row[1]),
+                "expired",
+                "The approval request expired",
+            )?;
         }
         Ok(())
     })?;
@@ -193,15 +264,86 @@ pub fn pending(db: &Connection) -> Result<Vec<Value>> {
     )
 }
 
-/// A run that ends or changes revokes its open requests.
+/// A run that ends or changes revokes its open requests and its grants.
 pub fn revoke(db: &Connection, run: &str) -> Result<()> {
+    end(db, "run=?1 OR root_run=?1", run)
+}
+
+/// Ending trust or changing it moves the project to another folder, so
+/// earlier decisions no longer describe what would run.
+pub fn revoke_project(db: &Connection, project: &str) -> Result<()> {
+    end(
+        db,
+        "run IN (SELECT r.id FROM runs r JOIN threads t ON t.id=r.thread WHERE t.project=?1)",
+        project,
+    )
+}
+
+fn end(db: &Connection, scope: &str, id: &str) -> Result<()> {
+    for row in rows(
+        db,
+        &format!("SELECT json_array(run,id) FROM approvals WHERE status='pending' AND ({scope})"),
+        [id],
+    )? {
+        // The task that asked is changing, so there is nobody to notify.
+        db.execute(
+            "UPDATE jobs SET status='cancelled',args='{}' WHERE id=? AND status='approval'",
+            [s(&row[1])],
+        )?;
+    }
     db.execute(
-        "UPDATE approvals SET status='revoked',decided=? WHERE run=? AND status IN ('pending','approved')",
-        params![now(), run],
-    )?;
-    db.execute(
-        "UPDATE jobs SET status='cancelled',args='{}' WHERE run=? AND status='approval'",
-        [run],
+        &format!(
+            "UPDATE approvals SET status='revoked',decided=?2,args='{{}}',detail=''
+             WHERE (status IN ('pending','approved') OR (status='consumed' AND scope='task')) AND ({scope})"
+        ),
+        params![id, now()],
     )?;
     Ok(())
+}
+
+/// Grants end with the service. Requests from versions that asked with other
+/// terms, such as commands outside the sandbox, are closed as well.
+pub fn recover(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE approvals SET status='expired',args='{}',detail=''
+         WHERE status='approved' OR (status='consumed' AND scope='task')",
+        [],
+    )?;
+    for row in rows(
+        db,
+        "SELECT json_array(run,id) FROM approvals WHERE status='pending'
+           AND (class<>'fetch' OR json_extract(args,'$.graph') IS NULL)",
+        [],
+    )? {
+        close(
+            db,
+            s(&row[0]),
+            s(&row[1]),
+            "revoked",
+            "Helix no longer accepts this kind of request",
+        )?;
+    }
+    // Earlier versions kept the text of finished requests.
+    db.execute(
+        "UPDATE approvals SET args='{}',detail='' WHERE status<>'pending' AND (args<>'{}' OR detail<>'')",
+        [],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible;
+
+    #[test]
+    fn hidden_characters_are_shown_as_codes() {
+        assert_eq!(
+            visible("cargo fetch\nв папке 日本"),
+            "cargo fetch\nв папке 日本"
+        );
+        assert_eq!(
+            visible("a\u{202e}b\u{200b}c\rd\u{1b}e\u{a0}f\u{e0041}g"),
+            "a\\u{202e}b\\u{200b}c\\u{d}d\\u{1b}e\\u{a0}f\\u{e0041}g"
+        );
+    }
 }

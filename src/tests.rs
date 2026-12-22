@@ -1665,139 +1665,314 @@ async fn project_folders_run_in_a_working_copy_until_changes_are_applied() -> Re
     );
     let trusted = start("Work in place").await?;
     assert_eq!(trusted.cwd, original);
+    // Without trust, nothing keeps working in the original.
+    commands::handle(
+        &app,
+        "project.trust",
+        &json!({"project":id,"trusted":false}),
+        &uuid(),
+    )
+    .await?;
+    let stopped = app.transaction(|db| Run::get(db, &trusted.id))?;
+    assert_eq!(stopped.status, "cancelled");
+    assert_ne!(start("Back to the copy").await?.cwd, original);
+    Ok(())
+}
+
+const LOCK: &str = "version = 4\n[[package]]\nname = \"probe\"\nversion = \"0.1.0\"\n";
+
+/// A task with a Rust project that needs no packages, so fetch works offline.
+async fn asking() -> Result<(tempfile::TempDir, App, Run)> {
+    let (tmp, app, open) = setup().await?;
+    commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
+    std::fs::create_dir_all(open.cwd.join("src"))?;
+    std::fs::write(open.cwd.join("src/lib.rs"), "")?;
+    std::fs::write(
+        open.cwd.join("Cargo.toml"),
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n",
+    )?;
+    std::fs::write(open.cwd.join("Cargo.lock"), LOCK)?;
+    let r = app.transaction(|db| {
+        // The first message is older than anything the owner decides here.
+        db.execute("UPDATE events SET at=at-10", [])?;
+        Run::get(db, &open.id)
+    })?;
+    assert!(r.protected);
+    Ok((tmp, app, r))
+}
+
+async fn workspace(app: &App, r: &Run, args: Value) -> Result<Value> {
+    tools::execute(
+        app,
+        r,
+        &uuid(),
+        "workspace",
+        args,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+async fn fetch(app: &App, r: &Run) -> Result<Value> {
+    workspace(app, r, json!({"op":"fetch","tool":"cargo"})).await
+}
+
+async fn decide(app: &App, receipt: &Value, decision: &str) -> Result<Value> {
+    let args = json!({"id":receipt["job"],"decision":decision});
+    commands::handle(app, "approval.decide", &args, &uuid()).await
+}
+
+async fn job_done(app: &App, receipt: &Value) -> (String, String) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (status, result): (String, Option<String>) = app
+                .db
+                .lock()
+                .query_row(
+                    "SELECT status,result FROM jobs WHERE id=?",
+                    [s(&receipt["job"])],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            if !matches!(status.as_str(), "approval" | "queued" | "running") {
+                return (status, result.unwrap_or_default());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn asks(receipt: &Value) -> bool {
+    receipt["status"] == "awaiting_approval"
+}
+
+fn cards(app: &App) -> Vec<Value> {
+    approvals::pending(&app.db.lock()).unwrap()
+}
+
+#[tokio::test]
+async fn protected_commands_can_never_ask_to_leave_the_sandbox() -> Result<()> {
+    let (_tmp, app, r) = asking().await?;
+    for args in [
+        json!({"op":"bash","command":"touch ran","sandbox":false}),
+        json!({"op":"code","script":"bash('touch ran')","sandbox":false}),
+        json!({"op":"bash","command":"touch ran","sandbox":false,"background":true}),
+    ] {
+        let refused = workspace(&app, &r, args).await.unwrap_err().to_string();
+        assert!(refused.contains("exact command"), "{refused}");
+    }
+    assert!(cards(&app).is_empty() && !r.cwd.join("ran").exists());
     Ok(())
 }
 
 #[tokio::test]
-async fn approvals_gate_actions_outside_the_sandbox_once_and_bind_to_the_task() -> Result<()> {
-    let (_tmp, app, open) = setup().await?;
-    commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
-    let r = Run {
-        protected: true,
-        ..open.clone()
+async fn unknown_tools_and_operations_are_refused_and_logged() -> Result<()> {
+    let (_tmp, app, r) = asking().await?;
+    let open = Run {
+        protected: false,
+        ..r.clone()
     };
-    let call = |args: Value| {
-        let (app, r) = (app.clone(), r.clone());
-        async move { tools::execute(&app, &r, &uuid(), "workspace", args, &CancellationToken::new()).await }
-    };
-    let decide = |id: &str, decision: &str| {
-        let app = app.clone();
-        let args = json!({"id":id,"decision":decision});
-        async move { commands::handle(&app, "approval.decide", &args, &uuid()).await }
-    };
-    let finished = |id: String| {
-        let app = app.clone();
-        async move {
-            tokio::time::timeout(Duration::from_secs(20), async {
-                loop {
-                    let row: Option<(String, Option<String>)> = app
-                        .db
-                        .lock()
-                        .query_row("SELECT status,result FROM jobs WHERE id=?", [&id], |r| {
-                            Ok((r.get(0)?, r.get(1)?))
-                        })
-                        .ok();
-                    if let Some((status, result)) = row
-                        && !matches!(status.as_str(), "approval" | "queued" | "running")
-                    {
-                        return (status, result.unwrap_or_default());
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap()
+    for (name, args) in [
+        ("shell", json!({"command":"true"})),
+        ("workspace", json!({"op":"BASH","command":"true"})),
+        ("workspace", json!({"command":"true"})),
+        ("memory", json!({"op":"export"})),
+        ("gmail", json!({"op":"search"})),
+    ] {
+        let id = uuid();
+        assert!(
+            tools::execute(&app, &r, &id, name, args.clone(), &CancellationToken::new())
+                .await
+                .is_err(),
+            "{name}"
+        );
+        let decision: String =
+            app.db
+                .lock()
+                .query_row("SELECT decision FROM audit WHERE call=?", [&id], |r| {
+                    r.get(0)
+                })?;
+        assert_eq!(decision, "deny", "{name}");
+        if name != "gmail" {
+            assert_eq!(
+                policy::prepare(&open, name, args).class,
+                policy::Class::Unknown
+            );
         }
-    };
-    let pending = || approvals::pending(&app.db.lock()).unwrap();
+    }
+    // Every tool offered to the model has a class in both modes.
+    for run in [&r, &open] {
+        for tool in tools::definitions(run) {
+            let args = match s(&tool["name"]) {
+                "workspace" => json!({"op":"bash"}),
+                "memory" => json!({"op":"read"}),
+                _ => json!({}),
+            };
+            let class = policy::prepare(run, s(&tool["name"]), args).class;
+            assert_ne!(class, policy::Class::Unknown, "{tool}");
+        }
+    }
+    Ok(())
+}
 
-    // Asking returns a receipt at once; nothing runs until the owner decides.
-    let receipt = call(json!({"op":"bash","command":"echo \"home=$HOME\"","sandbox":false})).await?;
-    assert_eq!(receipt["status"], "awaiting_approval", "{receipt}");
-    let first = s(&receipt["job"]).to_owned();
-    let cards = pending();
-    assert_eq!(cards.len(), 1);
-    assert_eq!(cards[0]["class"], "unconfined");
-    assert_eq!(cards[0]["scopes"], json!(["once"]));
-    assert!(s(&cards[0]["detail"]).contains("echo \"home=$HOME\""));
-    // Running outside the sandbox is never granted for the whole task.
-    assert!(decide(&first, "task").await.is_err());
-    decide(&first, "deny").await?;
-    let (status, result) = finished(first.clone()).await;
+#[tokio::test]
+async fn a_download_runs_once_for_the_state_the_owner_saw() -> Result<()> {
+    let (_tmp, app, r) = asking().await?;
+    let first = fetch(&app, &r).await?;
+    assert!(asks(&first), "{first}");
+    let card = &cards(&app)[0];
+    assert_eq!(card["scopes"], json!(["once", "task"]));
+    assert!(
+        s(&card["detail"]).contains("cargo fetch --locked"),
+        "{card}"
+    );
+    // The manifest changes while the card is open.
+    std::fs::write(
+        r.cwd.join("Cargo.toml"),
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n[dependencies]\nleak-abc = \"1\"\n",
+    )?;
+    decide(&app, &first, "once").await?;
+    let (status, result) = job_done(&app, &first).await;
     assert_eq!(status, "failed");
-    assert!(result.contains("denied"), "{result}");
-    assert!(decide(&first, "once").await.is_err(), "a decision is final");
+    assert!(result.contains("changed after this request"), "{result}");
+    assert!(decide(&app, &first, "once").await.is_err(), "used twice");
 
-    // An approved command runs once, outside the sandbox, as its job.
-    let receipt = call(json!({"op":"bash","command":"echo \"home=$HOME\"","sandbox":false})).await?;
-    let second = s(&receipt["job"]).to_owned();
-    decide(&second, "once").await?;
-    let (status, result) = finished(second.clone()).await;
-    assert_eq!(status, "completed", "{result}");
-    assert!(result.contains("home=") && !result.contains("helix-"), "{result}");
-    assert!(decide(&second, "once").await.is_err());
-    let state: String = app.db.lock().query_row(
-        "SELECT status FROM approvals WHERE id=?",
-        [&second],
+    let second = fetch(&app, &r).await?;
+    let card = &cards(&app)[0];
+    assert!(s(&card["detail"]).contains("leak-abc ^1"), "{card}");
+    decide(&app, &second, "deny").await?;
+    let (status, result) = job_done(&app, &second).await;
+    assert!(status == "failed" && result.contains("denied"), "{result}");
+
+    // Only an empty record of the decision stays behind.
+    let kept: i64 = app.db.lock().query_row(
+        "SELECT count(*) FROM approvals WHERE args<>'{}' OR detail<>''",
+        [],
         |r| r.get(0),
     )?;
-    assert_eq!(state, "consumed");
+    assert_eq!(kept, 0);
+    Ok(())
+}
 
-    // Hidden input could change what an approved command does.
-    assert!(
-        call(json!({"op":"bash","command":"sh","stdin":"echo hidden","sandbox":false}))
-            .await
-            .is_err()
-    );
-    // Interactive sessions cannot leave the sandbox.
-    assert!(
-        call(json!({"op":"bash","command":"cat","interactive":true,"sandbox":false}))
-            .await
-            .is_err()
-    );
+#[tokio::test]
+async fn a_denied_download_is_not_asked_again_until_the_owner_writes() -> Result<()> {
+    let (_tmp, app, r) = asking().await?;
+    let first = fetch(&app, &r).await?;
+    decide(&app, &first, "deny").await?;
+    // Changing the manifests does not turn it into a new question.
+    std::fs::write(r.cwd.join("Cargo.lock"), format!("{LOCK}\n"))?;
+    let refused = fetch(&app, &r).await.unwrap_err().to_string();
+    assert!(refused.contains("denied"), "{refused}");
+    app.transaction(|db| {
+        event(db, &r.id, "user", "Go ahead", json!({}))?;
+        db.execute("UPDATE events SET at=at+10 WHERE text='Go ahead'", [])?;
+        Ok(())
+    })?;
+    assert!(asks(&fetch(&app, &r).await?));
+    Ok(())
+}
 
-    // A task grant for fetch covers later fetches in the same task.
-    let receipt = call(json!({"op":"fetch","tool":"cargo"})).await?;
-    assert_eq!(receipt["status"], "awaiting_approval");
-    let fetch = s(&receipt["job"]).to_owned();
-    assert_eq!(pending()[0]["scopes"], json!(["once", "task"]));
-    decide(&fetch, "task").await?;
-    finished(fetch).await;
-    let again = call(json!({"op":"fetch","tool":"cargo"})).await?;
-    assert_ne!(again["status"], "awaiting_approval", "{again}");
+#[tokio::test]
+async fn a_task_can_hold_three_open_requests() -> Result<()> {
+    let (_tmp, app, r) = asking().await?;
+    for _ in 0..3 {
+        assert!(asks(&fetch(&app, &r).await?));
+    }
+    let refused = fetch(&app, &r).await.unwrap_err().to_string();
+    assert!(refused.contains("Too many"), "{refused}");
+    assert_eq!(cards(&app).len(), 3);
+    Ok(())
+}
 
-    // A steer revokes open requests and cancels their jobs.
-    let receipt = call(json!({"op":"bash","command":"true","sandbox":false})).await?;
-    let stale = s(&receipt["job"]).to_owned();
+/// Every way a task grant ends. Each row grants, changes one thing and
+/// checks that the next download asks again.
+#[tokio::test]
+async fn a_task_grant_ends_with_what_the_owner_agreed_to() -> Result<()> {
+    for change in [
+        "nothing", "packages", "message", "trust", "cancel", "restart",
+    ] {
+        let (tmp, app, mut r) = asking().await?;
+        let receipt = fetch(&app, &r).await?;
+        decide(&app, &receipt, "task").await?;
+        let (status, result) = job_done(&app, &receipt).await;
+        assert_eq!(status, "completed", "{result}");
+        let granted = |app: &App| -> i64 {
+            app.db
+                .lock()
+                .query_row(
+                    "SELECT count(*) FROM approvals WHERE scope='task' AND status='consumed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(granted(&app), 1);
+        match change {
+            "nothing" => {
+                let again = fetch(&app, &r).await?;
+                assert_eq!(again["ok"], true, "{again}");
+                continue;
+            }
+            "packages" => std::fs::write(r.cwd.join("Cargo.lock"), format!("{LOCK}\n"))?,
+            "message" => {
+                let args = json!({"run":r.id,"text":"One more thing"});
+                commands::handle(&app, "steer", &args, &uuid()).await?;
+                app.transaction(|db| {
+                    db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
+                    Ok(())
+                })?;
+                r = app.transaction(|db| Run::get(db, &r.id))?;
+            }
+            "trust" => app.transaction(|db| approvals::revoke_project(db, &r.project))?,
+            "cancel" => {
+                commands::handle(&app, "cancel", &json!({"run":r.id}), &uuid()).await?;
+                assert_eq!(granted(&app), 0);
+                continue;
+            }
+            _ => {
+                let mut db = Connection::open(tmp.path().join("history.sqlite3"))?;
+                store::init(&mut db, tmp.path())?.commit(&db, tmp.path())?;
+                assert_eq!(granted(&app), 0);
+                continue;
+            }
+        }
+        assert!(asks(&fetch(&app, &r).await?), "{change}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_requests_end_with_the_task_an_expiry_or_an_upgrade() -> Result<()> {
+    let (tmp, app, r) = asking().await?;
+    let stale = fetch(&app, &r).await?;
     app.transaction(|db| store::invalidate(db, &r.id))?;
-    assert!(pending().is_empty());
-    assert!(decide(&stale, "once").await.is_err());
-    let (status, _) = finished(stale).await;
-    assert_eq!(status, "cancelled");
+    assert!(cards(&app).is_empty() && decide(&app, &stale, "once").await.is_err());
+    assert_eq!(job_done(&app, &stale).await.0, "cancelled");
 
-    // Expired requests wake the waiting task with a failure.
     let r = app.transaction(|db| Run::get(db, &r.id))?;
-    let receipt = tools::execute(
-        &app,
-        &Run { protected: true, ..r },
-        &uuid(),
-        "workspace",
-        json!({"op":"bash","command":"true","sandbox":false}),
-        &CancellationToken::new(),
-    )
-    .await?;
-    let expired = s(&receipt["job"]).to_owned();
-    app.db.lock().execute("UPDATE approvals SET expires=0 WHERE id=?", [&expired])?;
+    let expired = fetch(&app, &r).await?;
+    app.db
+        .lock()
+        .execute("UPDATE approvals SET expires=0 WHERE status='pending'", [])?;
     approvals::sweep(&app)?;
-    let (status, result) = finished(expired).await;
-    assert_eq!(status, "failed");
-    assert!(result.contains("expired"), "{result}");
+    let (status, result) = job_done(&app, &expired).await;
+    assert!(status == "failed" && result.contains("expired"), "{result}");
 
-    let decisions: i64 = app.db.lock().query_row(
-        "SELECT count(*) FROM audit WHERE run=?",
-        [&open.id],
-        |r| r.get(0),
+    // An earlier version asked for a command outside the sandbox.
+    let old = fetch(&app, &r).await?;
+    app.db.lock().execute(
+        "UPDATE approvals SET class='unconfined',args='{\"op\":\"bash\",\"command\":\"true\"}' WHERE status='pending'",
+        [],
     )?;
-    assert!(decisions >= 8, "{decisions}");
+    let mut db = Connection::open(tmp.path().join("history.sqlite3"))?;
+    store::init(&mut db, tmp.path())?.commit(&db, tmp.path())?;
+    let (status, result) = job_done(&app, &old).await;
+    assert!(
+        status == "failed" && result.contains("no longer"),
+        "{result}"
+    );
+    assert!(decide(&app, &old, "once").await.is_err());
     Ok(())
 }

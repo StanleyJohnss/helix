@@ -7,7 +7,10 @@ pub use bridge::{CodeTools, ToolReply};
 mod capture;
 pub mod copy;
 mod fetch;
+pub use fetch::{FetchPlan, fetch_plan, locked_packages};
+mod limits;
 mod process;
+mod proxy;
 mod sandbox;
 mod scratch;
 pub use sandbox::Sandbox;
@@ -47,6 +50,7 @@ pub struct Worker {
     notes: Option<PathBuf>,
     scratch: Option<Arc<Scratch>>,
     sandbox: Option<Sandbox>,
+    disk_floor: Option<u64>,
 }
 
 fn scratch_relative(path: &Path) -> Option<&Path> {
@@ -81,6 +85,23 @@ impl Worker {
             private: Some(path.canonicalize()?),
             ..Self::new()
         })
+    }
+
+    /// Stop confined processes that outlived a crashed service. Call once, at
+    /// start, while this service holds the lock on its data folder.
+    pub fn stop_orphans(&self) {
+        if let Some(private) = &self.private {
+            limits::stop_all(&limits::service_marker(private));
+        }
+    }
+
+    /// Free space at which confined jobs stop. Only tests change it.
+    #[doc(hidden)]
+    pub fn with_disk_floor(&self, bytes: u64) -> Self {
+        Self {
+            disk_floor: Some(bytes),
+            ..self.clone()
+        }
     }
 
     /// Choose the confinement for later jobs. `None` runs them with the
@@ -240,7 +261,7 @@ impl Worker {
                 let tool = text(&args, "tool")?;
                 ensure!(tool == "cargo", "Only cargo dependencies can be fetched");
                 // Replaced by the checked snapshot below when confined.
-                std::os::unix::ffi::OsStrExt::as_bytes(root.as_os_str()).to_vec()
+                fetch_request(false, &root)
             }
             "image" | "wait_file" => self
                 .input_path(text(&args, "path")?)
@@ -272,8 +293,16 @@ impl Worker {
         };
         // Removed when the job ends, with everything the job left in it.
         let mut session = None;
+        let mut proxy = None;
+        let marker = self.private.as_deref().map(limits::service_marker);
+        let floor = self.disk_floor.unwrap_or(limits::DISK_FLOOR);
+        let low_disk = || limits::low_disk(&root, floor) || limits::low_disk(&parent, floor);
         let mut cmd = match sandbox {
             Some(policy) => {
+                ensure!(
+                    !low_disk(),
+                    "The disk is almost full, so the job was not started"
+                );
                 let env = if login {
                     tokio::select! {
                         _ = cancel.cancelled() => bail!("Job cancelled before launch"),
@@ -287,15 +316,19 @@ impl Worker {
                     // Check and fetch a private snapshot, so a job racing the
                     // check cannot change what cargo reads.
                     let snapshot = job.snapshot();
-                    copy::clone_tree(&root, &snapshot)?;
-                    fetch::check_snapshot(&snapshot)?;
-                    payload = std::os::unix::ffi::OsStrExt::as_bytes(snapshot.as_os_str()).to_vec();
+                    let approved = text(&args, "graph")
+                        .context("A download needs the state the owner approved")?;
+                    let plan = fetch::snapshot(&root, &snapshot, approved, args["update"] == true)?;
+                    payload = fetch_request(plan.locked, &snapshot);
+                    proxy = Some(proxy::Proxy::start().await?);
                 }
                 let grants = sandbox::Grants {
                     root: &root,
                     scratch: self.scratch.as_deref().map(Scratch::path),
                     notes: self.notes.as_deref(),
                     helper: &helper,
+                    proxy: proxy.as_ref().map(|p| p.port),
+                    service: marker.as_deref(),
                 };
                 let mut cmd = sandbox::command(policy, &grants, &job, env)?;
                 if login {
@@ -355,7 +388,15 @@ impl Worker {
             }
         };
         let exit = group.exited();
-        tokio::pin!(exit, deadline, relay);
+        let full_disk = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if low_disk() {
+                    break;
+                }
+            }
+        };
+        tokio::pin!(exit, deadline, relay, full_disk);
         let mut collected = None;
         let mut closed = false;
         let reason = loop {
@@ -363,13 +404,27 @@ impl Worker {
                 biased;
                 _ = cancel.cancelled() => break Some("cancelled"),
                 _ = &mut deadline => break Some("timeout"),
+                () = &mut full_disk, if session.is_some() => break Some("disk_full"),
                 finished = &mut exit => { finished??; break None; }
-                result = &mut capture, if collected.is_none() => collected = Some(result?),
+                result = &mut capture, if collected.is_none() => {
+                    let result = result?;
+                    let full = result.full;
+                    collected = Some(result);
+                    if full {
+                        break Some("output_limit");
+                    }
+                }
                 () = &mut relay, if !closed => closed = true,
             }
         };
         callbacks.cancel();
         let status = group.finish().await?;
+        // Includes descendants that left the process group. Before draining
+        // the output, so nothing is still writing it.
+        if let Some(session) = session.take() {
+            tokio::task::spawn_blocking(move || drop(session)).await?;
+        }
+        drop(proxy);
         // Let the service record any in-flight effect's final disposition.
         if !closed {
             relay.await;
@@ -379,7 +434,6 @@ impl Worker {
             Some(data) => data,
             None => capture.await?,
         };
-        drop(session);
         recorded.result(status, reason)
     }
 
@@ -429,6 +483,17 @@ impl Worker {
     }
 }
 
+fn fetch_request(locked: bool, dir: &Path) -> Vec<u8> {
+    let mut request = if locked {
+        &b"locked\0"[..]
+    } else {
+        b"update\0"
+    }
+    .to_vec();
+    request.extend_from_slice(std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str()));
+    request
+}
+
 fn optional<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
     args.get(key).filter(|value| !value.is_null())
 }
@@ -450,13 +515,14 @@ pub fn help() -> Value {
                  "wait":"In foreground code, tool('wait', args) returns immediately and registers a chat wait after the turn. In background code it blocks only that script and returns resumed_by and optional source. An answer signal conveys no choice or permission."},
         "patch": {"op":"patch", "patch":"Unified diff for one UTF-8 project file, --- a/path and +++ b/path. Exact context required."},
         "image": {"op":"image", "path":"PNG, JPEG, GIF or WebP path up to 12 MiB."},
-        "fetch": {"op":"fetch", "tool":"cargo", "about":"Download the project's dependencies with network access and without running project code (no build scripts). Then build and test offline."},
+        "fetch": {"op":"fetch", "tool":"cargo", "update":"optional true to let cargo change versions already in Cargo.lock", "about":"Download the project's dependencies from crates.io without running project code (no build scripts). Then build and test offline."},
         "wait_file": {"op":"wait_file", "path":"Wait for a regular file to appear and remain stable for 250 ms", "timeout_secs":"optional positive seconds"},
         "paths":"image and wait_file accept absolute paths, project-relative paths including .., ~/Desktop, $HELIX_SCRATCH and $TMPDIR.",
         "jobs": [{"job":"ID","stdin":"text", "eof":true}, {"job":"ID","signal":"INT | TERM | KILL"}],
         "context":"When HELIX_CONTEXT_DIR is set, memory.md and context.json in that folder hold your editable notes and selection.",
         "scratch":"Use $HELIX_SCRATCH to share temporary files across jobs in this run. $TMPDIR is the usual system temporary directory for tools and sockets. Save final work in the project.",
         "environment":"Commands start in the project with your shell environment, network, developer tools and Git access. Subagents share project files.",
+        "limits":"A command stops when its output exceeds 128 MiB. In protected mode it also stops when the disk is almost full, and every process it started ends with it.",
         "background":"Use background:true for long commands such as curl -fL -o report.csv 'https://example.org/report.csv?year=2026'. Call wait with the returned job ID to resume on completion. Keep the command in the foreground inside its job."
     })
 }

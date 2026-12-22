@@ -12,6 +12,7 @@ libc = "0.2"
 rquickjs = "0.15"
 diffy = "0.4.2"
 sha2 = "0.10"
+semver = "1"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 tempfile = "3"

@@ -8,8 +8,7 @@ enum HelixApprovals {
 
     static func explanation(_ approval: HelixObject) -> String {
         switch approval.string("class") {
-        case "fetch": "Downloads crates from crates.io over HTTPS. No project code runs."
-        case "unconfined": "Runs outside the sandbox with your full files, network and keychain access."
+        case "fetch": "Downloads these crates from crates.io. Nothing else is reachable and no project code runs."
         default: "Needs your approval before it can run."
         }
     }

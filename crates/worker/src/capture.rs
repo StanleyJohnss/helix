@@ -13,9 +13,13 @@ use tokio::{
 };
 
 const HALF: usize = 4096;
+/// Archived output per job. An endless stream would otherwise fill the disk.
+const MAX_OUTPUT: usize = 128 * 1024 * 1024;
 
 pub(super) struct Capture {
     image: bool,
+    /// The job wrote more than the limit and has to stop.
+    pub full: bool,
     bytes: usize,
     first: Vec<u8>,
     last: Vec<u8>,
@@ -84,6 +88,7 @@ pub(super) async fn collect(
 ) -> Result<Capture> {
     let mut result = Capture {
         image,
+        full: false,
         bytes: 0,
         first: Vec::new(),
         last: Vec::new(),
@@ -119,12 +124,17 @@ pub(super) async fn collect(
             result.preview(chunk);
             continue;
         }
+        let chunk = &chunk[..chunk.len().min(MAX_OUTPUT - result.bytes)];
         file.write_all(chunk)
             .await
             .context("Output archive incomplete")?;
         result.bytes += chunk.len();
         if !image {
             result.preview(chunk);
+        }
+        if result.bytes >= MAX_OUTPUT {
+            result.full = true;
+            break;
         }
     }
     // A failed decode produces no image bytes. Preserve its text diagnostic

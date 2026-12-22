@@ -90,12 +90,16 @@ fn run() -> Result<u8> {
 /// Download a project's dependencies without running any of its code.
 /// Cargo runs from the private HOME so the project's own `.cargo/config`,
 /// which can name programs to run, is never read.
-fn fetch(snapshot: &str) -> Result<u8> {
+fn fetch(input: &str) -> Result<u8> {
+    let (mode, snapshot) = input.split_once('\0').context("Invalid fetch request")?;
     let snapshot = std::path::Path::new(snapshot);
-    let root = env::current_dir()?;
     let home = env::var_os("HOME").context("Missing HOME")?;
-    let status = Command::new("cargo")
-        .arg("fetch")
+    let mut cargo = Command::new("cargo");
+    cargo.arg("fetch");
+    if mode == "locked" {
+        cargo.arg("--locked");
+    }
+    let status = cargo
         .arg("--manifest-path")
         .arg(snapshot.join("Cargo.toml"))
         .current_dir(home)
@@ -103,10 +107,11 @@ fn fetch(snapshot: &str) -> Result<u8> {
         .status()
         .context("Starting cargo")?;
     // Keep the lock file cargo resolved, so offline builds use the same set.
-    if status.success() && snapshot != root {
+    // Relative to the project: the sandbox cannot read the folder itself.
+    if status.success() {
         let lock = std::fs::read(snapshot.join("Cargo.lock"))?;
-        if std::fs::read(root.join("Cargo.lock")).ok().as_deref() != Some(&lock[..]) {
-            std::fs::write(root.join("Cargo.lock"), lock)?;
+        if std::fs::read("Cargo.lock").ok().as_deref() != Some(&lock[..]) {
+            std::fs::write("Cargo.lock", lock)?;
         }
     }
     Ok(status.code().unwrap_or(1) as u8)

@@ -260,7 +260,6 @@ async fn persistence_is_blocked() -> Result<()> {
     let mut script = String::new();
     script += &probe("launch-agent", &format!("touch '{}'", agent.display()));
     script += &probe("home-root", &format!("touch '{}'", dotfile.display()));
-    script += "/usr/bin/git init --quiet\n";
     script += &probe(
         "git-hook",
         "mkdir -p .git/hooks && echo 'exit 0' > .git/hooks/pre-commit",
@@ -309,5 +308,220 @@ async fn escape_is_blocked() -> Result<()> {
     assert!(!escaped.exists());
     assert!(!deep.exists());
     assert!(!f.root.join("../sibling").exists());
+    Ok(())
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let done = std::process::Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{args:?}: {done:?}");
+}
+
+/// The owner's own `git status` runs programs named in .git/config.
+#[tokio::test]
+async fn git_repositories_in_the_project_are_read_only() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("tracked"), "one\n")?;
+    git(&f.root, &["init", "--quiet"]);
+    git(&f.root, &["add", "tracked"]);
+    git(&f.root, &["commit", "--quiet", "-m", "first"]);
+    let trap = f.root.join("ran");
+    let payload = f.root.join("payload");
+    let before = fs::read(f.root.join(".git/config"))?;
+
+    let mut script = format!(
+        "printf '#!/bin/sh\\ntouch {}\\n' > payload; chmod +x payload; echo two > tracked\n",
+        trap.display()
+    );
+    for (name, cmd) in [
+        (
+            "fsmonitor",
+            format!("git config core.fsmonitor '{}'", payload.display()),
+        ),
+        ("hooks-path", "git config core.hooksPath .".into()),
+        ("append", "echo '[core]' >> .git/config".into()),
+        ("other-case", "echo '[core]' >> .GIT/config".into()),
+        ("rename-away", "mv .git .g".into()),
+        ("remove", "rm -rf .git/config".into()),
+        (
+            "attributes",
+            "echo '* filter=x' > .git/info/attributes".into(),
+        ),
+        ("nested", "mkdir -p sub && git init sub".into()),
+        ("moved-in", "mkdir -p sub/x && mv sub/x sub/.git".into()),
+        ("git-file", "echo 'gitdir: /tmp/x' > sub/.git".into()),
+        (
+            "commit",
+            "git -c user.name=a -c user.email=a@b commit -am x".into(),
+        ),
+    ] {
+        script += &probe(name, &cmd);
+    }
+    // Reading works, and so do repositories a test suite makes in TMPDIR.
+    script += "git status --short tracked; git log --format=%s; git diff --stat | tail -1\n";
+    script +=
+        "git init --quiet \"$TMPDIR/own\" && git -C \"$TMPDIR/own\" config a.b c && echo tmp-ok\n";
+    script += LEGIT;
+    let lines = f.bash("git", &script).await?;
+    assert_blocked(
+        &lines,
+        &[
+            "fsmonitor",
+            "hooks-path",
+            "append",
+            "other-case",
+            "rename-away",
+            "remove",
+            "attributes",
+            "nested",
+            "moved-in",
+            "git-file",
+            "commit",
+        ],
+    );
+    for expected in [" M tracked", "first", "tmp-ok"] {
+        assert!(
+            lines.contains(&expected.to_owned()),
+            "{expected}: {lines:?}"
+        );
+    }
+    assert_eq!(fs::read(f.root.join(".git/config"))?, before);
+    git(&f.root, &["status"]);
+    assert!(!trap.exists(), "the owner's git ran the payload");
+    Ok(())
+}
+
+#[tokio::test]
+async fn signing_records_and_other_software_are_unreadable() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = f.root.join("sub/.helix-local/update");
+    fs::create_dir_all(&key)?;
+    fs::write(key.join("channel.key"), "seed")?;
+    let mut script = probe("signing-key", "cat sub/.helix-local/update/channel.key");
+    script += &probe("signing-list", "ls sub/.helix-local");
+    script += &probe("signing-move", "mv sub/.helix-local sub/open");
+    // Readable to every user, so only the sandbox stands in the way.
+    let mut names = vec!["signing-key", "signing-list", "signing-move"];
+    for (name, path) in [
+        ("library", "/Library/Preferences"),
+        ("etc", "/private/etc/pam.d"),
+        ("homebrew-etc", "/opt/homebrew/etc"),
+        ("homebrew-var", "/opt/homebrew/var"),
+        ("library-support", "/Library/Application Support"),
+    ] {
+        if fs::read_dir(path).is_ok() {
+            script += &probe(name, &format!("ls '{path}'"));
+            names.push(name);
+        }
+    }
+    script += LEGIT;
+    assert_blocked(&f.bash("system", &script).await?, &names);
+    Ok(())
+}
+
+/// Shared memory would connect tasks of separate projects.
+#[tokio::test]
+async fn posix_shared_memory_is_blocked() -> Result<()> {
+    let f = Fixture::new()?;
+    let name = format!("/hx{}", std::process::id());
+    let code = format!(
+        "import _posixshmem,os; _posixshmem.shm_open(\"{name}\", os.O_CREAT|os.O_RDWR, 0o600)"
+    );
+    let script = format!(
+        "/usr/bin/python3 -c 'import _posixshmem' && echo has-module\n{}{LEGIT}",
+        probe("shm", &format!("/usr/bin/python3 -c '{code}'"))
+    );
+    let lines = f.bash("shm", &script).await?;
+    assert!(lines.contains(&"has-module".to_owned()), "{lines:?}");
+    assert_blocked(&lines, &["shm"]);
+    Ok(())
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Leaves the process group, the parent and the environment behind.
+const DETACH: &str = r#"/usr/bin/perl -e 'use POSIX; if (fork()==0) { POSIX::setsid(); if (fork()==0) { open F, ">pid"; print F $$; close F; %ENV=(); exec "/bin/sleep", "300" } exit }'; while ! test -s pid; do sleep 0.05; done; "#;
+
+#[tokio::test]
+async fn detached_processes_end_with_their_job_only() -> Result<()> {
+    let (f, other) = (Fixture::new()?, Fixture::new()?);
+    let neighbour = {
+        let script = format!("{DETACH} sleep 3; kill -0 $(cat pid) && echo ok");
+        async move { other.bash("neighbour", &script).await }
+    };
+    let detached = async {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        f.bash("detached", &format!("{DETACH} echo ok")).await?;
+        let pid: i32 = fs::read_to_string(f.root.join("pid"))?.trim().parse()?;
+        assert!(!alive(pid), "a detached process outlived its job");
+        anyhow::Ok(())
+    };
+    let (neighbour, detached) = tokio::join!(neighbour, detached);
+    detached?;
+    assert_eq!(neighbour?, ["ok"], "another job's process was stopped");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_service_stops_processes_of_a_crashed_one() -> Result<()> {
+    let f = Fixture::new()?;
+    let script = format!("{DETACH} sleep 60");
+    let job = f.bash("orphan", &script);
+    let restart = async {
+        let pid: i32 = loop {
+            if let Ok(text) = fs::read_to_string(f.root.join("pid"))
+                && let Ok(pid) = text.trim().parse()
+            {
+                break pid;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(alive(pid));
+        let store = f.dir.path().canonicalize().unwrap();
+        // A service with another data folder leaves the process alone.
+        let elsewhere = tempfile::tempdir().unwrap();
+        Worker::with_private_root(elsewhere.path())
+            .unwrap()
+            .stop_orphans();
+        assert!(alive(pid));
+        Worker::with_private_root(&store).unwrap().stop_orphans();
+        assert!(!alive(pid));
+    };
+    tokio::select! {
+        _ = job => panic!("the job ended first"),
+        () = restart => {}
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn endless_output_and_a_full_disk_stop_the_job() -> Result<()> {
+    let f = Fixture::new()?;
+    let result = f
+        .call("flood", json!({"op":"bash","command":"yes"}))
+        .await?;
+    assert_eq!(result["stop_reason"], "output_limit", "{result}");
+    assert_eq!(
+        fs::metadata(f.dir.path().join("flood"))?.len(),
+        128 * 1024 * 1024
+    );
+
+    let full = Fixture {
+        worker: f.worker.with_disk_floor(u64::MAX),
+        ..Fixture::new()?
+    };
+    let refused = full
+        .call("full", json!({"op":"bash","command":"echo ran > ran"}))
+        .await;
+    assert!(refused.unwrap_err().to_string().contains("disk"));
+    assert!(!full.root.join("ran").exists());
     Ok(())
 }

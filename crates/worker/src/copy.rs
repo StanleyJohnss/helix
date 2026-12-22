@@ -33,7 +33,11 @@ const SKIP: &[&str] = &[
     "DerivedData",
     "__pycache__",
     ".venv",
+    SIGNING,
 ];
+/// Helix's own build records. Older checkouts keep the update signing key
+/// here, so it never enters a copy.
+const SIGNING: &str = ".helix-local";
 /// From sys/clonefile.h; libc does not export it.
 const CLONE_NOFOLLOW: u32 = 0x0001;
 const MAX_ENTRIES: usize = 300_000;
@@ -86,6 +90,10 @@ pub fn create(layout: &Layout) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     clone_tree(&original, &layout.base)?;
+    let signing = layout.base.join(SIGNING);
+    if std::fs::symlink_metadata(&signing).is_ok_and(|m| m.is_dir()) {
+        std::fs::remove_dir_all(&signing)?;
+    }
     if let Err(error) = clone_tree(&layout.base, &layout.work) {
         let _ = std::fs::remove_dir_all(&layout.base);
         return Err(error);
@@ -140,7 +148,7 @@ pub fn refresh(layout: &Layout) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn clone_tree(from: &Path, to: &Path) -> Result<()> {
+fn clone_tree(from: &Path, to: &Path) -> Result<()> {
     let src = CString::new(from.as_os_str().as_bytes())?;
     let dst = CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: both strings are valid NUL-terminated paths.
@@ -176,7 +184,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 
 /// APFS and HFS+ usually ignore case and some invisible code points, so
 /// `.Git` or `.g\u{200c}it` name the same folder as `.git`.
-fn folded(name: &OsStr) -> String {
+pub(crate) fn folded(name: &OsStr) -> String {
     name.to_string_lossy()
         .chars()
         .filter(|c| {
@@ -186,7 +194,7 @@ fn folded(name: &OsStr) -> String {
         .collect()
 }
 
-fn skipped(name: &OsStr) -> bool {
+pub(crate) fn skipped(name: &OsStr) -> bool {
     let name = folded(name);
     SKIP.iter().any(|s| s.to_lowercase() == name)
 }
@@ -277,7 +285,7 @@ enum Kind {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Meta {
+pub(crate) struct Meta {
     kind: Kind,
     size: u64,
     mtime: (i64, i64),
@@ -285,6 +293,10 @@ struct Meta {
 }
 
 impl Meta {
+    pub(crate) fn is_file(&self) -> bool {
+        self.kind == Kind::File
+    }
+
     fn exec(&self) -> bool {
         self.mode & 0o111 != 0
     }
@@ -371,12 +383,12 @@ fn read_link_at(dir: &OwnedFd, name: &OsStr) -> Result<OsString> {
 }
 
 /// A folder tree opened once, read only through descriptors.
-struct Tree {
+pub(crate) struct Tree {
     root: OwnedFd,
 }
 
 impl Tree {
-    fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         Ok(Self {
             root: open_root(path)?,
         })
@@ -390,7 +402,7 @@ impl Tree {
     }
 
     /// Read a regular file, refusing links, up to `limit` bytes.
-    fn read(&self, rel: &Path, limit: u64) -> Result<Vec<u8>> {
+    pub(crate) fn read(&self, rel: &Path, limit: u64) -> Result<Vec<u8>> {
         let dir = open_parent(&self.root, rel, false)?;
         let fd = open_at(
             &dir,
@@ -427,7 +439,7 @@ impl Tree {
     }
 
     /// Every file, link and special entry outside skipped folders.
-    fn walk(&self) -> Result<BTreeMap<PathBuf, Meta>> {
+    pub(crate) fn walk(&self) -> Result<BTreeMap<PathBuf, Meta>> {
         let mut out = BTreeMap::new();
         let mut stack = vec![(dup(&self.root)?, PathBuf::new())];
         let mut seen = 0usize;

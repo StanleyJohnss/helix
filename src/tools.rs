@@ -40,7 +40,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     list.extend([
         tool("agent", "Delegate parallel work to the same model in the same working directory, with the same tools. {task,files?:[path],budget?:integer}. Coordinate edits to shared files."),
         tool("workspace", &format!("{} {{op:bash|code|patch|image|wait_file|fetch,command?,tool?:cargo,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}}. In code scripts, use bash(command), patch(diff), tool(name,args) for Helix tools, and print(value) or return. For downloads and long jobs use background:true, then wait for job:ID.", if r.protected {
-            "Run commands in a sandbox: the project folder, a private HOME and TMPDIR, no network and no access to the owner's other files. fetch and {op:bash,command,sandbox:false} need the owner's approval and return a job to wait for."
+            "Run commands in a sandbox: the project folder, a private HOME and TMPDIR, no network and no access to the owner's other files. fetch needs the owner's approval and returns a job to wait for."
         } else {
             "Run commands with the owner's normal environment, files and network."
         })),
@@ -136,23 +136,42 @@ pub async fn execute(
     a.as_object_mut()
         .context("Tool arguments must be a JSON object")?
         .remove("status");
+    let mut prepared = policy::prepare(r, name, a);
+    let mut plan = None;
+    if prepared.class == policy::Class::Fetch {
+        ensure!(
+            prepared.args["tool"] == "cargo",
+            "Only cargo dependencies can be fetched"
+        );
+        // Read the manifests before asking, so the card lists packages and
+        // the decision holds only for exactly this state.
+        let (root, update) = (r.cwd.clone(), prepared.args["update"] == true);
+        let found =
+            tokio::task::spawn_blocking(move || helix_worker::fetch_plan(&root, update)).await??;
+        prepared.args["graph"] = json!(found.digest);
+        plan = Some(found);
+    }
+    let auth = match app.transaction(|db| policy::authorize(db, r, id, prepared))? {
+        Decision::Allow(auth) => auth,
+        Decision::Ask(prepared) => {
+            let plan = plan.context("This action cannot be approved")?;
+            return approvals::request(app, r, id, prepared, &plan);
+        }
+        Decision::Deny(reason) => bail!(reason),
+    };
     ensure!(
         definitions(r).iter().any(|t| t["name"] == name),
         "Tool unavailable in this task"
     );
-    let prepared = policy::prepare(r, name, a)?;
-    let auth = match app.transaction(|db| policy::authorize(db, r, id, prepared))? {
-        Decision::Allow(auth) => auth,
-        Decision::Ask(prepared) => return approvals::request(app, r, id, prepared),
-        Decision::Deny(reason) => bail!(reason),
-    };
     let a = auth.args().clone();
     match name {
         "help" => Ok(match required(&a, "name")? {
             "workspace" => {
                 let mut help = helix_worker::help();
                 if r.protected {
-                    help["approval"] = json!("fetch and {op:bash,command,sandbox:false} need the owner's approval in Helix. The call returns a job at once; continue, then wait for job:ID. sandbox:false runs that one command with the owner's full files and network.");
+                    help["approval"] = json!(
+                        "fetch needs the owner's approval in Helix. The call returns a job at once; continue, then wait for job:ID. Commands cannot leave the sandbox. If one needs the network or the owner's other files, show the owner the exact command to run themselves."
+                    );
                 }
                 help
             }
@@ -263,7 +282,9 @@ pub async fn execute(
             } else {
                 &app.processes
             };
-            let result = sessions.execute(auth.into_args(), cancel.clone(), &path, slots).await;
+            let result = sessions
+                .execute(auth.into_args(), cancel.clone(), &path, slots)
+                .await;
             if !path.exists() {
                 return result;
             }
@@ -483,7 +504,6 @@ async fn work(
     cancel: &CancellationToken,
     background: bool,
 ) -> Result<Value> {
-    let approved_unconfined = auth.approved_unconfined();
     let args = auth.into_args();
     let mut job = code::Job::start(app, r, id, background, args["op"] == "code", cancel).await?;
     let notes = app.transaction(|db| {
@@ -528,11 +548,8 @@ async fn work(
         .lock()
         .insert(id.to_owned(), call_cancel.clone());
     let _unregister = Unregister(app, id);
-    // An owner-approved command keeps running when protected mode changes:
-    // the owner chose to run exactly that command outside the sandbox.
-    let protected =
-        !approved_unconfined && (r.protected || protected_mode(&app.db.lock())?);
-    if protected || approved_unconfined {
+    let protected = r.protected || protected_mode(&app.db.lock())?;
+    if protected {
         app.unconfined.lock().remove(id);
     }
     let cancel = &call_cancel;

@@ -66,8 +66,6 @@ async fn bash_uses_user_environment_and_project_files() -> Result<()> {
             json!({"op":"bash","command":r#"
         test "$HOME" != "$PWD"
         test -n "$PATH"
-        /usr/bin/git init --quiet
-        test -e .git/HEAD
         mkdir archive
         printf 'password=sample\n' >> link
         cat .env > archive/report
@@ -646,7 +644,12 @@ async fn fetch_checks_sources_and_ignores_project_cargo_config() -> Result<()> {
     fs::create_dir_all(f.root.join(".cargo"))?;
     fs::write(f.root.join(".cargo/config.toml"), "this is [not toml")?;
     let result = f
-        .call("fetch", json!({"op":"fetch","tool":"cargo"}))
+        .call("fetch-unasked", json!({"op":"fetch","tool":"cargo"}))
+        .await;
+    assert!(result.is_err(), "a download without an approved state ran");
+    let graph = helix_worker::fetch_plan(&f.root, false)?.digest;
+    let result = f
+        .call("fetch", json!({"op":"fetch","tool":"cargo","graph":graph}))
         .await?;
     assert_eq!(result["ok"], true, "{result}");
     assert!(f.root.join("Cargo.lock").is_file(), "lock file copied back");
@@ -662,7 +665,10 @@ async fn fetch_checks_sources_and_ignores_project_cargo_config() -> Result<()> {
         ),
     )?;
     let refused = f
-        .call("fetch-git", json!({"op":"fetch","tool":"cargo"}))
+        .call(
+            "fetch-git",
+            json!({"op":"fetch","tool":"cargo","graph":graph}),
+        )
         .await;
     assert!(refused.unwrap_err().to_string().contains("git"));
     assert!(

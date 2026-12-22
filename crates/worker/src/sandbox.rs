@@ -6,12 +6,13 @@
 //!
 //! The profile denies by default. Jobs can read system locations, developer
 //! toolchains found on PATH and the folders the service assigned to the job.
-//! They can write only the project (except its git hooks), the assigned
+//! They can write only the project (except Git repositories), the assigned
 //! scratch folder and a private per-job HOME and TMPDIR. Notes are read-only.
-//! Network access is off unless the policy enables it. Paths are passed as `-D` parameters, never spliced into the
-//! profile text.
+//! Network access is off unless the policy enables it. A dependency download
+//! runs cargo alone, on a checked snapshot, and reaches only the proxy. Paths
+//! are passed as `-D` parameters, never spliced into the profile text.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
     env,
@@ -38,11 +39,27 @@ pub(crate) struct Grants<'a> {
     pub scratch: Option<&'a Path>,
     pub notes: Option<&'a Path>,
     pub helper: &'a Path,
+    /// Loopback port of the crates.io proxy, for a dependency download.
+    pub proxy: Option<u16>,
+    /// Name shared by all jobs of this Helix data folder.
+    pub service: Option<&'a str>,
 }
 
 /// A private HOME and TMPDIR that live as long as the job.
 pub(crate) struct Session {
     dir: tempfile::TempDir,
+    /// Identifies this job's processes, see [`crate::limits`].
+    marker: String,
+}
+
+/// Also covers calls that are dropped instead of finished.
+impl Drop for Session {
+    fn drop(&mut self) {
+        let left = crate::limits::stop_all(&self.marker);
+        if left > 0 {
+            eprintln!("{left} processes of a finished job could not be stopped");
+        }
+    }
 }
 
 impl Session {
@@ -60,7 +77,13 @@ impl Session {
         if let Some(user_tmp) = user_temp_dir() {
             let _ = std::fs::copy(user_tmp.join("xcrun_db"), dir.path().join("tmp/xcrun_db"));
         }
-        Ok(Self { dir })
+        let id = dir.path().file_name().and_then(OsStr::to_str);
+        let marker = format!(
+            "org.helix.job.{}.{}",
+            std::process::id(),
+            id.context("Invalid job folder")?
+        );
+        Ok(Self { dir, marker })
     }
 
     fn home(&self) -> PathBuf {
@@ -112,32 +135,86 @@ const PASSED: &[&str] = &[
 
 /// Toolchain variables that name folders the job may read.
 const TOOL_DIRS: &[&str] = &[
-    "CARGO_HOME",
     "RUSTUP_HOME",
     "DEVELOPER_DIR",
     "SDKROOT",
     "JAVA_HOME",
     "GOROOT",
-    "GOPATH",
     "NVM_DIR",
     "PYENV_ROOT",
     "VOLTA_HOME",
     "BUN_INSTALL",
 ];
 
+/// What Rust, Xcode's tools and Homebrew packages need to run. Everything
+/// else in /Library, /opt and /etc belongs to other software on this Mac.
 const SYSTEM_READ: &[&str] = &[
+    // Part of macOS, plus tools installed for all users.
     "/usr",
     "/bin",
     "/sbin",
     "/System",
-    "/Library",
-    "/opt",
-    "/private/etc",
-    "/private/var/db/timezone",
-    "/private/var/select",
     "/dev",
+    // Compilers, SDKs, frameworks and runtimes.
     "/Applications/Xcode.app",
     "/Applications/Xcode-beta.app",
+    "/Library/Developer",
+    "/Library/Frameworks",
+    "/Library/Java",
+    "/Library/Apple/usr",
+    // Whether the Xcode license was accepted; clang and git ask first.
+    "/Library/Preferences/com.apple.dt.Xcode.plist",
+    // Homebrew and MacPorts packages, without their etc and var folders,
+    // which hold server configuration and databases.
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/opt/homebrew/Cellar",
+    "/opt/homebrew/Caskroom",
+    "/opt/homebrew/Frameworks",
+    "/opt/homebrew/include",
+    "/opt/homebrew/lib",
+    "/opt/homebrew/opt",
+    "/opt/homebrew/share",
+    "/opt/homebrew/etc/ca-certificates",
+    "/opt/homebrew/etc/openssl@3",
+    "/opt/local/bin",
+    "/opt/local/include",
+    "/opt/local/lib",
+    "/opt/local/libexec",
+    "/opt/local/share",
+    // User and host names, time zone, shell startup and TLS roots.
+    "/private/etc/bashrc",
+    "/private/etc/group",
+    "/private/etc/hosts",
+    "/private/etc/localtime",
+    "/private/etc/passwd",
+    "/private/etc/paths",
+    "/private/etc/paths.d",
+    "/private/etc/profile",
+    "/private/etc/protocols",
+    "/private/etc/services",
+    "/private/etc/shells",
+    "/private/etc/ssl",
+    "/private/etc/zprofile",
+    "/private/etc/zshrc",
+    "/private/var/db/timezone",
+    "/private/var/select",
+];
+
+/// Homebrew on Intel keeps server configuration and databases inside /usr.
+const SYSTEM_PRIVATE: &[&str] = &["/usr/local/etc", "/usr/local/var"];
+
+/// Folders beside a `bin` folder that its programs load from.
+const PREFIX_READ: &[&str] = &["include", "lib", "libexec", "share"];
+
+/// Parts of CARGO_HOME that builds read. The rest can hold registry tokens.
+const CARGO_READ: &[&str] = &[
+    "bin",
+    "registry",
+    "git",
+    ".package-cache",
+    ".package-cache-mutate",
+    ".global-cache",
 ];
 
 /// Folders under HOME that never become readable, even when a toolchain
@@ -187,7 +264,8 @@ const BASE: &str = r#"(version 1)
 (allow pseudo-tty)
 (allow file-ioctl)
 (allow ipc-posix-sem)
-(allow ipc-posix-shm-read-data ipc-posix-shm-read-metadata ipc-posix-shm-write-data ipc-posix-shm-write-create ipc-posix-shm-write-unlink)
+(allow ipc-posix-shm-read-data ipc-posix-shm-read-metadata
+  (ipc-posix-name "apple.shm.notification_center"))
 (allow mach-lookup
   (global-name "com.apple.system.opendirectoryd.libinfo")
   (global-name "com.apple.system.logger")
@@ -217,17 +295,24 @@ const NETWORK: &str = r#"(allow network*)
   (global-name "com.apple.nsurlsessiond"))
 "#;
 
-/// Dependency downloads: HTTPS only, nothing on this Mac.
-const FETCH_NETWORK: &str = r#"(allow network-outbound (remote tcp "*:443"))
-(deny network-outbound (remote ip "localhost:*"))
+/// Cargo checks certificates through the system trust service. The proxy
+/// resolves names, so the download itself needs no DNS.
+const FETCH_NETWORK: &str = r#"(deny network*)
 (allow mach-lookup
-  (global-name "com.apple.dnssd.service")
-  (global-name "com.apple.mDNSResponder")
   (global-name "com.apple.SystemConfiguration.configd")
-  (global-name "com.apple.SystemConfiguration.DNSConfiguration")
   (global-name "com.apple.trustd")
-  (global-name "com.apple.trustd.agent")
-  (global-name "com.apple.networkd"))
+  (global-name "com.apple.trustd.agent"))
+"#;
+
+/// Git runs programs named in a repository's config and hooks. The owner's
+/// own Git would run them later with full access, so repositories in the
+/// project are read-only. Repositories in TMPDIR stay usable.
+const GIT_READ_ONLY: &str = r#"(deny file-write*
+  (require-all (subpath (param "ROOT")) (regex #"/\.git(/|$)")))
+"#;
+
+/// Helix build records. Older checkouts keep the update signing key there.
+const SIGNING: &str = r#"(deny file-read-data file-write* (regex #"/\.helix-local(/|$)"))
 "#;
 
 /// The per-user temporary folder from confstr, which TMPDIR usually names.
@@ -293,21 +378,41 @@ fn readable_tools(env: &BTreeMap<OsString, OsString>, home: Option<&Path>) -> Ve
     };
     if let Some(search) = env.get(OsStr::new("PATH")) {
         for entry in env::split_paths(search) {
+            let bin = entry.file_name() == Some(OsStr::new("bin"));
             // A toolchain prefix such as ~/.nvm/versions/node/v24 holds the
             // libraries its bin folder needs. A folder directly in HOME, such
             // as ~/.local, also holds other tools' data, so grant only bin.
-            if entry.file_name() == Some(OsStr::new("bin"))
+            if bin
                 && let Some(prefix) = entry.parent()
                 && !home.is_some_and(|home| prefix.parent() == Some(home))
             {
-                add(prefix.to_owned());
+                for name in PREFIX_READ {
+                    add(prefix.join(name));
+                }
             }
-            add(entry);
+            // ~/Documents/scripts on PATH can sit among personal files.
+            // Tools installed by a program live in ~/Library or ~/.name.
+            let personal = home
+                .and_then(|home| entry.strip_prefix(home).ok())
+                .and_then(|rel| rel.iter().next())
+                .is_some_and(|first| {
+                    first != "Library" && !first.as_encoded_bytes().starts_with(b".")
+                });
+            if bin || !personal {
+                add(entry);
+            }
         }
     }
     for name in TOOL_DIRS {
         if let Some(value) = env.get(OsStr::new(name)) {
             add(PathBuf::from(value));
+        }
+    }
+    // GOPATH also holds the source of private repositories in `src`.
+    if let Some(value) = env.get(OsStr::new("GOPATH")) {
+        for path in env::split_paths(value) {
+            add(path.join("bin"));
+            add(path.join("pkg"));
         }
     }
     dirs
@@ -355,6 +460,7 @@ pub(crate) fn command(
         .iter()
         .map(PathBuf::from)
         .filter(|p| p.exists())
+        .map(|p| canonical(&p))
         .collect();
     read.extend(readable_tools(&passed, home.as_deref()));
     if let Some(bin) = grants.helper.parent() {
@@ -366,28 +472,39 @@ pub(crate) fn command(
         !home.as_deref().is_some_and(|home| home.starts_with(&root)),
         "Choose a project folder inside your home folder, not the home folder itself"
     );
-    let mut write = vec![root.clone(), session.home(), session.tmp()];
-    write.extend(grants.scratch.map(canonical));
-    if policy.fetch
-        && let Some(cargo) = passed.get(OsStr::new("CARGO_HOME"))
-    {
-        let cargo = canonical(Path::new(cargo));
-        for dir in ["registry", "git"] {
-            let dir = cargo.join(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            write.push(canonical(&dir));
+    let mut write = vec![session.home(), session.tmp()];
+    let cargo = passed
+        .get(OsStr::new("CARGO_HOME"))
+        .map(|dir| canonical(Path::new(dir)));
+    if let Some(cargo) = &cargo {
+        read.extend(CARGO_READ.iter().map(|name| cargo.join(name)));
+    }
+    let lock = root.join("Cargo.lock");
+    if policy.fetch {
+        // Cargo reads the snapshot in TMPDIR. Of the project it needs only
+        // the lock file, which it updates at the end.
+        if let Some(cargo) = &cargo {
+            for dir in ["registry", "git"] {
+                let dir = cargo.join(dir);
+                let _ = std::fs::create_dir_all(&dir);
+                write.push(canonical(&dir));
+            }
         }
+    } else {
+        write.push(root.clone());
+        write.extend(grants.scratch.map(canonical));
+        // Jobs may read the run's notes. Only the memory tool changes them,
+        // so a project script cannot plant context for later requests.
+        read.extend(grants.notes.map(canonical));
     }
     read.extend(write.iter().cloned());
-    // Jobs may read the run's notes. Only the memory tool changes them, so
-    // a project script cannot plant context for later requests.
-    read.extend(grants.notes.map(canonical));
     profile.rule("allow file-read*", "subpath", &read);
     profile.rule("allow file-write*", "subpath", &write);
-    // Cargo takes its package cache lock even offline. Allow only the lock
-    // and usage-tracking files, never the registry sources it builds from.
-    if let Some(cargo) = passed.get(OsStr::new("CARGO_HOME")) {
-        let cargo = canonical(Path::new(cargo));
+    let private: Vec<PathBuf> = SYSTEM_PRIVATE.iter().map(PathBuf::from).collect();
+    profile.rule("deny file-read-data file-write*", "subpath", &private);
+    if policy.fetch
+        && let Some(cargo) = &cargo
+    {
         let locks: Vec<PathBuf> = [
             ".package-cache",
             ".package-cache-mutate",
@@ -400,11 +517,6 @@ pub(crate) fn command(
         .map(|name| cargo.join(name))
         .collect();
         profile.rule("allow file-read* file-write*", "literal", &locks);
-        profile.rule(
-            "deny file-read* file-write*",
-            "literal",
-            &[cargo.join("credentials"), cargo.join("credentials.toml")],
-        );
     }
     // Later rules win, so these override any toolchain folder above.
     let secrets: Vec<PathBuf> = home
@@ -417,7 +529,9 @@ pub(crate) fn command(
     // Only the granted subfolders reopen; the rest of a secret folder, such
     // as the service database, stays denied.
     let mut own_read = write.clone();
-    own_read.extend(grants.notes.map(canonical));
+    if !policy.fetch {
+        own_read.extend(grants.notes.map(canonical));
+    }
     profile.rule("allow file-read*", "subpath", &own_read);
     profile.rule("allow file-write*", "subpath", &write);
     // Deny again every secret that is not a parent of a grant, in case a
@@ -428,10 +542,27 @@ pub(crate) fn command(
         .cloned()
         .collect();
     profile.rule("deny file-read* file-write*", "subpath", &inside);
-    // Git hooks run later in the owner's own unconfined git commands.
-    profile.rule("deny file-write*", "subpath", &[root.join(".git/hooks")]);
+    if policy.fetch {
+        profile.rule("allow file-read* file-write*", "literal", &[lock]);
+    }
+    profile.params.push(("ROOT".into(), root.clone()));
+    profile.text.push_str(GIT_READ_ONLY);
+    profile.text.push_str(SIGNING);
+    // Both names are made by the service from hex digits and safe characters.
+    for marker in [Some(session.marker.as_str()), grants.service]
+        .into_iter()
+        .flatten()
+    {
+        profile
+            .text
+            .push_str(&format!("(allow mach-lookup (global-name \"{marker}\"))\n"));
+    }
     if policy.fetch {
         profile.text.push_str(FETCH_NETWORK);
+        let port = grants.proxy.context("Missing download proxy")?;
+        profile.text.push_str(&format!(
+            "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+        ));
     } else if policy.network {
         profile.text.push_str(NETWORK);
     } else {
@@ -455,12 +586,19 @@ pub(crate) fn command(
         // Git copies hook samples from its template into new repositories.
         // Hooks are not writable here, so start repositories without them.
         .env("GIT_TEMPLATE_DIR", session.home())
+        // `git status` would otherwise try to refresh the read-only index.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("TMPDIR", session.tmp())
         .env("PWD", grants.root)
         .env(
             "HELIX_SANDBOX",
             if policy.network { "network" } else { "offline" },
         );
+    if let Some(port) = grants.proxy {
+        cmd.env("CARGO_HTTP_PROXY", format!("http://127.0.0.1:{port}"));
+    }
+    // SAFETY: only changes a limit of the freshly forked child.
+    unsafe { cmd.pre_exec(crate::limits::limit_processes) };
     cmd.arg("-p").arg(&profile.text);
     for (name, path) in &profile.params {
         let mut define = OsString::from(format!("{name}="));
@@ -555,6 +693,71 @@ mod tests {
         assert!(!dirs.contains(&PathBuf::from("/Users/someone/.cargo")));
         assert!(dirs.contains(&PathBuf::from("/Users/someone/.cargo/bin")));
         assert!(dirs.contains(&PathBuf::from("/Users/someone/bin")));
+    }
+
+    #[test]
+    fn personal_folders_beside_tools_are_not_exposed() {
+        let home = PathBuf::from("/Users/someone");
+        let env = [
+            ("PATH", "/Users/someone/Documents/scripts:/Users/someone/work/app/bin:/Users/someone/Library/pnpm"),
+            ("GOPATH", "/Users/someone/go"),
+        ]
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .into();
+        let dirs = readable_tools(&env, Some(&home));
+        for open in ["Documents/scripts", "work/app", "go"] {
+            assert!(!dirs.contains(&home.join(open)), "{open}");
+        }
+        for needed in ["work/app/bin", "work/app/lib", "Library/pnpm", "go/pkg"] {
+            assert!(dirs.contains(&home.join(needed)), "{needed}");
+        }
+    }
+
+    /// Runs a shell where cargo would run, with the exact download profile.
+    #[tokio::test]
+    async fn a_download_reaches_only_the_proxy_and_the_lock_file() -> Result<()> {
+        let listen = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            (listener, port)
+        };
+        let ((proxy, port), (trap, other)) = (listen(), listen());
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::fs::write(root.join("private.rs"), "code")?;
+        let session = Session::new()?;
+        let grants = Grants {
+            root: &root,
+            scratch: None,
+            notes: None,
+            helper: Path::new("/bin/bash"),
+            proxy: Some(port),
+            service: None,
+        };
+        let policy = Sandbox {
+            network: true,
+            fetch: true,
+        };
+        let script = format!(
+            "for p in {port} {other}; do (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null && echo open; done
+             (exec 3<>/dev/tcp/1.1.1.1/443) 2>/dev/null && echo internet
+             cat private.rs 2>/dev/null; echo x 2>/dev/null > private.rs; echo lock > Cargo.lock; echo done"
+        );
+        let output = command(policy, &grants, &session, Some(&BTreeMap::new()))?
+            .args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await?;
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "open\ndone\n",
+            "{output:?}"
+        );
+        assert!(proxy.accept().is_ok() && trap.accept().is_err());
+        assert_eq!(std::fs::read_to_string(root.join("private.rs"))?, "code");
+        assert_eq!(std::fs::read_to_string(root.join("Cargo.lock"))?, "lock\n");
+        Ok(())
     }
 
     #[test]

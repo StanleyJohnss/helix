@@ -71,6 +71,16 @@ pub fn cwd(app: &Service, db: &Connection, id: &str, path: &Path) -> Result<Path
     Ok(layout.work.canonicalize()?)
 }
 
+/// The unmodified starting state of the working copy at `cwd`.
+pub fn base(app: &Service, cwd: &Path) -> Option<PathBuf> {
+    let dir = cwd.parent()?;
+    let base = dir.join("base");
+    (cwd.ends_with("workspace")
+        && dir.parent() == Some(&app.root.join("projects"))
+        && base.is_dir())
+    .then_some(base)
+}
+
 /// Snapshot fields for one project row.
 pub fn describe(app: &Service, project: &mut Value) {
     let id = s(&project["id"]).to_owned();
@@ -175,6 +185,27 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                 }
             } else if marker.exists() {
                 fs::remove_file(&marker)?;
+            }
+            // The marker is already changed, so a task that starts now gets
+            // the right folder. Without trust, stop tasks in the original.
+            let mut cancel = vec![];
+            app.transaction(|db| {
+                approvals::revoke_project(db, &id)?;
+                if !on {
+                    for run in rows(
+                        db,
+                        "SELECT json_quote(r.id) FROM runs r JOIN threads t ON t.id=r.thread
+                         WHERE t.project=?1 AND r.parent IS NULL AND r.cwd=?2
+                           AND r.status IN ('ready','running','waiting','paused')",
+                        params![id, path.to_str()],
+                    )? {
+                        commands::cancel_tree(db, s(&run), &mut cancel)?;
+                    }
+                }
+                Ok(())
+            })?;
+            for run in cancel {
+                app.cancel_tasks(&run);
             }
             json!({"trusted":on})
         }

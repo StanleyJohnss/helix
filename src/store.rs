@@ -53,8 +53,6 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     if version < 8 {
         tx.execute_batch(include_str!("migration_008.sql"))?;
     }
-    // A crash between approval and execution leaves the job interrupted below.
-    tx.execute("UPDATE approvals SET status='expired' WHERE status='approved'", [])?;
     helix_memory::init(&tx)?;
     if (1..6).contains(&version) {
         tx.execute_batch(include_str!("migration_006_archive.sql"))?;
@@ -64,6 +62,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     scratch::init(&tx)?;
     titles::init(&tx)?;
     let archived = recover(&tx, root)?;
+    approvals::recover(&tx)?;
     // Defer posting the change until the independently launched UI has read
     // its first snapshot. Ordinary launches commit immediately in Updates::new.
     tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
@@ -424,12 +423,12 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
             "UPDATE jobs SET status='cancelled' WHERE run=? AND status IN ('running','queued')",
             [run],
         )?;
-        approvals::revoke(db, run)?;
         db.execute(
             "UPDATE effects SET status='unknown' WHERE run=? AND status='executing'",
             [run],
         )?;
     }
+    approvals::revoke(db, run)?;
     followups::close(db, run, "undelivered")?;
     db.execute("DELETE FROM pending_uploads WHERE run=?", [run])?;
     db.execute(
