@@ -71,6 +71,8 @@ struct HelixOperation: Identifiable {
     var failure: String { isWeb ? "" : lines.suffix(4).map { $0.prefix(300) }.joined(separator: "\n") }
 
     var time: String {
+        // A queued command's first receipt measures launch, not completion.
+        if status == "running" { return "" }
         if status == "failed", let code = data["exit_code"] as? NSNumber { return "exit " + code.stringValue }
         if status == "cancelled" { return "stopped" }
         guard let ms = (data["duration_ms"] as? NSNumber)?.int64Value else { return "" }

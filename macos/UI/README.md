@@ -51,11 +51,13 @@ The context ring and memory reminders use the smaller of the local token budget 
 
 ## Work and waits
 
-Scroll up to read an earlier part of a reply. **Jump to latest** appears above the composer without changing the height of the conversation. Click it or scroll back to the end to follow new output.
+Scroll up to read an earlier part of a reply. **Jump to latest** appears in the right margin without changing the height of the conversation. Click it or scroll back to the end to follow new output.
 
 **Thinking** covers preparation and the wait for the model’s first text or action. **Working** shows a running tool, web search, command or agent. When available, the model’s short action title accompanies the status. Open a command to see the actual input and result. Public reasoning summaries from the provider appear as expandable headings. Progress updates use a softer text color than the final answer. New text fades in as the reply arrives. With Reduce Motion or VoiceOver enabled, each update appears immediately. Reduce Motion also stops the turning strands.
 
-A shelf tucked over the composer holds approvals, the open question and one status line. The line shows what is happening with the elapsed time, or **no model requests** while the task waits, plus chips for running agents and commands that open **Activity**. Select the status for timing, the mode and the agent’s next step, when supplied. **Wake** resumes work early. During a timer, **Wake & Send** also sends the message. Both end the current timer. If the original deadline still applies, Helix tells Astra to set a new wait. Stopping the task also stops ongoing work. In-chat timers do not wake sleeping hardware. Check [Scheduled Tasks](../Planner/README.md) to request a Mac wake.
+The shelf above the message field holds approvals, the open question and task status. Click a running agent or command to open **Activity**.
+
+During a timed pause, **Sleeping** counts down in hours, minutes and seconds. When Helix waits for a command or agent, it shows what it’s waiting for and any time limit. The steps stay open in the chat, along with Astra’s next step when supplied. Click the indicator for details, running work and **Wake**. **Wake & Send** resumes the same task with your message. Either action ends the wait early and leaves background commands running. If the original deadline still applies, Helix tells Astra to set a new wait. Stopping the task also stops ongoing work. In-chat timers do not wake sleeping hardware. Check [Scheduled Tasks](../Planner/README.md) to request a Mac wake.
 
 Ask Astra to [download a file in the background](../../docs/runtime.md#загрузки). A regular Bash command handles the transfer, including redirects, query parameters and the chosen destination. Follow it in **Activity** like any other background command. The service resumes the chat when the command ends.
 

@@ -33,14 +33,6 @@ enum HelixFormat {
         Date(timeIntervalSince1970: TimeInterval(stamp)).formatted(date: .abbreviated, time: .standard)
     }
 
-    /// The time alone for today, with the day for anything older.
-    static func moment(_ stamp: Int64) -> String {
-        let date = Date(timeIntervalSince1970: TimeInterval(stamp))
-        let time = date.formatted(date: .omitted, time: .shortened)
-        return Calendar.current.isDateInToday(date) ? time
-            : date.formatted(.dateTime.month(.abbreviated).day()) + " at " + time
-    }
-
     static func json(_ value: Any) -> String {
         if let value = value as? String { return value }
         guard let data = try? JSONSerialization.data(

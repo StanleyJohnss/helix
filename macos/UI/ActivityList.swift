@@ -245,11 +245,7 @@ struct HelixActivityItem: Identifiable {
             .helixMotion(HelixMotion.slide, value: entries.map(\.id))
             .onKeyPress(.downArrow) { move(1, in: items) }
             .onKeyPress(.upArrow) { move(-1, in: items) }
-            if let root {
-                goal(root)
-                facts(root, family: family)
-            }
-            if items.isEmpty { empty.padding(.top, root == nil ? 0 : 12) }
+            if items.isEmpty { empty }
         }
         .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 24)
     }
@@ -286,12 +282,10 @@ struct HelixActivityItem: Identifiable {
         return .handled
     }
 
-    private func header(_ title: String, count: Int? = nil) -> some View {
+    private func header(_ title: String, count: Int) -> some View {
         HStack(spacing: 6) {
             Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.helixConversation)
-            if let count {
-                Text(String(count)).font(.system(size: 12)).monospacedDigit().foregroundStyle(Color.helixMuted)
-            }
+            Text(String(count)).font(.system(size: 12)).monospacedDigit().foregroundStyle(Color.helixMuted)
         }
         .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
         .padding(.bottom, 5)
@@ -321,63 +315,6 @@ struct HelixActivityItem: Identifiable {
             }
             .padding(.vertical, 10)
         }
-    }
-
-    /// The user's own words, from the events the chat has loaded.
-    @ViewBuilder private func goal(_ run: HelixObject) -> some View {
-        let messages = session.events.filter {
-            $0.string("run") == run.recordID && $0.string("kind") == "user"
-        }
-        if !messages.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                header("Goal").padding(.bottom, -5)
-                ForEach(messages.indices, id: \.self) { index in
-                    let message = messages[index]
-                    let added = index > 0 || message.object("data").flag("correction")
-                    HStack(alignment: .top, spacing: 10) {
-                        HelixGlyph(.goal).foregroundStyle(Color.helixMint)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: message.string("text")).font(.system(size: 13)).lineSpacing(2)
-                                .lineLimit(8).textSelection(.enabled).help(message.string("text"))
-                            Text((added ? "Added while it ran, " : "Your request, ") + HelixFormat.moment(message.number("at")))
-                                .font(.system(size: 11.5)).foregroundStyle(Color.helixMuted)
-                        }
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 14)
-        }
-    }
-
-    private func facts(_ run: HelixObject, family: [HelixObject]) -> some View {
-        let usage = family.map { $0.object("usage") }
-        let requests: Int64? = usage.contains { $0["requests"] != nil }
-            ? usage.reduce(0) { $0 + $1.number("requests") } : nil
-        let started = run.number("started"), ended = run.number("ended")
-        return VStack(alignment: .leading, spacing: 6) {
-            header("Run").padding(.bottom, -1)
-            if run.string("mode") == "persistent" { fact("Mode") { Text("Persistent") } }
-            if started > 0 {
-                if run.isActive {
-                    fact("Elapsed") { HelixElapsed(started: started) }
-                } else if ended >= started {
-                    fact("Elapsed") { Text(HelixFormat.elapsed(ended - started)) }
-                }
-            }
-            if let requests { fact("Model requests") { Text(requests.formatted()) } }
-        }
-        .padding(.top, 18)
-    }
-
-    private func fact<Value: View>(_ label: String, @ViewBuilder value: () -> Value) -> some View {
-        HStack {
-            Text(label).foregroundStyle(Color.helixMuted)
-            Spacer(minLength: 12)
-            value().monospacedDigit().multilineTextAlignment(.trailing)
-        }
-        .font(.system(size: 13))
-        .accessibilityElement(children: .combine)
     }
 }
 

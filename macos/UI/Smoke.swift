@@ -497,6 +497,7 @@ import SwiftUI
             if step.flag("pin") { session.inspector = .shell(item) }
             response["summary"] = item.label
             response["status"] = item.status
+            response["time"] = item.time
             response["exit"] = item.data["exit_code"]
             response["source"] = item.data["source_id"]
             if item.isWeb { response["sources"] = HelixWebSource.links(item.data).count }

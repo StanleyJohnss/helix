@@ -188,7 +188,9 @@ struct HelixRow: Identifiable {
             let run = runs[index]
             let id = run.recordID
             if session.hasEarlier && !run.isActive && events[id] == nil && artifacts[id] == nil { continue }
-            let visible = expanded[id] ?? run.isActive
+            // A live wait leaves the work in place until the same run resumes.
+            let resting = HelixWait.isResting(run)
+            let visible = resting || (expanded[id] ?? run.isActive)
             let history = activity(events[id] ?? [])
             let first = history.first { $0.string("kind") == "user" && $0.string("run") == id }
             if let first {
@@ -206,9 +208,8 @@ struct HelixRow: Identifiable {
             }
             let answers = questions[id] ?? []
             let objects = artifacts[id] ?? []
-            let lastWaitID = run.string("status") == "waiting" ? history.last {
-                $0.string("run") == id && $0.string("kind") == "status" && $0.object("data").string("phase") == "waiting"
-            }?.number("id") : nil
+            // Other waits already show the current note in the live status line.
+            let waitShownInStatus = resting ? 0 : run.number("wait_id")
             var bundle: [HelixOperation] = [], commands = 0
             func flushCommands() {
                 guard let first = bundle.first else { return }
@@ -282,7 +283,8 @@ struct HelixRow: Identifiable {
                 case "status":
                     if isRoot && ["resume", "timer", "offline"].contains(data.string("phase")) {
                         add(.wake, key, event, detail: true)
-                    } else if isRoot && data.string("phase") == "waiting" && event.number("id") != lastWaitID && !data.string("wait_note").isEmpty {
+                    } else if isRoot && data.string("phase") == "waiting"
+                                && event.number("id") != waitShownInStatus && !data.string("wait_note").isEmpty {
                         add(.wake, key, event, detail: true)
                     } else if data["schedule"] != nil || event.string("text") == "This scheduled run was superseded." {
                         add(.step, key, event, detail: true)
@@ -301,7 +303,7 @@ struct HelixRow: Identifiable {
             if run.string("status") == "cancelled" && disclosure { add(.halt, "halt-" + id, run, detail: true) }
             // The live line continues the strand. Text that is arriving
             // already shows progress at the same place.
-            if run.isActive, rows.count > start, rows[rows.count - 1].isStep, !(run.string("stage") == "streaming" && history.last?.object("data").flag("streaming") == true) {
+            if !resting, run.isActive, rows.count > start, rows[rows.count - 1].isStep, !(run.string("stage") == "streaming" && history.last?.object("data").flag("streaming") == true) {
                 add(.tail, "tail-" + id, run)
             }
             for item in objects { add(.artifact, "artifact-" + item.string("artifact_id"), item) }
@@ -309,8 +311,9 @@ struct HelixRow: Identifiable {
                 add(.error, "failure-" + id, ["text": run.string("error")])
             }
             if run.isActive || disclosure || ["failed", "cancelled"].contains(run.string("status")) {
-                let helpers = session.childCounts[id] ?? 0
                 HelixRail.lay(&rows, from: start)
+                if resting { continue }
+                let helpers = session.childCounts[id] ?? 0
                 // The first page of a long chat holds only part of an old run's steps.
                 let summary = [helpers == 0 ? "" : helpers == 1 ? "1 agent" : "\(helpers) agents",
                                commands == 0 || session.hasEarlier ? "" : commands == 1 ? "1 command" : "\(commands) commands"]
@@ -529,11 +532,12 @@ struct HelixRow: Identifiable {
                     if draft.pinned { proxy.scrollTo("tail", anchor: .bottom) }
                     else if let row = draft.visibleRow, old.width != new.width { proxy.scrollTo(row, anchor: .top) }
                 }
-                .overlay(alignment: .bottom) {
+                .overlay(alignment: .bottomTrailing) {
                     if away && height >= 104 {
-                        // Keep the button clear of text without resizing the clip view.
-                        Color.helixCanvas.frame(height: 42).accessibilityHidden(true)
-                        HelixIconButton("arrow.down", "Jump to latest", size: 30, circular: true) {
+                        // Use the existing margin. Neither cover the text nor resize the viewport.
+                        let margin = max(28, (size.size.width - 744) / 2)
+                        let side: CGFloat = margin >= 44 ? 30 : 24
+                        HelixIconButton("arrow.down", "Jump to latest", size: side, circular: true) {
                             seeking = nil
                             draft.pinned = true
                             proxy.scrollTo("tail", anchor: .bottom)
@@ -541,6 +545,7 @@ struct HelixRow: Identifiable {
                         .background(Color.helixSurface, in: Circle())
                         .overlay(Circle().strokeBorder(Color.helixComposerLine))
                         .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
+                        .padding(.trailing, max((margin - side) / 2, margin - side - 10))
                         .padding(.bottom, 7)
                     }
                 }
@@ -1162,19 +1167,29 @@ struct HelixReasoningSummary: View {
 }
 
 struct HelixWakeEvent: View {
+    @Environment(\.helixType) private var type
     let event: HelixObject
 
     var body: some View {
         let data = event.object("data")
         let waiting = data.string("phase") == "waiting"
         let note = data.string("wait_note")
-        let caption = waiting && !note.isEmpty ? note : event.string("text")
         let late = data.number("late_by")
         let offline = data.string("phase") == "offline"
-        HelixStepLine(icon: waiting || offline ? .wait : .resume, title: caption,
-                      detail: waiting ? "no model requests" : late >= 60 ? HelixFormat.elapsed(late) + " late" : "",
-                      at: event.number("at"))
-            .help(offline && !data.string("error").isEmpty ? data.string("error") : HelixFormat.date(event.number("at")))
+        if waiting && !note.isEmpty {
+            HStack(alignment: .top, spacing: 9) {
+                Image(systemName: "arrow.turn.up.right").frame(height: 21)
+                Text(verbatim: note).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .font(type.regular(13)).foregroundStyle(Color.helixMuted)
+            .help(HelixFormat.date(event.number("at")))
+        } else {
+            HelixStepLine(icon: waiting || offline ? .wait : .resume, title: event.string("text"),
+                          detail: late >= 60 ? HelixFormat.elapsed(late) + " late" : "",
+                          at: event.number("at"))
+                .help(offline && !data.string("error").isEmpty ? data.string("error") : HelixFormat.date(event.number("at")))
+        }
     }
 }
 

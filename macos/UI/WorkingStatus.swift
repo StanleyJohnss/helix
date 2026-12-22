@@ -10,6 +10,10 @@ struct HelixWait {
     let forAnswer: Bool
     let canWake: Bool
 
+    static func isResting(_ run: HelixObject) -> Bool {
+        run.string("status") == "waiting" && HelixWait(run).canWake
+    }
+
     init(_ data: HelixObject) {
         let condition = data.string("wait_for").split(separator: ":").first
         let stage = data.string("stage")
@@ -40,6 +44,36 @@ struct HelixWait {
         let reason = target.map { "Waiting for “\($0)”" } ?? reason
         guard let time = wakeTime else { return reason }
         return timerOnly ? "Waiting until " + time : reason + " · until " + time
+    }
+}
+
+/// Count down to the service deadline even after a hidden window or Mac sleep.
+private struct HelixCountdown: View {
+    let deadline: Date
+    @Environment(\.helixWindowVisible) private var visible
+
+    var body: some View {
+        if visible {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                label(at: context.date)
+            }
+        } else {
+            label(at: .now)
+        }
+    }
+
+    private func label(at date: Date) -> some View {
+        let remaining = max(0, Int(deadline.timeIntervalSince(date).rounded(.up)))
+        return Text(verbatim: Self.duration(remaining)).monospacedDigit().fixedSize()
+    }
+
+    private static func duration(_ seconds: Int) -> String {
+        let hours = seconds / 3600
+        let minutes = seconds / 60 % 60
+        let tail = seconds % 60
+        if hours > 0 { return String(format: "%dh %02dm %02ds", hours, minutes, tail) }
+        if minutes > 0 { return String(format: "%dm %02ds", minutes, tail) }
+        return "\(tail)s"
     }
 }
 
@@ -94,6 +128,7 @@ struct HelixWait {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
     let run: HelixObject
+    var compactWait = false
     @State private var details = false
 
     private var persistent: Bool { run.string("mode") == "persistent" }
@@ -119,6 +154,43 @@ struct HelixWait {
         let status = HelixRunStatus(run, in: session)
         let busy = HelixActivityItem.items(.subagent, in: session).filter(\.running)
             + HelixActivityItem.items(.command, in: session).filter(\.running)
+        if compactWait {
+            waitButton(status, busy: busy)
+        } else {
+            statusLine(status, busy: busy)
+        }
+    }
+
+    private func waitButton(_ status: HelixRunStatus, busy: [HelixActivityItem]) -> some View {
+        let wait = status.wait
+        let timed = wait.timerOnly || (wait.wake != nil && run.string("wait_for") == "any")
+        return Button { details.toggle() } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "infinity").foregroundStyle(Color.helixOutput)
+                Text(timed ? "Sleeping" : wait.reason).lineLimit(1)
+                if let deadline = wait.wake {
+                    HelixCountdown(deadline: deadline).foregroundStyle(Color.helixOutput)
+                }
+            }
+            .font(type.regular(13))
+            .foregroundStyle(Color.helixConversation)
+            .padding(.horizontal, 13).frame(height: 34)
+            .background {
+                let shape = RoundedRectangle(cornerRadius: 17, style: .circular)
+                shape.fill(Color.helixSurface).overlay(shape.strokeBorder(Color.helixComposerLine))
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(HelixPressStyle())
+        .help("Show wait details or wake Helix")
+        .accessibilityHint("Show wait details or wake Helix")
+        .popover(isPresented: $details, arrowEdge: .top) {
+            summary(wait, progress: status.progress, busy: busy)
+        }
+        .accessibilityAction(named: "Wake") { session.wake(run) }
+    }
+
+    private func statusLine(_ status: HelixRunStatus, busy: [HelixActivityItem]) -> some View {
         HStack(spacing: 8) {
             Button { details.toggle() } label: {
                 HStack(spacing: 9) {
@@ -138,17 +210,21 @@ struct HelixWait {
             Spacer(minLength: 4).layoutPriority(-2)
             if !busy.isEmpty { chips(busy).layoutPriority(-1) }
             if session.connected && (paused || (waiting && status.wait.canWake)) {
-                Button(paused ? "Resume" : "Wake") { session.wake(run) }
-                    .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
-                    .fixedSize()
-                    .disabled(session.working.contains("control-" + run.recordID))
-                    .help(paused ? "Resume this task" : "Continue now without stopping background work")
+                wakeButton
             }
         }
         .font(type.regular(13))
         .foregroundStyle(Color.helixConversation)
         .padding(.leading, 14).padding(.trailing, 6)
         .frame(height: 38)
+    }
+
+    private var wakeButton: some View {
+        Button(paused ? "Resume" : "Wake") { session.wake(run) }
+            .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
+            .fixedSize()
+            .disabled(session.working.contains("control-" + run.recordID))
+            .help(paused ? "Resume this task" : "Continue now without stopping background work")
     }
 
     /// Every running agent and command has its own way in. Titles give way
@@ -172,7 +248,7 @@ struct HelixWait {
 
     private func open(_ item: HelixActivityItem) { session.showActivity(item) }
 
-    private func summary(_ wait: HelixWait, progress: HelixRunProgress) -> some View {
+    private func summary(_ wait: HelixWait, progress: HelixRunProgress, busy: [HelixActivityItem] = []) -> some View {
         VStack(alignment: .leading, spacing: 11) {
             Text(verbatim: progress.label).font(type.heading(14))
             if !progress.detail.isEmpty && (!waiting || progress.detail != wait.note) {
@@ -200,6 +276,13 @@ struct HelixWait {
             }
             LabeledContent("Started", value: HelixFormat.date(run.number("started")))
             LabeledContent("Mode", value: persistent ? "Persistent" : "Local continuation")
+            if compactWait {
+                HStack {
+                    if !busy.isEmpty { chips(busy) }
+                    Spacer(minLength: 6)
+                    wakeButton
+                }
+            }
         }
         .font(type.regular(13))
         .padding(16).frame(width: 326)

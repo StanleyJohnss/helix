@@ -408,6 +408,7 @@ def job_history(home, project):
     pending = interface(home, [show, {"cmd": "wait", "status": "waiting"}, group, operation])
     assert pending[-3]["summary"] == "2 commands · 1 running"
     assert pending[-2]["status"] == "running"
+    assert not pending[-2]["time"], "The launch receipt must not replace the live clock"
     [live] = call(home, "snapshot", thread=thread)["background_commands"]
     assert live["controllable"] and live["event"]["data"]["job"] == live["id"]
     assert live["event"]["data"]["title"] == "Checking the job history"

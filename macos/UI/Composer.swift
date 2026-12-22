@@ -122,10 +122,8 @@ struct HelixComposer: View {
         .onChange(of: showModel) { _, open in if open { session.refreshModels() } }
     }
 
-    private var sendingWakesTimer: Bool {
-        guard let active, active.string("status") == "waiting" else { return false }
-        let wait = HelixWait(active)
-        return wait.wake != nil && (wait.timerOnly || active.string("wait_for") == "any")
+    private var sendingWakesRun: Bool {
+        active.map(HelixWait.isResting) ?? false
     }
 
     private var accountStatus: String {
@@ -208,7 +206,12 @@ struct HelixComposer: View {
     @ViewBuilder private func shelf(answerHeight: CGFloat, tight: Bool) -> some View {
         let empty = active == nil && (session.composingNewChat || session.thread?.flag("empty") == true)
         let question = session.selectedQuestion
-        if active != nil || draft.sending || empty || question != nil || !session.pendingApprovals.isEmpty {
+        if let active, session.connected, HelixWait.isResting(active),
+           question == nil, session.pendingApprovals.isEmpty {
+            HelixWorkingStatus(session: session, run: active, compactWait: true)
+                .id(active.number("wait_id"))
+                .frame(maxWidth: .infinity).padding(.bottom, 8)
+        } else if active != nil || draft.sending || empty || question != nil || !session.pendingApprovals.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(session.pendingApprovals, id: \.recordID) { approval in
                     HelixApproval(session: session, approval: approval)
@@ -350,12 +353,12 @@ struct HelixComposer: View {
     private func mainButton(stops: Bool) -> some View {
         let enabled = stops ? session.connected && !session.working.contains("control-" + (active?.recordID ?? "")) : canSend
         let title = stops ? "Stop task" : active == nil ? "Send message"
-            : sendingWakesTimer ? "Wake and send" : "Queue message for the next step"
+            : sendingWakesRun ? "Wake and send" : "Queue message for the next step"
         return Button {
             if stops { if let active { session.stopTask(active) } } else { submit() }
         } label: {
             ZStack {
-                if sendingWakesTimer && !stops {
+                if sendingWakesRun && !stops {
                     Text("Wake & Send").font(type.medium(12)).fixedSize().padding(.horizontal, 10)
                 } else {
                     HelixGlyph(.send)
@@ -374,12 +377,12 @@ struct HelixComposer: View {
         .helixMotion(HelixMotion.spring, value: stops)
         .disabled(!enabled)
         .accessibilityLabel(title)
-        .help(stops ? "Stop task" : active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesTimer
-              ? "Send now and end the current timer." : "Queue for the next step. Right-click to interrupt instead.")
+        .help(stops ? "Stop task" : active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesRun
+              ? "Send now and resume this task. Running commands keep going." : "Queue for the next step. Right-click to interrupt instead.")
         .questionControl(stops ? "stop" : "send")
         .contextMenu {
             if !stops, let run = active {
-                Button(sendingWakesTimer ? "Wake & Send" : "Queue for Next Step") { submit() }
+                Button(sendingWakesRun ? "Wake & Send" : "Queue for Next Step") { submit() }
                 Button("Interrupt and Send", role: .destructive) { submit(interrupting: run) }
             }
         }
