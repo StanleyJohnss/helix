@@ -48,7 +48,7 @@ import SwiftUI
         var now = Date(timeIntervalSinceReferenceDate: 0)
         func step(_ x: CGFloat, _ stop: String, held: Bool, still: Bool = false) -> HelixWinding {
             now += 1.0 / 60
-            return motion.step(now, target: x, stop: stop, held: held, turning: false, still: still)
+            return motion.step(now, target: x, width: 258, stop: stop, held: held, turning: false, still: still)
         }
         precondition(step(0, "low", held: false).x == 0 && motion.settled, "The knob does not open at its stop")
         var coil = step(0, "low", held: true)
@@ -57,6 +57,10 @@ import SwiftUI
         var frames = 0
         while !motion.settled && frames < 300 { coil = step(129, "high", held: false); frames += 1 }
         precondition(motion.settled && coil.x == 129 && coil.waves.isEmpty, "The track never falls asleep")
+        for index in 0...6 { coil = step(CGFloat(6 - index) * 40, "low", held: true) }
+        var lowest: CGFloat = 0
+        for _ in 0..<60 { coil = step(0, "low", held: false); lowest = min(lowest, coil.x) }
+        precondition(lowest >= -4 && lowest < 0, "A flick throws the knob off the track")
         coil = step(20, "low", held: true, still: true)
         precondition(coil.x == 20 && coil.waves.isEmpty && coil.energy == 0 && motion.settled, "Reduce Motion still animates")
     }
