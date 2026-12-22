@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension HelixUsageControl {
-    init(session: HelixSession) {
+    init(session: HelixSession, selected: Binding<Meter?> = .constant(nil)) {
         let context = session.current && !session.composingNewChat ? session.snapshot.object("context_state") : [:]
         var compact: Compaction?
         if let thread = session.threadID, let run = context["run"] as? String,
@@ -26,7 +26,8 @@ extension HelixUsageControl {
                 return (result as? HelixObject)?.flag("limits_reported") == true
             }
         }
-        self.init(provider: provider, context: context, runs: session.runs, compact: compact, check: check,
+        self.init(provider: provider, context: context, runs: session.runs, selected: selected,
+                  compact: compact, check: check,
                   showMemory: compact == nil ? nil : { session.inspector = .memory(.current) })
     }
 }
@@ -38,6 +39,7 @@ struct HelixComposer: View {
     let threadID: String
     @ObservedObject var draft: HelixDraft
     let availableHeight: CGFloat
+    let usage: HelixUsageControl
     @State private var showModel = false
     @State private var editorHeight: CGFloat = 40
     @State private var hoveringFiles = false
@@ -313,7 +315,7 @@ struct HelixComposer: View {
 
             Spacer(minLength: 4)
 
-            HelixUsageControl(session: session)
+            usage
                 .padding(.trailing, 4)
 
             modelButton(canChange)

@@ -354,6 +354,7 @@ struct HelixRow: Identifiable {
     private var expanded: [String: Bool] { draft.expanded }
     /// The daily card of this empty chat has been on screen.
     @State private var dailySeen = false
+    @State private var meter: HelixUsageControl.Meter?
     @State private var transcript = HelixTranscriptRows()
     @State private var away = false
     @State private var seeking: String?
@@ -362,6 +363,7 @@ struct HelixRow: Identifiable {
 
     var body: some View {
         GeometryReader { area in
+            let usage = HelixUsageControl(session: session, selected: $meter)
             VStack(spacing: 0) {
                 Group {
                     if session.runs.isEmpty {
@@ -372,10 +374,11 @@ struct HelixRow: Identifiable {
                 }
                 .frame(minHeight: 0, maxHeight: .infinity)
                 .clipped()
-                HelixComposer(session: session, threadID: threadID, draft: draft, availableHeight: area.size.height)
+                HelixComposer(session: session, threadID: threadID, draft: draft, availableHeight: area.size.height, usage: usage)
                     .layoutPriority(1)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlayPreferenceValue(MeterAnchors.self) { anchors in usage.panel(anchors) }
         }
     }
 
