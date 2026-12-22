@@ -164,7 +164,7 @@ button.ev:is(:hover,:focus-visible) .du{opacity:0}
 
 /* ---------- home ---------- */
 .home{width:min(460px,100%);display:grid;justify-items:center;gap:16px;padding-bottom:40px;cursor:default;user-select:none}
-.glyph{width:48px;height:48px}
+.glyph{width:112px;height:112px;margin:-6px 0 -10px}
 .home h1{margin:0;font-size:22px;font-weight:600;letter-spacing:-.012em}
 .away{width:100%;margin-top:12px}
 .away h2{margin:0 0 6px 12px;font-size:12px;font-weight:500;color:var(--ink3)}
