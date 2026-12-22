@@ -1,66 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Two strands that cross at every stop. The button and the slider share it:
-/// each turn that is lit is one more step of effort.
-struct HelixTwist: Shape {
-    let turn: CGFloat
-    var flipped = false
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let reach = rect.height / 2 * (flipped ? -1 : 1)
-        path.move(to: CGPoint(x: rect.minX, y: rect.midY))
-        for x in stride(from: 0.5, through: rect.width, by: 0.5) {
-            path.addLine(to: CGPoint(x: rect.minX + x, y: rect.midY - sin(x / turn * .pi) * reach))
-        }
-        return path
-    }
-}
-
-struct HelixTwistBar: View {
-    let size: CGSize
-    let turn: CGFloat
-    let lit: CGFloat
-    var line: CGFloat = 1.5
-    var ink = Color.helixConversation
-    var rest = Color.helixFaint
-    /// How much of the Persistent gradient covers the ink.
-    var glow: Double = 0
-    @Environment(\.colorScheme) private var scheme
-
-    private var gradient: LinearGradient {
-        let colors = scheme == .dark
-            ? [Color(red: 0.5, green: 0.7, blue: 1), Color(red: 0.56, green: 0.53, blue: 1), Color(red: 0.76, green: 0.64, blue: 1)]
-            : [Color(red: 0.2, green: 0.46, blue: 0.9), Color(red: 0.4, green: 0.32, blue: 0.86), Color(red: 0.6, green: 0.34, blue: 0.86)]
-        return LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)
-    }
-
-    var body: some View {
-        ZStack(alignment: .leading) {
-            strands(rest).opacity(0.7)
-            ZStack {
-                strands(ink).opacity(1 - glow)
-                strands(gradient).opacity(glow)
-            }
-            // The mask is wider than the strands so round caps stay whole.
-            .mask(alignment: .leading) { Rectangle().frame(width: lit > 0 ? lit + line : 0).padding(-line) }
-        }
-        .frame(width: size.width, height: size.height)
-        .accessibilityHidden(true)
-    }
-
-    private func strands(_ style: some ShapeStyle) -> some View {
-        let stroke = StrokeStyle(lineWidth: line, lineCap: .round, lineJoin: .round)
-        return ZStack {
-            HelixTwist(turn: turn, flipped: true).stroke(style, style: stroke).opacity(0.5)
-            HelixTwist(turn: turn).stroke(style, style: stroke)
-        }
-        .padding(.vertical, line / 2)
-        .frame(width: size.width, height: size.height)
-    }
-}
-
 /// As wide as its text. The trailing edge stays put in the composer, and the
 /// popover hangs from `anchorWidth` there, so a longer effort grows to the left
 /// without moving it. Only the model name may truncate in a split view.
@@ -91,8 +31,8 @@ struct HelixEffortLabel: View {
                 .lineLimit(1).truncationMode(.tail)
             HStack(spacing: 7) {
                 if steps.count > 1 {
-                    HelixTwistBar(size: CGSize(width: Self.turn * CGFloat(steps.count), height: 9), turn: Self.turn,
-                                  lit: Self.turn * CGFloat(lit), line: 1.25, glow: persistent ? 1 : 0)
+                    HelixTwistBar(size: CGSize(width: Self.turn * CGFloat(steps.count), height: 11), turn: Self.turn,
+                                  lit: Self.turn * CGFloat(lit), glow: persistent ? 1 : 0)
                 }
                 Text(HelixEffortPicker.label(effort))
                     .foregroundStyle(persistent ? Color.helixPersistent : .helixOutput)
@@ -150,9 +90,10 @@ struct HelixEffortPicker: View {
     @State private var returnEffort: String?
     @State private var motion = HelixSkyMotion()
     @FocusState private var focused: Bool
+    @Namespace private var space
 
     /// The middle of the track, where the night opens.
-    private static let trackY: CGFloat = 85
+    private static let trackY: CGFloat = 89
 
     nonisolated static func label(_ value: String) -> String {
         switch value {
@@ -228,7 +169,7 @@ struct HelixEffortPicker: View {
             .frame(height: 18)
             .padding(.top, 10)
 
-            track(scale, point: point, persistent: night)
+            track(scale, point: point)
                 .padding(.top, 6)
                 .opacity(enabled ? 1 : 0.6)
             ticks(scale, point: point, persistent: night)
@@ -313,14 +254,14 @@ struct HelixEffortPicker: View {
                         let on = item.id == chosen?.id ?? ""
                         Button { set(item.id) } label: {
                             Text(verbatim: item.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                                .foregroundStyle(night ? .white.opacity(on ? 1 : 0.78) : on ? Color.helixConversation : .helixMuted)
+                                .foregroundStyle(night ? .white.opacity(on ? 1 : 0.78) : on ? Color.helixRowSelectionInk : .helixMuted)
                                 .padding(.horizontal, 4).frame(maxWidth: .infinity).frame(height: 24)
                                 .background {
                                     if on {
                                         HelixShape(7, .continuous)
-                                            .fill(night ? Color.white.opacity(0.18) : .helixSurface)
-                                            .overlay(HelixShape(7, .continuous)
-                                                .strokeBorder(Color.helixComposerLine, lineWidth: 0.5))
+                                            .fill(night ? Color.white.opacity(0.18) : HelixStyle.current.inks ? .helixRowSelection : .helixSurface)
+                                            .shadow(color: .black.opacity(night ? 0 : 0.14), radius: 1, y: 0.5)
+                                            .matchedGeometryEffect(id: "speed", in: space)
                                     }
                                 }
                                 .contentShape(Rectangle())
@@ -334,6 +275,7 @@ struct HelixEffortPicker: View {
                 }
                 .padding(2)
                 .background(night ? Color.white.opacity(0.1) : .helixTint, in: HelixShape(9, .continuous))
+                .helixMotion(HelixMotion.spring, value: chosen)
                 .disabled(!enabled || persistent)
                 .padding(.bottom, 4)
             }
@@ -426,30 +368,12 @@ struct HelixEffortPicker: View {
         .accessibilityHidden(true)
     }
 
-    private func track(_ scale: EffortScale, point: EffortScale.Point, persistent: Bool) -> some View {
-        let knob = EffortScale.knob
-        return ZStack(alignment: .leading) {
-            // The strands cross under every stop.
-            HelixTwistBar(size: CGSize(width: EffortScale.span, height: 10),
-                          turn: scale.steps.count > 1 ? EffortScale.span / CGFloat((scale.steps.count - 1) * 4) : EffortScale.span / 16,
-                          lit: min(EffortScale.span, max(0, point.x - EffortScale.start)),
-                          ink: persistent ? .white : .helixConversation,
-                          rest: persistent ? Color.white.opacity(0.5) : .helixFaint,
-                          glow: point.value == "persistent" ? 1 : point.stretch)
-                .offset(x: EffortScale.start)
-            // The knob stretches like a drop while it is pulled past Max.
-            HelixShape(knob / 2, .circular)
-                .fill(Color.helixKnob)
-                .overlay(HelixShape(knob / 2, .circular).strokeBorder(
-                    HelixStyle.current.inks ? Color.helixConversation : Color.black.opacity(0.08),
-                    lineWidth: HelixStyle.current.inks ? 1 : 0.5))
-                .shadow(color: .black.opacity(0.24), radius: 2.5, y: 1)
-                .frame(width: knob + (drag == nil ? 0 : point.stretch * 10), height: knob)
-                .offset(x: point.x - knob / 2 - (drag == nil ? 0 : point.stretch * 10))
-        }
-        .frame(width: EffortScale.width, height: EffortScale.height, alignment: .leading)
+    private func track(_ scale: EffortScale, point: EffortScale.Point) -> some View {
+        HelixWindingTrack(x: point.x - EffortScale.start, stop: point.value, stretch: drag == nil ? 0 : point.stretch,
+                       held: drag != nil, size: CGSize(width: EffortScale.span, height: 20), knob: EffortScale.knob,
+                       night: point.value == "persistent" ? 1 : point.stretch)
+        .frame(width: EffortScale.width, height: EffortScale.height, alignment: .center)
         .contentShape(Rectangle())
-        .animation(drag == nil && !reduceMotion ? .spring(response: 0.25, dampingFraction: 0.85) : nil, value: point.x)
         .focusable(enabled)
         .focused($focused)
         .focusEffectDisabled()
@@ -499,7 +423,7 @@ private struct EffortScale {
     static let fixedLevels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
     static let inset: CGFloat = 14
     static let width: CGFloat = 304 - 2 * inset
-    static let height: CGFloat = 28
+    static let height: CGFloat = 36
     static let knob: CGFloat = 18
     static let start: CGFloat = knob / 2
     static let span = width - knob

@@ -33,6 +33,8 @@ struct HelixStyle: Identifiable, Equatable {
     var frame: CGFloat = 1
     var strand: CGFloat = 1.5
     var strandDash: [CGFloat] = []
+    /// Colors along the effort control, from the least to the most.
+    var twist: [Color]
     /// Seconds for one turn of the working strand.
     var turn: Double = 2
     var glow = false
@@ -46,6 +48,13 @@ struct HelixStyle: Identifiable, Equatable {
     var underline = false
     /// System secondary text follows the theme.
     var inks = false
+
+    init(id: String, name: String, colors: HelixColors) {
+        self.id = id
+        self.name = name
+        self.colors = colors
+        twist = [colors.mint, colors.azure, colors.iris]
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
 
@@ -219,6 +228,7 @@ extension HelixStyle {
         style.corner = .painted
         style.frame = 0
         style.strand = 2.4
+        style.twist = [style.colors.mint, style.colors.amber, style.colors.rose]
         style.texture = .grain
         style.decor = .swatches
         style.lift = HelixLift(color: HelixTone.tone(0x5A4628, 0x000000, 0.26, 0.4), x: 4, y: 5)
@@ -243,6 +253,7 @@ extension HelixStyle {
         style.capitals = true
         style.corner = .cut
         style.strand = 1.8
+        style.twist = [style.colors.azure, style.colors.iris, style.colors.rose]
         style.glow = true
         style.texture = .scanlines
         style.decor = .glow
@@ -296,6 +307,7 @@ extension HelixStyle {
         style.radius = 0.45
         style.frame = 2
         style.strand = 2.2
+        style.twist = [style.colors.azure, style.colors.iris, style.colors.rose]
         style.texture = .halftone
         style.lift = HelixLift(color: Color(nsColor: HelixTone.srgb(0xFF5AA5)), x: 4, y: 4)
         style.echo = [HelixEcho(color: Color(nsColor: HelixTone.srgb(0xFF5AA5)), x: 2, y: 2)]

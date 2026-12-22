@@ -39,5 +39,25 @@ import SwiftUI
                          "The \(effort) button is too small for the popover's anchor")
         }
         precondition(sizes("persistent")[0].width > initial[0].width + 20, "The button keeps room for a longer effort")
+        winding()
+    }
+
+    /// A drag turns the strands, and the track must fall asleep after it.
+    static func winding() {
+        let motion = HelixWindingMotion()
+        var now = Date(timeIntervalSinceReferenceDate: 0)
+        func step(_ x: CGFloat, _ stop: String, held: Bool, still: Bool = false) -> HelixWinding {
+            now += 1.0 / 60
+            return motion.step(now, target: x, stop: stop, held: held, turning: false, still: still)
+        }
+        precondition(step(0, "low", held: false).x == 0 && motion.settled, "The knob does not open at its stop")
+        var coil = step(0, "low", held: true)
+        for index in 1...20 { coil = step(CGFloat(index) * 10, index < 10 ? "low" : "high", held: true) }
+        precondition(coil.x > 180 && coil.energy > 0.5 && coil.phase != 0 && coil.waves.count == 1, "A drag does not move the strands")
+        var frames = 0
+        while !motion.settled && frames < 300 { coil = step(129, "high", held: false); frames += 1 }
+        precondition(motion.settled && coil.x == 129 && coil.waves.isEmpty, "The track never falls asleep")
+        coil = step(20, "low", held: true, still: true)
+        precondition(coil.x == 20 && coil.waves.isEmpty && coil.energy == 0 && motion.settled, "Reduce Motion still animates")
     }
 }

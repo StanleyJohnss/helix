@@ -26,7 +26,7 @@ The code is in `macos/UI`: `Theme.swift` (values, `HelixStyle.instrument` and `H
 
 ## Where the app differs from the mockup
 
-- The effort picker keeps its own dark sky in every theme. Only the knob takes the theme's shape and color.
+- The effort picker keeps its own dark sky for Persistent in every theme. Its double helix takes the theme's colors (`HelixStyle.twist`), stroke and print offset, and the knob is a round bead everywhere: the square and cut knobs of the mockup looked crude.
 - The sidebar and the right panel sit flush with the chat behind one line, so cut or painted pane edges and the pane shadow are not drawn. Rows, buttons and the composer keep the theme's shape.
 - Ledger does not set the prompt as a headline.
 - The dotted and dashed sidebar rails are not built.
