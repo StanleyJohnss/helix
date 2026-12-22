@@ -66,9 +66,10 @@ struct HelixDailyPad: View {
             if let turning {
                 page(turning)
                     .rotation3DEffect(.degrees(angle), axis: (x: 1, y: 0, z: 0), anchor: .top, perspective: 0.35)
-                    .opacity(angle < 88 ? 1 : 0)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
+                    // A new leaf starts flat even while the last one is still turning.
+                    .id(turning.id)
             }
             HStack(spacing: 0) {
                 HelixIconButton("arrow.right", "Next card", size: 24, action: turn)

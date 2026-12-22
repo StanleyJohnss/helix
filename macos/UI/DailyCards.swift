@@ -27,7 +27,11 @@ struct HelixDailyCard: Identifiable {
     var source: Source?
 
     var isPhrase: Bool { if case .phrase = page { true } else { false } }
-    var spoken: String { "\(label). \(title). \(text)" }
+    var spoken: String {
+        let words = "\(label). \(title). \(text)"
+        guard case .figure(let number) = page, !words.contains(number) else { return words }
+        return words + " \(number)."
+    }
 
     /// The same local date always opens the same card. Every card appears
     /// before the first one repeats.
@@ -97,8 +101,8 @@ struct HelixDailyCard: Identifiable {
              "Clever Hans seemed to do sums. He was following tiny movements his questioners did not know they made.",
              "Pfungst, Clever Hans", "https://www.gutenberg.org/ebooks/33936"),
         tip("letters", Sketch.berry, "Let it count with code",
-            "Models read tokens, often chunks of words. To count letters or lines, ask for a short script.",
-            "Anthropic glossary", "https://platform.claude.com/docs/en/about-claude/glossary"),
+            "Letters inside words are a known weak spot of language models. Ask for a short script to count them.",
+            "Shin & Kaneko, 2024", "https://arxiv.org/abs/2405.11357"),
         fact("transformer", "2017", .figure("12 h"), "Half a day of training",
              "The first base Transformers trained for 12 hours on 8 GPUs. The paper: “Attention Is All You Need.”",
              "Vaswani et al., 2017", "https://arxiv.org/abs/1706.03762"),
@@ -127,7 +131,7 @@ struct HelixDailyCard: Identifiable {
         phrase("premortem", "Before you ship it",
                "Assume this failed a month from now. What are the three most likely reasons, and what would catch each one early?"),
         fact("breath", "2023", .figure("80.2%"), "Take a deep breath",
-             "An AI that tunes prompts found that line. PaLM 2 scored 71.8% on the same math with “think step by step.”",
+             "An AI-written prompt opens with that line. PaLM 2 got 80.2% in math with it, 71.8% with “think step by step.”",
              "Yang et al., 2023", "https://arxiv.org/abs/2309.03409"),
         tip("interview", Sketch.checks, "Let it interview you",
             "For a big task, have the model ask about what you have not decided yet. Answer the list, then start.",
@@ -137,8 +141,8 @@ struct HelixDailyCard: Identifiable {
              "IBM", "https://www.ibm.com/history/deep-blue"),
         phrase("review", "When you want an honest review",
                "Review this as if someone else wrote it. Start with the biggest problem and quote the exact line."),
-        fact("summer", "1955", .figure("10 × 2"), "AI, planned for one summer",
-             "Ten people, two months: the proposal that named artificial intelligence hoped for “a significant advance.”",
+        fact("summer", "1955", .figure("10 × 2"), "AI’s first summer project",
+             "Ten people, two months. The proposal hoped for “a significant advance” on at least one of AI’s problems.",
              "Dartmouth proposal", "http://jmc.stanford.edu/articles/dartmouth/dartmouth.pdf"),
         tip("quotes", Sketch.lens, "Ask for the exact words",
             "For long documents, ask the model to pull out the relevant quotes first, then answer from them.",
