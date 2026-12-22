@@ -19,6 +19,18 @@ import SwiftUI
             let picker = HelixEffortPicker(model: model, models: [model], selection: .constant(effort)) { _ in }
             return [NSHostingView(rootView: label).fittingSize, NSHostingView(rootView: picker).fittingSize]
         }
+        // Rows follow the catalog, and a speed never resizes the popover.
+        func height(_ tiers: [String], persistent: Bool? = nil, speed: String = "") -> CGFloat {
+            var offered = model
+            offered["speed_tiers"] = tiers.map { ["id": $0, "name": $0.capitalized, "note": ""] as HelixObject }
+            offered["persistent_available"] = persistent
+            let picker = HelixEffortPicker(model: offered, models: [offered], selection: .constant("low"), speed: .constant(speed)) { _ in }
+            return NSHostingView(rootView: picker).fittingSize.height
+        }
+        let bare = height([], persistent: false), one = height(["fast"], persistent: false)
+        precondition(bare < one && one < height(["fast", "ultrafast"], persistent: false), "A speed row is missing")
+        precondition(bare < height([]), "A model without Persistent keeps its row")
+        precondition(height(["fast", "ultrafast"]) == height(["fast", "ultrafast"], speed: "ultrafast"), "A speed moved the track")
         let initial = sizes("low")
         for effort in levels + ["persistent"] {
             let size = sizes(effort)

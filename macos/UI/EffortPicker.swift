@@ -71,7 +71,8 @@ struct HelixEffortLabel: View {
     let effort: String
     let levels: [String]
     let presented: Bool
-    var fast = false
+    /// The place of the chosen speed in the model's list. Zero is the normal one.
+    var speed = 0
     @State private var hovering = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -96,9 +97,12 @@ struct HelixEffortLabel: View {
                 Text(HelixEffortPicker.label(effort))
                     .foregroundStyle(persistent ? Color.helixPersistent : .helixOutput)
                     .contentTransition(.opacity)
-                if fast && !persistent {
-                    Image(systemName: "bolt.fill").font(.system(size: 10)).foregroundStyle(Color.helixAmber)
-                        .padding(.leading, -2)
+                if speed > 0 && !persistent {
+                    HStack(spacing: -1) {
+                        ForEach(0..<min(speed, 2), id: \.self) { _ in Image(systemName: "bolt.fill") }
+                    }
+                    .font(.system(size: 10)).foregroundStyle(Color.helixAmber)
+                    .padding(.leading, -2)
                 }
             }
             .fixedSize()
@@ -120,15 +124,25 @@ struct HelixEffortLabel: View {
     }
 }
 
-/// A fixed frame with the same rows in every state. Nothing here may change
-/// the popover's size, or the track would move under the pointer.
+/// The speeds a model offers this account, from the catalog. Empty is normal.
+struct HelixSpeed: Hashable {
+    let id, name, note: String
+
+    static func offered(by model: HelixObject) -> [HelixSpeed] {
+        model.rows("speed_tiers").map { .init(id: $0.string("id"), name: $0.string("name"), note: $0.string("note")) }
+    }
+}
+
+/// A fixed frame with the same rows for a model. A change of effort or speed
+/// may not change the popover's size, or the track would move under the pointer.
+/// Only what the model offers has a row.
 @MainActor
 struct HelixEffortPicker: View {
     let model: HelixObject
     let models: [HelixObject]
     @Binding var selection: String
     var canChange = true
-    var fast: Binding<Bool> = .constant(false)
+    var speed: Binding<String> = .constant("")
     let chooseModel: (String) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -181,7 +195,6 @@ struct HelixEffortPicker: View {
         if scale.persistent == false { return scale.persistentHint }
         return "Up to 24 hours"
     }
-    private var fastAvailable: Bool { model.flag("fast_available") }
 
     var body: some View {
         let scale = scale
@@ -197,10 +210,10 @@ struct HelixEffortPicker: View {
             HStack(spacing: 4) {
                 modelMenu(ink: ink).padding(.leading, -3)
                 Spacer(minLength: 0)
-                HelixIconButton("arrow.counterclockwise", "Reset to model default", size: 26) { choose(""); fast.wrappedValue = false }
+                HelixIconButton("arrow.counterclockwise", "Reset to model default", size: 26) { choose(""); speed.wrappedValue = "" }
                     .foregroundStyle(secondary)
-                    .disabled(!enabled || selection.isEmpty && !fast.wrappedValue)
-                    .opacity(selection.isEmpty && !fast.wrappedValue ? 0 : 1)
+                    .disabled(!enabled || selection.isEmpty && speed.wrappedValue.isEmpty)
+                    .opacity(selection.isEmpty && speed.wrappedValue.isEmpty ? 0 : 1)
                     .focusEffectDisabled()
                     .padding(.trailing, -6)
             }
@@ -220,24 +233,24 @@ struct HelixEffortPicker: View {
                 .opacity(enabled ? 1 : 0.6)
             ticks(scale, point: point, persistent: night)
 
-            Rectangle().fill(night ? Color.white.opacity(0.14) : .helixLine)
-                .frame(height: 1).padding(.top, 10)
-            option("Fast", icon: "bolt.fill", tint: .helixAmber,
-                   note: persistent ? "Off while Persistent is on"
-                       : fastAvailable ? "Quicker replies, more usage" : "Not available for this model",
-                   isOn: Binding(get: { fast.wrappedValue && fastAvailable && !persistent },
-                                 set: { haptic(); fast.wrappedValue = $0 }),
-                   allowed: fastAvailable && !persistent, night: night)
-                .help(model.string("fast_note"))
-                .padding(.top, 5)
-            option("Persistent", icon: "infinity", tint: .helixSwitch, note: note,
-                   isOn: Binding(get: { selection == "persistent" }, set: { on in
-                       haptic()
-                       let previous = returnEffort.flatMap { scale.steps.contains($0) ? $0 : nil }
-                       choose(on ? "persistent" : previous ?? "")
-                   }),
-                   allowed: scale.persistent != false, night: night)
-                .help(scale.persistentHint)
+            let speeds = HelixSpeed.offered(by: model)
+            // A choice that is no longer offered stays in view until it is changed.
+            let offersPersistent = scale.persistent != false || selection == "persistent"
+            if !speeds.isEmpty || offersPersistent {
+                Rectangle().fill(night ? Color.white.opacity(0.14) : .helixLine)
+                    .frame(height: 1).padding(.top, 10).padding(.bottom, 5)
+            }
+            if !speeds.isEmpty { speedRow(speeds, persistent: persistent, night: night) }
+            if offersPersistent {
+                option("Persistent", icon: "infinity", tint: .helixSwitch, note: note,
+                       isOn: Binding(get: { selection == "persistent" }, set: { on in
+                           haptic()
+                           let previous = returnEffort.flatMap { scale.steps.contains($0) ? $0 : nil }
+                           choose(on ? "persistent" : previous ?? "")
+                       }),
+                       allowed: scale.persistent != false, night: night)
+                    .help(scale.persistentHint)
+            }
         }
         .padding(.horizontal, EffortScale.inset)
         .padding(.top, 9).padding(.bottom, 5)
@@ -280,21 +293,79 @@ struct HelixEffortPicker: View {
         }
     }
 
-    private func option(_ title: String, icon: String, tint: Color, note: String, isOn: Binding<Bool>,
-                        allowed: Bool, night: Bool) -> some View {
+    /// One extra speed is a switch. Several need their names side by side.
+    @ViewBuilder private func speedRow(_ speeds: [HelixSpeed], persistent: Bool, night: Bool) -> some View {
+        let chosen = persistent ? nil : speeds.first { $0.id == speed.wrappedValue }
+        let set = { (id: String) in haptic(); speed.wrappedValue = id }
+        let note = persistent ? "Off while Persistent is on" : chosen.map(Self.describe)
+        if speeds.count == 1 {
+            option(speeds[0].name, icon: "bolt.fill", tint: .helixAmber, note: note ?? Self.describe(speeds[0]),
+                   isOn: Binding(get: { chosen != nil }, set: { set($0 ? speeds[0].id : "") }),
+                   allowed: !persistent, night: night)
+                .help(speeds[0].note)
+        } else {
+            VStack(spacing: 4) {
+                heading("Speed", icon: "bolt.fill", tint: .helixAmber, note: note ?? "Normal speed and usage",
+                        on: chosen != nil, night: night)
+                    .frame(height: 40)
+                HStack(spacing: 0) {
+                    ForEach([HelixSpeed(id: "", name: "Standard", note: "")] + speeds, id: \.id) { item in
+                        let on = item.id == chosen?.id ?? ""
+                        Button { set(item.id) } label: {
+                            Text(verbatim: item.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                                .foregroundStyle(night ? .white.opacity(on ? 1 : 0.78) : on ? Color.helixConversation : .helixMuted)
+                                .padding(.horizontal, 4).frame(maxWidth: .infinity).frame(height: 24)
+                                .background {
+                                    if on {
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(night ? Color.white.opacity(0.18) : .helixSurface)
+                                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .strokeBorder(Color.helixComposerLine, lineWidth: 0.5))
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .accessibilityLabel(item.name + " speed")
+                        .accessibilityAddTraits(on ? .isSelected : [])
+                        .help(item.note)
+                    }
+                }
+                .padding(2)
+                .background(night ? Color.white.opacity(0.1) : .helixTint, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .disabled(!enabled || persistent)
+                .padding(.bottom, 4)
+            }
+            .opacity(persistent ? 0.55 : 1)
+        }
+    }
+
+    private static func describe(_ speed: HelixSpeed) -> String {
+        speed.note.isEmpty ? "Quicker replies, more usage" : speed.note
+    }
+
+    private func heading(_ title: String, icon: String, tint: Color, note: String, on: Bool, night: Bool) -> some View {
         HStack(spacing: 10) {
             Image(systemName: icon).font(.system(size: 12, weight: .medium))
-                .foregroundStyle(isOn.wrappedValue ? (night ? Color.white : tint) : night ? .white.opacity(0.8) : .helixOutput)
+                .foregroundStyle(on ? (night ? Color.white : tint) : night ? .white.opacity(0.8) : .helixOutput)
                 .frame(width: 26, height: 26)
-                .background(night ? Color.white.opacity(0.12) : isOn.wrappedValue ? tint.opacity(0.16) : .helixTint,
+                .background(night ? Color.white.opacity(0.12) : on ? tint.opacity(0.16) : .helixTint,
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(night ? Color.white : .helixConversation)
+                Text(verbatim: title).font(.system(size: 13, weight: .medium)).foregroundStyle(night ? Color.white : .helixConversation)
                 Text(verbatim: note).font(.system(size: 11)).foregroundStyle(night ? Color.white.opacity(0.78) : .helixMuted)
                     .lineLimit(1).truncationMode(.tail)
             }
             Spacer(minLength: 0)
+        }
+    }
+
+    private func option(_ title: String, icon: String, tint: Color, note: String, isOn: Binding<Bool>,
+                        allowed: Bool, night: Bool) -> some View {
+        HStack(spacing: 10) {
+            heading(title, icon: icon, tint: tint, note: note, on: isOn.wrappedValue, night: night)
             Toggle(title, isOn: isOn).labelsHidden().toggleStyle(.switch).controlSize(.small).tint(tint)
                 .disabled(!enabled || !allowed)
         }

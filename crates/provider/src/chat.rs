@@ -4,7 +4,7 @@ use crate::{
     net::{
         NetworkError, SHORT, backoff, body_bytes, decode, diagnostic, identifier, network_error,
     },
-    state::{Account, Availability, Capabilities, Credentials, LIMIT, Model, NO_ASTRA},
+    state::{Account, Availability, Capabilities, Credentials, LIMIT, Model, NO_ASTRA, SpeedTier},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -62,16 +62,8 @@ fn models(body: &Value) -> Result<Vec<Model>> {
                 context_window: m["context_window"].as_u64().filter(|n| *n > 0),
                 capabilities: Capabilities::default(),
                 persistent_reason: None,
-                fast_tier: m["service_tiers"].as_array().and_then(|tiers| {
-                    let tier = tiers.iter().find(|t| {
-                        t["name"]
-                            .as_str()
-                            .is_some_and(|name| name.eq_ignore_ascii_case("fast"))
-                    })?;
-                    let id = tier["id"].as_str().filter(|id| !id.is_empty())?;
-                    let note = tier["description"].as_str().unwrap_or_default();
-                    Some((id.into(), note.into()))
-                }),
+                speed_tiers: speeds(&m["service_tiers"]),
+                fast_tier: None,
                 slug: slug.into(),
                 display_name: m["display_name"]
                     .as_str()
@@ -81,6 +73,29 @@ fn models(body: &Value) -> Result<Vec<Model>> {
             })
         })
         .collect())
+}
+
+/// The normal speed is the absence of a tier, so an entry for it is left out.
+fn speeds(tiers: &Value) -> Vec<SpeedTier> {
+    let mut found: Vec<SpeedTier> = vec![];
+    for tier in tiers.as_array().into_iter().flatten() {
+        let text = |key: &str| tier[key].as_str().unwrap_or_default().trim().to_owned();
+        let (id, name) = (text("id"), text("name"));
+        if id.is_empty()
+            || name.is_empty()
+            || ["auto", "default", "standard"].contains(&id.as_str())
+            || found.iter().any(|t| t.id == id)
+        {
+            continue;
+        }
+        found.push(SpeedTier {
+            id,
+            name,
+            note: text("description"),
+            refused: false,
+        });
+    }
+    found
 }
 
 fn prepare(mut body: Value, model: &Model) -> Result<Value> {
@@ -122,18 +137,12 @@ fn prepare(mut body: Value, model: &Model) -> Result<Value> {
             "Native Persistent requires a 24h deadline and no effort setting."
         );
     }
-    // Callers ask for Fast by name. Only the catalog knows the tier's id, and a
-    // model that lost the tier continues at its normal speed.
+    // A model that lost the tier continues at its normal speed. Only a tier
+    // from the catalog is ever sent.
     if let Some(tier) = body.get("service_tier") {
-        ensure!(
-            tier == "fast" && !persistent,
-            "ChatGPT plan usage supports only the Fast tier, without Persistent."
-        );
-        match model.fast() {
-            Some(id) => body["service_tier"] = json!(id),
-            None => {
-                body.as_object_mut().unwrap().remove("service_tier");
-            }
+        ensure!(!persistent, "Persistent has no speed setting.");
+        if !model.speeds().any(|t| tier == t.id.as_str()) {
+            body.as_object_mut().unwrap().remove("service_tier");
         }
     }
     // Use the same catalog choice for routing and self-identification, on every request.
@@ -220,7 +229,7 @@ enum OptionalFeature {
     Summary,
     Search,
     Sources,
-    Fast,
+    Speed,
 }
 
 impl OptionalFeature {
@@ -254,7 +263,7 @@ impl OptionalFeature {
                 include.retain(|v| v != SOURCES);
                 return count != include.len();
             }
-            Self::Fast => {
+            Self::Speed => {
                 return body
                     .as_object_mut()
                     .unwrap()
@@ -484,7 +493,7 @@ impl Failure {
                 || detail.contains("service_tier")
                 || detail.contains("service tier"))
         {
-            return Some(OptionalFeature::Fast);
+            return Some(OptionalFeature::Speed);
         }
         if body["reasoning"]["summary"] == "auto"
             && (field == "reasoning.summary"
@@ -925,6 +934,12 @@ impl Provider {
                     model.capabilities = previous.capabilities.clone();
                     model.persistent_reason = previous.persistent_reason.clone();
                     if refresh == Catalog::IfStale {
+                        for tier in &mut model.speed_tiers {
+                            tier.refused = previous
+                                .speed_tiers
+                                .iter()
+                                .any(|t| t.id == tier.id && t.refused);
+                        }
                         continue;
                     }
                     // A catalog refresh allows a fresh attempt. Only an
@@ -935,9 +950,6 @@ impl Provider {
                     }
                     if matches!(model.capabilities.web_search, Availability::Unavailable) {
                         model.capabilities.web_search = Availability::NotTested;
-                    }
-                    if matches!(model.capabilities.fast, Availability::Unavailable) {
-                        model.capabilities.fast = Availability::NotTested;
                     }
                     if matches!(model.capabilities.search_sources, Availability::Unavailable) {
                         model.capabilities.search_sources = Availability::NotTested;
@@ -1092,8 +1104,10 @@ impl Provider {
                         Some(OptionalFeature::Sources) => {
                             model.capabilities.search_sources = Availability::Unavailable
                         }
-                        Some(OptionalFeature::Fast) => {
-                            model.capabilities.fast = Availability::Unavailable
+                        Some(OptionalFeature::Speed) => {
+                            for tier in &mut model.speed_tiers {
+                                tier.refused |= body["service_tier"] == tier.id.as_str();
+                            }
                         }
                         None => {}
                     }

@@ -49,7 +49,7 @@ enum HelixDialog: Identifiable {
     @Published var foldedRequests = Set<String>()
     @Published var model = ""
     @Published var effort = ""
-    @Published var fast = false
+    @Published var speed = ""
     fileprivate var selectionLoaded = false
     var mode: String { effort == "persistent" ? "persistent" : "local" }
     @Published var sending = false
@@ -248,6 +248,18 @@ enum HelixDialog: Identifiable {
                 "effort_levels": [String](), "persistent_available": false, "unavailable": true]
     }
 
+    /// The plan decides what the picker offers. Without an answer it keeps the
+    /// last known models, so a failure needs no message.
+    func refreshModels() {
+        guard connected, provider.flag("connected"), let account = provider["account"] as? String else { return }
+        Task { if (try? await transport.send("provider.refresh", ["account": account])) != nil { reload() } }
+    }
+
+    /// A speed costs more, so one that left the picker never returns by itself.
+    private func dropSpeed(_ draft: HelixDraft, for model: HelixObject) {
+        if !HelixSpeed.offered(by: model).contains(where: { $0.id == draft.speed }) { draft.speed = "" }
+    }
+
     func selectModel(_ slug: String) {
         guard let id = threadID, current, active == nil, !otherAccount,
               let model = provider.rows("models").first(where: { $0.string("slug") == slug }) else { return }
@@ -257,6 +269,7 @@ enum HelixDialog: Identifiable {
             ? model["persistent_available"] as? Bool != false
             : model.strings("effort_levels").contains(draft.effort)
         if !supported { draft.effort = "" }
+        dropSpeed(draft, for: model)
         draft.model = slug
     }
 
@@ -290,7 +303,7 @@ enum HelixDialog: Identifiable {
         if let last = runs.last(where: { $0.string("parent").isEmpty }) {
             draft.model = last.string("model")
             draft.effort = last.string("mode") == "persistent" ? "persistent" : last.string("effort")
-            draft.fast = last.flag("fast")
+            draft.speed = last.string("speed")
         }
     }
 
@@ -827,7 +840,8 @@ enum HelixDialog: Identifiable {
                 "model": model, "files": files
             ]
             if draft.mode == "local" && !draft.effort.isEmpty { args["effort"] = draft.effort }
-            if draft.mode == "local" && draft.fast && selectedModel.flag("fast_available") { args["fast"] = true }
+            dropSpeed(draft, for: selectedModel)
+            if draft.mode == "local", !draft.speed.isEmpty { args["speed"] = draft.speed }
             let initial = composingNewChat
             if initial || thread.flag("empty") { args["auto_title"] = true }
             if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
@@ -1032,7 +1046,7 @@ extension HelixSession {
                 text: draft.text, files: draft.files, mode: draft.mode,
                 row: draft.pinned ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
                 effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String,
-                model: draft.selectionLoaded ? draft.model : nil, fast: draft.fast
+                model: draft.selectionLoaded ? draft.model : nil, speed: draft.speed
             )
         }
         let pending = Set(questions.map(\.recordID))
@@ -1063,7 +1077,7 @@ extension HelixSession {
                 draft.model = item.model ?? ""
                 draft.selectionLoaded = item.model != nil || item.unsent == true || !(item.effort ?? "").isEmpty
                 draft.effort = item.effort ?? (item.mode == "persistent" ? "persistent" : "")
-                draft.fast = item.fast ?? false
+                draft.speed = item.speed ?? (item.fast == true ? "priority" : "")
                 draft.expanded = item.expanded
                 draft.questionID = item.question
                 draft.visibleRow = item.row

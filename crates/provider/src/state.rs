@@ -126,8 +126,19 @@ pub(crate) struct Capabilities {
     pub persistent: Availability,
     #[serde(default)]
     pub reasoning_summary: Availability,
+}
+
+/// A speed the account's catalog offers for a model. The catalog names and
+/// describes it, so a new one needs no change here.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct SpeedTier {
+    pub id: String,
+    pub name: String,
     #[serde(default)]
-    pub fast: Availability,
+    pub note: String,
+    /// ChatGPT refused it although the catalog lists it.
+    #[serde(default)]
+    pub refused: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -148,8 +159,10 @@ pub(crate) struct Model {
     pub capabilities: Capabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_reason: Option<String>,
-    /// The catalog's id and description of the tier it calls Fast.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub speed_tiers: Vec<SpeedTier>,
+    /// The id and note of the only tier that earlier versions kept.
+    #[serde(default, skip_serializing)]
     pub fast_tier: Option<(String, String)>,
 }
 
@@ -197,11 +210,8 @@ impl Model {
         }
     }
 
-    pub fn fast(&self) -> Option<&str> {
-        self.fast_tier
-            .as_ref()
-            .filter(|_| !matches!(self.capabilities.fast, Availability::Unavailable))
-            .map(|(id, _)| id.as_str())
+    pub fn speeds(&self) -> impl Iterator<Item = &SpeedTier> {
+        self.speed_tiers.iter().filter(|tier| !tier.refused)
     }
 
     fn check_reasoning(&self, reasoning: &Value) -> Result<()> {
@@ -230,8 +240,9 @@ impl Model {
             "effort_levels":efforts,"default_effort":default,
             "context_window":self.context_window,"capabilities":self.capabilities,
             "persistent_available":self.persistent_available(),"persistent_reason":self.persistent_reason,
-            "fast_available":self.fast().is_some(),
-            "fast_note":self.fast_tier.as_ref().map(|(_, note)| note)
+            "speed_tiers":self.speeds()
+                .map(|tier| json!({"id":tier.id,"name":tier.name,"note":tier.note}))
+                .collect::<Vec<_>>()
         })
     }
 }
@@ -451,6 +462,19 @@ impl State {
             "Invalid ChatGPT host registration."
         );
         for account in &mut registry.accounts {
+            // Until the next catalog, keep the speed that was already offered.
+            for model in &mut account.models {
+                if let Some((id, note)) = model.fast_tier.take()
+                    && model.speed_tiers.is_empty()
+                {
+                    model.speed_tiers.push(SpeedTier {
+                        id,
+                        name: "Fast".into(),
+                        note,
+                        refused: false,
+                    });
+                }
+            }
             if let Some(model) = account.models.iter_mut().find(|m| m.is_astra()) {
                 model.capabilities = account.capabilities.clone();
                 model.persistent_reason = account.persistent_reason.clone();

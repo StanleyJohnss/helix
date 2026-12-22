@@ -505,8 +505,8 @@ async fn simultaneous_agents_renew_once_and_restore_the_same_registration() -> R
     );
     // Registrations saved before effort selection have only these model fields.
     let mut legacy: Value = serde_json::from_str(&metadata)?;
-    legacy["accounts"][0]["models"] =
-        json!([{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra"}]);
+    legacy["accounts"][0]["models"] = json!([{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra",
+            "fast_tier":["priority","2x speed"]}]);
     std::fs::write(&registry, serde_json::to_vec(&legacy)?)?;
     let reopened = Provider::open(root.path(), server.http(), vault)?;
     assert!(reopened.0.state.host == host && reopened.status()["account"] == account.id);
@@ -519,6 +519,10 @@ async fn simultaneous_agents_renew_once_and_restore_the_same_registration() -> R
         json!(["low", "medium", "high", "xhigh", "max"])
     );
     assert!(reopened.status()["persistent_available"].is_null());
+    assert_eq!(
+        reopened.status()["models"][0]["speed_tiers"],
+        json!([{"id":"priority","name":"Fast","note":"2x speed"}])
+    );
     let fresh = reopened.0.state.get(&account.id)?;
     assert!(reopened.credentials(&fresh).await?.refresh_token == "new-refresh");
     Ok(())
@@ -1450,15 +1454,17 @@ async fn unsupported_optional_fields_retry_only_before_work_without_changing_the
 }
 
 #[tokio::test]
-async fn fast_uses_the_catalog_tier_and_a_refusal_continues_at_normal_speed() -> Result<()> {
+async fn speeds_come_from_the_catalog_and_a_refusal_continues_at_normal_speed() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
     server.push(200,json!({"models":[{"visibility":"list","slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra",
-        "service_tiers":[{"id":"priority","name":"Fast","description":"2x speed, increased usage"}]}]}));
+        "service_tiers":[{"id":"default","name":"Standard"},
+            {"id":"priority","name":"Fast","description":"2x speed, increased usage"},
+            {"id":"ultrafast","name":"Ultrafast"},{"id":"ultrafast","name":"Again"},{"name":"No id"}]}]}));
     let status = provider.command("models", json!({})).await?;
-    assert_eq!(status["models"][0]["fast_available"], true);
     assert_eq!(
-        status["models"][0]["fast_note"],
-        "2x speed, increased usage"
+        status["models"][0]["speed_tiers"],
+        json!([{"id":"priority","name":"Fast","note":"2x speed, increased usage"},
+            {"id":"ultrafast","name":"Ultrafast","note":""}])
     );
     let output = json!([{"type":"message","content":[{"text":"Done"}]}]);
     server.complete(output.clone(), Value::Null);
@@ -1466,22 +1472,24 @@ async fn fast_uses_the_catalog_tier_and_a_refusal_continues_at_normal_speed() ->
         400,
         json!({"error":{"code":"unsupported_parameter","param":"service_tier"}}),
     );
-    server.complete(output.clone(), Value::Null);
-    server.complete(output, Value::Null);
-    let body = json!({"input":[],"service_tier":"fast"});
+    for _ in 0..3 {
+        server.complete(output.clone(), Value::Null);
+    }
+    let body = json!({"input":[],"service_tier":"priority"});
     for _ in 0..3 {
         run(&provider, &account, body.clone()).await?;
     }
-    assert!(
-        run(
-            &provider,
-            &account,
-            json!({"input":[],"service_tier":"flex"})
-        )
-        .await
-        .is_err()
+    // Refusing one speed leaves the other.
+    run(
+        &provider,
+        &account,
+        json!({"input":[],"service_tier":"ultrafast"}),
+    )
+    .await?;
+    assert_eq!(
+        provider.status()["models"][0]["speed_tiers"],
+        json!([{"id":"ultrafast","name":"Ultrafast","note":""}])
     );
-    assert_eq!(provider.status()["models"][0]["fast_available"], false);
     let calls = server.calls.lock().unwrap();
     let tiers: Vec<_> = calls[1..]
         .iter()
@@ -1493,7 +1501,8 @@ async fn fast_uses_the_catalog_tier_and_a_refusal_continues_at_normal_speed() ->
             json!("priority"),
             json!("priority"),
             Value::Null,
-            Value::Null
+            Value::Null,
+            json!("ultrafast")
         ]
     );
     Ok(())

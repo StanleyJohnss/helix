@@ -1099,11 +1099,11 @@ async fn first_send_is_atomic_idempotent_and_pins_the_requested_model_and_effort
 }
 
 #[tokio::test]
-async fn fast_covers_the_whole_task_and_needs_a_model_that_offers_it() -> Result<()> {
+async fn a_speed_covers_the_whole_task_and_needs_a_model_that_offers_it() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
     let mut args = json!({"thread":uuid(),"project":null,"text":"Read these notes","mode":"persistent",
-        "model":"gpt-6.3-astra","fast":true});
+        "model":"gpt-6.3-astra","speed":"ultrafast"});
     for (mode, model) in [("persistent", "gpt-6.3-astra"), ("local", "fixture-mini")] {
         args["mode"] = json!(mode);
         args["model"] = json!(model);
@@ -1114,9 +1114,15 @@ async fn fast_covers_the_whole_task_and_needs_a_model_that_offers_it() -> Result
         );
     }
     args["model"] = json!("gpt-6.3-astra");
-    for fast in [true, false] {
+    args["speed"] = json!("unlisted");
+    assert!(
+        commands::handle(&app, "chat.start", &args, &uuid())
+            .await
+            .is_err()
+    );
+    for speed in [json!("ultrafast"), json!("priority"), Value::Null] {
         args["thread"] = json!(uuid());
-        args["fast"] = json!(fast);
+        args["speed"] = speed.clone();
         let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
         let run = required(&started, "run")?;
         let owner = app.transaction(|db| {
@@ -1138,8 +1144,16 @@ async fn fast_covers_the_whole_task_and_needs_a_model_that_offers_it() -> Result
             let request = inference::request(&Run::get(&db, id)?, &db, &app)?;
             assert_eq!(
                 request.get("service_tier"),
-                fast.then(|| json!("fast")).as_ref()
+                Some(&speed).filter(|v| !v.is_null())
             );
+        }
+        // A task from an earlier version saved only that it was fast.
+        if speed == "priority" {
+            db.execute(
+                "UPDATE events SET data=json_set(json_remove(data,'$.speed'),'$.fast',json('true')) WHERE run=? AND kind='user'",
+                [run],
+            )?;
+            assert_eq!(Run::get(&db, &child)?.speed.as_deref(), Some("priority"));
         }
     }
     Ok(())

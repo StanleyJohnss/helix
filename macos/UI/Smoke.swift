@@ -81,6 +81,7 @@ import SwiftUI
                             } else if surface == "effort" {
                                 HelixEffortPicker(model: session.selectedModel, models: session.provider.rows("models"),
                                                   selection: .constant(step.string("effort", "persistent")),
+                                                  speed: .constant(step.string("speed")),
                                                   chooseModel: session.selectModel)
                             } else if surface == "activity" {
                                 HelixSidePanel(session: session, inspector: session.activityPanel ?? .activityList)

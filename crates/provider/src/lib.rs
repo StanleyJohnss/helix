@@ -120,6 +120,12 @@ impl Provider {
                 self.catalog(&state.selected(&args)?, chat::Catalog::CheckAgain)
                     .await?
             }
+            // The picker asks each time it opens. A plan can change at any
+            // moment, and a recent catalog answers without a request.
+            "refresh" => {
+                self.catalog(&state.selected(&args)?, chat::Catalog::IfStale)
+                    .await?
+            }
             "acknowledge" => state.acknowledge()?,
             "resume" => {
                 let account = state.selected(&args)?;

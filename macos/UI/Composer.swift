@@ -53,9 +53,25 @@ struct HelixComposer: View {
         }
         return draft.effort.isEmpty ? fallback : draft.effort
     }
-    private var fast: Bool {
-        guard selectedEffort != "persistent" else { return false }
-        return active?.flag("fast") ?? (draft.fast && session.selectedModel.flag("fast_available"))
+    private var speeds: [HelixSpeed] { HelixSpeed.offered(by: session.selectedModel) }
+    private var speed: HelixSpeed? {
+        guard selectedEffort != "persistent" else { return nil }
+        let id = active.map { $0.string("speed") } ?? draft.speed
+        return speeds.first { $0.id == id }
+    }
+    private var speedRank: Int {
+        guard let speed, let index = speeds.firstIndex(of: speed) else { return 0 }
+        return index + 1
+    }
+    private var modelSummary: String {
+        let effort = modelName + ", " + HelixEffortPicker.label(selectedEffort)
+        return speed.map { effort + ", " + $0.name } ?? effort
+    }
+    private var pickedEffort: Binding<String> {
+        Binding(get: { active == nil ? draft.effort : selectedEffort }, set: { if active == nil { draft.effort = $0 } })
+    }
+    private var pickedSpeed: Binding<String> {
+        Binding(get: { speed?.id ?? "" }, set: { if active == nil { draft.speed = $0 } })
     }
     private var hasMessage: Bool {
         !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.files.isEmpty
@@ -69,6 +85,31 @@ struct HelixComposer: View {
         if session.selectedQuestion != nil { return "Add a separate message…" }
         if active.string("status") == "waiting" { return "Write to wake Helix…" }
         return "Add to this run…"
+    }
+
+    private func modelButton(_ canChange: Bool) -> some View {
+        Button { showModel = true } label: {
+            HelixEffortLabel(model: modelName, effort: selectedEffort,
+                             levels: session.selectedModel.strings("effort_levels"), presented: showModel,
+                             speed: speedRank)
+        }
+        .buttonStyle(.plain)
+        .help(canChange ? "Choose a model and reasoning effort" : "Model and effort are fixed for this task.")
+        .accessibilityLabel("Model and reasoning effort")
+        .accessibilityValue(modelSummary)
+        .keyboardShortcut("e", modifiers: [.command, .shift])
+        .overlay(alignment: .trailing) {
+            Color.clear.frame(width: HelixEffortLabel.anchorWidth).allowsHitTesting(false).accessibilityHidden(true)
+                .popover(isPresented: $showModel, arrowEdge: .top) {
+                    HelixEffortPicker(
+                        model: session.selectedModel, models: session.provider.rows("models"),
+                        selection: pickedEffort,
+                        canChange: canChange,
+                        speed: pickedSpeed, chooseModel: session.selectModel
+                    )
+                }
+        }
+        .onChange(of: showModel) { _, open in if open { session.refreshModels() } }
     }
 
     private var sendingWakesTimer: Bool {
@@ -264,27 +305,7 @@ struct HelixComposer: View {
             HelixUsageControl(session: session)
                 .padding(.trailing, 4)
 
-            Button { showModel = true } label: {
-                HelixEffortLabel(model: modelName, effort: selectedEffort,
-                                 levels: session.selectedModel.strings("effort_levels"), presented: showModel, fast: fast)
-            }
-            .buttonStyle(.plain)
-            .help(canChange ? "Choose a model and reasoning effort" : "Model and effort are fixed for this task.")
-            .accessibilityLabel("Model and reasoning effort")
-            .accessibilityValue(modelName + ", " + HelixEffortPicker.label(selectedEffort) + (fast ? ", Fast" : ""))
-            .keyboardShortcut("e", modifiers: [.command, .shift])
-            .overlay(alignment: .trailing) {
-                Color.clear.frame(width: HelixEffortLabel.anchorWidth).allowsHitTesting(false).accessibilityHidden(true)
-                    .popover(isPresented: $showModel, arrowEdge: .top) {
-                        HelixEffortPicker(
-                            model: session.selectedModel, models: session.provider.rows("models"),
-                            selection: Binding(get: { active == nil ? draft.effort : selectedEffort },
-                                               set: { if active == nil { draft.effort = $0 } }),
-                            canChange: canChange,
-                            fast: Binding(get: { fast }, set: { if active == nil { draft.fast = $0 } }), chooseModel: session.selectModel
-                        )
-                    }
-            }
+            modelButton(canChange)
 
             Spacer().frame(width: 8)
 
