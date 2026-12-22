@@ -20,7 +20,7 @@ import SwiftUI
         if taskID != nil { return "Show this task’s files in Finder" }
         if session.active != nil { return "Finish or stop this task before changing its project." }
         if !available { return "The project is fixed for this chat." }
-        return project?.string("path") ?? "Link this chat to a project"
+        return project?.folderHint ?? "Link this chat to a project"
     }
 
     var body: some View {
@@ -81,7 +81,7 @@ import SwiftUI
         .accessibilityLabel(taskID != nil ? hint : project == nil ? "Choose project" : "Project, " + title)
         .popover(isPresented: $pinned, arrowEdge: inHeader ? .top : .bottom) { choices }
         .disabled(!available && taskID == nil && !(inHeader && project != nil))
-        .help(inHeader && project != nil ? project?.string("path") ?? hint : hint)
+        .help(inHeader && project != nil ? project?.folderHint ?? hint : hint)
         .onChange(of: available) { _, enabled in if !enabled { dismiss() } }
     }
 
@@ -95,9 +95,14 @@ import SwiftUI
                     session.newChat(in: project.recordID)
                 }
                 .disabled(!session.connected)
+                Button("Project Folders…", systemImage: "folder.badge.plus") {
+                    dismiss()
+                    session.dialog = .projectFolders(project)
+                }
+                .disabled(!session.connected)
                 Button("Show in Finder", systemImage: "folder") {
                     dismiss()
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.string("path"))])
+                    project.revealFolders()
                 }
                 if available {
                     Button("Unlink Project", systemImage: "link") {
@@ -169,6 +174,6 @@ private struct HelixProjectChoice: View {
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hover = $0 }
-        .help(item.string("path"))
+        .help(item.folderHint)
     }
 }

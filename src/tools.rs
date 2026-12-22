@@ -62,7 +62,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     list.push(tool(
         "workspace",
         "op:'bash' takes command. op:'code' takes script (QuickJS body), e.g. return bash('pwd'). Sync bash(command), patch(diff), tool(name,args). Return or print selected output. Long commands and downloads: background:true (no &). Use returned job in wait {for:'job:ID'}. Also patch, image, wait_file, fetch (Cargo), snapshot, fork. See help by topic.",
-        json!({"op":text,"command":text,"script":text,"action":text,"fork":text,"background":{"type":"boolean"}}),
+        json!({"op":text,"command":text,"script":text,"action":text,"fork":text,"folder":text,"background":{"type":"boolean"}}),
     ));
     if r.protected {
         return list;
@@ -380,6 +380,10 @@ pub async fn execute_with_preview(
         "workspace" => {
             match helix_worker::operation(&a)? {
                 helix_worker::Operation::Version => {
+                    ensure!(
+                        a["folder"].is_null() && r.folder.is_none(),
+                        "Snapshots and forks apply to the primary folder only"
+                    );
                     return workspace::execute(app, r, a, cancel).await;
                 }
                 helix_worker::Operation::Edit => workspace::baseline(app, r, cancel).await?,
@@ -540,7 +544,11 @@ async fn spawn_child(
             parent.check(db)?;
             let remaining = available(db, &app.root, &parent)?;
             let id = id.as_str();
-            let cwd = receipt["path"].as_str().or_else(|| parent.cwd.to_str());
+            // A linked folder selected for one Code Mode invocation is not
+            // the child's primary workspace or its snapshot baseline.
+            let cwd = receipt["path"]
+                .as_str()
+                .or_else(|| parent.cwd.to_str().filter(|_| parent.folder.is_none()));
             let fork = receipt["fork"].as_str().or(parent.fork.as_deref());
             let budget = requested.map_or((remaining / 2).max(1), |n| n.min(remaining));
             // Reserve the child's share so the lead and all children together
@@ -555,7 +563,7 @@ async fn spawn_child(
             );
             db.execute(
             "INSERT INTO runs(id,thread,parent,root_run,cwd,account,gmail,mode,effort,model,context_window,grants,status,started,budget,instructions,scheduled,fork)
-             SELECT ?1,thread,id,root_run,?5,account,gmail,mode,effort,model,context_window,'[]','ready',?2,?3,instructions,scheduled,?6 FROM runs WHERE id=?4",
+             SELECT ?1,thread,id,root_run,coalesce(?5,cwd),account,gmail,mode,effort,model,context_window,'[]','ready',?2,?3,instructions,scheduled,?6 FROM runs WHERE id=?4",
             params![id, now(), budget, parent.id, cwd, fork],
         )?;
             let child = Run::get(db, id)?;

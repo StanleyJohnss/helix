@@ -110,7 +110,8 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
                 db.execute("UPDATE service_settings SET protected=? WHERE singleton=1", [enabled])?;
                 json!({"enabled":enabled})
             }
-            "project.create" => new_project(app, db, a)?,
+            "project.create" => folders::create(app, db, a)?,
+            "project.folders" => folders::edit(app, db, a, &mut retired)?,
             "thread.create" => chats::create(db, &a["project"], a["title"].as_str().unwrap_or("New Chat"))?,
             "chat.start" => {
                 // First send and its thread are one transaction. A rejected
@@ -220,7 +221,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         let extensions = std::mem::take(&mut *app.extensions.lock());
         extensions.shutdown().await;
     }
-    if matches!(cmd, "thread.delete" | "project.delete") {
+    if !retired.is_empty() {
         // Detach the original and its reviewed copy together. A new project
         // can be opened at the same path while the old processes exit.
         let closing: Vec<_> = {
@@ -233,6 +234,8 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         for closed in closing {
             closed.await;
         }
+    }
+    if matches!(cmd, "thread.delete" | "project.delete") {
         tips::prune(app)?;
         helix_memory::collect(&app.db.lock(), &app.root)?;
     }
@@ -416,47 +419,6 @@ pub fn validate_accounts(app: &Service, a: &Value) -> Result<(String, Value)> {
     Ok((account.to_owned(), model))
 }
 
-fn new_project(app: &Service, db: &Connection, a: &Value) -> Result<Value> {
-    let name = required(a, "name")?.trim();
-    ensure!(name.chars().count() <= 120, "Choose a shorter project name");
-    let id = uuid();
-    let path = if let Some(dir) = a["path"].as_str().filter(|v| !v.is_empty()) {
-        let path = Path::new(dir)
-            .canonicalize()
-            .context("Cannot open this project folder")?;
-        ensure!(
-            path.is_dir() && !app.root.starts_with(&path) && !path.starts_with(&app.root),
-            "Select a separate project folder"
-        );
-        if app.fixture {
-            ensure!(
-                path.starts_with("/private/tmp")
-                    || path.starts_with(std::env::temp_dir().canonicalize()?),
-                "Test projects must be temporary"
-            );
-        }
-        helix_worker::project_root(&path, &app.root)?
-    } else {
-        let path = app.root.join("projects").join(&id).join("workspace");
-        fs::create_dir_all(&path)?;
-        path.canonicalize()?
-    };
-    for other in rows(db, "SELECT json_quote(path) FROM projects", [])? {
-        let other = Path::new(s(&other));
-        ensure!(
-            !path.starts_with(other) && !other.starts_with(&path),
-            "This folder overlaps an existing project"
-        );
-    }
-    let path = path.to_str().context("Choose a UTF-8 path")?;
-    let at = now();
-    db.execute(
-        "INSERT INTO projects VALUES(?,?,?,?)",
-        params![id, name, path, at],
-    )?;
-    Ok(json!({"id":id,"name":name,"path":path,"created":at}))
-}
-
 pub fn new_thread(db: &Connection, project: &str, title: &str) -> Result<Value> {
     chats::create(db, &json!(project), title)
 }
@@ -494,6 +456,9 @@ fn remove(
                 retired.push(copy);
             }
             retired.push(PathBuf::from(path));
+        }
+        for folder in folders::paths(db, id)? {
+            folders::retire(app, id, s(&folder), retired);
         }
         helix_calendar::delete_project(db, id)?;
         helix_memory::delete_project(db, &app.root, id)?;
@@ -543,7 +508,7 @@ pub fn read_local(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn project_guidance(file: &Path) -> String {
+pub(super) fn project_guidance(file: &Path) -> String {
     const PREFIX: usize = 128 * 1024;
     // Project files are writable by confined jobs, and this read runs in
     // the unconfined service. Refuse a symlinked AGENTS.md so a job cannot
@@ -678,6 +643,10 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     drop(profiles);
     let id = uuid();
     let at = now();
+    // Bind before inserting this run so clean copies can refresh while idle.
+    if let Some(project) = scope[0].as_str() {
+        folders::bind(app, db, project, &id)?;
+    }
     db.execute(
         "INSERT INTO runs(id,thread,root_run,cwd,account,gmail,mode,effort,model,context_window,grants,status,started,budget,instructions,scheduled)
         VALUES(?,?,?,?,?,?,?,?,?,?,'[]','ready',?,2048,?,?)",
@@ -846,7 +815,9 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     }
     let mut projects = rows(
         &db,
-        "SELECT json_object('id',id,'name',name,'path',path,'created',created) FROM projects ORDER BY created,rowid",
+        "SELECT json_object('id',id,'name',name,'path',path,'created',created,
+                'folders',json((SELECT json_group_array(path ORDER BY rowid) FROM project_folders WHERE project=projects.id)))
+         FROM projects ORDER BY created,rowid",
         [],
     )?;
     for project in &mut projects {

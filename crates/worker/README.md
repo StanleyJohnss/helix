@@ -35,6 +35,8 @@ A failed check leaves any already completed edit in place. Read back the result 
 
 ## Snapshots and forks
 
+For a project with linked folders, pass the exact `folder` value from the task’s folder list to `workspace` for Bash, Code Mode, patch, image, wait_file or fetch. The service resolves it to that task’s working directory for the folder, including in protected mode and background jobs. Nested calls inherit the selection. Linked folders are shared across agents and remain separate from snapshots and forks, which cover the primary folder.
+
 Use these operations through `workspace` or `tool("workspace", args)`. The service saves a baseline on demand before a command, edit, extension operation, delegation or request for workspace history. A conversation alone does not scan the project. For projects under review, history and merges operate on the working copy. Applying changes to the original still requires Review Changes. The baseline includes the owner's uncommitted and untracked sources. The private Git store requires `/usr/bin/git`. It records actual bytes, symlink targets and executable bits. Project branches, commits and the index stay unchanged.
 
 | Operation | Action | Fields and result |

@@ -5,13 +5,39 @@ import SwiftUI
     @ObservedObject var session: HelixSession
     let dialog: HelixDialog
     @State private var name = ""
-    @State private var directory: URL?
+    @State private var directories: [String]
+
+    init(session: HelixSession, dialog: HelixDialog) {
+        self.session = session
+        self.dialog = dialog
+        if case .projectFolders(let project) = dialog {
+            _directories = State(initialValue: project.folderPaths)
+        } else {
+            _directories = State(initialValue: [])
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             switch dialog {
             case .newProject, .linkProject:
                 create
+            case .projectFolders(let project):
+                Label("Project Folders", systemImage: "folder")
+                    .font(.title2.weight(.semibold))
+                Text(project.string("name")).lineLimit(1)
+                folders(project)
+                HStack {
+                    Spacer()
+                    cancel
+                    Button("Save") {
+                        let args: HelixObject = ["project": project.recordID, "previous": project.strings("folders"),
+                                                 "folders": Array(directories.dropFirst())]
+                        session.request("project.folders", args, key: "folders") { _ in session.dialog = nil }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!session.connected || directories == project.folderPaths || session.working.contains("folders"))
+                }
             case .update:
                 HelixUpdateDetails(session: session)
             case .deleteProject(let project):
@@ -44,38 +70,14 @@ import SwiftUI
             TextField("Project name", text: $name)
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.large)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(directory?.path ?? "New folder managed by Helix")
-                        .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-                    Spacer()
-                    Button("Choose…") {
-                        let panel = NSOpenPanel()
-                        panel.canChooseDirectories = true
-                        panel.canChooseFiles = false
-                        panel.allowsMultipleSelection = false
-                        panel.prompt = "Select Folder"
-                        guard panel.runModal() == .OK, let url = panel.url else { return }
-                        directory = url
-                        if name.isEmpty { name = url.lastPathComponent }
-                    }
-                    if directory != nil {
-                        HelixIconButton("xmark.circle", "Use a new folder", size: 24) { directory = nil }
-                    }
-                }
-                Text("Astra can run commands and edit files in this folder.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(12)
-            .background(.quaternary, in: HelixShape(10))
+            folders(nil)
             HStack {
                 Spacer()
                 cancel
                 let validName = name.trimmingCharacters(in: .whitespacesAndNewlines)
                 Button(linking == nil ? "Create Project" : "Create and Link") {
-                    session.newProject(name: validName, path: directory?.path, forChat: linking)
+                    session.newProject(name: validName, path: directories.first,
+                                       folders: Array(directories.dropFirst()), forChat: linking)
                 }
                     .keyboardShortcut(.defaultAction)
                     .disabled(validName.isEmpty || !session.connected || session.working.contains("newProject"))
@@ -84,12 +86,74 @@ import SwiftUI
         }
     }
 
+    private func chooseFolders() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add"
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            let path = url.resolvingSymlinksInPath().path
+            if !directories.contains(path) { directories.append(path) }
+        }
+        if name.isEmpty, let first = directories.first { name = URL(fileURLWithPath: first).lastPathComponent }
+    }
+
+    private func folders(_ project: HelixObject?) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(directories.isEmpty ? "New folder managed by Helix" : "Folders")
+                Spacer()
+                Button("Add Folders…", action: chooseFolders)
+            }
+            if !directories.isEmpty {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(directories, id: \.self) { path in
+                            let primary = path == directories.first
+                            HStack(spacing: 6) {
+                                Image(systemName: "folder").foregroundStyle(.secondary)
+                                Text(verbatim: path)
+                                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(path)
+                                Spacer(minLength: 0)
+                                if primary { Text("Primary").font(.caption).foregroundStyle(.secondary) }
+                                if !primary || project == nil {
+                                    HelixIconButton("xmark.circle", "Remove " + path, size: 24) {
+                                        directories.removeAll { $0 == path }
+                                    }
+                                }
+                            }
+                            .frame(height: 26)
+                        }
+                    }
+                }
+                .frame(height: min(146, CGFloat(directories.count) * 30 - 4))
+                .scrollBounceBehavior(.basedOnSize)
+            }
+            if directories.count > 1 {
+                Text("Commands start in the primary folder.")
+            }
+            Text(project?.flag("trusted") == true
+                ? "This project is trusted. Astra can edit files directly in all its folders."
+                : "Astra can run commands and edit files. Review changes to external folders before applying them.")
+            if project != nil {
+                Text("New tasks use the saved list. Removing a folder keeps its files on this Mac.")
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(12)
+        .background(.quaternary, in: HelixShape(10))
+    }
+
     private func remove(_ item: HelixObject, isProject: Bool) -> some View {
         let label = isProject ? "Project" : "Chat"
         let title = item.string(isProject ? "name" : "title")
         let type = isProject ? "project" : "thread"
         let message = isProject
-            ? "Helix will permanently delete this project’s schedules, chats and saved records. Files in the project folder will stay on this Mac."
+            ? "Helix will permanently delete this project’s schedules, chats and saved records. Files in the project’s folders will stay on this Mac."
             : "Helix will permanently delete this chat and its saved records. Workspace files will stay on this Mac."
         return Group {
             Text("Delete “\(title)”?").font(.title3.weight(.semibold)).lineLimit(3)
@@ -115,6 +179,14 @@ import SwiftUI
     private var cancel: some View {
         Button("Cancel") { session.dialog = nil }
             .keyboardShortcut(.cancelAction)
-            .disabled(session.working.contains("delete") || session.working.contains("newProject"))
+            .disabled(session.working.contains("delete") || session.working.contains("newProject") || session.working.contains("folders"))
+    }
+}
+
+extension Dictionary where Key == String, Value == Any {
+    var folderPaths: [String] { [string("path")] + strings("folders") }
+    var folderHint: String { folderPaths.joined(separator: "\n") }
+    func revealFolders() {
+        NSWorkspace.shared.activateFileViewerSelecting(folderPaths.map { URL(fileURLWithPath: $0) })
     }
 }
