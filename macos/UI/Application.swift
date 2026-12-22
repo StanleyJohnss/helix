@@ -296,7 +296,7 @@ enum HelixRestartError: LocalizedError {
     }
 
     @objc private func revealBrowser(_ note: Notification) {
-        session.inspector = nil
+        session.coverPanel()
         #if HELIX_UI_TESTING
         if ProcessInfo.processInfo.environment["HELIX_UI_SMOKE"] != nil { return }
         #endif

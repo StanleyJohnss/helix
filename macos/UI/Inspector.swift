@@ -38,7 +38,9 @@ import SwiftUI
             }
             .foregroundStyle(Color.helixConversation)
             .padding(.horizontal, 8)
-            .frame(height: compact ? 34 : 48)
+            // Beside the chat, the tabs share the title bar's center line.
+            .frame(height: compact ? 34 : 36)
+            .padding(.bottom, compact ? 0 : 8)
             switch inspector {
             case .activity, .activityList: activityPanel
             case .shell(let saved): shell(saved).id(saved.id)
@@ -200,34 +202,20 @@ import SwiftUI
                 .font(.callout).foregroundStyle(.secondary)
         }
         Divider()
-        Button {
-            session.inspector = .memory(.current)
-        } label: {
-            HStack(spacing: 8) {
-                Label("Working memory", systemImage: "doc.text")
-                Spacer()
-                let version = session.snapshot.object("context_state").number("revision")
-                if !runs.isEmpty, version > 0 {
-                    Text("Version \(version)").foregroundStyle(.secondary)
-                }
-                Image(systemName: "chevron.right").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Open memory.md and its version history")
-        Divider()
         LabeledContent("Local history", value: ByteCountFormatter.string(
             fromByteCount: session.snapshot.number("bytes"), countStyle: .file
         ))
         Text("Across all chats and projects. To delete saved records, open a chat or project’s shortcut menu.")
             .font(.callout).foregroundStyle(.secondary)
-        Divider()
-        ForEach(runs.reversed(), id: \.recordID) { run in
+        // The totals already say everything about a single task.
+        let listed = runs.count > 1 || runs.contains { $0["gmail"] is String } ? runs.reversed() : []
+        let names = Dictionary(HelixActivityItem.items(.subagent, in: session).map { ($0.run, $0.title) }) { first, _ in first }
+        if !listed.isEmpty { Divider() }
+        ForEach(listed, id: \.recordID) { run in
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text(run.string("parent").isEmpty ? "Task" : "Agent · " + run.recordID.prefix(8))
-                        .fontWeight(.medium)
+                    Text(verbatim: run.string("parent").isEmpty ? "Task" : names[run.recordID] ?? "Agent")
+                        .fontWeight(.medium).lineLimit(1)
                     Spacer()
                     if ["ready", "running"].contains(run.string("status")) {
                         let work = run.string("parent").isEmpty ? HelixWorkingStatus.background(in: session) : ""
@@ -237,8 +225,8 @@ import SwiftUI
                         Text(run.string("status").capitalized).foregroundStyle(.secondary)
                     }
                 }
-                Text(HelixFormat.date(run.number("started"))).font(.callout)
-                Text(run.string("mode") == "persistent" ? "Persistent" : "Local continuation")
+                Text(HelixFormat.date(run.number("started")) + (run.string("mode") == "persistent" ? " · Persistent" : ""))
+                    .font(.callout)
                 if let account = run["gmail"] as? String { Text(account).textSelection(.enabled) }
                 let counters = run.object("usage")
                 if let last = counters["last_input"] as? NSNumber {
@@ -248,7 +236,7 @@ import SwiftUI
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Divider()
+            if run.recordID != listed.last?.recordID { Divider() }
         }
     }
 }

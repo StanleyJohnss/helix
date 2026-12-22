@@ -221,7 +221,10 @@ private struct HelixArrangeRow<Mark: View>: View {
                     } row: { row($0) }
                     if let adding {
                         HelixSectionField(name: "") { name in
+                            let count = sections.all.count
                             if !sections.add(name) { saved(false) }
+                            // A new section shows at once what else it can have.
+                            else if sections.all.count > count { styling = sections.all.last?.id }
                             if self.adding == adding { self.adding = nil }
                         } cancel: { self.adding = nil }
                         .id(adding)
@@ -293,6 +296,7 @@ private struct HelixSectionButton: View {
     @State private var name = ""
     @State private var failed = false
     @FocusState private var focused: Bool
+    @Environment(\.dismiss) private var dismiss
 
     private func rename() { failed = !sections.rename(id, to: name) }
 
@@ -332,6 +336,12 @@ private struct HelixSectionButton: View {
                         }
                     }
                 }
+                Color.helixLine.frame(height: 1)
+                HelixAddRow(title: "Remove Section", icon: .x, help: "Its chats return to their project or to Chats.") {
+                    failed = !sections.remove(id)
+                    if !failed { dismiss() }
+                }
+                .padding(.horizontal, -4).padding(.vertical, -4)
                 if failed {
                     Text("Helix couldn’t save this. Nothing was changed.").font(.system(size: 11)).foregroundStyle(Color.helixBad)
                 }
@@ -340,7 +350,7 @@ private struct HelixSectionButton: View {
             .foregroundStyle(Color.helixConversation)
             .padding(12)
             .frame(width: 224)
-            .background(Color.helixPopover)
+            .helixPopoverSurface()
             .onAppear { name = section.name }
             .onDisappear(perform: rename)
         }
@@ -394,6 +404,6 @@ private struct HelixSwatchButton<Content: View>: View {
         .font(.system(size: 13))
         .padding(6)
         .frame(width: 236)
-        .background(Color.helixPopover)
+        .helixPopoverSurface()
     }
 }

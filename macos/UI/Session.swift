@@ -187,6 +187,28 @@ enum HelixDialog: Identifiable {
         if inspector != nil { activityPanel = nil }
     }
 
+    /// The tab that the browser took the place of.
+    var coveredPanel: HelixPanelTab?
+
+    /// Opening the browser can report itself twice; the first report still
+    /// sees the tab.
+    func coverPanel() {
+        if coveredPanel == nil { coveredPanel = panelTab }
+        inspector = nil
+    }
+
+    /// The panel returns when the browser closes. Activity may have stood in
+    /// for another tab below it.
+    func uncoverPanel(wide: Bool) {
+        defer { coveredPanel = nil }
+        // Without a chat there is nothing to show, and an agent opened below
+        // the browser is newer than the covered tab.
+        guard let coveredPanel, wide, threadID != nil, !settingsOpen, inspector == nil,
+              activityPanel?.isActivityDetail != true,
+              shownPanel == nil || coveredPanel != .activity else { return }
+        openPanel()
+    }
+
     /// The changes on show belonged to the project this chat has just left.
     func leftProject(_ old: String) {
         guard case .changes(let id) = inspector, id == old else { return }

@@ -303,3 +303,9 @@ struct HelixTitle: ViewModifier {
 extension View {
     func helixTitle(_ size: CGFloat) -> some View { modifier(HelixTitle(size: size)) }
 }
+
+extension View {
+    /// The fill of a popover. It reaches past the content into the arrow,
+    /// which would otherwise keep the system's color.
+    func helixPopoverSurface() -> some View { background(Color.helixPopover.padding(-24)) }
+}

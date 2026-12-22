@@ -197,7 +197,6 @@ struct HelixEffortPicker: View {
         .padding(.top, 9).padding(.bottom, 5)
         .frame(width: 304)
         .background {
-            Color.helixPopover
             // The night opens from the knob, so it reads as pulling through Max.
             ZStack {
                 LinearGradient(colors: [Color(red: 0.04, green: 0.06, blue: 0.16), Color(red: 0.08, green: 0.07, blue: 0.25)],
@@ -218,6 +217,8 @@ struct HelixEffortPicker: View {
             .accessibilityHidden(true)
         }
         .clipped()
+        // Outside the clip, so that it reaches the arrow.
+        .helixPopoverSurface()
         .environment(\.colorScheme, night ? .dark : scheme)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.32), value: persistent)
         .animation(reduceMotion || drag != nil ? nil : .easeOut(duration: 0.32), value: point.stretch)

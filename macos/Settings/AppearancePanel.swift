@@ -54,12 +54,10 @@ struct AppearancePanel: View {
         SettingsGroup("Chat text") {
             SettingsRow("Font") {
                 if HelixTypography.available || HelixStyle.current.textFace != nil {
-                    Picker("Chat font", selection: $appearance.typography.system) {
-                        Text(HelixStyle.current.textFace ?? "Inter").tag(false)
-                        Text("System").tag(true)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
+                    HelixSegments(items: [(value: false, title: HelixStyle.current.textFace ?? "Inter", icon: nil),
+                                          (value: true, title: "System", icon: nil)],
+                                  selection: $appearance.typography.system)
+                        .accessibilityElement(children: .contain).accessibilityLabel("Chat font")
                 } else {
                     Text("System").foregroundStyle(.secondary)
                 }

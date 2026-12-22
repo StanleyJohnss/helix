@@ -166,9 +166,15 @@ struct HelixWindow: View {
             .onChange(of: browser.isPresented) { _, open in
                 dragStart = nil
                 if open {
-                    session.inspector = nil
+                    session.coverPanel()
                     if compact { session.sidebar = false }
+                } else {
+                    session.uncoverPanel(wide: wide)
                 }
+            }
+            .onChange(of: session.activityPanel != nil) { _, open in
+                // Closed by hand under the browser, it stays closed.
+                if !open, browser.isPresented { session.coveredPanel = nil }
             }
             .onChange(of: [session.threadID ?? "", session.thread?.string("project") ?? ""]) { old, new in
                 if old[0] == new[0] { session.leftProject(old[1]) }
@@ -252,7 +258,6 @@ struct HelixWindow: View {
                 }
             } else {
                 switch session.page {
-                case .scheduled: Text("Schedules").fontWeight(.semibold).helixTitle(14)
                 case .questions: Text("Questions").fontWeight(.semibold).helixTitle(14)
                 default: EmptyView()
                 }
@@ -529,6 +534,8 @@ private struct HelixDragRegion: NSViewRepresentable {
                 chats
                     .opacity(session.settingsOpen ? 0 : 1)
                     .disabled(session.settingsOpen)
+                    // Hiding alone leaves the rows of the list readable.
+                    .accessibilityElement(children: session.settingsOpen ? .ignore : .contain)
                     .accessibilityHidden(session.settingsOpen)
                 if session.settingsOpen {
                     HelixSettingsSidebar(model: session.settings) {
@@ -753,7 +760,7 @@ private struct HelixNewChatButton: View {
         .foregroundStyle(Color.helixConversation)
         .padding(7)
         .frame(width: 304)
-        .background(Color.helixPopover)
+        .helixPopoverSurface()
     }
 
     private func note(_ chat: HelixObject, agents: Int) -> String {
