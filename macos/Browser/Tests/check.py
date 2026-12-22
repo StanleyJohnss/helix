@@ -73,8 +73,9 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
         sys.exit(0)
     subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "HELIX_UI_TESTING",
                     "-target", platform.machine() + "-apple-macosx14.4",
-                    *sorted(browser.glob("*.swift")), *(browser.parent / "UI" / name for name in ("Palette.swift", "Theme.swift", "Surfaces.swift")),
-                    browser.parent / "UI/Support.swift",
+                    *sorted(browser.glob("*.swift")),
+                    *(browser.parent / "UI" / name for name in ("Palette.swift", "Theme.swift", "Surfaces.swift",
+                                                               "Motion.swift", "Icons.swift", "Support.swift")),
                     browser / "Tests/Fixture.swift", "-o", runner], check=True)
     subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "org.helix.fixture.web", runner], check=True)
     if "--mac" in sys.argv:

@@ -1190,6 +1190,36 @@ async fn the_current_phase_does_not_describe_a_previous_request_as_thinking() ->
 }
 
 #[tokio::test]
+async fn screen_advertises_the_fields_required_by_the_mac_broker() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    let request = inference::request(&run, &app.db.lock(), &app)?;
+    let screen = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "screen")
+        .unwrap();
+    let fields = &screen["parameters"]["properties"];
+    assert_eq!(fields["surface"]["type"], "string");
+    assert_eq!(fields["action"]["type"], "string");
+
+    let chrome = tools::execute(
+        &app,
+        &run,
+        &uuid(),
+        "help",
+        json!({"name":"screen","topic":"personal"}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    for section in ["actions", "personal", "web"] {
+        assert!(chrome[section].is_string(), "missing {section}");
+    }
+    assert!(chrome.get("mac").is_none() && chrome.get("js").is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     app.broker.arrived(&app)?;
@@ -1526,6 +1556,18 @@ async fn protected_mode_is_optional_and_hides_web_mail_mac_and_scheduling() -> R
             .any(|t| t["type"] == "web_search")
     );
     assert!(body.get("include").is_none());
+    assert!(!s(&body["instructions"]).contains("normal access to the user's tools"));
+    let fetch = tools::execute(
+        &app,
+        &locked,
+        &uuid(),
+        "help",
+        json!({"name":"workspace","topic":"fetch"}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    assert!(fetch.get("fetch").is_some() && fetch.get("approval").is_some());
+    assert!(fetch.get("bash").is_none());
     let refused = tools::execute(
         &app,
         &locked,

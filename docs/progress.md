@@ -10,7 +10,20 @@ The owner’s Mac supplies the working environment and network. Bash, Code Mode,
 
 ## Verified live
 
-These checks exercised the named Mac or public network boundary. The two plan requests below used the owner’s selected Helix registration. Other provider tests used isolated data.
+These checks exercised the named Mac or public network boundary. Plan requests used the owner’s selected Helix registration.
+
+### Tool guidance, 22 December 2026
+
+Six independent Astra requests used low effort, synthetic user messages and the Helix plan adapter. The two comparisons used identical prompts on `189c98f` and the revised [instructions](../src/inference.rs) and [tool definitions](../src/tools.rs). The client inspected local calls without dispatching them. Counts cover each entire request, including the user message. Cached tokens are included in input.
+
+| Task | Input before | Input after | Cached in each | First calls |
+|---|---:|---:|---:|---|
+| Open example.org in Helix, identify the foreground Mac app and check for a shared Chrome tab | 6,148 | 5,470 | 3,840 | All three old calls used `op`. All three new calls supplied `surface` and `action` for browser/open, mac/status and personal/status. |
+| Protected Mode, run offline Cargo tests in background Bash and get the directory name in Code Mode | 1,500 | 818 | 0 | Both versions requested background Bash and a separate script using `bash` and `return`. |
+
+The two remaining requests used the new descriptions. Astra chose `{"for":"timer","seconds":90}` for a pause independent of job completions and `{"for":"job:build-42"}` for a specific job. No call needed a preliminary help request. These are individual observations. They do not establish a general cost or success rate.
+
+### Earlier checks
 
 - [ChatGPT plan](openai.md). Two authorized Astra requests with high effort, automatic summaries, native web search and a local function each returned a search, a cited reply and cache metadata. Neither carried public summary parts, summary deltas or plan percentages. Both final output arrays were empty. On the second request the adapter reconstructed both completed items from the stream. The installed service resumed after each check. Other catalog choices and native Persistent were exercised with fixtures.
 - [Build and launch](../desktop/README.md). The Rust release build in a clean directory with locally cached sources took 116 s. The resulting app passed signature and interface checks. In an earlier v5 check, the regular app in a temporary empty home presented setup once, refused a duplicate window process and reconnected to a single surviving service. The new v5 database passed `quick_check` with zero threads and zero requests. The data directory was 0700 and database 0600. No login item was registered.

@@ -1,6 +1,6 @@
 # Browser and Mac controls
 
-The Rust service routes requests and tracks results. The native client executes one request at a time via `HelixBrowserBroker`. [The tool contract](help.json) describes its arguments. A waiting task leaves the controls available to other tasks. Each task keeps its own Helix tabs. Hiding the panel releases active browser input. Selecting a tab shows the panel again. Covering the window leaves the task running.
+The Rust service routes requests and tracks results. The native client executes one request at a time via `HelixBrowserBroker`. [The tool contract](help.json) describes its arguments. Call `help` with `{"name":"screen","topic":"browser"}` for the built-in browser, `personal` for shared Chrome or `mac` for a Mac app. Omit `topic` for all three. Each `screen` call needs both `surface` and `action`. A waiting task leaves the controls available to other tasks. Each task keeps its own Helix tabs. Hiding the panel releases active browser input. Selecting a tab shows the panel again. Covering the window leaves the task running.
 
 Use **Take Control** during automation to stop input and invalidate pending handles. With focus in the browser, Esc hands active browser control back to you. Esc leaves idle controls alone. Use **Resume Control** in the browser or **Settings → Browser & Mac** to allow new requests. The pause lasts for the current interface session. Resuming never replays an interrupted action.
 
