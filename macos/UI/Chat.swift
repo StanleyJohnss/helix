@@ -1037,7 +1037,7 @@ private struct HelixUserMessage: View {
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
             if !text.isEmpty {
-                HelixMessageCopy(text: text, visible: hover)
+                HelixCopyButton(text: text, label: "Copy message", visible: hover)
                     .padding(.bottom, 8)
             }
             VStack(alignment: .leading, spacing: 7) {
@@ -1066,29 +1066,6 @@ private struct HelixUserMessage: View {
         .padding(.leading, 10)
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.vertical, 12)
-    }
-}
-
-struct HelixMessageCopy: View {
-    let text: String
-    var visible = true
-    @FocusState private var focused: Bool
-    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
-    @State private var copied = false
-
-    var body: some View {
-        HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : "Copy message", size: 24) {
-            HelixFormat.copy(text)
-            copied = true
-        }
-        .foregroundStyle(Color.helixOutput)
-        .focused($focused)
-        .opacity(visible || focused || voiceOver || copied ? 1 : 0)
-        .task(id: copied) {
-            guard copied else { return }
-            try? await Task.sleep(for: .seconds(1.5))
-            copied = false
-        }
     }
 }
 

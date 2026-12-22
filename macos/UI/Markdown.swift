@@ -19,8 +19,14 @@ struct HelixMarkdown: View {
     }
 }
 
+/// Read by the actions alone, so hovering never lays out the answer again.
+@MainActor @Observable private final class MarkdownHover {
+    var inside = false
+}
+
 private struct MarkdownAnswer: View, Equatable {
     @State private var stream = MarkdownStream()
+    @State private var hover = MarkdownHover()
     let text: String
     let sources: [MarkdownSource]
     let commentary: Bool
@@ -45,11 +51,13 @@ private struct MarkdownAnswer: View, Equatable {
             }
             let canCopy = showsCopyButton && !blocks.isEmpty && !commentary && !streaming
             if canCopy || !sources.isEmpty {
-                MarkdownActions(text: canCopy ? text : nil, sources: sources)
-                    .padding(.top, 8)
+                MarkdownActions(text: canCopy ? text : nil, sources: sources, hover: hover)
+                    .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onHover { hover.inside = $0 }
         .textSelection(.enabled)
     }
 
@@ -219,12 +227,12 @@ private struct MarkdownSection: View, Equatable {
 private struct MarkdownActions: View {
     let text: String?
     let sources: [MarkdownSource]
+    let hover: MarkdownHover
     @State private var expanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                if let text { HelixCopyButton(text: text, label: "Copy response") }
                 if !sources.isEmpty {
                     Button { expanded.toggle() } label: {
                         HStack(spacing: 5) {
@@ -239,6 +247,11 @@ private struct MarkdownActions: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityHint(expanded ? "Hide sources" : "Show sources")
+                }
+                if let text {
+                    // The glyph, not its hover box, lines up with the text.
+                    HelixCopyButton(text: text, label: "Copy response", visible: hover.inside)
+                        .padding(.leading, sources.isEmpty ? -5 : 0)
                 }
             }
             if expanded {
@@ -321,6 +334,10 @@ struct HelixCodeBlock: View {
 struct HelixCopyButton: View {
     let text: String
     let label: String
+    /// Keyboard focus and VoiceOver reach a button that shows only on hover.
+    var visible = true
+    @FocusState private var focused: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var copied = false
 
     var body: some View {
@@ -329,11 +346,12 @@ struct HelixCopyButton: View {
             copied = true
         }
         .foregroundStyle(Color.helixOutput)
+        .focused($focused)
+        .opacity(visible || focused || voiceOver || copied ? 1 : 0)
         .task(id: copied) {
-            if copied {
-                try? await Task.sleep(for: .seconds(1.5))
-                copied = false
-            }
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            copied = false
         }
     }
 }

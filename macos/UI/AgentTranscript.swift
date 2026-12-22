@@ -265,7 +265,7 @@ private extension Dictionary where Key == String, Value == Any {
                 Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 if copy {
                     Spacer()
-                    HelixMessageCopy(text: text)
+                    HelixCopyButton(text: text, label: "Copy message")
                 }
             }
             Text(verbatim: text).font(type.body).textSelection(.enabled).lineSpacing(type.leading)
