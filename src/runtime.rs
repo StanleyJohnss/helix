@@ -151,6 +151,7 @@ struct Repeats {
     last: String,
     count: u32,
     noted: bool,
+    polling: bool,
 }
 
 enum Repeated {
@@ -171,7 +172,9 @@ impl Repeats {
         self.count += 1;
         // Checking work that is still running, or a slow command that waits
         // for something, may legitimately repeat for longer.
-        let (note, stop) = if polling { (10, 60) } else { (3, 8) };
+        // One such turn keeps the higher limits for the whole series.
+        self.polling |= polling;
+        let (note, stop) = if self.polling { (10, 60) } else { (3, 8) };
         if !self.noted {
             self.noted = self.count >= note;
             if self.noted {
@@ -524,8 +527,9 @@ async fn execute_turn(
         }
         if !waiting && !results.is_empty() {
             let polling = started.elapsed() >= Duration::from_secs(5)
-                || waits::outstanding(db, r, "job")?
-                || waits::outstanding(db, r, "child")?;
+                // Input that was only posted has the same receipt whatever it did.
+                || observed.iter().any(|call| call[2]["posted"] == true)
+                || waits::outstanding(db, r, "any")?;
             return match repeats.observe(&observed, polling) {
                 Repeated::No => Ok(true),
                 Repeated::Note => {
@@ -735,6 +739,13 @@ mod tests {
         assert_eq!(run(&|_| "same".into(), true), (10, 60));
         // Another outcome or another step in between starts over.
         assert_eq!(run(&|i| (i / 2).to_string(), false), (0, 0));
+        // One faster check does not bring the lower limits back.
+        let mut repeats = Repeats::default();
+        let same = call(1, "same");
+        for _ in 0..10 {
+            repeats.observe(&same, true);
+        }
+        assert!(matches!(repeats.observe(&same, false), Repeated::No));
     }
 
     #[tokio::test]
