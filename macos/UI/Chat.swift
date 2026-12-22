@@ -974,7 +974,7 @@ extension View {
     }
 
     var body: some View {
-        let rows = session.threads.compactMap { thread in news(thread).map { (thread: thread, news: $0) } }
+        let rows = session.threads.filter { !HelixArchive.shared.contains($0) }.compactMap { thread in news(thread).map { (thread: thread, news: $0) } }
             .sorted { $0.news.rank < $1.news.rank }
         if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 1) {

@@ -111,12 +111,14 @@ struct HelixSidebarContent {
     let sections: [Section]
     let projects: [Project]
     let chats: [HelixObject]
+    /// Put away by the user. Pins, sections and projects take them back.
+    let archived: [HelixObject]
     let projectNames: [String: String]
 
     /// In the order of the sidebar.
-    var threads: [HelixObject] { pinned + sections.flatMap(\.threads) + chats + projects.flatMap(\.threads) }
+    var threads: [HelixObject] { pinned + sections.flatMap(\.threads) + projects.flatMap(\.threads) + chats }
 
-    init(projects: [HelixObject], threads: [HelixObject], sections: [HelixChatSection], filter: String) {
+    init(projects: [HelixObject], threads: [HelixObject], sections: [HelixChatSection], archived: [HelixObject] = [], filter: String) {
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
         func matching(_ name: String) -> Bool { query.isEmpty || name.localizedCaseInsensitiveContains(query) }
         let names = Dictionary(uniqueKeysWithValues: projects.map { ($0.recordID, $0.string("name")) })
@@ -124,13 +126,17 @@ struct HelixSidebarContent {
         let named = Set(sections.compactMap { matching($0.name) ? $0.id : nil })
         let places = Dictionary(sections.flatMap { section in section.chats.map { ($0, section.id) } }) { first, _ in first }
         var groups: [String: [HelixObject]] = [:], sorted: [String: [HelixObject]] = [:]
+        let away = Set(archived.map(\.recordID))
+        func found(_ thread: HelixObject) -> Bool {
+            matches.contains(thread.string("project")) || places[thread.recordID].map(named.contains) == true
+                || matching(thread.string("title"))
+        }
         var pins: [HelixObject] = [], loose: [HelixObject] = []
-        for thread in threads {
+        for thread in threads where !away.contains(thread.recordID) {
             // Older versions persisted an empty New Chat before its first send.
             if thread.flag("empty"), !thread.flag("pinned"), ["New Chat", "New chat"].contains(thread.string("title")) { continue }
             let project = thread.string("project"), place = places[thread.recordID]
-            guard matches.contains(project) || place.map(named.contains) == true || matching(thread.string("title"))
-            else { continue }
+            guard found(thread) else { continue }
             if thread.flag("pinned") {
                 pins.append(thread)
             } else if let place {
@@ -144,6 +150,7 @@ struct HelixSidebarContent {
         projectNames = names
         pinned = pins.sorted { $0.number("pinned_at") > $1.number("pinned_at") }
         chats = loose
+        self.archived = archived.filter(found)
         self.sections = sections.compactMap { section in
             guard named.contains(section.id) || sorted[section.id] != nil else { return nil }
             return Section(id: section.id, name: section.name, threads: sorted[section.id] ?? [],
@@ -153,5 +160,14 @@ struct HelixSidebarContent {
             guard matches.contains(record.recordID) || groups[record.recordID] != nil else { return nil }
             return Project(record: record, threads: groups[record.recordID] ?? [])
         }
+    }
+
+    static let projectLimit = 5
+
+    /// The chats of a project that show before **Show More**: the latest ones
+    /// and any that must stay in sight. A single one left over just shows.
+    static func brief(_ threads: [HelixObject], keep: (HelixObject) -> Bool) -> [HelixObject] {
+        let brief = threads.enumerated().filter { $0.offset < projectLimit || keep($0.element) }.map(\.element)
+        return threads.count - brief.count > 1 ? brief : threads
     }
 }

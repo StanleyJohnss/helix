@@ -651,7 +651,8 @@ enum HelixDialog: Identifiable {
         }
         if let lastThread, !valid.contains(lastThread) { self.lastThread = nil }
         if page == .home || threadID.map({ !valid.contains($0) }) == true {
-            let nextID = lastThread ?? new["thread"] as? String ?? threads.first?.recordID
+            let offered = (new["thread"] as? String).flatMap { id in threads.first { $0.recordID == id } }
+            let nextID = lastThread ?? offered.flatMap { HelixArchive.shared.contains($0) ? nil : $0.recordID } ?? latestChat
             if let nextID, valid.contains(nextID) {
                 let open = !narrow && !HelixBrowserBroker.shared.isPresented && (activityPanel != nil || inspector != nil)
                 inspector = nil
@@ -670,8 +671,35 @@ enum HelixDialog: Identifiable {
         refreshMenu()
     }
 
+    /// An archived chat opens only when it is asked for.
+    private var latestChat: String? {
+        threads.first { !HelixArchive.shared.contains($0) }?.recordID
+    }
+
+    /// Puts a chat away. The open one gives way to a new chat, as nothing in
+    /// the list would show where the user is.
+    @discardableResult
+    func archive(_ thread: HelixObject) -> Bool {
+        guard !thread.isActive else { return false }
+        let id = thread.recordID, open = page == .chat(id)
+        guard HelixArchive.shared.add(thread, open: open, among: threads) else {
+            failure = "Helix couldn’t save the archive. Nothing was changed."
+            return false
+        }
+        if open, connected { newChat() }
+        return true
+    }
+
+    func unarchive(_ chats: [String], open: String? = nil) {
+        guard HelixArchive.shared.remove(chats) else {
+            failure = "Helix couldn’t save the archive. Nothing was changed."
+            return
+        }
+        if let open, threads.contains(where: { $0.recordID == open }) { show(.chat(open)) }
+    }
+
     func showChat() {
-        if let id = lastThread ?? threads.first?.recordID {
+        if let id = lastThread ?? latestChat {
             show(.chat(id))
         } else {
             show(.home)

@@ -163,7 +163,22 @@ def standalone(home):
         layout("moveTab", group="activity", to=0), layout("showTab", group="activity"), view,
     ]) if "panel_tabs" in v]
     assert kept["order"] == changes["order"] and kept["panel_tabs"] == ["memory", "usage"]
-    assert usual["order"] == ["needs", "pinned", "chats", "projects"]
+    assert usual["order"] == ["needs", "pinned", "projects", "chats"]
+    # The open chat gives way when it is put away, Undo opens it again, and a new task brings a chat back.
+    away = {"cmd": "archive", "args": {"thread": other["thread"]}}
+    seen = [v for v in interface(home, [
+        {"cmd": "show", "thread": other["thread"]}, away, view, {"cmd": "undoArchive"}, view, away,
+    ]) if "sidebar_archived" in v]
+    assert seen[0]["sidebar_archived"] == [other["thread"]] and other["thread"] not in seen[0]["sidebar_chats"]
+    assert seen[0]["thread"] != other["thread"] and seen[1]["thread"] == other["thread"]
+    assert not seen[1]["sidebar_archived"] and other["thread"] in seen[1]["sidebar_chats"]
+    kept, back = [v for v in interface(home, [
+        view, {"cmd": "show", "thread": other["thread"]}, {"cmd": "compose", "text": "One more thing"},
+        {"cmd": "wait", "status": "completed"}, view,
+    ]) if "sidebar_archived" in v]
+    assert kept["sidebar_archived"] == [other["thread"]] and kept["thread"] != other["thread"]
+    assert not back["sidebar_archived"] and other["thread"] in back["sidebar_chats"]
+    print("Passed the archive with Undo, a relaunch and a new message")
     assert usual["panel_tabs"] == ["activity", "memory", "usage"]
     print("Passed arranged sidebar groups, panel tabs and the tab of each chat")
     # Settings cover the chat in the same window and give it back unchanged.

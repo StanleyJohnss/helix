@@ -10,7 +10,7 @@ enum HelixPanelTab: String, CaseIterable {
 @MainActor final class HelixLayout: ObservableObject {
     /// Groups that Helix makes. A section is known by its own id.
     enum Group: String, CaseIterable {
-        case needs, running, pinned, chats, projects
+        case needs, running, pinned, projects, chats
     }
 
     private struct Visit: Codable, Equatable {
@@ -78,7 +78,7 @@ enum HelixPanelTab: String, CaseIterable {
     /// Every group once. A section made after the last change follows the other
     /// sections, and a group from a later version takes its usual place.
     func order(_ sections: [String]) -> [String] {
-        let usual = [Group.needs, .running, .pinned].map(\.rawValue) + sections + [Group.chats, .projects].map(\.rawValue)
+        let usual = [Group.needs, .running, .pinned].map(\.rawValue) + sections + [Group.projects, .chats].map(\.rawValue)
         guard let order = saved.order else { return usual }
         var seen = Set<String>()
         var result = order.filter { usual.contains($0) && seen.insert($0).inserted }

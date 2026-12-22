@@ -206,6 +206,12 @@ import SwiftUI
                     default: false
                     }
                     guard success else { throw Failure("Could not change the sections.") }
+                case "archive":
+                    guard let thread = session.threads.first(where: { $0.recordID == args.string("thread") }),
+                          session.archive(thread) else { throw Failure("Could not archive the chat.") }
+                case "undoArchive":
+                    guard let recent = HelixArchive.shared.recent else { throw Failure("Nothing to undo.") }
+                    session.unarchive(recent.chats, open: recent.open)
                 case "layout":
                     let layout = HelixLayout.shared, sections = HelixSections.shared
                     let ids = sections.all.map(\.id), name = args.string("group")
@@ -530,7 +536,8 @@ import SwiftUI
         let events = session.snapshot.rows("events")
         let ids = events.map { $0.number("id") }
         let sidebar = HelixSidebarContent(projects: session.projects, threads: session.threads,
-                                          sections: HelixSections.shared.all, filter: "")
+                                          sections: HelixSections.shared.all,
+                                          archived: HelixArchive.shared.chats(in: session.threads), filter: "")
         let broker = HelixBrowserBroker.shared
         var report: HelixObject = [
             "pending": session.pendingQuestions.count, "question": session.selectedQuestion?.recordID ?? "",
@@ -553,6 +560,7 @@ import SwiftUI
         report["unread"] = session.threads.filter(session.hasUnreadResult).map(\.recordID)
         report["sidebar_pins"] = sidebar.pinned.map(\.recordID)
         report["sidebar_chats"] = sidebar.chats.map(\.recordID)
+        report["sidebar_archived"] = sidebar.archived.map(\.recordID)
         report["sidebar_nested"] = sidebar.projects.flatMap(\.threads).map(\.recordID)
         report["sidebar_sections"] = sidebar.sections.map { ["id": $0.id, "name": $0.name, "chats": $0.threads.map(\.recordID)] as HelixObject }
         let layout = HelixLayout.shared, groups = HelixSections.shared.all.map(\.id)

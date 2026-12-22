@@ -50,14 +50,44 @@ import Foundation
         precondition(later.all.isEmpty && later.add("New"))
         let kept = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.contains("unreadable") }
         precondition(kept.count == 1)
+        try archive(root)
         try layout(root)
         print("Passed chat sections: one place per chat, search, failed saves and an unreadable file")
+        print("Passed the archive: a new task brings a chat back, undo, search and failed saves")
         print("Passed the layout of groups and tabs: order, hiding, new sections and the tab of each chat")
+    }
+
+    @MainActor static func archive(_ root: URL) throws {
+        let archive = HelixArchive(root: root)
+        func chat(_ id: String, _ run: String, _ status: String = "completed") -> HelixObject {
+            ["id": id, "title": "Chat " + id, "last_run": run, "status": status, "pinned": id == "a"]
+        }
+        let a = chat("a", "1"), b = chat("b", "2"), c = chat("c", "3", "waiting")
+        precondition(archive.add(a, among: [a, b, c]) && archive.add(b, open: true, among: [a, b, c]))
+        precondition(!archive.add(c, among: [a, b, c]) && !archive.contains(c), "A chat at work stays")
+        precondition(archive.recent == .init(chats: ["a", "b"], title: "Chat b", open: "b"))
+        let content = HelixSidebarContent(projects: [], threads: [a, b, c], sections: [], archived: archive.chats(in: [a, b, c]), filter: "")
+        precondition(content.pinned.isEmpty && content.threads.map(\.recordID) == ["c"])
+        precondition(content.archived.map(\.recordID) == ["b", "a"], "The last one put away comes first")
+        let found = HelixSidebarContent(projects: [], threads: [a, b, c], sections: [], archived: archive.chats(in: [a, b, c]), filter: "chat a")
+        precondition(found.archived.map(\.recordID) == ["a"] && found.threads.isEmpty)
+
+        precondition(!archive.contains(chat("a", "9")) && !archive.contains(chat("a", "1", "running")), "News brings a chat back")
+        precondition(HelixArchive(root: root).contains(a), "The archive survives a relaunch")
+        precondition(archive.remove(["b"]) && !archive.contains(b) && archive.recent?.chats == ["a"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
+        precondition(!archive.remove(["a"]) && !archive.add(b, among: [a, b]) && archive.contains(a) && !archive.contains(b))
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        precondition(archive.remove(["a"]) && archive.recent == nil)
+
+        let many = (0..<9).map { chat(String($0), "1") }
+        precondition(HelixSidebarContent.brief(many) { $0.recordID == "8" }.map(\.recordID) == ["0", "1", "2", "3", "4", "8"])
+        precondition(HelixSidebarContent.brief(Array(many.prefix(6))) { _ in false }.count == 6, "One more just shows")
     }
 
     @MainActor static func layout(_ root: URL) throws {
         let layout = HelixLayout(root: root)
-        precondition(layout.order(["a", "b"]) == ["needs", "running", "pinned", "a", "b", "chats", "projects"])
+        precondition(layout.order(["a", "b"]) == ["needs", "running", "pinned", "a", "b", "projects", "chats"])
         precondition(layout.isHidden("running") && !layout.isHidden("needs") && !layout.compact)
         precondition(layout.move("projects", to: 0, sections: ["a", "b"]) && layout.move("a", to: 6, sections: ["a", "b"]))
         let order = ["projects", "needs", "running", "pinned", "b", "chats", "a"]

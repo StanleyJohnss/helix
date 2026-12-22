@@ -114,6 +114,8 @@ enum HelixIcon: String, CaseIterable {
         case "eye": self = .eye
         case "eye.slash": self = .lid
         case "moon": self = .moon
+        case "archivebox": self = .archive
+        case "arrow.up.to.line": self = .resume
         case "bolt.fill": self = .bolt
         case "circle.lefthalf.filled": self = .contrast
         default: return nil

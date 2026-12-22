@@ -86,6 +86,13 @@ private struct HelixQuickItem: Identifiable {
             add("Working Memory", "", .memory) { session.openTab(.memory) }
             add("Usage", "", .gauge) { session.openTab(.usage) }
         }
+        if let thread = session.thread, !session.composingNewChat, !thread.isActive {
+            if HelixArchive.shared.contains(thread) {
+                add("Unarchive Chat", "", .resume) { session.unarchive([thread.recordID]) }
+            } else {
+                add("Archive Chat", "", .archive) { session.archive(thread) }
+            }
+        }
         add("Customize Sidebar", "", .tune) { session.customizeSidebar() }
         if !session.settingsOpen { add("Toggle Sidebar", "⌘B", .sidebar) { session.sidebar.toggle() } }
         add("Toggle Browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
@@ -104,10 +111,12 @@ private struct HelixQuickItem: Identifiable {
 
     private var chats: [HelixQuickItem] {
         let content = HelixSidebarContent(projects: session.projects, threads: session.threads,
-                                          sections: HelixSections.shared.all, filter: "")
-        return content.threads.map { thread in
+                                          sections: HelixSections.shared.all,
+                                          archived: HelixArchive.shared.chats(in: session.threads), filter: "")
+        let away = Set(content.archived.map(\.recordID))
+        return (content.threads + content.archived).map { thread in
             HelixQuickItem(id: "chat-" + thread.recordID, section: "Chats", title: thread.string("title", "New Chat"),
-                           detail: content.projectNames[thread.string("project")] ?? "") {
+                           detail: away.contains(thread.recordID) ? "Archived" : content.projectNames[thread.string("project")] ?? "") {
                 session.show(.chat(thread.recordID))
             }
         }
@@ -119,7 +128,7 @@ private struct HelixQuickItem: Identifiable {
         if text.isEmpty {
             // The service lists chats by their last change; the sidebar does not.
             let order = Dictionary(session.threads.enumerated().map { ("chat-" + $1.recordID, $0) }) { first, _ in first }
-            let recent = chats.filter { $0.id != "chat-" + (session.threadID ?? "") }
+            let recent = chats.filter { $0.id != "chat-" + (session.threadID ?? "") && $0.detail != "Archived" }
                 .sorted { order[$0.id, default: .max] < order[$1.id, default: .max] }
             let first = recent.prefix(5).map { item in
                 var item = item
