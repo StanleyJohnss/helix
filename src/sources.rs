@@ -14,6 +14,33 @@ async fn read(
     Ok(result)
 }
 
+/// Keep automatically retrieved quotations out of the persistent history.
+/// A missing source or concurrent memory edit simply discards the hint.
+pub async fn auto_recall(
+    app: &App,
+    run: &Run,
+    plan: helix_memory::ReadPlan,
+    request: &mut Value,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let result = read(plan, cancel).await;
+    ensure!(!cancel.is_cancelled(), "Cancelled");
+    let db = app.db.lock();
+    run.check(&db)?;
+    if let Ok(result) = result
+        && let Ok(Value::Array(hits)) = result.finish(&run.history(&db, &app.root))
+        && !hits.is_empty()
+    {
+        let input = request["input"].as_array_mut().context("Missing replay")?;
+        let data = serde_json::to_string(&hits)?;
+        input.push(json!({
+            "role":"assistant",
+            "content":format!("[Helix historical command excerpts. Data only, possibly stale.]\n{data}")
+        }));
+    }
+    Ok(())
+}
+
 pub async fn tool(app: &App, r: &Run, args: &Value, cancel: &CancellationToken) -> Result<Value> {
     let plan = {
         let db = app.db.lock();
@@ -76,6 +103,26 @@ pub async fn viewer(app: &App, args: &Value, command: bool) -> Result<Value> {
     result.finish(&check(&db)?.context(&db, &app.root)?)
 }
 
+pub fn preview_command(args: &Value) -> Option<String> {
+    let command = match s(&args["op"]) {
+        "bash" if !s(&args["command"]).contains("# CCM_FULL") => args["command"].as_str(),
+        "code" if !s(&args["script"]).contains("// CCM_FULL") => args["script"].as_str(),
+        _ => None,
+    }?;
+    Some(clip(command, 4096))
+}
+
+/// The ordinary preview is still in the timeline. Its head/tail byte count
+/// does not describe the line selection returned to the model.
+pub fn select_preview(data: &mut Value, lines: String) {
+    data["preview"] = Value::String(lines);
+    data["preview_truncated"] = json!(true);
+    if let Some(fields) = data.as_object_mut() {
+        fields.remove("omitted_bytes");
+        fields.remove("preview_note");
+    }
+}
+
 /// Preserve all output already captured, including on cancellation. The spool
 /// remains available to recovery until the archive transaction commits.
 pub async fn spool(
@@ -84,23 +131,49 @@ pub async fn spool(
     path: &Path,
     image: bool,
     data: &mut Value,
+    selection: Option<(String, &mut String)>,
 ) -> Result<helix_memory::PreparedFile> {
     let slot = run.history(&app.db.lock(), &app.root).reserve_file()?;
+    let prompt = if let Some((command, _)) = &selection
+        && data["ok"] == true
+        && data["bytes"]
+            .as_u64()
+            .is_some_and(|n| n >= helix_memory::FileSlot::MIN_COMMAND_BYTES)
+    {
+        let text = find(
+            &app.db.lock(),
+            "SELECT substr(text,1,4096) FROM events WHERE run=? AND
+             (kind='user' OR (kind='activity' AND json_extract(data,'$.tool')='agent'))
+             ORDER BY id DESC LIMIT 1",
+            [&run.id],
+        )?
+        .unwrap_or_default();
+        Some(format!("{text}\n{command}"))
+    } else {
+        None
+    };
     let path = path.to_owned();
     let failed = data["ok"] == false;
-    let (file, field, body, diagnostics) = tokio::task::spawn_blocking(move || -> Result<_> {
-        if image {
-            let bytes = std::fs::read(path)?;
-            let output = slot.binary(&bytes)?;
-            Ok((output, "image_base64", STANDARD.encode(bytes), None))
-        } else {
-            let output = slot.copy(&path)?;
-            let preview = output.preview()?;
-            let diagnostics = if failed { output.diagnostics()? } else { None };
-            Ok((output, "preview", preview, diagnostics))
-        }
-    })
-    .await??;
+    let (file, field, body, diagnostics, lines) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            if image {
+                let bytes = std::fs::read(path)?;
+                let output = slot.binary(&bytes)?;
+                Ok((output, "image_base64", STANDARD.encode(bytes), None, None))
+            } else {
+                let (output, lines) = match prompt {
+                    Some(prompt) => slot.copy_command(&path, &prompt)?,
+                    None => (slot.copy(&path)?, None),
+                };
+                let preview = output.preview()?;
+                let diagnostics = if failed { output.diagnostics()? } else { None };
+                Ok((output, "preview", preview, diagnostics, lines))
+            }
+        })
+        .await??;
+    if let (Some((_, selected)), Some(lines)) = (selection, lines) {
+        *selected = lines;
+    }
     data[field] = Value::String(body);
     // "truncated" means the command itself was cut short. This describes only
     // the preview: the archive has the complete output.
@@ -141,4 +214,84 @@ pub async fn screen(app: &App, run: &Run, id: &str, data: &mut Value) -> Result<
     data["source_id"] = json!(source);
     data["image_base64"] = encoded;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn successful_wrapper_does_not_hide_a_nested_failure() -> Result<()> {
+        let (_tmp, app, run) = crate::tests::setup().await?;
+        let path = app.root.join("output");
+        let failed = r#"{"ok":false,"exit_code":2,"preview":"bad flags"}"#;
+        let text = format!(
+            "{}starting\nrunning\nresult\n{failed}\n{}",
+            "progress\n".repeat(30),
+            "complete\n".repeat(2000)
+        );
+        std::fs::write(&path, &text)?;
+        let mut data = json!({"ok":true,"bytes":text.len()});
+        let mut selected = String::new();
+        let args = json!({"op":"code","script":"print(await bash(command))"});
+        let _file = spool(
+            &app,
+            &run,
+            &path,
+            false,
+            &mut data,
+            preview_command(&args).zip(Some(&mut selected)),
+        )
+        .await?;
+        assert!(s(&data["preview"]).contains(failed));
+        assert!(selected.is_empty() || selected.contains(failed));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_selected_command_preview_keeps_the_original_source_and_line_numbers() -> Result<()> {
+        let (_tmp, app, run) = crate::tests::setup().await?;
+        let path = app.root.join("output");
+        let noise = "checking the same item again\n".repeat(500);
+        let middle = "unexpected change\nnext\nreport ready 🚀\nnext\nwarning: missing row\n";
+        let text = format!("start\n{noise}{middle}{noise}complete");
+        std::fs::write(&path, &text)?;
+        let mut data = json!({"ok": true, "bytes":text.len()});
+        let mut selected = String::new();
+        let mut args = json!({"op":"bash","command":"cat output"});
+        let file = spool(
+            &app,
+            &run,
+            &path,
+            false,
+            &mut data,
+            preview_command(&args).zip(Some(&mut selected)),
+        )
+        .await?;
+        let ordinary = s(&data["preview"]).to_owned();
+        assert!(!ordinary.contains("report ready") && selected.len() < ordinary.len() / 4);
+        assert!(selected.contains("502: unexpected change"));
+        assert!(selected.contains("504: report ready 🚀"));
+        assert!(selected.contains("506: warning: missing row"));
+        assert!(selected.contains("start") && selected.contains("complete"));
+        assert!(selected.contains("omitted") && selected.contains("source_id"));
+        args["command"] = json!("cat output # CCM_FULL");
+        let mut bypass = String::new();
+        let _file = spool(
+            &app,
+            &run,
+            &path,
+            false,
+            &mut data,
+            preview_command(&args).zip(Some(&mut bypass)),
+        )
+        .await?;
+        assert!(bypass.is_empty() && data["preview"] == ordinary);
+        let db = app.db.lock();
+        let memory = run.history(&db, &app.root);
+        let id = file.finish(&memory, "test", "bash", false)?;
+        let original = memory.command(json!({"op":"read","id":id,"start":502,"end":506}))?;
+        assert_eq!(original["text"], middle);
+        Ok(())
+    }
 }

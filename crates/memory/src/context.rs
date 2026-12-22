@@ -233,7 +233,14 @@ impl Memory<'_> {
         match operation {
             "edit" | "compact" => {
                 if operation == "compact" {
-                    state.hidden = self.hideable()?.into_keys().collect();
+                    // Compact whole exchanges once. Keeping a turn must keep
+                    // every result in it, as it did before output selection.
+                    state.hidden = self
+                        .hideable()?
+                        .into_iter()
+                        .filter(|(_, payload)| payload.exchange.is_none())
+                        .map(|(id, _)| id)
+                        .collect();
                     for id in ids(args, "keep")? {
                         ensure!(
                             state.hidden.remove(&id),
@@ -244,16 +251,21 @@ impl Memory<'_> {
                     let hide = ids(args, "hide")?;
                     let show = ids(args, "show")?;
                     ensure!(hide.is_disjoint(&show), "Choose one action per block.");
-                    if !show.is_empty() {
-                        let eligible = self.hideable()?;
-                        ensure!(
-                            show.iter().all(|id| eligible.contains_key(id)),
-                            "Unknown payload."
-                        );
-                    }
                     state.evidence.retain(|x| !hide.contains(&x.id));
                     state.hidden.extend(hide);
                     state.hidden.retain(|id| !show.contains(id));
+                    if !show.is_empty() {
+                        let eligible = self.hideable()?;
+                        for id in show {
+                            let payload = eligible.get(&id).context("Unknown payload.")?;
+                            if let Some(owner) = &payload.exchange {
+                                ensure!(
+                                    !state.hidden.contains(owner),
+                                    "Exchange {owner} is hidden. Show it to restore this output or recall the source separately."
+                                );
+                            }
+                        }
+                    }
                 }
                 if let Some(note) = optional(args, "note") {
                     state.note = note
@@ -303,7 +315,7 @@ impl Memory<'_> {
         let eligible = self.hideable()?;
         ensure!(
             state.hidden.iter().all(|id| eligible.contains_key(id)),
-            "Only exchanges, job output and upload bodies in this thread can be hidden."
+            "Only exchanges, tool results, job output and upload bodies in this thread can be hidden."
         );
         self.material(&state, true)?;
         let number = base.number + 1;
@@ -391,22 +403,27 @@ impl Memory<'_> {
                 }))
             },
         )?;
-        let bytes: u64 = self.db.query_row(
-            "WITH hidden AS MATERIALIZED (SELECT value FROM json_each(?3))
-             SELECT coalesce(sum(coalesce(v.original_bytes,length(cast(b.items AS blob)))
-              - coalesce((SELECT sum(json_extract(value,'$.saved')) FROM json_each(v.slots)
-                          WHERE key IN hidden),0)),0)
-             FROM memory_blocks b LEFT JOIN memory_views v ON b.id=v.owner
-             WHERE b.project=?1 AND b.thread=?2 AND b.kind<>'file'
-               AND (b.kind<>'exchange' OR b.id NOT IN hidden)",
+        let (original, active): (u64, u64) = self.db.query_row(
+            "WITH hidden AS MATERIALIZED (SELECT value FROM json_each(?3)),
+             blocks AS (
+                 SELECT coalesce(v.original_bytes,length(cast(b.items AS blob))) AS size,
+                        b.kind='exchange' AND b.id IN hidden AS omitted, v.slots
+                 FROM memory_blocks b LEFT JOIN memory_views v ON b.id=v.owner
+                 WHERE b.project=?1 AND b.thread=?2 AND b.kind<>'file'
+             )
+             SELECT coalesce(sum(size),0),coalesce(sum(CASE WHEN omitted THEN 0 ELSE size
+                - coalesce((SELECT sum(json_extract(value,'$.saved')) FROM json_each(slots)
+                            WHERE key IN hidden),0) END),0)
+             FROM blocks",
             params![
                 self.project,
                 self.thread,
                 serde_json::to_string(&rev.state.hidden)?
             ],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        result["history_bytes"] = json!(bytes);
+        result["history_bytes"] = json!(active);
+        result["history_bytes_before_edits"] = json!(original);
         Ok(result)
     }
 
@@ -521,7 +538,7 @@ fn optional<'a>(args: &'a Value, name: &str) -> Option<&'a Value> {
     args.get(name).filter(|v| !v.is_null())
 }
 
-fn ids(args: &Value, name: &str) -> Result<BTreeSet<String>> {
+pub(super) fn ids(args: &Value, name: &str) -> Result<BTreeSet<String>> {
     optional(args, name)
         .map(|v| serde_json::from_value(v.clone()))
         .transpose()

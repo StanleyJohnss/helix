@@ -1,7 +1,11 @@
 //! The service owns the protected parts of each input. An edit only selects
 //! which independently addressable payloads to send with those parts.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
@@ -11,18 +15,31 @@ use serde_json::{Value, json};
 use super::{Memory, evidence};
 
 #[derive(Serialize, Deserialize)]
-struct Slot {
+pub(super) struct Slot {
     position: Option<usize>,
-    saved: i64,
+    pub saved: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Output>,
 }
 
-type Slots = BTreeMap<String, Slot>;
+#[derive(Serialize, Deserialize)]
+pub(super) struct Output {
+    pub tool: String,
+    pub call_id: String,
+    pub source_id: String,
+    // Bytes from the start of this result to the end of the original block.
+    pub tail: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marker: Option<String>,
+}
+
+pub(super) type Slots = BTreeMap<String, Slot>;
 
 /// Backfill the projection for each preexisting input once. Missing projections
 /// always replay the full original, including after an interrupted migration.
 pub(super) fn backfill(db: &Connection) -> Result<()> {
     let mut q = db.prepare(
-        "SELECT id FROM memory_blocks WHERE kind IN ('signal','user')
+        "SELECT id FROM memory_blocks WHERE kind<>'file'
          AND NOT EXISTS(SELECT 1 FROM memory_views WHERE owner=memory_blocks.id)",
     )?;
     let ids = q
@@ -42,14 +59,16 @@ pub(super) fn register(db: &Connection, id: &str) -> Result<()> {
     )?;
     let mut items: Vec<Value> = serde_json::from_str(&raw)?;
     let mut slots = Slots::new();
-    let item = items.first_mut().context("Missing archived message.")?;
     match kind.as_str() {
+        "exchange" => return exchange_view(db, id, &items.iter().collect::<Vec<_>>(), raw.len()),
         "user" => {
+            let item = items.first_mut().context("Missing archived message.")?;
             if let Some(parts) = item["content"].as_array_mut() {
                 uploads(db, id, parts, &mut slots)?;
             }
         }
         "signal" => {
+            let item = items.first_mut().context("Missing archived event.")?;
             if let Some(job) = trim_job(id, item)? {
                 *item = job;
                 let saved = raw.len() as i64 - serde_json::to_vec(&items)?.len() as i64;
@@ -58,6 +77,7 @@ pub(super) fn register(db: &Connection, id: &str) -> Result<()> {
                     Slot {
                         position: None,
                         saved,
+                        output: None,
                     },
                 );
             }
@@ -67,10 +87,165 @@ pub(super) fn register(db: &Connection, id: &str) -> Result<()> {
     let reduced = (!slots.is_empty())
         .then(|| serde_json::to_string(&items))
         .transpose()?;
+    insert_view(db, id, raw.len(), reduced, slots)
+}
+
+fn insert_view(
+    db: &Connection,
+    id: &str,
+    size: usize,
+    reduced: Option<String>,
+    slots: Slots,
+) -> Result<()> {
     db.execute(
         "INSERT OR IGNORE INTO memory_views(owner,original_bytes,compact,slots) VALUES (?,?,?,?)",
-        params![id, raw.len(), reduced, serde_json::to_string(&slots)?],
+        params![id, size, reduced, serde_json::to_string(&slots)?],
     )?;
+    Ok(())
+}
+
+/// Use the borrowed turn already in memory. Reading it back from SQLite would
+/// parse large screenshots and encrypted reasoning a second time on every turn.
+pub(super) fn exchange_view(
+    db: &Connection,
+    id: &str,
+    items: &[&Value],
+    size: usize,
+) -> Result<()> {
+    let mut slots = Slots::new();
+    if !items
+        .iter()
+        .any(|v| v["type"] == "function_call_output" && v["output"].is_string())
+    {
+        return insert_view(db, id, size, None, slots);
+    }
+    let seq = db.query_row("SELECT seq FROM memory_blocks WHERE id=?", [id], |r| {
+        r.get(0)
+    })?;
+    let mut view: Vec<_> = items.iter().copied().map(Cow::Borrowed).collect();
+    outputs(id, seq, &mut view, &mut slots)?;
+
+    // Store just the markers for mixed-media or mostly unchanged responses.
+    let reduced = if slots.is_empty() {
+        None
+    } else if items
+        .iter()
+        .any(|v| v["output"].is_array() || v["output"].is_object())
+        || slots.values().map(|s| s.saved).sum::<i64>() < size as i64 / 2
+    {
+        for slot in slots.values_mut() {
+            if let (Some(i), Some(output)) = (slot.position, &mut slot.output) {
+                output.marker = view[i]["output"].as_str().map(str::to_owned);
+            }
+        }
+        None
+    } else {
+        Some(serde_json::to_string(&view)?)
+    };
+    insert_view(db, id, size, reduced, slots)
+}
+
+// Count encoded bytes of mixed-media results without allocating a second data URL.
+#[derive(Default)]
+struct ByteCount(u64);
+impl io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn encoded_len(item: &impl Serialize) -> Result<u64> {
+    let mut count = ByteCount::default();
+    serde_json::to_writer(&mut count, item)?;
+    Ok(count.0)
+}
+
+/// Only completed pairs reach this projection. Preserve provider items, IDs,
+/// order and adjacent results even when several calls share one response.
+fn outputs(owner: &str, seq: i64, items: &mut [Cow<'_, Value>], slots: &mut Slots) -> Result<()> {
+    // Only local function outputs are selectable. Other result kinds may
+    // interleave them, so the suffix is not necessarily all function outputs.
+    let Some(split) = items
+        .iter()
+        .position(|item| item["type"] == "function_call_output")
+    else {
+        return Ok(());
+    };
+    let (calls, results) = items.split_at_mut(split);
+    let names: BTreeMap<_, _> = calls
+        .iter()
+        .filter(|v| v["type"] == "function_call")
+        .filter_map(|v| Some((v["call_id"].as_str()?, v["name"].as_str()?)))
+        .collect();
+    let mut tail = 0;
+    for (index, result) in results.iter_mut().enumerate().rev() {
+        tail += encoded_len(result)? + 1;
+        if result["type"] != "function_call_output" {
+            continue;
+        }
+        let (Some(call), Some(text)) = (result["call_id"].as_str(), result["output"].as_str())
+        else {
+            continue;
+        };
+        let Some(&tool) = names.get(call) else {
+            continue;
+        };
+        if matches!(
+            tool,
+            "ask" | "wait" | "agent" | "jobs" | "schedule" | "gmail"
+        ) {
+            continue;
+        }
+        let mut data = serde_json::from_str::<Value>(text).unwrap_or_default();
+        if !data["error"].is_null()
+            || data["ok"] == false
+            || !data["waiting_for"].is_null()
+            || (tool == "workspace"
+                && matches!(
+                    data["status"].as_str(),
+                    Some("queued" | "awaiting_approval")
+                ))
+            || data["exit_code"].as_i64().is_some_and(|n| n != 0)
+        {
+            continue;
+        }
+        let id = format!("o{seq}.{index}");
+        let source_id = match tool {
+            "workspace" | "research" => data["source_id"].as_str(),
+            "memory" => data["source"]["id"].as_str(),
+            _ => None,
+        }
+        .unwrap_or(owner)
+        .to_owned();
+        let marker = if tool == "workspace" && data["preview"].is_string() {
+            // Keep completion metadata, including exit status and the archive pointer.
+            data["preview"] = json!(format!("[Helix omitted {id}]"));
+            data.to_string()
+        } else {
+            format!("[Helix omitted {id}. Source {source_id}]")
+        };
+        let saved = encoded_len(&text)? as i64 - encoded_len(&marker)? as i64;
+        if saved > 0 {
+            slots.insert(
+                id,
+                Slot {
+                    position: Some(split + index),
+                    saved,
+                    output: Some(Output {
+                        tool: tool.into(),
+                        call_id: call.into(),
+                        source_id,
+                        tail,
+                        marker: None,
+                    }),
+                },
+            );
+            result.to_mut()["output"] = Value::String(marker);
+        }
+    }
     Ok(())
 }
 
@@ -174,6 +349,7 @@ fn uploads(db: &Connection, id: &str, parts: &mut [Value], slots: &mut Slots) ->
             Slot {
                 position: Some(pos),
                 saved,
+                output: None,
             },
         );
         parts[pos] = reduced;
@@ -182,20 +358,33 @@ fn uploads(db: &Connection, id: &str, parts: &mut [Value], slots: &mut Slots) ->
     Ok(())
 }
 
+pub(super) struct Payload {
+    pub kind: String,
+    pub exchange: Option<String>,
+}
+
 impl Memory<'_> {
-    pub(super) fn hideable(&self) -> Result<BTreeMap<String, String>> {
+    pub(super) fn hideable(&self) -> Result<BTreeMap<String, Payload>> {
         let mut q = self.db.prepare(
-            "SELECT id,'exchange' FROM memory_blocks
+            "SELECT id,'exchange',NULL FROM memory_blocks
              WHERE project=?1 AND thread=?2 AND kind='exchange'
              UNION ALL
-             SELECT s.key, CASE b.kind WHEN 'user' THEN 'upload' ELSE 'job_output' END
+             SELECT s.key, CASE b.kind WHEN 'user' THEN 'upload'
+                 WHEN 'exchange' THEN 'tool_output' ELSE 'job_output' END,
+                 CASE WHEN b.kind='exchange' THEN b.id END
              FROM memory_blocks b JOIN memory_views v ON v.owner=b.id JOIN json_each(v.slots) s
-             WHERE b.project=?1 AND b.thread=?2 AND v.compact IS NOT NULL",
+             WHERE b.project=?1 AND b.thread=?2",
         )?;
-        Ok(
-            q.query_map([self.project, self.thread], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?,
-        )
+        Ok(q.query_map([self.project, self.thread], |r| {
+            Ok((
+                r.get(0)?,
+                Payload {
+                    kind: r.get(1)?,
+                    exchange: r.get(2)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
     }
 
     pub(super) fn replay(&self, hidden: &BTreeSet<String>) -> Result<Vec<Value>> {
@@ -230,22 +419,28 @@ impl Memory<'_> {
             let compact = row.get_ref(1)?.as_str_or_null()?;
             let mut block: Vec<Value> =
                 serde_json::from_str(raw.or(compact).context("Missing replay data.")?)?;
-            if let (Some(_), Some(compact)) = (raw, compact) {
-                // A user can upload several files in the same message.
-                let slots: Slots = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
-                let mut positions = slots
-                    .iter()
-                    .filter_map(|(id, s)| {
-                        if hidden.contains(id) {
-                            s.position
-                        } else {
-                            None
-                        }
-                    })
-                    .peekable();
-                if positions.peek().is_some() {
-                    let mut trimmed: Vec<Value> = serde_json::from_str(compact)?;
-                    for i in positions {
+            if raw.is_some()
+                && let Some(encoded) = row.get_ref(2)?.as_str_or_null()?
+                && encoded != "{}"
+            {
+                // A message can contain several uploads, a turn several results.
+                let slots: Slots = serde_json::from_str(encoded)?;
+                let mut trimmed = Vec::<Value>::new();
+                for (id, slot) in slots {
+                    let Some(i) = slot.position.filter(|_| hidden.contains(&id)) else {
+                        continue;
+                    };
+                    if let Some(marker) = slot.output.as_ref().and_then(|o| o.marker.as_ref()) {
+                        block[i]["output"] = json!(marker);
+                        continue;
+                    }
+                    if trimmed.is_empty() {
+                        trimmed =
+                            serde_json::from_str(compact.context("Missing replay projection.")?)?;
+                    }
+                    if slot.output.is_some() {
+                        block[i]["output"] = trimmed[i]["output"].take();
+                    } else {
                         block[0]["content"][i] = trimmed[0]["content"][i].take();
                     }
                 }

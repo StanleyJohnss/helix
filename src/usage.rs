@@ -22,7 +22,7 @@ pub fn measure(db: &Connection, runs: &mut [Value]) -> Result<()> {
     // entire request costs 2x for input and cache reads, 1.5x for output.
     let mut metrics = db.prepare_cached(
         "SELECT coalesce(sum(attempts),0),coalesce(sum(duration_ms),0),
-        (SELECT input FROM requests WHERE run=?1 AND kind='model' AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1),
+        (SELECT input FROM requests WHERE run=?1 AND kind='model' AND status='completed' AND attempts=1 AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1),
         count(cached),total(input-cached) FILTER (WHERE input>272000),
         total(cached) FILTER (WHERE input>272000),total(output) FILTER (WHERE input>272000)
         FROM requests WHERE run=?1",

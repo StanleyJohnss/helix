@@ -28,8 +28,8 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool(
             "memory",
-            "Project history and context. op: index, search (query), read/bytes/image (id=source_id), stats, edit, undo, restore, compact, history.",
-            json!({"op":text,"id":text,"query":text}),
+            "Project history and context. op: index, search (query), recall/read/bytes/image (id=source_id), stats, plan (growth and cache estimates), edit (hide/show IDs), undo, restore, compact, history.",
+            json!({"op":text,"id":text,"query":text,"hide":{"type":"array","items":text},"show":{"type":"array","items":text},"steps":{"type":"integer"}}),
         ),
         tool(
             "artifact",
@@ -137,8 +137,21 @@ pub async fn execute(
     r: &Run,
     id: &str,
     name: &str,
+    a: Value,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    // Code Mode callers can parse the original preview programmatically.
+    execute_with_preview(app, r, id, name, a, cancel, None).await
+}
+
+pub async fn execute_with_preview(
+    app: &App,
+    r: &Run,
+    id: &str,
+    name: &str,
     mut a: Value,
     cancel: &CancellationToken,
+    selected: Option<&mut String>,
 ) -> Result<Value> {
     let fresh;
     let r = {
@@ -194,6 +207,9 @@ pub async fn execute(
         "help" => Ok(match required(&a, "name")? {
             "workspace" => {
                 let mut help = helix_worker::help();
+                help["preview"] = json!(
+                    "Long Bash or Code Mode output may show selected lines. Read the original with memory recall or read and source_id. Use # CCM_FULL in Bash or // CCM_FULL in Code Mode for the usual 8 KiB head/tail preview."
+                );
                 let topic = &a["topic"];
                 if r.protected {
                     help["approval"] = json!(
@@ -201,7 +217,7 @@ pub async fn execute(
                     );
                 }
                 let shared: &[&str] = match s(topic) {
-                    "bash" | "code" => &["background", "output"],
+                    "bash" | "code" => &["background", "output", "preview"],
                     "fetch" => &["approval"],
                     "image" | "wait_file" => &["paths"],
                     _ => &[],
@@ -267,13 +283,21 @@ pub async fn execute(
         "ask" => {
             app.transaction(|db| Ok(json!({"accepted":true,"question":ask(db,r,&a["questions"])?})))
         }
-        "memory" if matches!(s(&a["op"]), "read" | "bytes" | "image" | "search") => {
+        "memory"
+            if matches!(
+                s(&a["op"]),
+                "read" | "bytes" | "image" | "search" | "recall"
+            ) =>
+        {
             sources::tool(app, r, &a, cancel).await
         }
         "memory" => app.transaction(|db| {
             r.check(db)?;
             if a["op"] == "stats" {
                 return inference::context_state(db, r, &app.root);
+            }
+            if a["op"] == "plan" {
+                return inference::context_plan(db, r, &app.root, &a);
             }
             r.context(db, &app.root)?.command(a)
         }),
@@ -326,7 +350,7 @@ pub async fn execute(
                 ensure!(a["op"] != "image", "View images in the foreground");
                 start_job(app, r, id, auth)
             } else {
-                work(app, r, id, auth, cancel, false).await
+                work(app, r, id, auth, cancel, false, selected).await
             }
         }
         "extensions" => {
@@ -524,7 +548,8 @@ fn spawn_job(app: &App, r: &Run, id: &str, auth: Authorized) {
     let (app, run, job) = (app.clone(), r.clone(), id.to_owned());
     tokio::spawn(async move {
         let start = Instant::now();
-        let mut data = work(&app, &run, &job, auth, &token, true)
+        let mut selected = String::new();
+        let mut data = work(&app, &run, &job, auth, &token, true, Some(&mut selected))
             .await
             .unwrap_or_else(|e| json!({"error":e.to_string()}));
         data["job"] = json!(job);
@@ -578,6 +603,9 @@ fn spawn_job(app: &App, r: &Run, id: &str, auth: Authorized) {
                 )
                 && (!token.is_cancelled() || interrupted)
             {
+                if status == "completed" && !selected.is_empty() {
+                    sources::select_preview(&mut data, selected);
+                }
                 notify(db, &run.id, &format!("job:{job}"), "job", &data)?;
             }
             Ok(())
@@ -597,6 +625,7 @@ async fn work(
     auth: Authorized,
     cancel: &CancellationToken,
     background: bool,
+    selected: Option<&mut String>,
 ) -> Result<Value> {
     let args = auth.into_args();
     let mut job = code::Job::start(app, r, id, background, args["op"] == "code", cancel).await?;
@@ -658,6 +687,10 @@ async fn work(
     fs::create_dir_all(&spool)?;
     let path = spool.join(id);
     let op = s(&args["op"]).to_owned();
+    // Keep only a short search key when handing ownership of the call to the worker.
+    let command = selected
+        .as_ref()
+        .and_then(|_| sources::preview_command(&args));
     let result = worker
         .execute_with_tools(id, &r.cwd, &path, args, cancel.clone(), Some(&mut job))
         .await;
@@ -666,7 +699,7 @@ async fn work(
     job.finish(&mut data);
     let image = op == "image" && data["ok"] == true;
     let output = if path.is_file() {
-        Some(sources::spool(app, r, &path, image, &mut data).await?)
+        Some(sources::spool(app, r, &path, image, &mut data, command.zip(selected)).await?)
     } else {
         None
     };

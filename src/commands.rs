@@ -915,7 +915,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
         let (id, model, window): (String, Option<String>, Option<u64>) = db.prepare_cached(
             "SELECT id,model,context_window FROM runs WHERE id=coalesce((
                  SELECT id FROM runs r WHERE thread=?1 AND parent IS NULL
-                 AND EXISTS(SELECT 1 FROM requests WHERE run=r.id AND kind='model' AND input IS NOT NULL)
+                 AND EXISTS(SELECT 1 FROM requests WHERE run=r.id AND kind='model' AND status='completed' AND attempts=1 AND input IS NOT NULL)
                  ORDER BY rowid DESC LIMIT 1
              ),?2)"
         )?.query_row(params![thread, root], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
