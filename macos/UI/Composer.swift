@@ -30,7 +30,6 @@ struct HelixComposer: View {
     let threadID: String
     @ObservedObject var draft: HelixDraft
     let availableHeight: CGFloat
-    var readingDetail = false
     @State private var showModel = false
     @State private var editorHeight: CGFloat = 40
     @State private var hoveringFiles = false
@@ -59,10 +58,10 @@ struct HelixComposer: View {
             && hasMessage && (active != nil || session.canStart)
     }
     private var placeholder: String {
-        guard let active else { return "Message Helix" }
-        if session.selectedQuestion != nil { return "Add a separate message" }
-        if active.string("status") == "waiting" { return "Send a message to resume now" }
-        return "Work with Helix"
+        guard let active else { return "Describe a task…" }
+        if session.selectedQuestion != nil { return "Add a separate message…" }
+        if active.string("status") == "waiting" { return "Write to wake Helix…" }
+        return "Add to this run…"
     }
 
     private var sendingWakesTimer: Bool {
@@ -96,7 +95,7 @@ struct HelixComposer: View {
 
     var body: some View {
         let question = session.selectedQuestion
-        let answering = question.map { !readingDetail && !collapsed($0.recordID).wrappedValue } ?? false
+        let answering = question.map { !collapsed($0.recordID).wrappedValue } ?? false
         let tight = availableHeight < 460
         let extra = (session.otherAccount ? 30.0 : 0) + (session.followups.isEmpty ? 0 : queueHeight + 8)
         let answerHeight = min(248, max(58, availableHeight - extra - 288))
@@ -111,31 +110,10 @@ struct HelixComposer: View {
                     Button("Review Accounts") { session.openSettings("chatgpt") }.buttonStyle(.link)
                 }
             }
-            if let active, HelixWorkingStatus.isPresented(for: active) {
-                HelixWorkingStatus(session: session, run: active, compact: tight)
-                    .id(active.recordID)
-            } else if active == nil && draft.sending {
-                HelixLiveLabel(progress: .init(label: "Thinking")).font(type.regular(13))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 10)
+            VStack(spacing: 0) {
+                shelf(answerHeight: answerHeight, tight: tight)
+                messageField(height: editor, tight: tight, answering: answering)
             }
-            ForEach(session.pendingApprovals, id: \.recordID) { approval in
-                HelixApproval(session: session, approval: approval)
-            }
-            if let question {
-                let child = session.runs.first { $0.recordID == question.string("run") }?.string("parent") ?? ""
-                HelixQuestion(session: session, question: question, child: !child.isEmpty,
-                              answerHeight: answerHeight, readingDetail: readingDetail,
-                              collapsed: collapsed(question.recordID))
-                    .id(question.recordID)
-            }
-            if active == nil && (session.composingNewChat || session.thread?.flag("empty") == true) {
-                HelixProjectBar(session: session, draft: draft, threadID: threadID)
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, -8)
-                    .zIndex(1)
-            }
-            messageField(height: editor, tight: tight, answering: answering)
             if !accountStatus.isEmpty && !session.otherAccount && !session.provider.flag("usage_limited") {
                 Button(accountStatus) {
                     if session.needsModelSelection { showModel = true }
@@ -146,8 +124,8 @@ struct HelixComposer: View {
                 .padding(.horizontal, 5)
             }
         }
-        .frame(maxWidth: 736)
-        .padding(.horizontal, 23).padding(.bottom, 13).padding(.top, 6)
+        .frame(maxWidth: 744)
+        .padding(.horizontal, 20).padding(.bottom, 13).padding(.top, 6)
         .onChange(of: session.pendingQuestions.map(\.recordID), initial: true) { _, ids in
             var folded = draft.foldedRequests.intersection(ids)
             if writingMessage, let id = session.selectedQuestion?.recordID { folded.insert(id) }
@@ -163,8 +141,52 @@ struct HelixComposer: View {
         }
     }
 
+    /// One pane tucked under the composer holds everything about the current
+    /// run: approvals, the open question and what is happening now.
+    @ViewBuilder private func shelf(answerHeight: CGFloat, tight: Bool) -> some View {
+        let empty = active == nil && (session.composingNewChat || session.thread?.flag("empty") == true)
+        let question = session.selectedQuestion
+        if active != nil || draft.sending || empty || question != nil || !session.pendingApprovals.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(session.pendingApprovals, id: \.recordID) { approval in
+                    HelixApproval(session: session, approval: approval)
+                    Color.helixLine.frame(height: 1)
+                }
+                if let question {
+                    let child = session.runs.first { $0.recordID == question.string("run") }?.string("parent") ?? ""
+                    HelixQuestion(session: session, question: question, child: !child.isEmpty,
+                                  answerHeight: answerHeight, collapsed: collapsed(question.recordID))
+                        .id(question.recordID)
+                    if active != nil { Color.helixLine.frame(height: 1) }
+                }
+                if let active {
+                    // At the smallest size a decision needs the room more.
+                    if !tight || session.pendingApprovals.isEmpty {
+                        HelixWorkingStatus(session: session, run: active).id(active.recordID)
+                    }
+                } else if draft.sending {
+                    HStack(spacing: 9) {
+                        HelixStrand(state: .queue)
+                        Text("Starting").font(type.regular(13)).foregroundStyle(Color.helixOutput)
+                    }
+                    .padding(.horizontal, 14).frame(height: 36)
+                } else if empty {
+                    HelixProjectBar(session: session, draft: draft, threadID: threadID)
+                }
+            }
+            .padding(.bottom, 20)
+            .background {
+                let shape = UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18, style: .continuous)
+                shape.fill(Color.helixSidebar)
+                    .overlay(shape.strokeBorder(Color.helixLine, lineWidth: 1))
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, -20)
+        }
+    }
+
     private func messageField(height: CGFloat, tight: Bool, answering: Bool) -> some View {
-        let border = RoundedRectangle(cornerRadius: 21, style: answering ? .circular : .continuous)
+        let border = RoundedRectangle(cornerRadius: 20, style: .continuous)
         return VStack(alignment: .leading, spacing: 6) {
             if !answering {
                 if !draft.files.isEmpty || draft.pendingPaste > 0 { fileBar }
@@ -190,8 +212,8 @@ struct HelixComposer: View {
                 .shadow(color: .black.opacity(0.05), radius: 7, y: 2)
         }
         .overlay {
-            border.strokeBorder(hoveringFiles ? Color.accentColor : Color.helixComposerLine,
-                                lineWidth: hoveringFiles ? 2 : 0.75)
+            border.strokeBorder(hoveringFiles ? Color.helixMint : Color.helixComposerLine,
+                                lineWidth: hoveringFiles ? 2 : 1)
                 .allowsHitTesting(false)
         }
         .dropDestination(for: URL.self) { urls, _ in
@@ -254,12 +276,13 @@ struct HelixComposer: View {
                 Button {
                     session.stopTask(run)
                 } label: {
-                    RoundedRectangle(cornerRadius: 1.5)
+                    RoundedRectangle(cornerRadius: 2)
                         .fill(quiet ? Color.helixOutput : Color.helixCanvas)
-                        .frame(width: 9, height: 9)
-                        .frame(width: 28, height: 28)
-                        .background(quiet ? Color.helixTint : Color.helixConversation, in: Circle())
-                        .contentShape(Circle())
+                        .frame(width: 10, height: 10)
+                        .frame(width: 30, height: 30)
+                        .background(quiet ? Color.helixTint : Color.helixConversation,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(session.working.contains("control-" + run.recordID) || !session.connected)
@@ -275,11 +298,12 @@ struct HelixComposer: View {
                             Text("Wake & Send").font(type.medium(12)).fixedSize().padding(.horizontal, 10)
                         } else {
                             Image(systemName: active == nil ? "arrow.up" : "text.append")
-                                .font(.system(size: 15, weight: .semibold)).frame(width: 28)
+                                .font(.system(size: 14, weight: .semibold)).frame(width: 30)
                         }
                     }
-                    .foregroundStyle(Color.helixCanvas).frame(height: 28)
-                    .background(canSend ? Color.helixConversation : Color.helixControl, in: Capsule())
+                    .foregroundStyle(canSend ? Color.helixCanvas : .helixMuted).frame(height: 30)
+                    .background(canSend ? Color.helixConversation : Color.helixTint,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
@@ -296,7 +320,7 @@ struct HelixComposer: View {
         }
         .font(type.regular(13))
         .foregroundStyle(Color.helixConversation)
-        .frame(height: 28)
+        .frame(height: 30)
     }
 
     private var queueHeight: CGFloat {

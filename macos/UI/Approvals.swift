@@ -15,8 +15,7 @@ import SwiftUI
             Label {
                 Text(verbatim: approval.string("title", "Approval needed")).font(type.regular(14).weight(.semibold))
             } icon: {
-                Image(systemName: "arrow.down.circle")
-                    .foregroundStyle(.secondary)
+                HelixStrand(state: .ask)
             }
             Text(verbatim: HelixApprovals.explanation(approval))
                 .font(.callout)
@@ -34,28 +33,26 @@ import SwiftUI
                 }
                 .frame(maxHeight: 130)
                 .fixedSize(horizontal: false, vertical: true)
-                .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                .background(Color.helixSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             if let failure {
                 Label(failure, systemImage: "exclamationmark.circle")
-                    .font(.callout).foregroundStyle(.red)
+                    .font(.callout).foregroundStyle(Color.helixBad)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
-                Button("Deny") { decide("deny") }
+                Button("Deny") { decide("deny") }.buttonStyle(HelixSoftButtonStyle())
                 Spacer(minLength: 0)
                 if HelixApprovals.allowsTask(approval) {
-                    Button("Allow for this task") { decide("task") }
+                    Button("Allow for this task") { decide("task") }.buttonStyle(HelixSoftButtonStyle())
                 }
-                Button("Allow once") { decide("once") }
+                Button("Allow once") { decide("once") }.buttonStyle(.helixPrimary)
             }
             .disabled(sending)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.12)))
         .accessibilityElement(children: .contain)
     }
 

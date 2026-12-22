@@ -181,7 +181,7 @@ struct HelixSetupView: View {
             } label: {
                 Text("Continue with ChatGPT").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent).controlSize(.large)
+            .buttonStyle(.helixPrimary).controlSize(.large)
             .disabled(plan.pending != nil)
         } else {
             HStack {

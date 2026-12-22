@@ -20,7 +20,7 @@ import SwiftUI
                 remove(thread, isProject: false)
             }
             if let error = session.failure {
-                Text(error).foregroundStyle(.red).textSelection(.enabled)
+                Text(error).foregroundStyle(Color.helixBad).textSelection(.enabled)
             }
         }
         .padding(24)

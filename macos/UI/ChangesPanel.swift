@@ -122,7 +122,7 @@ import SwiftUI
             header
             Divider()
             if let error = model.error {
-                Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled)
+                Text(error).foregroundStyle(Color.helixBad).font(.callout).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 Divider()
             }
@@ -241,7 +241,7 @@ import SwiftUI
 
     private func warning(_ text: String, _ symbol: String) -> some View {
         Label { Text(text).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: symbol) }
-            .font(.caption).foregroundStyle(Color.orange)
+            .font(.caption).foregroundStyle(Color.helixAmber)
     }
 
     @ViewBuilder private var diff: some View {
@@ -295,7 +295,7 @@ import SwiftUI
             VStack(alignment: .leading, spacing: 2) {
                 Text("Skipped").font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 ForEach(Array(model.skipped.enumerated()), id: \.offset) { _, item in
-                    Text(verbatim: "\(item.path): \(item.reason)").font(.caption).foregroundStyle(Color.orange)
+                    Text(verbatim: "\(item.path): \(item.reason)").font(.caption).foregroundStyle(Color.helixAmber)
                         .textSelection(.enabled)
                 }
             }
@@ -314,7 +314,7 @@ import SwiftUI
                 Button("Discard All…", role: .destructive) { confirmDiscard = true }
                 Spacer()
                 Button("Apply Selected") { Task { await model.apply() } }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.helixPrimary)
                     .disabled(model.checked.isEmpty)
             }
             .disabled(model.loading || !session.connected)

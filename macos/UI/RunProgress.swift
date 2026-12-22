@@ -71,51 +71,8 @@ struct HelixRunProgress {
     }
 }
 
-/// Only the glyphs shimmer. Keep disclosure targets, elapsed time, selection
-/// and layout independent of the animation, even during a streaming update.
-extension View {
-    func helixShimmer(_ active: Bool = true) -> some View {
-        modifier(HelixShimmer(active: active))
-    }
-}
-
-private struct HelixShimmer: ViewModifier {
-    let active: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.colorScheme) private var scheme
-    @State private var sweep = false
-
-    func body(content: Content) -> some View {
-        content.overlay {
-            if active && !reduceMotion && contrast == .standard {
-                GeometryReader { geometry in
-                    let width = min(150, max(54, geometry.size.width * 0.66))
-                    let shine = scheme == .dark ? Color.white : Color.black.opacity(0.72)
-                    LinearGradient(colors: [.clear, shine.opacity(0.28), shine, shine.opacity(0.28), .clear],
-                                   startPoint: .bottomLeading, endPoint: .topTrailing)
-                        .frame(width: width)
-                        .offset(x: sweep ? geometry.size.width : -width)
-                        .animation(.linear(duration: 1.85).repeatForever(autoreverses: false), value: sweep)
-                        .onAppear { sweep = true }
-                        .onDisappear {
-                            var transaction = Transaction()
-                            transaction.disablesAnimations = true
-                            withTransaction(transaction) { sweep = false }
-                        }
-                }
-                .clipped()
-                .mask(content.foregroundStyle(.white))
-                .accessibilityHidden(true)
-                .allowsHitTesting(false)
-            }
-        }
-    }
-}
-
 struct HelixLiveLabel: View {
     let progress: HelixRunProgress
-    var active = true
 
     var body: some View {
         HStack(spacing: 6) {
@@ -124,7 +81,6 @@ struct HelixLiveLabel: View {
                 Text(verbatim: "· " + progress.detail).lineLimit(1).help(progress.detail)
             }
         }
-        .helixShimmer(active)
         .foregroundStyle(Color.helixOutput)
     }
 }
@@ -140,31 +96,40 @@ struct HelixElapsed: View {
     }
 }
 
-struct HelixRunClock: View {
+/// The one line that names a run in the conversation.
+struct HelixRunHeader: View {
     @Environment(\.helixType) private var type
     let run: HelixObject
-    var progress: HelixRunProgress?
+    let summary: String
+    var open: Bool?
 
-    var body: some View {
-        content.font(type.regular(13))
+    private var label: String {
+        let elapsed = HelixFormat.elapsed(run.number("ended") - run.number("started"))
+        switch run.string("status") {
+        case "running": return "Working"
+        case "waiting": return "Waiting"
+        case "paused": return "Paused"
+        case "ready": return "Queued"
+        case "failed": return "Failed after " + elapsed
+        case "cancelled": return "Stopped after " + elapsed
+        default: return "Worked for " + elapsed
+        }
     }
 
-    @ViewBuilder private var content: some View {
-        if let progress {
-            HStack(spacing: 7) {
-                HelixLiveLabel(progress: progress)
-                Text("·").accessibilityHidden(true)
-                HelixElapsed(started: run.number("started"))
+    var body: some View {
+        HStack(spacing: 9) {
+            HelixStrand(state: HelixState(run.string("status")))
+            Text(label).font(type.medium(13)).foregroundStyle(Color.helixOutput).monospacedDigit()
+            if !summary.isEmpty { Text(summary).font(type.regular(12)) }
+            if let open {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .rotationEffect(.degrees(open ? 90 : 0))
             }
-            .accessibilityElement(children: .combine)
-        } else if run.isActive {
-            // Persistent runs and waits have a single clock in the composer.
-            Label("Activity", systemImage: "list.bullet")
-        } else {
-            let status = run.string("status")
-            let label = status == "failed" ? "Failed after" : status == "cancelled" ? "Stopped after" : "Worked for"
-            Text("\(label) \(HelixFormat.elapsed(run.number("ended") - run.number("started")))")
-                .monospacedDigit()
         }
+        .foregroundStyle(Color.helixMuted)
+        .frame(height: 30)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }

@@ -107,7 +107,7 @@ struct GmailPanel: View {
                             .font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
-                        Button("Update access", action: connect).buttonStyle(.borderedProminent).fixedSize()
+                        Button("Update access", action: connect).buttonStyle(.helixPrimary).fixedSize()
                     }
                 } else {
                     Button("Sign in again", action: connect).buttonStyle(.link)
@@ -118,7 +118,7 @@ struct GmailPanel: View {
                         .textFieldStyle(.roundedBorder).autocorrectionDisabled()
                         .help("If you enter an address, Helix will only connect that account.")
                     Button("Connect Gmail", action: connect)
-                        .buttonStyle(.borderedProminent).fixedSize()
+                        .buttonStyle(.helixPrimary).fixedSize()
                         .disabled(!status.configured && effectiveID.isEmpty)
                 }
             }

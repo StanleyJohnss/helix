@@ -22,7 +22,7 @@ Open the model menu in a chat to choose a model available to your account. GPT-6
 
 ## Usage limits
 
-The ring beside the model shows the last input reported for this chat as a share of the model’s context window. Click it for input tokens and the cached share. Cached tokens are included in input. When the catalog omits Astra’s window, Helix labels its published size as a reference. If the reading or capacity is unknown, the ring stays empty.
+The bar beside the model shows the last input reported for this chat as a share of the model’s context window. Click it for input tokens and the cached share. Cached tokens are included in input. When the catalog omits Astra’s window, Helix labels its published size as a reference. If the reading or capacity is unknown, the bar stays empty.
 
 **Compact context** rebuilds the next input locally. It keeps your instructions, working notes, selected excerpts and pointers to the originals. Your draft, pending questions and running tools stay in place. The token reading updates with the next reported request. **Working memory** opens the notes and version history.
 

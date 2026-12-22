@@ -33,7 +33,6 @@ struct HelixSourceGrid: View {
             Text(operation.status == "running" ? "Waiting for sources…" : "No source links returned.")
                 .font(type.regular(12))
                 .foregroundStyle(Color.helixMuted)
-                .helixShimmer(operation.status == "running")
                 .padding(.leading, 24)
         } else {
             LazyVGrid(

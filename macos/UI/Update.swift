@@ -79,10 +79,10 @@ struct HelixRestartState: Codable {
                     .font(.system(size: 13, weight: .medium))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 10).padding(.vertical, 9)
-                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                    .background(Color.helixMint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(Color.helixMint)
             .disabled(session.working.contains("update") || !session.connected)
             .help("Restart Helix when active work can pause safely. Your drafts will reopen.")
         case "deferred":

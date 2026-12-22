@@ -40,22 +40,17 @@ struct HelixWait {
     }
 }
 
+/// The line over the composer. It says who is working or what the run is
+/// waiting for, and offers the one action that can change that.
 @MainActor struct HelixWorkingStatus: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
     let run: HelixObject
-    let compact: Bool
     @State private var details = false
-    @State private var hover = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var persistent: Bool { run.string("mode") == "persistent" }
     private var waiting: Bool { run.string("status") == "waiting" }
     private var paused: Bool { run.string("status") == "paused" }
-
-    static func isPresented(for run: HelixObject) -> Bool {
-        run.string("mode") == "persistent" || ["waiting", "paused"].contains(run.string("status"))
-    }
 
     // The activity list includes queued jobs and agents waiting for an answer.
     // Only actually running work should turn a model or Ask wait into Working.
@@ -72,83 +67,69 @@ struct HelixWait {
         return labels.joined(separator: " · ")
     }
 
-    private func status(_ wait: HelixWait) -> (progress: HelixRunProgress, active: Bool)? {
-        if !session.connected { return (.init(label: "Reconnecting"), false) }
-        if paused { return (.init(label: "Paused"), false) }
-        let work = Self.background(in: session)
-        if waiting && (work.isEmpty || wait.timerOnly || run.string("stage") == "wait_interface") {
-            if wait.forAnswer && wait.wake == nil && !session.pendingQuestions.isEmpty { return nil }
-            return (.init(label: wait.title, detail: wait.note), false)
+    private func status(_ wait: HelixWait) -> (progress: HelixRunProgress, state: HelixState) {
+        if !session.connected { return (.init(label: "Reconnecting"), .queue) }
+        if paused { return (.init(label: "Paused"), .wait) }
+        if waiting {
+            if wait.forAnswer { return (.init(label: "Waiting for your answer"), .ask) }
+            return (.init(label: wait.title, detail: wait.note), .wait)
         }
-        return (.live(run, history: session.snapshot.rows("events"), background: work), true)
+        let progress = HelixRunProgress.live(run, history: session.snapshot.rows("events"),
+                                             background: Self.background(in: session))
+        return (progress, run.string("status") == "ready" ? .queue : .run)
     }
 
     var body: some View {
         let wait = HelixWait(run)
-        if let status = status(wait) {
-            pill(wait, progress: status.progress, active: status.active)
-        }
-    }
-
-    private func pill(_ wait: HelixWait, progress: HelixRunProgress, active: Bool) -> some View {
-        let canWake = session.connected && (paused || (waiting && wait.canWake))
-        return HStack(spacing: 0) {
+        let (progress, state) = status(wait)
+        let agents = HelixActivityItem.items(.subagent, in: session).filter(\.running)
+        let commands = HelixActivityItem.items(.command, in: session).filter(\.running).count
+        HStack(spacing: 8) {
             Button { details.toggle() } label: {
-                HStack(spacing: 7) {
-                    if persistent {
-                        InfinityLoop(animated: session.connected && !paused && !reduceMotion, waiting: waiting)
-                            .frame(width: 17, height: 12)
-                            .accessibilityHidden(true)
-                    } else {
-                        Image(systemName: paused ? "pause.circle" : "clock").foregroundStyle(Color.helixOutput)
+                HStack(spacing: 9) {
+                    HelixStrand(state: state)
+                    HelixLiveLabel(progress: progress)
+                    Group {
+                        // A wait costs nothing unless agents work through it.
+                        if waiting || paused {
+                            if agents.isEmpty { Text("no model requests").lineLimit(1) }
+                        } else { HelixElapsed(started: run.number("started")) }
                     }
-                    HelixLiveLabel(progress: progress, active: active)
-                        .monospacedDigit()
-                    if active, let time = wait.wakeTime {
-                        Text(verbatim: "· until " + time).fixedSize().foregroundStyle(Color.helixOutput)
-                    } else if active || (session.connected && waiting && wait.wake == nil && progress.detail.isEmpty) {
-                        Text("·").accessibilityHidden(true).foregroundStyle(Color.helixControl)
-                        HelixElapsed(started: run.number("started"))
-                            .foregroundStyle(Color.helixOutput)
-                    }
+                    .font(type.regular(12)).foregroundStyle(Color.helixMuted)
                 }
-                .padding(.leading, 13).padding(.trailing, canWake ? 10 : 13)
-                .frame(height: compact ? 29 : 34)
-                .contentShape(Capsule(style: .circular))
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(progress.detail.isEmpty ? "Show task status" : progress.detail)
             .popover(isPresented: $details, arrowEdge: .top) { summary(wait, progress: progress) }
-            if canWake {
-                Divider().frame(height: 14)
-                Button {
-                    session.wake(run)
-                } label: {
-                    Text("Wake")
-                        .font(type.medium(13))
-                        .foregroundStyle(Color.helixPersistent)
-                        .padding(.leading, 10).padding(.trailing, 13)
-                        .frame(height: compact ? 29 : 34)
-                        .contentShape(Rectangle())
-                }
-                .fixedSize()
-                .buttonStyle(.plain)
-                .disabled(session.working.contains("control-" + run.recordID))
-                .help(paused ? "Resume this task" : "Continue now without stopping background work")
+            Spacer(minLength: 4)
+            if !agents.isEmpty {
+                chip(agents.count == 1 ? "1 agent" : "\(agents.count) agents") { HelixPips(hues: agents.map(\.hue)) }
+            }
+            if commands > 0 {
+                chip(commands == 1 ? "1 command" : "\(commands) commands") { HelixPips(hues: [.machine]) }
+            }
+            if session.connected && (paused || (waiting && wait.canWake)) {
+                Button(paused ? "Resume" : "Wake") { session.wake(run) }
+                    .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
+                    .fixedSize()
+                    .disabled(session.working.contains("control-" + run.recordID))
+                    .help(paused ? "Resume this task" : "Continue now without stopping background work")
             }
         }
         .font(type.regular(13))
         .foregroundStyle(Color.helixConversation)
-        .background {
-            Capsule(style: .circular).fill(Color.helixSurface)
-            if hover || details {
-                Capsule(style: .circular).fill(Color.helixTint)
-            }
+        .padding(.leading, 14).padding(.trailing, 6)
+        .frame(height: 36)
+    }
+
+    private func chip<Mark: View>(_ label: String, @ViewBuilder mark: () -> Mark) -> some View {
+        Button { session.showActivity() } label: {
+            HStack(spacing: 6) { mark(); Text(label).monospacedDigit() }
         }
-        .overlay(Capsule(style: .circular).strokeBorder(Color.helixComposerLine).allowsHitTesting(false))
-        .onHover { hover = $0 }
-        .onChange(of: details) { _, open in if !open { hover = false } }
-        .onDisappear { hover = false }
+        .buttonStyle(HelixSoftButtonStyle(ink: .helixOutput))
+        .fixedSize()
+        .help("Show activity")
     }
 
     private func summary(_ wait: HelixWait, progress: HelixRunProgress) -> some View {
@@ -182,82 +163,5 @@ struct HelixWait {
         }
         .font(type.regular(13))
         .padding(16).frame(width: 326)
-    }
-}
-
-/// Move a short highlight along a fixed figure eight on the compositor.
-/// Neither a SwiftUI animation clock nor the conversation needs per-frame work.
-private struct InfinityLoop: NSViewRepresentable {
-    let animated: Bool
-    let waiting: Bool
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    func makeNSView(context: Context) -> LoopView { LoopView() }
-    func updateNSView(_ view: LoopView, context: Context) {
-        view.configure(animated: animated, waiting: waiting, dark: scheme == .dark, highContrast: contrast == .increased)
-    }
-
-    final class LoopView: NSView {
-        private let base = CAShapeLayer()
-        private let highlight = CAShapeLayer()
-        private var duration: Double = 0
-
-        override init(frame frameRect: NSRect) {
-            super.init(frame: frameRect)
-            wantsLayer = true
-            let path = CGMutablePath()
-            let center = CGPoint(x: 8.5, y: 6)
-            path.move(to: center)
-            for direction: CGFloat in [1, -1] {
-                path.addCurve(to: .init(x: 8.5 + 7 * direction, y: 6),
-                              control1: .init(x: 8.5 + 3.2 * direction, y: 6 + 3.8 * direction),
-                              control2: .init(x: 8.5 + 7 * direction, y: 6 + 3.8 * direction))
-                path.addCurve(to: center,
-                              control1: .init(x: 8.5 + 7 * direction, y: 6 - 3.8 * direction),
-                              control2: .init(x: 8.5 + 3.2 * direction, y: 6 - 3.8 * direction))
-            }
-            path.closeSubpath()
-            for stroke in [base, highlight] {
-                stroke.path = path
-                stroke.fillColor = nil
-                stroke.lineWidth = 1.55
-                stroke.lineCap = .round
-                stroke.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
-                layer?.addSublayer(stroke)
-            }
-            highlight.lineDashPattern = [10, 26]
-        }
-
-        required init?(coder: NSCoder) { nil }
-
-        override func viewDidChangeBackingProperties() {
-            super.viewDidChangeBackingProperties()
-            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-            layer?.contentsScale = scale
-            base.contentsScale = scale
-            highlight.contentsScale = scale
-        }
-
-        func configure(animated: Bool, waiting: Bool, dark: Bool, highContrast: Bool) {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            defer { CATransaction.commit() }
-            let ink = dark ? NSColor(srgbRed: 0.91, green: 0.79, blue: 0.97, alpha: 1)
-                           : NSColor(srgbRed: 0.46, green: 0.20, blue: 0.57, alpha: 1)
-            base.strokeColor = ink.withAlphaComponent(highContrast || !animated ? 1 : 0.51).cgColor
-            highlight.strokeColor = ink.cgColor
-            let speed = animated ? (waiting ? 3.6 : 1.85) : 0
-            guard speed != duration else { return }
-            duration = speed
-            highlight.removeAnimation(forKey: "flow")
-            guard animated else { return }
-            let flow = CABasicAnimation(keyPath: "lineDashPhase")
-            flow.fromValue = 0
-            flow.toValue = -36
-            flow.repeatCount = .infinity
-            flow.duration = speed
-            highlight.add(flow, forKey: "flow")
-        }
     }
 }

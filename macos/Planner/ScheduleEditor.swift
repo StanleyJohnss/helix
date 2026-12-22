@@ -35,7 +35,7 @@ struct ScheduleEditor: View {
                 if let message = draft.issue(in: context) ?? error {
                     Text(message)
                         .font(.callout)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Color.helixBad)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 } else if saving {
@@ -43,7 +43,7 @@ struct ScheduleEditor: View {
                 } else if editingActiveRun {
                     Text("Saving changes cancels the current run.")
                         .font(.callout)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color.helixAmber)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)

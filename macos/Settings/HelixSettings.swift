@@ -397,7 +397,7 @@ struct SettingsWarning: View {
         Label {
             Text(message).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         } icon: {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.helixAmber)
         }
     }
 }

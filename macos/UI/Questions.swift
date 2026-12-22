@@ -36,7 +36,7 @@ enum HelixReply: Codable, Equatable {
 extension View {
     @MainActor func questionControl(_ id: String) -> some View {
         #if HELIX_UI_TESTING
-        onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { HelixSmoke.questionControls[id] = $0 }
+        background(HelixQuestionProbe(id: id))
         #else
         self
         #endif
@@ -88,7 +88,6 @@ extension View {
     let question: HelixObject
     let child: Bool
     let answerHeight: CGFloat
-    let readingDetail: Bool
     @State private var answers: [String: HelixReply]
     @State private var page: Int
     @Binding private var collapsed: Bool
@@ -97,12 +96,11 @@ extension View {
     @FocusState private var activeReply: String?
 
     init(session: HelixSession, question: HelixObject, child: Bool, answerHeight: CGFloat = 0,
-         readingDetail: Bool = false, collapsed: Binding<Bool> = .constant(false)) {
+         collapsed: Binding<Bool> = .constant(false)) {
         self.session = session
         self.question = question
         self.child = child
         self.answerHeight = answerHeight
-        self.readingDetail = readingDetail
         _collapsed = collapsed
         let draft = session.answerDrafts[question.recordID] ?? [:]
         _answers = State(initialValue: draft)
@@ -114,7 +112,6 @@ extension View {
 
     private var pending: Bool { question.string("status") == "open" }
     private var sending: Bool { session.working.contains(question.recordID) }
-    private var folded: Bool { collapsed || readingDetail }
     private var items: [HelixObject] { question.rows("items") }
     private var last: Bool { page == items.count - 1 }
     private var promptType: HelixTypography {
@@ -128,16 +125,15 @@ extension View {
             let item = items[page]
             let draft = session.draft(question.string("thread"))
             Group {
-                if folded {
+                if collapsed {
                     HStack(spacing: 8) {
                         Button {
                             expand()
                         } label: {
-                            Label("Answer question", systemImage: "questionmark.bubble")
-                                .font(type.regular(13)).foregroundStyle(Color.helixConversation)
-                                .padding(.horizontal, 10).frame(height: 29)
-                                .overlay(Capsule(style: .circular).strokeBorder(Color.helixPanelLine))
-                                .contentShape(Capsule(style: .circular))
+                            Label { Text("Answer question") } icon: { HelixStrand(state: .ask) }
+                                .font(type.medium(13)).foregroundStyle(Color.helixConversation)
+                                .padding(.horizontal, 14).frame(height: 34)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .questionControl("expand")
@@ -166,19 +162,17 @@ extension View {
     }
 
     private func expand() {
-        if readingDetail { session.showActivity() }
         collapsed = false
     }
 
     private func card(_ item: HelixObject, draft: HelixDraft) -> some View {
-        let border = RoundedRectangle(cornerRadius: 20, style: .continuous)
-        return VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
                 Label {
                     if items.count > 1 { Text("Question \(page + 1) of \(items.count)") }
                     else { Text("Question") }
                 } icon: {
-                    Image(systemName: "questionmark.bubble")
+                    HelixStrand(state: .ask)
                 }
                 .font(type.regular(13)).fixedSize()
                 .focusable().focused($headerFocused)
@@ -241,8 +235,6 @@ extension View {
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.helixSurface, in: border)
-        .overlay(border.strokeBorder(Color.helixPanelLine, lineWidth: 0.8).allowsHitTesting(false))
     }
 
     @ViewBuilder private func queueNavigation(_ draft: HelixDraft) -> some View {
@@ -362,7 +354,7 @@ extension View {
         }
         .font(type.regular(13))
         .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 7)
-        .background(Color.helixTint.opacity(0.4), in: shape)
+        .background(Color.helixSurface, in: shape)
         .overlay(shape.strokeBorder(activeReply == item.recordID ? Color.helixConversation : Color.helixComposerLine, lineWidth: 1)
             .allowsHitTesting(false))
     }

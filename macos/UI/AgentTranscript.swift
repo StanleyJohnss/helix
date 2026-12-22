@@ -227,7 +227,7 @@ private extension Dictionary where Key == String, Value == Any {
         } else if kind == "summary" {
             HelixReasoningSummary(event: event, onInspect: onInspect)
         } else if kind == "error" {
-            Text(verbatim: text).foregroundStyle(.red).textSelection(.enabled)
+            Text(verbatim: text).foregroundStyle(Color.helixBad).textSelection(.enabled)
         } else if kind == "ask" {
             let question = session.snapshot.rows("questions").first {
                 $0.string("run") == item.run && $0.recordID == data.string("question")
@@ -238,7 +238,7 @@ private extension Dictionary where Key == String, Value == Any {
             HelixWakeEvent(event: event)
         } else if let operation = HelixOperation(event, runStatus: item.status) {
             HelixCommandRow(session: session, operation: operation, open: expanded, nested: false,
-                            last: true, readOnly: true, toggle: toggle)
+                            readOnly: true, toggle: toggle)
         } else if ["tool", "result", "job"].contains(kind) {
             HelixToolRow(session: session, event: event, title: text, expanded: expanded,
                          readOnly: true, toggle: toggle)

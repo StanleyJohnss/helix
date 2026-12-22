@@ -210,10 +210,9 @@ struct HelixLogButton: View {
                     .font(type.regular(type.monoSize)).monospacedDigit()
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .helixShimmer(active)
                     .padding(.leading, 8)
                 if failed {
-                    Image(systemName: "exclamationmark.circle").foregroundStyle(.orange).padding(.leading, 5)
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(Color.helixBad).padding(.leading, 5)
                 }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .medium))
@@ -243,7 +242,6 @@ struct HelixLogButton: View {
     let operation: HelixOperation
     let open: Bool
     let nested: Bool
-    let last: Bool
     var readOnly = false
     let toggle: () -> Void
 
@@ -260,16 +258,7 @@ struct HelixLogButton: View {
                 }
             }
         }
-        .padding(.leading, nested ? 24 : 0)
-        .overlay(alignment: .leading) {
-            if nested {
-                Rectangle().fill(Color.helixGuide)
-                    .frame(width: 1)
-                    .padding(.leading, 7.5)
-                    .padding(.bottom, last ? 0 : -13)
-                    .allowsHitTesting(false)
-            }
-        }
+        .padding(.leading, nested ? 16 : 0)
     }
 }
 
@@ -347,7 +336,7 @@ struct HelixLogButton: View {
                 HelixLogText(text: command, prompt: operation.title == "Shell", limit: 104)
             }
             if let loadIssue {
-                Text(loadIssue).font(.callout).foregroundStyle(.orange)
+                Text(loadIssue).font(.callout).foregroundStyle(Color.helixAmber)
             } else if !full {
                 Text("Loading the full command…").font(.callout)
             }
@@ -410,9 +399,9 @@ struct HelixLogButton: View {
         case "success": Text("✓ Success")
         case "failed":
             if let code = data["exit_code"] as? NSNumber {
-                Text("✕ Exit " + code.stringValue).foregroundStyle(.red)
-            } else { Text("✕ Failed").foregroundStyle(.red) }
-        case "running": Text("Running").helixShimmer()
+                Text("✕ Exit " + code.stringValue).foregroundStyle(Color.helixBad)
+            } else { Text("✕ Failed").foregroundStyle(Color.helixBad) }
+        case "running": Text("Running")
         case "cancelled": Text("Cancelled")
         default: Text("Outcome unknown")
         }

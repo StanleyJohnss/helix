@@ -94,43 +94,45 @@ enum HelixFormat {
     }
 }
 
-extension Color {
-    // Keep every surface in explicit sRGB with standard 1.0 headroom so XDR displays
-    // never show brightness seams between SwiftUI layers and AppKit backing views.
-    private static func srgb(_ hex: Int, alpha: CGFloat = 1) -> NSColor {
-        NSColor(srgbRed: CGFloat((hex >> 16) & 255) / 255,
-                green: CGFloat((hex >> 8) & 255) / 255,
-                blue: CGFloat(hex & 255) / 255, alpha: alpha)
-    }
+/// The one filled button on a surface. Ink keeps color free for who is working.
+struct HelixPrimaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.controlSize) private var size
 
-    private static func adaptive(_ light: NSColor, _ dark: Int, darkAlpha: CGFloat = 1, highContrast: Int? = nil) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let match = appearance.bestMatch(from: [.accessibilityHighContrastDarkAqua, .darkAqua, .aqua])
-            guard match != .aqua else { return light }
-            let rgb = match == .accessibilityHighContrastDarkAqua ? highContrast ?? dark : dark
-            return srgb(rgb, alpha: darkAlpha)
-        })
+    func makeBody(configuration: Configuration) -> some View {
+        let large = size == .large || size == .extraLarge
+        configuration.label
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(Color.helixCanvas)
+            .padding(.horizontal, large ? 16 : 12)
+            .frame(height: large ? 32 : size == .small ? 24 : 28)
+            .background(Color.helixConversation.opacity(configuration.isPressed ? 0.8 : 1),
+                        in: RoundedRectangle(cornerRadius: large ? 10 : 8, style: .continuous))
+            .opacity(enabled ? 1 : 0.45)
+            .contentShape(Rectangle())
     }
+}
 
-    static let helixComposer = adaptive(srgb(0xFFFFFF), 0x182D3E)
-    static let helixProjectStrip = adaptive(srgb(0xF2F2F2), 0x0F2232)
-    static let helixComposerLine = adaptive(srgb(0x000000, alpha: 0.12), 0x263848, highContrast: 0x718392)
-    static let helixPlaceholder = adaptive(srgb(0x000000, alpha: 0.42), 0x8799AB, highContrast: 0xB4C2D2)
-    static let helixPersistent = adaptive(NSColor(srgbRed: 0.54, green: 0.24, blue: 0.60, alpha: 1), 0xE4C8F4)
-    static let helixControl = adaptive(srgb(0x000000, alpha: 0.50), 0x899AA9, highContrast: 0xB4C2D2)
-    static let helixCanvas = adaptive(srgb(0xFFFFFF), 0x011627)
-    static let helixSurface = adaptive(srgb(0xFFFFFF), 0x102434)
-    static let helixConversation = adaptive(srgb(0x0D0D0D), 0xD5DEEB, highContrast: 0xFFFFFF)
-    static let helixMuted = adaptive(srgb(0x000000, alpha: 0.52), 0x788A99, highContrast: 0xBBCAD8)
-    static let helixPanel = adaptive(srgb(0x000000, alpha: 0.036), 0x102434)
-    static let helixPanelLine = adaptive(srgb(0x000000, alpha: 0.10), 0x2B3F4E, highContrast: 0x708291)
-    static let helixGuide = adaptive(srgb(0x000000, alpha: 0.09), 0x112636, highContrast: 0x536677)
-    static let helixChip = adaptive(srgb(0x000000, alpha: 0.045), 0x0B1F30)
-    static let helixChipText = adaptive(srgb(0x000000, alpha: 0.72), 0x909CAA, highContrast: 0xD5DEEB)
-    static let helixOutput = adaptive(srgb(0x000000, alpha: 0.76), 0x9AA6B4, highContrast: 0xD5DEEB)
-    static let helixSidebar = adaptive(srgb(0xF6F6F6), 0x081D2D)
-    static let helixLine = adaptive(srgb(0x000000, alpha: 0.10), 0xFFFFFF, darkAlpha: 0.10)
-    static let helixTint = adaptive(srgb(0x000000, alpha: 0.055), 0xFFFFFF, darkAlpha: 0.055)
+extension ButtonStyle where Self == HelixPrimaryButtonStyle {
+    static var helixPrimary: HelixPrimaryButtonStyle { .init() }
+}
+
+/// A quiet filled button for the secondary action in a row or a card.
+struct HelixSoftButtonStyle: ButtonStyle {
+    var ink = Color.helixConversation
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(ink)
+            .padding(.horizontal, 11)
+            .frame(height: 26)
+            .background(configuration.isPressed ? Color.helixPress : .helixTint,
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .opacity(enabled ? 1 : 0.45)
+            .contentShape(Rectangle())
+    }
 }
 
 private struct HelixCleanScrollModifier: ViewModifier {
@@ -180,9 +182,9 @@ struct HelixIconButton: View {
                 .background {
                     if hover && isEnabled {
                         if circular {
-                            Circle().fill(Color.helixTint)
+                            Circle().fill(Color.helixHover)
                         } else {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.helixTint)
+                            RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.helixHover)
                         }
                     }
                 }
@@ -212,10 +214,14 @@ struct HelixMark: View {
         return icon
     }()
 
+    /// The rendered coil for the empty chat. It has no tile, unlike the Dock icon.
+    static let coil: NSImage? = Bundle.main.url(forResource: "helixCoil", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+
     let size: CGFloat
 
     var body: some View {
-        Image(nsImage: NSApplication.shared.applicationIconImage)
+        Image(nsImage: Self.coil ?? NSApplication.shared.applicationIconImage)
             .resizable()
             .interpolation(.high)
             .frame(width: size, height: size)

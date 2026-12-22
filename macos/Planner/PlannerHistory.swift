@@ -35,7 +35,7 @@ struct PlannerHistory: View {
                 if loading {
                     ProgressView().controlSize(.small)
                 } else if let error {
-                    Text(error.message).foregroundStyle(.red).textSelection(.enabled)
+                    Text(error.message).foregroundStyle(Color.helixBad).textSelection(.enabled)
                     Button("Try again") { Task { await load(reload: error.reload) } }
                 } else if more && !records.isEmpty {
                     Button("Show earlier runs") { Task { await load() } }
@@ -92,14 +92,14 @@ private struct PlannerRunEntry: View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
                 Label(run.status.capitalized, systemImage: symbol)
-                    .foregroundStyle(run.status == "failed" ? Color.orange : Color.helixConversation)
+                    .foregroundStyle(run.status == "failed" ? Color.helixAmber : Color.helixConversation)
                     .fixedSize()
                 Text(plannerStamp(run.actual, zone: run.zone))
                     .foregroundStyle(Color.helixOutput)
                 Spacer(minLength: 0)
                 Button("View chat") { onRun(run.id) }
                     .buttonStyle(.link)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(Color.helixMint)
                     .fixedSize()
                     .accessibilityHint("Open the conversation for this run")
             }

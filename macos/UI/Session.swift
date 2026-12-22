@@ -81,6 +81,8 @@ enum HelixDialog: Identifiable {
             approvals = HelixApprovals.pending(snapshot)
             approvalsByThread = Dictionary(grouping: approvals) { $0.string("thread") }
             currentRuns = snapshot.rows("runs")
+            agentHues = Dictionary(currentRuns.lazy.filter { !$0.string("parent").isEmpty }.enumerated()
+                .map { ($0.element.recordID, HelixHue.agent($0.offset)) }, uniquingKeysWith: { first, _ in first })
         }
     }
     private(set) var projects: [HelixObject] = []
@@ -90,6 +92,9 @@ enum HelixDialog: Identifiable {
     private(set) var approvals: [HelixObject] = []
     private var approvalsByThread: [String: [HelixObject]] = [:]
     private var currentRuns: [HelixObject] = []
+    /// An agent keeps the color of its place in the chat, including after a
+    /// restart and after it leaves the recent activity list.
+    private(set) var agentHues: [String: HelixHue] = [:]
     @Published private(set) var page: HelixPage = .home
     @Published private(set) var lastThread: String?
     @Published private(set) var offline: String?
@@ -98,17 +103,22 @@ enum HelixDialog: Identifiable {
     @Published var failure: String?
     @Published var inspector: HelixInspector?
     @Published var activityPanel: HelixInspector?
-    @Published var activityPinned = false
-    var shownPanel: HelixInspector? { inspector ?? (current && activityPinned ? activityPanel : nil) }
-    var activityPresented: Bool { current && activityPanel != nil && inspector == nil }
+    /// Beside the chat the panel costs nothing. In a narrow window it covers
+    /// the chat, so there it opens only on request and closes on navigation.
+    @Published var narrow = false
+    @Published var activityRequested = false
+    private var activityVisible: Bool { current && activityPanel != nil && (!narrow || activityRequested) }
+    var shownPanel: HelixInspector? { inspector ?? (activityVisible ? activityPanel : nil) }
+    var activityPresented: Bool { activityVisible && inspector == nil }
 
     func closeActivity() {
+        activityRequested = false
         activityPanel = nil
-        activityPinned = false
     }
 
     func showActivity(_ item: HelixActivityItem? = nil) {
         inspector = nil
+        activityRequested = true
         activityPanel = item.map(HelixInspector.activity) ?? .activityList
     }
     @Published var dialog: HelixDialog?
@@ -530,7 +540,10 @@ enum HelixDialog: Identifiable {
 
     func show(_ target: HelixPage, row: String? = nil) {
         inspector = nil
-        if target != page { activityPanel = activityPinned ? .activityList : nil }
+        if target != page {
+            activityRequested = false
+            if activityPanel != nil { activityPanel = .activityList }
+        }
         locating = row
         if case .chat(let id) = target {
             if let draft = drafts[id], target != page, row == nil, !draft.pinned {
@@ -665,6 +678,22 @@ enum HelixDialog: Identifiable {
         if let owner = broker.controlOwner, runs.contains(where: { $0.recordID == owner }) {
             broker.cancel(owner: owner)
         }
+    }
+
+    /// Stops one agent and anything it started. Its edits stay in the project.
+    func stopAgent(_ item: HelixActivityItem) {
+        guard item.kind == .subagent, item.active, let run = runs.first(where: {
+            $0.recordID == item.run && !$0.string("parent").isEmpty && $0.isActive
+        }) else { return }
+        runAction("cancel", id: run.recordID)
+    }
+
+    func stopCommand(_ item: HelixActivityItem) {
+        guard item.kind == .command, connected, let live = snapshot.rows("background_commands").first(where: {
+            $0.recordID == item.id && $0.flag("controllable")
+        }) else { return }
+        request("job.control", ["run": live.string("run"), "job": live.recordID, "signal": "TERM"],
+                key: "control-" + live.recordID)
     }
 
     func wake(_ run: HelixObject) {
@@ -961,7 +990,7 @@ extension HelixSession {
         let pending = Set(questions.map(\.recordID))
         let state = HelixRestartState(
             page: page == .scheduled ? "scheduled" : page == .questions ? "questions" : "chat",
-            thread: threadID ?? lastThread, sidebar: sidebar, activityVisible: activityPinned, drafts: saved,
+            thread: threadID ?? lastThread, sidebar: sidebar, activityVisible: activityPanel != nil, drafts: saved,
             answers: answerDrafts.filter { pending.contains($0.key) }
         )
         try state.save(Transport.root, preflight: preflight)
@@ -998,7 +1027,6 @@ extension HelixSession {
             if state.page == "questions" { page = .questions }
             sidebar = state.sidebar
             if state.activityVisible == true {
-                activityPinned = true
                 activityPanel = .activityList
             }
             restoredCheckpoint = true

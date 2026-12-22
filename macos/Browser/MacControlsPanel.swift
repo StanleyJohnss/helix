@@ -82,7 +82,7 @@ struct HelixMacControlsPanel: View {
         let label = Text(name).fontWeight(.medium)
         let state = HStack(spacing: 5) {
             if allowed {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityHidden(true)
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.helixMint).accessibilityHidden(true)
             }
             Text(status).font(.callout).foregroundStyle(.secondary)
         }

@@ -29,7 +29,7 @@ struct HelixEffortLabel: View {
         .frame(height: 28)
         .background {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.helixTint)
+                .fill(presented ? Color.helixSelection : .helixHover)
                 .opacity(hovering || presented ? 1 : 0)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering || presented)
         }
@@ -40,6 +40,8 @@ struct HelixEffortLabel: View {
     }
 }
 
+/// A fixed frame with the same rows in every state. Nothing here may change
+/// the popover's size, or the track would move under the pointer.
 @MainActor
 struct HelixEffortPicker: View {
     let model: HelixObject
@@ -51,10 +53,6 @@ struct HelixEffortPicker: View {
     @Environment(\.colorScheme) private var scheme
     @GestureState private var drag: EffortScale.Point?
     @State private var returnEffort: String?
-    @State private var hoveringInfinity = false
-    @State private var hoveringModel = false
-    @State private var choosingModel = false
-    @State private var hoveredModelSlug: String?
     @FocusState private var focused: Bool
 
     nonisolated static func label(_ value: String) -> String {
@@ -73,223 +71,115 @@ struct HelixEffortPicker: View {
 
     private var scale: EffortScale { EffortScale(model: model, selection: selection) }
     private var enabled: Bool { canChange && !model.flag("unavailable") }
-    private var fade: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.34) }
     private var modelName: String {
         let raw = model.string("display_name")
         let formatted = HelixFormat.modelName(raw.isEmpty ? model.string("slug") : raw)
         return formatted.isEmpty ? "Choose model" : formatted
     }
 
+    private var note: String {
+        if !canChange { return "Model and effort are fixed for this task." }
+        if model.flag("unavailable") { return "Choose an available model." }
+        if scale.unavailable { return "Choose an available effort." }
+        if scale.persistent == false { return scale.persistentHint }
+        return "Keeps working through long tasks"
+    }
+
     var body: some View {
         let scale = scale
         let point = enabled ? drag ?? scale.rest : scale.rest
-        let persistent = !choosingModel && point.value == "persistent" && scale.persistent != false
-        let effectiveDark = persistent || scheme == .dark
+        let persistent = point.value == "persistent" && scale.persistent != false
         let ink = persistent ? Color.white : .helixConversation
-        let secondary = persistent ? Color.white.opacity(0.84) : .helixOutput
+        let secondary = persistent ? Color.white.opacity(0.78) : .helixMuted
 
-        Group {
-            if choosingModel {
-                modelSelector
-            } else {
-                effortContent(scale: scale, point: point, persistent: persistent,
-                              effectiveDark: effectiveDark, ink: ink, secondary: secondary)
-            }
-        }
-        .frame(width: 298)
-        .background {
-            Color.helixSurface
-            PersistentSky(active: persistent).opacity(persistent ? 1 : 0)
-        }
-        .environment(\.colorScheme, persistent ? .dark : scheme)
-        .animation(fade, value: persistent)
-        .onAppear { focused = enabled && !choosingModel }
-        .onChange(of: choosingModel) { _, picking in
-            hoveringModel = false
-            hoveringInfinity = false
-            hoveredModelSlug = nil
-            if !picking { focused = enabled }
-        }
-        .onChange(of: model.string("slug")) {
-            returnEffort = nil
-            hoveringInfinity = false
-        }
-        .onChange(of: point.value) { oldValue, newValue in
-            if drag != nil && oldValue != newValue { haptic() }
-        }
-    }
-
-    private func effortContent(scale: EffortScale, point: EffortScale.Point, persistent: Bool,
-                               effectiveDark: Bool, ink: Color, secondary: Color) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                HelixIconButton("bolt", "Use the lowest available effort", size: 26) {
-                    choose(scale.steps[0])
-                }
-                .disabled(!enabled || scale.steps[0].isEmpty)
-                .focusEffectDisabled()
-
-                Text(model.flag("unavailable") ? "Model unavailable" : Self.label(point.value))
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(ink)
-                    .frame(maxWidth: .infinity)
-                    .contentTransition(.opacity)
-
-                HelixIconButton("arrow.counterclockwise", "Reset to model default", size: 26) {
-                    choose("")
-                }
-                .disabled(!enabled || selection.isEmpty)
-                .focusEffectDisabled()
+            HStack(spacing: 4) {
+                modelMenu(ink: ink)
+                Spacer(minLength: 0)
+                HelixIconButton("arrow.counterclockwise", "Reset to model default", size: 26) { choose("") }
+                    .foregroundStyle(secondary)
+                    .disabled(!enabled || selection.isEmpty)
+                    .opacity(selection.isEmpty ? 0 : 1)
+                    .focusEffectDisabled()
             }
-            .foregroundStyle(secondary)
             .frame(height: 28)
 
-            modelTrigger(secondary: secondary)
-                .frame(height: 24)
+            HStack {
+                Text("Effort").foregroundStyle(secondary)
+                Spacer(minLength: 0)
+                Text(Self.label(point.value)).fontWeight(.medium).foregroundStyle(ink)
+                    .contentTransition(.opacity)
+            }
+            .font(.system(size: 13))
+            .padding(.top, 10)
 
-            Group {
-                if scale.options == [""] && !scale.unavailable && enabled {
-                    Text("This model sets its own effort.")
-                        .font(.callout).foregroundStyle(secondary)
-                        .frame(height: EffortScale.height)
-                } else {
-                    HStack(spacing: 10) {
-                        track(scale, point: point, persistent: persistent, effectiveDark: effectiveDark)
-                        persistentButton(scale, point: point, selected: persistent, effectiveDark: effectiveDark)
-                    }
-                    .opacity(enabled ? 1 : 0.65)
+            track(scale, point: point, persistent: persistent)
+                .padding(.top, 6)
+                .opacity(enabled ? 1 : 0.6)
+            ticks(scale, point: point, persistent: persistent)
+
+            Rectangle().fill(persistent ? Color.white.opacity(0.14) : .helixLine)
+                .frame(height: 1).padding(.top, 10)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Persistent").font(.system(size: 13)).foregroundStyle(ink)
+                    Text(verbatim: note).font(.system(size: 11)).foregroundStyle(secondary)
+                        .lineLimit(1).truncationMode(.tail).help(note)
                 }
+                Spacer(minLength: 0)
+                Toggle("Persistent", isOn: Binding(get: { selection == "persistent" }, set: { on in
+                    haptic()
+                    let previous = returnEffort.flatMap { scale.steps.contains($0) ? $0 : nil }
+                    choose(on ? "persistent" : previous ?? "")
+                }))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(.helixSwitch)
+                .disabled(!enabled || scale.persistent == false)
+                .help(scale.persistentHint)
             }
-            .padding(.top, 13)
-
-            if !canChange {
-                Text("Model and effort are fixed for this task.")
-                    .font(.callout).foregroundStyle(secondary).padding(.top, 8)
-            } else if model.flag("unavailable") || scale.unavailable {
-                Text(model.flag("unavailable") ? "Choose an available model." : "Choose an available effort.")
-                    .font(.callout).foregroundStyle(secondary).padding(.top, 8)
-            }
+            .frame(height: 46)
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 13)
+        .padding(.horizontal, EffortScale.inset)
+        .padding(.top, 9).padding(.bottom, 5)
+        .frame(width: 304)
+        .background {
+            Color.helixPopover
+            // The night opens from the knob, so it reads as pulling through Max.
+            PersistentSky(active: persistent)
+                .mask {
+                    Circle().frame(width: 720, height: 720)
+                        .scaleEffect(persistent ? 1 : 0.055 * point.stretch)
+                        .position(x: EffortScale.inset + min(point.x, EffortScale.end), y: 91)
+                }
+        }
+        .clipped()
+        .environment(\.colorScheme, persistent ? .dark : scheme)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.36), value: persistent)
+        .onAppear { focused = enabled }
+        .onChange(of: model.string("slug")) { returnEffort = nil }
+        .onChange(of: point.value) { old, new in
+            if drag != nil && old != new { haptic() }
+        }
     }
 
-    private func modelTrigger(secondary: Color) -> some View {
-        let interactive = canChange && !models.isEmpty
-        return Button {
-            guard interactive else { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                choosingModel = true
+    /// A native menu opens over the popover and leaves its size alone.
+    private func modelMenu(ink: Color) -> some View {
+        Menu {
+            ForEach(models, id: \.slug) { item in
+                let name = HelixFormat.modelName(item.string("display_name").isEmpty ? item.slug : item.string("display_name"))
+                Toggle(name, isOn: Binding(get: { item.slug == model.slug }, set: { _ in chooseModel(item.slug) }))
             }
         } label: {
-            HStack(spacing: 4) {
-                Text(verbatim: modelName).font(.system(size: 13)).lineLimit(1)
-                if interactive {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .opacity(0.8)
-                }
-            }
-            .foregroundStyle(secondary)
-            .padding(.horizontal, 8)
-            .frame(height: 22)
-            .background(hoveringModel && interactive ? Color.helixTint : .clear,
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .contentShape(Rectangle())
+            Text(verbatim: modelName).font(.system(size: 13, weight: .medium)).foregroundStyle(ink)
         }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .disabled(!interactive)
-        .onHover { hoveringModel = $0 && interactive }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(!canChange || models.isEmpty)
         .accessibilityLabel("Model")
         .accessibilityValue(modelName)
-        .help(interactive ? "Choose a model from your ChatGPT plan" : modelName)
-    }
-
-    private var modelSelector: some View {
-        let selectedSlug = model.string("slug")
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Button {
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                        choosingModel = false
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("Select model")
-                            .font(.system(size: 13, weight: .medium))
-                    }
-                    .foregroundStyle(Color.helixOutput)
-                    .padding(.horizontal, 6)
-                    .frame(height: 24)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .onExitCommand { choosingModel = false }
-                Spacer(minLength: 0)
-            }
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
-                    if model.flag("unavailable") {
-                        HStack {
-                            Text(verbatim: modelName + " (unavailable)")
-                                .font(.system(size: 13))
-                                .foregroundStyle(Color.helixMuted)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 9)
-                        .frame(height: 30)
-                    }
-                    ForEach(models, id: \.slug) { item in
-                        let slug = item.slug
-                        let isSelected = slug == selectedSlug
-                        let displayName = HelixFormat.modelName(item.string("display_name").isEmpty ? slug : item.string("display_name"))
-                        Button {
-                            chooseModel(slug)
-                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                                choosingModel = false
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(verbatim: displayName)
-                                    .font(.system(size: 13, weight: isSelected ? .medium : .regular))
-                                    .foregroundStyle(Color.helixConversation)
-                                    .lineLimit(1)
-                                Spacer(minLength: 8)
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(Color.helixConversation)
-                                }
-                            }
-                            .padding(.horizontal, 9)
-                            .frame(height: 30)
-                            .background(hoveredModelSlug == slug || isSelected ? Color.helixTint : .clear,
-                                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                        .onHover { inside in
-                            if inside { hoveredModelSlug = slug }
-                            else if hoveredModelSlug == slug { hoveredModelSlug = nil }
-                        }
-                    }
-                }
-            }
-            .helixCleanScroll()
-            .frame(maxHeight: 248)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 11)
-        .onKeyPress(.escape) {
-            choosingModel = false
-            return .handled
-        }
+        .help("Choose a model from your ChatGPT plan")
     }
 
     private func choose(_ value: String) {
@@ -305,119 +195,53 @@ struct HelixEffortPicker: View {
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
 
-    private func persistentButton(_ scale: EffortScale, point: EffortScale.Point,
-                                  selected: Bool, effectiveDark: Bool) -> some View {
-        let stretchProgress = min(1, max(0, point.stretch))
-        let restingFill = effectiveDark
-            ? Color.white.opacity(hoveringInfinity ? 1.0 : 0.92)
-            : Color.black.opacity(hoveringInfinity ? 0.13 : 0.075)
-        let glyphColor: Color = selected
-            ? Color(red: 0.36, green: 0.28, blue: 0.88)
-            : effectiveDark ? Color(red: 0.14, green: 0.15, blue: 0.18) : Color.helixConversation
-
-        return Button {
-            if !selected { haptic() }
-            let previous = returnEffort.flatMap { scale.steps.contains($0) ? $0 : nil }
-            choose(selected ? previous ?? "" : "persistent")
-            focused = true
-        } label: {
-            Image(systemName: "infinity")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(glyphColor)
-                .frame(width: EffortScale.height, height: EffortScale.height)
-                .background(selected ? Color.white : restingFill, in: Circle())
-                .overlay {
-                    Circle().strokeBorder(
-                        !selected && stretchProgress > 0.25 ? Color.purple.opacity(0.4 * stretchProgress) : .clear,
-                        lineWidth: 1.5
-                    )
-                }
-                .shadow(color: selected
-                        ? Color(red: 0.62, green: 0.35, blue: 0.98).opacity(0.75)
-                        : Color.purple.opacity(0.45 * stretchProgress),
-                        radius: selected ? 10 : 6 * stretchProgress)
-                .scaleEffect(selected ? (hoveringInfinity ? 1.04 : 1.0) : 1.0 + 0.06 * stretchProgress)
-                .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.78), value: selected)
-                .contentShape(Circle())
+    private func ticks(_ scale: EffortScale, point: EffortScale.Point, persistent: Bool) -> some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            ForEach(scale.steps.indices, id: \.self) { index in
+                let step = scale.steps[index]
+                let current = step == point.value
+                Text(step == "xhigh" ? "Extra" : step.isEmpty ? "Set by the model" : Self.label(step))
+                    .font(.system(size: 11, weight: current ? .medium : .regular))
+                    .foregroundStyle(persistent ? Color.white.opacity(0.78) : current ? .helixConversation : .helixMuted)
+                    .fixedSize()
+                    // Edge names stay inside the popover.
+                    .alignmentGuide(.leading) { size in
+                        let x = scale.x(of: index)
+                        return -min(max(0, x - size.width / 2), EffortScale.width - size.width)
+                    }
+                    .onTapGesture { if !step.isEmpty { choose(step) } }
+            }
         }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .disabled(!enabled || scale.persistent == false)
-        .onHover { hoveringInfinity = $0 && enabled && scale.persistent != false }
-        .accessibilityLabel("Persistent")
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
-        .help(scale.persistentHint)
+        .frame(width: EffortScale.width, height: 16, alignment: .topLeading)
+        .accessibilityHidden(true)
     }
 
-    private func track(_ scale: EffortScale, point: EffortScale.Point,
-                       persistent: Bool, effectiveDark: Bool) -> some View {
-        let radius = EffortScale.height / 2
-        let blueGradient = LinearGradient(
-            colors: [Color(red: 0.13, green: 0.50, blue: 0.95), Color(red: 0.18, green: 0.56, blue: 0.99)],
-            startPoint: .leading, endPoint: .trailing
-        )
-        let cosmicGradient = LinearGradient(
-            colors: [
-                Color(red: 0.17, green: 0.76, blue: 0.98),
-                Color(red: 0.22, green: 0.50, blue: 0.98),
-                Color(red: 0.51, green: 0.33, blue: 0.96),
-                Color(red: 0.78, green: 0.36, blue: 0.94),
-            ],
-            startPoint: .leading, endPoint: .trailing
-        )
-        let trackFill = effectiveDark
-            ? Color.white.opacity(persistent ? 0.14 : 0.12)
-            : Color.black.opacity(0.08)
-        let filledWidth = max(EffortScale.height, min(EffortScale.width + 10, point.x + radius))
-        let cosmicAmount = persistent ? 1.0 : min(1, max(0, point.stretch))
-
+    private func track(_ scale: EffortScale, point: EffortScale.Point, persistent: Bool) -> some View {
+        let knob = EffortScale.knob
         return ZStack(alignment: .leading) {
-            Capsule(style: .continuous)
-                .fill(trackFill)
-                .frame(width: EffortScale.width, height: EffortScale.height)
-
-            Capsule(style: .continuous)
-                .fill(blueGradient)
-                .overlay {
-                    Capsule(style: .continuous)
-                        .fill(cosmicGradient)
-                        .opacity(cosmicAmount)
-                }
-                .frame(width: filledWidth, height: EffortScale.height)
-                .shadow(color: Color(red: 0.35, green: 0.48, blue: 0.99).opacity(0.55 * cosmicAmount), radius: 8)
-
+            Capsule().fill(persistent ? Color.white.opacity(0.22) : .helixPress)
+                .frame(width: EffortScale.width, height: 4)
+            Capsule().fill(persistent ? Color.white.opacity(0.85) : .helixConversation)
+                .frame(width: min(EffortScale.width, max(0, point.x)), height: 4)
             ForEach(scale.steps.indices, id: \.self) { index in
                 let x = scale.x(of: index)
-                let covered = abs(x - point.x) < 13
-                let filled = x < point.x
                 Circle()
-                    .fill(filled
-                          ? Color.white.opacity(0.58)
-                          : (effectiveDark ? Color.white.opacity(0.32) : Color.black.opacity(0.24)))
-                    .frame(width: 4.5, height: 4.5)
-                    .opacity(covered ? 0 : 1)
-                    .offset(x: x - 2.25)
+                    .fill(x < point.x ? (persistent ? Color.black.opacity(0.35) : .helixPopover) : .helixFaint)
+                    .frame(width: 2.5, height: 2.5)
+                    .opacity(abs(x - point.x) < knob / 2 ? 0 : 1)
+                    .offset(x: x - 1.25)
             }
-
             Circle()
                 .fill(Color.white)
-                .overlay {
-                    Circle().strokeBorder(
-                        effectiveDark ? Color.white.opacity(0.25) : Color.black.opacity(0.08),
-                        lineWidth: 0.6
-                    )
-                }
-                .shadow(color: persistent
-                        ? Color(red: 0.62, green: 0.42, blue: 0.99).opacity(0.55)
-                        : Color.black.opacity(effectiveDark ? 0.28 : 0.18),
-                        radius: persistent ? 6 : 3, y: persistent ? 0 : 1)
-                .frame(width: EffortScale.height, height: EffortScale.height)
-                .scaleEffect(drag != nil ? 1.03 : 1.0)
-                .offset(x: point.x - radius)
+                .overlay(Circle().strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.24), radius: 2.5, y: 1)
+                .frame(width: knob, height: knob)
+                .offset(x: point.x - knob / 2)
         }
         .frame(width: EffortScale.width, height: EffortScale.height, alignment: .leading)
         .contentShape(Rectangle())
-        .animation(drag == nil && !reduceMotion ? .spring(response: 0.25, dampingFraction: 0.80) : nil, value: point.x)
+        .animation(drag == nil && !reduceMotion ? .spring(response: 0.25, dampingFraction: 0.85) : nil, value: point.x)
         .focusable(enabled)
         .focused($focused)
         .focusEffectDisabled()
@@ -465,10 +289,13 @@ private extension Dictionary where Key == String, Value == Any {
 /// moving must never replace the provider default with a fixed effort.
 private struct EffortScale {
     static let fixedLevels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
-    static let width: CGFloat = 222
-    static let height: CGFloat = 36
-    static let start: CGFloat = height / 2
-    static let span = width - height
+    static let inset: CGFloat = 14
+    static let width: CGFloat = 304 - 2 * inset
+    static let height: CGFloat = 28
+    static let knob: CGFloat = 18
+    static let start: CGFloat = knob / 2
+    static let span = width - knob
+    static let end = start + span
     let steps: [String]
     let value: String
     let persistent: Bool?
@@ -525,10 +352,10 @@ private struct EffortScale {
             // Resist the pull with elastic rubber-band damping and hysteresis so
             // slight hand tremor near the edge never chatters between modes.
             let pull = raw - end
-            let x = end + 12 * pull / (pull + 18)
-            let entered = pull >= (stretched ? 10 : 20)
+            let x = end + 18 * pull / (pull + 44)
+            let entered = pull >= (stretched ? 20 : 44)
             return Point(x: x, value: entered ? "persistent" : steps[steps.count - 1],
-                         stretch: min(1, pull / 20))
+                         stretch: min(1, pull / 44))
         }
         guard steps.count > 1 else {
             return Point(x: Self.width / 2, value: steps[0])
@@ -573,7 +400,6 @@ private struct PersistentSky: View {
                     for index in 0..<118 {
                         let x = CGFloat((index * 71 + index * index * 31) % 293) / 293 * size.width
                         let y = CGFloat((index * 97 + index * index * 53) % 211) / 211 * size.height
-                        if x > 76 && x < size.width - 76 && y < 60 { continue }
                         let phase = time * (1.1 + 0.24 * Double(index % 7)) + Double(index * 3)
                         let light = 0.42 + 0.48 * (0.5 + 0.5 * sin(phase))
                         let r: CGFloat = index.isMultiple(of: 13) ? 1.15 : (index.isMultiple(of: 4) ? 0.78 : 0.48)

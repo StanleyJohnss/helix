@@ -129,7 +129,7 @@ private struct BrowserAddressBar: View {
                             if isEditing { broker.manual() } else { address = tab.address; invalid = false }
                         }
                     if invalid {
-                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Color.helixAmber)
                             .help("Enter a search or an HTTP or HTTPS address.").accessibilityLabel("Invalid address")
                     }
                     if tab.loading { ProgressView().controlSize(.small) }
@@ -137,7 +137,7 @@ private struct BrowserAddressBar: View {
                 .padding(.horizontal, 10)
                 .frame(height: 32)
                 .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(focused ? Color.accentColor : Color.helixLine))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(focused ? Color.helixMint : Color.helixLine))
                 .padding(.leading, 5)
             }
             if !tab.transfer.isEmpty {

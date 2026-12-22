@@ -117,7 +117,7 @@ private struct ThemeChoice: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .overlay {
                         RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder(selected ? Color.accentColor : Color.primary.opacity(hovering ? 0.3 : 0.14),
+                            .strokeBorder(selected ? Color.helixMint : Color.primary.opacity(hovering ? 0.3 : 0.14),
                                           lineWidth: selected ? 2 : 1)
                     }
                     .accessibilityHidden(true)

@@ -221,7 +221,32 @@ enum HelixRestartError: LocalizedError {
 
     // The zoom button is the rightmost traffic light. Its position varies
     // with the window style and the whole group disappears in full screen.
+    /// Center the native controls on the 52-point title row, inside the
+    /// floating sidebar. A toolbar would do this too, but it blanks scroll
+    /// views below it and adds a bar in full screen. AppKit restores its own
+    /// layout on some changes, so compare on every window update.
+    private func placeControls() {
+        guard !main.styleMask.contains(.fullScreen),
+              let close = main.standardWindowButton(.closeButton),
+              let miniaturize = main.standardWindowButton(.miniaturizeButton),
+              let zoom = main.standardWindowButton(.zoomButton),
+              let bar = close.superview, let container = bar.superview, let frame = container.superview else { return }
+        let height: CGFloat = 52
+        let target = NSRect(x: 0, y: frame.bounds.height - height, width: frame.bounds.width, height: height)
+        if container.frame != target { container.frame = target }
+        let step = max(20, close.frame.width + 6)
+        for (index, button) in [close, miniaturize, zoom].enumerated() {
+            let origin = NSPoint(x: 20 + CGFloat(index) * step, y: ((bar.bounds.height - button.frame.height) / 2).rounded())
+            if button.frame.origin != origin { button.setFrameOrigin(origin) }
+        }
+    }
+
+    func windowDidUpdate(_ notification: Notification) {
+        if notification.object as? NSWindow === main { placeControls() }
+    }
+
     private func measureControls() {
+        placeControls()
         var inset: CGFloat = 0
         if main.isVisible, main.alphaValue > 0, !main.styleMask.contains(.fullScreen),
            let button = main.standardWindowButton(.zoomButton), !button.isHiddenOrHasHiddenAncestor {

@@ -75,6 +75,7 @@ struct PlannerList<Create: View>: View {
                 } actions: {
                     create()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if matches.isEmpty {
                 ContentUnavailableView {
                     Label("No matching tasks", systemImage: "magnifyingglass")
@@ -217,7 +218,7 @@ private struct PlannerRow: View {
                         .lineLimit(2)
                     if column == nil {
                         Text(next + " · " + timing)
-                            .foregroundStyle(warning == nil ? Color.helixOutput : .orange)
+                            .foregroundStyle(warning == nil ? Color.helixOutput : Color.helixAmber)
                             .lineLimit(2)
                     }
                     if !context.projects.isEmpty {
@@ -227,13 +228,13 @@ private struct PlannerRow: View {
                     }
                     if task.last?.status == "failed", task.last?.revision == task.revision {
                         Label("Last run failed", systemImage: "exclamationmark.circle")
-                            .font(.callout).foregroundStyle(.orange)
+                            .font(.callout).foregroundStyle(Color.helixAmber)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if let column {
                     Text(next)
-                        .foregroundStyle(warning == nil ? Color.helixOutput : .orange)
+                        .foregroundStyle(warning == nil ? Color.helixOutput : Color.helixAmber)
                         .frame(width: column, alignment: .leading)
                     Text(timing).frame(width: column, alignment: .leading)
                 }

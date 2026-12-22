@@ -156,7 +156,7 @@ struct ScheduledTasksView: View {
                 }
                 if let message = context.wake["error"] as? String,
                    context.wake["status"] as? String == "error" {
-                    Text(message).foregroundStyle(.red).textSelection(.enabled)
+                    Text(message).foregroundStyle(Color.helixBad).textSelection(.enabled)
                 } else if wakeAvailable, context.wake["status"] as? String == "scheduled",
                           let at = context.wake["at"] as? Int64 {
                     let title = context.fixture ? "Simulated wake" : "Next Mac wake"
@@ -306,17 +306,17 @@ struct ScheduledTasksView: View {
     @ViewBuilder private func notices(_ task: PlannerSchedule) -> some View {
         if let issue = context.planIssue(for: task) {
             VStack(alignment: .leading, spacing: 6) {
-                Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(Color.helixAmber)
                 Button("ChatGPT settings…") { onSettings("chatgpt") }.buttonStyle(.link)
             }
         } else if let reason = task.blocked {
-            Label(reason, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            Label(reason, systemImage: "exclamationmark.triangle").foregroundStyle(Color.helixAmber)
         }
         if let run = task.activeRun {
             VStack(alignment: .leading, spacing: 6) {
                 Button("Open current run") { onRun(run) }
                     .buttonStyle(.link)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(Color.helixMint)
                 if task.canEdit {
                     Text("Changing this task cancels the current run. Actions already started may still finish.")
                         .foregroundStyle(Color.helixOutput)

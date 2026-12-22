@@ -182,7 +182,7 @@ struct ChatGPTPanel: View {
     }
 
     @ViewBuilder private func usageActions(_ id: String) -> some View {
-        Button("Manage usage", action: HelixFormat.manageUsage).buttonStyle(.borderedProminent)
+        Button("Manage usage", action: HelixFormat.manageUsage).buttonStyle(.helixPrimary)
         checkAgain(id)
         Button("Resume requests") { session.perform("resume", ["account": id]) }
     }
@@ -216,7 +216,7 @@ struct ChatGPTPanel: View {
         Button("Continue with ChatGPT") {
             session.perform("login", account.map { ["account": $0] } ?? [:])
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.helixPrimary)
         .controlSize(.large)
     }
 

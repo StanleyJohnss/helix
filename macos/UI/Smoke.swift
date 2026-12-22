@@ -86,7 +86,8 @@ import SwiftUI
                                                   selection: .constant(step.string("effort", "persistent")),
                                                   chooseModel: session.selectModel)
                             } else if surface == "activity" {
-                                HelixActivityPopover(session: session)
+                                HelixSidePanel(session: session, inspector: session.activityPanel ?? .activityList)
+                                    .frame(width: 376, height: 620)
                             } else {
                                 HelixUsageControl(session: session).details
                             }
@@ -237,6 +238,8 @@ import SwiftUI
                     outcome = ["pinned": session.draft(id).pinned, "height": visible.height,
                                "gap": doc.isFlipped ? doc.bounds.maxY - visible.maxY : visible.minY]
                 case "sidebarShortcut":
+                    // A chat that just opened moves focus to its own editor.
+                    try await Task.sleep(for: .milliseconds(300))
                     let before = session.sidebar
                     let focused = window.firstResponder
                     guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
@@ -282,7 +285,6 @@ import SwiftUI
                         session.inspector = .memory(version > 0 ? .version(version) : .current)
                     case "memoryHistory": session.inspector = .memory(.history)
                     case "activity": session.showActivity()
-                    case "pinActivity": session.activityPinned = true
                     case "subagent", "command":
                         let kind: HelixActivityItem.Kind = step.string("page") == "subagent" ? .subagent : .command
                         guard let item = HelixActivityItem.items(kind, in: session).first else {
@@ -312,7 +314,7 @@ import SwiftUI
                     }
                     if !step.flag("draft") { try await session.submit(id) }
                 case "pressQuestion":
-                    try press(step.string("control"), in: window)
+                    try await press(step.string("control"), in: window)
                 case "answerFirst":
                     guard let question = session.pendingQuestions.first
                     else { throw Failure("Expected a question in this chat.") }
@@ -396,7 +398,7 @@ import SwiftUI
         switch row.kind {
         case .step: response["output"] = row.record.object("data").string("output")
         case .group(let group): response["summary"] = group.title
-        case .command(let item, _, _):
+        case .command(let item, _):
             if step.flag("pin") { session.inspector = .shell(item) }
             response["summary"] = item.label
             response["status"] = item.status
@@ -412,14 +414,18 @@ import SwiftUI
         [view] + view.subviews.flatMap(views)
     }
 
-    static var questionControls: [String: CGRect] = [:]
+    static var questionControls: [String: [HelixProbe]] = [:]
 
     // Send only to the isolated offscreen window. No global events or cursor changes.
-    private static func press(_ id: String, in window: NSWindow) throws {
-        guard let view = window.contentView, let frame = questionControls[id] else {
+    private static func press(_ id: String, in window: NSWindow) async throws {
+        // Ask the live view. Reported geometry can arrive out of order when a
+        // resize changes state during the same layout pass.
+        func find() -> NSView? { questionControls[id]?.last(where: { $0.view?.window === window })?.view }
+        for _ in 0..<20 where find() == nil { try await Task.sleep(for: .milliseconds(100)) }
+        guard let probe = find() else {
             throw Failure("Missing question button \(id).")
         }
-        let point = view.convert(NSPoint(x: frame.midX, y: frame.midY), to: nil)
+        let point = probe.convert(NSPoint(x: probe.bounds.midX, y: probe.bounds.midY), to: nil)
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
@@ -438,7 +444,7 @@ import SwiftUI
         var labels: [String] = []
         var seen = Set<ObjectIdentifier>()
         func visit(_ element: Any, depth: Int) {
-            guard let element = element as? NSAccessibilityProtocol, depth < 18,
+            guard let element = element as? NSAccessibilityProtocol, depth < 24,
                   seen.insert(ObjectIdentifier(element)).inserted else { return }
             if let label = element.accessibilityLabel(), !label.isEmpty { labels.append(label) }
             for child in element.accessibilityChildren() ?? [] { visit(child, depth: depth + 1) }
@@ -568,5 +574,22 @@ import SwiftUI
         } while ContinuousClock.now < finish && !FileManager.default.fileExists(atPath: root.appendingPathComponent("measure.stop").path)
         return ["frame_ms": frames, "count": frames.count]
     }
+}
+
+struct HelixProbe {
+    weak var view: NSView?
+}
+
+/// Marks a control that the interface check may click.
+struct HelixQuestionProbe: NSViewRepresentable {
+    let id: String
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        HelixSmoke.questionControls[id, default: []].append(HelixProbe(view: view))
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {}
 }
 #endif

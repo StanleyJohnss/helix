@@ -15,30 +15,29 @@ import SwiftUI
         VStack(spacing: 0) {
             HStack(spacing: 7) {
                 if selected != nil {
-                    HelixIconButton("chevron.left", "Back to activity", size: 25) {
+                    HelixIconButton("chevron.left", "Back to activity", size: 26) {
                         session.showActivity()
                     }
                 }
                 switch inspector {
-                case .usage: Text("Usage and activity").font(.headline)
-                case .memory: Text("Working memory").font(.headline)
-                case .shell(let operation): Text(operation.title).font(.headline)
-                case .changes: Text("Changes").font(.headline)
-                case .activityList, .activity:
-                    Text(selected?.kind.singular ?? "Activity").font(.headline)
+                case .usage: title("Usage and activity")
+                case .shell(let operation): title(operation.title)
+                case .changes: title("Changes")
+                case .activity: title(selected?.title ?? "Activity").help(selected?.title ?? "")
+                case .activityList, .memory:
+                    tab("Activity", selected: inspector.isActivity) { session.showActivity() }
+                    tab("Memory", selected: !inspector.isActivity) { session.inspector = .memory(.current) }
                 }
-                Spacer()
-                if inspector.isActivity && !session.activityPinned {
-                    HelixIconButton("pin", "Pin activity beside chat", size: 25) { session.activityPinned = true }
-                }
-                HelixIconButton("xmark", inspector.isActivity ? "Hide activity" : "Close Details") {
+                Spacer(minLength: 0)
+                HelixIconButton("xmark", inspector.isActivity ? "Hide activity" : "Close Details", size: 26) {
+                    if case .memory = inspector { session.closeActivity() }
                     if inspector.isActivity { session.closeActivity() }
                     else { session.inspector = nil }
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(height: compact ? 32 : 48)
-            Divider()
+            .foregroundStyle(Color.helixConversation)
+            .padding(.horizontal, 10)
+            .frame(height: compact ? 34 : 44)
             switch inspector {
             case .activity, .activityList: activityPanel
             case .shell(let saved): shell(saved).id(saved.id)
@@ -56,6 +55,23 @@ import SwiftUI
                 }
             }
         }
+    }
+
+    private func title(_ text: String) -> some View {
+        Text(verbatim: text).font(.system(size: 13, weight: .semibold)).lineLimit(1).padding(.leading, 4)
+    }
+
+    private func tab(_ label: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(selected ? Color.helixConversation : .helixMuted)
+                .padding(.horizontal, 10).frame(height: 26)
+                .background(selected ? Color.helixSelection : .clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var activityPanel: some View {
@@ -80,20 +96,20 @@ import SwiftUI
     }
 
     private func activity(_ item: HelixActivityItem) -> some View {
-        let state = item.state
-        return VStack(spacing: 0) {
-            HStack {
-                Image(systemName: state.symbol).foregroundStyle(state.color)
-                if let progress = item.progress {
-                    HelixLiveLabel(progress: progress).fontWeight(.medium)
-                } else {
-                    Text(state.text).fontWeight(.medium).helixShimmer(item.running)
-                }
+        VStack(spacing: 0) {
+            HStack(spacing: 9) {
+                HelixStrand(state: item.glyph, hue: item.hue)
+                if let progress = item.progress { HelixLiveLabel(progress: progress) }
+                else { Text(item.state) }
                 Spacer(minLength: 4)
                 Text(HelixFormat.date(item.record.number("started")))
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.system(size: 11).monospacedDigit()).foregroundStyle(Color.helixMuted)
+                if HelixStopButton.available(item, in: session) { HelixStopButton(session: session, item: item) }
             }
-            .padding(.horizontal, 16).padding(.vertical, compact ? 4 : 8)
+            .foregroundStyle(Color.helixOutput)
+            .padding(.leading, 16).padding(.trailing, 10)
+            .frame(height: compact ? 30 : 38)
+            Color.helixLine.frame(height: 1)
             switch item.kind {
             case .subagent:
                 HelixAgentTranscript(session: session, item: item, compact: compact)
@@ -119,7 +135,7 @@ import SwiftUI
                     HStack {
                         Text(HelixFormat.date(current.event.number("at"))).lineLimit(1)
                         Spacer(minLength: 4)
-                        Text(current.status.capitalized).helixShimmer(current.status == "running")
+                        Text(current.status.capitalized)
                     }
                     .font(.callout.monospacedDigit()).foregroundStyle(Color.helixOutput)
                     HelixStep(session: session, event: current.event, readOnly: !run.string("parent").isEmpty)
@@ -198,7 +214,7 @@ import SwiftUI
                     if ["ready", "running"].contains(run.string("status")) {
                         let work = run.string("parent").isEmpty ? HelixWorkingStatus.background(in: session) : ""
                         let progress = HelixRunProgress.live(run, history: session.snapshot.rows("events"), background: work)
-                        Text(progress.label).foregroundStyle(.secondary).helixShimmer()
+                        Text(progress.label).foregroundStyle(.secondary)
                     } else {
                         Text(run.string("status").capitalized).foregroundStyle(.secondary)
                     }
@@ -281,7 +297,7 @@ import SwiftUI
             HelixOutputBlock(label: data.string("tool") == "help" ? "Documentation" : "Output preview",
                              text: output, documentation: data.string("tool") == "help", literal: literal)
         }
-        if let error = data["error"] as? String { Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled) }
+        if let error = data["error"] as? String { Text(verbatim: error).foregroundStyle(Color.helixBad).textSelection(.enabled) }
     }
 
     // A truncated shell command must never be offered as a copyable command.
@@ -419,7 +435,7 @@ import SwiftUI
                     HStack(spacing: 8) {
                         Text(HelixFormat.date(event.number("at")))
                         Spacer(minLength: 0)
-                        if !status.isEmpty { Text(status.capitalized).helixShimmer(running) }
+                        if !status.isEmpty { Text(status.capitalized) }
                     }
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(Color.helixOutput)

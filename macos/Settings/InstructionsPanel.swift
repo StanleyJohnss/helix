@@ -79,7 +79,7 @@ struct InstructionsPanel: View {
                             .disabled(session.pending)
                     }
                     Button("Save") { session.save() }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.helixPrimary)
                         .keyboardShortcut("s", modifiers: .command)
                         .disabled(session.pending || !session.changed)
                 }
@@ -119,7 +119,7 @@ struct InstructionsPanel: View {
             .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 12))
             .overlay {
                 RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(editing ? Color.accentColor : .helixPanelLine, lineWidth: editing ? 2 : 1)
+                    .strokeBorder(editing ? Color.helixMint : .helixPanelLine, lineWidth: editing ? 2 : 1)
                     .allowsHitTesting(false)
             }
     }

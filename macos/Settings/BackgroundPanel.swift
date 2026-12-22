@@ -197,7 +197,7 @@ struct BackgroundPanel: View {
         } else if let running {
             if running {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityHidden(true)
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.helixMint).accessibilityHidden(true)
                     SettingsRow("Running in this session",
                                 detail: "You can quit the interface. Tasks keep running until you log out of macOS.") {
                         Button("Stop Service…", role: .destructive, action: stop)

@@ -51,13 +51,7 @@ import SwiftUI
             .onChange(of: pinned) { _, open in if !open { hover = false } }
             .onDisappear { hover = false }
             .padding(.horizontal, 15)
-            .frame(height: 40)
-            .background(Color.helixProjectStrip, in: UnevenRoundedRectangle(topLeadingRadius: 14, topTrailingRadius: 14))
-            .overlay {
-                UnevenRoundedRectangle(topLeadingRadius: 14, topTrailingRadius: 14)
-                    .strokeBorder(Color.helixComposerLine, lineWidth: 0.75)
-                    .allowsHitTesting(false)
-            }
+            .frame(height: 34)
         }
     }
 
@@ -166,7 +160,7 @@ private struct HelixProjectChoice: View {
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 0)
-                if selected { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                if selected { Image(systemName: "checkmark").foregroundStyle(Color.helixMint) }
             }
             .padding(.horizontal, 9)
             .frame(height: 42)

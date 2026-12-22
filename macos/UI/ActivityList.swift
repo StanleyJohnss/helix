@@ -7,13 +7,13 @@ struct HelixActivityItem: Identifiable {
         case subagent = "subagents"
         case command = "background_commands"
 
-        var title: String { self == .subagent ? "Subagents" : "Background commands" }
-        var singular: String { self == .subagent ? "Subagent" : "Background command" }
+        var singular: String { self == .subagent ? "Agent" : "Command" }
     }
 
     let kind: Kind
     let record: HelixObject
     let thread: String
+    var hue = HelixHue.machine
     private(set) var progress: HelixRunProgress?
 
     var id: String { record.recordID }
@@ -35,8 +35,10 @@ struct HelixActivityItem: Identifiable {
     }
 
     @MainActor private func updated(in session: HelixSession) -> Self {
-        guard kind == .subagent, running, let task = session.runs.last(where: { $0.recordID == run }) else { return self }
+        guard kind == .subagent else { return self }
         var item = self
+        item.hue = session.agentHues[run] ?? .azure
+        guard running, let task = session.runs.last(where: { $0.recordID == run }) else { return item }
         item.progress = .live(task, history: session.snapshot.rows("events"))
         return item
     }
@@ -53,20 +55,22 @@ struct HelixActivityItem: Identifiable {
         guard kind == .subagent, let row = session.runs.first(where: {
             $0.recordID == run && $0.string("thread") == thread && !$0.string("parent").isEmpty
         }) else { return nil }
-        return Self(kind: kind, record: row, thread: thread)
+        return Self(kind: kind, record: row, thread: thread).updated(in: session)
     }
 
-    var state: (text: String, symbol: String, color: Color) {
+    var glyph: HelixState { HelixState(status) }
+
+    var state: String {
         switch status {
-        case "ready", "queued": ("Queued", "clock", .helixOutput)
-        case "running": (progress?.label ?? "Running", "circle.dotted", .accentColor)
-        case "waiting": ("Waiting", "hourglass", .orange)
-        case "paused": ("Paused", "pause.circle", .orange)
-        case "completed": ("Done", "checkmark.circle", .green)
-        case "cancelled": ("Cancelled", "minus.circle", .helixOutput)
-        case "interrupted": ("Interrupted", "exclamationmark.circle", .orange)
-        case "failed": ("Failed", "xmark.circle", .red)
-        default: ("Unknown", "questionmark.circle", .helixOutput)
+        case "ready", "queued": "Queued"
+        case "running": progress?.label ?? "Running"
+        case "waiting": "Waiting"
+        case "paused": "Paused"
+        case "completed": "Done"
+        case "cancelled": "Stopped"
+        case "interrupted": "Interrupted"
+        case "failed": "Failed"
+        default: "Unknown"
         }
     }
 }
@@ -83,98 +87,27 @@ struct HelixActivityItem: Identifiable {
         Button {
             if presented { session.closeActivity() } else { session.showActivity() }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "list.bullet.circle").font(.system(size: 14, weight: .medium))
+            HStack(spacing: 7) {
                 if count > 0 {
-                    Text(String(count))
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(Color.helixConversation)
-                        .padding(.horizontal, 4)
-                        .frame(minWidth: 17, minHeight: 17)
-                        .background(Color.accentColor.opacity(0.18), in: Capsule())
+                    let agents = session.snapshot.rows("subagents").contains(where: HelixActivityItem.isActive)
+                    HelixStrand(state: .run, hue: agents ? .mint : .machine)
+                    Text(String(count)).font(.system(size: 12, weight: .medium)).monospacedDigit()
                 }
+                Image(systemName: "sidebar.right")
             }
-            .padding(.horizontal, 6)
-            .frame(minWidth: 29, minHeight: 29)
-            .background(presented || hover ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .padding(.horizontal, 7)
+            .frame(minWidth: 30, minHeight: 30)
+            .background(presented ? Color.helixSelection : hover ? .helixHover : .clear,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .onChange(of: presented) { _, open in if !open { hover = false } }
         .onDisappear { hover = false }
-        .accessibilityLabel(presented ? "Hide activity" : "Show subagents and background commands")
+        .accessibilityLabel(presented ? "Hide activity" : "Show agents and commands")
         .accessibilityValue("\(count) active")
-        .help(presented ? "Hide activity" : "Show subagents and background commands")
-        .popover(isPresented: Binding(
-            get: { session.activityPresented && !session.activityPinned },
-            set: { if !$0 && !session.activityPinned { session.closeActivity() } }
-        ), arrowEdge: .bottom) {
-            HelixActivityPopover(session: session)
-        }
-    }
-}
-
-/// An open question and the editor stay usable even in a 540 × 460 window.
-@MainActor struct HelixActivityStrip: View {
-    @ObservedObject var session: HelixSession
-
-    var body: some View {
-        HStack(spacing: 14) {
-            section(.subagent)
-            section(.command)
-            Spacer()
-            HelixIconButton("xmark", "Hide activity", size: 23) { session.closeActivity() }
-        }
-        .padding(.horizontal, 18)
-        .frame(height: 30)
-        .background(Color.helixSidebar)
-    }
-
-    private func section(_ kind: HelixActivityItem.Kind) -> some View {
-        let items = HelixActivityItem.items(kind, in: session)
-        return Menu {
-            ForEach(items) { item in
-                Button {
-                    if let current = item.latest(in: session) { session.showActivity(current) }
-                } label: {
-                    Label(item.state.text + " · " + String(item.title.prefix(48)), systemImage: item.state.symbol)
-                }
-            }
-        } label: {
-            Text(kind.title + " · " + String(items.count)).monospacedDigit()
-        }
-        .disabled(items.isEmpty)
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .font(.callout)
-    }
-}
-
-private extension HelixInspector {
-    var isCommand: Bool {
-        if case .activity(let item) = self { return item.kind == .command }
-        return false
-    }
-}
-
-/// Choosing a row keeps the same popover alive. Pinning it is the only
-/// action that can change the reading column or persist across a restart.
-@MainActor struct HelixActivityPopover: View {
-    @ObservedObject var session: HelixSession
-
-    var body: some View {
-        let panel = session.activityPanel ?? .activityList
-        let agents = HelixActivityItem.items(.subagent, in: session)
-        let jobs = HelixActivityItem.items(.command, in: session)
-        let count = agents.count + jobs.count
-        let sections = [agents.filter(\.active), jobs.filter(\.active)].filter { !$0.isEmpty }
-        let live = sections.reduce(0) { $0 + $1.count }
-        let visible = live == 0 ? count : live
-        let height = count == 0 ? 145 : min(465, 80 + max(1, sections.count) * 34 + visible * 49 + (live > 0 && count > live ? 45 : 0))
-        HelixSidePanel(session: session, inspector: panel)
-            .frame(width: 404, height: panel.isActivityDetail ? (panel.isCommand ? 335 : 465) : CGFloat(height))
-            .background(Color.helixSidebar)
+        .help(presented ? "Hide activity" : "Show agents and commands")
     }
 }
 
@@ -191,46 +124,57 @@ private extension HelixInspector {
         }
         VStack(alignment: .leading, spacing: 10) {
             if agents.isEmpty && jobs.isEmpty {
-                Label("No background work yet", systemImage: "moon")
-                    .foregroundStyle(Color.helixOutput)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 26)
+                VStack(spacing: 8) {
+                    HelixStrand(state: .queue, hue: .machine)
+                    Text("No background work yet").foregroundStyle(Color.helixOutput)
+                    Text("Agents and long commands appear here.").font(.callout).foregroundStyle(Color.helixMuted)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 34)
             } else {
-                section("Subagents", agents.filter(\.active))
-                section("Background commands", jobs.filter(\.active))
+                if let map = HelixRunMap(session: session) { map.padding(.horizontal, 6).padding(.bottom, 2) }
+                section("Agents", agents.filter(\.active))
+                section("Commands", jobs.filter(\.active))
                 if !recent.isEmpty {
-                    if !active.isEmpty { Divider().padding(.horizontal, 8) }
                     if active.isEmpty {
                         section("Recent", recent)
                     } else {
-                        DisclosureGroup(isExpanded: $recentVisible) {
-                            items(recent)
-                        } label: {
-                            Text("Recent · \(recent.count)")
-                                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                .foregroundStyle(Color.helixOutput)
+                        Button { recentVisible.toggle() } label: {
+                            HStack(spacing: 5) {
+                                Text("Recent")
+                                Image(systemName: recentVisible ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 8, weight: .semibold))
+                                Spacer()
+                                Text(String(recent.count)).monospacedDigit()
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.helixMuted)
+                            .padding(.horizontal, 9).frame(height: 24)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.leading, 8)
+                        .buttonStyle(.plain)
+                        .accessibilityValue(recentVisible ? "Expanded" : "Collapsed")
+                        if recentVisible { items(recent) }
                     }
                 }
             }
         }
-        .padding(10)
+        .padding(8)
     }
 
     @ViewBuilder private func section(_ title: String, _ rows: [HelixActivityItem]) -> some View {
         if !rows.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1) {
                 HStack {
                     Text(title)
                     Spacer()
                     Text(String(rows.count)).monospacedDigit()
                 }
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color.helixOutput)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.helixMuted)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, 9)
-                .frame(height: 23)
+                .frame(height: 24)
                 items(rows)
             }
         }
@@ -238,38 +182,46 @@ private extension HelixInspector {
 
     private func items(_ rows: [HelixActivityItem]) -> some View {
         ForEach(rows) { item in
-            HelixActivityRow(item: item) {
+            HelixActivityRow(session: session, item: item) {
                 if let current = item.latest(in: session) { session.showActivity(current) }
             }
         }
     }
 }
 
-/// Derive a stable mark from the run instead of exposing its storage key.
-struct HelixAgentMark: View {
-    let id: String
-    @Environment(\.colorScheme) private var scheme
+/// Stops one agent or command. Everything else keeps going.
+@MainActor struct HelixStopButton: View {
+    @ObservedObject var session: HelixSession
+    let item: HelixActivityItem
+
+    static func stop(_ item: HelixActivityItem, in session: HelixSession) {
+        if item.kind == .subagent { session.stopAgent(item) } else { session.stopCommand(item) }
+    }
+
+    static func available(_ item: HelixActivityItem, in session: HelixSession) -> Bool {
+        guard item.active, session.connected else { return false }
+        return item.kind == .subagent || item.record.flag("controllable")
+    }
 
     var body: some View {
-        let index = id.utf8.reduce(0) { ($0 * 31 + Int($1)) % 4093 }
-        let symbols = ["diamond.fill", "fanblades.fill", "seal.fill", "suit.club.fill", "hexagon.fill", "sparkle"]
-        let colors: [Color] = [.purple, .cyan, .orange, .indigo, .teal, .pink]
-        Image(systemName: symbols[index % symbols.count])
-            .font(.system(size: 13))
-            .foregroundStyle(colors[(index / symbols.count) % colors.count])
-            .brightness(scheme == .dark ? 0.12 : -0.08)
-            .frame(width: 16, height: 16)
-            .accessibilityHidden(true)
+        HelixIconButton("stop.fill", item.kind == .subagent ? "Stop agent" : "Stop command", size: 26) {
+            Self.stop(item, in: session)
+        }
+        .imageScale(.small)
+        .foregroundStyle(Color.helixOutput)
+        .disabled(session.working.contains("control-" + item.id))
+        .help(item.kind == .subagent ? "Stop this agent. Its edits stay in the project." : "Stop this command")
     }
 }
 
-private struct HelixActivityRow: View {
+@MainActor private struct HelixActivityRow: View {
+    @ObservedObject var session: HelixSession
     let item: HelixActivityItem
     let action: () -> Void
     @State private var hover = false
 
     var body: some View {
-        let state = item.state
+        let stoppable = HelixStopButton.available(item, in: session)
         let showsCommand = item.kind == .command &&
             item.event.object("data").string("command").contains(where: { !$0.isWhitespace })
         Button {
@@ -277,22 +229,17 @@ private struct HelixActivityRow: View {
             action()
         } label: {
             HStack(spacing: 10) {
-                if item.kind == .subagent {
-                    HelixAgentMark(id: item.id)
-                } else {
-                    Image(systemName: "terminal").foregroundStyle(Color.helixOutput).frame(width: 16)
-                }
-                VStack(alignment: .leading, spacing: 4) {
+                HelixStrand(state: item.glyph, hue: item.hue)
+                VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: item.title)
-                        .font(showsCommand ? .system(size: 12.5, design: .monospaced) : .body)
+                        .font(showsCommand ? .system(size: 12, design: .monospaced) : .system(size: 13))
                         .foregroundStyle(Color.helixConversation)
                         .lineLimit(1)
                     HStack(spacing: 5) {
-                        Image(systemName: state.symbol).foregroundStyle(state.color)
                         if let progress = item.progress {
                             HelixLiveLabel(progress: progress)
                         } else {
-                            Text(state.text).helixShimmer(item.running)
+                            Text(item.state)
                         }
                         if item.active && item.record.number("started") > 0 {
                             Text("·").accessibilityHidden(true)
@@ -305,19 +252,27 @@ private struct HelixActivityRow: View {
                         }
                     }
                     .font(.system(size: 11.5))
-                    .foregroundStyle(Color.helixOutput)
+                    .foregroundStyle(Color.helixMuted)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 9).padding(.vertical, 7)
-            .background(hover ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.leading, 9).padding(.trailing, stoppable ? 38 : 9)
+            .frame(minHeight: 46)
+            .background(hover ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .overlay(alignment: .trailing) {
+            if stoppable { HelixStopButton(session: session, item: item).padding(.trailing, 8).opacity(hover ? 1 : 0) }
+        }
         .onHover { hover = $0 }
         .onDisappear { hover = false }
         .help(item.title)
-        .accessibilityHint(item.kind == .subagent ? "Read this subagent’s conversation" : "Show command details")
+        .accessibilityHint(item.kind == .subagent ? "Read this agent’s conversation" : "Show command details")
+        .accessibilityActions {
+            if stoppable {
+                Button(item.kind == .subagent ? "Stop agent" : "Stop command") { HelixStopButton.stop(item, in: session) }
+            }
+        }
     }
 }

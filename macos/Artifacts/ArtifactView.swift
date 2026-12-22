@@ -304,7 +304,7 @@ private struct ArtifactBody: View {
                         Text(verbatim: exact(plot.values[offset])).monospacedDigit()
                     }
                     .padding(.horizontal, 9).padding(.vertical, 6)
-                    .background(index == s.index ? Color.accentColor.opacity(0.13) : Color.clear,
+                    .background(index == s.index ? Color.helixMint.opacity(0.13) : Color.clear,
                                 in: RoundedRectangle(cornerRadius: 6))
                     .contentShape(Rectangle())
                 }
@@ -459,7 +459,7 @@ private struct ArtifactBody: View {
                         if s.action == i { Image(systemName: "checkmark") }
                     }
                     .padding(.vertical, 6).padding(.horizontal, 10)
-                    .background((s.action == i ? Color.accentColor : Color.primary)
+                    .background((s.action == i ? Color.helixMint : Color.primary)
                         .opacity(s.action == i ? 0.17 : 0.075), in: RoundedRectangle(cornerRadius: 8))
                     .contentShape(Rectangle())
                 }

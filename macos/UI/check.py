@@ -100,7 +100,7 @@ def standalone(home):
         {"cmd": "editor", "text": draft, "focus": True},
         {"cmd": "sidebarShortcut"}, {"cmd": "editor", "expect": draft},
         {"cmd": "sidebarShortcut"}, {"cmd": "editor", "expect": draft},
-        {"cmd": "show", "page": "activity"}, {"cmd": "show", "page": "pinActivity"}, browser, view, browser, view,
+        {"cmd": "show", "page": "activity"}, browser, view, browser, view,
         {"cmd": "editor", "expect": draft}, {"cmd": "thread.pin", "args": {"pinned": False}}, view,
     ])
     old, opened, closed, unpinned = [v for v in reopened if "sidebar_pins" in v]
@@ -276,7 +276,7 @@ def agent_history(home, project):
     result = interface(home, [
         view, {"cmd": "show", "thread": thread}, {"cmd": "editor", "text": draft, "focus": True},
         {"cmd": "show", "page": "activity"}, view,
-        {"cmd": "show", "page": "subagent"}, view, {"cmd": "show", "page": "pinActivity"}, {"cmd": "toggleBrowser"}, view,
+        {"cmd": "show", "page": "subagent"}, view, {"cmd": "toggleBrowser"}, view,
         {"cmd": "toggleBrowser"}, {"cmd": "editor", "expect": draft},
         {"cmd": "newChat"}, view])
     before, panel, transcript, browser, empty = [row for row in result if "activity" in row]
@@ -284,7 +284,7 @@ def agent_history(home, project):
     assert empty["model"] == "gpt-6.3-astra"
     assert thread in before["unread"] and thread not in panel["unread"] and thread not in empty["unread"]
     assert panel["activity"] and panel["editor_focused"] and transcript["editor_focused"]
-    assert not panel["inspector"] and not transcript["inspector"] and browser["inspector"]
+    assert panel["inspector"] and transcript["inspector"] and browser["inspector"]
     assert browser["browser_attached"] and browser["activity_id"] == transcript["activity_id"] == agent["id"]
     assert empty["activity"] and empty["unsent"] and not empty["subagents"] and "activity_id" not in empty
     print("Passed agent, focus, simultaneous browsing and activity isolation in a new draft")

@@ -160,17 +160,18 @@ struct HelixSidebarContent {
         let hidden = collapsed(id)
         return HStack(spacing: 2) {
             Button { toggle(id) } label: {
-                HStack(spacing: 6) {
-                    Text(title).font(.system(size: 13, weight: .medium))
-                    Image(systemName: hidden ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
+                HStack(spacing: 5) {
+                    Text(title).font(.system(size: 11, weight: .medium))
+                    if hidden {
+                        Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                    }
                     Spacer(minLength: 0)
                     if hidden && count > 0 {
-                        Text(count.formatted()).font(.caption).monospacedDigit()
+                        Text(count.formatted()).font(.system(size: 11)).monospacedDigit()
                     }
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 29)
+                .padding(.horizontal, 9)
+                .frame(height: 26)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -183,7 +184,7 @@ struct HelixSidebarContent {
                     .disabled(!session.connected)
             }
         }
-        .foregroundStyle(.secondary)
+        .foregroundStyle(Color.helixMuted)
         .padding(.top, 12)
     }
 }
@@ -195,6 +196,8 @@ struct HelixSidebarContent {
         let id, title, status: String
         let projectName: String?
         let nested, pinned, selected, question, unread, connected, pinning: Bool
+        let agents: [Int]
+        let wake: Int64
     }
     let session: HelixSession
     let thread: HelixObject
@@ -213,7 +216,8 @@ struct HelixSidebarContent {
             selected: id == session.threadID,
             question: session.preferredQuestion(in: id) != nil || session.hasApproval(in: id),
             unread: session.hasUnreadResult(thread), connected: session.connected,
-            pinning: session.working.contains("pin-" + id)
+            pinning: session.working.contains("pin-" + id),
+            agents: (thread["agents"] as? [NSNumber])?.map(\.intValue) ?? [], wake: thread.number("wake_at")
         )
     }
 
@@ -229,6 +233,26 @@ struct HelixSidebarContent {
     private func togglePin() {
         guard canPin else { return }
         session.request("thread.pin", ["thread": thread.recordID, "pinned": !pinned], key: pinKey)
+    }
+
+    /// Agents keep their colors here, so a chat shows who is at work without
+    /// being opened. Never color a waiting chat as if it were busy.
+    @ViewBuilder private var indicator: some View {
+        if presentation.question {
+            HelixStrand(state: .ask)
+        } else if thread.isActive {
+            HStack(spacing: 6) {
+                if ["running", "ready"].contains(presentation.status) || !presentation.agents.isEmpty {
+                    HelixPips(hues: presentation.agents.map(HelixHue.agent))
+                } else if let time = HelixWait(thread).wakeTime {
+                    Text(time).font(.system(size: 11).monospacedDigit()).foregroundStyle(Color.helixMuted).lineLimit(1)
+                }
+                HelixStrand(state: HelixState(presentation.status))
+            }
+            .fixedSize()
+        } else {
+            Circle().fill(Color.helixMint).frame(width: 7, height: 7).padding(.trailing, 5)
+        }
     }
 
     var body: some View {
@@ -253,20 +277,16 @@ struct HelixSidebarContent {
                         .lineLimit(1).truncationMode(.middle)
                         .frame(maxWidth: 56).fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                        .background(Color.helixTint, in: Capsule())
                         .layoutPriority(1).accessibilityHidden(true)
                 }
-                if question || thread.isActive || unread {
-                    HelixThreadIndicator(question: question, status: presentation.status)
-                        .frame(width: 12, height: 15)
-                        .accessibilityHidden(true)
-                }
+                if question || thread.isActive || unread { indicator.accessibilityHidden(true) }
             }
-                .padding(.leading, presentation.nested ? 34 : 10)
-                .padding(.trailing, 10)
-                .frame(maxWidth: .infinity, minHeight: 29, alignment: .leading)
-                .background(selected ? Color.primary.opacity(0.092) : hover ? .helixTint : .clear,
-                            in: RoundedRectangle(cornerRadius: 7))
+                .padding(.leading, presentation.nested ? 32 : 9)
+                .padding(.trailing, 9)
+                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                .background(selected ? Color.helixSelection : hover ? .helixHover : .clear,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -315,11 +335,11 @@ struct HelixSidebarContent {
     var body: some View {
         HStack(spacing: 2) {
             Button(action: toggle) {
-                HStack(spacing: 8) {
+                HStack(spacing: 9) {
                     Image(systemName: "folder")
-                        .frame(width: 17)
-                        .foregroundStyle(.secondary)
-                    Text(project.string("name")).fontWeight(.medium).lineLimit(1)
+                        .frame(width: 18)
+                        .foregroundStyle(Color.helixMuted)
+                    Text(project.string("name")).lineLimit(1)
                     Spacer(minLength: 0)
                     if hover || collapsed {
                         Image(systemName: collapsed ? "chevron.right" : "chevron.down")
@@ -327,16 +347,19 @@ struct HelixSidebarContent {
                     }
                 }
                 .padding(.leading, 9)
-                .frame(height: 29)
+                .frame(height: 30)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityValue(collapsed ? "Collapsed" : "Expanded")
             .help(project.string("path"))
+            .accessibilityAction(named: "New Chat in Project") { if session.connected { create() } }
             HelixIconButton("plus", "New Chat in " + project.string("name"), size: 25, action: create)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.helixMuted)
+                .opacity(hover ? 1 : 0)
                 .disabled(!session.connected)
         }
+        .background(hover ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onHover { hover = $0 }
         .contextMenu {
             Button("New Chat in Project", action: create).disabled(!session.connected)
@@ -360,41 +383,6 @@ struct HelixSidebarContent {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Tasks will edit the original folder directly, without a working copy to review first, and project code (build scripts, git hooks, .envrc) runs against it.")
-        }
-    }
-}
-
-private struct HelixThreadIndicator: View {
-    let question: Bool
-    let status: String
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var revolving = false
-
-    var body: some View {
-        if question {
-            Text("?").font(.system(size: 14, weight: .medium))
-                .foregroundStyle(Color.helixConversation)
-        } else if status == "completed" {
-            Circle().fill(Color.helixControl.opacity(0.6)).frame(width: 8, height: 8)
-        } else if status == "paused" {
-            Image(systemName: "pause.circle").font(.system(size: 11)).foregroundStyle(Color.helixOutput)
-        } else {
-            Circle()
-                .stroke(Color.helixControl.opacity(0.25), lineWidth: 1.5)
-                .overlay {
-                    Circle().trim(from: 0, to: 0.62)
-                        .stroke(Color.helixOutput, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                        .rotationEffect(.degrees(revolving && !reduceMotion ? 360 : 0))
-                        .animation(reduceMotion ? nil : .linear(duration: 1.15).repeatForever(autoreverses: false),
-                                   value: revolving)
-                }
-                .frame(width: 9, height: 9)
-                .onAppear { revolving = true }
-                .onDisappear {
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) { revolving = false }
-                }
         }
     }
 }

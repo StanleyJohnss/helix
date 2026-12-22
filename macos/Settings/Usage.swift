@@ -105,23 +105,20 @@ struct HelixUsageControl: View {
             Button {
                 presented.toggle()
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 7) {
+                    gauge
                     if let limit = windows.min(by: { $0.remaining < $1.remaining }) {
-                        let warning = paused || limit.remaining < 10
                         Text(limit.percent)
-                            .font(.system(size: 11, weight: .medium)).monospacedDigit()
-                            .foregroundStyle(warning ? .orange : Color.helixOutput)
-                            .padding(.horizontal, 6).frame(height: 19)
-                            .background((warning ? Color.orange : Color.helixControl).opacity(0.13), in: Capsule())
+                            .font(.system(size: 12)).monospacedDigit()
+                            .foregroundStyle(paused || limit.remaining < 10 ? Color.helixAmber : Color.helixMuted)
                     }
-                    ring
-                        .frame(width: 24, height: 24)
                 }
-                .padding(.horizontal, 2)
-                .frame(minWidth: 28, minHeight: 28)
-                .background(hovering || presented ? Color.helixTint : .clear, in: Capsule())
+                .padding(.horizontal, 8)
+                .frame(minHeight: 28)
+                .background(presented ? Color.helixSelection : hovering ? .helixHover : .clear,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .fixedSize()
-                .contentShape(Capsule())
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
@@ -136,20 +133,17 @@ struct HelixUsageControl: View {
         .onChange(of: account) { presented = false }
     }
 
-    private var ring: some View {
+    /// How much of the context window the last request used.
+    private var gauge: some View {
         let fraction = min(1, max(0, reading.fraction ?? 0))
-        return ZStack {
-            Circle().stroke(Color.helixControl.opacity(0.45), lineWidth: 2.0)
-            if fraction > 0.001 {
-                Circle().trim(from: 0, to: fraction)
-                    .stroke(fraction >= 0.85 ? .orange : Color.helixConversation,
-                            style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
+        return Capsule().fill(Color.helixPress)
+            .overlay(alignment: .leading) {
+                Capsule().fill(fraction >= 0.85 ? Color.helixAmber : Color.helixOutput)
+                    .frame(width: fraction > 0.001 ? max(4, 22 * fraction) : 0)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
             }
-        }
-        .frame(width: 14, height: 14)
-        .accessibilityHidden(true)
+            .frame(width: 22, height: 4)
+            .accessibilityHidden(true)
     }
 
     var details: some View {
@@ -188,7 +182,7 @@ struct HelixUsageControl: View {
                     }
                     if paused {
                         Label("Helix requests are paused.", systemImage: "pause.circle")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color.helixAmber)
                     }
                     ForEach(windows) { limit in
                         UsageBar(limit: limit, now: now)
@@ -244,7 +238,7 @@ struct HelixUsageControl: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.helixLine)
                 if used > 0 {
-                    Capsule().fill(used >= 0.85 ? Color.orange : Color.accentColor)
+                    Capsule().fill(used >= 0.85 ? Color.helixAmber : Color.helixMint)
                         .frame(width: max(4, track.size.width * used))
                 }
                 if cached > 0 {
@@ -318,7 +312,7 @@ private struct UsageBar: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.helixLine)
                     if limit.remaining > 0 {
-                        Capsule().fill(limit.remaining < 10 ? Color.orange : Color.accentColor)
+                        Capsule().fill(limit.remaining < 10 ? Color.helixAmber : Color.helixMint)
                             .frame(width: max(4, track.size.width * limit.remaining / 100))
                     }
                 }
