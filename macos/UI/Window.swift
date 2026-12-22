@@ -468,6 +468,7 @@ private struct HelixDragRegion: NSViewRepresentable {
     let compact: Bool
     @State private var filter = ""
     @State private var searching = false
+    @State private var archive = false
     @FocusState private var focused: Bool
 
     private func search(_ open: Bool) {
@@ -487,9 +488,11 @@ private struct HelixDragRegion: NSViewRepresentable {
                 if !session.settingsOpen {
                     HelixIconButton("magnifyingglass", "Search (⌘F)", selected: searching) { search(!searching) }
                     HelixIconButton("clock", "Schedules (⌘2)", selected: session.page == .scheduled) {
+                        archive = false
                         session.show(.scheduled)
                     }
                     .disabled(!session.connected)
+                    HelixIconButton("archivebox", "Archived Chats", selected: archive) { archive.toggle() }
                 }
                 if compact || !session.settingsOpen {
                     HelixIconButton("sidebar.left", "Hide Sidebar (⌘B)") { session.sidebar = false }
@@ -549,10 +552,10 @@ private struct HelixDragRegion: NSViewRepresentable {
                 .background(Color.helixCanvas, in: HelixShape(7, .continuous))
                 .overlay(HelixShape(7, .continuous).strokeBorder(Color.helixComposerLine, lineWidth: 1))
             } else {
-                HelixNewChatButton { session.newChat() }
+                HelixNewChatButton { archive = false; session.newChat() }
                     .disabled(!session.connected)
             }
-            HelixSidebarList(session: session, filter: filter) { project, section in
+            HelixSidebarList(session: session, filter: filter, archive: $archive) { project, section in
                 search(false)
                 session.newChat(in: project, section: section)
             }

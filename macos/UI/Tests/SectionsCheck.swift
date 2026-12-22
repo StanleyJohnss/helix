@@ -14,9 +14,14 @@ import Foundation
         let work = store.all[0].id, home = store.all[1].id
         precondition(store.section(of: "a") == home && store.all[0].chats.isEmpty, "A chat has one section")
         precondition(store.assign("b", to: work) && store.assign("a", to: nil) && store.section(of: "a") == nil)
-        precondition(store.move(home, by: -1) && store.move(home, by: -1) && store.all[0].id == home)
+        precondition(store.move(home, onto: work, visible: [work, home, "projects", "chats"]))
+        precondition(store.move("chats", onto: work, visible: [home, work, "projects", "chats"]))
+        precondition(store.mark(home, with: .rose) && store.mark("projects", with: .unmarked))
+        let reopened = HelixSections(root: root)
+        precondition(reopened.marker(home) == .rose && reopened.marker("projects") == .unmarked)
+        precondition(reopened.layout.headings(reopened.all) == ["needs", "pinned", home, "chats", work, "projects"])
         precondition(store.rename(work, to: String(repeating: "x", count: 90)))
-        precondition(store.all[1].name.count == HelixSections.nameLimit)
+        precondition(store.all[0].name.count == HelixSections.nameLimit)
         precondition(HelixSections(root: root).all == store.all, "Sections survive a relaunch")
 
         // Search shows a whole section by its name, and a chat by its title.
@@ -24,7 +29,7 @@ import Foundation
                                       ["id": "c", "title": "Gamma", "project": "p"]]
         let projects: [HelixObject] = [["id": "p", "name": "Repo"]]
         func content(_ filter: String) -> HelixSidebarContent {
-            HelixSidebarContent(projects: projects, threads: threads, sections: store.all, filter: filter)
+            HelixSidebarContent(projects: projects, threads: threads, sections: store.all, filter: filter, layout: store.layout)
         }
         let all = content("")
         precondition(all.sections.map(\.id) == [home, work] && all.sections[1].threads.map(\.recordID) == ["b"])
@@ -32,6 +37,12 @@ import Foundation
         precondition(content("home").sections.map(\.id) == [home] && content("home").threads.isEmpty)
         precondition(content("beta").sections.map(\.id) == [work] && content("beta").projects.isEmpty)
         precondition(Set(content("repo").threads.map(\.recordID)) == ["b", "c"])
+
+        precondition(store.archive("b", archived: true))
+        let archived = HelixSections(root: root)
+        precondition(archived.layout.archived == ["b"] && archived.section(of: "b") == work)
+        precondition(content("beta").threads.isEmpty && content("beta").archived.first?.recordID == "b")
+        precondition(store.archive("b", archived: false) && content("").sections[1].threads.first?.recordID == "b")
 
         // A failed save changes nothing on screen.
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
