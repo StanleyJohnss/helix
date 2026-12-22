@@ -209,7 +209,7 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
         instructions.push_str(" Respect the Persistent server deadline.");
     }
     instructions.push_str(
-        " Reply in the user's language. Keep progress separate from the final answer. After code changes run relevant checks and report results and gaps.\n\
+        " Reply in the user's language. Use commentary for progress. Use wait to sleep or when blocked on background work. For repeated checks until a cutoff, wait between checks in this run. Keep the requested cadence and time zone. Check the cutoff after waking and before each wait. Give the final answer only when finished. After code changes run relevant checks and report results and gaps.\n\
          Local tools accept extra fields shown in descriptions or help, plus optional status (brief user-visible action in the user's language). Save deliverables in the workspace. Share temporary files across commands via $HELIX_SCRATCH. ",
     );
     if r.protected {

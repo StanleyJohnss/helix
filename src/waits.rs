@@ -59,6 +59,15 @@ impl Listeners {
 }
 
 fn wake_time(args: &Value, at: i64) -> Result<Option<i64>> {
+    let zone = if args["zone"].is_null() {
+        None
+    } else {
+        ensure!(
+            s(&args["until"]).len() == 5,
+            "Use zone only with until in HH:MM format."
+        );
+        Some(required(args, "zone")?)
+    };
     let due = match (
         args.get("seconds").filter(|v| !v.is_null()),
         args.get("until").filter(|v| !v.is_null()),
@@ -75,7 +84,7 @@ fn wake_time(args: &Value, at: i64) -> Result<Option<i64>> {
         (None, Some(value)) => {
             let text = s(value);
             if text.len() == 5 {
-                helix_calendar::next_local(text, at)?
+                helix_calendar::next_local(text, at, zone)?
             } else {
                 let time = chrono::DateTime::parse_from_rfc3339(text)
                     .context("Use local HH:MM or a full RFC3339 timestamp with a UTC offset.")?;
@@ -306,6 +315,16 @@ pub fn resume(db: &Connection, r: &Run, root: &Path, signal: &str) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_deadlines_honor_the_requested_zone() -> Result<()> {
+        let midnight = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")?.timestamp();
+        let due = |zone: &str| wake_time(&json!({"until":"19:00","zone":zone}), midnight);
+        assert_eq!(due("Europe/Kyiv")?, Some(midnight + 17 * 3600));
+        assert_eq!(due("UTC")?, Some(midnight + 19 * 3600));
+        assert!(due("Invalid/Zone").is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn background_scripts_wake_only_for_their_committed_inbox() -> Result<()> {

@@ -401,7 +401,7 @@ mod tests {
             .unwrap()
             .to_rfc3339();
         let script = json!([
-            [{"name":"wait","args":{"until":until,"note":"Check the report."}}],
+            ["The first check passed.", {"name":"wait","args":{"until":until,"note":"Check the report."}}],
             ["Done."]
         ]);
         let start = commands::handle(
@@ -431,6 +431,11 @@ mod tests {
         assert_eq!(current["wait_for"], "timer");
         assert_eq!(current["wait_note"], "Check the report.");
         assert_eq!(current["usage"]["requests"], 1);
+        let updates = view["events"].as_array().unwrap();
+        assert!(updates.iter().any(|item| item["kind"] == "commentary"
+            && item["data"]["phase"] == "commentary"
+            && item["text"] == "The first check passed."));
+        assert!(!updates.iter().any(|item| item["kind"] == "assistant"));
         tick_at(&app, due + 7)?;
         tick_at(&app, due + 8)?;
         let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
@@ -442,6 +447,14 @@ mod tests {
         assert_eq!(current["status"], "completed");
         assert!(current["wake_at"].is_null() && current["wait_note"].is_null());
         assert_eq!(current["usage"]["requests"], 2);
+        let answers = view["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["kind"] == "assistant")
+            .map(|item| s(&item["text"]))
+            .collect::<Vec<_>>();
+        assert_eq!(answers, ["Done."]);
         let wakes = view["events"]
             .as_array()
             .unwrap()
