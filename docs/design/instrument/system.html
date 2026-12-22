@@ -11,7 +11,7 @@ body{line-height:1.5}
 .pg{max-width:1040px;margin:0 auto;padding:56px 32px 96px}
 header{display:flex;align-items:center;gap:16px;margin-bottom:56px}
 header h1{flex:1;margin:0;font-size:22px;font-weight:600;letter-spacing:-.012em}
-.glyph{width:40px;height:40px}
+.glyph{width:48px;height:48px}
 section{display:grid;align-items:start;grid-template-columns:220px minmax(0,1fr);gap:16px 48px;padding:36px 0;border-top:1px solid var(--hair)}
 h2{margin:0 0 6px;font-size:17px;font-weight:600}
 section>div:first-child p{margin:0 0 10px;color:var(--ink3);text-wrap:pretty}
@@ -52,6 +52,8 @@ a{color:var(--acc-tx)}
 <div class="pg">
   <header><span id="mk"></span><h1>Helix design system</h1><button type="button" class="ib" id="th" aria-label="Switch appearance"><i data-i="contrast"></i></button><a class="btn" href="index.html">Open the app</a></header>
 
+  <section><div><h2>The mark</h2><p>Two strands trade sides. The crossing is the bar of an H.</p><p><a href="logo.html">Sizes, app icon and other options</a></p></div><div class="pane"><div class="rowx" id="marks" style="gap:28px"></div></div></section>
+
   <section><div><h2>The strand</h2><p>One shape stands for all work: Astra, its agents, commands and waits.</p><p>Color says who is working. Shape says what state the work is in.</p><button type="button" class="btn" id="cyc">Change state</button></div>
     <div class="stack"><div class="pane"><div class="rowx" id="morph" style="gap:20px;min-height:48px"></div></div><div class="states" id="states"></div></div></section>
 
@@ -80,8 +82,9 @@ a{color:var(--acc-tx)}
 <script src="kit.js"></script>
 <script>
 {
-const { glyph, icon, ICONS, STATE, Braid, mark, hydrate, reduce } = HX, $ = s => document.querySelector(s);
+const { glyph, icon, ICONS, STATE, Braid, mark, logo, appIcon, hydrate, reduce } = HX, $ = s => document.querySelector(s);
 hydrate(); $('#mk').outerHTML = mark;
+$('#marks').innerHTML = appIcon(104) + logo({ size: 72 }) + logo({ size: 72, front: 'var(--ink)' }) + logo({ size: 18, cut: 'small', front: 'var(--ink)' });
 const note = { run: 'Two strands turn', wait: 'Flat, open end, still', done: 'Folds into a check', fail: 'The strand is broken', stop: 'Ends in a square', queue: 'Not started', ask: 'Your turn', sleep: 'The Mac sleeps' };
 $('#states').innerHTML = Object.keys(STATE).map((s, i) => `<div>${glyph(s, ['mint', 'mint', 'azure', 'iris', 'rose', 'moss', 'mint', 'iris'][i])}<span><b>${STATE[s]}</b><br><small>${note[s]}</small></span></div>`).join('') + `<div>${glyph('run', 'machine')}<span><b>Command</b><br><small>Straight, no hue</small></span></div>`;
 $('#morph').innerHTML = ['mint', 'azure', 'iris', 'rose', 'moss', 'machine'].map(h => glyph('run', h, { lg: 1 })).join('') + '<span class="cap" id="ml">Working</span>';

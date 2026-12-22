@@ -47,7 +47,24 @@ window.HX = (() => {
   };
   const icon = (n, c = '') => `<svg class="i ${c}" viewBox="0 0 16 16" aria-hidden="true">${ICONS[n] || ICONS.file}</svg>`;
   const inf = '<svg class="i" viewBox="0 0 20 12" aria-hidden="true"><path d="M10 6C8.4 3.9 7.1 2.75 5.6 2.75a3.25 3.25 0 0 0 0 6.5C7.1 9.25 8.4 8.1 10 6Zm0 0c1.6 2.1 2.9 3.25 4.4 3.25a3.25 3.25 0 0 0 0-6.5C12.9 2.75 11.6 3.9 10 6Z"/></svg>';
-  const mark = '<svg viewBox="0 0 24 24" class="glyph" aria-hidden="true" fill="none" stroke-linecap="round"><rect width="24" height="24" rx="6.5" fill="var(--ink)"/><path d="M8 4.5c0 3.8 8 3.8 8 7.5s-8 3.7-8 7.5" stroke="var(--canvas)" stroke-width="2.1"/><path d="M16 4.5c0 3.8-8 3.8-8 7.5s8 3.7 8 7.5" stroke="var(--mark-b,#2fc7a4)" stroke-width="2.1"/></svg>';
+  // ---------- the mark: two strands trade sides, and the crossing is the bar of an H ----------
+  // The back strand is masked around the front one, so the gap is a real gap on any ground.
+  let marks = 0;
+  const CUT = {
+    big: { box: 64, w: 9.5, gap: 2.6, front: 'M19 12V23.5C19 34 45 30 45 40.5V52', back: 'M45 12V35M19 52V29', over: 'M19 23.5C19 34 45 30 45 40.5' },
+    // 20 px and below: stems on whole pixels, wider gap
+    small: { box: 18, w: 3, gap: 1, front: 'M4.5 3.5V6.5C4.5 10 13.5 8 13.5 11.5V14.5', back: 'M13.5 3.5V10M4.5 14.5V8', over: 'M4.5 6.5C4.5 10 13.5 8 13.5 11.5' }
+  };
+  function logo({ cut = 'big', front = 'var(--mint)', back = 'var(--ink)', size = 40, cls = 'logo' } = {}) {
+    const c = CUT[cut], id = 'mk' + ++marks, b = c.box;
+    return `<svg class="${cls}" width="${size}" height="${size}" viewBox="0 0 ${b} ${b}" fill="none" stroke-linecap="round" aria-hidden="true"><mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="${b}" height="${b}"><path fill="#fff" d="M0 0h${b}v${b}H0z"/><path d="${c.over}" stroke="#000" stroke-width="${c.w + 2 * c.gap}"/></mask><g mask="url(#${id})"><path d="${c.back}" stroke="${back}" stroke-width="${c.w}"/></g><path d="${c.front}" stroke="${front}" stroke-width="${c.w}"/></svg>`;
+  }
+  // Dock icon on Apple's 1024 grid: an 824 tile, light from above, the back strand falls into shade at the crossing
+  function appIcon(size = 128) {
+    const c = CUT.big, id = 'ai' + ++marks;
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 1024 1024" fill="none" stroke-linecap="round" role="img" aria-label="Helix"><defs><linearGradient id="${id}t" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#2b2e35"/><stop offset="1" stop-color="#131417"/></linearGradient><linearGradient id="${id}f" gradientUnits="userSpaceOnUse" x1="0" y1="8" x2="0" y2="56"><stop stop-color="#7cf0d4"/><stop offset="1" stop-color="#35c9a6"/></linearGradient><linearGradient id="${id}b" gradientUnits="userSpaceOnUse" x1="0" y1="8" x2="0" y2="56"><stop stop-color="#fff"/><stop offset=".4" stop-color="#b9bdc7"/><stop offset=".6" stop-color="#b9bdc7"/><stop offset="1" stop-color="#eceef2"/></linearGradient><mask id="${id}m" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><path fill="#fff" d="M0 0h64v64H0z"/><path d="${c.over}" stroke="#000" stroke-width="${c.w + 2 * c.gap}"/></mask></defs><rect x="100" y="100" width="824" height="824" rx="186" fill="url(#${id}t)"/><rect x="103" y="103" width="818" height="818" rx="183" stroke="#fff" stroke-opacity=".1" stroke-width="6"/><g transform="translate(160 160) scale(11)"><g mask="url(#${id}m)"><path d="${c.back}" stroke="url(#${id}b)" stroke-width="${c.w}"/></g><path d="${c.front}" stroke="url(#${id}f)" stroke-width="${c.w}"/></g></svg>`;
+  }
+  const mark = logo({ size: 56, cls: 'glyph' });
   function hydrate(root = document) { root.querySelectorAll('i[data-i]').forEach(e => { e.outerHTML = e.dataset.i === 'inf' ? inf : icon(e.dataset.i, e.className); }); }
 
   // ---------- strand glyph ----------
@@ -110,5 +127,5 @@ window.HX = (() => {
       return !!m.live;
     }
   }
-  return { icon, inf, mark, glyph, hydrate, Braid, ICONS, STATE, reduce };
+  return { icon, inf, mark, logo, appIcon, glyph, hydrate, Braid, ICONS, STATE, reduce };
 })();

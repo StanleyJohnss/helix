@@ -53,7 +53,16 @@ measured: stop the last benchmark and the reply has no final number.
 Kept from the harness: goal versions word for word, memory edits by Astra,
 evidence with the time and file version, chat timers that never wake the Mac.
 
+## Logo
+
+Two strands trade sides, and the crossing is the bar of an H. Mint is Astra, the
+other strand takes the text color. `logo.html` has the app icon, the menu bar cut
+and two other options. The drawing lives in `kit.js` (`logo`, `appIcon`).
+
 ## Needs a decision or service work before SwiftUI
+
+- **Logo** replaces the cloud mascot in the Dock, menu bar, sidebar and README.
+  The shipped files in `assets/macos` are unchanged.
 
 - **Stop Agent** assumes `cancel` accepts a child run. The current interface has
   no control for it.

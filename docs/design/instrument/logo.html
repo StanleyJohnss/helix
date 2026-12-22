@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Helix · Logo</title>
+<meta name="color-scheme" content="light dark">
+<link rel="stylesheet" href="tokens.css">
+<style>
+body{line-height:1.5}
+.pg{max-width:1040px;margin:0 auto;padding:40px 32px 96px}
+header{display:flex;align-items:center;gap:12px}
+header h1{flex:1;margin:0;font-size:22px;font-weight:600;letter-spacing:-.012em}
+.btn{text-decoration:none;color:var(--ink)}
+.hero{display:flex;align-items:center;justify-content:center;gap:clamp(24px,7vw,88px);flex-wrap:wrap;padding:56px 0 64px}
+.lock{display:flex;align-items:center;gap:0;font-size:64px;font-weight:600;letter-spacing:-.035em;line-height:1}
+.lock svg{display:block;translate:0 4px}
+.hero svg{max-width:100%;height:auto}
+section{display:grid;align-items:start;grid-template-columns:220px minmax(0,1fr);gap:16px 48px;padding:36px 0;border-top:1px solid var(--hair)}
+h2{margin:0 0 6px;font-size:17px;font-weight:600}
+section p{margin:0 0 10px;color:var(--ink3);text-wrap:pretty}
+.row{display:flex;flex-wrap:wrap;align-items:flex-end;gap:28px}
+figure{margin:0;display:grid;justify-items:center;gap:10px}
+figcaption{font-size:12px;color:var(--ink3);text-align:center;max-width:180px}
+.bar{display:flex;align-items:center;justify-content:flex-end;gap:16px;height:28px;padding:0 14px;border-radius:var(--r2);font-weight:500}
+.bar.l{background:#e9ebef;color:#17191d}.bar.d{background:#26282e;color:#f2f3f5}
+.bars{display:grid;gap:10px}
+.opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:28px 20px}
+.opts figure{align-content:start}.opts b{display:block;font-weight:500;color:var(--ink)}
+.opts img,.opts svg{display:block}
+@media (max-width:760px){section{grid-template-columns:minmax(0,1fr)}.pg{padding:28px 16px 64px}.lock{font-size:48px}}
+</style>
+</head>
+<body>
+<div class="pg">
+  <header><h1>Helix logo</h1><button type="button" class="ib" id="th" aria-label="Switch appearance"><i data-i="contrast"></i></button><a class="btn" href="system.html">Design system</a></header>
+  <div class="hero"><span id="icon"></span><div class="lock"><span id="lk"></span>Helix</div></div>
+
+  <section><div><h2>Idea</h2><p>Two strands trade sides. The crossing is the bar of an H.</p><p>Mint is Astra, as everywhere in the app. The second strand is you: it takes the text color.</p></div><div class="row" id="grounds"></div></section>
+  <section><div><h2>Dock and Finder</h2><p>One drawing down to 32 px. At 16 px the small cut takes over.</p></div><div class="row" id="sizes"></div></section>
+  <section><div><h2>Menu bar</h2><p>One color, so macOS can tint it. Stems sit on whole pixels and the gap is wider.</p></div><div class="bars" id="bars"></div></section>
+  <section><div><h2>Other options</h2><p>Drawn from the same two strands, next to the icon the app ships today.</p></div><div class="opts" id="opts"></div></section>
+</div>
+<script src="kit.js"></script>
+<script>
+const { logo, appIcon, icon, hydrate } = HX, $ = s => document.querySelector(s); hydrate();
+$('#icon').innerHTML = appIcon(232); $('#lk').innerHTML = logo({ size: 84 });
+const fig = (h, c) => `<figure>${h}<figcaption>${c}</figcaption></figure>`;
+$('#grounds').innerHTML = fig(logo({ size: 96 }), 'On the page') + fig(logo({ size: 96, front: 'var(--ink)' }), 'One color');
+// 16 px tile: small cut on the same dark ground
+const tiny = '<span style="display:grid;place-items:center;width:16px;height:16px;border-radius:4px;background:#1c1e23">' + logo({ size: 12, cut: 'small', front: '#4fe0bf', back: '#f4f5f7' }) + '</span>';
+$('#sizes').innerHTML = [128, 64, 32].map(s => fig(appIcon(s * 1.24), s + ' px')).join('') + fig(tiny, '16 px');
+$('#bars').innerHTML = ['l', 'd'].map(c => `<div class="bar ${c}">${logo({ size: 18, cut: 'small', front: 'currentColor', back: 'currentColor' })}<span class="num">Tue 22 Dec&ensp;01:17</span></div>`).join('');
+
+// alternatives
+let n = 0;
+function weave(segs, w, g, eyes = '') {
+  let o = ''; segs.forEach(([d, c, over]) => { const id = 'w' + ++n; o += `<mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><path fill="#fff" d="M0 0h64v64H0z"/>${over ? `<path d="${over}" stroke="#000" stroke-width="${w + 2 * g}"/>` : ''}</mask><g mask="url(#${id})"><path d="${d}" stroke="${c}" stroke-width="${w}"/></g>`; });
+  return `<svg width="112" height="112" viewBox="0 0 64 64" fill="none" stroke-linecap="round" aria-hidden="true"><rect width="64" height="64" rx="14.4" fill="#1c1e23"/><g transform="translate(7 7) scale(.78)">${o}${eyes}</g></svg>`;
+}
+const M = '#5fe5c5', W = '#f4f5f7', eye = x => `<rect x="${x}" y="28" width="5.4" height="10" rx="2.7" fill="${W}"/>`;
+const turn = (a1, a2, b1, b2, w, g, e) => weave([[b1, W, a1], [a2, M, b2], [a1, M], [b2, W]], w, g, e);
+const creature = turn('M23 10C23 18 53 18 53 33', 'M53 33C53 48 23 46 23 54', 'M41 10C41 18 11 18 11 33', 'M11 33C11 48 41 46 41 54', 7, 2.2, eye(23.6) + eye(35));
+const full = turn('M22 9C22 20 42 21 42 32', 'M42 32C42 43 22 44 22 55', 'M42 9C42 20 22 21 22 32', 'M22 32C22 43 42 44 42 55', 7, 2.2);
+$('#opts').innerHTML = fig(creature, '<b>Creature</b>Keeps the eyes of today’s mascot. Gets muddy below 24 px') + fig(full, '<b>Full turn</b>The literal helix. Reads as DNA') + fig('<img src="logo/current.png" width="112" height="112" alt="White cloud with two eyes on black">', '<b>Today</b>The cloud says nothing about strands or H');
+const r = document.documentElement; try { const t = new URLSearchParams(location.search).get('theme') || localStorage.getItem('hx-theme'); if (t) r.dataset.theme = t; } catch {}
+$('#th').onclick = () => { const d = (r.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')) === 'dark'; r.dataset.theme = d ? 'light' : 'dark'; try { localStorage.setItem('hx-theme', r.dataset.theme); } catch {} };
+</script>
+</body>
+</html>
