@@ -228,9 +228,9 @@ struct HelixComposer: View {
             }
             .padding(.bottom, 20)
             .background {
-                let shape = UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18, style: .continuous)
+                let shape = HelixShape(18, .continuous, top: true)
                 shape.fill(Color.helixSidebar)
-                    .overlay(shape.strokeBorder(Color.helixLine, lineWidth: 1))
+                    .overlay(shape.strokeBorder(Color.helixFrame, lineWidth: HelixStyle.current.frame))
             }
             .padding(.horizontal, 12)
             .padding(.bottom, -20)
@@ -239,7 +239,8 @@ struct HelixComposer: View {
     }
 
     private func messageField(height: CGFloat, tight: Bool, answering: Bool) -> some View {
-        let border = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let border = HelixShape(20, .continuous)
+        let lift = HelixStyle.current.lift
         return VStack(alignment: .leading, spacing: 6) {
             if !answering {
                 if !draft.files.isEmpty || draft.pendingPaste > 0 { fileBar }
@@ -262,14 +263,16 @@ struct HelixComposer: View {
         .padding(.horizontal, 8).padding(.top, answering ? 7 : tight ? 10 : 16).padding(.bottom, 8)
         .background {
             border.fill(Color.helixComposer)
-                .shadow(color: .black.opacity(0.05), radius: 7, y: 2)
+                .shadow(color: lift?.color ?? .black.opacity(0.05), radius: lift == nil ? 7 : 0,
+                        x: lift?.x ?? 0, y: lift?.y ?? 2)
         }
         .overlay {
             border.strokeBorder(hoveringFiles ? Color.helixMint : focused && !answering ? .helixConversation.opacity(0.25) : .helixComposerLine,
-                                lineWidth: hoveringFiles ? 2 : 1)
+                                lineWidth: hoveringFiles ? 2 : max(1, HelixStyle.current.frame))
                 .helixMotion(HelixMotion.quick, value: focused)
                 .allowsHitTesting(false)
         }
+        .overlay { HelixFrameMark() }
         .dropDestination(for: URL.self) { urls, _ in
             guard !draft.sending, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
             attach(urls)
@@ -315,7 +318,7 @@ struct HelixComposer: View {
                 Button { session.stopTask(run) } label: {
                     RoundedRectangle(cornerRadius: 3).fill(Color.helixOutput).frame(width: 10, height: 10)
                         .frame(width: 30, height: 30)
-                        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(Color.helixTint, in: HelixShape(10, .continuous))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(HelixPressStyle())
@@ -352,9 +355,9 @@ struct HelixComposer: View {
                 RoundedRectangle(cornerRadius: 3).frame(width: 10, height: 10)
                     .scaleEffect(stops ? 1 : 0.2).opacity(stops ? 1 : 0)
             }
-            .foregroundStyle(enabled ? Color.helixCanvas : .helixMuted).frame(height: 30)
-            .background(enabled ? Color.helixConversation : Color.helixTint,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .foregroundStyle(enabled ? Color.helixSendInk : .helixMuted).frame(height: 30)
+            .background(enabled ? Color.helixSend : Color.helixTint,
+                        in: HelixShape(10, .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(HelixPressStyle())
@@ -455,7 +458,7 @@ private struct HelixDraftAttachment: View {
                 }
                 .frame(width: (height * 1.4).rounded(), height: height)
                 .background(Color.helixTint)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .clipShape(HelixShape(8))
                 .overlay(alignment: .topTrailing) {
                     Button(action: remove) {
                         Image(systemName: "xmark")
@@ -477,7 +480,7 @@ private struct HelixDraftAttachment: View {
                 }
                 .font(.callout)
                 .padding(.leading, 9).padding(.trailing, 2).frame(height: 28)
-                .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.helixTint, in: HelixShape(8))
             }
         }
         .help(path)

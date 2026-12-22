@@ -65,8 +65,8 @@ private struct HelixSectionField: View {
             .onDisappear { finish(true) }
             .padding(.horizontal, 8)
             .frame(height: 28)
-            .background(Color.helixCanvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.helixMint, lineWidth: 1))
+            .background(Color.helixCanvas, in: HelixShape(7, .continuous))
+            .overlay(HelixShape(7, .continuous).strokeBorder(Color.helixMint, lineWidth: 1))
     }
 
     private func finish(_ keep: Bool) {
@@ -373,6 +373,8 @@ private struct HelixSectionHeader<Trailing: View>: View {
             Button(action: toggle) {
                 HStack(spacing: 5) {
                     Text(verbatim: title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        .textCase(HelixStyle.current.capitals ? .uppercase : nil)
+                        .tracking(HelixStyle.current.capitals ? 0.8 : 0)
                     HelixGlyph(.chevd, size: 10)
                         .rotationEffect(.degrees(hidden ? -90 : 0))
                         .helixMotion(HelixMotion.quick, value: hidden)
@@ -417,7 +419,7 @@ private struct HelixAddRow: View {
             .foregroundStyle(hover ? Color.helixConversation : .helixMuted)
             .padding(.horizontal, 9)
             .frame(height: 28)
-            .background(hover ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(hover ? Color.helixHover : .clear, in: HelixShape(7, .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -491,7 +493,8 @@ private struct HelixAddRow: View {
         if presentation.question || thread.isActive {
             HelixStrand(state: presentation.question ? .ask : HelixState(presentation.status))
         } else if presentation.unread {
-            Circle().fill(Color.helixMint).frame(width: 7, height: 7)
+            Circle().fill(presentation.selected && HelixStyle.current.inks ? Color.helixRowSelectionMark : .helixMint)
+                .frame(width: 7, height: 7)
         }
     }
 
@@ -502,7 +505,8 @@ private struct HelixAddRow: View {
             if ["running", "ready"].contains(presentation.status) || !presentation.agents.isEmpty {
                 HelixPips(hues: presentation.agents.map(HelixHue.agent)).transition(.opacity)
             } else if !presentation.question, let time = wakeLabel {
-                Text(time).font(.system(size: 11).monospacedDigit()).foregroundStyle(Color.helixMuted).lineLimit(1)
+                Text(time).font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(presentation.selected ? Color.helixRowSelectionMark : .helixMuted).lineLimit(1)
             }
         }
     }
@@ -534,7 +538,7 @@ private struct HelixAddRow: View {
                 Spacer(minLength: 0)
                 if let project = presentation.projectName {
                     Text(verbatim: project)
-                        .font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+                        .font(.system(size: 11)).foregroundStyle(selected ? Color.helixRowSelectionMark : .helixMuted)
                         .lineLimit(1).truncationMode(.middle)
                         .frame(maxWidth: 72).fixedSize(horizontal: true, vertical: false)
                         .accessibilityHidden(true)
@@ -544,8 +548,10 @@ private struct HelixAddRow: View {
                 .helixMotion(value: presentation.agents)
                 .padding(.leading, presentation.nested ? 21 : 9).padding(.trailing, 9)
                 .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
-                .background(selected ? Color.helixSelection : hover ? .helixHover : .clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .foregroundStyle(selected ? Color.helixRowSelectionInk : .helixConversation)
+                .environment(\.helixOnSelection, selected && HelixStyle.current.inks ? .helixRowSelectionInk : nil)
+                .background(selected ? Color.helixRowSelection : hover ? .helixHover : .clear,
+                            in: HelixShape(7, .continuous))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -628,7 +634,7 @@ private struct HelixAddRow: View {
                 .opacity(hover ? 1 : 0)
                 .disabled(!session.connected)
         }
-        .background(hover ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .background(hover ? Color.helixHover : .clear, in: HelixShape(7, .continuous))
         .onHover { hover = $0 }
         .contextMenu {
             Button("New Chat in Project", action: create).disabled(!session.connected)

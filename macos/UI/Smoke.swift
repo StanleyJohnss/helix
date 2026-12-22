@@ -64,7 +64,9 @@ import SwiftUI
                     let width = CGFloat(max(540, min(step.number("width"), 1920)))
                     let height = CGFloat(max(460, min(step.number("height"), 1400)))
                     if step["width"] != nil { window.setContentSize(.init(width: width, height: height)) }
-                    if let dark = step["dark"] as? Bool { window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua) }
+                    if let dark = step["dark"] as? Bool {
+                        window.appearance = NSAppearance(named: HelixStyle.current.forced ?? (dark ? .darkAqua : .aqua))
+                    }
                     if let show = step["sidebar"] as? Bool { session.sidebar = show }
                     try await Task.sleep(for: .milliseconds(350))
                     let output = root.appendingPathComponent(name + ".png")
@@ -111,6 +113,9 @@ import SwiftUI
                         try capture(window, file: output)
                     }
                     outcome = ["capture": name]
+                case "style":
+                    session.appearance.style = HelixStyle.named(step.string("id"))
+                    try await Task.sleep(for: .milliseconds(250))
                 case "daily":
                     if step["shown"] != nil { HelixDaily.shared.shown = step.flag("shown") }
                     if step["tip"] != nil {

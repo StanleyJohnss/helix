@@ -281,7 +281,6 @@ private struct MarkdownActions: View {
 
 struct HelixCodeBlock: View {
     @Environment(\.helixType) private var type
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var wrap = false
     let language: String
@@ -289,8 +288,8 @@ struct HelixCodeBlock: View {
 
     var body: some View {
         let code = Text(contrast == .increased ? AttributedString(source) :
-                        MarkdownSyntax.highlight(source, language: language, dark: scheme == .dark))
-            .font(.system(size: type.monoSize, design: .monospaced))
+                        MarkdownSyntax.highlight(source, language: language))
+            .font(type.code(type.monoSize))
             .foregroundStyle(Color.helixConversation)
             .lineSpacing(4)
             .textSelection(.enabled)
@@ -306,8 +305,9 @@ struct HelixCodeBlock: View {
                 }
             }
         }
-        .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.helixLine, lineWidth: 0.5))
+        .background(Color.helixPanel, in: HelixShape(12))
+        .overlay(HelixShape(12).strokeBorder(Color.helixFrame, lineWidth: HelixStyle.current.frame / 2))
+        .overlay { HelixFrameMark() }
     }
 
     private func panel(overflow: Bool, @ViewBuilder code: () -> some View) -> some View {

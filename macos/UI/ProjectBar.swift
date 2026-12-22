@@ -163,7 +163,7 @@ private struct HelixProjectChoice: View {
             }
             .padding(.horizontal, 9)
             .frame(height: 42)
-            .background(hover ? Color.helixTint : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .background(hover ? Color.helixTint : .clear, in: HelixShape(7))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

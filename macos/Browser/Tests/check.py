@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
         subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "HELIX_UI_TESTING", "-warnings-as-errors",
                         "-target", platform.machine() + "-apple-macosx14.4",
                         *(browser / name for name in sources),
-                        browser.parent / "UI/Palette.swift", "-o", runner], check=True)
+                        *(browser.parent / "UI" / name for name in ("Palette.swift", "Theme.swift", "Surfaces.swift")), "-o", runner], check=True)
         options = []
         if "--preview" in sys.argv:
             output = browser.parents[1] / "dist/Previews/Mac-Controls.png"
@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
         sys.exit(0)
     subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "HELIX_UI_TESTING",
                     "-target", platform.machine() + "-apple-macosx14.4",
-                    *sorted(browser.glob("*.swift")), browser.parent / "UI/Palette.swift",
+                    *sorted(browser.glob("*.swift")), *(browser.parent / "UI" / name for name in ("Palette.swift", "Theme.swift", "Surfaces.swift")),
                     browser.parent / "UI/Support.swift",
                     browser / "Tests/Fixture.swift", "-o", runner], check=True)
     subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "org.helix.fixture.web", runner], check=True)

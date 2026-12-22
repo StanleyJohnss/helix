@@ -96,7 +96,10 @@ enum HelixDialog: Identifiable {
     /// An agent keeps the color of its place in the chat, including after a
     /// restart and after it leaves the recent activity list.
     private(set) var agentHues: [String: HelixHue] = [:]
-    @Published private(set) var page: HelixPage = .home
+    @Published private(set) var page: HelixPage = .home {
+        didSet { if page != .scheduled { scheduleState = PlannerViewState() } }
+    }
+    private(set) var scheduleState = PlannerViewState()
     @Published private(set) var lastThread: String?
     @Published private(set) var offline: String?
     @Published private(set) var stopped = false

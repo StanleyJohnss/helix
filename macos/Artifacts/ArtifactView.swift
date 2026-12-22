@@ -35,8 +35,8 @@ struct ArtifactView: View {
                 fallback
             }
         }
-        .background(Color.primary.opacity(0.022), in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.primary.opacity(0.13)))
+        .background(Color.primary.opacity(0.022), in: HelixShape(14))
+        .overlay(HelixShape(14).stroke(Color.primary.opacity(0.13)))
         .onDisappear { model.pause() }
     }
 
@@ -305,7 +305,7 @@ private struct ArtifactBody: View {
                     }
                     .padding(.horizontal, 9).padding(.vertical, 6)
                     .background(index == s.index ? Color.helixMint.opacity(0.13) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 6))
+                                in: HelixShape(6))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -460,7 +460,7 @@ private struct ArtifactBody: View {
                     }
                     .padding(.vertical, 6).padding(.horizontal, 10)
                     .background((s.action == i ? Color.helixMint : Color.primary)
-                        .opacity(s.action == i ? 0.17 : 0.075), in: RoundedRectangle(cornerRadius: 8))
+                        .opacity(s.action == i ? 0.17 : 0.075), in: HelixShape(8))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -473,7 +473,7 @@ private struct ArtifactBody: View {
             }
         }
         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color(nsColor: .textBackgroundColor), in: HelixShape(10))
     }
 
     private func graphic(height: CGFloat) -> some View {

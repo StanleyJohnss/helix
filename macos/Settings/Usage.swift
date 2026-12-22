@@ -129,7 +129,7 @@ struct HelixUsageControl: View {
                     .padding(.horizontal, 8)
                     .frame(minHeight: 28)
                     .background(presented ? Color.helixSelection : hovering ? .helixHover : .clear,
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                in: HelixShape(8, .continuous))
                     .fixedSize()
                     .contentShape(Rectangle())
                 }
@@ -248,7 +248,7 @@ struct HelixUsageControl: View {
         }
     }
 
-    private static let cachedShade = Color.helixMint.opacity(0.55)
+    private static var cachedShade: Color { .helixMint.opacity(0.55) }
 
     private var contextBar: some View {
         let used = min(1, max(0, reading.fraction ?? 0))

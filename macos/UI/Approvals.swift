@@ -33,7 +33,7 @@ import SwiftUI
                 }
                 .frame(maxHeight: 130)
                 .fixedSize(horizontal: false, vertical: true)
-                .background(Color.helixSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Color.helixSurface, in: HelixShape(8, .continuous))
             }
             if let failure {
                 Label(failure, systemImage: "exclamationmark.circle")

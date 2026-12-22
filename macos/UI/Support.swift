@@ -116,10 +116,10 @@ struct HelixPrimaryButtonStyle: ButtonStyle {
         let large = size == .large || size == .extraLarge
         configuration.label
             .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(Color.helixCanvas)
+            .foregroundStyle(Color.helixSendInk)
             .padding(.horizontal, large ? 16 : 12)
             .frame(height: large ? 32 : size == .small ? 24 : 28)
-            .background(Color.helixConversation.opacity(configuration.isPressed ? 0.8 : 1),
+            .background(Color.helixSend.opacity(configuration.isPressed ? 0.8 : 1),
                         in: RoundedRectangle(cornerRadius: large ? 10 : 8, style: .continuous))
             .opacity(enabled ? 1 : 0.45)
             .contentShape(Rectangle())
@@ -153,7 +153,7 @@ struct HelixSoftButtonStyle: ButtonStyle {
             .padding(.horizontal, 11)
             .frame(height: 26)
             .background(configuration.isPressed ? Color.helixPress : .helixTint,
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        in: HelixShape(9, .continuous))
             .opacity(enabled ? 1 : 0.45)
             .contentShape(Rectangle())
     }
@@ -211,12 +211,12 @@ struct HelixIconButton: View {
                 .frame(width: size, height: size)
                 .background {
                     if selected {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.helixSelection)
+                        HelixShape(7, .continuous).fill(Color.helixSelection)
                     } else if hover && isEnabled {
                         if circular {
                             Circle().fill(Color.helixHover)
                         } else {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.helixHover)
+                            HelixShape(7, .continuous).fill(Color.helixHover)
                         }
                     }
                 }
@@ -253,17 +253,18 @@ struct HelixNavRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 9) {
-                HelixGlyph(icon).frame(width: 18).foregroundStyle(Color.helixMuted)
+                HelixGlyph(icon).frame(width: 18).foregroundStyle(selected ? Color.helixRowSelectionMark : .helixMuted)
                 Text(title).lineLimit(1).fontWeight(selected ? .medium : .regular)
                 Spacer(minLength: 2)
                 Text(hint)
-                    .font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+                    .font(.system(size: 11)).foregroundStyle(selected ? Color.helixRowSelectionMark : .helixMuted)
                     .opacity(hovering && isEnabled ? 1 : 0)
             }
             .padding(.horizontal, 9)
             .frame(height: 30)
-            .background(selected ? Color.helixSelection : (hovering && isEnabled) ? .helixHover : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .foregroundStyle(selected ? Color.helixRowSelectionInk : .helixConversation)
+            .background(selected ? Color.helixRowSelection : (hovering && isEnabled) ? .helixHover : Color.clear,
+                        in: HelixShape(10, .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

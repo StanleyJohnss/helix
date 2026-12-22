@@ -81,14 +81,34 @@ enum HelixRestartError: LocalizedError {
         let points = defaults.integer(forKey: "ChatTextSize")
         if HelixTypography.sizes.contains(points) { session.typography.size = CGFloat(points) }
         session.typography.system = defaults.bool(forKey: "SystemChatFont")
-        session.appearance.theme = HelixTheme(rawValue: defaults.string(forKey: "HelixTheme") ?? "") ?? .system
+        session.appearance.load(from: defaults)
         #endif
-        themeChanges = session.appearance.$theme.removeDuplicates().sink { [weak self] theme in
-            NSApp.appearance = theme.appearance
-            self?.main?.invalidateShadow()
-            #if !HELIX_UI_TESTING
-            UserDefaults.standard.set(theme.rawValue, forKey: "HelixTheme")
-            #endif
+        themeChanges = session.appearance.$theme.removeDuplicates()
+            .combineLatest(session.appearance.$style.removeDuplicates())
+            .sink { [weak self] theme, style in
+                guard let self else { return }
+                // Published values arrive before they are stored.
+                HelixStyle.current = style
+                NSApp.appearance = theme.appearance(in: style)
+                self.main?.backgroundColor = NSColor(Color.helixCanvas)
+                self.main?.invalidateShadow()
+                self.session.objectWillChange.send()
+                let face = NSApp.mainMenu?.items.lazy.compactMap { $0.submenu?.item(withTitle: "Chat Font")?.submenu }.first?.items.first
+                face?.title = style.textFace ?? "Inter"
+                face?.isEnabled = HelixTypography.available || style.textFace != nil
+                #if !HELIX_UI_TESTING
+                UserDefaults.standard.set(theme.rawValue, forKey: HelixAppearance.themeKey)
+                UserDefaults.standard.set(style.id, forKey: HelixAppearance.styleKey)
+                #endif
+            }
+        // Forced and chosen modes name a contrast variant, so pick it again.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let appearance = self?.session.appearance else { return }
+                NSApp.appearance = appearance.theme.appearance(in: appearance.style)
+            }
         }
         NSApp.mainMenu = mainMenu()
         appearanceChanges = session.appearance.$typography.removeDuplicates().dropFirst().sink { [weak self] type in
@@ -362,12 +382,12 @@ enum HelixRestartError: LocalizedError {
         view.addItem(.separator())
         view.addItem(withTitle: "Daily Card", action: #selector(toggleDailyCard), keyEquivalent: "").target = self
         let fonts = NSMenu(title: "Chat Font")
-        for title in ["Inter", "System"] {
+        for title in [HelixStyle.current.textFace ?? "Inter", "System"] {
             let option = fonts.addItem(withTitle: title, action: #selector(changeFont(_:)), keyEquivalent: "")
             option.target = self
             option.tag = fonts.numberOfItems - 1
             option.state = (option.tag == 1) == session.typography.system ? .on : .off
-            option.isEnabled = option.tag != 0 || HelixTypography.available
+            option.isEnabled = option.tag != 0 || HelixTypography.available || HelixStyle.current.textFace != nil
         }
         fonts.autoenablesItems = false
         chatFonts = fonts

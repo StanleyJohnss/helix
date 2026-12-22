@@ -323,7 +323,7 @@ import SwiftUI
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 12))
+        .background(Color.helixTint, in: HelixShape(12))
     }
 
     @ViewBuilder private var archive: some View {
@@ -451,8 +451,8 @@ import SwiftUI
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.helixPanelLine))
+                .background(Color.helixPanel, in: HelixShape(10))
+                .overlay(HelixShape(10).strokeBorder(Color.helixPanelLine))
             }
         }
     }

@@ -9,6 +9,17 @@ struct HelixTypography: Equatable {
     var size = CGFloat(normal)
     var system = false
     var soften = false
+    /// The theme's faces. The System choice overrides the text face.
+    var face: String?
+    var head: String?
+    var headScale: CGFloat = 1
+    var mono: String?
+
+    func themed(_ style: HelixStyle) -> HelixTypography {
+        var type = self
+        (type.face, type.head, type.mono, type.headScale) = (style.textFace, style.headFace, style.monoFace, style.headScale)
+        return type
+    }
 
     /// These process-local faces also cover the native AppKit message editor.
     static func register(in directory: URL?) {
@@ -19,12 +30,23 @@ struct HelixTypography: Equatable {
     }
 
     static let available = NSFont(name: "InterVariable", size: CGFloat(normal)) != nil
-    private var inter: Bool { !system && Self.available }
+    private var inter: Bool { !system && face == nil && Self.available }
+    private var themed: String? { system ? nil : face }
+
+    private func familyFont(_ family: String, _ points: CGFloat, strong: Bool, italic: Bool) -> NSFont? {
+        NSFontManager.shared.font(withFamily: family, traits: italic ? .italicFontMask : [],
+                                  weight: strong ? 9 : 5, size: points)
+    }
+
+    func code(_ points: CGFloat) -> Font {
+        mono.map { .custom($0, fixedSize: points) } ?? .system(size: points, design: .monospaced)
+    }
 
     /// Use the same optical size for prose, emphasis and the native editor.
     /// In Retina dark mode, soften only emphasis. Keep prose and table cells
     /// at Inter Regular even at small sizes.
     private func readingFont(_ points: CGFloat, strong: Bool = false, italic: Bool = false) -> NSFont {
+        if let themed, let font = familyFont(themed, points, strong: strong, italic: italic) { return font }
         let name = italic ? "InterVariableItalic" : "InterVariable"
         guard inter, let base = NSFont(name: name, size: points) else {
             let font = NSFont.systemFont(ofSize: points, weight: strong ? .semibold : .regular)
@@ -47,15 +69,18 @@ struct HelixTypography: Equatable {
     var monoSize: CGFloat { max(12, size - 1) }
 
     func regular(_ points: CGFloat) -> Font {
-        inter ? .custom("InterVariable", fixedSize: points) : .system(size: points)
+        if let themed { return .custom(themed, fixedSize: points) }
+        return inter ? .custom("InterVariable", fixedSize: points) : .system(size: points)
     }
 
     func medium(_ points: CGFloat) -> Font {
-        inter ? .custom("InterVariable-Medium", fixedSize: points) : .system(size: points, weight: .medium)
+        if let themed { return .custom(themed, fixedSize: points).weight(.medium) }
+        return inter ? .custom("InterVariable-Medium", fixedSize: points) : .system(size: points, weight: .medium)
     }
 
     func heading(_ points: CGFloat) -> Font {
-        Font(readingFont(points, strong: true))
+        if !system, let head, let font = familyFont(head, points * headScale, strong: true, italic: false) { return Font(font) }
+        return Font(readingFont(points, strong: true))
     }
 
     func tableFont(header: Bool) -> NSFont {
@@ -74,7 +99,7 @@ struct HelixTypography: Equatable {
                 result[run.range].font = .system(size: max(12, points * 0.9), weight: strong ? .semibold : .regular,
                                                  design: .monospaced)
                 result[run.range].backgroundColor = .helixLine
-            } else if inter && (strong || italic) {
+            } else if (inter || themed != nil) && (strong || italic) {
                 result[run.range].font = Font(readingFont(points, strong: strong, italic: italic))
             } else { continue }
             intent.remove([.code, .stronglyEmphasized, .emphasized])

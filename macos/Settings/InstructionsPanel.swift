@@ -113,9 +113,9 @@ struct InstructionsPanel: View {
             }
             .padding(12)
             .containerRelativeFrame(.vertical) { height, _ in max(240, height - 190) }
-            .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 12))
+            .background(Color.helixPanel, in: HelixShape(12))
             .overlay {
-                RoundedRectangle(cornerRadius: 12)
+                HelixShape(12)
                     .strokeBorder(editing ? Color.helixMint : .helixPanelLine, lineWidth: editing ? 2 : 1)
                     .allowsHitTesting(false)
             }

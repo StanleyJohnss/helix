@@ -134,7 +134,7 @@ struct HelixActivityItem: Identifiable {
             .padding(.horizontal, 7)
             .frame(minWidth: 30, minHeight: 30)
             .background(presented ? Color.helixSelection : hover ? .helixHover : .clear,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        in: HelixShape(8, .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -391,7 +391,7 @@ struct HelixActivityItem: Identifiable {
             }
             .padding(.horizontal, 10).padding(.vertical, 5)
             .frame(minHeight: item.active ? 46 : 42)
-            .background(hover ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(hover ? Color.helixHover : .clear, in: HelixShape(10, .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

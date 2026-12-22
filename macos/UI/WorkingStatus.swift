@@ -223,7 +223,7 @@ private struct HelixWorkChip: View {
             .foregroundStyle(hover ? Color.helixConversation : .helixOutput)
             .padding(.leading, titled ? 8 : 6).padding(.trailing, titled ? 10 : 6)
             .frame(height: 26)
-            .background(hover ? Color.helixPress : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(hover ? Color.helixPress : .clear, in: HelixShape(9, .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

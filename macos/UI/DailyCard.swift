@@ -429,7 +429,7 @@ private struct HelixDailyPaper: View {
 /// A drawing in one weight. It draws itself once per launch.
 struct HelixDailySketch: View {
     enum Style { case pencil, coil, mint }
-    static let coil: [Color] = [.helixMint, .helixAzure, .helixIris, .helixRose]
+    static var coil: [Color] { [.helixMint, .helixAzure, .helixIris, .helixRose] }
     let id: String
     let path: String
     let style: Style

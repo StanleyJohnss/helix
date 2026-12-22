@@ -69,7 +69,7 @@ import SwiftUI
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(12)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+            .background(.quaternary, in: HelixShape(10))
             HStack {
                 Spacer()
                 cancel

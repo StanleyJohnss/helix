@@ -432,7 +432,7 @@ struct HelixRow: Identifiable {
                 .helixCleanScroll()
                 // Keep the opaque canvas fixed to the full viewport, outside
                 // the moving message column and separate from the composer.
-                .background(Color.helixCanvas)
+                .background(HelixBackdrop(color: .helixCanvas, decor: true))
                 .clipped()
                 .coordinateSpace(name: "chat")
                 .onAppear {
@@ -845,7 +845,7 @@ private struct HelixSaid: View {
         }
         .foregroundStyle(Color.helixConversation)
         .padding(.horizontal, 12).padding(.vertical, 6)
-        .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(Color.helixBubble, in: HelixShape(14, .continuous))
         .contextMenu { if !text.isEmpty { Button("Copy Message") { HelixFormat.copy(text) } } }
         .padding(.leading, 25)
     }
@@ -949,7 +949,7 @@ extension View {
     func helixRowHover(_ hover: Bool) -> some View {
         contentShape(Rectangle())
             .background {
-                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(hover ? Color.helixHover : .clear)
+                HelixShape(8, .continuous).fill(hover ? Color.helixHover : .clear)
                     .padding(.horizontal, -8).padding(.vertical, -4)
             }
     }
@@ -1018,7 +1018,7 @@ private struct HelixNewsRow: View {
                     .opacity(hover ? 1 : 0).offset(x: hover ? 0 : -4)
             }
             .padding(.horizontal, 12).frame(height: 50)
-            .background(hover ? Color.helixHover : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(hover ? Color.helixHover : .clear, in: HelixShape(12, .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1054,7 +1054,7 @@ private struct HelixUserMessage: View {
                 }
             }
             .padding(.vertical, 9).padding(.horizontal, 14)
-            .background(Color.helixTint, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(Color.helixBubble, in: HelixShape(18, .continuous))
             .contextMenu {
                 if !text.isEmpty { Button("Copy Message") { HelixFormat.copy(text) } }
             }

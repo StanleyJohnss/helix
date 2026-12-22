@@ -138,6 +138,7 @@ struct HelixSettings: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(model.pane.title)
                         .font(.system(size: 24, weight: .semibold))
+                        .helixTitle(24)
                         .accessibilityAddTraits(.isHeader)
                     Text(model.pane.summary).foregroundStyle(Color.helixMuted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -390,10 +391,10 @@ struct SettingsGroup<Content: View>: View {
             VStack(alignment: .leading, spacing: 14, content: content)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16)
-                .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 12))
+                .background(Color.helixPanel, in: HelixShape(12))
                 .overlay {
                     if contrast == .increased {
-                        RoundedRectangle(cornerRadius: 12).strokeBorder(Color.helixPanelLine)
+                        HelixShape(12).strokeBorder(Color.helixPanelLine)
                     }
                 }
         }

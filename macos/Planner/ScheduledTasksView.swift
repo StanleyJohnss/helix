@@ -1,6 +1,14 @@
 import AppKit
 import SwiftUI
 
+/// What the page keeps while it stays open. The session owns it, so rebuilding
+/// the window for a new theme does not reset it.
+@MainActor final class PlannerViewState: ObservableObject {
+    @Published var selected: String?
+    @Published var query = PlannerQuery()
+    @Published var listPosition: String?
+}
+
 @MainActor
 struct ScheduledTasksView: View {
     let transport: Transport
@@ -11,9 +19,7 @@ struct ScheduledTasksView: View {
     private let tasks: [PlannerSchedule]?
     private let threadCount: Int
 
-    @State private var selected: String?
-    @State private var query = PlannerQuery()
-    @State private var listPosition: String?
+    @ObservedObject private var state: PlannerViewState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.helixType) private var type
     @State private var editor: PlannerDraft?
@@ -28,8 +34,9 @@ struct ScheduledTasksView: View {
     @State private var running: Bool?
     @State private var check = 0
 
-    init(transport: Transport, snapshot: [String: Any], onChange: @escaping () -> Void,
+    init(state: PlannerViewState, transport: Transport, snapshot: [String: Any], onChange: @escaping () -> Void,
          onRun: @escaping (String) -> Void, onSettings: @escaping (String) -> Void) {
+        self.state = state
         self.transport = transport
         self.onChange = onChange
         self.onRun = onRun
@@ -48,13 +55,13 @@ struct ScheduledTasksView: View {
             if let tasks {
                 GeometryReader { proxy in
                     let width = proxy.size.width
-                    let task = tasks.first { $0.id == selected }
+                    let task = tasks.first { $0.id == state.selected }
                     let split = task != nil && width >= 840
                     let listWidth = split ? min(420, max(320, width * 0.38)) : width
                     HStack(spacing: 0) {
                         if task == nil || split {
-                            PlannerList(tasks: tasks, context: context, width: listWidth, query: $query,
-                                        selected: $selected, scrollPosition: $listPosition, changing: changing,
+                            PlannerList(tasks: tasks, context: context, width: listWidth, query: $state.query,
+                                        selected: $state.selected, scrollPosition: $state.listPosition, changing: changing,
                                         runNow: { change($0, "run_now") }, delete: { deleting = $0 },
                                         setActive: { change($0, $1 ? "resume" : "pause") }) { createTask }
                                 .frame(width: listWidth)
@@ -66,7 +73,7 @@ struct ScheduledTasksView: View {
                                 .transition(.opacity)
                         }
                     }
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: selected)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: state.selected)
                 }
             } else {
                 ContentUnavailableView("Couldn’t load scheduled tasks", systemImage: "calendar.badge.exclamationmark")
@@ -95,10 +102,10 @@ struct ScheduledTasksView: View {
             ScheduleEditor(draft: draft, context: context, wakeAvailable: wakeAvailable, transport: transport,
                            editingActiveRun: current?.activeRun != nil) { id in
                 if draft.source == nil {
-                    query = PlannerQuery()
-                    listPosition = id
+                    state.query = PlannerQuery()
+                    state.listPosition = id
                 }
-                selected = id
+                state.selected = id
                 onChange()
             }
         }
@@ -209,7 +216,7 @@ struct ScheduledTasksView: View {
                         .help(context.projectName(task.project))
                 } else {
                     Button {
-                        selected = nil
+                        state.selected = nil
                     } label: {
                         Label("All tasks", systemImage: "chevron.left")
                     }
@@ -265,7 +272,7 @@ struct ScheduledTasksView: View {
                     .accessibilityLabel("More task actions")
                 }
                 if split {
-                    HelixIconButton("xmark", "Close task details") { selected = nil }
+                    HelixIconButton("xmark", "Close task details") { state.selected = nil }
                 }
             }
             .disabled(changing)
@@ -381,7 +388,7 @@ struct ScheduledTasksView: View {
     private func change(_ task: PlannerSchedule, _ command: String) {
         guard !changing else { return }
         changing = true
-        let selection = selected
+        let selection = state.selected
         Task {
             defer {
                 changing = false
@@ -394,9 +401,9 @@ struct ScheduledTasksView: View {
                         error = "Couldn’t confirm the launch. Check run history before trying again."
                         return
                     }
-                    if visible && selected == selection { onRun(run) }
-                } else if command == "delete", selected == task.id {
-                    selected = nil
+                    if visible && state.selected == selection { onRun(run) }
+                } else if command == "delete", state.selected == task.id {
+                    state.selected = nil
                 }
             } catch {
                 self.error = error.localizedDescription
@@ -440,6 +447,6 @@ private struct PlannerInstructions: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(Color.helixPanel, in: RoundedRectangle(cornerRadius: 13))
+        .background(Color.helixPanel, in: HelixShape(13))
     }
 }
