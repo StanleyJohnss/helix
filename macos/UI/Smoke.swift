@@ -284,7 +284,7 @@ import SwiftUI
                     if HelixBrowserBroker.shared.paused { throw Failure("A shortcut paused manual control.") }
                 case "pasteImage":
                     guard let id = session.threadID, let view = window.contentView,
-                          let editor = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityLabel() == "Message Helix" }),
+                          let editor = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.editsHelixDraft(session.draft(id)) }),
                           let tiff = NSImage(systemSymbolName: "photo", accessibilityDescription: nil)?.tiffRepresentation
                     else { throw Failure("Missing paste target.") }
                     let board = NSPasteboard.withUniqueName()
@@ -544,8 +544,10 @@ import SwiftUI
         }
         visit(view, depth: 0)
         let menus = NSApp.mainMenu?.items.flatMap { $0.submenu?.items.compactMap(\.title) ?? [] } ?? []
-        let editor = views(view).compactMap { $0 as? NSTextView }.first { $0.accessibilityLabel() == "Message Helix" }
         let draft = session.threadID.map { session.draft($0) }
+        let editor = draft.flatMap { current in
+            views(view).compactMap { $0 as? NSTextView }.first { $0.editsHelixDraft(current) }
+        }
         let rows = HelixRow.make(session, expanded: draft?.expanded ?? [:])
         let events = session.snapshot.rows("events")
         let ids = events.map { $0.number("id") }
@@ -613,7 +615,7 @@ import SwiftUI
     private static func editor(_ session: HelixSession, _ window: NSWindow, _ step: HelixObject) async throws -> HelixObject {
         try await Task.sleep(for: .milliseconds(200))
         guard let id = session.threadID, let view = window.contentView,
-              let text = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityLabel() == "Message Helix" })
+              let text = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.editsHelixDraft(session.draft(id)) })
         else { throw Failure("Message editor is missing.") }
         let draft = session.draft(id)
         if step.flag("focus"), !window.makeFirstResponder(text) { throw Failure("Could not focus the editor.") }

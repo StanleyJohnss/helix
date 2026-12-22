@@ -611,6 +611,15 @@ private struct HelixMessageEditor: NSViewRepresentable {
     }
 }
 
+#if HELIX_UI_TESTING
+extension NSTextView {
+    /// During a transition the outgoing chat can still have a mounted editor.
+    func editsHelixDraft(_ draft: HelixDraft) -> Bool {
+        (delegate as? HelixMessageEditor.Coordinator)?.parent.draft === draft
+    }
+}
+#endif
+
 /// AppKit delivers the user's chosen paste or drop here. Leave ordinary
 /// text, including rich text converted to plain text, to NSTextView.
 private final class HelixDraftTextView: NSTextView {
