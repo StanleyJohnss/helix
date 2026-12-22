@@ -1,6 +1,18 @@
 #!/bin/sh
 # Deterministic single-process MCP fixture. Handles only Helix's compact JSON requests.
+unset count pending hung initialized
+if [ "$1" = persistent ] && [ "$HELIX_MCP_TEST_HELPER" = 1 ]; then
+    /bin/sleep 3 </dev/null >/dev/null 2>&1 &
+    printf '%s\n' "$!" > helper.pid
+fi
 while IFS= read -r line; do
+    if [ -n "$hung" ]; then continue; fi
+    if [ -n "$pending" ]; then
+        case "$line" in
+            *'"method":"notifications/cancelled"'*) ;;
+            *) exit 7 ;;
+        esac
+    fi
     id=${line#*\"id\":}
     id=${id%%,*}
     case "$line" in
@@ -21,16 +33,47 @@ while IFS= read -r line; do
         *'"method":"initialize"'*)
             result='{"protocolVersion":"2025-11-25","serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}' ;;
         *'"method":"notifications/initialized"'*) initialized=1; continue ;;
-        *'"method":"notifications/cancelled"'*) exit 0 ;;
+        *'"method":"notifications/cancelled"'*)
+            if [ "$1" != persistent ]; then exit 0; fi
+            printf '%s\n' "$line" >> cancellations.txt
+            case "$pending" in
+                hang) hung=1 ;;
+                silent) ;;
+                reply) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32800,"message":"Cancelled"}}\n' "$waiting" ;;
+                *) exit 6 ;;
+            esac
+            pending=
+            continue ;;
         *'"method":"tools/list"'*)
             if [ "$1" = legacy ] && [ "$initialized" != 1 ]; then exit 3; fi
             case "$line" in
                 *'"cursor":"next"'*)
                     result='{"tools":[{"name":"report","description":"Check the period","inputSchema":{"type":"object","required":["period"],"properties":{"period":{"type":"string"}},"additionalProperties":false},"outputSchema":{"type":"array","items":{"type":"object","properties":{"days":{"type":"integer"}},"required":["days"]}}}]}' ;;
                 *)
-                    result='{"tools":[{"name":"status","inputSchema":{"type":"object"}}],"nextCursor":"next"}' ;;
+                    if [ "$1" = persistent ] && [ -f schema.txt ]; then
+                        result='{"tools":[{"name":"status","inputSchema":{"type":"object","properties":{"label":{"type":"string"}}}}],"nextCursor":"next"}'
+                    else
+                        result='{"tools":[{"name":"status","inputSchema":{"type":"object"}}],"nextCursor":"next"}'
+                    fi ;;
             esac ;;
         *'"method":"tools/call"'*)
+            if [ "$1" = persistent ]; then
+                count=$((count + 1))
+                printf 'Call %s\n' "$count" >&2
+                printf '%s\n' "$$" >> calls.txt
+                case "$line" in
+                    *'"wait":"reply"'*) pending=reply ;;
+                    *'"wait":"silent"'*) pending=silent ;;
+                    *'"wait":"hang"'*) pending=hang ;;
+                esac
+                if [ -n "$pending" ]; then
+                    waiting=$id
+                    printf '%s\n' "$waiting" > waiting.txt
+                    continue
+                fi
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}]}}\n' "$id" "$$"
+                continue
+            fi
             if [ "$1" = session ]; then
                 count=$((count + 1))
                 printf 'Call %s\n' "$count" >&2
@@ -59,3 +102,4 @@ while IFS= read -r line; do
     printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
 done
 if [ "$1" = session ]; then printf 'closed\n' >> closed.txt; fi
+if [ "$1" = persistent ]; then printf '%s\n' "$$" >> closed.txt; fi

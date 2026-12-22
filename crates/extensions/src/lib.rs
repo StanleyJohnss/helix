@@ -12,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 pub use pool::{Pool, RunSessions};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::{OwnedMutexGuard, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 pub fn help() -> Value {
@@ -24,7 +25,8 @@ pub fn help() -> Value {
             {"op":"call","server":"server name","tool":"tool name","version":"optional tool version from tools or schema","arguments":{}}
         ],
         "skills":"A project skill in .helix/skills overrides the user skill with the same name. Omit path to read SKILL.md.",
-        "sessions":"Calls to each server in this run share a session, including calls from Code Mode. Other runs and agents have their own sessions. Check the outcome of interrupted calls before retrying.",
+        "sessions":"Each run shares a session with Code Mode. With persistent:true in mcp.json, runs and agents in the same canonical working directory share that server's state. Forks have separate sessions. The catalog shows idle_timeout_secs (default 1800). Calls to one session run in order.",
+        "recovery":"Configuration and tool schemas are checked before each operation. Persistent servers restart on changes or loss of connection. Cancellation targets the current request. Check its outcome before retrying.",
         "scope":"User and project skills and MCP servers over stdio or HTTP. Tools may write files or perform external actions. Follow the user's instructions."
     })
 }
@@ -87,7 +89,7 @@ pub async fn execute_with_slots(
     args: Value,
     cancel: CancellationToken,
     stderr: &Path,
-    slots: &tokio::sync::Semaphore,
+    slots: &Semaphore,
 ) -> Result<Value> {
     request(root, cwd, args, cancel, Some(stderr), Some(slots), None).await
 }
@@ -98,87 +100,147 @@ async fn request(
     args: Value,
     cancel: CancellationToken,
     stderr: Option<&Path>,
-    slots: Option<&tokio::sync::Semaphore>,
+    slots: Option<&Semaphore>,
     sessions: Option<&RunSessions>,
 ) -> Result<Value> {
     ensure!(!cancel.is_cancelled(), "Extension request cancelled");
     let request: Request = serde_json::from_value(args).map_err(|_| {
         anyhow::anyhow!("Invalid extension request. Check the operation and fields.")
     })?;
-    // Serialize calls only to the same server. Resolve configuration after
-    // waiting so a queued call cannot restore an old endpoint or credentials.
-    let mut session = match (&request, sessions) {
-        (
-            Request::Tools { server }
-            | Request::Schema { server, .. }
-            | Request::Call { server, .. },
-            Some(sessions),
-        ) => Some(tokio::select! {
-            biased;
-            _ = cancel.cancelled() => anyhow::bail!("Extension request cancelled"),
-            slot = sessions.acquire(server) => slot,
-        }),
-        _ => None,
-    };
-    let root = root.to_owned();
-    let cwd = cwd.to_owned();
-    let preparation = tokio::task::spawn_blocking(move || {
-        let directory = config::Directory::new(&root, &cwd)?;
-        match &request {
-            Request::Catalog => directory.catalog().map(Prepared::Local),
-            Request::Skill {
-                name,
-                version,
-                path,
-            } => directory
-                .skill(name, version, path.as_deref())
-                .map(Prepared::Local),
-            Request::Tools { server }
-            | Request::Schema { server, .. }
-            | Request::Call { server, .. } => {
-                let configuration = directory.server(server)?;
-                Ok(Prepared::Mcp(directory, Box::new(configuration), request))
-            }
+    let name = match request {
+        Request::Catalog => return local(root, cwd, cancel, |dir| dir.catalog()).await,
+        Request::Skill {
+            name,
+            version,
+            path,
+        } => {
+            return local(root, cwd, cancel, move |dir| {
+                dir.skill(&name, &version, path.as_deref())
+            })
+            .await;
         }
-    });
-    let prepared = tokio::select! {
+        Request::Tools { ref server }
+        | Request::Schema { ref server, .. }
+        | Request::Call { ref server, .. } => server,
+    };
+    let mut prepared = tokio::select! {
         biased;
         _ = cancel.cancelled() => anyhow::bail!("Extension request cancelled"),
-        result = preparation => result.context("Could not load extensions")?,
+        result = prepare(root, cwd, name, slots, sessions) => result?,
     };
-    match prepared {
-        Err(error) => {
-            if let Some(previous) = session.as_deref_mut().and_then(Option::take) {
-                previous.close(true).await?;
-            }
-            Err(error)
-        }
-        Ok(Prepared::Local(value)) => Ok(value),
-        Ok(Prepared::Mcp(directory, server, request)) => {
-            let _slot = match slots {
-                Some(slots) if server.command.is_some() => Some(tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => anyhow::bail!("Extension request cancelled"),
-                    slot = slots.acquire() => slot?,
-                }),
-                _ => None,
-            };
-            mcp::run(
-                &directory,
-                &server,
-                request,
-                cancel,
-                stderr,
-                session.as_deref_mut(),
-            )
-            .await
-        }
+    mcp::run(
+        &prepared.directory,
+        &prepared.server,
+        request,
+        cancel,
+        stderr,
+        prepared.session.as_deref_mut(),
+    )
+    .await
+}
+
+async fn local(
+    root: &Path,
+    cwd: &Path,
+    cancel: CancellationToken,
+    read: impl FnOnce(config::Directory) -> Result<Value> + Send + 'static,
+) -> Result<Value> {
+    let root = root.to_owned();
+    let cwd = cwd.to_owned();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => anyhow::bail!("Extension request cancelled"),
+        result = tokio::task::spawn_blocking(move || read(config::Directory::new(&root, &cwd)?)) =>
+            result.context("Could not load extensions")?,
     }
 }
 
-enum Prepared {
-    Local(Value),
-    Mcp(config::Directory, Box<config::Server>, Request),
+struct Prepared<'a> {
+    directory: config::Directory,
+    server: config::Server,
+    // Drop the session lock before waking the idle monitor.
+    session: Option<OwnedMutexGuard<Option<mcp::Session>>>,
+    _reservation: Option<pool::Reservation<'a>>,
+    _permit: Option<SemaphorePermit<'a>>,
+}
+
+async fn prepare<'a>(
+    root: &Path,
+    cwd: &Path,
+    name: &str,
+    slots: Option<&'a Semaphore>,
+    sessions: Option<&'a RunSessions>,
+) -> Result<Prepared<'a>> {
+    let mut permit = None;
+    let (mut directory, mut reservation) = if let Some(sessions) = sessions {
+        let mut reservation = sessions.reserve(name).await;
+        let directory = reservation.enter(&mut permit).await?;
+        (directory, Some(reservation))
+    } else {
+        let root = root.to_owned();
+        let cwd = cwd.to_owned();
+        let directory =
+            tokio::task::spawn_blocking(move || config::Directory::new(&root, &cwd)).await??;
+        (directory, None)
+    };
+    // Resolve the configuration after each wait, including a queue for
+    // command slots. Never restore an old endpoint or disabled command.
+    let server = loop {
+        let name = name.to_owned();
+        let (current, loaded) = tokio::task::spawn_blocking(move || {
+            let loaded = directory.server(&name);
+            (directory, loaded)
+        })
+        .await
+        .context("Could not load MCP configuration")?;
+        directory = current;
+        if let Some(slot) = &reservation {
+            let version = loaded
+                .as_ref()
+                .ok()
+                .map(config::Server::version)
+                .transpose()?;
+            if let Some(retire) = slot.configure(version) {
+                // Another run may still be using the old configuration.
+                permit.take();
+                retire.await?;
+                if loaded.is_ok() {
+                    continue;
+                }
+            }
+        }
+        let server = loaded?;
+        if server.command.is_none() {
+            permit.take();
+        } else if let Some(slots) = slots
+            && permit.is_none()
+        {
+            if let Ok(available) = slots.try_acquire() {
+                permit = Some(available);
+            } else {
+                if let Some(slot) = &mut reservation {
+                    slot.leave();
+                }
+                permit = Some(slots.acquire().await?);
+                if let Some(slot) = &mut reservation {
+                    directory = slot.enter(&mut permit).await?;
+                }
+                continue;
+            }
+        }
+        break server;
+    };
+    let session = match &mut reservation {
+        Some(slot) => Some(slot.select(server.persistent).await?),
+        None => None,
+    };
+    Ok(Prepared {
+        directory,
+        server,
+        session,
+        _reservation: reservation,
+        _permit: permit,
+    })
 }
 
 fn identifier(name: &str) -> Result<()> {

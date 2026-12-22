@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 // Simulate a stateful legacy server and a modern server accepting streamed replies.
 // Only the final tools/call is allowed to perform the synthetic write.
-async fn round_trip(legacy: bool) -> Result<()> {
+async fn round_trip(legacy: bool, persistent: bool) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("data");
@@ -27,6 +27,7 @@ async fn round_trip(legacy: bool) -> Result<()> {
             "mcpServers": {
                 "local": {
                     "type":"http",
+                    "persistent":persistent,
                     "url":format!("http://{}/mcp", listener.local_addr()?),
                     "headers":{"X-Client":"${HELIX_MCP_FIXTURE_CLIENT:-test}"}
                 }
@@ -48,6 +49,12 @@ async fn round_trip(legacy: bool) -> Result<()> {
                 &slots,
             )
             .await?;
+        let sessions = if persistent {
+            pool.release("run");
+            pool.for_run("next", &root, &cwd)
+        } else {
+            sessions
+        };
         let output = sessions
             .execute(
                 json!({
@@ -174,10 +181,15 @@ async fn round_trip(legacy: bool) -> Result<()> {
 
 #[tokio::test]
 async fn http_headers_and_sse_are_bound_to_the_call() -> Result<()> {
-    round_trip(false).await
+    round_trip(false, false).await
 }
 
 #[tokio::test]
 async fn legacy_http_session_is_negotiated_used_and_released() -> Result<()> {
-    round_trip(true).await
+    round_trip(true, false).await
+}
+
+#[tokio::test]
+async fn persistent_http_session_keeps_its_id_between_runs_until_shutdown() -> Result<()> {
+    round_trip(true, true).await
 }

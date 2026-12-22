@@ -1,5 +1,5 @@
 //! One sequential JSON-RPC client for stdio and Streamable HTTP.
-use std::{future::pending, io, time::Duration};
+use std::{collections::HashSet, future::pending, io, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -17,11 +17,12 @@ const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 pub struct Wire {
     transport: Transport,
     id: u64,
-    late: Option<u64>,
+    late: HashSet<u64>,
     protocol: Option<&'static str>,
     cancel: CancellationToken,
     deadline: Option<Instant>,
     reusable: bool,
+    pub(super) persistent: bool,
 }
 
 enum Transport {
@@ -80,25 +81,26 @@ impl Wire {
         )
     }
 
-    pub fn http(http: Http, seconds: Option<u64>, cancel: CancellationToken) -> Self {
-        Self::new(Transport::Http(Box::new(http)), deadline(seconds), cancel)
+    pub fn http(http: Http, until: Option<Instant>, cancel: CancellationToken) -> Self {
+        Self::new(Transport::Http(Box::new(http)), until, cancel)
     }
 
     fn new(transport: Transport, deadline: Option<Instant>, cancel: CancellationToken) -> Self {
         Self {
             transport,
             id: 0,
-            late: None,
+            late: HashSet::new(),
             protocol: Some(MODERN),
             cancel,
             deadline,
             reusable: true,
+            persistent: false,
         }
     }
 
-    pub fn begin(&mut self, cancel: CancellationToken, seconds: Option<u64>) {
+    pub fn begin(&mut self, cancel: CancellationToken, until: Option<Instant>) {
         self.cancel = cancel;
-        self.deadline = deadline(seconds);
+        self.deadline = until;
     }
 
     pub fn reusable(&self) -> bool {
@@ -194,14 +196,8 @@ impl Wire {
         }
     }
 
-    async fn request(
-        &mut self,
-        method: &str,
-        mut params: Value,
-        schema: Option<&Value>,
-    ) -> Result<Response> {
-        let modern = self.protocol == Some(MODERN);
-        if modern {
+    fn envelope(&mut self, method: &str, mut params: Value) -> Value {
+        if self.protocol == Some(MODERN) {
             params["_meta"] = json!({
                 "io.modelcontextprotocol/protocolVersion":MODERN,
                 "io.modelcontextprotocol/clientInfo":client_info(),
@@ -209,7 +205,23 @@ impl Wire {
             });
         }
         self.id += 1;
-        let request = json!({"jsonrpc":"2.0", "id":self.id, "method":method, "params":params});
+        json!({"jsonrpc":"2.0", "id":self.id, "method":method, "params":params})
+    }
+
+    async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        schema: Option<&Value>,
+    ) -> Result<Response> {
+        ensure!(!self.cancel.is_cancelled(), "MCP request cancelled");
+        if self.deadline.is_some_and(|until| until <= Instant::now()) {
+            // Validation may have used up the remaining time between RPCs.
+            // No request is outstanding, so the connection is still clean.
+            return Ok(Response::Timeout);
+        }
+        let modern = self.protocol == Some(MODERN);
+        let request = self.envelope(method, params);
         let mut deadline = self.deadline;
         // Older stdio servers can ignore unknown methods before initialize.
         if method == "server/discover" && matches!(self.transport, Transport::Stdio { .. }) {
@@ -220,12 +232,14 @@ impl Wire {
         // Never put a wire with a partial write or an outstanding reply back
         // into the pool. A matched JSON-RPC error is a complete reply.
         self.reusable = false;
+        let mut sent = false;
         let cancelled = tokio::select! {
             biased;
             _ = cancel.cancelled() => true,
             _ = expired(deadline) => false,
             result = async {
                 self.send(&request, schema).await?;
+                sent = true;
                 self.receive().await
             } => {
                 if let Transport::Http(http) = &mut self.transport {
@@ -237,18 +251,47 @@ impl Wire {
         };
         if method == "server/discover" && !cancelled {
             // Queue initialize without cancelling a slow-starting server.
-            self.late = Some(self.id);
+            self.late.insert(self.id);
             return Ok(Response::Timeout);
         }
         // Modern HTTP cancellation closes the original response stream.
-        if method != "initialize" && (!modern || matches!(self.transport, Transport::Stdio { .. }))
-        {
+        if modern && let Transport::Http(http) = &mut self.transport {
+            http.end_response();
+            self.reusable = self.persistent;
+        } else if method != "initialize" && (sent || matches!(self.transport, Transport::Http(_))) {
             let notification = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
                 "params":{"requestId":self.id}});
-            let _ = timeout(Duration::from_millis(250), self.send(&notification, None)).await;
+            let notified =
+                timeout(Duration::from_millis(250), self.send(&notification, None)).await;
+            if self.persistent && matches!(notified, Ok(Ok(()))) {
+                if let Transport::Http(http) = &mut self.transport {
+                    http.end_response();
+                    self.reusable = true;
+                } else if sent {
+                    self.reusable = matches!(
+                        timeout(Duration::from_millis(500), self.recover()).await,
+                        Ok(Ok(()))
+                    );
+                }
+            }
         }
         ensure!(!cancelled, "MCP request cancelled");
         Ok(Response::Timeout)
+    }
+
+    // Some servers finish a cancelled request with a JSON-RPC error. Others
+    // omit its reply entirely. In that case verify the pipe with a harmless
+    // list request and ignore any late reply to the cancelled ID.
+    async fn recover(&mut self) -> Result<()> {
+        if let Ok(reply) = timeout(Duration::from_millis(50), self.receive()).await {
+            reply?;
+            return Ok(());
+        }
+        self.late.insert(self.id);
+        let probe = self.envelope("tools/list", json!({}));
+        self.send(&probe, None).await?;
+        self.receive().await?;
+        Ok(())
     }
 
     async fn send(&mut self, message: &Value, schema: Option<&Value>) -> Result<()> {
@@ -300,13 +343,17 @@ impl Wire {
                 }
                 continue;
             }
-            if self.late.is_some_and(|id| message["id"] == id) {
-                self.late = None;
+            // Several cancelled calls can still finish out of order. Ignore
+            // each known late ID exactly once and reject all other mismatches.
+            if message["id"]
+                .as_u64()
+                .is_some_and(|id| self.late.remove(&id))
+            {
                 if self.protocol.is_none() && supports_modern(&message["result"]) {
                     // A cold modern server answered the probe while initialize
                     // was pending. Ignore the reply to that redundant request.
                     self.protocol = Some(MODERN);
-                    self.late = Some(self.id);
+                    self.late.insert(self.id);
                     return Ok(Response::Ok(message["result"].clone()));
                 }
                 continue;
@@ -427,6 +474,61 @@ mod tests {
         .await?;
         received?;
         assert!(reply.unwrap_err().to_string().contains("cancelled"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_replies_to_two_cancelled_calls_do_not_break_a_recovered_session() -> Result<()> {
+        let (client, server) = duplex(4096);
+        let (reader, writer) = split(client);
+        let mut wire = Wire::stdio(
+            BufReader::new(reader),
+            writer,
+            None,
+            CancellationToken::new(),
+        );
+        let (reader, mut writer) = split(server);
+        let mut requests = BufReader::new(reader).lines();
+        let tokens = [CancellationToken::new(), CancellationToken::new()];
+        let peer = async {
+            let mut delayed = Vec::new();
+            for token in &tokens {
+                let rpc: Value = serde_json::from_str(&requests.next_line().await?.unwrap())?;
+                delayed.push(rpc["id"].clone());
+                token.cancel();
+                let notification: Value =
+                    serde_json::from_str(&requests.next_line().await?.unwrap())?;
+                assert_eq!(notification["params"]["requestId"], rpc["id"]);
+                let probe: Value = serde_json::from_str(&requests.next_line().await?.unwrap())?;
+                assert_eq!(probe["method"], "tools/list");
+                let reply = json!({"jsonrpc":"2.0","id":probe["id"],"result":{"tools":[]}});
+                writer.write_all(format!("{reply}\n").as_bytes()).await?;
+            }
+            let fresh: Value = serde_json::from_str(&requests.next_line().await?.unwrap())?;
+            for id in delayed {
+                let stale =
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32800,"message":"Cancelled"}});
+                writer.write_all(format!("{stale}\n").as_bytes()).await?;
+            }
+            let reply = json!({"jsonrpc":"2.0","id":fresh["id"],"result":{"tools":[]}});
+            writer.write_all(format!("{reply}\n").as_bytes()).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = async {
+            wire.persistent = true;
+            for token in &tokens {
+                wire.begin(token.clone(), None);
+                let error = wire.rpc("tools/call", json!({})).await.unwrap_err();
+                assert!(error.to_string().contains("cancelled") && wire.reusable());
+            }
+            wire.begin(CancellationToken::new(), None);
+            assert_eq!(wire.rpc("tools/list", json!({})).await?["tools"], json!([]));
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::try_join!(client, peer)
+        })
+        .await??;
         Ok(())
     }
 }
