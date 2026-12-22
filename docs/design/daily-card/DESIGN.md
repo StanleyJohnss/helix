@@ -10,7 +10,8 @@ with the kind of card. `index.html` holds the three directions that were compare
 | Tip | One line in the logo's colors | Say what done looks like |
 | Phrase | Ruled page, monospaced, **Copy phrase** | A question to paste into a chat |
 
-Built: bundled cards, one per day by local date. The arrow turns the page, × hides
+Built: bundled cards in random order. Every launch and every new chat opens another
+page, and none repeats until all have been on top. The arrow turns the page, × hides
 the pad and **View → Daily Card** brings it back. No network and no model requests.
 Sources are in `macos/UI/DailyCards.swift` and open only on a click.
 

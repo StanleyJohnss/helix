@@ -24,19 +24,37 @@ import SwiftUI
         precondition(box.contains(HelixPen(data: HelixDailyCard.envelope).path(in: box).boundingRect), "Bad envelope")
         await personalTip()
 
-        var calendar = Calendar(identifier: .gregorian)
-        for zone in ["Europe/Paris", "Pacific/Kiritimati", "America/Los_Angeles"] {
-            calendar.timeZone = TimeZone(identifier: zone)!
-            // One year crosses both clock changes.
-            let start = calendar.date(from: DateComponents(year: 2026, month: 12, day: 22))!
-            let first = HelixDailyCard.index(on: start, calendar: calendar)
-            for day in 0..<365 {
-                let morning = calendar.date(byAdding: .day, value: day, to: start)!
-                let night = calendar.date(bySettingHour: 23, minute: 59, second: 59, of: morning)!
-                precondition(HelixDailyCard.index(on: morning, calendar: calendar) == (first + day) % cards.count, "\(zone): day skipped")
-                precondition(HelixDailyCard.index(on: night, calendar: calendar) == (first + day) % cards.count, "\(zone): card changed before midnight")
+        // Rounds are random, complete, and never show one page twice in a row.
+        var deck = HelixDailyDeck()
+        var last: String?
+        var rounds: [[String]] = []
+        for _ in 0..<200 {
+            var round: [String] = []
+            for _ in cards {
+                // A relaunch continues the saved round.
+                deck = HelixDailyDeck(deck.rest)
+                let id = deck.draw(after: last).id
+                precondition(id != last, "A page came up twice in a row")
+                last = id
+                round.append(id)
             }
+            precondition(Set(round).count == cards.count, "A page repeated before the round ended")
+            rounds.append(round)
         }
+        precondition(Set(rounds).count == rounds.count && Set(rounds.map { $0[0] }).count > 5, "The order is not random")
+        deck = HelixDailyDeck(["a page an update removed"])
+        _ = deck.draw()
+        precondition(deck.rest.count == cards.count - 1, "A removed page broke the deck")
+
+        let daily = HelixDaily.shared
+        daily.shown = false
+        let before = daily.card.id
+        daily.open()
+        daily.shown = true
+        daily.open()
+        precondition(daily.card.id == before, "The first chat skipped a page")
+        daily.open()
+        precondition(daily.card.id != before, "A new chat opened the same page")
         print("Passed \(cards.count) daily cards")
     }
 
@@ -66,8 +84,15 @@ import SwiftUI
         daily.next()
         precondition(daily.card.isPersonal && !daily.tipWaiting, "The tip is not the next page")
         daily.next()
+        precondition(daily.card.id != first && !daily.card.isPersonal, "A page was skipped or shown twice")
+        for _ in 1..<HelixDailyCard.all.count {
+            daily.next()
+            precondition(!daily.card.isPersonal, "A read tip came back too early")
+        }
+        daily.next()
+        precondition(daily.card.isPersonal, "A read tip did not come back after a round")
+        daily.next()
         let second = daily.card.id
-        precondition(second != first && !daily.card.isPersonal, "A page was skipped or shown twice")
 
         await service(ready)
         precondition(sent == ["tip.get"] && daily.card.id == second, "A read tip came back on its own")
