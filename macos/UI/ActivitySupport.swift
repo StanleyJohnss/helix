@@ -72,7 +72,8 @@ struct HelixDetailKeys: NSViewRepresentable {
 
         private func handle(_ event: NSEvent) -> Bool {
             guard let window, event.window === window, window.attachedSheet == nil,
-                  (window.firstResponder as? NSTextView)?.isEditable != true else { return false }
+                  (window.firstResponder as? NSTextView)?.isEditable != true,
+                  !HelixBrowserBroker.shared.hasBrowserFocus(in: window) else { return false }
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
             switch event.keyCode {
             case 53 where modifiers.isEmpty: back()

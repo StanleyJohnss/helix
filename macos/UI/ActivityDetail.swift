@@ -105,7 +105,8 @@ import SwiftUI
             if item.status == "completed" && !summary.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     section(owner == nil ? "Returned to Helix" : "Result")
-                    HelixMarkdown(text: summary, citations: [], showsCopyButton: false)
+                    // The service sends the start of a long answer. The transcript has it all.
+                    HelixMarkdown(text: summary.count < 1025 ? summary : summary.dropLast() + "…", citations: [], showsCopyButton: false)
                         .padding(.horizontal, 12).padding(.vertical, 10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(item.hue.color.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))

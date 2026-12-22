@@ -93,6 +93,8 @@ extension View {
     @Binding private var collapsed: Bool
     @State private var moreBelow = false
     @State private var picked: String?
+    /// Questions answered in the text field, whose text may match an option.
+    @State private var typed: Set<String> = []
     @FocusState private var headerFocused: Bool
     @FocusState private var activeReply: String?
 
@@ -280,7 +282,7 @@ extension View {
                 .padding(.bottom, options.isEmpty ? 0 : 5)
             ForEach(options.indices, id: \.self) { index in
                 let option = options[index]
-                let chosen = answers[item.recordID] == .text(option)
+                let chosen = answers[item.recordID] == .text(option) && !typed.contains(item.recordID)
                 Button { pick(option, for: item) } label: {
                     HelixOption(title: option, chosen: chosen, recommended: item["recommended"] as? String == option,
                                 font: promptType.body)
@@ -296,7 +298,7 @@ extension View {
     /// An answer in the user's own words looks like one more option.
     private func reply(_ item: HelixObject) -> some View {
         let options = item.strings("options")
-        let own = hasText(item) && !options.contains(answers[item.recordID]?.input ?? "")
+        let own = hasOwnText(item)
         let editing = activeReply == item.recordID
         return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .center, spacing: 10) {
@@ -305,7 +307,11 @@ extension View {
                     get: { ownText(item) },
                     // Leaving the field writes its text back once more. That
                     // must not erase the option the click has just chosen.
-                    set: { if $0 != ownText(item) { choose($0, for: item) } }
+                    set: {
+                        guard !sending, $0 != ownText(item) else { return }
+                        typed.insert(item.recordID)
+                        choose($0, for: item)
+                    }
                 ), prompt: Text(options.isEmpty ? "Your answer" : "Something else").font(promptType.body)
                     .foregroundStyle(Color.helixMuted), axis: .vertical)
                 .font(promptType.body)
@@ -332,9 +338,9 @@ extension View {
                         .questionControl("back")
                 }
                 Button(last && page > 0 ? "Skip and send" : "Skip") { advance(item, skipping: true) }
-                    .disabled(!canAdvance || hasText(item))
+                    .disabled(!canAdvance || hasOwnText(item))
                     .questionControl(last && page > 0 ? "skip-last" : "skip")
-                    .help(hasText(item) ? "Clear the reply to skip this question" : "Skip this question without choosing an answer")
+                    .help(hasOwnText(item) ? "Clear the reply to skip this question" : "Skip this question without choosing an answer")
             }
             .buttonStyle(HelixTextButtonStyle())
             .font(type.regular(12))
@@ -345,11 +351,13 @@ extension View {
 
     private func ownText(_ item: HelixObject) -> String {
         let answer = answers[item.recordID]?.input ?? ""
-        return item.strings("options").contains(answer) ? "" : answer
+        return !typed.contains(item.recordID) && item.strings("options").contains(answer) ? "" : answer
     }
 
+    private func hasOwnText(_ item: HelixObject) -> Bool { hasText(item) && !ownText(item).isEmpty }
+
     private var busy: Bool {
-        (session.snapshot.rows("subagents") + session.snapshot.rows("background_commands"))
+        ["running", "ready"].contains(session.active?.string("status") ?? "") || (session.snapshot.rows("subagents") + session.snapshot.rows("background_commands"))
             .contains { $0.string("status") == "running" }
     }
 
@@ -357,6 +365,9 @@ extension View {
     /// Back returns to any earlier page before the last answer is sent.
     private func pick(_ option: String, for item: HelixObject) {
         guard !sending, picked == nil else { return }
+        // The page may have turned under the second click of a double click.
+        if let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type), event.clickCount > 1 { return }
+        typed.remove(item.recordID)
         choose(option, for: item)
         activeReply = nil
         picked = item.recordID
@@ -392,7 +403,7 @@ extension View {
 
     private func advance(_ item: HelixObject, skipping: Bool = false) {
         guard canAdvance, items.indices.contains(page), items[page].recordID == item.recordID,
-              skipping != hasText(item) else { return }
+              skipping ? !hasOwnText(item) : hasText(item) else { return }
         var draft = answers
         if skipping {
             draft[item.recordID] = .skipped
@@ -404,7 +415,7 @@ extension View {
     }
 
     private func submitButton(_ item: HelixObject) -> some View {
-        let enabled = canAdvance && hasText(item)
+        let enabled = canAdvance && hasText(item) && picked == nil
         let label = last ? "Send" : "Next"
         return Button {
             advance(item)

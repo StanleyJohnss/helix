@@ -84,11 +84,12 @@ import SwiftUI
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: model.end == nil ? 1 : 3600)) { frame in
-            let now = model.end ?? frame.date.timeIntervalSince1970
+        // A fixed start and whole seconds keep other updates from redrawing it.
+        TimelineView(.periodic(from: Date(timeIntervalSince1970: model.start), by: model.end == nil ? 1 : 3600)) { frame in
+            let now = model.end ?? frame.date.timeIntervalSince1970.rounded(.down)
             ZStack {
                 Canvas { context, size in axis(context, size, now: now) }
-                HelixBraid(model: model, now: now, hot: hot, moving: !reduceMotion && enabled,
+                HelixBraid(model: model, now: now, hot: hot, enabled: enabled, moving: !reduceMotion && enabled,
                            reduceMotion: reduceMotion, pick: pick)
             }
         }
@@ -126,6 +127,7 @@ private struct HelixBraid: NSViewRepresentable {
     let model: HelixRunMap.Model
     let now: Double
     let hot: Binding<String?>
+    let enabled: Bool
     let moving: Bool
     let reduceMotion: Bool
     let pick: (String) -> Void
@@ -134,6 +136,9 @@ private struct HelixBraid: NSViewRepresentable {
     func updateNSView(_ view: HelixBraidView, context: Context) {
         view.hover = { hot.wrappedValue = $0 }
         view.pick = pick
+        // Behind a detail page the map stands still after one last update.
+        guard enabled || view.enabled else { return }
+        view.enabled = enabled
         view.configure(model: model, now: now, moving: moving)
         view.focus(hot.wrappedValue, animated: !reduceMotion)
     }
@@ -148,6 +153,7 @@ private final class HelixBraidView: NSView {
 
     var hover: (String?) -> Void = { _ in }
     var pick: (String) -> Void = { _ in }
+    var enabled = true
     private var model: HelixRunMap.Model?
     private var now = 0.0
     private var moving = false
@@ -217,12 +223,14 @@ private final class HelixBraidView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        guard enabled else { return }
         let id = strand(at: event)
         if let id, id != HelixRunMap.root { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
         if id != hot { hover(id) }
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard enabled else { return }
         NSCursor.arrow.set()
         hover(nil)
     }
