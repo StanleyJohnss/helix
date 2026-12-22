@@ -23,6 +23,7 @@ final class ArtifactBrowser: NSObject, ObservableObject, WKNavigationDelegate, W
         config.websiteDataStore = .nonPersistent()
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.preferences.tabFocusesLinks = true
+        Self.disableWebRTC(config)
         let messages = PreviewMessages()
         let controller = config.userContentController
         controller.add(messages, contentWorld: .defaultClient, name: "preview")
@@ -34,10 +35,43 @@ final class ArtifactBrowser: NSObject, ObservableObject, WKNavigationDelegate, W
         web.uiDelegate = self
         web.autoresizingMask = [.width, .height]
         messages.browser = self
-        web.loadHTMLString(page.document(title: document.title, state: state), baseURL: nil)
+        let source = page.document(title: document.title, state: state)
+        Task { [weak self] in
+            do {
+                guard let self else { return }
+                try await Self.isolate(self.web.configuration)
+                self.web.loadHTMLString(source, baseURL: nil)
+            } catch { self?.fail("The preview could not be isolated from the network.") }
+        }
         timeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(12)) } catch { return }
             if self?.loading == true { self?.fail("The preview is taking too long to open.") }
+        }
+    }
+
+    /// The page's content policy covers neither WebRTC nor the connections and
+    /// name lookups of link hints, and a page opens without a click. Call
+    /// before loading. Without isolation the page must not load.
+    private static func isolate(_ config: WKWebViewConfiguration) async throws {
+        let rules = #"""
+        [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
+         {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}},
+         {"trigger":{"url-filter":"^blob:"},"action":{"type":"ignore-previous-rules"}},
+         {"trigger":{"url-filter":"^about:"},"action":{"type":"ignore-previous-rules"}}]
+        """#
+        guard let list = try await WKContentRuleListStore.default()
+            .compileContentRuleList(forIdentifier: "helix-artifact-offline", encodedContentRuleList: rules)
+        else { throw CocoaError(.featureUnsupported) }
+        config.userContentController.add(list)
+    }
+
+    /// WebKit has no public switch for WebRTC alone. Lockdown mode also turns
+    /// it off, with slower scripts, if this one disappears.
+    private static func disableWebRTC(_ config: WKWebViewConfiguration) {
+        if config.preferences.responds(to: NSSelectorFromString("_setPeerConnectionEnabled:")) {
+            config.preferences.setValue(false, forKey: "peerConnectionEnabled")
+        } else {
+            config.defaultWebpagePreferences.isLockdownModeEnabled = true
         }
     }
 

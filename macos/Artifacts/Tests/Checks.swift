@@ -106,6 +106,46 @@ private final class OfflineCheck: NSObject, WKScriptMessageHandler, WKNavigation
     """#
 }
 
+/// Loopback listeners that notice any packet or connection from a page.
+private final class NetworkTrap {
+    private let udp = NetworkTrap.open(SOCK_DGRAM), tcp = NetworkTrap.open(SOCK_STREAM)
+    var udpPort: UInt16 { Self.port(udp) }
+    var tcpPort: UInt16 { Self.port(tcp) }
+
+    /// Whether something arrived since the last call.
+    func sprung() -> (udp: Bool, tcp: Bool) {
+        var bytes = [UInt8](repeating: 0, count: 2048)
+        var hit = (udp: false, tcp: false)
+        while recv(udp, &bytes, bytes.count, 0) >= 0 { hit.udp = true }
+        while case let peer = accept(tcp, nil, nil), peer >= 0 { close(peer); hit.tcp = true }
+        return hit
+    }
+
+    private static func open(_ type: Int32) -> Int32 {
+        let fd = socket(AF_INET, type, 0)
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        precondition(bound == 0 && (type != SOCK_STREAM || listen(fd, 16) == 0))
+        _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+        return fd
+    }
+
+    private static func port(_ fd: Int32) -> UInt16 {
+        var address = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+        }
+        return UInt16(bigEndian: address.sin_port)
+    }
+}
+
 private struct CheckFailure: Error, CustomStringConvertible {
     let message: String
     var description: String { message }
@@ -201,6 +241,7 @@ private struct Checks {
         guard (try? Artifact(altered)) == nil else { throw CheckFailure(message: "Unexpected resource accepted") }
         let destination = CommandLine.arguments.dropFirst().first.map { URL(filePath: $0) }
         try await checkCustomPage(destination)
+        try await checkNetwork()
         for kind in ["chart", "diagram", "simulation", "mockup"] {
             let encoded = try JSONSerialization.data(withJSONObject: fixture(kind))
             let envelope = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
@@ -266,6 +307,64 @@ private struct Checks {
             else if NSBitmapImageRep(data: data) == nil { throw CheckFailure(message: "No WebKit snapshot") }
         }
         print("Verified custom HTML · WebKit isolation, saved state, live resizing, private export and PNG")
+    }
+
+    /// An artifact opens without a click, so a page that can send anything
+    /// could leak the project. The same page in a plain web view must reach
+    /// the listeners, otherwise this check proves nothing.
+    static func checkNetwork() async throws {
+        let trap = NetworkTrap()
+        let page: [String: Any] = [
+            "html": """
+            <link rel="preconnect" href="http://127.0.0.1:\(trap.tcpPort)/">
+            <link rel="dns-prefetch" href="http://127.0.0.1:\(trap.tcpPort)/">
+            <img src="http://127.0.0.1:\(trap.tcpPort)/image"><main>Offline</main>
+            """,
+            "js": """
+            const port = \(trap.tcpPort), udp = \(trap.udpPort);
+            const attempt = f => { try { Promise.resolve(f()).catch(() => {}) } catch {} };
+            const rtc = scope => attempt(() => {
+              const peer = new scope.RTCPeerConnection({iceServers: [{urls: `stun:127.0.0.1:${udp}`}]});
+              peer.createDataChannel('x');
+              return peer.createOffer().then(offer => peer.setLocalDescription(offer));
+            });
+            rtc(window);
+            const frame = document.body.appendChild(document.createElement('iframe'));
+            rtc(frame.contentWindow);
+            attempt(() => fetch(`http://127.0.0.1:${port}/fetch`, {mode: 'no-cors'}));
+            attempt(() => new WebSocket(`ws://127.0.0.1:${port}/`));
+            attempt(() => navigator.sendBeacon(`http://127.0.0.1:${port}/beacon`, 'x'));
+            attempt(() => { location.href = `http://127.0.0.1:${port}/navigate` });
+            attempt(() => window.open(`http://127.0.0.1:${port}/open`));
+            """
+        ]
+        let html = page["html"] as! String, js = page["js"] as! String
+        let open = WKWebView(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+        open.loadHTMLString("<body>\(html)<script>\(js)</script>", baseURL: nil)
+        try await Task.sleep(for: .seconds(3))
+        guard trap.sprung() == (true, true) else {
+            throw CheckFailure(message: "The network trap does not work")
+        }
+        open.stopLoading()
+        open.loadHTMLString("", baseURL: nil)
+        try await Task.sleep(for: .seconds(1))
+        _ = trap.sprung()
+
+        let manifest: [String: Any] = [
+            "type": "html", "title": "Network", "description": "Tries to reach the network.", "data": page,
+            "entrypoint": "webkit.html", "resources": [], "state_version": 1, "exports": ["html", "png"]
+        ]
+        let doc = try Artifact(["artifact_id": "net", "revision": 1, "manifest": manifest])
+        guard let browser = ArtifactBrowser(document: doc, state: try doc.restore([:])) else {
+            throw CheckFailure(message: "Missing network page")
+        }
+        try await Task.sleep(for: .seconds(4))
+        guard !browser.loading else { throw CheckFailure(message: "The network page did not run") }
+        let hit = trap.sprung()
+        guard hit == (false, false) else {
+            throw CheckFailure(message: "An artifact reached the network, UDP \(hit.udp), TCP \(hit.tcp)")
+        }
+        print("Verified custom HTML · no WebRTC, link hints or requests leave the page")
     }
 
     // A small change on top of a large value used to round every tick to 105.
