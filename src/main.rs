@@ -30,6 +30,7 @@ mod config;
 mod copies;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;
+mod folders;
 mod followups;
 mod history;
 mod inference;

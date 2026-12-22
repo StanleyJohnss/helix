@@ -116,6 +116,9 @@ pub fn prepare(r: &Run, name: &str, mut args: Value) -> Prepared {
         // Only these fields reach the card, the digest and the worker. The
         // service adds the graph after reading the manifests itself.
         args = json!({"op":"fetch","tool":args["tool"],"update":args["update"] == true});
+        if let Some(folder) = &r.folder {
+            args["folder"] = json!(folder);
+        }
     }
     Prepared {
         tool: name.to_owned(),
@@ -252,6 +255,11 @@ pub fn approved(db: &Connection, id: &str, root: &Path) -> Result<(Run, Authoriz
         args: serde_json::from_str(&args)?,
         class: Class::parse(&class)?,
     };
+    if let Some(folder) = p.args["folder"].as_str() {
+        r.cwd = folders::resolve(db, &r, folder)?;
+        r.folder = Some(folder.to_owned());
+        r.fork = None;
+    }
     ensure!(p.digest(&r) == stored, "The approved action changed");
     audit(db, &r, id, &p, "execute", "approval")?;
     Ok((r, allow(p)))

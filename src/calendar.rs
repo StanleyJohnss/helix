@@ -149,10 +149,16 @@ fn enqueue(app: &App, db: &Connection, task: &Value) -> Result<Option<String>> {
         Err(err) => {
             // Recheck only after failure. The original check lives in new_run and
             // applies to interactive as well as scheduled workspace access.
-            let path = find(db, "SELECT path FROM projects WHERE id=?", [project])?;
-            if let Some(path) = path.as_deref().map(Path::new)
-                && (!path.is_dir() || path.canonicalize().ok().as_deref() != Some(path))
-            {
+            let paths = rows(
+                db,
+                "SELECT json_quote(path) FROM projects WHERE id=?1
+                UNION ALL SELECT json_quote(path) FROM project_folders WHERE project=?1",
+                [project],
+            )?;
+            if paths.iter().any(|folder| {
+                let path = Path::new(s(folder));
+                !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path)
+            }) {
                 return Err(err.context(calendar::Blocked(
                     "Restore access to the original project folder.",
                 )));

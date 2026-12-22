@@ -18,12 +18,19 @@ impl Selection {
     pub fn new(app: &App, run: &Run, args: &Value) -> Result<Self> {
         let mut selected = run.clone();
         let id = optional(args, "fork")?.or(run.fork.as_deref());
-        let lease = if let Some(id) = id {
+        let lease = if let Some(folder) = optional(args, "folder")? {
+            ensure!(args["fork"].is_null(), "Choose a folder or a fork");
+            selected.cwd = folders::resolve(&app.db.lock(), run, folder)?;
+            selected.folder = Some(folder.to_owned());
+            selected.fork = None;
+            None
+        } else if let Some(id) = id {
             let project = project(&app.db.lock(), run)?;
             let fork = lookup(app, &project, id)?;
             let lease = File::open(&fork.path)?;
             lease.try_lock_shared().context("Fork is being discarded")?;
             apfs::verify(&fork.path, &fork.identity)?;
+            selected.folder = None;
             selected.cwd = fork.path;
             selected.fork = Some(id.to_owned());
             app.db.lock().execute(

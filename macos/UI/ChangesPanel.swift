@@ -31,17 +31,20 @@ import SwiftUI
 
     let project: String
     private let session: HelixSession
-    init(session: HelixSession, project: String) {
+    let folder: String
+    private var target: HelixObject { ["project": project, "folder": folder] }
+
+    init(session: HelixSession, project: String, folder: String) {
         self.session = session
         self.project = project
+        self.folder = folder
     }
 
     /// Helix created this project's folder, so tasks edit it directly and the
     /// service refuses to compare it.
     var stored: Bool {
-        guard let path = session.projects.first(where: { $0.recordID == project })?.string("path"), !path.isEmpty else { return false }
         let root = Transport.root.resolvingSymlinksInPath().path + "/"
-        return URL(fileURLWithPath: path).resolvingSymlinksInPath().path.hasPrefix(root)
+        return URL(fileURLWithPath: folder).resolvingSymlinksInPath().path.hasPrefix(root)
     }
 
     func refresh() async {
@@ -49,7 +52,7 @@ import SwiftUI
         loading = true
         defer { loading = false }
         do {
-            let value = try await session.transport.send("project.changes", ["project": project])
+            let value = try await session.transport.send("project.changes", target)
             guard let result = value as? HelixObject else { return }
             copy = result.flag("copy")
             trusted = result.flag("trusted")
@@ -84,7 +87,7 @@ import SwiftUI
         message = nil
         let payload: [HelixObject] = chosen.map { ["path": $0.path, "digest": $0.digest] }
         do {
-            let value = try await session.transport.send("project.apply", ["project": project, "files": payload])
+            let value = try await session.transport.send("project.apply", target.merging(["files": payload]) { _, value in value })
             let result = value as? HelixObject ?? [:]
             let applied = result.strings("applied")
             skipped = result.rows("skipped").map { ($0.string("path"), $0.string("reason")) }
@@ -100,7 +103,7 @@ import SwiftUI
     func discard() async {
         loading = true
         do {
-            _ = try await session.transport.send("project.discard", ["project": project])
+            _ = try await session.transport.send("project.discard", target)
             skipped = []
             message = "Working copy replaced with a fresh copy of the original."
             error = nil
@@ -114,12 +117,38 @@ import SwiftUI
 
 @MainActor struct HelixChangesPanel: View {
     @ObservedObject var session: HelixSession
+    let project: String
+    @State private var selection = ""
+
+    var body: some View {
+        if let record = session.projects.first(where: { $0.recordID == project }) {
+            let paths = record.folderPaths
+            let folder = paths.contains(selection) ? selection : record.string("path")
+            VStack(spacing: 0) {
+                if paths.count > 1 {
+                    Picker("Folder", selection: Binding(get: { folder }, set: { selection = $0 })) {
+                        ForEach(paths, id: \.self) { path in
+                            Text(verbatim: path).tag(path)
+                        }
+                    }
+                    .lineLimit(1).truncationMode(.middle)
+                    .padding(.horizontal, 12).padding(.top, 8)
+                }
+                // Keep a review, including checked digests, local to this folder.
+                HelixFolderChanges(session: session, project: project, folder: folder).id(folder)
+            }
+        }
+    }
+}
+
+@MainActor private struct HelixFolderChanges: View {
+    @ObservedObject var session: HelixSession
     @StateObject private var model: HelixChangesModel
     @State private var confirmDiscard = false
 
-    init(session: HelixSession, project: String) {
+    init(session: HelixSession, project: String, folder: String) {
         self.session = session
-        _model = StateObject(wrappedValue: HelixChangesModel(session: session, project: project))
+        _model = StateObject(wrappedValue: HelixChangesModel(session: session, project: project, folder: folder))
     }
 
     private var projectRecord: HelixObject? { session.projects.first { $0.recordID == model.project } }
@@ -170,7 +199,7 @@ import SwiftUI
 
     @ViewBuilder private var content: some View {
         if model.stored {
-            inPlace("Tasks edit the project’s own folder in Helix, so there is nothing to review here.")
+            inPlace("Tasks edit this folder directly in Helix.")
         } else if !model.loaded {
             if model.error == nil { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
             else { Spacer() }
@@ -199,7 +228,7 @@ import SwiftUI
     }
 
     private func inPlace(_ note: String) -> some View {
-        HelixEmptyPage("This project works in place", icon: "folder", detail: note)
+        HelixEmptyPage("This folder works in place", icon: "folder", detail: note)
     }
 
     private var list: some View {

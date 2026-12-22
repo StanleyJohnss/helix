@@ -43,11 +43,12 @@ enum HelixInspector {
 }
 
 enum HelixDialog: Identifiable {
-    case newProject, linkProject(String), update, deleteProject(HelixObject), deleteThread(HelixObject)
+    case newProject, linkProject(String), projectFolders(HelixObject), update, deleteProject(HelixObject), deleteThread(HelixObject)
     var id: String {
         switch self {
         case .newProject: return "new"
         case .linkProject(let id): return "link-" + id
+        case .projectFolders(let record): return "folders-" + record.recordID
         case .update: return "update"
         case .deleteProject(let record), .deleteThread(let record): return record.recordID
         }
@@ -950,8 +951,8 @@ enum HelixDialog: Identifiable {
         }
     }
 
-    func newProject(name: String, path: String?, forChat thread: String? = nil) {
-        var args: HelixObject = ["name": name]
+    func newProject(name: String, path: String?, folders: [String] = [], forChat thread: String? = nil) {
+        var args: HelixObject = ["name": name, "folders": folders]
         if let path { args["path"] = path }
         request("project.create", args, key: "newProject") { value in
             if let id = (value as? HelixObject)?["id"] as? String {
