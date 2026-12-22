@@ -85,7 +85,7 @@ pub async fn response(
     let prompt = find(
         &app.db.lock(),
         "SELECT text FROM events WHERE run=? AND (kind='user' OR
-         (kind='activity' AND text=? AND json_extract(data,'$.tool')='agent')) ORDER BY id LIMIT 1",
+         (kind='activity' AND (text=? OR text LIKE 'fixture:%') AND json_extract(data,'$.tool')='agent')) ORDER BY id LIMIT 1",
         params![r.id, ASSIGNMENT],
     )?
     .unwrap_or_default();

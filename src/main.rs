@@ -284,4 +284,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 #[cfg(test)]
+mod attacks;
+#[cfg(test)]
 mod tests;
