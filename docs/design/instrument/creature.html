@@ -16,29 +16,27 @@ header h1{flex:1;margin:0;font-size:22px;font-weight:600;letter-spacing:-.012em}
 .seg2 button{height:28px;padding:0 12px;border-radius:var(--r2);color:var(--ink3);font-weight:500}
 .seg2 button:hover{color:var(--ink)}
 .seg2 button[aria-pressed=true]{background:var(--sel);color:var(--ink)}
-.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:48px 40px;margin:36px 0 56px}
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:48px 28px;margin:36px 0 56px}
 .card h2{margin:18px 0 4px;font-size:17px;font-weight:600}
 .card p{margin:0 0 16px;color:var(--ink3);text-wrap:pretty;max-width:46ch}
 .stage{display:grid;place-items:center;padding:36px 0;border-radius:20px;background:var(--pane);box-shadow:var(--sh-pane)}
 .stage svg{display:block;width:min(200px,60%);height:auto}
-.under{display:flex;align-items:center;gap:20px;flex-wrap:wrap}
+.under{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .bar{display:flex;align-items:center;gap:12px;height:28px;padding:0 12px;border-radius:var(--r2);font-weight:500}
 .bar.l{background:#e9ebef;color:#17191d}.bar.d{background:#26282e;color:#f2f3f5}
 svg .ey{transition:transform .18s var(--out)}
-.no{display:flex;flex-wrap:wrap;gap:28px;padding-top:28px;border-top:1px solid var(--hair)}
-.no figure{display:flex;align-items:center;gap:14px;margin:0;max-width:300px;color:var(--ink3)}
-.no b{display:block;font-weight:500;color:var(--ink)}
-@media (max-width:760px){.cards{grid-template-columns:minmax(0,1fr)}.pg{padding:28px 16px 64px}}
-@media (prefers-reduced-motion:reduce){svg .ey{transition:none}}
+.run{animation:run 1.8s linear infinite}
+@keyframes run{to{transform:translateX(-20px)}}
+@media (max-width:700px){.cards{grid-template-columns:minmax(0,1fr)}.pg{padding:28px 16px 64px}}
+@media (prefers-reduced-motion:reduce){svg .ey{transition:none}.run{animation:none}}
 </style>
 </head>
 <body>
 <div class="pg">
   <header><h1>Helix creature</h1><button type="button" class="ib" id="th" aria-label="Switch appearance"><i data-i="contrast"></i></button></header>
-  <p class="lead">The eyes of today’s cloud, on a body made of two strands. The body never changes. The eyes say what Helix is doing. On Sprout they still read in the menu bar.</p>
+  <p class="lead">A soft white body, two strands crossing on top, and three faces that are not a pair of pill eyes. The face says what Helix is doing.</p>
   <div class="seg2" id="states" role="group" aria-label="State"></div>
   <div class="cards" id="cards"></div>
-  <div class="no" id="no"></div>
 </div>
 <script src="kit.js"></script>
 <script>
@@ -48,32 +46,48 @@ const MINT = '#4fe0bf', WHITE = '#f4f5f7', TILE = '#1c1e23';
 function weave(segs, w, g) {
   return segs.map(([d, c, over]) => { const id = 'k' + ++n; return `<mask id="${id}" maskUnits="userSpaceOnUse" x="-8" y="-8" width="80" height="80"><path fill="#fff" d="M-8-8h80v80h-80z"/>${over ? `<path d="${over}" stroke="#000" stroke-width="${w + 2 * g}" stroke-linecap="butt"/>` : ''}</mask><g mask="url(#${id})"><path d="${d}" stroke="${c}" stroke-width="${w}"/></g>`; }).join('');
 }
-// eyes: one pair of shapes per state
-function eyes(st, c, { x = 32, y, gap, w, h }) {
-  const l = x - gap / 2, r = x + gap / 2, sw = Math.max(2.6, w * .62);
-  const pill = (cx, cy, hh = h) => `<rect x="${cx - w / 2}" y="${cy - hh / 2}" width="${w}" height="${hh}" rx="${w / 2}" fill="${c}"/>`;
-  const line = d => `<path d="${d}" stroke="${c}" stroke-width="${sw}" stroke-linejoin="round"/>`, k = w * .62;
-  const s = {
-    ready: () => pill(l, y) + pill(r, y),
-    work: () => pill(l + gap * .16, y + h * .1, h * .8) + pill(r + gap * .16, y + h * .1, h * .8),
-    wait: () => pill(l, y + h * .22, h * .56) + pill(r, y + h * .22, h * .56),
-    ask: () => pill(l, y - h * .1, h * 1.2) + pill(r, y + h * .08, h * .72),
-    done: () => [l, r].map(e => line(`M${e - k} ${y + h * .16}Q${e} ${y - h * .34} ${e + k} ${y + h * .16}`)).join(''),
-    fail: () => line(`M${l - k} ${y + h * .16}L${l + k} ${y - h * .16}`) + line(`M${r + k} ${y + h * .16}L${r - k} ${y - h * .16}`),
-    sleep: () => [l, r].map(e => line(`M${e - k} ${y + h * .1}Q${e} ${y + h * .42} ${e + k} ${y + h * .1}`)).join('')
-  };
-  return `<g class="ey">${s[st]()}</g>`;
+const path = (d, c, w, x = '') => `<path d="${d}" stroke="${c}" stroke-width="${w}" stroke-linejoin="round" ${x}/>`;
+const wave = (x0, x1, y, A, L, ph = 0) => { let d = ''; for (let x = x0; x <= x1; x += .5) d += (d ? 'L' : 'M') + x + ' ' + (y + A * Math.sin((x - 32) / L * Math.PI * 2 + ph)).toFixed(2); return d; };
+const CLOUD = 'M32 21C49 21 58 27 58 39C58 52 49 57 32 57C15 57 6 52 6 39C6 27 15 21 32 21Z';
+const antennae = (a, b, s) => weave([['M44 7C44 14 33 14 30 22', b, 'M20 7C20 14 31 14 34 22']], s ? 7.5 : 6.5, s ? 2.6 : 2) + path('M20 7C20 14 31 14 34 22', a, s ? 7.5 : 6.5);
+// the face is one strand, in the same shapes as the state glyphs in the app
+function strandFace(st, g, s) {
+  const w = s ? 6 : 4.6, y = 39;
+  if (st === 'work') {
+    const id = 'k' + ++n, L = 20;
+    return `<linearGradient id="${id}g"><stop stop-opacity="0" stop-color="#fff"/><stop offset=".2" stop-color="#fff"/><stop offset=".8" stop-color="#fff"/><stop offset="1" stop-opacity="0" stop-color="#fff"/></linearGradient><mask id="${id}" maskUnits="userSpaceOnUse" x="11" y="24" width="42" height="30"><rect x="11" y="24" width="42" height="30" fill="url(#${id}g)"/></mask><g mask="url(#${id})"><g class="run">${s ? '' : path(wave(8, 78, y, 5.6, L, Math.PI), g, w * .8, 'opacity=".28"')}${path(wave(8, 78, y, 5.6, L), g, w)}</g></g>`;
+  }
+  return {
+    ready: path(wave(17, 47, y, 3.8, 30), g, w),
+    wait: path('M16 39H36', g, w) + `<circle cx="42.5" cy="39" r="${s ? 5.6 : 5}" stroke="${g}" stroke-width="${w * .85}"/>`,
+    ask: path('M25.5 34.5C25.5 25 39 26 38.5 34C38.2 38.5 32 38.5 32 43', g, w) + `<circle cx="32" cy="50.6" r="${w * .6}" fill="${g}"/>`,
+    done: path('M21.5 39.5L29 46.5L43 32', g, w),
+    fail: path('M15.5 42H24L28 35M36 43L40 36H48.5', g, w),
+    sleep: `<path d="M42.5 43A12 12 0 1 1 29.5 27.5A10 10 0 0 0 42.5 43Z" fill="${g}"/>`
+  }[st];
 }
-// a = front strand, b = back strand, bg = the ground seen through the eyes
+// a round eye: `ball` is the eye, `pu` the pupil or glint inside it
+function eye(st, x, y, r, ball, pu, { glint = false, s = false, line = ball } = {}) {
+  const sw = s ? 5.6 : 4.4, k = r * .82;
+  if (st === 'done' && !glint) return path(`M${x - k} ${y + r * .3}Q${x} ${y - r * .85} ${x + k} ${y + r * .3}`, line, sw);
+  if (st === 'sleep' && glint) return path(`M${x - r} ${y - 2}Q${x} ${y + r * .75} ${x + r} ${y - 2}`, line, sw) + path(`M${x} ${y + 3}V${y + 9}M${x - 7.5} ${y + 1.5}L${x - 10} ${y + 6.5}M${x + 7.5} ${y + 1.5}L${x + 10} ${y + 6.5}`, line, sw * .7);
+  if (st === 'sleep') return path(`M${x - k} ${y}Q${x} ${y + r * (glint ? .5 : .95)} ${x + k} ${y}`, line, sw);
+  const [dx, dy, q] = glint
+    ? { ready: [.28, -.3, .34], work: [.42, .1, .34], wait: [.25, .3, .3], ask: [.22, -.34, .42], done: [.28, -.36, .3], fail: [.25, .25, .26] }[st]
+    : { ready: [.12, 0, .48], work: [.34, .14, .46], wait: [.1, .28, .46], ask: [0, -.24, .56], fail: [0, .3, .34] }[st];
+  const id = 'k' + ++n, R = st === 'ask' ? r * 1.12 : r;
+  const lid = { done: `M${x - 20} ${y - 20}H${x + 20}V${y + r * .75}H${x + r}Q${x} ${y - r * .45} ${x - r} ${y + r * .75}H${x - 20}Z`, wait: `M${x - 20} ${y - r * .05}H${x + 20}V${y + 20}H${x - 20}Z`, fail: `M${x - 20} ${y + r * .55}L${x + 20} ${y - r * 1.05}V${y + 20}H${x - 20}Z` }[st];
+  const body = `<circle cx="${x}" cy="${y}" r="${R}" fill="${ball}"/><circle ${glint ? '' : 'class="ey"'} cx="${x + dx * r}" cy="${y + dy * r}" r="${r * q}" fill="${pu}"/>`;
+  return lid ? `<clipPath id="${id}"><path d="${lid}"/></clipPath><g clip-path="url(#${id})">${body}</g>` : glint ? `<g class="ey">${body}</g>` : body;
+}
+// a = front strand, b = back strand and body, bg = the ground seen through the face
 const BODY = {
-  h: { name: 'H, awake', text: 'The H mark itself: the stems are ears and legs, the bar is a scarf. Take the eyes out and it is the logo again, so one drawing covers both.',
-    draw: (st, a, b, bg, s) => weave([['M50 11V37M14 53V34', b, 'M14 26C14 41 50 30 50 45']], s ? 10 : 9.5, s ? 3.4 : 2.6) + `<path d="M14 11V26C14 41 50 30 50 45V53" stroke="${a}" stroke-width="${s ? 10 : 9.5}"/>` + eyes(st, b, s ? { y: 17.5, gap: 12.5, w: 6.4, h: 12 } : { y: 18.5, gap: 12, w: 5.4, h: 10.5 }) },
-  scarf: { name: 'Scarf', text: 'The same H with the body filled in. One strand wraps it and becomes a leg. More of a character than the open H, but the scarf gets thin at 18 px.',
-    draw: (st, a, b, bg, s) => { const f = 'M14.5 39C16 48 49.5 39 49.5 49V54', w = s ? 8 : 9; return weave([['M14.5 10V54M49.5 10V44', b, f]], 10, s ? 2.6 : 1.8) + (() => { const id = 'k' + ++n; return `<mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><path fill="#fff" d="M0 0h64v64H0z"/><path d="${f}" stroke="#000" stroke-width="${w + (s ? 6 : 4.6)}"/><path fill="#000" d="M0 47h64v17H0z"/></mask><g mask="url(#${id})"><path d="M9.5 18Q14 15 19 15H45Q50 15 54.5 18V48H9.5Z" fill="${b}"/></g>`; })() + `<path d="${f}" stroke="${a}" stroke-width="${w}"/>` + eyes(st, bg, s ? { y: 26, gap: 17, w: 6.6, h: 11.5 } : { y: 26.5, gap: 17, w: 6, h: 11.5 }); } },
-  sprout: { name: 'Sprout', text: 'Closest to today’s cloud: a soft white body. Two strands cross once on top and turn into antennae. The clearest of the four at 18 px.',
-    draw: (st, a, b, bg, s) => weave([['M44 7C44 14 33 14 30 22', b, 'M20 7C20 14 31 14 34 22']], s ? 7.5 : 6.5, s ? 2.6 : 2) + `<path d="M20 7C20 14 31 14 34 22" stroke="${a}" stroke-width="${s ? 7.5 : 6.5}"/><path d="M32 21C49 21 58 27 58 39C58 52 49 57 32 57C15 57 6 52 6 39C6 27 15 21 32 21Z" fill="${b}"/>` + eyes(st, bg, { y: 39, gap: 17, w: s ? 7 : 6, h: s ? 13 : 12 }) },
-  twist: { name: 'Twist', text: 'The first creature, opened up. The strands cross once overhead and hang down as arms. The most helix of the four and the weakest when small.',
-    draw: (st, a, b, bg, s) => { const w = s ? 8.5 : 8, g = s ? 2.8 : 2.2; return weave([['M43 9C43 18 10 15 10 33C10 49 23 46 23 55', b, 'M21 9C21 18 54 15 54 33']], w, g) + `<path d="M21 9C21 18 54 15 54 33C54 49 41 46 41 55" stroke="${a}" stroke-width="${w}"/>` + eyes(st, b, { y: 34, gap: 13, w: s ? 6.4 : 5.6, h: s ? 12 : 11 }); } }
+  strand: { name: 'Strand', text: 'No eyes at all. The face is a strand in the same shapes the app uses: it twists while Helix works, lies flat while it waits, breaks on a failure.',
+    draw: (st, a, b, bg, s) => antennae(a, b, s) + `<path d="${CLOUD}" fill="${b}"/>` + strandFace(st, bg, s) },
+  eye: { name: 'One eye', text: 'One round eye that looks around. The most alive of the three and very clear when small. It can also feel like being watched.',
+    draw: (st, a, b, bg, s) => antennae(a, b, s) + `<path d="${CLOUD}" fill="${b}"/>` + eye(st, 32, 39, s ? 12 : 11, bg, b, { glint: true, s }) },
+  snail: { name: 'Snail', text: 'The two strands carry the eyes, one in each color. The funniest of the three. Busy at 18 px, where the pupils close up.',
+    draw: (st, a, b, bg, s) => { const f = 'M17 16C17 29 35 27 38 42', k = 'M47 16C47 29 29 27 26 42', w = s ? 7 : 6; return weave([[k, b, f]], w, s ? 2.8 : 2) + path(f, a, w) + `<path d="M32 38C48 38 57 41 57 49C57 57 48 58 32 58C16 58 7 57 7 49C7 41 16 38 32 38Z" fill="${b}"/>` + [[17, a], [47, b]].map(([x, c]) => (['done', 'sleep'].includes(st) ? `<circle cx="${x}" cy="14" r="11" fill="${c}"/>` + eye(st, x, 14, 6.6, bg, bg, { s: false }) : (['wait', 'fail'].includes(st) ? `<circle cx="${x}" cy="14" r="11" stroke="${c}" stroke-width="2.4" fill="${bg}"/>` : '') + eye(st, x, 14, 11, c, bg, { s }))).join(''); } }
 };
 const svg = (id, st, px, o = {}) => {
   const { a = MINT, b = WHITE, bg = TILE, tile = true, small = false } = o, art = BODY[id].draw(st, a, b, bg, small);
@@ -86,7 +100,7 @@ $('#cards').innerHTML = Object.entries(BODY).map(([k, v]) => `<article class="ca
 function paint() {
   document.querySelectorAll('#states button').forEach(b => b.setAttribute('aria-pressed', b.dataset.s === cur));
   document.querySelectorAll('.card').forEach(c => {
-    const id = c.dataset.b, bar = (cls, ink, bg) => `<div class="bar ${cls}">${svg(id, cur, 18, { a: ink, b: ink, bg, tile: false, small: true })}<span class="num">01:17</span></div>`;
+    const id = c.dataset.b, bar = (cls, ink, bg) => `<div class="bar ${cls}">${svg(id, cur, 18, { a: ink, b: ink, bg, tile: false, small: true })}</div>`;
     c.querySelector('.stage').innerHTML = svg(id, cur, 200);
     c.querySelector('.under').innerHTML = svg(id, cur, 56) + svg(id, cur, 32, { small: true }) + bar('l', '#17191d', '#e9ebef') + bar('d', '#f2f3f5', '#26282e');
   });
@@ -94,16 +108,8 @@ function paint() {
 $('#states').onclick = e => { const b = e.target.closest('button'); if (b) { cur = b.dataset.s; paint(); } };
 paint();
 // open eyes follow the pointer on the large drawings
-addEventListener('pointermove', e => { if (!['ready', 'ask'].includes(cur) || HX.reduce) return; document.querySelectorAll('.stage svg').forEach(s => { const r = s.getBoundingClientRect(), dx = e.clientX - r.x - r.width / 2, dy = e.clientY - r.y - r.height / 2, d = Math.hypot(dx, dy) || 1, k = Math.min(1, d / 260); s.querySelector('.ey').style.transform = `translate(${(dx / d * 2.4 * k).toFixed(2)}px,${(dy / d * 1.4 * k).toFixed(2)}px)`; }); });
+addEventListener('pointermove', e => { if (cur !== 'ready' || HX.reduce) return; document.querySelectorAll('.stage svg').forEach(s => { const r = s.getBoundingClientRect(), dx = e.clientX - r.x - r.width / 2, dy = e.clientY - r.y - r.height / 2, d = Math.hypot(dx, dy) || 1, k = Math.min(1, d / 260); s.querySelectorAll('.ey').forEach(y => { y.style.transform = `translate(${(dx / d * 3 * k).toFixed(2)}px,${(dy / d * 2.4 * k).toFixed(2)}px)`; }); }); });
 
-// dropped: the closest thing to the cloud, and why not
-function wreath(k, R, A, w, g) {
-  const pt = (t, s) => { const r = R + s * A * Math.sin(k * t); return (32 + r * Math.sin(t)).toFixed(2) + ' ' + (32 - r * Math.cos(t)).toFixed(2); }, un = [], ov = [];
-  const seg = (i, s) => { let d = ''; for (let j = 0; j <= 16; j++) d += (j ? 'L' : 'M') + pt((i - .5 + j / 16) * Math.PI / k, s); return d; };
-  for (let i = 0; i < 2 * k; i++) { const x = [seg(i, 1), MINT], y = [seg(i, -1), WHITE], [o, u] = i % 2 ? [x, y] : [y, x]; ov.push(o); un.push([...u, o[0]]); }
-  return weave([...un, ...ov], w, g);
-}
-$('#no').innerHTML = `<figure><svg width="64" height="64" viewBox="0 0 64 64" fill="none" stroke-linecap="round" aria-hidden="true"><rect width="64" height="64" rx="14.4" fill="${TILE}"/><g transform="translate(9 9) scale(.72)">${wreath(3, 20.5, 5.2, 5.6, 1.8)}${eyes('ready', WHITE, { y: 32, gap: 10, w: 4.6, h: 9 })}</g></svg><figcaption><b>Dropped: wreath</b>Keeps the outline of the cloud, but reads as the OpenAI logo.</figcaption></figure>`;
 const r = document.documentElement, qs = new URLSearchParams(location.search); try { const t = qs.get('theme') || localStorage.getItem('hx-theme'); if (t) r.dataset.theme = t; } catch {}
 $('#th').onclick = () => { const d = (r.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')) === 'dark'; r.dataset.theme = d ? 'light' : 'dark'; try { localStorage.setItem('hx-theme', r.dataset.theme); } catch {} };
 </script>
