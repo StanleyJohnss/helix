@@ -242,13 +242,16 @@ enum HelixRestartError: LocalizedError {
     }
 
     func windowDidUpdate(_ notification: Notification) {
-        if notification.object as? NSWindow === main { placeControls() }
+        if notification.object as? NSWindow === main { measureControls() }
     }
 
+    /// Measured before the window is shown and on every update, because a
+    /// window opened behind another app never becomes key. Offscreen captures
+    /// are transparent and have no controls.
     private func measureControls() {
         placeControls()
         var inset: CGFloat = 0
-        if main.isVisible, main.alphaValue > 0, !main.styleMask.contains(.fullScreen),
+        if main.alphaValue > 0, !main.styleMask.contains(.fullScreen),
            let button = main.standardWindowButton(.zoomButton), !button.isHiddenOrHasHiddenAncestor {
             inset = ceil(button.convert(button.bounds, to: nil).maxX) + 12
         }
@@ -287,6 +290,7 @@ enum HelixRestartError: LocalizedError {
 
     @objc private func showMain() {
         if main.isMiniaturized { main.deminiaturize(nil) }
+        measureControls()
         main.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }

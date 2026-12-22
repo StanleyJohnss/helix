@@ -32,9 +32,9 @@ import SwiftUI
             if steps.contains(where: { ["installUpdate", "restartInterface"].contains($0.string("cmd")) }) {
                 output = root.appendingPathComponent("smoke-before.json")
             }
-            if steps.contains(where: { ["pressQuestion", "shortcut"].contains($0.string("cmd")) }) {
+            window.alphaValue = 0
+            if steps.contains(where: { ["pressQuestion", "shortcut", "controls"].contains($0.string("cmd")) }) {
                 // AppKit routes local mouse events only after the window has a number.
-                window.alphaValue = 0
                 window.orderBack(nil)
             }
             session.exitForUpdate = {}
@@ -190,6 +190,24 @@ import SwiftUI
                     }
                 case "toggleBrowser":
                     HelixBrowserBroker.shared.toggle()
+                case "controls":
+                    // A window opened behind another app never becomes key, and
+                    // must still leave room for its close button.
+                    guard !window.isKeyWindow, session.controlsInset == 0 else { throw Failure("The window is in front.") }
+                    window.alphaValue = 1
+                    window.orderBack(nil)
+                    // AppKit updates windows after each event; an idle test process has none.
+                    if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
+                                                      timestamp: 0, windowNumber: 0, context: nil, subtype: 0,
+                                                      data1: 0, data2: 0) {
+                        NSApp.postEvent(event, atStart: false)
+                    }
+                    try await Task.sleep(for: .milliseconds(400))
+                    let inset = session.controlsInset
+                    window.alphaValue = 0
+                    guard let zoom = window.standardWindowButton(.zoomButton),
+                          inset >= zoom.convert(zoom.bounds, to: nil).maxX
+                    else { throw Failure("The title covers the window controls.") }
                 case "shortcut":
                     let key = step.string("key")
                     let codes: [String: UInt16] = ["f": 3, "k": 40, "1": 18, "w": 13, ".": 47]

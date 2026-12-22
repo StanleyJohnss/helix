@@ -334,7 +334,7 @@ def chat_shortcuts_and_paste(home):
         return {"cmd": "shortcut", "key": key}
     timer = "fixture:" + json.dumps([[{"name": "wait", "args": {"seconds": 3600, "for": "timer"}}], ["Done."]])
     tasks = [
-        {"cmd": "show", "thread": thread}, {"cmd": "sidebarShortcut"}, shortcut("f"),
+        {"cmd": "show", "thread": thread}, {"cmd": "controls"}, {"cmd": "sidebarShortcut"}, shortcut("f"),
         {"cmd": "show", "page": "scheduled"}, shortcut("1"), view,
         {"cmd": "show", "page": "questions"}, shortcut("1"), view,
         {"cmd": "toggleBrowser"}, shortcut("w"),
@@ -349,7 +349,7 @@ def chat_shortcuts_and_paste(home):
     assert not list((home / "draft-images").glob("*/*.png"))
     with sqlite3.connect(home / "history.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM memory_blocks WHERE label='Pasted image.png' AND binary=1").fetchone()[0] == 1
-    print("Passed Chat, Find, Close Tab, Stop, Wake and TIFF paste during a running task")
+    print("Passed window controls behind another app, Chat, Find, Close Tab, Stop, Wake and TIFF paste during a running task")
 
 
 def main():
