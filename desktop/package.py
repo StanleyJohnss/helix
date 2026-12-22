@@ -326,7 +326,7 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
     if len(base64.b64decode(public, validate=True)) != 32:
         raise ValueError("The update helper returned an invalid public key.")
     info["HelixUpdatePublicKey"] = public
-    resources = [ROOT / "assets/macos" / f for f in ("Helix.icns", "helixTemplate.png", "helixTemplate@2x.png")]
+    resources = [ROOT / "assets/macos" / f for f in ("Helix.icns", "helixCoil.png", "helixTemplate.png", "helixTemplate@2x.png")]
     resources.extend(ROOT / "assets/macos/Fonts" / f
                      for f in ("InterVariable.ttf", "InterVariable-Italic.ttf", "Inter-OFL.txt"))
     resources.append(tools / "ripgrep-15.2.0.txt")

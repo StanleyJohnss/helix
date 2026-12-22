@@ -35,7 +35,7 @@ def scenario(scratch):
         "macos/System/build.sh", "macos/System/Wake*.swift", "macos/System/org.helix.*.plist",
         "macos/Browser/build.sh", "macos/Browser/BridgeProtocol.swift", "macos/Browser/Host/main.swift",
         "macos/Browser/Extension/*.js", "macos/Browser/Extension/manifest.json", "macos/Browser/help.json",
-        "assets/macos/Helix.icns", "assets/macos/helixTemplate*.png",
+        "assets/macos/Helix.icns", "assets/macos/helixCoil.png", "assets/macos/helixTemplate*.png",
         "assets/macos/Fonts/Inter*.ttf", "assets/macos/Fonts/Inter-OFL.txt",
     ):
         for source in ROOT.glob(pattern):
