@@ -53,6 +53,11 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     if version < 8 {
         tx.execute_batch(include_str!("migration_008.sql"))?;
     }
+    if version == 0 {
+        // Protected mode is optional: a new install starts with it off. An
+        // existing one keeps its setting, and an unreadable one stays on.
+        tx.execute("UPDATE service_settings SET protected=0", [])?;
+    }
     helix_memory::init(&tx)?;
     if (1..6).contains(&version) {
         tx.execute_batch(include_str!("migration_006_archive.sql"))?;

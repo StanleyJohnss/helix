@@ -1455,11 +1455,20 @@ async fn saved_owner_guidance_survives_restart_and_does_not_enter_shared_memory_
 }
 
 #[tokio::test]
-async fn protected_mode_is_the_default_and_hides_web_mail_mac_and_scheduling() -> Result<()> {
+async fn protected_mode_is_optional_and_hides_web_mail_mac_and_scheduling() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let mut db = Connection::open(tmp.path().join("history.sqlite3"))?;
-    let _ = store::init(&mut db, tmp.path())?;
+    let path = tmp.path().join("history.sqlite3");
+    let mut db = Connection::open(&path)?;
+    store::init(&mut db, tmp.path())?.commit(&db, tmp.path())?;
+    assert!(!protected_mode(&db)?);
+    // A later start or update keeps the owner's choice.
+    db.execute("UPDATE service_settings SET protected=1", [])?;
+    drop(db);
+    let mut db = Connection::open(&path)?;
+    store::init(&mut db, tmp.path())?.commit(&db, tmp.path())?;
     assert!(protected_mode(&db)?);
+    db.execute("DELETE FROM service_settings", [])?;
+    assert!(protected_mode(&db)?, "A missing setting must stay safe");
     drop(db);
 
     let (_tmp, app, open) = setup().await?;

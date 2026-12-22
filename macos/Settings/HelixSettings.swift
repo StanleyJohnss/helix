@@ -112,9 +112,9 @@ struct HelixSettings: View {
                         ServiceSwitchPanel(
                             title: "Protected mode",
                             detail: """
-                                Commands run in a sandbox. They see only the chat's project, not your other files, and have no network. \
+                                Optional, for projects you don't trust. Commands run in a sandbox: they see only the chat's project, not your other files, and have no network. \
                                 Web search, MCP, Gmail, Mac control and scheduling are off. \
-                                When this is off, tasks can use all your files and the network without asking.
+                                When protected mode is off, tasks can use all your files and the network without asking.
                                 """,
                             session: protection)
                     case .chatgpt where service.stopped, .gmail where service.stopped:
