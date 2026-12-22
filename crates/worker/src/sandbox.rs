@@ -696,7 +696,7 @@ mod tests {
     fn paths_are_parameters_not_profile_text() {
         let mut profile = Profile::default();
         let odd = PathBuf::from("/tmp/x\")(allow default)(\"");
-        profile.rule("allow file-read*", "subpath", &[odd.clone()]);
+        profile.rule("allow file-read*", "subpath", std::slice::from_ref(&odd));
         assert!(!profile.text.contains("allow default"));
         assert_eq!(profile.params[0].1, odd);
     }

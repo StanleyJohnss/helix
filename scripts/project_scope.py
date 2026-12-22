@@ -80,6 +80,14 @@ def check(scratch):
             tool("workspace", op="bash", command="cat sample.txt > result.txt")
         ], ["Done"])
         until(home, bound, "completed")
+        # An external project starts in a reviewed working copy.
+        assert not (project / "result.txt").exists()
+        changes = call(home, "project.changes", project=selected["id"])
+        assert changes["copy"] is True
+        [result] = [file for file in changes["files"] if file["path"] == "result.txt"]
+        applied = call(home, "project.apply", project=selected["id"],
+                       files=[{"path": result["path"], "digest": result["digest"]}])
+        assert applied["applied"] == ["result.txt"]
         assert (project / "result.txt").read_text() == "Example project\n"
         try:
             call(home, "send", thread=bound, text="Check scope", files=[str(update_file)])
