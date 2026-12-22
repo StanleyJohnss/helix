@@ -15,8 +15,9 @@ pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
                 AND e.kind='status' AND json_type(e.data,'$.schedule')='text' LIMIT 1
           ) END,
           'can_assign',json(iif(EXISTS(
-              SELECT 1 FROM runs r WHERE r.thread=t.id
-              AND (r.scheduled OR r.status IN ('ready','running','paused','waiting'))
+              SELECT 1 FROM runs r WHERE r.thread=t.id AND r.scheduled
+              UNION ALL
+              SELECT 1 FROM runs r WHERE r.thread=t.id AND r.status IN ('ready','running','paused','waiting')
           ),'false','true')),
           'status',coalesce(last.status,'idle'),'last_run',last.id,
           'wake_at',iif(last.status='waiting',last.wake_at,NULL),

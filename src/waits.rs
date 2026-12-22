@@ -4,6 +4,60 @@ use rusqlite::OptionalExtension;
 
 const MAX_WAIT: i64 = 365 * 86_400;
 
+/// Share a notification among scripts of one run. Stream chunks, usage
+/// updates and other chats should not wake every waiting Code Mode process.
+#[derive(Default)]
+pub struct Listeners(Mutex<HashMap<String, std::sync::Weak<Notify>>>);
+
+impl Listeners {
+    fn subscribe(&self, run: &str) -> Arc<Notify> {
+        let mut listeners = self.0.lock();
+        if let Some(signal) = listeners.get(run).and_then(std::sync::Weak::upgrade) {
+            return signal;
+        }
+        let signal = Arc::new(Notify::new());
+        listeners.insert(run.to_owned(), Arc::downgrade(&signal));
+        signal
+    }
+
+    // The service holds the writer lock through commit. A new subscriber
+    // during a transaction sees the committed inbox on its first read.
+    pub fn before(&self, db: &Connection) -> Result<Option<i64>> {
+        let mut listeners = self.0.lock();
+        listeners.retain(|_, signal| signal.strong_count() > 0);
+        if listeners.is_empty() {
+            return Ok(None);
+        }
+        drop(listeners);
+        Ok(Some(
+            db.prepare_cached("SELECT coalesce(max(seq),0) FROM inbox")?
+                .query_row([], |row| row.get(0))?,
+        ))
+    }
+
+    pub fn changed(&self, db: &Connection, after: i64) -> Result<Vec<Arc<Notify>>> {
+        // Pause also invalidates an outstanding background callback. Collect
+        // these before the service stamps the changed runs with its cursor.
+        let mut query = db.prepare_cached(
+            "SELECT run FROM inbox WHERE seq>?1
+             UNION ALL SELECT e.run FROM run_edits e JOIN runs r ON r.id=e.run
+             WHERE e.cursor=-1 AND r.status='paused'",
+        )?;
+        let mut rows = query.query([after])?;
+        let listeners = self.0.lock();
+        let mut signals = vec![];
+        while let Some(row) = rows.next()? {
+            if let Some(signal) = listeners
+                .get(row.get_ref(0)?.as_str()?)
+                .and_then(std::sync::Weak::upgrade)
+            {
+                signals.push(signal);
+            }
+        }
+        Ok(signals)
+    }
+}
+
 fn wake_time(args: &Value, at: i64) -> Result<Option<i64>> {
     let due = match (
         args.get("seconds").filter(|v| !v.is_null()),
@@ -51,7 +105,8 @@ fn matching_work(db: &Connection, r: &Run, condition: &str, after: Option<i64>) 
             UNION ALL SELECT 'child','child:'||id FROM runs WHERE parent=?1 AND status IN ('ready','running','paused','waiting')
             UNION ALL SELECT 'answer','question:'||id FROM questions WHERE run=?1 AND revision=?2 AND status='open'
             UNION ALL SELECT 'interface','interface:'||operation FROM interface_waits WHERE run=?1 AND revision=?2 AND ?5 IS NOT NULL
-            UNION ALL SELECT kind,source FROM inbox WHERE run=?1 AND ((?4 IS NULL AND NOT consumed) OR seq>?4)
+            UNION ALL SELECT kind,source FROM inbox WHERE run=?1 AND ?4 IS NULL AND consumed=0
+            UNION ALL SELECT kind,source FROM inbox WHERE run=?1 AND ?4 IS NOT NULL AND seq>?4
          ) SELECT EXISTS(SELECT 1 FROM work WHERE ?3='any' OR ?3=source OR ?3=kind
                         OR (?3='answer' AND kind='approval'))",
         params![r.id, r.revision, condition, after, r.job],
@@ -109,10 +164,15 @@ pub async fn background(
     let mut wait = plan(&app.db.lock(), run, args, Some(*cursor))?;
     let due = wait["until"].as_i64();
     let timer = wait["waiting_for"] == "timer";
+    let events = if timer {
+        Arc::new(Notify::new())
+    } else {
+        app.job_events.subscribe(&run.id)
+    };
     let mut clock = app.power.subscribe();
     loop {
         // Subscribe before reading so a commit during the check cannot get lost.
-        let changed = app.job_events.notified();
+        let changed = events.notified();
         // Inbox timers belong to the foreground chat and can expire earlier.
         let incoming = if timer {
             None
@@ -241,4 +301,31 @@ pub fn resume(db: &Connection, r: &Run, root: &Path, signal: &str) -> Result<()>
         text,
         json!({"phase":"resume","reason":reason,"actual":at}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn background_scripts_wake_only_for_their_committed_inbox() -> Result<()> {
+        let (_tmp, app, run) = crate::tests::setup().await?;
+        let owner = app.job_events.subscribe(&run.id);
+        let other = app.job_events.subscribe(&uuid());
+        let mut owner_signal = std::pin::pin!(owner.notified());
+        let mut other_signal = std::pin::pin!(other.notified());
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        let send = |db: &Connection| notify(db, &run.id, "job:one", "job", &json!({}));
+        let rolled_back: Result<()> = app.transaction(|db| {
+            send(db)?;
+            bail!("Rollback");
+        });
+        assert!(rolled_back.is_err());
+        app.transaction(|db| event(db, &run.id, "commentary", "Progress", json!({})))?;
+        assert!(owner_signal.as_mut().poll(&mut task).is_pending());
+        app.transaction(send)?;
+        assert!(owner_signal.as_mut().poll(&mut task).is_ready());
+        assert!(other_signal.as_mut().poll(&mut task).is_pending());
+        Ok(())
+    }
 }

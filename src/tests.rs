@@ -2482,3 +2482,54 @@ async fn repeated_identical_calls_get_a_note_and_then_pause_the_task() -> Result
     assert!(history(&app, &lead)?.contains("gave the same result 8 times"));
     Ok(())
 }
+
+#[tokio::test]
+async fn window_delta_keeps_edits_appends_and_late_usage_in_the_right_chat() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let first = commands::handle(
+        &app,
+        "snapshot",
+        &json!({"thread":r.thread,"windowed":true}),
+        &uuid(),
+    )
+    .await?;
+    let id = first["events"][0]["id"].as_i64().unwrap();
+    let delta = |page: &Value| {
+        json!({"thread":r.thread,"cursor":page["cursor"],
+        "after_event":page["events"].as_array().unwrap().last().unwrap()["id"],
+        "windowed":true,"run_deltas":true})
+    };
+    app.transaction(|db| {
+        db.execute("UPDATE events SET text='Edited' WHERE id=?", [id])?;
+        event(db, &r.id, "assistant", "New", json!({}))?;
+        db.execute(
+            "UPDATE events SET text='Final' WHERE id=last_insert_rowid()",
+            [],
+        )?;
+        finish(db, &r.id, "completed", None)
+    })?;
+    let next = commands::handle(&app, "snapshot", &delta(&first), &uuid()).await?;
+    assert_eq!(next["runs_after"], first["cursor"]);
+    assert_eq!(next["runs"][0]["status"], "completed");
+    let events = next["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["text"], "Edited");
+    assert_eq!(events[1]["text"], "Final");
+    let args = delta(&next);
+    app.transaction(|db| {
+        db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,1,'title',0,'completed')", params![uuid(), r.id])?;
+        Ok(())
+    })?;
+    let late = commands::handle(&app, "snapshot", &args, &uuid()).await?;
+    assert_eq!(late["runs"][0]["usage"]["requests"], 1);
+    app.changed();
+    let mut unchanged = args.clone();
+    unchanged["cursor"] = late["cursor"].clone();
+    let page = commands::handle(&app, "snapshot", &unchanged, &uuid()).await?;
+    assert_eq!(page["runs"], json!([]));
+    unchanged["cursor"] = json!(app.instance - 1);
+    let full = commands::handle(&app, "snapshot", &unchanged, &uuid()).await?;
+    assert!(full["runs_after"].is_null());
+    assert_eq!(full["runs"], late["runs"]);
+    Ok(())
+}

@@ -175,7 +175,11 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
                 || cmd == "snapshot" && v["update"]["status"] == "installing"
         });
     let response = match result {
-        Ok(data) => json!({"ok":true,"data":data}),
+        Ok(data) => {
+            let mut reply = json!({"ok":true});
+            reply["data"] = data;
+            reply
+        }
         Err(e) => json!({"ok":false,"error":clip(&e.to_string(),2048)}),
     };
     let mut wire = serde_json::to_vec(&response)?;

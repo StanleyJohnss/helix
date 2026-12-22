@@ -66,8 +66,25 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     uploads::init(&tx)?;
     scratch::init(&tx)?;
     titles::init(&tx)?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS calls_turn ON calls(turn);
+         CREATE INDEX IF NOT EXISTS runs_parent ON runs(parent);
+         CREATE INDEX IF NOT EXISTS inbox_run ON inbox(run);
+         CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(run) WHERE consumed=0;
+         CREATE INDEX IF NOT EXISTS run_roots ON runs(thread) WHERE parent IS NULL;
+         CREATE INDEX IF NOT EXISTS run_live ON runs(thread) WHERE status IN ('ready','running','paused','waiting');
+         CREATE INDEX IF NOT EXISTS scheduled_threads ON runs(thread) WHERE scheduled;
+         CREATE INDEX IF NOT EXISTS status_events ON events(run) WHERE kind='status';
+         CREATE INDEX IF NOT EXISTS request_inputs ON requests(run) WHERE kind='model' AND input IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS active_requests ON requests(run) WHERE status='pending';
+         CREATE INDEX IF NOT EXISTS active_calls ON calls(run) WHERE status='executing';
+         CREATE INDEX IF NOT EXISTS active_jobs ON jobs(run) WHERE status IN ('queued','running');
+         CREATE INDEX IF NOT EXISTS outstanding_jobs ON jobs(run) WHERE status IN ('queued','running','approval');
+         CREATE INDEX IF NOT EXISTS active_questions ON questions(run) WHERE status='open';",
+    )?;
     let archived = recover(&tx, root)?;
     approvals::recover(&tx)?;
+    history::init(&tx)?;
     // Defer posting the change until the independently launched UI has read
     // its first snapshot. Ordinary launches commit immediately in Updates::new.
     tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
@@ -224,11 +241,11 @@ pub fn skip_remaining(db: &Connection, turn: &str) -> Result<()> {
 }
 
 pub fn rows(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> {
-    let mut stmt = db.prepare(sql)?;
+    let mut stmt = db.prepare_cached(sql)?;
     let mut cursor = stmt.query(args)?;
     let mut out = Vec::new();
     while let Some(row) = cursor.next()? {
-        out.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        out.push(serde_json::from_str(row.get_ref(0)?.as_str()?)?);
     }
     Ok(out)
 }
@@ -340,18 +357,45 @@ fn protected_default() -> bool {
 
 impl Run {
     pub fn get(db: &Connection, id: &str) -> Result<Self> {
-        Ok(serde_json::from_value(one(
-            db,
-            "SELECT json_object('id',r.id,'thread',r.thread,'project',coalesce(t.project,'chat:'||t.id),'root_run',r.root_run,
-        'parent',r.parent,'cwd',r.cwd,'account',r.account,'model',r.model,'context_window',r.context_window,
-        'gmail',r.gmail,'mode',r.mode,'effort',r.effort,'status',r.status,
-        'speed',(SELECT coalesce(json_extract(e.data,'$.speed'),if(json_extract(e.data,'$.fast'),'priority')) FROM events e
-            WHERE e.run=r.root_run AND e.kind='user' ORDER BY e.id LIMIT 1),
-        'revision',r.revision,'deadline',r.deadline,'instructions',r.instructions,'turns',r.turns,'budget',r.budget,'scheduled',json(if(r.scheduled,'true','false')),
-        'protected',json(if(coalesce((SELECT protected FROM service_settings WHERE singleton=1),1),'true','false')))
-         FROM runs r JOIN threads t ON r.thread=t.id WHERE r.id=?",
-            [id],
-        )?)?)
+        // Instructions can be long and are needed intact, including newlines.
+        // Avoid JSON encoding and decoding the whole record on each state check.
+        db.prepare_cached(
+            "SELECT r.id,r.thread,coalesce(t.project,'chat:'||t.id),r.root_run,r.parent,
+                    r.cwd,r.account,r.model,r.context_window,r.gmail,r.mode,r.effort,r.status,
+                    r.revision,r.deadline,r.instructions,r.turns,r.budget,r.scheduled,
+                    (SELECT coalesce(json_extract(e.data,'$.speed'),if(json_extract(e.data,'$.fast'),'priority'))
+                     FROM events e WHERE e.run=r.root_run AND e.kind='user' ORDER BY e.id LIMIT 1),
+                    coalesce((SELECT protected FROM service_settings WHERE singleton=1),1)
+             FROM runs r JOIN threads t ON r.thread=t.id WHERE r.id=?",
+        )?
+        .query_row([id], |row| {
+            Ok(Self {
+                id: row.get(0)?,
+                thread: row.get(1)?,
+                project: row.get(2)?,
+                root_run: row.get(3)?,
+                parent: row.get(4)?,
+                cwd: PathBuf::from(row.get::<_, String>(5)?),
+                account: row.get(6)?,
+                model: row.get(7)?,
+                context_window: row.get(8)?,
+                gmail: row.get(9)?,
+                mode: row.get(10)?,
+                effort: row.get(11)?,
+                status: row.get(12)?,
+                revision: row.get(13)?,
+                deadline: row.get(14)?,
+                instructions: row.get(15)?,
+                turns: row.get(16)?,
+                budget: row.get(17)?,
+                scheduled: row.get(18)?,
+                speed: row.get(19)?,
+                protected: row.get(20)?,
+                job: None,
+            })
+        })
+        .optional()?
+        .context("Record no longer available")
     }
     pub fn standalone(&self) -> bool {
         self.project.starts_with("chat:")
@@ -391,19 +435,42 @@ impl Run {
         db: &'a Connection,
         root: &'a Path,
     ) -> Result<helix_memory::Memory<'a>> {
-        let mut statement = db.prepare_cached(
-            "WITH RECURSIVE descendants(id) AS (
-                SELECT id FROM runs WHERE thread=?1 AND parent IS NOT NULL AND (?2 OR parent=?3)
-                UNION
-                SELECT r.id FROM runs r JOIN descendants d ON r.parent=d.id WHERE NOT ?2 AND r.thread=?1
-             ) SELECT id FROM descendants"
-        )?;
-        let descendants = statement
-            .query_map(
-                params![self.thread, self.parent.is_none(), self.id],
-                |row| row.get(0),
+        Ok(self.history(db, root).with_family_lookup(self))
+    }
+
+    pub fn history<'a>(&'a self, db: &'a Connection, root: &'a Path) -> helix_memory::Memory<'a> {
+        // A child's working context is private even when the UI presents it in the parent conversation.
+        helix_memory::Memory::new(
+            db,
+            root,
+            &self.project,
+            if self.parent.is_some() {
+                &self.id
+            } else {
+                &self.thread
+            },
+            &self.id,
+        )
+    }
+}
+
+impl helix_memory::FamilyLookup for Run {
+    fn family(&self, db: &Connection) -> Result<helix_memory::Family> {
+        let descendants = if self.parent.is_none() {
+            db.prepare_cached("SELECT id FROM runs WHERE thread=? AND parent IS NOT NULL")?
+                .query_map([&self.thread], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            db.prepare_cached(
+                "WITH RECURSIVE descendants(id) AS (
+                    SELECT id FROM runs WHERE thread=?1 AND parent=?2
+                    UNION
+                    SELECT r.id FROM runs r JOIN descendants d ON r.parent=d.id WHERE r.thread=?1
+                 ) SELECT id FROM descendants",
             )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_map(params![self.thread, self.id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
         let ancestors = if let Some(parent) = self.parent.as_deref() {
             let mut statement = db.prepare_cached(
                 "WITH RECURSIVE ancestors(id,parent) AS (
@@ -420,22 +487,10 @@ impl Run {
         } else {
             vec![]
         };
-        Ok(self.history(db, root).with_family(descendants, ancestors))
-    }
-
-    pub fn history<'a>(&'a self, db: &'a Connection, root: &'a Path) -> helix_memory::Memory<'a> {
-        // A child's working context is private even when the UI presents it in the parent conversation.
-        helix_memory::Memory::new(
-            db,
-            root,
-            &self.project,
-            if self.parent.is_some() {
-                &self.id
-            } else {
-                &self.thread
-            },
-            &self.id,
-        )
+        Ok(helix_memory::Family {
+            descendants,
+            ancestors,
+        })
     }
 }
 

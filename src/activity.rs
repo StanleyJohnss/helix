@@ -45,12 +45,14 @@ pub fn stage(db: &Connection, run: &Value) -> Result<Option<String>> {
 pub fn subagents(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
     rows(
         db,
-        "WITH picked AS (
-             SELECT rowid AS entry, status IN ('ready','running','paused','waiting') AS live,
-                    row_number() OVER (
-                        PARTITION BY status IN ('ready','running','paused','waiting') ORDER BY rowid DESC
-                    ) AS position
-             FROM runs WHERE thread=?1 AND parent IS NOT NULL
+        "WITH recent AS (
+             SELECT rowid AS entry FROM runs WHERE thread=?1 AND parent IS NOT NULL
+               AND status NOT IN ('ready','running','paused','waiting')
+             ORDER BY rowid DESC LIMIT ?2
+         ), picked AS (
+             SELECT rowid AS entry, 1 AS live FROM runs WHERE thread=?1 AND parent IS NOT NULL
+               AND status IN ('ready','running','paused','waiting')
+             UNION ALL SELECT entry, 0 FROM recent
          )
          SELECT json_object(
              'id',r.id,'run',r.id,'parent',r.parent,'status',r.status,'started',r.started,'ended',r.ended,
@@ -68,7 +70,7 @@ pub fn subagents(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
              SELECT id FROM events WHERE run=r.id AND kind='activity'
              AND json_extract(data,'$.tool')='agent' ORDER BY id LIMIT 1
          )
-         WHERE p.live OR p.position<=?2 ORDER BY p.live DESC,p.entry DESC",
+         ORDER BY p.live DESC,p.entry DESC",
         params![thread, RECENT],
     )
 }
@@ -126,19 +128,24 @@ pub fn transcript(db: &Connection, args: &Value) -> Result<Value> {
         events.push(serde_json::from_str::<Value>(value)?);
     }
     events.reverse();
-    Ok(json!({"thread":thread, "run":run, "events":events, "has_earlier":earlier}))
+    let mut page =
+        json!({"thread":thread, "run":run, "has_earlier":earlier,"page_events":TRANSCRIPT_EVENTS});
+    page["events"] = Value::Array(events);
+    Ok(page)
 }
 
 pub fn commands(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
     // Only the visible command belongs in the activity list.
     let mut items = rows(
         db,
-        "WITH picked AS (
-            SELECT j.rowid AS entry, j.status IN ('queued','running') AS live,
-                   row_number() OVER (
-                       PARTITION BY j.status IN ('queued','running') ORDER BY j.rowid DESC
-                   ) AS position
-            FROM runs r JOIN jobs j ON j.run=r.id WHERE r.thread=?1
+        "WITH recent AS (
+            SELECT j.rowid AS entry FROM runs r JOIN jobs j ON j.run=r.id
+            WHERE r.thread=?1 AND j.status NOT IN ('queued','running')
+            ORDER BY j.rowid DESC LIMIT ?2
+        ), picked AS (
+            SELECT j.rowid AS entry, 1 AS live FROM jobs j JOIN runs r ON j.run=r.id
+            WHERE r.thread=?1 AND j.status IN ('queued','running')
+            UNION ALL SELECT entry, 0 FROM recent
         )
         SELECT json_object(
             'id',j.id,'run',j.run,'status',j.status,'started',j.started,
@@ -159,7 +166,7 @@ pub fn commands(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
                     'duration_ms',json_extract(j.result,'$.duration_ms'))))
         FROM picked p JOIN jobs j ON j.rowid=p.entry
         LEFT JOIN events e ON e.kind='tool' AND e.run=j.run AND json_extract(e.data,'$.operation_id')=j.id
-        WHERE p.live OR p.position<=?2 ORDER BY p.live DESC,p.entry DESC",
+        ORDER BY p.live DESC,p.entry DESC",
         params![thread, RECENT],
     )?;
     for item in &mut items {

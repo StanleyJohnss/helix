@@ -19,13 +19,13 @@ def service(home):
         if process.poll() is not None:
             raise RuntimeError("Service exited before startup")
         try:
-            return call(home, "snapshot").get("fixture") is True
+            return call(home, "snapshot", draft=True, windowed=True).get("fixture") is True
         except (FileNotFoundError, ConnectionRefusedError):
             return False
 
     try:
         wait_for(ready, "Isolated service unavailable")
-        yield
+        yield process
         call(home, "stop")
         assert process.wait(timeout=15) == 0
     finally:
@@ -187,6 +187,7 @@ def scenario(home):
                              [tool("jobs")], ["Parent complete"])
         result = until(home, parent, "completed")
         assert len(result["runs"]) == 3 and all(r["status"] == "completed" for r in result["runs"])
+        assert {r["root_run"] for r in result["runs"]} == {result["runs"][0]["id"]}
         assert all(r["usage"]["input"] == 200 for r in result["runs"][1:])
         assert len([e for e in result["events"] if e["data"].get("child")]) == 2
         assert {c["title"] for c in result["subagents"]} == {"Inspect one", "Inspect two"}

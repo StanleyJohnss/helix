@@ -2,8 +2,42 @@
 //! cold archive. The stable event ID, rather than a mutable offset, is the cursor.
 use crate::*;
 
-const MAX_EVENTS: usize = 500;
+pub const MAX_EVENTS: usize = 500;
 const PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+// Cursors expire on service restart. Keep one key per touched run, with no
+// persistent log or replay on startup. Request receipts can arrive after
+// completion (notably automatic titles), so an ended run is not immutable.
+pub fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TEMP TABLE archive_size AS SELECT coalesce(sum(bytes),0) AS bytes FROM memory_blocks;
+         CREATE TEMP TRIGGER archive_added AFTER INSERT ON main.memory_blocks BEGIN
+             UPDATE archive_size SET bytes=bytes+new.bytes;
+         END;
+         CREATE TEMP TRIGGER archive_removed AFTER DELETE ON main.memory_blocks BEGIN
+             UPDATE archive_size SET bytes=bytes-old.bytes;
+         END;
+         CREATE TEMP TRIGGER archive_resized AFTER UPDATE OF bytes ON main.memory_blocks BEGIN
+             UPDATE archive_size SET bytes=bytes+new.bytes-old.bytes;
+         END;
+         CREATE TEMP TABLE run_edits(run TEXT PRIMARY KEY, cursor INTEGER NOT NULL) WITHOUT ROWID;
+         CREATE INDEX temp.edited_runs ON run_edits(cursor);
+         CREATE TEMP TRIGGER forget_run AFTER DELETE ON main.runs BEGIN
+             DELETE FROM run_edits WHERE run=old.id;
+         END;",
+    )?;
+    for (table, key) in [("runs", "id"), ("requests", "run")] {
+        for op in ["INSERT", "UPDATE"] {
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER track_{table}_{op} AFTER {op} ON main.{table} BEGIN
+                     INSERT INTO run_edits VALUES(new.{key},-1)
+                     ON CONFLICT(run) DO UPDATE SET cursor=-1;
+                 END;"
+            ))?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 pub struct Page {
@@ -19,9 +53,10 @@ pub fn before(db: &Connection, args: &Value) -> Result<Value> {
         .filter(|v| *v > 0)
         .context("Missing history boundary")?;
     let page = page(db, Some(thread), before, 0, 0)?;
-    Ok(
-        json!({"thread":thread, "events":page.events,"artifacts":page.artifacts,"has_earlier":page.earlier}),
-    )
+    let mut result = json!({"thread":thread,"has_earlier":page.earlier});
+    result["events"] = Value::Array(page.events);
+    result["artifacts"] = Value::Array(page.artifacts);
+    Ok(result)
 }
 
 pub fn snapshot(
@@ -65,6 +100,9 @@ pub fn snapshot(
 
 // Select just the keys before building JSON and attaching potentially large
 // manifests. Only changed artifacts accompany an incremental reply.
+// The two disjoint ranges use separate indexes. Seek edits by cursor, and
+// skip the per-run append scan altogether on an in-place stream update.
+// Order the final lookup by primary key so the byte limit stops JSON work.
 fn page(
     db: &Connection,
     thread: Option<&str>,
@@ -75,16 +113,19 @@ fn page(
     let mut stmt = db.prepare_cached(
         "WITH chosen AS MATERIALIZED (
           SELECT e.id FROM events e JOIN runs r ON e.run=r.id
-          WHERE r.thread=?1 AND e.id<?2 AND
-          (e.id>?3 OR (?4>0 AND e.id IN (SELECT event FROM event_edits WHERE cursor>?4)))
-          ORDER BY e.id DESC LIMIT ?5
+          WHERE r.thread=?1 AND e.id<?2 AND e.id>?3 AND ?3<(SELECT max(id) FROM events)
+          UNION ALL
+          SELECT e.id FROM event_edits d INDEXED BY event_cursor CROSS JOIN events e ON e.id=d.event
+          JOIN runs r ON r.id=e.run
+          WHERE ?4>0 AND d.cursor>?4 AND e.id<=?3 AND r.thread=?1
+          ORDER BY 1 DESC LIMIT ?5
         )
         SELECT json_object('id',e.id,'run',e.run,'at',e.at,'kind',e.kind,'text',e.text,'data',json(e.data)),
           CASE WHEN a.id IS NOT NULL THEN json_object(
               'artifact_id',a.id,'run',a.run,'revision',a.revision,'manifest',json(a.manifest),'state',json(a.state)) END
-        FROM chosen c JOIN events e ON e.id=c.id
+        FROM events e
         LEFT JOIN artifacts a ON e.kind='artifact' AND a.id=json_extract(e.data,'$.artifact_id') AND a.run=e.run
-        ORDER BY e.id DESC",
+        WHERE e.id IN (SELECT id FROM chosen) ORDER BY e.id DESC",
     )?;
     let mut rows = stmt.query(params![thread, before, after, previous, MAX_EVENTS + 1])?;
     let mut result = Page::default();
