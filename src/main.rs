@@ -41,6 +41,7 @@ mod runtime;
 mod scratch;
 mod sources;
 mod store;
+mod tips;
 mod titles;
 mod tools;
 mod updates;
@@ -95,6 +96,7 @@ struct Service {
     jobs: Mutex<HashMap<String, CancellationToken>>,
     /// Foreground workspace calls running without the sandbox, by call id.
     unconfined: Mutex<HashMap<String, CancellationToken>>,
+    tips: tips::Tips,
     schedule: Notify,
     dispatch: Notify,
     job_events: Notify,
@@ -162,6 +164,7 @@ impl Service {
             active: Mutex::default(),
             jobs: Mutex::default(),
             unconfined: Mutex::default(),
+            tips: tips::Tips::default(),
             schedule: Notify::new(),
             dispatch: Notify::new(),
             job_events: Notify::new(),

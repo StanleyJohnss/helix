@@ -58,7 +58,8 @@ struct HelixSettings: View {
     @StateObject private var service: SettingsService
     @StateObject private var appearance: HelixAppearance
     @StateObject private var instructions: InstructionsSession
-    @StateObject private var protection: ProtectedModeSession
+    @StateObject private var protection: ServiceSwitch
+    @StateObject private var tip: ServiceSwitch
     @StateObject private var plan: SettingsSession<PlanStatus>
     @StateObject private var mail: SettingsSession<MailStatus>
     @State private var setupVisible = false
@@ -75,7 +76,10 @@ struct HelixSettings: View {
          onStart: (() -> Void)? = nil, onChange: @escaping () -> Void, onStop: @escaping () -> Void) {
         _appearance = StateObject(wrappedValue: appearance ?? HelixAppearance())
         _instructions = StateObject(wrappedValue: InstructionsSession(transport))
-        _protection = StateObject(wrappedValue: ProtectedModeSession(transport))
+        _protection = StateObject(wrappedValue: ServiceSwitch("protected", transport))
+        _tip = StateObject(wrappedValue: ServiceSwitch("tip", transport) {
+            NotificationCenter.default.post(name: .helixDailyTip, object: nil)
+        })
         _service = StateObject(wrappedValue: SettingsService(serviceStopped, onStart: onStart))
         self.transport = transport
         self.onStop = onStop
@@ -105,11 +109,25 @@ struct HelixSettings: View {
                     case .safety where service.stopped:
                         service.startRow("Start it to view and change protected mode.")
                     case .safety:
-                        ProtectedModePanel(session: protection)
+                        ServiceSwitchPanel(
+                            title: "Protected mode",
+                            detail: "Protected mode turns off web search, MCP, Gmail, Mac control and scheduling until permissions land.",
+                            session: protection)
                     case .chatgpt where service.stopped, .gmail where service.stopped:
                         service.startRow("Start it to manage your \(selection.title) account.")
                     case .chatgpt:
                         ConnectorPane(session: plan) { ChatGPTPanel(session: plan, status: $0) }
+                        SettingsGroup("Daily card") {
+                            ServiceSwitchPanel(
+                                title: "Daily tip from your chats",
+                                detail: """
+                                    Once a day, when you open an empty chat, Astra writes a tip about your recent work. It uses your ChatGPT plan. \
+                                    Helix sends the titles of up to 8 chats from the last 7 days and the first 300 characters of your latest message in each. \
+                                    Chats that used Gmail, scheduled tasks and messages that look like they hold a password or key are left out. \
+                                    This check can miss one. Turning this off deletes the tip.
+                                    """,
+                                session: tip)
+                        }
                     case .gmail:
                         ConnectorPane(session: mail) { GmailPanel(session: mail, status: $0) }
                     case .background:
@@ -196,7 +214,7 @@ struct HelixSettings: View {
         guard !service.stopped else { return }
         if pane == .instructions { instructions.load() }
         if pane == .safety { protection.load() }
-        if pane == .chatgpt { plan.perform("status") }
+        if pane == .chatgpt { plan.perform("status"); tip.load() }
         if pane == .gmail { mail.perform("status") }
     }
 }

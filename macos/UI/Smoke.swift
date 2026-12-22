@@ -115,9 +115,14 @@ import SwiftUI
                     outcome = ["capture": name]
                 case "daily":
                     if step["shown"] != nil { HelixDaily.shared.shown = step.flag("shown") }
+                    if step["tip"] != nil {
+                        _ = try await session.transport.send("tip.set", ["enabled": step.flag("tip")])
+                        await HelixDaily.shared.prepare { try await session.transport.send($0) }
+                    }
                     if step["turn"] != nil { HelixDaily.shared.next() }
                     if step["card"] != nil, !HelixDaily.shared.open(step.string("card")) { throw Failure("Unknown daily card.") }
-                    outcome = ["card": HelixDaily.shared.card.id, "shown": HelixDaily.shared.shown]
+                    outcome = ["card": HelixDaily.shared.card.id, "shown": HelixDaily.shared.shown,
+                               "waiting": HelixDaily.shared.tipWaiting]
                 case "checkpoint":
                     try session.checkpoint(preflight: true)
                     try session.checkpoint(preflight: false)

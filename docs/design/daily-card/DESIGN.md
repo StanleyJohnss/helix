@@ -16,34 +16,42 @@ Sources are in `macos/UI/DailyCards.swift` and open only on a click.
 
 The two parts below are proposals. Neither is built.
 
-## Proposal 1: a tip about your own work
+## A tip about your own work
+
+Built in `src/tips.rs`. It has only run against the test fixture so far.
 
 **Switch.** Settings → ChatGPT, “Daily tip from your chats”, off by default. The text
 beside it lists what is sent. Turning it off deletes the stored tip.
 
 **When it runs.** On the first empty chat of a new day, if the switch is on and
 ChatGPT is connected. Never in the background, so a day without Helix costs nothing.
-The bundled card shows at once. The tip becomes the next page and never replaces
-a page being read.
+The bundled card shows at once. The tip becomes the next page, marked by a dot on the
+arrow, and never replaces a page being read. A tip that is already there when an empty
+chat opens goes on top. Switching the account or turning the switch off removes it from
+the pad at once.
 
 **Cost.** One request a day to Astra at low effort, charged to the same plan. Input is
-capped at 6,000 characters, roughly 1,500 tokens in English and more in Russian.
+at most about 4,500 characters, roughly 1,100 tokens in English and more in Russian.
 Output is about 60 tokens plus the reasoning that low effort uses. ChatGPT does not
 report the price of one request as a share of the plan, so Helix can show the tokens
-but not a percentage. A failure is not retried until the next day.
+but not a percentage. A failure is not retried until the next day. ChatGPT can refuse a
+request before any work starts, for example when it is busy or the sign-in needs renewal.
+As with every Helix request, up to three such refusals are followed by another attempt.
 
 **What is sent.** Up to 8 chats from the last 7 days that belong to the connected
 account. For each: its title and the first 300 characters of your latest message.
 Not sent: replies, command output, files, attachments, folder paths, project names,
-working memory, mail. Chats with Gmail connected and scheduled runs are left out.
-Messages that look like they hold a key or a password are dropped. The filter can
+working memory, mail. A chat is left out if Gmail was used in it, if a schedule ran in
+it, or if its title or latest message looks like it holds a key, a password or a card
+number. Every
+chat inherits a connected mailbox, so the connection alone does not exclude it. The filter can
 miss one, so the switch text says that message excerpts are sent.
 
 **Caching.** One owner-only file, `daily-tip.json`, in the Helix folder: the date, the
 account, the tip, the chat IDs used and the token counts. No database migration.
 The usage ledger ties each request to a run, so these tokens get their own line
-in Usage and Activity. The date is written before the request, so a crash cannot
-cause a second one that day. Deleting a chat used for the tip deletes the tip.
+in Activity → Usage. The date is written before the request, so a crash cannot
+cause a second one that day, and neither can a flight west. Deleting a chat used for the tip deletes the tip.
 
 **Prompt injection.** Messages can contain pasted text from anyone.
 
@@ -51,17 +59,17 @@ cause a second one that day. Deleting a chat used for the tip deletes the tip.
   `src/titles.rs`, which already does this for chat titles.
 - Excerpts go in the user message as JSON strings. The instructions say to treat
   them as data.
-- The reply must be a title of up to 40 characters and a text of up to 130. Control
+- The reply must be a title of up to 36 characters and a text of up to 118. Control
   characters, links, code marks and extra lines reject it, and the bundled card stays.
 - It renders with `Text(verbatim:)`. The page has no button except “Why this tip?”,
   which lists the chats used. The tip never enters a chat or another request.
 - What remains: a hostile paste could still bend the wording of one sentence.
   It cannot act or send anything anywhere.
 
-**Size.** One Rust module beside `titles.rs`, one IPC command, a switch, a fifth paper
-and fixture tests. Real requests need your approval before testing.
+**Checks.** `cargo test -p helix tips` covers the switch, the data sent, one request a
+day, deletion and the reply rules. `check-daily.sh` covers the order of pages.
 
-## Proposal 2: news
+## Proposal: news
 
 **Source.** Four options:
 
@@ -86,8 +94,6 @@ after 7 days. A bad file is ignored and the bundled cards stay.
 **Order in the pad.** At most one news page a day, after the page of the day, on
 newsprint with its date.
 
-## Decisions needed
+## Decision needed
 
-1. Build the tailored tip with this data, or titles only? Titles only sends less and
-   gives vaguer tips.
-2. News: A, B, or none? A needs someone who writes it.
+News: A, B, or none? A needs someone who writes it.

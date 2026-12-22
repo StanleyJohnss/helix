@@ -179,6 +179,11 @@ import SwiftUI
             Text("Some usage data is missing for \(missing) requests. Totals may be incomplete.")
                 .font(.callout).foregroundStyle(.secondary)
         }
+        let tip = HelixDaily.shared.usage
+        if tip.number("requests") > 0 {
+            Text("Today’s daily tip used \(tip.number("input").formatted()) input and \(tip.number("output").formatted()) output tokens. They are not part of this chat.\(tip.number("missing") > 0 ? " Some of its usage data is missing." : "")")
+                .font(.callout).foregroundStyle(.secondary)
+        }
         Divider()
         Button {
             session.inspector = .memory(.current)

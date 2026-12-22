@@ -15,9 +15,23 @@ import SwiftUI
         }
     }
     @Published private(set) var index: Int
+    /// Today's tip about the user's own chats, if they turned it on.
+    @Published private(set) var tip: HelixDailyTip?
+    @Published private(set) var tipOpen = false
+    /// The tip has not been on top yet.
+    @Published private(set) var tipWaiting = false
+    @Published private(set) var usage: HelixObject = [:]
+    private var first: Int
+    typealias Send = @MainActor (String) async throws -> Any
+    private struct Refresh { let opening: Bool, ask: Bool, send: Send }
+    private var work: Task<Void, Never>?
+    private var pending: Refresh?
+    private var epoch = 0
+    private var account = ""
     /// Pages whose sketch has already drawn itself since launch.
     fileprivate var drawn: Set<String> = []
     private var midnight: NSObjectProtocol?
+    private var switched: NSObjectProtocol?
 
     private init() {
         #if HELIX_UI_TESTING
@@ -25,23 +39,123 @@ import SwiftUI
         #else
         shown = !UserDefaults.standard.bool(forKey: Self.preference)
         #endif
-        index = HelixDailyCard.index(on: .now)
+        first = HelixDailyCard.index(on: .now)
+        index = first
         midnight = NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { _ in
-            Task { @MainActor in HelixDaily.shared.index = HelixDailyCard.index(on: .now) }
+            Task { @MainActor in HelixDaily.shared.startDay() }
+        }
+        // Settings posts this on the main thread. An empty chat then reads the new state.
+        switched = NotificationCenter.default.addObserver(forName: .helixDailyTip, object: nil, queue: nil) { _ in
+            MainActor.assumeIsolated { HelixDaily.shared.forget() }
         }
     }
 
-    var card: HelixDailyCard { HelixDailyCard.all[index] }
+    var card: HelixDailyCard {
+        if tipOpen, let tip { return .personal(title: tip.title, text: tip.text) }
+        return HelixDailyCard.all[index]
+    }
 
-    func next() { index = (index + 1) % HelixDailyCard.all.count }
+    /// A waiting tip is always the next page. Later it comes up once per round.
+    func next() {
+        if tipOpen { tipOpen = false; return }
+        index = (index + 1) % HelixDailyCard.all.count
+        if tip != nil, tipWaiting || index == first { openTip() }
+    }
+
+    /// Reads today's tip and, when `ask` allows it, has the service write one.
+    /// Only an empty chat on screen calls this, so an unused day makes no request.
+    /// `opening` means the pad has just appeared and nobody has read its page yet.
+    func prepare(opening: Bool = false, ask: Bool = true, _ send: @escaping Send) async {
+        // Behind a running request the user is already reading.
+        let opening = (opening && work == nil) || pending?.opening == true
+        pending = Refresh(opening: opening, ask: ask, send: send)
+        // The work belongs to the pad. A view that goes away must not cancel it.
+        if work == nil {
+            work = Task {
+                while let next = pending {
+                    pending = nil
+                    await refresh(next)
+                }
+                work = nil
+            }
+        }
+        await work?.value
+    }
+
+    private func refresh(_ request: Refresh) async {
+        let epoch = epoch
+        // Without the service the bundled cards stay.
+        guard let saved = try? await request.send("tip.get") as? HelixObject, epoch == self.epoch else { return }
+        show(saved, open: request.opening)
+        guard request.ask, saved.flag("enabled"), saved.object("tip").isEmpty, saved.object("usage").isEmpty,
+              let fresh = try? await request.send("tip.today") as? HelixObject, epoch == self.epoch else { return }
+        show(fresh, open: false)
+    }
+
+    /// Another account must not see the tip, even before the service answers.
+    func use(account: String) {
+        guard account != self.account else { return }
+        self.account = account
+        forget()
+    }
+
+    /// Replies that are still on their way no longer apply.
+    private func forget() {
+        epoch += 1
+        show([:], open: false)
+    }
+
+    private func show(_ reply: HelixObject, open: Bool) {
+        usage = reply.object("usage")
+        let new = HelixDailyTip(reply)
+        if new != tip {
+            let same = new?.title == tip?.title && new?.text == tip?.text
+            tip = new
+            if new == nil { tipOpen = false; tipWaiting = false; return }
+            // Otherwise only a chat was renamed.
+            if !same { tipWaiting = true }
+        }
+        if open, tipWaiting { openTip() }
+    }
+
+    private func openTip() {
+        tipOpen = true
+        tipWaiting = false
+    }
+
+    private func startDay() {
+        first = HelixDailyCard.index(on: .now)
+        index = first
+        forget()
+    }
 
     #if HELIX_UI_TESTING
     func open(_ id: String) -> Bool {
         guard let place = HelixDailyCard.all.firstIndex(where: { $0.id == id }) else { return false }
         index = place
+        tipOpen = false
         return true
     }
     #endif
+}
+
+struct HelixDailyTip: Equatable {
+    struct Chat: Equatable, Identifiable {
+        let id: String
+        let title: String
+    }
+
+    let title: String
+    let text: String
+    let chats: [Chat]
+
+    init?(_ reply: HelixObject) {
+        let tip = reply.object("tip")
+        title = tip.string("title")
+        text = tip.string("text")
+        chats = tip.rows("chats").map { Chat(id: $0.recordID, title: $0.string("title")) }
+        if title.isEmpty || text.isEmpty { return nil }
+    }
 }
 
 /// A pad bound by the coil. The binding never changes, the paper does.
@@ -50,6 +164,7 @@ struct HelixDailyPad: View {
     private static let leaf: CGFloat = 138
     /// The wire reaches this far above the top edge of the paper.
     private static let rise: CGFloat = 13
+    var settings: () -> Void = {}
     @ObservedObject private var daily = HelixDaily.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var turning: HelixDailyCard?
@@ -72,7 +187,13 @@ struct HelixDailyPad: View {
                     .id(turning.id)
             }
             HStack(spacing: 0) {
-                HelixIconButton("arrow.right", "Next card", size: 24, action: turn)
+                HelixIconButton("arrow.right", daily.tipWaiting ? "Next: a tip for you" : "Next card", size: 24, action: turn)
+                    .overlay(alignment: .topTrailing) {
+                        if daily.tipWaiting {
+                            Circle().fill(Color.helixMint).frame(width: 6, height: 6).padding(1)
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
                 HelixIconButton("xmark", "Hide daily card", size: 24) { daily.shown = false }
             }
             .foregroundStyle(Color.helixControl)
@@ -95,7 +216,7 @@ struct HelixDailyPad: View {
     }
 
     private func page(_ card: HelixDailyCard) -> some View {
-        HelixDailyPage(card: card)
+        HelixDailyPage(card: card, settings: settings)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.helixSurface)
             .clipShape(sheet)
@@ -150,15 +271,18 @@ private struct HelixBinding: View {
 /// paper, a tip in one colored line, or a phrase on ruled paper.
 private struct HelixDailyPage: View {
     let card: HelixDailyCard
+    let settings: () -> Void
     @Environment(\.helixType) private var type
     @Environment(\.openURL) private var openURL
     @State private var copied = false
+    @State private var why = false
 
     var body: some View {
         HStack(spacing: 18) {
             switch card.page {
-            case .sketch(let path): HelixDailySketch(id: card.id, path: path, colored: false)
-            case .line(let path): HelixDailySketch(id: card.id, path: path, colored: true)
+            case .sketch(let path): HelixDailySketch(id: card.id, path: path, style: .pencil)
+            case .line(let path): HelixDailySketch(id: card.id, path: path, style: .coil)
+            case .personal: HelixDailySketch(id: card.id, path: HelixDailyCard.envelope, style: .mint)
             case .figure(let text):
                 Text(verbatim: text)
                     .font(type.heading(38)).monospacedDigit()
@@ -179,6 +303,7 @@ private struct HelixDailyPage: View {
                         .font(card.isPhrase ? .system(size: 12.5, design: .monospaced) : type.regular(13))
                         .lineSpacing(card.isPhrase ? 5 : 3)
                         .foregroundStyle(Color.helixOutput)
+                        .lineLimit(card.isPersonal ? 3 : nil).minimumScaleFactor(card.isPersonal ? 0.8 : 1)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, card.isPhrase ? 3 : 0)
                 }
@@ -193,6 +318,14 @@ private struct HelixDailyPage: View {
                             copied = true
                         }
                         .buttonStyle(HelixDailyLink())
+                    }
+                    if card.isPersonal {
+                        Text(verbatim: "·").accessibilityHidden(true)
+                        Button("Why this tip?") { why = true }
+                            .buttonStyle(HelixDailyLink())
+                            .popover(isPresented: $why, arrowEdge: .bottom) {
+                                HelixDailyReason(chats: HelixDaily.shared.tip?.chats ?? []) { why = false; settings() }
+                            }
                     }
                     if let source = card.source {
                         Text(verbatim: "·").accessibilityHidden(true)
@@ -217,6 +350,31 @@ private struct HelixDailyPage: View {
             try? await Task.sleep(for: .seconds(1.5))
             copied = false
         }
+    }
+}
+
+/// What the tip was written from. Titles are the user's text, so they stay plain.
+private struct HelixDailyReason: View {
+    let chats: [HelixDailyTip.Chat]
+    let settings: () -> Void
+    @Environment(\.helixType) private var type
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Written from \(chats.count) of your chats").font(type.heading(13))
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(chats) { Text(verbatim: $0.title).lineLimit(1).truncationMode(.tail) }
+            }
+            .foregroundStyle(Color.helixOutput)
+            Text("Astra got each title and the start of your latest message. It had no tools and saw no replies or files.")
+                .foregroundStyle(Color.helixMuted)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Turn off in Settings…", action: settings)
+        }
+        .font(type.regular(12))
+        .multilineTextAlignment(.leading)
+        .padding(16)
+        .frame(width: 280, alignment: .leading)
     }
 }
 
@@ -259,6 +417,8 @@ private struct HelixDailyPaper: View {
                 margin.move(to: CGPoint(x: 35.5, y: 0))
                 margin.addLine(to: CGPoint(x: 35.5, y: size.height))
                 context.stroke(margin, with: .color(.helixRose.opacity(0.45)), lineWidth: 1)
+            case .personal:
+                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.helixMint.opacity(0.07)))
             case .sketch, .line: break
             }
         }
@@ -268,20 +428,18 @@ private struct HelixDailyPaper: View {
 
 /// A drawing in one weight. It draws itself once per launch.
 struct HelixDailySketch: View {
+    enum Style { case pencil, coil, mint }
     static let coil: [Color] = [.helixMint, .helixAzure, .helixIris, .helixRose]
     let id: String
     let path: String
-    let colored: Bool
+    let style: Style
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var end: CGFloat = 0
 
     var body: some View {
         HelixPen(data: path)
             .trim(from: 0, to: end)
-            .stroke(colored
-                ? AnyShapeStyle(LinearGradient(colors: Self.coil, startPoint: .topLeading, endPoint: .bottomTrailing))
-                : AnyShapeStyle(Color.helixOutput),
-                style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+            .stroke(ink, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
             .frame(width: 92, height: 88)
             .accessibilityHidden(true)
             .onAppear {
@@ -289,6 +447,14 @@ struct HelixDailySketch: View {
                 HelixDaily.shared.drawn.insert(id)
                 withAnimation(.timingCurve(0.3, 0, 0.2, 1, duration: 0.9)) { end = 1 }
             }
+    }
+
+    private var ink: AnyShapeStyle {
+        switch style {
+        case .pencil: AnyShapeStyle(Color.helixOutput)
+        case .coil: AnyShapeStyle(LinearGradient(colors: Self.coil, startPoint: .topLeading, endPoint: .bottomTrailing))
+        case .mint: AnyShapeStyle(Color.helixMint)
+        }
     }
 }
 

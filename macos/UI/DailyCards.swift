@@ -12,6 +12,8 @@ struct HelixDailyCard: Identifiable {
         case line(String)
         /// A phrase to paste into a chat.
         case phrase
+        /// A tip that Astra wrote from the user's own chats.
+        case personal
     }
 
     struct Source {
@@ -27,11 +29,19 @@ struct HelixDailyCard: Identifiable {
     var source: Source?
 
     var isPhrase: Bool { if case .phrase = page { true } else { false } }
+    var isPersonal: Bool { if case .personal = page { true } else { false } }
     var spoken: String {
         let words = "\(label). \(title). \(text)"
         guard case .figure(let number) = page, !words.contains(number) else { return words }
         return words + " \(number)."
     }
+
+    /// The tip as a page of the pad. An envelope, because it is addressed to one person.
+    static func personal(title: String, text: String) -> Self {
+        Self(id: "personal", page: .personal, label: "From Astra, about your chats", title: title, text: text)
+    }
+
+    static let envelope = "M14 78 L14 24 L86 24 L86 78 L14 78 M14 24 C28 38 40 48 45 52 C48 55 52 55 55 52 C60 48 72 38 86 24 M14 78 L36 54 M86 78 L64 54"
 
     /// The same local date always opens the same card. Every card appears
     /// before the first one repeats.

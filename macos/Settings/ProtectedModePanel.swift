@@ -1,21 +1,25 @@
 import SwiftUI
 
-/// The service owns the setting. The toggle shows the last confirmed value
+/// A switch that the service owns. The toggle shows the last confirmed value
 /// and changes only after the service accepts the write.
 @MainActor
-final class ProtectedModeSession: ObservableObject {
+final class ServiceSwitch: ObservableObject {
     @Published private(set) var enabled: Bool?
     @Published private(set) var pending = false
     @Published private(set) var error: String?
+    private let prefix: String
     private let transport: Transport
+    private let onSet: () -> Void
 
-    init(_ transport: Transport) {
+    init(_ name: String, _ transport: Transport, onSet: @escaping () -> Void = {}) {
+        prefix = name + "."
         self.transport = transport
+        self.onSet = onSet
     }
 
-    func load() { request("protected.get", [:]) }
+    func load() { request("get", [:]) }
 
-    func set(_ value: Bool) { request("protected.set", ["enabled": value]) }
+    func set(_ value: Bool) { request("set", ["enabled": value]) }
 
     private func request(_ command: String, _ args: [String: Any]) {
         guard !pending else { return }
@@ -24,11 +28,12 @@ final class ProtectedModeSession: ObservableObject {
         Task {
             defer { pending = false }
             do {
-                let response = try await transport.send(command, args)
+                let response = try await transport.send(prefix + command, args)
                 guard let reply = response as? [String: Any], let value = reply["enabled"] as? Bool else {
                     throw CocoaError(.coderReadCorrupt)
                 }
                 enabled = value
+                if !args.isEmpty { onSet() }
             } catch {
                 self.error = error.localizedDescription
             }
@@ -37,15 +42,16 @@ final class ProtectedModeSession: ObservableObject {
 }
 
 @MainActor
-struct ProtectedModePanel: View {
-    @ObservedObject var session: ProtectedModeSession
+struct ServiceSwitchPanel: View {
+    let title: String
+    let detail: String
+    @ObservedObject var session: ServiceSwitch
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SettingsRow("Protected mode",
-                        detail: "Protected mode turns off web search, MCP, Gmail, Mac control and scheduling until permissions land.") {
+            SettingsRow(title, detail: detail) {
                 if let enabled = session.enabled {
-                    Toggle("Protected mode", isOn: Binding(get: { enabled }, set: { session.set($0) }))
+                    Toggle(title, isOn: Binding(get: { enabled }, set: { session.set($0) }))
                         .labelsHidden()
                         .disabled(session.pending)
                 } else if session.pending {
