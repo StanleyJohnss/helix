@@ -100,7 +100,7 @@ struct Service {
     tips: tips::Tips,
     schedule: Notify,
     dispatch: Notify,
-    job_events: Notify,
+    job_events: waits::Listeners,
     models: Semaphore,
     processes: Semaphore,
     cpu: Semaphore,
@@ -168,7 +168,7 @@ impl Service {
             tips: tips::Tips::default(),
             schedule: Notify::new(),
             dispatch: Notify::new(),
-            job_events: Notify::new(),
+            job_events: waits::Listeners::default(),
             models: Semaphore::new(5),
             processes: Semaphore::new(8),
             cpu: Semaphore::new(3),
@@ -202,22 +202,30 @@ impl Service {
     }
     fn changed(&self) {
         self.cursor.fetch_add(1, Ordering::Release);
-        self.job_events.notify_waiters();
     }
     fn transaction<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let mut db = self.db.lock();
         let before = db.total_changes();
         let tx = db.transaction()?;
+        let inbox = self.job_events.before(&tx)?;
         let result = f(&tx)?;
+        let mut signals = vec![];
         if before != tx.total_changes() {
-            tx.execute(
-                "UPDATE event_edits SET cursor=? WHERE cursor=-1",
-                [self.cursor.load(Ordering::Relaxed) + 1],
-            )?;
+            if let Some(after) = inbox {
+                signals = self.job_events.changed(&tx, after)?;
+            }
+            let cursor = self.cursor.load(Ordering::Relaxed) + 1;
+            tx.prepare_cached("UPDATE event_edits SET cursor=? WHERE cursor=-1")?
+                .execute([cursor])?;
+            tx.prepare_cached("UPDATE run_edits SET cursor=? WHERE cursor=-1")?
+                .execute([cursor])?;
         }
         tx.commit()?;
         if before != db.total_changes() {
             self.changed();
+            for signal in signals {
+                signal.notify_waiters();
+            }
         }
         Ok(result)
     }
@@ -228,8 +236,9 @@ impl Service {
         self.broker.release(run);
         self.extensions.lock().release(run);
         let jobs = self.jobs.lock();
+        let prefix = format!("{run}:");
         for (key, job) in jobs.iter() {
-            if key.starts_with(&format!("{run}:")) {
+            if key.starts_with(&prefix) {
                 job.cancel();
             }
         }

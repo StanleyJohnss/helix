@@ -9,31 +9,39 @@ function helixPage(request) {
         (request.kind === "request" && document.visibilityState !== "visible")) {
         return fail("The selected page changed. Read this tab again.");
     }
-    const label = element => {
-        const labelled = (element.getAttribute("aria-labelledby") || "").split(/\s+/)
-            .slice(0, 4).map(id => document.getElementById(id)?.innerText).filter(Boolean).join(" ");
-        return (element.getAttribute("aria-label") || labelled ||
-            element.labels?.[0]?.innerText || element.getAttribute("alt") ||
+    const label = (element, content) => {
+        let name = element.getAttribute("aria-label");
+        const ids = !name && element.getAttribute("aria-labelledby");
+        if (ids) name = ids.split(/\s+/, 4).map(id => document.getElementById(id)?.innerText).filter(Boolean).join(" ");
+        return (name || element.labels?.[0]?.innerText || element.getAttribute("alt") ||
             element.getAttribute("title") || element.getAttribute("placeholder") ||
-            element.innerText || element.getAttribute("name") || "").trim().slice(0, 180);
+            (content ?? element.innerText) || element.getAttribute("name") || "").trim().slice(0, 180);
     };
-    const hidden = element => {
-        if (!element?.isConnected || element.closest("[hidden],[inert],[aria-hidden=true]")) return true;
+    const selector = "a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[contenteditable]:not([contenteditable=false])";
+    const hidden = "[hidden],[inert],[aria-hidden=true]";
+    const omitText = hidden + ",textarea,script,style,noscript,template,[contenteditable]";
+    const visibleStyle = element => {
         const box = element.getBoundingClientRect();
+        if (box.width < 1 || box.height < 1) return null;
         const style = getComputedStyle(element);
-        return style.visibility !== "visible" || style.display === "none" ||
-            style.opacity === "0" || box.width < 1 || box.height < 1;
+        return style.visibility === "visible" && style.display !== "none" && style.opacity !== "0" ? style : null;
     };
-    const sensitive = element => element.type === "password" ||
+    const controlStyle = el => el.isConnected && !el.closest(hidden) && visibleStyle(el);
+    const sensitive = (element, style) => element.type === "password" ||
         /^(current-password|new-password|one-time-code|cc-number|cc-csc)$/.test(element.autocomplete) ||
-        /disc|circle|square/.test(getComputedStyle(element).webkitTextSecurity);
+        /disc|circle|square/.test(style.webkitTextSecurity);
     const editor = el => el.hasAttribute("contenteditable") && el.isContentEditable;
-    const signature = el => JSON.stringify([el.tagName, el.id, el.type, el.form?.action,
-        el.form?.method, el.name, el.closest("a[href]")?.href, el.getAttribute("role"), label(el),
-        el.getAttribute("aria-checked"), el.disabled, el.readOnly, el.checked,
-        editor(el) ? el.innerText : typeof el.value === "string" ? el.value.slice(0, 8192) : null]);
-    const identity = () => Array.from(crypto.getRandomValues(new Uint8Array(16)))
-        .map(n => n.toString(16).padStart(2, "0")).join("");
+    const disabled = el => !!el.disabled || el.matches(":disabled") || el.getAttribute("aria-disabled") === "true";
+    const oversized = value => typeof value === "string" && value.length > 8192;
+    const signature = (el, name, value) => JSON.stringify([el.tagName, el.id, el.type, el.form?.action,
+        el.form?.method, el.hasAttribute("formaction") ? el.formAction : null, el.getAttribute("formmethod"),
+        el.name, el.closest("a[href]")?.href,
+        el.getAttribute("role"), name, el.getAttribute("aria-checked"), el.disabled, el.readOnly, el.checked,
+        typeof value === "string" ? value : null]);
+    const identity = () => {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        return bytes.toHex ? bytes.toHex() : Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+    };
     const state = globalThis.__helixBindings;
     const action = request.action;
     if (action === "scroll") {
@@ -47,24 +55,24 @@ function helixPage(request) {
         const elements = [];
         globalThis.__helixBindings = {handles, href: location.href, lease: request.lease,
             created: performance.now()};
-        const selector = "a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[contenteditable]:not([contenteditable=false])";
         let scanned = 0;
         let truncated = false;
         for (const el of document.querySelectorAll(selector)) {
             if (++scanned > 1200 || elements.length >= 160) { truncated = true; break; }
-            if (hidden(el)) continue;
-            const role = (el.getAttribute("role") || el.type || (editor(el) ? "textbox" : el.tagName)).toLowerCase().slice(0, 40);
-            if (sensitive(el)) {
+            const style = controlStyle(el);
+            if (!style) continue;
+            if (sensitive(el, style)) {
                 elements.push({role: "protected", label: "User input required"});
                 continue;
             }
-            const id = identity();
-            const disabled = !!el.disabled || el.getAttribute("aria-disabled") === "true";
-            const item = {id, role, label: label(el), disabled};
+            const value = el.value;
+            const content = editor(el) ? el.innerText : null;
+            const role = (el.getAttribute("role") || el.type || (content !== null ? "textbox" : el.tagName)).toLowerCase().slice(0, 40);
+            const item = {role, label: label(el, content), disabled: disabled(el)};
             if (el.matches("input[type=checkbox],input[type=radio]")) item.checked = !!el.checked;
             if (el.matches("input:not([type=file]):not([type=submit]),select,textarea"))
-                item.value = el.value.slice(0, 1000);
-            if (editor(el)) item.value = el.innerText.slice(0, 1000);
+                item.value = value.slice(0, 1000);
+            if (content !== null) item.value = content.slice(0, 1000);
             if (el.matches("a[href]")) {
                 try {
                     const url = new URL(el.href);
@@ -72,21 +80,37 @@ function helixPage(request) {
                         item.destination = (url.origin + url.pathname).slice(0, 500);
                 } catch {}
             }
-            if (typeof el.value === "string" && el.value.length > 8192) {
-                delete item.id;
+            if (oversized(value)) {
                 item.truncated = true;
-            } else if (!disabled) handles.set(id, {el, signature: signature(el)});
+            } else if (!item.disabled) {
+                item.id = identity();
+                handles.set(item.id, {el, signature: signature(el, item.label, content ?? value)});
+            }
             elements.push(item);
         }
         const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+        // Reuse only adjacent text and sibling ancestry checks in this synchronous read.
+        // Actions always inspect the target again, including after scrolling or focusing it.
+        let previousParent, readable, previousContainer, excluded;
         let text = "", node;
         scanned = 0;
         while ((node = walker.nextNode())) {
             if (++scanned > 5000 || text.length >= 30000) { truncated = true; break; }
+            const chunk = node.substringData(0, 2000).trim();
+            if (!chunk) continue;
             const parent = node.parentElement;
-            if (!parent || parent.closest("textarea,script,style,noscript,template,[contenteditable]")) continue;
-            const chunk = node.nodeValue.slice(0, 2000).trim();
-            if (chunk && !hidden(parent) && !sensitive(parent)) text += chunk + "\n";
+            if (!parent) continue;
+            if (parent !== previousParent) {
+                const container = parent.parentElement;
+                if (container !== previousContainer) {
+                    previousContainer = container;
+                    excluded = container?.closest(omitText);
+                }
+                const style = !excluded && !parent.matches(omitText) && visibleStyle(parent);
+                readable = style && !sensitive(parent, style);
+                previousParent = parent;
+            }
+            if (readable) text += chunk + "\n";
         }
         return {ok: true, title: document.title.slice(0, 500), text: text.trim(),
             elements, truncated, y: window.scrollY};
@@ -102,15 +126,35 @@ function helixPage(request) {
         return fail("Read this tab again before interacting.");
     }
     const el = saved.el;
-    const usable = () => !hidden(el) && !sensitive(el) && signature(el) === saved.signature &&
-        !el.disabled && el.getAttribute("aria-disabled") !== "true" && state.href === location.href;
+    const usable = () => {
+        const style = controlStyle(el);
+        if (!style || sensitive(el, style) || disabled(el) || state.href !== location.href) return false;
+        const value = el.value;
+        if (oversized(value)) return false;
+        const content = editor(el) ? el.innerText : null;
+        return signature(el, label(el, content), content ?? value) === saved.signature;
+    };
     if (!usable()) return fail("The control changed. Read the tab again.");
     el.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
-    const r = el.getBoundingClientRect();
-    const x = (Math.max(r.left, 0) + Math.min(r.right, innerWidth)) / 2;
-    const y = (Math.max(r.top, 0) + Math.min(r.bottom, innerHeight)) / 2;
-    const hit = document.elementFromPoint(x, y);
-    if (!hit || !el.contains(hit) || !usable()) return fail("The control is covered or out of view.");
+    // A wrapped link has multiple boxes and a sticky header can cover the
+    // center. Only accept points whose topmost control is the saved element.
+    const reachable = () => {
+        const hits = (x, y) => {
+            const hit = document.elementFromPoint(x, y);
+            return hit === el || hit?.closest(selector) === el;
+        };
+        for (const box of el.getClientRects()) {
+            const left = Math.max(box.left, 0), right = Math.min(box.right, innerWidth);
+            const top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight);
+            if (right <= left || bottom <= top) continue;
+            const x = (left + right) / 2, y = (top + bottom) / 2;
+            if (hits(x, y)) return true;
+            if (bottom - top > 2 && (hits(x, top + 1) || hits(x, bottom - 1))) return true;
+            if (right - left > 2 && (hits(left + 1, y) || hits(right - 1, y))) return true;
+        }
+        return false;
+    };
+    if (!reachable() || !usable()) return fail("The control is covered or out of view.");
     if (action === "key" && request.kind === "webkit") {
         el.focus({preventScroll: true});
         return document.activeElement === el && usable()

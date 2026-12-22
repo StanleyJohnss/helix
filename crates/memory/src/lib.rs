@@ -8,7 +8,7 @@ mod context;
 mod replay;
 mod search;
 
-use std::path::Path;
+use std::{cell::OnceCell, path::Path};
 
 use anyhow::{Result, bail, ensure};
 pub use archive::{
@@ -31,13 +31,37 @@ pub fn init(db: &Connection) -> Result<()> {
     replay::backfill(db)
 }
 
+/// The service owns run relationships. Memory only resolves them for a source query.
+pub trait FamilyLookup {
+    fn family(&self, db: &Connection) -> Result<Family>;
+}
+
+pub struct Family {
+    pub descendants: Vec<String>,
+    pub ancestors: Vec<(String, String)>,
+}
+
+impl Family {
+    fn encode(self) -> Option<String> {
+        let mut family = serde_json::Map::new();
+        for run in self.descendants {
+            family.insert(run, Value::Null);
+        }
+        for (thread, run) in self.ancestors {
+            family.insert(thread, Value::String(run));
+        }
+        (!family.is_empty()).then(|| Value::Object(family).to_string())
+    }
+}
+
 pub struct Memory<'a> {
     db: &'a Connection,
     root: &'a Path,
     project: &'a str,
     thread: &'a str,
     run: &'a str,
-    family: Option<String>,
+    family: OnceCell<Option<String>>,
+    resolve: Option<&'a dyn FamilyLookup>,
 }
 
 impl<'a> Memory<'a> {
@@ -54,7 +78,8 @@ impl<'a> Memory<'a> {
             project,
             thread,
             run,
-            family: None,
+            family: OnceCell::new(),
+            resolve: None,
         }
     }
 
@@ -66,15 +91,35 @@ impl<'a> Memory<'a> {
         descendants: Vec<String>,
         ancestors: Vec<(String, String)>,
     ) -> Self {
-        let mut family = serde_json::Map::new();
-        for run in descendants {
-            family.insert(run, Value::Null);
-        }
-        for (thread, run) in ancestors {
-            family.insert(thread, Value::String(run));
-        }
-        self.family = (!family.is_empty()).then(|| Value::Object(family).to_string());
+        self.family = OnceCell::from(
+            Family {
+                descendants,
+                ancestors,
+            }
+            .encode(),
+        );
+        self.resolve = None;
         self
+    }
+
+    /// Ordinary replay and unchanged checkouts need no run tree. Resolve
+    /// relatives once per database scope, only for operations reading sources.
+    #[must_use]
+    pub fn with_family_lookup(mut self, resolve: &'a dyn FamilyLookup) -> Self {
+        self.family = OnceCell::new();
+        self.resolve = Some(resolve);
+        self
+    }
+
+    fn family(&self) -> Result<Option<&str>> {
+        if let Some(family) = self.family.get() {
+            return Ok(family.as_deref());
+        }
+        let Some(resolve) = &self.resolve else {
+            return Ok(None);
+        };
+        let family = resolve.family(self.db)?.encode();
+        Ok(self.family.get_or_init(|| family).as_deref())
     }
 
     #[must_use]
@@ -92,12 +137,12 @@ impl<'a> Memory<'a> {
             item["role"] == "user" && (item["content"].is_string() || item["content"].is_array()),
             "Expected a user message."
         );
-        self.record(key, "user", std::slice::from_ref(item))
+        self.record(key, "user", &[item])
     }
 
     /// Preserve the service event and its origin in the next request.
     pub fn signal(&self, key: &str, data: &Value) -> Result<String> {
-        self.record(key, "signal", &[evidence("Event", data)?])
+        self.record(key, "signal", &[&evidence("Event", data)?])
     }
 
     /// The lead agent's assignment must survive local compaction.
@@ -107,7 +152,7 @@ impl<'a> Memory<'a> {
             "role":"assistant",
             "content":format!("[Helix assignment from the lead agent. You share the working directory. Listed files are starting points.]\n{request}")
         });
-        self.record("assignment", "signal", &[item])
+        self.record("assignment", "signal", &[&item])
     }
 
     /// Store all provider output in order, followed by all local call results.
@@ -136,7 +181,7 @@ impl<'a> Memory<'a> {
             );
         }
         ensure!(open.is_empty(), "A function call still needs a result.");
-        let items: Vec<_> = output.iter().chain(results).cloned().collect();
+        let items: Vec<_> = output.iter().chain(results).collect();
         self.record(key, "exchange", &items)
     }
 

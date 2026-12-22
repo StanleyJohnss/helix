@@ -190,7 +190,9 @@ fn prepare(mut body: Value, model: &Model) -> Result<Value> {
                 .any(|t| t["type"] == "namespace" && t["name"] == "helix"),
             "Duplicate Helix tool namespace."
         );
-        hosted.push(json!({"type":"namespace","name":"helix","description":"Local tools provided by Helix.","tools":functions}));
+        let mut namespace = json!({"type":"namespace","name":"helix","description":"Local tools provided by Helix."});
+        namespace["tools"] = Value::Array(functions);
+        hosted.push(namespace);
     }
     if persistent && !hosted.iter().any(|t| t["type"] == "clock") {
         hosted.push(json!({"type":"clock"}));
@@ -333,13 +335,12 @@ fn check_mode(
     ))
 }
 
-fn text(response: &Value) -> String {
+fn has_text(response: &Value) -> bool {
     output(response)
         .iter()
         .filter(|m| m["type"] == "message" && m["phase"] != "commentary")
         .flat_map(|m| m["content"].as_array().into_iter().flatten())
-        .filter_map(|part| part["text"].as_str())
-        .collect()
+        .any(|part| part["text"].as_str().is_some_and(|s| !s.is_empty()))
 }
 
 fn cited_search(response: &Value) -> bool {
@@ -1070,6 +1071,12 @@ impl Provider {
                 .send()
                 .await
                 .map_err(|e| network_error("ChatGPT could not start a response.", e))?;
+            // Only admission failures may retry. Release replay data before
+            // waiting for a potentially long stream, retaining mode metadata.
+            if response.status().is_success() {
+                body["input"] = Value::Null;
+                body["instructions"] = Value::Null;
+            }
             let mut terminal = consume(
                 response,
                 events,
@@ -1127,7 +1134,7 @@ impl Provider {
                         model.capabilities.persistent = Availability::Verified;
                         model.persistent_reason = None;
                     }
-                    if !text(response).is_empty() {
+                    if has_text(response) {
                         model.capabilities.chat = Availability::Verified;
                     }
                     if has_tool(&body, "web_search") && cited_search(response) {

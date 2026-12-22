@@ -3,6 +3,7 @@ import SwiftUI
 /// A group of chats that the user named. It says what the chats are about, and
 /// is independent of the project folder a chat works in.
 struct HelixChatSection: Codable, Equatable, Identifiable {
+    static let hues = ["iris", "azure", "rose", "moss", "mint"]
     let id: String
     var name: String
     var chats: [String]
@@ -57,7 +58,9 @@ struct HelixChatSection: Codable, Equatable, Identifiable {
         guard let name = Self.clean(name) else { return true }
         return change { sections in
             if let chat { for index in sections.indices { sections[index].chats.removeAll { $0 == chat } } }
-            sections.append(.init(id: UUID().uuidString.lowercased(), name: name, chats: chat.map { [$0] } ?? []))
+            let hues = HelixChatSection.hues
+            sections.append(.init(id: UUID().uuidString.lowercased(), name: name, chats: chat.map { [$0] } ?? [],
+                                  color: hues[sections.count % hues.count]))
         }
     }
 
@@ -90,7 +93,7 @@ struct HelixChatSection: Codable, Equatable, Identifiable {
     }
 }
 
-/// Each chat has a single place in the sidebar: a pin comes first, then the
+/// Pending chats temporarily leave their usual group. Otherwise a pin comes first, then the
 /// user's section, then the project. The project of a chat shown elsewhere
 /// remains available to search and in its label.
 struct HelixSidebarContent {
@@ -107,6 +110,7 @@ struct HelixSidebarContent {
         var color: String?
     }
 
+    let needs: [HelixObject]
     let pinned: [HelixObject]
     let sections: [Section]
     let projects: [Project]
@@ -115,10 +119,11 @@ struct HelixSidebarContent {
     let archived: [HelixObject]
     let projectNames: [String: String]
 
-    /// In the order of the sidebar.
-    var threads: [HelixObject] { pinned + sections.flatMap(\.threads) + projects.flatMap(\.threads) + chats }
+    /// All matching chats outside the archive, regardless of the display order.
+    var threads: [HelixObject] { needs + pinned + sections.flatMap(\.threads) + projects.flatMap(\.threads) + chats }
 
-    init(projects: [HelixObject], threads: [HelixObject], sections: [HelixChatSection], archived: [HelixObject] = [], filter: String) {
+    init(projects: [HelixObject], threads: [HelixObject], sections: [HelixChatSection], archived: [HelixObject] = [],
+         filter: String, pending: Set<String> = []) {
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
         func matching(_ name: String) -> Bool { query.isEmpty || name.localizedCaseInsensitiveContains(query) }
         let names = Dictionary(uniqueKeysWithValues: projects.map { ($0.recordID, $0.string("name")) })
@@ -131,13 +136,16 @@ struct HelixSidebarContent {
             matches.contains(thread.string("project")) || places[thread.recordID].map(named.contains) == true
                 || matching(thread.string("title"))
         }
+        var requests: [HelixObject] = []
         var pins: [HelixObject] = [], loose: [HelixObject] = []
         for thread in threads where !away.contains(thread.recordID) {
             // Older versions persisted an empty New Chat before its first send.
             if thread.flag("empty"), !thread.flag("pinned"), ["New Chat", "New chat"].contains(thread.string("title")) { continue }
             let project = thread.string("project"), place = places[thread.recordID]
             guard found(thread) else { continue }
-            if thread.flag("pinned") {
+            if query.isEmpty && pending.contains(thread.recordID) {
+                requests.append(thread)
+            } else if thread.flag("pinned") {
                 pins.append(thread)
             } else if let place {
                 sorted[place, default: []].append(thread)
@@ -148,6 +156,7 @@ struct HelixSidebarContent {
             }
         }
         projectNames = names
+        needs = requests
         pinned = pins.sorted { $0.number("pinned_at") > $1.number("pinned_at") }
         chats = loose
         self.archived = archived.filter(found)

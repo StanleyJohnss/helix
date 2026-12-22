@@ -590,7 +590,7 @@ async fn chat_cost_prices_each_request_and_never_guesses_missing_usage() -> Resu
     let (_tmp, app, run) = setup().await?;
     let args = json!({"thread":run.thread});
     let snapshot = || commands::handle(&app, "snapshot", &args, "read");
-    assert!(snapshot().await?["context_state"]["chat_usage"].is_null());
+    assert!(snapshot().await?["runs"][0]["usage"]["estimated_cost_usd"].is_null());
     app.transaction(|db| {
         db.execute(
             "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached,output) VALUES
@@ -605,16 +605,16 @@ async fn chat_cost_prices_each_request_and_never_guesses_missing_usage() -> Resu
         Ok(())
     })?;
     let state = snapshot().await?;
-    let chat = &state["context_state"]["chat_usage"];
-    assert_eq!(chat["cached_tokens"], 272000);
-    assert_eq!(chat["cache_share"], 272000.0 / 544001.0);
+    let chat = &state["runs"][0]["usage"];
+    assert_eq!(chat["cached"], 272000);
+    assert_eq!(chat["cache_reported"], true);
     // The short request costs $1.6688 and the long one $1.432016.
     assert!((chat["estimated_cost_usd"].as_f64().unwrap() - 3.100816).abs() < 1e-9);
     app.transaction(|db| {
         db.execute("UPDATE runs SET model='unpriced' WHERE id=?", [&run.id])?;
         Ok(())
     })?;
-    assert!(snapshot().await?["context_state"]["chat_usage"]["estimated_cost_usd"].is_null());
+    assert!(snapshot().await?["runs"][0]["usage"]["estimated_cost_usd"].is_null());
     app.transaction(|db| {
         db.execute(
             "UPDATE runs SET model='gpt-6.3-astra',missing=1 WHERE id=?",
@@ -623,8 +623,8 @@ async fn chat_cost_prices_each_request_and_never_guesses_missing_usage() -> Resu
         Ok(())
     })?;
     let partial = snapshot().await?;
-    let chat = &partial["context_state"]["chat_usage"];
-    assert!(chat["estimated_cost_usd"].is_null() && chat["cache_share"].is_null());
+    let chat = &partial["runs"][0]["usage"];
+    assert!(chat["estimated_cost_usd"].is_null());
     assert_eq!(chat["missing"], 1);
     Ok(())
 }
@@ -1234,6 +1234,36 @@ async fn the_current_phase_does_not_describe_a_previous_request_as_thinking() ->
 }
 
 #[tokio::test]
+async fn screen_advertises_the_fields_required_by_the_mac_broker() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    let request = inference::request(&run, &app.db.lock(), &app)?;
+    let screen = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "screen")
+        .unwrap();
+    let fields = &screen["parameters"]["properties"];
+    assert_eq!(fields["surface"]["type"], "string");
+    assert_eq!(fields["action"]["type"], "string");
+
+    let chrome = tools::execute(
+        &app,
+        &run,
+        &uuid(),
+        "help",
+        json!({"name":"screen","topic":"personal"}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    for section in ["actions", "personal", "web"] {
+        assert!(chrome[section].is_string(), "missing {section}");
+    }
+    assert!(chrome.get("mac").is_none() && chrome.get("js").is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     app.broker.arrived(&app)?;
@@ -1255,12 +1285,23 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
     }
     assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
     let dispatch = commands::handle(&app, "broker.next", &json!({}), &uuid()).await?;
+    // An action that arrived before the poll must not wake the next idle poll.
+    tokio::select! {
+        biased;
+        _ = app.broker.next(&app) => bail!("A stale wakeup ended the next broker poll"),
+        _ = tokio::task::yield_now() => {}
+    }
     assert_eq!(
         find(&app.db.lock(), "SELECT status FROM effects", [])?.as_deref(),
         Some("executing")
     );
-    app.broker
-        .reply(&json!({"id":dispatch["id"],"result":{"ok":false,"error":"Element not found"}}))?;
+    commands::dispatch(
+        &app,
+        "broker.reply",
+        json!({"id":dispatch["id"],"result":{"ok":false,"error":"Element not found"}}),
+        &uuid(),
+    )
+    .await?;
     assert_eq!(action.await?["ok"], false);
     assert_eq!(
         find(&app.db.lock(), "SELECT status FROM effects", [])?.as_deref(),
@@ -1570,6 +1611,18 @@ async fn protected_mode_is_optional_and_hides_web_mail_mac_and_scheduling() -> R
             .any(|t| t["type"] == "web_search")
     );
     assert!(body.get("include").is_none());
+    assert!(!s(&body["instructions"]).contains("normal access to the user's tools"));
+    let fetch = tools::execute(
+        &app,
+        &locked,
+        &uuid(),
+        "help",
+        json!({"name":"workspace","topic":"fetch"}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    assert!(fetch.get("fetch").is_some() && fetch.get("approval").is_some());
+    assert!(fetch.get("bash").is_none());
     let refused = tools::execute(
         &app,
         &locked,
@@ -2482,5 +2535,68 @@ async fn repeated_identical_calls_get_a_note_and_then_pause_the_task() -> Result
     .await?;
     assert_eq!(lead.status, "completed");
     assert!(history(&app, &lead)?.contains("gave the same result 8 times"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn window_delta_keeps_edits_appends_and_late_usage_in_the_right_chat() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let first = commands::handle(
+        &app,
+        "snapshot",
+        &json!({"thread":r.thread,"windowed":true}),
+        &uuid(),
+    )
+    .await?;
+    let id = first["events"][0]["id"].as_i64().unwrap();
+    let delta = |page: &Value| {
+        json!({"thread":r.thread,"cursor":page["cursor"],
+        "after_event":page["events"].as_array().unwrap().last().unwrap()["id"],
+        "windowed":true,"run_deltas":true})
+    };
+    app.transaction(|db| {
+        db.execute("UPDATE events SET text='Edited' WHERE id=?", [id])?;
+        event(db, &r.id, "assistant", "New", json!({}))?;
+        db.execute(
+            "UPDATE events SET text='Final' WHERE id=last_insert_rowid()",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached,output)
+             VALUES(?,?,1,'model',0,'completed',100,40,20)",
+            params![uuid(), r.id],
+        )?;
+        db.execute(
+            "UPDATE runs SET input=100,cached=40,output=20 WHERE id=?",
+            [&r.id],
+        )?;
+        finish(db, &r.id, "completed", None)
+    })?;
+    let next = commands::handle(&app, "snapshot", &delta(&first), &uuid()).await?;
+    assert_eq!(next["runs_after"], first["cursor"]);
+    assert_eq!(next["runs"][0]["status"], "completed");
+    let events = next["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["text"], "Edited");
+    assert_eq!(events[1]["text"], "Final");
+    let args = delta(&next);
+    app.transaction(|db| {
+        db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,1,'title',0,'completed')", params![uuid(), r.id])?;
+        Ok(())
+    })?;
+    let late = commands::handle(&app, "snapshot", &args, &uuid()).await?;
+    assert_eq!(late["runs"][0]["usage"]["requests"], 2);
+    assert!(late["runs"][0]["usage"]["estimated_cost_usd"].is_number());
+    app.changed();
+    let mut unchanged = args.clone();
+    unchanged["cursor"] = late["cursor"].clone();
+    let page = commands::handle(&app, "snapshot", &unchanged, &uuid()).await?;
+    assert_eq!(page["runs"], json!([]));
+    assert_eq!(page["context_state"]["last_request"]["input_tokens"], 100);
+    assert_eq!(page["context_state"], late["context_state"]);
+    unchanged["cursor"] = json!(app.instance - 1);
+    let full = commands::handle(&app, "snapshot", &unchanged, &uuid()).await?;
+    assert!(full["runs_after"].is_null());
+    assert_eq!(full["runs"], late["runs"]);
     Ok(())
 }

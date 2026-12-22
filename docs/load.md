@@ -23,6 +23,29 @@ Each pass prints JSON. Run without concurrent builds. The fixture workload launc
 - Frame latency covers a full windowed snapshot round trip, view update, forced display and Core Animation flush in the test window. This measures client-side presentation work, without measuring scan-out to the display. The p95 uses the nearest rank. A small sample is a smoke check.
 - After shutdown, the sampler compares PID and process start ticks together to avoid counting an unrelated process reusing a PID. A surviving observed process fails the run.
 
+## Long histories and parallel agents on PR #1
+
+Build the optimized fixture as above. Use `/usr/bin/python3 -B scripts/long_load.py` for one chat or add `--parallel` for three waves of five chats. The script seeds a closed, disposable database with 1,000 completed runs, 100,000 events, 10,000 request records, 5,000 background jobs and their consumed inbox entries. It then starts the service, loads the first window and measures two phases.
+
+1. Rename the chat 40 times. After each rename request an incremental snapshot without moving the event boundary. The latency measures IPC through decoding the reply. Service CPU includes the renames. This exercises a changed cursor without new messages.
+2. Submit a parent turn that delegates to 20 children per chat. Each child uses a real local command and the scripted provider. Poll the first chat with both cursors and compare reconstructed runs against a full snapshot. Verify every chat, worker shutdown, SQLite integrity and foreign keys. The normal eight active runs and five concurrent model requests still apply. One hundred submitted children do not all run at once.
+
+The table compares [PR #1 at 12e271f](https://github.com/StanleyJohnss/helix/pull/1) with the harness changes alone. Both versions ran the same scripts on 12-core Apple silicon, macOS 27.0.1. The long-history workload measures the service process tree. The short workload uses `scripts/load.py --agents 20`, including the native client and forced full refreshes. Neither runs live models. Values are medians of five paired trials with alternating order after builds finished. Short-lived workers can start and exit between samples, particularly in the fast metadata phase.
+
+| Workload | CPU seconds, PR → optimized | Peak footprint MiB, PR → optimized | Elapsed seconds, PR → optimized |
+| --- | ---: | ---: | ---: |
+| 40 changes with a stationary tail | 0.731 → 0.052 | 17.0 → 11.5 | 0.839 → 0.057 |
+| 20 child agents in the seeded chat | 0.825 → 0.562 | 22.2 → 17.0 | 1.697 → 1.565 |
+| 20 independent chats with UI | 1.291 → 1.301 | 341.2 → 340.2 | 1.579 → 1.612 |
+
+The median incremental snapshot took 20.58 → 1.24 ms. For the 20-chat UI run the median forced frame took 22.28 → 19.14 ms and the per-trial p95 was 94.54 → 100.51 ms. These short runs are sensitive to scheduling.
+
+In a separate `--parallel` run all 300 children finished. Peak sampled footprint across the three waves was 22.6, 19.5 and 20.0 MiB. No observed workers survived shutdown. This checks repeated scheduling on a large existing history. A multi-day soak remains untested.
+
+The [WebKit fixture](../macos/Browser/README.md#checks) ran three batches of 300 reads on one loopback page. Median client CPU fell from 235 to 97 ms and broker-wide notifications from 900 to zero per batch. Wall time fell from 437 to 321 ms. WebKit subprocess CPU and GPU work are outside this measurement. In the native UI, covered windows pause the Metal sky and looping effects. An animation being paused does not establish a particular GPU percentage.
+
+The extra SQLite indexes cost disk space and first-open work. A connection keeps a temporary size counter and one change cursor per touched run. The interface keeps one current row projection and indexes runs in insertion order. While following the tail it can release older pages. Reading older pages or keeping interactive documents open can retain more memory.
+
 ## Measured on 20 December 2026
 
 Three runs on arm64 macOS 27.0.1 with 12 logical cores used the optimized test bundle with shared workspaces, question and completion indicators and the updated sidebar. No update was pending. All nine trials recorded normal memory pressure (1), zero active builds, zero live models and zero surviving observed processes. The table reports the median of each measurement across the three trials at each concurrency level.
@@ -34,3 +57,19 @@ Three runs on arm64 macOS 27.0.1 with 12 logical cores used the optimized test b
 | 20 | 2.071 | 1.028 | 49.6 | 86.8 | 187.9 | 26 | 15.07 | 46.12 |
 
 Each trial sampled 7–21 frames. At 20 tasks the per-trial p95 ranged from 44.36 to 52.27 ms. Before indexing questions per thread and skipping unchanged sidebar rows, three runs of the same workload measured 19.18 ms median and 54.64 ms p95 at 20 tasks. These short tests measure a full refresh including IPC. They cannot establish sustained frame rate or input latency during long conversations, network access or browsing.
+
+## Computer Use experiments on PR #1
+
+These separate probes used release builds on Apple silicon with macOS 27.0.1, starting from `12e271f`. They measure local work with synthetic content. No requests went to a live model. The [browser checks](../macos/Browser/README.md#checks) cover the functional cases. The timings below came from temporary probes under varying machine load.
+
+| Probe | Observation | Decision |
+| --- | --- | --- |
+| Locate a known point in a separate AppKit window with 908 AX rows. Two runs of 15 alternating pairs after three warmups, excluding foreground verification. | Median full scans took 216–282 ms. A point query took 1.9–2.1 ms. The scanner used 45–55 ms and 0.45–0.55 ms of CPU respectively. | Use `inspect` for a known point. Use `read` to discover controls or when the app cannot resolve a point. |
+| Register 56 AX notifications across the application, window and controls. Check each mutation with a fresh read after 300 ms. | Registration succeeded, but some title, position, enabled and visibility changes produced no notification. | Keep fresh reads. Notifications alone cannot establish that an action is still valid. |
+| Exercise 50 click cases in an isolated WebKit page, including partial covers, wrapping and nested controls. | Correct activations rose from 14 to 42 of 42 reachable targets. Correct refusals rose from 7 to 8 of 8 unsafe targets. A fully covered control took about 13 µs per read and click attempt, up from 7 µs. | Check up to five points per visible fragment and stop on the first valid hit. |
+| Write 24 frames of 8.4 MB each to a local socket pair. Both ends ran in one Swift process. | Mean process CPU per frame fell from 34.3 to 23.4 ms. Peak RSS fell from 39 to 21 MiB. This excludes PNG creation and the Rust service. | Keep a typed base64 buffer and write it between the two parts of the JSON envelope. |
+| Capture a static 1440 × 900 AppKit text window with ScreenCaptureKit. Two 30-frame runs per mode, fixed window selection. | Full PNGs took 22.6–22.7 ms of process CPU per capture. Comparing against an initial frame took 4.1–4.9 ms, with all 60 repeats unchanged. Process energy estimates fell from 124 to 11–12 mJ per capture. A 480 × 300 crop used 4.5–4.7 ms of CPU. | Request comparison only when unchanged frames are likely. Wall time varied and system-wide GPU samples overlapped. The window still needs capturing, so no GPU reduction was established. |
+
+A QuickJS worker with simulated screen replies performed `inspect → click → inspect` in one Code Mode invocation. It stopped after one callback for a disabled control and two for a rejected or uncertain click. Ten runs per case took about 5 ms each including worker startup. The existing [Code Mode callback interface](../crates/worker/README.md#helix-tools-in-code-mode) already supports dependent steps. Each tool call still gets its own task and cancellation checks in the service.
+
+A two-second synthetic scroll at 1440 × 900 and 20 fps took 582,046 bytes as H.264 using VideoToolbox at a target of 5 Mbit/s, versus 8,286,785 bytes as 40 FFmpeg PNGs. A 150 ms warning was present in three decoded frames. Sampling at 2 fps caught it at 3 of 10 possible starting offsets, versus both offsets at 10 fps. This measures local storage and sampling only. The [client-side video tool](https://developers.openai.com/api/docs/guides/tools-video-understanding) requests selected frames. The encoded file size does not predict model input size. No background recording or video upload was enabled.

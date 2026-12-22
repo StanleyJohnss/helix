@@ -1,4 +1,4 @@
-//! Token usage for the whole chat, including child agents and auxiliary calls.
+//! Per-run token costs travel with the same incremental updates as usage.
 use crate::*;
 
 /// Standard API USD per million uncached input, cached input and output tokens.
@@ -17,7 +17,7 @@ fn rates(model: &str) -> Option<(f64, f64, f64)> {
     }
 }
 
-pub fn summarize(db: &Connection, runs: &mut [Value]) -> Result<Value> {
+pub fn measure(db: &Connection, runs: &mut [Value]) -> Result<()> {
     // Reuse the per-run scan for the inspector. Above 272k input tokens the
     // entire request costs 2x for input and cache reads, 1.5x for output.
     let mut metrics = db.prepare_cached(
@@ -27,9 +27,6 @@ pub fn summarize(db: &Connection, runs: &mut [Value]) -> Result<Value> {
         total(cached) FILTER (WHERE input>272000),total(output) FILTER (WHERE input>272000)
         FROM requests WHERE run=?1",
     )?;
-    let (mut input, mut cached, mut output, mut missing) = (0, 0, 0, 0);
-    let mut reported_cache = false;
-    let mut cost = Some(0.0);
     for run in runs {
         let mut rows = metrics.query([s(&run["id"])])?;
         let row = rows.next()?.context("Missing usage aggregate")?;
@@ -42,34 +39,19 @@ pub fn summarize(db: &Connection, runs: &mut [Value]) -> Result<Value> {
         let run_input = usage["input"].as_u64().unwrap_or_default();
         let run_cached = usage["cached"].as_u64().unwrap_or_default();
         let run_output = usage["output"].as_u64().unwrap_or_default();
-        input += run_input;
-        cached += run_cached;
-        output += run_output;
-        missing += usage["missing"].as_u64().unwrap_or_default();
         let known = row.get::<_, i64>(3)? > 0;
-        reported_cache |= known;
-        if run_input > 0 || run_output > 0 {
-            // A legacy run without a request ledger cannot be priced.
-            if let (Some(total), Some((read, hit, generate))) = (&mut cost, prices)
-                && known
-                && run_cached <= run_input
-            {
-                *total += ((run_input - run_cached) as f64 + row.get::<_, f64>(4)?) * read
-                    + (run_cached as f64 + row.get::<_, f64>(5)?) * hit
-                    + (run_output as f64 + 0.5 * row.get::<_, f64>(6)?) * generate;
-            } else {
-                cost = None;
-            }
+        usage["cache_reported"] = json!(known);
+        // Missing usage, unpriced models and pre-ledger runs have no estimate.
+        if let Some((read, hit, generate)) = prices
+            && known
+            && usage["missing"] == 0
+            && run_cached <= run_input
+        {
+            let cost = ((run_input - run_cached) as f64 + row.get::<_, f64>(4)?) * read
+                + (run_cached as f64 + row.get::<_, f64>(5)?) * hit
+                + (run_output as f64 + 0.5 * row.get::<_, f64>(6)?) * generate;
+            usage["estimated_cost_usd"] = json!(cost / 1_000_000.0);
         }
     }
-    if !reported_cache && input == 0 && output == 0 && missing == 0 {
-        return Ok(Value::Null);
-    }
-    let complete = missing == 0 && reported_cache && cached <= input;
-    Ok(json!({
-        "input_tokens":input, "cached_tokens":reported_cache.then_some(cached),
-        "output_tokens":output, "missing":missing,
-        "cache_share":(complete && input>0).then(|| cached as f64 / input as f64),
-        "estimated_cost_usd":cost.filter(|_| complete).map(|total| total / 1_000_000.0)
-    }))
+    Ok(())
 }

@@ -303,12 +303,26 @@ import SwiftUI
                     guard let active = session.active else { throw Failure("Expected a waiting task.") }
                     session.wake(active)
                 case "scrollTranscript":
-                    guard let host = window.contentView, let id = session.threadID,
-                          let scroll = views(host).compactMap({ $0 as? NSScrollView }).first(where: { (view: NSScrollView) -> Bool in
-                              let size = view.frame.size
-                              let content: CGFloat = view.documentView?.bounds.height ?? 0
-                              return size.width > 400 && size.height > 180 && content > size.height + 620
-                          }), let doc = scroll.documentView else { throw Failure("No long transcript.") }
+                    // A chat switch can finish before SwiftUI installs the new
+                    // document. Wait for its geometry before measuring offsets.
+                    func transcript() -> NSScrollView? {
+                        guard session.current, let host = window.contentView else { return nil }
+                        host.layoutSubtreeIfNeeded()
+                        return views(host).compactMap { $0 as? NSScrollView }.first { view in
+                            let size = view.frame.size
+                            let content = view.documentView?.bounds.height ?? 0
+                            return size.width > 400 && size.height > 180 && content > size.height + 620
+                        }
+                    }
+                    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+                    var ready = transcript()
+                    while ready == nil && ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(30))
+                        ready = transcript()
+                    }
+                    guard let id = session.threadID, let scroll = ready, let doc = scroll.documentView else {
+                        throw Failure("No long transcript.")
+                    }
                     let away = CGFloat(step.number("distance"))
                     let end = doc.bounds.height - scroll.documentVisibleRect.height
                     scroll.contentView.scroll(to: CGPoint(x: 0, y: doc.isFlipped ? end - away : away))
@@ -537,9 +551,7 @@ import SwiftUI
         let rows = HelixRow.make(session, expanded: draft?.expanded ?? [:])
         let events = session.snapshot.rows("events")
         let ids = events.map { $0.number("id") }
-        let sidebar = HelixSidebarContent(projects: session.projects, threads: session.threads,
-                                          sections: HelixSections.shared.all,
-                                          archived: HelixArchive.shared.chats(in: session.threads), filter: "")
+        let sidebar = HelixSidebarContent(session, filter: "")
         let broker = HelixBrowserBroker.shared
         var report: HelixObject = [
             "pending": session.pendingQuestions.count, "question": session.selectedQuestion?.recordID ?? "",
@@ -560,6 +572,7 @@ import SwiftUI
             "labels": labels, "menus": menus, "editor": editor != nil,
                                    "row": draft?.visibleRow ?? "", "pinned": draft?.pinned ?? false]
         report["unread"] = session.threads.filter(session.hasUnreadResult).map(\.recordID)
+        report["sidebar_needs"] = sidebar.needs.map(\.recordID)
         report["sidebar_pins"] = sidebar.pinned.map(\.recordID)
         report["sidebar_chats"] = sidebar.chats.map(\.recordID)
         report["sidebar_archived"] = sidebar.archived.map(\.recordID)

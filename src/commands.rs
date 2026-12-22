@@ -4,7 +4,13 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 
+#[cfg(test)]
 pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> {
+    dispatch(app, cmd, a.clone(), id).await
+}
+
+pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
+    let a = &args;
     if cmd == "service.status" {
         return Ok(json!({"running": !app.shutdown.is_cancelled()}));
     }
@@ -35,7 +41,7 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
             app.broker.arrived(app)?;
             return Ok(app.broker.next(app).await);
         }
-        "broker.reply" => return app.broker.reply(a),
+        "broker.reply" => return app.broker.reply(args),
         "wake.refresh" => return calendar::refresh(app).await,
         "stop" => return Ok(json!({})),
         "instructions.get" => return Ok(json!({"text":owner_instructions(&app.db.lock())?})),
@@ -820,9 +826,27 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
         .find(|t| t["id"] == a["thread"])
         .or_else(|| (a["draft"] != true).then(|| threads.first()).flatten())
         .map(|t| s(&t["id"]));
-    let mut runs = rows(
-        &db,
-        "SELECT json_object('id',id,'thread',thread,'parent',parent,'status',status,'revision',revision,
+    let previous = a["cursor"].as_i64().unwrap_or_default();
+    let mut after = a["after_event"].as_i64().filter(|n| {
+        *n > 0 && thread == a["thread"].as_str() && (app.instance..cursor).contains(&previous)
+    });
+    let page = history::snapshot(&db, thread, &mut after, previous, a["windowed"] == true)?;
+    // Only the native window opts in. A page reset or a service restart
+    // always sends the complete run list along with the fresh history.
+    let runs_after = (after.is_some() && a["run_deltas"] == true).then_some(previous);
+    let selection = if runs_after.is_some() {
+        // Stages of live runs also depend on calls, jobs and open questions.
+        "rowid IN (
+            SELECT rowid FROM runs WHERE thread=?1 AND status IN ('ready','running','paused','waiting')
+            UNION ALL
+            SELECT r.rowid FROM run_edits d CROSS JOIN runs r ON r.id=d.run
+            WHERE d.cursor>?2 AND r.thread=?1
+        )"
+    } else {
+        "thread=?1"
+    };
+    let query = format!(
+        "SELECT json_object('id',id,'thread',thread,'parent',parent,'root_run',root_run,'status',status,'revision',revision,
         'model',model,'context_window',context_window,
         'started',started,'ended',ended,'mode',mode,'effort',effort,
         'speed',(SELECT coalesce(json_extract(e.data,'$.speed'),if(json_extract(e.data,'$.fast'),'priority')) FROM events e
@@ -835,42 +859,43 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
             AND e.kind='status' AND json_extract(e.data,'$.phase')='waiting' ORDER BY e.id DESC LIMIT 1
         ) END,
         'error',error,'deadline',deadline,'usage',json_object('input',input,'output',output,'cached',cached,'missing',missing))
-        FROM runs WHERE thread=? ORDER BY rowid",
-        [thread],
-    )?;
-    let chat_usage = usage::summarize(&db, &mut runs)?;
+        FROM runs WHERE {selection} ORDER BY rowid"
+    );
+    let mut runs = if let Some(previous) = runs_after {
+        rows(&db, &query, params![thread, previous])?
+    } else {
+        rows(&db, &query, [thread])?
+    };
+    usage::measure(&db, &mut runs)?;
     for run in &mut runs {
         if let Some(stage) = activity::stage(&db, run)? {
             run["stage"] = json!(stage);
         }
     }
-    let context = if let Some(root) = runs.iter().rev().find(|r| r["parent"].is_null()) {
-        // While a follow-up is starting, keep showing the last measured input
-        // with that request's own model and window. Edits have no token meter.
-        let measured = runs
-            .iter()
-            .rev()
-            .find(|r| r["parent"].is_null() && r["usage"]["last_input"].is_u64())
-            .unwrap_or(root);
-        let last = inference::last_request(
-            &db,
-            s(&measured["id"]),
-            measured["model"].as_str(),
-            measured["context_window"].as_u64(),
-        )?;
+    // The most recent measured model can belong to an older, unchanged
+    // root. Do not derive the context ring from a partial run list.
+    let root = find(
+        &db,
+        "SELECT id FROM runs WHERE thread=? AND parent IS NULL ORDER BY rowid DESC LIMIT 1",
+        [thread],
+    )?;
+    let context = if let Some(root) = root {
+        let (id, model, window): (String, Option<String>, Option<u64>) = db.prepare_cached(
+            "SELECT id,model,context_window FROM runs WHERE id=coalesce((
+                 SELECT id FROM runs r WHERE thread=?1 AND parent IS NULL
+                 AND EXISTS(SELECT 1 FROM requests WHERE run=r.id AND kind='model' AND input IS NOT NULL)
+                 ORDER BY rowid DESC LIMIT 1
+             ),?2)"
+        )?.query_row(params![thread, root], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let last = inference::last_request(&db, &id, model.as_deref(), window)?;
         let revision: i64 = db.query_row(
             "SELECT coalesce(max(revision),0) FROM memory_revisions
              WHERE thread=?1 AND project=(SELECT coalesce(project,'chat:'||id) FROM threads WHERE id=?1)",
             [thread], |row| row.get(0))?;
-        json!({"run":root["id"],"revision":revision,"last_request":last,"chat_usage":chat_usage})
+        json!({"run":root,"revision":revision,"last_request":last})
     } else {
         Value::Null
     };
-    let previous = a["cursor"].as_i64().unwrap_or_default();
-    let mut after = a["after_event"].as_i64().filter(|n| {
-        *n > 0 && thread == a["thread"].as_str() && (app.instance..cursor).contains(&previous)
-    });
-    let page = history::snapshot(&db, thread, &mut after, previous, a["windowed"] == true)?;
     let subagents = activity::subagents(&db, thread)?;
     let followups = followups::list(&db, thread)?;
     let pending_pastes = rows(
@@ -888,24 +913,32 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     )?;
     let schedules = helix_calendar::command(&db, "list", json!({}), now())?;
     let approvals = approvals::pending(&db)?;
-    let bytes: i64 = db.query_row(
-        "SELECT coalesce(sum(bytes),0) FROM memory_blocks",
-        [],
-        |r| r.get(0),
-    )?;
+    let bytes: i64 = db.query_row("SELECT bytes FROM archive_size", [], |r| r.get(0))?;
     let bytes = bytes
         + ["history.sqlite3", "history.sqlite3-wal"]
             .iter()
             .filter_map(|file| app.root.join(file).metadata().ok())
             .map(|m| m.len() as i64)
             .sum::<i64>();
-    let profiles = app.profiles.lock().clone();
-    Ok(
-        json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,"has_earlier":after.is_none().then_some(page.earlier),
-        "projects":projects,"threads":threads,"thread":thread,"runs":runs,"events":page.events,
-        "context_state":context,
-        "subagents":subagents,"background_commands":background_commands,"followups":followups,"pending_pastes":pending_pastes,
-        "questions":questions,"approvals":approvals,"artifacts":page.artifacts,"schedules":schedules,"wake":app.wake.lock().clone(),
-        "provider":profiles["provider"],"gmail":profiles["gmail"],"bytes":bytes,"fixture":app.fixture}),
-    )
+    let profiles = app.profiles.lock();
+    let mut reply = json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,
+        "runs_after":runs_after,"page_events":history::MAX_EVENTS,"has_earlier":after.is_none().then_some(page.earlier),
+        "thread":thread,"wake":*app.wake.lock(),"provider":profiles["provider"],
+        "gmail":profiles["gmail"],"bytes":bytes,"fixture":app.fixture});
+    // Move large arrays into the reply. json! on an existing Value tree
+    // serializes every string and map into a second allocation.
+    reply["projects"] = Value::Array(projects);
+    reply["threads"] = Value::Array(threads);
+    reply["runs"] = Value::Array(runs);
+    reply["events"] = Value::Array(page.events);
+    reply["context_state"] = context;
+    reply["subagents"] = Value::Array(subagents);
+    reply["background_commands"] = Value::Array(background_commands);
+    reply["followups"] = Value::Array(followups);
+    reply["pending_pastes"] = Value::Array(pending_pastes);
+    reply["questions"] = Value::Array(questions);
+    reply["approvals"] = Value::Array(approvals);
+    reply["artifacts"] = Value::Array(page.artifacts);
+    reply["schedules"] = schedules;
+    Ok(reply)
 }

@@ -511,21 +511,23 @@ fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 /// Load this description only when the model asks for local tools.
 pub fn help() -> Value {
     json!({
-        "bash": {"op":"bash", "command":"Bash script, -e and pipefail", "stdin":"optional",
-                 "interactive":"true to keep stdin open", "timeout_secs":"optional positive seconds, omitted for no timeout"},
-        "code": {"op":"code", "script":"JavaScript async function body. bash(command) returns combined output, patch(unifiedDiff) edits one file. tool(name, args = {}) calls any Helix function synchronously and returns its JSON result. Exceptions stop the script unless caught. For an uncertain action use error.operation_id to reconcile it before retrying. Check result fields such as ok and retry_allowed before continuing. print(value) or return a value. Optional timeout_secs applies to the whole script.",
-                 "example":"const stats = tool('memory', {op:'stats'}); return {stats, jobs:tool('jobs')}",
-                 "wait":"In foreground code, tool('wait', args) returns immediately and registers a chat wait after the turn. In background code it blocks only that script and returns resumed_by and optional source. An answer signal conveys no choice or permission."},
-        "patch": {"op":"patch", "patch":"Unified diff for one existing UTF-8 project file, with --- a/path and +++ b/path headers. Each @@ -start,count +start,count @@ header must give the hunk's current line numbers and exact counts. Context and removed lines must match the file exactly, including whitespace. Hunks go in file order without overlaps. A failed patch changes nothing and shows the current lines. Create, rename or delete files with bash."},
-        "image": {"op":"image", "path":"PNG, JPEG, GIF or WebP path up to 12 MiB."},
-        "fetch": {"op":"fetch", "tool":"cargo", "update":"optional true to let cargo change versions already in Cargo.lock", "about":"Download the project's dependencies from crates.io without running project code (no build scripts). Then build and test offline."},
-        "wait_file": {"op":"wait_file", "path":"Wait for a regular file to appear and remain stable for 250 ms", "timeout_secs":"optional positive seconds"},
-        "paths":"image and wait_file accept absolute paths, project-relative paths including .., ~/Desktop, $HELIX_SCRATCH and $TMPDIR.",
-        "jobs": [{"job":"ID","stdin":"text", "eof":true}, {"job":"ID","signal":"INT | TERM | KILL"}],
-        "context":"When HELIX_CONTEXT_DIR is set, memory.md and context.json in that folder hold your editable notes and selection.",
-        "scratch":"Use $HELIX_SCRATCH to share temporary files across jobs in this run. $TMPDIR is the usual system temporary directory for tools and sockets. Save final work in the project.",
-        "environment":"Commands start in the project with your shell environment, network, developer tools and Git access. Subagents share project files.",
-        "limits":"A command stops when its output exceeds 128 MiB. In protected mode it also stops when the disk is almost full, and every process it started ends with it.",
-        "background":"Use background:true for long commands such as curl -fL -o report.csv 'https://example.org/report.csv?year=2026'. Call wait with the returned job ID to resume on completion. Keep the command in the foreground inside its job."
+        "bash": {
+            "example": {"op":"bash","command":"cat","stdin":"hello\n","background":true},
+            "input":"Bash -e -o pipefail in the project. Optional stdin text. interactive:true queues a job with piped input. Use jobs with {job,stdin} and close with eof:true."
+        },
+        "background":"Use background:true without shell &. Call wait with {for:'job:ID'} using the returned job ID. Optional timeout_secs (positive integer) covers the whole job.",
+        "code": {
+            "example": {"op":"code","script":"return {dir:bash('pwd').trim(), jobs:tool('jobs').jobs.length}"},
+            "script":"QuickJS async body. Synchronous bash(command) returns combined text, patch(diff) an edit summary and tool(name,args={}) a JSON result. Use print(value) or return for selected output.",
+            "errors":"bash and patch throw on failure. Check tool results for error, ok and retry_allowed. On dispatch exceptions, check error.operation_id before retrying. Edits persist.",
+            "wait":"Foreground tool('wait',args) registers a chat wait and returns immediately. In background code it suspends only the script and returns resumed_by and optional source. An answer event grants no permission."
+        },
+        "patch":"{op:'patch',patch:diff} edits one existing UTF-8 file. Use --- a/path, +++ b/path and ordered @@ -start,count +start,count @@ hunks. Match line numbers, counts and whitespace exactly. Create, rename or delete with Bash.",
+        "image":"{op:'image',path} foreground only. PNG, JPEG, GIF or WebP up to 12 MiB.",
+        "wait_file":"{op:'wait_file',path} queues a job until a regular file is stable for 250 ms.",
+        "paths":"Use project paths or $HELIX_SCRATCH across jobs. Outside protected mode, image and wait_file also accept absolute paths, .., ~, $HOME and $TMPDIR.",
+        "fetch":"{op:'fetch',tool:'cargo'} downloads Rust dependencies without running project code. In protected mode, fetch from crates.io and set update:true only for changes to locked versions.",
+        "context":"If set, $HELIX_CONTEXT_DIR holds memory.md and context.json. Use the memory tool to edit protected notes.",
+        "output":"Check ok, exit_code and preview. Use memory read with source_id for omitted text. Jobs stop above 128 MiB of output or, in protected mode, on low disk space."
     })
 }

@@ -53,7 +53,7 @@ import SwiftUI
                     .id(session.threadID)
             case .usage:
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 15) {
+                    LazyVStack(alignment: .leading, spacing: 15) {
                         usage
                     }
                     .labeledContentStyle(HelixFigure())
@@ -108,13 +108,16 @@ import SwiftUI
     private var activityPanel: some View {
         ZStack(alignment: .top) {
             // Keep the list's scroll position on Back.
-            HelixFadingScroll { HelixActivityList(session: session) }
-                .id(session.threadID)
-                .opacity(selected == nil ? 1 : 0)
-                .offset(x: selected == nil ? 0 : -18)
-                .accessibilityHidden(selected != nil)
-                .disabled(selected != nil)
-                .allowsHitTesting(selected == nil)
+            HelixFadingScroll {
+                HelixActivityList(session: session, hidden: selected != nil).equatable()
+            }
+            .transformEnvironment(\.helixWindowVisible) { if selected != nil { $0 = false } }
+            .id(session.threadID)
+            .opacity(selected == nil ? 1 : 0)
+            .offset(x: selected == nil ? 0 : -18)
+            .accessibilityHidden(selected != nil)
+            .disabled(selected != nil)
+            .allowsHitTesting(selected == nil)
             if let selected {
                 page(selected)
                     .id(selected.id)
@@ -141,9 +144,7 @@ import SwiftUI
     }
 
     @ViewBuilder private func shell(_ saved: HelixOperation) -> some View {
-        if session.current, let run = session.runs.first(where: {
-            $0.recordID == saved.event.string("run") && $0.string("thread") == session.threadID
-        }) {
+        if let run = session.run(id: saved.event.string("run")), run.string("thread") == session.threadID {
             let current = saved.latest(in: session, run: run)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -219,7 +220,7 @@ import SwiftUI
                     Spacer()
                     if ["ready", "running"].contains(run.string("status")) {
                         let work = run.string("parent").isEmpty ? HelixWorkingStatus.background(in: session) : ""
-                        let progress = HelixRunProgress.live(run, history: session.snapshot.rows("events"), background: work)
+                        let progress = HelixRunProgress.live(run, history: session.events, background: work)
                         Text(progress.label).foregroundStyle(.secondary)
                     } else {
                         Text(run.string("status").capitalized).foregroundStyle(.secondary)
@@ -272,7 +273,7 @@ private struct HelixFigure: LabeledContentStyle {
     private var job: String { data.string("job") }
     private var liveJob: HelixObject? {
         guard session.current, session.connected, !job.isEmpty,
-              session.runs.contains(where: { $0.recordID == run && $0.isActive }) else { return nil }
+              session.run(id: run)?.isActive == true else { return nil }
         return session.snapshot.rows("background_commands").first {
             $0.recordID == job && $0.string("run") == run && $0.string("status") == "running" && $0.flag("controllable")
         }
@@ -438,7 +439,7 @@ private struct HelixFigure: LabeledContentStyle {
     private var effectiveStatus: String {
         let reported = event.object("data").string("status")
         guard reported == "running" else { return reported }
-        guard let owner = session.runs.last(where: { $0.recordID == event.string("run") }) else { return "unknown" }
+        guard let owner = session.run(id: event.string("run")) else { return "unknown" }
         switch owner.string("status") {
         case "cancelled", "failed": return owner.string("status")
         case "completed": return "unknown"

@@ -233,8 +233,41 @@ struct BrowserChecks {
             return
         }
         try require(!String(describing: initial).contains("sensitive-fixture"), "A protected value escaped")
+        let controls = initial["elements"] as? [[String: Any]]
+        let unavailable = controls?.first { $0["label"] as? String == "Unavailable" }
+        try require(unavailable?["disabled"] as? Bool == true && unavailable?["id"] == nil,
+                    "A control in a disabled fieldset appeared usable")
+        _ = try await tab.web.evaluateJavaScript("""
+            const card = document.createElement('div');
+            card.style.cssText = 'position:relative;width:200px;height:50px';
+            card.setAttribute('role', 'button');
+            card.setAttribute('aria-label', 'Card');
+            card.innerHTML = '<button style="width:100%;height:100%">Inside</button>';
+            card.onclick = () => card.dataset.opened = 'yes';
+            document.body.append(card);
+            card.insertAdjacentHTML('afterend',
+                '<div style="width:240px;text-indent:190px;font:20px/48px monospace">' +
+                '<a role="link" aria-label="Wrapped">ABC DEF</a></div>');
+            """)
+        let nested = try await action("click", extra: ["element": handle("Card")])
+        try require(nested["ok"] as? Bool == false, "Clicked through an independent child button")
+        _ = try await tab.web.evaluateJavaScript("card.firstChild.style.width = '65%'; void 0")
+        let partial = try await action("click", extra: ["element": handle("Card")])
+        try require(partial["ok"] as? Bool == true, "A partially covered card was unreachable")
+        let openedCard = try await tab.web.evaluateJavaScript("card.dataset.opened")
+        try require(openedCard as? String == "yes", "The visible card did not receive the click")
+        let wrapped = try await action("click", extra: ["element": handle("Wrapped")])
+        try require(wrapped["ok"] as? Bool == true, "Missed a link wrapping across two lines")
+        let details = try await handle("Details")
+        _ = try await tab.web.evaluateJavaScript("document.querySelector('#details').value += 'y'; void 0")
+        let expanded = try await action("type", extra: ["element": details, "text": "Wrong replacement"])
+        try require(expanded["ok"] as? Bool == false, "Overwrote text appended beyond the handle limit")
+        let submitter = try await handle("Submit")
+        _ = try await tab.web.evaluateJavaScript("document.querySelector('#submitter').formAction = '/second'")
+        let changedTarget = try await action("click", extra: ["element": submitter])
+        try require(changedTarget["ok"] as? Bool == false, "Accepted a changed form destination")
         let form = try await action("snapshot", extra: ["rect": NSNull()])
-        try require(form["image_base64"] is String, "A visible masked password field blocked the screenshot")
+        try require(form["image_base64"] is HelixSnapshotPayload, "A visible masked password field blocked the screenshot")
         let link = try await handle("Action")
         let clickedAction = try await action("click", extra: ["element": link])
         try require(clickedAction["ok"] as? Bool == true, "A JavaScript link could not be clicked")
@@ -262,7 +295,7 @@ struct BrowserChecks {
         let checked = try await action("read")
         try require((checked["text"] as? String)?.contains("Correct field") == true, "The form did not confirm its values")
         let shot = try await action("snapshot", extra: ["rect": ["x": 0, "y": 0, "width": 150, "height": 100]])
-        try require(shot["image_base64"] is String, "No image from the controlled area")
+        try require(shot["image_base64"] is HelixSnapshotPayload, "No image from the controlled area")
         print("Verified live — WebKit form, editable region, stale control rejection, protected field, iframe snapshot")
         func waitForPage(_ path: String) async throws {
             for _ in 0..<200 {
@@ -348,6 +381,24 @@ struct BrowserChecks {
             }
             return result
         }
+        #if HELIX_BROWSER_LOAD
+        for _ in 0..<12 { _ = await run("read", target) }
+        var updates = 0
+        let counter = broker.objectWillChange.sink { _ in updates += 1 }
+        for _ in 0..<3 {
+            updates = 0
+            let start = ProcessInfo.processInfo.systemUptime
+            let cpu = clock()
+            for _ in 0..<300 {
+                let reply = await run("read", target)
+                try require(reply["ok"] as? Bool == true, "The benchmark lost browser control")
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            let seconds = Double(clock() - cpu) / Double(CLOCKS_PER_SEC)
+            print("300 reads, \(updates) broker updates, \(seconds) s client CPU, \(elapsed) s elapsed")
+        }
+        counter.cancel()
+        #endif
         let draft = await run("read", target)
         guard let fields = draft["elements"] as? [[String: Any]],
               let initial = fields.first(where: { $0["label"] as? String == "Name" })?["id"] as? String else {
@@ -477,9 +528,11 @@ struct BrowserChecks {
                     "A handoff left a browser script waiting")
         broker.resume()
         window.orderOut(nil)
+        let before = broker.tabs.map(\.id)
         let hidden = await run("open", ["url": root + "/hidden"])
-        try require(hidden["ok"] as? Bool == false && broker.current?.web.url == nil && !broker.paused,
-                    "A hidden client started navigation or paused all controls")
+        try require(hidden["ok"] as? Bool == false && broker.current === tab &&
+                    broker.tabs.map(\.id) == before && !broker.paused,
+                    "Opening a hidden browser leaked a new tab, changed selection or paused controls")
         try require(!requestedActivation, "An agent tried to bring Helix to the front")
         await broker.clearProfile()
         try require(broker.tabs.isEmpty && broker.current == nil && !broker.isPresented, "Clearing left browser tabs behind")
@@ -527,27 +580,63 @@ struct BrowserChecks {
         }
         try await Task.sleep(for: .milliseconds(300))
         let capture = CommandLine.arguments.contains("--capture-fixture") && CGPreflightScreenCaptureAccess()
-        let id = try await field("Original")
+        let first = try await run("read")
+        guard let firstHeight = first["window_height"] as? CGFloat else { throw HelixBrowserError("Missing form size") }
+        let secure = try await run("inspect", ["x": 150, "y": firstHeight - 69])
+        let masked = secure["elements"] as? [[String: Any]]
+        try require(masked?.count == 1 && masked?.first?["role"] as? String == "protected" &&
+                    masked?.first?["id"] == nil && masked?.first?["value"] == nil,
+                    "A point inspection exposed a protected field")
+        let inspected = try await run("inspect", ["x": 150, "y": firstHeight - 149])
+        guard let items = inspected["elements"] as? [[String: Any]], items.count == 1,
+              items[0]["value"] as? String == "Original", let id = items[0]["id"] as? String else {
+            throw HelixBrowserError("Point inspection missed the first field")
+        }
         let changed = try await run("type", ["element": id, "text": "Ada"])
         try require(changed["matches"] as? Bool == true, "Actual AX change not confirmed")
+        let controls = try await run("read")["elements"] as? [[String: Any]]
+        guard let checkbox = controls?.first(where: { $0["role"] as? String == "AXCheckBox" }),
+              checkbox["value"] as? String == "0", let checkboxID = checkbox["id"] as? String else {
+            throw HelixBrowserError("Missing checkbox state")
+        }
+        try Data().write(to: scratch.appendingPathComponent("toggle"))
+        let toggled = scratch.appendingPathComponent("toggled")
+        for _ in 0..<100 {
+            if FileManager.default.fileExists(atPath: toggled.path) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try require(FileManager.default.fileExists(atPath: toggled.path), "Fixture did not toggle the checkbox")
+        let retry = try await run("click", ["element": checkboxID])
+        try require(retry["ok"] as? Bool == false, "Accepted an outdated checkbox state")
         let stale = try await field("Ada")
         try Data().write(to: scratch.appendingPathComponent("switch"))
         try await Task.sleep(for: .milliseconds(400))
         let wrong = try await run("type", ["element": stale, "text": "Wrong field"])
         try require(wrong["ok"] as? Bool == false, "Focus change accepted a stale field")
-        if capture {
-            let screenshot = try await run("snapshot", ["rect": ["x": 12, "y": 24, "width": 200, "height": 60]])
-            try require(screenshot["image_base64"] is String && screenshot["width"] as? Int == 200 &&
-                        screenshot["height"] as? Int == 60,
-                        (screenshot["error"] as? String) ?? "Unexpected screenshot dimensions")
-            print("Verified live — 200 × 60 crop from an isolated window with more than 320 controls")
-        }
         let read = try await run("read")
         guard let rows = read["elements"] as? [[String: Any]],
               let height = read["window_height"] as? CGFloat,
               let field = rows.first(where: { $0["value"] as? String == "Replace me" }),
               let x = field["x"], let y = field["y"] else {
             throw HelixBrowserError("The second field has no click coordinates.")
+        }
+        if capture {
+            let area = ["x": 50, "y": height - 75, "width": 200, "height": 60]
+            let screenshot = try await run("snapshot", ["rect": area, "compare": "start"])
+            try require(screenshot["image_base64"] is HelixSnapshotPayload && screenshot["width"] as? Int == 200 &&
+                        screenshot["height"] as? Int == 60,
+                        (screenshot["error"] as? String) ?? "Unexpected screenshot dimensions")
+            guard let payload = screenshot["image_base64"] as? HelixSnapshotPayload,
+                  let bytes = Data(base64Encoded: payload.base64),
+                  let bitmap = NSBitmapImageRep(data: bytes),
+                  let center = bitmap.colorAt(x: 100, y: 30)?.usingColorSpace(.sRGB),
+                  center.greenComponent > 0.8, center.redComponent < 0.65, center.blueComponent < 0.65 else {
+                throw HelixBrowserError("Snapshot pixels missed the window-relative scroll target")
+            }
+            guard let token = screenshot["snapshot_id"] as? String else { throw HelixBrowserError("No snapshot ID") }
+            let repeated = try await run("snapshot", ["rect": area, "compare": token])
+            try require(repeated["unchanged"] as? Bool == true, "The static scroll target changed")
+            print("Verified live — 200 × 60 crop from an isolated window with more than 320 controls")
         }
         let wheel = try await run("scroll", ["x": 150, "y": height - 45, "dx": -12, "dy": 48, "element": NSNull()])
         try require(wheel["posted"] as? Bool == true, wheel["error"] as? String ?? "Wheel event failed")

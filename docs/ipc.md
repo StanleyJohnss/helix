@@ -10,24 +10,25 @@ The interface asks for `snapshot` with `windowed:true`, optionally a thread ID. 
 
 ```text
 {
-  cursor, thread?, events_after?, has_earlier?,
+  cursor, thread?, events_after?, runs_after?, page_events, has_earlier?,
   context_state?:{run,revision,last_request:{run,model?,window_source,context_window?,input_tokens?,
                   cached_tokens?,output_tokens?,cache_share?,remaining?,reserve?,near_limit?}},
   projects:[{id,name,path,created}], threads:[{id,project,standalone,task_folder?,can_assign,empty,title,updated,status,last_run?,pinned,pinned_at}],
-  runs:[{id,thread,parent?,revision,status,stage?,started,ended?,mode,model?,effort?,account,gmail?,cwd,error?,deadline?,
-         wait_for?,wake_at?,wait_note?,wait_id?,usage:{input,output,cached,missing,requests,duration_ms,last_input?}}],
+  runs:[{id,thread,parent?,root_run,revision,status,stage?,started,ended?,mode,model?,effort?,account,gmail?,cwd,error?,deadline?,
+         wait_for?,wake_at?,wait_note?,wait_id?,usage:{input,output,cached,missing,requests,duration_ms,last_input?,cache_reported,estimated_cost_usd?}}],
   events:[{id,run,kind,text,at,data}],
   subagents:[{id,run,parent,status,title,summary,started,ended,event,timeline}],
   followups:[{id,run,account,revision,text,files?,status,at}], pending_pastes:[path],
   background_commands:[{id,run,status,title,summary,started,ended?,event,controllable,interactive}],
   questions:[{id,run,thread,status,items,answers?}],
   artifacts:[{artifact_id,run,revision,manifest,state}],
-  schedules, wake, provider, gmail, update, bytes, fixture
+  approvals, schedules, wake, provider, gmail, update, bytes, fixture
 }
 ```
 
 - On an unchanged cursor the reply is just `{cursor,unchanged:true}`. Reset the cursor on thread changes. A full window contains the latest 500 events or roughly 4 MiB, whichever comes first. A single large event remains whole. `history.before {thread,before}` returns strictly older `events` in ascending ID order, their `artifacts`, the thread and `has_earlier`. Use the first loaded event ID as the exclusive boundary.
 - For live updates send the last `cursor` and `after_event` together. If the reply's `events_after` matches the last loaded event, merge changed rows by event ID and artifact ID. Streaming text updates in place. Changing a chart selection marks its event as changed. On a service restart or an oversized delta, expect a new full window. The service also accepts full unwindowed reads for small test harnesses.
+- A client that already has the full list of runs can pass `run_deltas:true` with both event cursors. When `runs_after` matches the previous cursor and the event boundary matches, replace runs by ID and append new IDs in response order. This includes all live runs and any changed terminal runs, even when a title request finishes late. A missing or null `runs_after` means replace the entire list. Each run carries its `root_run` so the run map and request count refer to the same task. The optional `page_events` tells clients how many events fit on one page before the byte limit.
 - Runs cover the current thread, including child agents. Questions include current-thread records and outstanding decisions in other chats, independently of event pages. Only the selected chat's pending card appears above the composer. The service binds answers to the original owner. It rejects stale decisions.
 - Each thread reports its latest root run ID as `last_run`. Only a completed root can show a new result. The UI keeps the last viewed ID per chat locally so that pinning, renaming or a child finishing never marks a result unread.
 - `context_state` identifies the latest root and the conversation’s current memory revision. Its `last_request` is the last measured main model input in this chat, which may belong to a previous root. Separate research and title requests do not measure that window. `cache_share` is a fraction of input. `window_source` is `catalog`, `reference` (Astra only) or `unknown`. A local edit leaves the last reported token count unchanged.
@@ -67,7 +68,7 @@ The interface asks for `snapshot` with `windowed:true`, optionally a thread ID. 
 | `source`, `command.full` | Supply run and source ID. Text source offsets are one-based line numbers. Full commands must match an archived command reference. The service verifies files off the database lock and checks ownership again before returning data. [Archive scope](../crates/memory/README.md) includes shared project conversations, research, ancestor sources and descendant files. |
 | `artifact_state` | Supply artifact ID, revision and validated local view state. No agent call results from a view change. |
 | `schedule.*`, `run.thread`, `wake.refresh` | See [schedule operations](../crates/calendar/README.md). On creation an omitted or null project uses `task-folder`. `schedule.run_now` returns task, run and thread IDs. `schedule.delete` removes a past task and its calendar history while retaining chats and working files. `schedule.history` adds a result preview and `usage` (input, output, cached, missing) for the scheduled run and its children. Later turns in the same chat have separate totals. Resolve a run to its thread or reconcile the existing wake plan. |
-| `provider.*`, `gmail.*` | See [ChatGPT](../crates/provider/README.md) and [Gmail](../crates/gmail/README.md). The [usage indicator](../macos/Settings/README.md) only reads the selected profile’s snapshot. |
+| `provider.*`, `gmail.*` | See [ChatGPT](../crates/provider/README.md) and [Gmail](../crates/gmail/README.md). Opening [Usage](../macos/Settings/README.md) reads the selected profile’s snapshot. An explicit `provider.limits` check takes `account` and returns status with `limits_reported`. |
 | `broker.next`, `broker.reply` | Transport polls for session-bound native requests and cancellation and returns only the matching response. A mutating action enters the effects journal at dispatch. An explicit refusal records `rejected`. Missing confirmation after dispatch records `unknown`. No UI means no desktop input. |
 | `update.check`, `update.install`, `update.cancel`, `update.healthy` | Check a signed channel, wait for a safe restart point, cancel a queued restart, or acknowledge that the replacement window has applied its first snapshot. The service reads the caller PID from the verified socket. [Update protocol](../crates/updater/README.md). |
 | `service.status` | Return `{running}` for the current session. The interface probes the existing socket without starting a service, registering a login item or asking for account data. |

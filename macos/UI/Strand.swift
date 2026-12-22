@@ -82,15 +82,13 @@ struct HelixStrand: View {
         // shape is drawn over it. A row that scrolls in shows its final shape.
         ZStack {
             if state == .run {
-                HelixTurning(hue: hue, tone: onSelection, moving: !reduceMotion)
-                    .transition(.modifier(active: HelixFlat(amount: 0), identity: HelixFlat(amount: 1)))
-            } else if state == .ask {
-                ZStack {
-                    Circle().fill(color).frame(width: 12, height: 12)
-                    Text(verbatim: "?").font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(onSelection == nil ? Color.helixSidebar : .helixRowSelection)
+                HelixVisibleMotion { visible in
+                    HelixTurning(hue: hue, tone: onSelection, moving: visible && !reduceMotion)
                 }
-                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                .transition(.modifier(active: HelixFlat(amount: 0), identity: HelixFlat(amount: 1)))
+            } else if state == .ask {
+                Circle().fill(color).frame(width: 7, height: 7)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
             } else {
                 HelixStrandMark(state: state, machine: hue == .machine)
                     .stroke(color, style: StrokeStyle(lineWidth: HelixStyle.current.strand, lineCap: .round, lineJoin: .round))

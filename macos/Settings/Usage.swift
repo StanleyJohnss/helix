@@ -66,7 +66,7 @@ struct HelixUsageControl: View {
     private let paused: Bool
     private let check: CheckLimits?
     private let reset: Date?
-    private let chat: HelixObject
+    private let runs: [HelixObject]
     private let reading: ContextReading
     private let compact: Compaction?
     private let showMemory: (() -> Void)?
@@ -74,7 +74,7 @@ struct HelixUsageControl: View {
     @State private var usageOpen = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(provider: HelixObject, context: HelixObject, compact: Compaction?,
+    init(provider: HelixObject, context: HelixObject, runs: [HelixObject], compact: Compaction?,
          check: CheckLimits? = nil, showMemory: (() -> Void)? = nil) {
         let connected = provider.flag("connected") && !provider.flag("pending_removal")
         account = connected ? provider["account"] as? String : nil
@@ -83,7 +83,7 @@ struct HelixUsageControl: View {
         let seconds = provider.number("usage_resets_at")
         reset = seconds > 0 ? Date(timeIntervalSince1970: Double(seconds)) : nil
         self.check = check
-        chat = context.object("chat_usage")
+        self.runs = runs
         reading = ContextReading(context)
         self.compact = compact
         self.showMemory = showMemory
@@ -102,7 +102,7 @@ struct HelixUsageControl: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            if account != nil || !chat.isEmpty {
+            if account != nil || !runs.isEmpty {
                 TimelineView(.explicit(report?.ticks ?? [.now])) { _ in
                     let now = Date.now
                     let windows = report?.current(at: now) ?? []
@@ -170,9 +170,9 @@ struct HelixUsageControl: View {
                 PlanReading(report: report, paused: paused, reset: reset, check: check)
                     .id(account)
             }
-            if !chat.isEmpty {
+            if let chat = ChatUsage(runs) {
                 if account != nil { Divider() }
-                chatDetails
+                chatDetails(chat)
             }
             if account != nil {
                 Divider()
@@ -197,27 +197,21 @@ struct HelixUsageControl: View {
         .meterPanel()
     }
 
-    private var chatDetails: some View {
-        let share = (chat["cache_share"] as? NSNumber)?.doubleValue
-        func count(_ key: String) -> String {
-            guard let value = (chat[key] as? NSNumber)?.int64Value else { return "—" }
-            return value.formatted()
-        }
-        let estimate = (chat["estimated_cost_usd"] as? NSNumber)?.doubleValue
-        return VStack(alignment: .leading, spacing: 8) {
+    private func chatDetails(_ chat: ChatUsage) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("This chat").font(.headline)
                 Spacer()
-                if chat.number("missing") > 0 {
+                if chat.partial {
                     Text("Partial data").font(.callout).foregroundStyle(.secondary)
                 }
             }
-            measure("Input tokens", value: count("input_tokens"))
-            measure("Cached input", value: count("cached_tokens"))
-            measure("Cache hit rate", value: share?.formatted(.percent.precision(.fractionLength(0...1))) ?? "—")
-            measure("Output tokens", value: count("output_tokens"))
-            measure("Est. token cost", value: estimate.map(Self.dollars) ?? "—")
-            if estimate != nil {
+            measure("Input tokens", value: chat.input?.formatted() ?? "—")
+            measure("Cached input", value: chat.cached?.formatted() ?? "—")
+            measure("Cache hit rate", value: chat.share?.formatted(.percent.precision(.fractionLength(0...1))) ?? "—")
+            measure("Output tokens", value: chat.output?.formatted() ?? "—")
+            measure("Est. token cost", value: chat.estimate.map(Self.dollars) ?? "—")
+            if chat.estimate != nil {
                 Text("At Standard API rates").font(.callout).foregroundStyle(.secondary)
             }
         }

@@ -39,7 +39,11 @@ class Fixture(BaseHTTPRequestHandler):
             <a href="OTHER_ORIGIN/linked">Other site</a>
             <a href="/dialog" target="_blank">Popup</a>
             <iframe srcdoc="Embedded content"></iframe>
+            <fieldset disabled><button>Unavailable</button></fieldset>
+            <textarea id="details" aria-label="Details"></textarea>
+            <form onsubmit="return false"><button id="submitter" formaction="/first">Submit</button></form>
             <script>
+            document.querySelector('#details').value = 'x'.repeat(8192);
             if (location.pathname === "/login") document.querySelector('a[href^="mailto:"]').click();
             document.querySelector('#check').onclick = () => {
                 const note = document.querySelector('[contenteditable]');
@@ -71,10 +75,12 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
             options.append(output)
         subprocess.run([runner, *options], check=True, timeout=20)
         sys.exit(0)
-    subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "HELIX_UI_TESTING",
+    load = ["-O", "-D", "HELIX_BROWSER_LOAD"] if "--window" in sys.argv and "--load" in sys.argv else []
+    subprocess.run(["xcrun", "swiftc", *load, "-parse-as-library", "-D", "HELIX_UI_TESTING",
                     "-target", platform.machine() + "-apple-macosx14.4",
-                    *sorted(browser.glob("*.swift")), *(browser.parent / "UI" / name for name in ("Palette.swift", "Theme.swift", "Surfaces.swift")),
-                    browser.parent / "UI/Support.swift",
+                    *sorted(browser.glob("*.swift")),
+                    *(browser.parent / "UI" / name for name in ("Palette.swift", "Theme.swift", "Surfaces.swift",
+                                                               "Motion.swift", "Icons.swift", "Support.swift")),
                     browser / "Tests/Fixture.swift", "-o", runner], check=True)
     subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "org.helix.fixture.web", runner], check=True)
     if "--mac" in sys.argv:

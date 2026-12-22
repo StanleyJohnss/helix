@@ -26,7 +26,7 @@ extension HelixUsageControl {
                 return (result as? HelixObject)?.flag("limits_reported") == true
             }
         }
-        self.init(provider: provider, context: context, compact: compact, check: check,
+        self.init(provider: provider, context: context, runs: session.runs, compact: compact, check: check,
                   showMemory: compact == nil ? nil : { session.inspector = .memory(.current) })
     }
 }

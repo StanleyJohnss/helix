@@ -38,6 +38,16 @@
                 <string>public.data</string>
             </array>
         </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>org.helix.heading</string>
+            <key>UTTypeDescription</key>
+            <string>Helix sidebar heading</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+            </array>
+        </dict>
     </array>
     <key>NSAccessibilityUsageDescription</key>
     <string>Helix can inspect and interact with the app you select.</string>

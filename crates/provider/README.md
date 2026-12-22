@@ -46,7 +46,7 @@ For run-level usage, retain an `Attempts::default()` handle and call `respond_tr
 
 Token totals include child requests, admission retries and interrupted attempts. Missing fields are tracked separately. Cached tokens already count toward input. The displayed fraction is the sum of reported cached tokens divided by the sum of known input tokens. It is absent when no cache information or no positive input count exists.
 
-Before streaming, the adapter retries temporary admission failures up to twice with increasing delays. These include non-quota HTTP 429 and HTTP 500, 502, 503 and 504. HTTP 401 permits one renewal per operation, even before the saved expiry. Concurrent failures for the same credential pair share a renewal. A started stream, a transport interruption or an HTTP failure reporting output or usage never triggers a replay. A transient outage does not disable Persistent or web search.
+Before streaming, the adapter retries temporary admission failures up to twice with increasing delays. These include non-quota HTTP 429 and HTTP 500, 502, 503 and 504. HTTP 401 permits one renewal per operation, even before the saved expiry. Concurrent failures for the same credential pair share a renewal. After a successful HTTP status the adapter releases the input and instructions before reading the stream. It only retries admission failures before work starts. When a connection drops, the [service](../../src/runtime.rs) can schedule a new model request using the archived conversation, including any messages received while waiting to reconnect. A transient outage does not disable Persistent or web search.
 
 ## Reasoning and plan data
 

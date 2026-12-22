@@ -6,66 +6,89 @@ use std::time::Instant;
 
 mod code;
 
-fn tool(name: &str, description: &str) -> Value {
+// Declare common arguments, leaving each operation's other fields open.
+// The same dispatcher accepts calls from the model and from Code Mode.
+fn tool(name: &str, description: &str, properties: Value) -> Value {
     json!({"type":"function","name":name,"description":description,"strict":false,
-        "parameters":{"type":"object","properties":{
-            "status":{"type":"string","description":"Optional short progress phrase for the user, e.g. Checking the chat layout. Describe the action, without private details."}
-        },"additionalProperties":true}})
+        "parameters":{"type":"object","properties":properties,"additionalProperties":true}})
 }
 
 pub fn definitions(r: &Run) -> Vec<Value> {
+    let text = json!({"type":"string"});
     let mut list = vec![
-        tool("help", "Pass {name} for one tool's fields and constraints."),
+        tool(
+            "help",
+            "Tool name for details. Optional topic for a workspace op or screen surface.",
+            json!({"name":text,"topic":text}),
+        ),
         tool(
             "ask",
-            "Nonblocking. {questions:[{id,title,options?:[string],recommended?:string}]}. Mark a recommendation only when useful. A receipt or a skipped item (null) conveys no choice or permission.",
+            "Ask asynchronously. Each question needs id and title, optional options and recommended. Continue independent work. Receipt or skipped answer grants no permission.",
+            json!({"questions":{"type":"array","items":{"type":"object"}}}),
         ),
         tool(
             "memory",
-            "Read sources or revise context. {op:index|search|read|bytes|image|edit|undo|restore|compact|history|stats}. Search project chats, research, parent sources and agent files with {query,regex?:true}. Read by id. Stats include token usage, cache share and ongoing work. See help.",
+            "Project history and context. op: index, search (query), read/bytes/image (id=source_id), stats, edit, undo, restore, compact, history.",
+            json!({"op":text,"id":text,"query":text}),
         ),
         tool(
             "artifact",
-            "Create an interactive reply. {type:html,title,description,data:{html,css?,js?}} runs self-contained HTML/CSS/JS/SVG inline. See help for saved state and native chart, diagram, simulation and mockup options.",
+            "Interactive reply with title, description and data. Types: html, chart, diagram, simulation, mockup.",
+            json!({"type":text,"title":text,"description":text,"data":{"type":"object"}}),
         ),
         tool(
             "wait",
-            "Resume this chat without polling. {for?:any|job|child|answer|job:ID|child:ID|timer,seconds?:integer,until?:local HH:MM or RFC3339,note?:short user-visible next step}. Use seconds or until, never both.",
+            "Suspend after this turn without polling. for: job:ID, child:ID, job, child, answer or any (default). Sleep: {for:'timer',seconds:60} or {until:'21:00'} Mac time. Optional note.",
+            json!({"for":text,"seconds":{"type":"integer"},"until":text}),
         ),
         tool(
             "jobs",
-            "List the status of owned work. {job:ID} returns that job's full result. Send input or a signal with {job:ID,stdin?,eof?,signal?:INT|TERM|KILL}.",
+            "List jobs and agents. Pass job ID for result or control with stdin, eof:true or signal (INT/TERM/KILL).",
+            json!({"job":text,"stdin":text,"signal":text}),
         ),
     ];
-    // Agents cannot start other agents.
     if r.parent.is_none() {
-        list.push(tool("agent", "Delegate parallel work to the same model in the same working directory, with the same tools. {task,files?:[path],budget?:integer}. Coordinate edits to shared files."));
+        list.push(tool(
+            "agent",
+            "Delegate a task in the shared workspace. Returns child ID.",
+            json!({"task":text}),
+        ));
     }
-    list.push(
-        tool("workspace", &format!("{} {{op:bash|code|patch|image|wait_file|fetch,command?,tool?:cargo,script?,patch?,path?,stdin?:string,interactive?:bool,background?:bool,timeout_secs?:integer}}. In code scripts, use bash(command), patch(diff), tool(name,args) for Helix tools, and print(value) or return. A patch is a unified diff that edits one existing UTF-8 file, with --- a/path, +++ b/path and @@ headers. Line numbers and context must match the current file exactly. Create, rename or delete files with bash. For downloads and long jobs use background:true, then wait for job:ID.", if r.protected {
-            "Run commands in a sandbox: the project folder, a private HOME and TMPDIR, no network and no access to the owner's other files. fetch needs the owner's approval and returns a job to wait for."
-        } else {
-            "Run commands with the owner's normal environment, files and network."
-        })),
-    );
-    // Protected mode keeps tools that reach the web, mail, other apps or future
-    // runs out of the request until permissions exist for them.
+    list.push(tool(
+        "workspace",
+        "op:'bash' takes command. op:'code' takes script (QuickJS body), e.g. return bash('pwd'). Sync bash(command), patch(diff), tool(name,args). Return or print selected output. Long commands and downloads: background:true (no &). Use returned job in wait {for:'job:ID'}. Also patch, image, wait_file, fetch (Cargo).",
+        json!({"op":text,"command":text,"script":text,"background":{"type":"boolean"}}),
+    ));
     if r.protected {
         return list;
     }
     list.extend([
-        tool("research", "Search the web. Write a query for the task. {query,focus?:overview|primary|latest|cross_check}."),
-        tool("extensions", "User and project skills (.helix/skills) and MCP servers (stdio or HTTP). Start with {op:catalog}. Each server keeps its session in this run."),
-        tool("screen", "Work in the Helix browser (including key and async js), the selected Chrome tab or a Mac app (focus or activate by bundle, scroll at x and y). See help for controls."),
-        tool("gmail", "Use the connected Gmail account for the task. See help. Perform requested changes directly. Check uncertain outcomes before retrying."),
+        tool("research", "Separate web search without chat history. Include context in query.", json!({"query":text})),
+        tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
+        tool(
+            "screen",
+            "Helix browser: {surface:'browser',action:'open',url} returns tab. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns bundle. Pass surface and tab or bundle to read, then click/type with fresh element IDs. Helix js takes script. Also key and snapshot. Verify changes.",
+            json!({"surface":text,"action":text,"tab":text,"bundle":text}),
+        ),
+        tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
+        tool("schedule", if r.standalone() {
+            "Schedule fresh chats sharing a new folder. Use help for timing."
+        } else {
+            "Schedule fresh chats in this project. Use help for timing."
+        }, json!({"title":text,"prompt":text})),
     ]);
-    let destination = if r.standalone() {
-        "The task gets its own working folder shared by its runs."
-    } else {
-        "Runs use this project."
-    };
-    list.push(tool("schedule", &format!("Create a scheduled task when requested. Include the prompt for each future run. {destination} See help.")));
     list
+}
+
+// Keep the full reference for callers without a topic or with an unknown one.
+fn focused_help(mut help: Value, topic: &Value, shared: &[&str]) -> Value {
+    if let Some(topic) = topic.as_str()
+        && let Some(fields) = help.as_object_mut()
+        && fields.contains_key(topic)
+    {
+        fields.retain(|key, _| key == topic || shared.contains(&key.as_str()));
+    }
+    help
 }
 
 pub fn status(args: &Value) -> Option<String> {
@@ -171,19 +194,26 @@ pub async fn execute(
         "help" => Ok(match required(&a, "name")? {
             "workspace" => {
                 let mut help = helix_worker::help();
+                let topic = &a["topic"];
                 if r.protected {
                     help["approval"] = json!(
-                        "fetch needs the owner's approval in Helix. The call returns a job at once; continue, then wait for job:ID. Commands cannot leave the sandbox. If one needs the network or the owner's other files, show the owner the exact command to run themselves."
+                        "Cargo fetch requires owner approval. If it returns a job, continue independent work then wait for job:ID."
                     );
                 }
-                help
+                let shared: &[&str] = match s(topic) {
+                    "bash" | "code" => &["background", "output"],
+                    "fetch" => &["approval"],
+                    "image" | "wait_file" => &["paths"],
+                    _ => &[],
+                };
+                focused_help(help, topic, shared)
             }
             "jobs" => json!({
                 "list":"Pass {} to see recent jobs with their status, source IDs and a short failure summary, plus subagents, open questions and this task's remaining budget.",
                 "result":"Pass {job:ID} for one job's full result. Read its complete output with memory read and the source_id.",
                 "input":"Send {job,stdin} to an interactive job. Include a newline when needed. Use {job,eof:true} to close stdin.",
                 "signal":"Use {job,signal} with INT, TERM or KILL to interrupt or stop one of your running jobs.",
-                "wait":"Pass {for:'job:ID'} or {for:'child:ID'} to wait for completion without polling."
+                "wait":"Call wait with {for:'job:ID'} or {for:'child:ID'} for completion without polling."
             }),
             "ask" => json!({
                 "questions":"Send 1 to 12 items with unique id and a clear title in the user's language. Free text is always available.",
@@ -199,9 +229,9 @@ pub async fn execute(
             "wait" => json!({
                 "local_time":chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
                 "persistent_deadline":r.deadline,
-                "event":"Use for:job or for:job:ID to resume on command completion or failure, child or child:ID for subagents. No polling needed.",
-                "timer":"Use until for the next HH:MM on this Mac or a future RFC3339 timestamp with an offset. Seconds is a relative timeout. Up to one year, before any Persistent deadline.",
-                "behavior":"Until alone waits for the timer. Otherwise the default is any event. With both an event and a timer, the first wins. User messages and answers can always wake you earlier. This never wakes the Mac.",
+                "event":"Set for to job, job:ID, child, child:ID, answer or any. Use the returned job or child ID. No polling.",
+                "timer":"Sleep with {for:'timer',seconds:60} or {until:'21:00'} (next local HH:MM or RFC3339 with offset). Use one time field, up to one year and before the Persistent deadline.",
+                "behavior":"seconds alone waits for any event or timeout. An event with a timeout resumes on the first. User input may wake the chat early. This never wakes the Mac.",
                 "note":"Briefly tell the user what you will do next in their language. Omit private details."
             }),
             "memory" => helix_memory::help(),
@@ -213,7 +243,20 @@ pub async fn execute(
                        "workspace":if r.standalone() { "A separate task folder shared by this schedule's runs. Include all instructions needed for a fresh start." } else { "The current project folder." }})
             }
             "artifact" => artifact::help(),
-            "screen" => serde_json::from_str(include_str!("../macos/Browser/help.json"))?,
+            "screen" => {
+                let topic = &a["topic"];
+                let shared: &[&str] = match s(topic) {
+                    "browser" => &["actions", "web", "key", "js", "snapshot"],
+                    "personal" => &["actions", "web"],
+                    "mac" => &["actions", "key", "snapshot"],
+                    _ => &["actions"],
+                };
+                focused_help(
+                    serde_json::from_str(include_str!("../macos/Browser/help.json"))?,
+                    topic,
+                    shared,
+                )
+            }
             "extensions" => helix_extensions::help(),
             "agent" => {
                 json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","results":"Use wait with child:ID. Commands and changes affect the same project immediately."})
@@ -609,20 +652,14 @@ async fn work(
     let spool = app.root.join("spool");
     fs::create_dir_all(&spool)?;
     let path = spool.join(id);
+    let op = s(&args["op"]).to_owned();
     let result = worker
-        .execute_with_tools(
-            id,
-            &r.cwd,
-            &path,
-            args.clone(),
-            cancel.clone(),
-            Some(&mut job),
-        )
+        .execute_with_tools(id, &r.cwd, &path, args, cancel.clone(), Some(&mut job))
         .await;
     app.unconfined.lock().remove(id);
     let mut data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
     job.finish(&mut data);
-    let image = args["op"] == "image" && data["ok"] == true;
+    let image = op == "image" && data["ok"] == true;
     let output = if path.is_file() {
         Some(sources::spool(app, r, &path, image, &mut data).await?)
     } else {
@@ -632,7 +669,7 @@ async fn work(
         let state = Run::get(db, &r.id)?;
         let history = state.context(db, &app.root)?;
         if let Some(file) = output {
-            let label = if image { "Image" } else { s(&args["op"]) };
+            let label = if image { "Image" } else { &op };
             data["source_id"] = json!(file.finish(&history, id, label, !image && !r.scheduled)?);
         }
         if let Some(notes) = notes

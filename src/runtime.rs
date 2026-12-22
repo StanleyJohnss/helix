@@ -33,29 +33,33 @@ fn claim(app: &App) -> Result<()> {
             return Ok(selected);
         }
         // At most 8 runs are active at once, however many are ready.
-        let mut running = db.query_row(
-            "SELECT count(*) FROM runs WHERE status='running'",
-            [],
-            |r| r.get::<_, usize>(0),
-        )?;
-        for run in rows(
-            db,
-            "SELECT json_quote(id) FROM runs WHERE status='ready' ORDER BY started,rowid",
-            [],
-        )? {
-            let id = s(&run);
-            if running >= MAX_RUNNING {
-                break;
+        let running: usize = db
+            .prepare_cached("SELECT count(*) FROM runs WHERE status='running'")?
+            .query_row([], |row| row.get(0))?;
+        let available = MAX_RUNNING.saturating_sub(running);
+        if available == 0 {
+            return Ok(selected);
+        }
+        {
+            // An interrupt may still be unwinding. Fetch enough rows to skip
+            // every active run without materializing the entire ready backlog.
+            let active = app.active.lock();
+            let mut query = db.prepare_cached(
+                "SELECT id FROM runs WHERE status='ready' ORDER BY started,rowid LIMIT ?",
+            )?;
+            let mut ready = query.query([available + active.len()])?;
+            while let Some(row) = ready.next()? {
+                let id = row.get_ref(0)?.as_str()?;
+                if !active.contains_key(id) {
+                    selected.push(id.to_owned());
+                    if selected.len() == available {
+                        break;
+                    }
+                }
             }
-            if app.active.lock().contains_key(id) {
-                continue;
-            }
+        }
+        for id in &selected {
             db.execute("UPDATE runs SET status='running' WHERE id=?", [id])?;
-            selected.push(id.to_owned());
-            running += 1;
-            if selected.len() == 32 {
-                break;
-            }
         }
         Ok(selected)
     })?;
@@ -104,7 +108,7 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
     let history = r.history(db, &app.root);
     let incoming = rows(
         db,
-        "SELECT json_object('id',seq,'kind',kind,'source',source,'data',json(payload)) FROM inbox WHERE run=? AND NOT consumed ORDER BY seq",
+        "SELECT json_object('id',seq,'kind',kind,'source',source,'data',json(payload)) FROM inbox WHERE run=? AND consumed=0 ORDER BY seq",
         [&r.id],
     )?;
     let wake = if incoming.is_empty() {
@@ -138,7 +142,7 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
         waits::resume(db, r, &app.root, &signal)?;
     }
     db.execute(
-        "UPDATE runs SET wait_for=NULL,wake_at=NULL WHERE id=?",
+        "UPDATE runs SET wait_for=NULL,wake_at=NULL WHERE id=? AND (wait_for IS NOT NULL OR wake_at IS NOT NULL)",
         [&r.id],
     )?;
     Ok(())
@@ -148,7 +152,7 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
 /// in memory only: a wait, a pause or a restart starts over.
 #[derive(Default)]
 struct Repeats {
-    last: String,
+    last: Vec<[u8; 32]>,
     count: u32,
     noted: bool,
     polling: bool,
@@ -161,8 +165,8 @@ enum Repeated {
 }
 
 impl Repeats {
-    fn observe(&mut self, calls: &[Value], polling: bool) -> Repeated {
-        let key = digest(json!(calls).to_string());
+    fn observe(&mut self, calls: &[Observation], polling: bool) -> Repeated {
+        let key: Vec<_> = calls.iter().map(|call| call.digest).collect();
         if key != self.last {
             *self = Self {
                 last: key,
@@ -187,14 +191,26 @@ impl Repeats {
     }
 }
 
-/// One call and its outcome, without fields that differ on every attempt.
-fn observation(name: &Value, args: &Value, result: &Value) -> Value {
-    let mut args: Value = serde_json::from_str(s(args)).unwrap_or_else(|_| args.clone());
+/// Keep the normalized call identity for the loop check without retaining
+/// tool payloads (including images) a second time for the whole turn.
+#[derive(Debug, PartialEq)]
+struct Observation {
+    digest: [u8; 32],
+    posted: bool,
+    step: &'static str,
+}
+
+fn observation(name: &str, args: &str, result: &Value) -> Result<Observation> {
+    let mut args: Value = serde_json::from_str(args).unwrap_or_else(|_| Value::String(args.into()));
     if let Some(fields) = args.as_object_mut() {
         fields.remove("status");
     }
-    let mut result = result.clone();
-    if let Some(fields) = result.as_object_mut() {
+    let mut hash = Sha256::new();
+    if let Some(fields) = result.as_object() {
+        let mut stable = fields
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
+            .collect::<std::collections::BTreeMap<_, _>>();
         for key in [
             "operation_id",
             "source_id",
@@ -202,10 +218,17 @@ fn observation(name: &Value, args: &Value, result: &Value) -> Value {
             "now",
             "turns_left",
         ] {
-            fields.remove(key);
+            stable.remove(key);
         }
+        serde_json::to_writer(&mut hash, &(name, &args, stable))?;
+    } else {
+        serde_json::to_writer(&mut hash, &(name, &args, result))?;
     }
-    json!([name, args, result])
+    Ok(Observation {
+        digest: hash.finalize().into(),
+        posted: result["posted"] == true,
+        step: tools::title(name, &args),
+    })
 }
 
 /// Text outside commentary or a refusal ends a task. A message without an
@@ -334,13 +357,8 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
             r.turns < r.budget,
             "The run reached its request budget. Review the activity before continuing."
         );
-        let request = app.transaction(|db| {
-            r.check(db)?;
-            receive(app, db, &r)?;
-            inference::request(&r, db, app)
-        })?;
         let turn = uuid();
-        let response = match inference::respond(app, &r, &turn, request, cancel, false).await {
+        let response = match inference::respond(app, &r, &turn, None, cancel).await {
             Ok(response) => response,
             Err(error) => {
                 if cancel.is_cancelled() {
@@ -416,21 +434,27 @@ async fn execute_turn(
     cancel: &CancellationToken,
 ) -> Result<bool> {
     let started = std::time::Instant::now();
-    let calls = rows(
-        &app.db.lock(),
-        "SELECT json_array(id,name,args,revision) FROM calls WHERE turn=? AND status='pending' ORDER BY rowid",
-        [turn],
-    )?;
-    for call in calls {
+    let calls = {
+        let db = app.db.lock();
+        db.prepare_cached(
+            "SELECT id,name,args,revision FROM calls WHERE turn=? AND status='pending' ORDER BY rowid",
+        )?
+        .query_map([turn], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, name, args, revision) in calls {
         if cancel.is_cancelled() {
             return Ok(false);
         }
-        let (id, name, args) = (s(&call[0]), s(&call[1]), s(&call[2]));
-        let parsed: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        let (id, name) = (id.as_str(), name.as_str());
+        let parsed: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+        drop(args);
         let now_ms = chrono::Utc::now().timestamp_millis();
         let active = app.transaction(|db| {
             r.check(db)?;
-            if call[3] != r.revision {
+            if revision != r.revision {
                 db.execute(
                     "UPDATE calls SET status='skipped',result=? WHERE id=?",
                     params![
@@ -494,26 +518,7 @@ async fn execute_turn(
     app.transaction(|db| {
         r.check(db)?;
         let output = one(db, "SELECT output FROM turns WHERE id=?", [turn])?;
-        let mut results = vec![];
-        let mut wait_note = None;
-        let mut observed = vec![];
-        for row in rows(db, "SELECT json_array(call_id,json(result),name,args) FROM calls WHERE turn=? ORDER BY rowid", [turn])? {
-            let result = &row[1];
-            ensure!(!result.is_null(), "Missing tool result");
-            observed.push(observation(&row[2], &row[3], result));
-            if matches!(s(&row[2]), "wait" | "workspace") && result["waiting_for"].is_string() {
-                wait_note = result["wait_note"].as_str().map(str::to_owned);
-            }
-            let output = if result["image_base64"].is_string() {
-                let mut meta = result.clone();
-                let image = meta.as_object_mut().unwrap().remove("image_base64").unwrap();
-                json!([{"type":"input_text","text":meta.to_string()},
-                    {"type":"input_image","image_url":format!("data:{};base64,{}",s(&meta["mime_type"]),s(&image))}])
-            } else {
-                json!(result.to_string())
-            };
-            results.push(json!({"type":"function_call_output","call_id":row[0],"output":output}));
-        }
+        let TurnResults { results, observed, wait_note } = turn_results(db, turn)?;
         let output = output.as_array().context("Invalid output")?;
         r.history(db, &app.root).exchange(turn, output, &results)?;
         db.execute("DELETE FROM turns WHERE id=?", [turn])?;
@@ -528,7 +533,7 @@ async fn execute_turn(
         if !waiting && !results.is_empty() {
             let polling = started.elapsed() >= Duration::from_secs(5)
                 // Input that was only posted has the same receipt whatever it did.
-                || observed.iter().any(|call| call[2]["posted"] == true)
+                || observed.iter().any(|call| call.posted)
                 || waits::outstanding(db, r, "any")?;
             return match repeats.observe(&observed, polling) {
                 Repeated::No => Ok(true),
@@ -556,6 +561,63 @@ async fn execute_turn(
     })
 }
 
+struct TurnResults {
+    results: Vec<Value>,
+    observed: Vec<Observation>,
+    wait_note: Option<String>,
+}
+
+fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
+    // Read one result directly from SQLite. Wrapping an image in json_array
+    // first would reparse and reserialize its entire base64 payload.
+    let mut statement = db
+        .prepare_cached("SELECT call_id,result,name,args FROM calls WHERE turn=? ORDER BY rowid")?;
+    let mut rows = statement.query([turn])?;
+    let mut results = Vec::new();
+    let mut observed = Vec::new();
+    let mut wait_note = None;
+    while let Some(row) = rows.next()? {
+        let raw = row
+            .get_ref(1)?
+            .as_str_or_null()?
+            .context("Missing tool result")?;
+        let mut result: Value = serde_json::from_str(raw)?;
+        ensure!(!result.is_null(), "Missing tool result");
+        let name = row.get_ref(2)?.as_str()?;
+        observed.push(observation(name, row.get_ref(3)?.as_str()?, &result)?);
+        if matches!(name, "wait" | "workspace") && result["waiting_for"].is_string() {
+            wait_note = result["wait_note"].as_str().map(str::to_owned);
+        }
+
+        // Move large strings into their final slots. json! serializes its
+        // arguments by reference, which would copy the image at each level.
+        let mut item = json!({"type":"function_call_output","call_id":row.get_ref(0)?.as_str()?});
+        item["output"] = if let Value::Object(meta) = &mut result
+            && let Some(Value::String(image)) = meta.get("image_base64")
+        {
+            let mime = meta
+                .get("mime_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mut url = format!("data:{mime};base64,");
+            url.push_str(image);
+            meta.remove("image_base64");
+            let text = result.to_string();
+            let mut picture = json!({"type":"input_image"});
+            picture["image_url"] = Value::String(url);
+            Value::Array(vec![json!({"type":"input_text","text":text}), picture])
+        } else {
+            Value::String(result.to_string())
+        };
+        results.push(item);
+    }
+    Ok(TurnResults {
+        results,
+        observed,
+        wait_note,
+    })
+}
+
 /// Pause a task that keeps repeating itself, so the owner can decide. An agent
 /// fails instead: its lead gets the reason and can reassign the work.
 fn stop_repeating(
@@ -563,10 +625,10 @@ fn stop_repeating(
     r: &Run,
     root: &Path,
     turn: &str,
-    call: &Value,
+    call: &Observation,
     count: u32,
 ) -> Result<()> {
-    let step = tools::title(s(&call[0]), &call[1]);
+    let step = call.step;
     if r.parent.is_some() {
         let reason = format!("Stopped: \"{step}\" gave the same result {count} times in a row.");
         return finish(db, &r.id, "failed", Some(&reason));
@@ -712,13 +774,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_keeps_image_bytes_while_repetition_tracks_content() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args);")?;
+        let capture = |id: &str, bytes: &str| -> Result<TurnResults> {
+            let result = json!({"image_base64":bytes,"mime_type":"image/png","source_id":id});
+            db.execute(
+                "INSERT INTO calls VALUES(?, 'call', ?, 'screen', '{}')",
+                params![id, result.to_string()],
+            )?;
+            turn_results(&db, id)
+        };
+        let first = capture("one", "AQ==")?;
+        let output = &first.results[0]["output"];
+        assert_eq!(output[1]["image_url"], "data:image/png;base64,AQ==");
+        let meta: Value = serde_json::from_str(s(&output[0]["text"]))?;
+        assert_eq!(meta, json!({"source_id":"one","mime_type":"image/png"}));
+        assert_eq!(first.observed, capture("two", "AQ==")?.observed);
+        assert_ne!(first.observed, capture("three", "Ag==")?.observed);
+        Ok(())
+    }
+
+    #[test]
     fn only_an_unbroken_series_of_identical_turns_counts_as_repetition() {
         let call = |id: usize, preview: &str| {
             let args = json!(
                 json!({"op":"bash","command":"make","status":format!("Try {id}")}).to_string()
             );
             let result = json!({"ok":false,"preview":preview,"source_id":id,"operation_id":id});
-            [observation(&json!("workspace"), &args, &result)]
+            [observation("workspace", s(&args), &result).unwrap()]
         };
         let mut repeats = Repeats::default();
         let mut run = |preview: &dyn Fn(usize) -> String, polling: bool| {
@@ -746,6 +830,30 @@ mod tests {
             repeats.observe(&same, true);
         }
         assert!(matches!(repeats.observe(&same, false), Repeated::No));
+    }
+
+    #[tokio::test]
+    async fn cancelled_model_queue_does_not_consume_a_followup() -> Result<()> {
+        let (_tmp, app, r) = crate::tests::setup().await?;
+        let _busy = app
+            .models
+            .acquire_many(app.models.available_permits() as u32)
+            .await?;
+        let cancel = CancellationToken::new();
+        let args =
+            json!({"run":r.id,"revision":r.revision,"account":r.account,"text":"Wait for me."});
+        commands::handle(&app, "followup.queue", &args, &uuid()).await?;
+        let work = drive(&app, &r.id, &cancel);
+        tokio::pin!(work);
+        // Poll through to the occupied model semaphore without relying on a timer.
+        tokio::select! {
+            biased;
+            _ = &mut work => panic!("Unexpected dispatch while all models were busy"),
+            _ = std::future::ready(()) => cancel.cancel(),
+        }
+        work.await?;
+        assert_eq!(followups::list(&app.db.lock(), Some(&r.thread))?.len(), 1);
+        Ok(())
     }
 
     #[tokio::test]

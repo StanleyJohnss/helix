@@ -199,8 +199,12 @@ impl Memory<'_> {
     }
 
     pub(super) fn replay(&self, hidden: &BTreeSet<String>) -> Result<Vec<Value>> {
-        // Avoid loading original data URLs for fully omitted uploads.
-        let mut q = self.db.prepare(
+        // Ordinary replay needs neither the projection join nor the hidden ID set.
+        let sql = if hidden.is_empty() {
+            "SELECT items,NULL,NULL FROM memory_blocks
+             WHERE project=?1 AND thread=?2 AND kind <> 'file' ORDER BY seq"
+        } else {
+            // Avoid loading original data URLs for fully omitted uploads.
             "WITH hidden AS MATERIALIZED (SELECT value FROM json_each(?3))
              SELECT CASE WHEN v.compact IS NOT NULL AND NOT EXISTS
                        (SELECT 1 FROM json_each(v.slots) WHERE key NOT IN hidden)
@@ -208,22 +212,25 @@ impl Memory<'_> {
              FROM memory_blocks b LEFT JOIN memory_views v ON v.owner=b.id
              WHERE b.project=?1 AND b.thread=?2 AND b.kind <> 'file'
                AND (b.kind<>'exchange' OR b.id NOT IN hidden)
-             ORDER BY b.seq",
-        )?;
-        let mut rows = q.query(params![
-            self.project,
-            self.thread,
-            serde_json::to_string(hidden)?
-        ])?;
+             ORDER BY b.seq"
+        };
+        let mut q = self.db.prepare_cached(sql)?;
+        let mut rows = if hidden.is_empty() {
+            q.query([self.project, self.thread])?
+        } else {
+            q.query(params![
+                self.project,
+                self.thread,
+                serde_json::to_string(hidden)?
+            ])?
+        };
         let mut input = Vec::new();
         while let Some(row) = rows.next()? {
             let raw = row.get_ref(0)?.as_str_or_null()?;
             let compact = row.get_ref(1)?.as_str_or_null()?;
             let mut block: Vec<Value> =
                 serde_json::from_str(raw.or(compact).context("Missing replay data.")?)?;
-            if let (Some(_), Some(compact)) = (raw, compact)
-                && !hidden.is_empty()
-            {
+            if let (Some(_), Some(compact)) = (raw, compact) {
                 // A user can upload several files in the same message.
                 let slots: Slots = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
                 let mut positions = slots

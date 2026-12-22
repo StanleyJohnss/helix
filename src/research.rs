@@ -94,23 +94,21 @@ pub async fn search(app: &App, r: &Run, cancel: &CancellationToken, args: &Value
     let body = json!({"model":r.model,"input":[{"role":"user","content":query}],
         "instructions":instructions,
         "tools":[{"type":"web_search"}],"include":["web_search_call.action.sources"]});
-    let response = inference::respond(app, r, &turn, body, cancel, true).await;
+    let response = inference::respond(app, r, &turn, Some(body), cancel).await;
     app.transaction(|db| {
         r.check(db)?;
         Ok(match response {
-            Ok(response) => {
+            Ok(mut response) => {
                 inference::record(db, r, &turn, &response, true)?;
-                let output: Vec<_> = response["output"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|i| matches!(s(&i["type"]), "web_search_call" | "message"))
-                    .cloned()
-                    .collect();
+                let has_citations = citations(&response).next().is_some();
+                let output = response["output"]
+                    .as_array_mut()
+                    .context("Missing output")?;
+                output.retain(|i| matches!(s(&i["type"]), "web_search_call" | "message"));
                 let searched = output
                     .iter()
                     .any(|i| i["type"] == "web_search_call" && i["status"] == "completed");
-                let verified = searched && citations(&response).next().is_some();
+                let verified = searched && has_citations;
                 if !verified {
                     event(
                         db,
@@ -124,9 +122,11 @@ pub async fn search(app: &App, r: &Run, cancel: &CancellationToken, args: &Value
                     &format!("research:{turn}"),
                     query,
                     verified,
-                    &output,
+                    output,
                 )?;
-                json!({"query":query,"cited_search":verified,"output":output,"source_id":source})
+                let mut result = json!({"query":query,"cited_search":verified,"source_id":source});
+                result["output"] = response["output"].take();
+                result
             }
             Err(e) => {
                 let message = format!("Web search unavailable. {e}");

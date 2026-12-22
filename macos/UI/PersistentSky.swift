@@ -15,6 +15,7 @@ struct HelixSky: NSViewRepresentable {
     let motion: HelixSkyMotion
     let active: Bool
     let still: Bool
+    @Environment(\.helixWindowVisible) private var windowVisible
 
     func makeCoordinator() -> Renderer { Renderer(motion) }
 
@@ -31,8 +32,8 @@ struct HelixSky: NSViewRepresentable {
     func updateNSView(_ view: MTKView, context: Context) {
         context.coordinator.still = still
         view.enableSetNeedsDisplay = still
-        view.isPaused = still || !active
-        if still { view.needsDisplay = true }
+        view.isPaused = still || !active || !windowVisible
+        if still && windowVisible { view.needsDisplay = true }
     }
 
     static func dismantleNSView(_ view: MTKView, coordinator: Renderer) {

@@ -5,10 +5,11 @@ import SwiftUI
 /// changes this window. Streaming updates replace events with the same ID.
 struct HelixAgentHistory {
     private(set) var events: [HelixObject] = []
+    private(set) var entries: [HelixObject] = []
     private(set) var hasEarlier = false
     private(set) var loaded = false
 
-    mutating func merge(_ page: HelixObject, for item: HelixActivityItem, before: Int64?) throws {
+    mutating func merge(_ page: HelixObject, for item: HelixActivityItem, before: Int64?, following: Bool) throws {
         guard item.kind == .subagent, page.string("thread") == item.thread, page.string("run") == item.run,
               events.isEmpty || events.first?.string("run") == item.run,
               let incoming = page["events"] as? [HelixObject],
@@ -25,14 +26,24 @@ struct HelixAgentHistory {
             guard before == events.first?.number("id") else { return }
             events = incoming + events
             hasEarlier = earlier
+        } else if earlier, following, page.number("page_events") > 0,
+                  events.count / 2 >= Int(page.number("page_events")),
+                  incoming.last?.number("id") != events.last?.number("id") {
+            events = incoming
+            hasEarlier = true
         } else if earlier, let first = incoming.first?.number("id"),
-                  let overlap = events.firstIndex(where: { $0.number("id") == first }) {
+                  let overlap = events.lastIndex(where: { $0.number("id") == first }) {
             events.replaceSubrange(overlap..., with: incoming)
         } else {
             // A gap after disconnection must stay pageable. Joining unrelated
             // ranges would make the missing messages impossible to retrieve.
             events = incoming
             hasEarlier = earlier
+        }
+        // A sibling's progress or a scroll gesture does not change receipts.
+        // The assignment has a separate section above the transcript.
+        entries = HelixRow.activity(events).filter {
+            $0.string("kind") != "activity" || $0.object("data").string("tool") != "agent"
         }
         loaded = true
     }
@@ -123,7 +134,7 @@ struct HelixAgentHistory {
             let response = try await session.transport.send("activity.transcript", args)
             guard !Task.isCancelled, selected else { return }
             guard let page = response as? HelixObject else { throw CocoaError(.coderReadCorrupt) }
-            try history.merge(page, for: item, before: boundary)
+            try history.merge(page, for: item, before: boundary, following: following && before == nil)
             if boundary == nil { latestPage += 1 }
             if failedBefore == nil || boundary != nil {
                 error = nil
@@ -137,11 +148,8 @@ struct HelixAgentHistory {
     }
 
     private var conversation: some View {
-        // The task has its own section above.
-        var entries = HelixRow.activity(history.events).filter {
-            $0.string("kind") != "activity" || $0.object("data").string("tool") != "agent"
-        }
-        // So does the final answer of a finished agent.
+        var entries = history.entries[...]
+        // A finished agent's final answer has its own section.
         let answer = item.status == "completed" ? item.record.string("summary") : ""
         if !answer.isEmpty, let last = entries.last, last.string("kind") == "assistant", last.string("text") == answer {
             entries.removeLast()

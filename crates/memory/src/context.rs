@@ -135,7 +135,7 @@ impl Memory<'_> {
                     params![
                         self.project,
                         self.thread,
-                        self.family,
+                        self.family()?,
                         item.id,
                         number > boundary
                     ],
@@ -382,7 +382,7 @@ impl Memory<'_> {
                 "SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(redacted),0)
              FROM memory_blocks b WHERE project=?1 AND (thread=?2 OR shared=1 OR {FAMILY_BLOCK})"
             ),
-            params![self.project, self.thread, self.family],
+            params![self.project, self.thread, self.family()?],
             |r| {
                 Ok(json!({
                     "blocks":r.get::<_,u64>(0)?,"archive_bytes":r.get::<_,u64>(1)?,

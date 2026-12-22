@@ -38,6 +38,19 @@ import Foundation
         precondition(content("beta").sections.map(\.id) == [work] && content("beta").projects.isEmpty)
         precondition(Set(content("repo").threads.map(\.recordID)) == ["b", "c"])
 
+        // Requests temporarily take precedence without editing the saved pin or section.
+        var waiting = threads
+        waiting[0]["pinned"] = true
+        func arranged(_ pending: Set<String>, search: String = "") -> HelixSidebarContent {
+            HelixSidebarContent(projects: projects, threads: waiting, sections: store.all, filter: search, pending: pending)
+        }
+        let pending = arranged(["a", "b"])
+        precondition(pending.needs.map(\.recordID) == ["a", "b"] && pending.pinned.isEmpty && pending.sections[0].threads.isEmpty)
+        let search = arranged(["b"], search: "beta")
+        precondition(search.needs.isEmpty && search.sections[0].threads.map(\.recordID) == ["b"])
+        let back = arranged([])
+        precondition(back.pinned.map(\.recordID) == ["a"] && back.sections[0].threads.map(\.recordID) == ["b"])
+
         // A failed save changes nothing on screen.
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
         let before = store.all
@@ -97,7 +110,7 @@ import Foundation
         precondition(layout.neighbor(of: "pinned", by: -1, sections: ["a", "b"]) == 2, "A step passes a hidden group")
         precondition(layout.neighbor(of: "pinned", by: -1, sections: ["a", "b"], empty: ["needs"]) == 1, "A step passes an empty group")
         precondition(layout.neighbor(of: "projects", by: -1, sections: ["a", "b"]) == nil)
-        precondition(layout.setHidden("chats", true) && layout.setCompact(true))
+        precondition(layout.setHidden("chats", true) && layout.setCompact(true) && layout.mark("projects", color: "iris"))
 
         precondition(layout.tab(in: "x") == nil && layout.tabs == HelixPanelTab.allCases)
         layout.remember(.memory, in: "x")
@@ -114,7 +127,8 @@ import Foundation
 
         let again = HelixLayout(root: root)
         precondition(again.order(["a", "b"]) == order && again.isHidden("chats") && again.compact && again.shownTabs == layout.shownTabs)
-        precondition(again.reset() && !again.isHidden("chats") && !again.compact && again.order(["a"])[0] == "a")
+        precondition(again.marker("projects") == "iris")
+        precondition(again.reset() && again.marker("projects") == nil && !again.isHidden("chats") && !again.compact && again.order(["a"])[0] == "a")
         precondition(again.shownTabs == layout.shownTabs, "Restoring the sidebar keeps the tabs")
 
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)

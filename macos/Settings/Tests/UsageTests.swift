@@ -7,6 +7,16 @@ struct UsageTests {
     static let start = Date(timeIntervalSince1970: Double(observed))
 
     static func main() {
+        // An unpriced follow-up still counts toward the weighted cache hit rate.
+        let first: Object = ["usage": ["input": 100, "cached": 80, "output": 5,
+                                       "cache_reported": true, "estimated_cost_usd": 0.01] as Object]
+        let next: Object = ["usage": ["input": 300, "cached": 0, "output": 10, "cache_reported": true] as Object]
+        precondition(ChatUsage([first, ["usage": ["input": 0]]])?.estimate == 0.01)
+        let total = ChatUsage([first, next])!
+        precondition(total.cached == 80 && total.share == 0.2 && total.output == 15 && total.estimate == nil)
+        let missing = ChatUsage([first, ["usage": ["missing": 1]]])!
+        precondition(missing.partial && missing.estimate == nil && missing.share == nil)
+
         let recent: Object = ["period": "fiveHours", "used": 32, "remaining": 68, "resets_at": observed + 95]
         let weekly: Object = ["period": "weekly", "used": 15.5, "remaining": 84.5,
                               "resets_at": observed + 190_800, "observed_at": observed - 30]
