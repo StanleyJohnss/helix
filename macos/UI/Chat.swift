@@ -358,6 +358,8 @@ struct HelixRow: Identifiable {
     private var expanded: [String: Bool] { draft.expanded }
     /// The daily card of this empty chat has been on screen.
     @State private var dailySeen = false
+    // The button and its overlay are siblings. Rebuild both on a web reading.
+    @ObservedObject private var usageWebsite = UsageWebsite.shared
     @State private var meter: HelixUsageControl.Meter?
     @State private var transcript = HelixTranscriptRows()
     @State private var away = false

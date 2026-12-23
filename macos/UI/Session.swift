@@ -709,6 +709,8 @@ enum HelixDialog: Identifiable {
 
     private func apply(_ new: HelixObject) {
         snapshot = new
+        let active = provider.flag("connected") && !provider.flag("pending_removal") && provider.flag("plan_enabled")
+        UsageWebsite.shared.select(active ? provider["account"] as? String : nil)
         let stored = Set(threads.map(\.recordID))
         if !fetched { restoreViewedResults() }
         if !viewedResults.keys.allSatisfy(stored.contains) {

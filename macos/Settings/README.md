@@ -1,6 +1,6 @@
 # Setting up Helix
 
-A new, empty profile opens **Set up Helix** once. Connect ChatGPT there or choose **Skip for now**. Expand **Mac control**, **Chrome tabs**, **Startup and wake** or **Gmail** to configure them. Reopen setup in **Settings → Set Up Helix…**.
+A new, empty profile opens **Set up Helix** once. Connect ChatGPT there or choose **Skip for now**. After connecting a plan, you can [sign in separately to show remaining limits](#usage-limits). Expand **Mac control**, **Chrome tabs**, **Startup and wake** or **Gmail** to configure them. Reopen setup in **Settings → Set Up Helix…**.
 
 Your selected model and its subagents have tools by default in chats and scheduled tasks, including existing ones. A project sets the working directory. Commands run with your macOS account’s file and network access. The model can use conversation context to form web searches. Restarting, updating Helix or switching projects keeps the same tool access.
 
@@ -28,10 +28,17 @@ The **Context** bar beside the model shows the last input reported for this chat
 
 **Compact context** rebuilds the next input locally. It keeps your instructions, working notes, selected excerpts and pointers to the originals. Your draft, pending questions and running tools stay in place. The token reading updates with the next reported request. **Working memory** opens the notes and version history.
 
+After connecting ChatGPT in setup, select **Show limits from ChatGPT Usage** and click **Sign in…**. You can also do this later in **Settings → ChatGPT → Plan and usage** or use **Sign in to see limits…** in the Usage panel. This step is optional. Chat works without it, but ChatGPT can omit the percentages from its replies.
+
+Sign in on the [ChatGPT Usage page](https://chatgpt.com/settings/usage) in the new window. If sign-in takes you to the home page, click **Open Usage**. Check that the account and workspace match the Helix account named in the title. Helix can’t verify the match. Choose **Use these limits** once you see the correct percentages. **Reconnect…** lets you switch the web account.
+
+The interface keeps the sign-in in a separate WebKit store for each Helix account. Turning the checkbox off or signing out of that Helix account clears its Usage sign-in. Other browser data stays intact. If the site blocks embedded sign-in, changes its layout or uses unsupported labels, use **Manage usage** to check in your browser.
+
 Open **Usage** to the left of **Context**. You can check the selected account even before you send the first message. Click either button to switch panels. Click the same button again, click outside the panel or press Esc to close it.
 
 - **ChatGPT limits** shows the periods ChatGPT reports, including five-hour and weekly limits when available. The button shows the lowest remaining percentage. Hover for all periods or open the panel for reset times and countdowns.
-- The service checks the selected ChatGPT account at startup and about once a minute while signed in, even with the window closed. It reads the model catalog without sending a prompt or resuming paused requests. Helix only shows limits when ChatGPT supplies current data.
+- The service checks the selected ChatGPT account at startup and about once a minute while signed in, even with the window closed. It reads the model catalog without sending a prompt or resuming paused requests. When readings are missing, opening Usage also requests a check. Checks within ten seconds share the last successful result.
+- If the selected plan has no current readings, Helix can show the percentages labeled **Web** from your connected Usage page. Helix reads English and Russian labels, including the difference between used and remaining. It checks the page about every five minutes while you’re active in a chat, and when you open Usage if the reading is over a minute old. Website readings never pause or resume requests.
 - **This chat** includes all recorded requests for the conversation, including subagents, research and the chat title. The cache hit rate is cached input divided by total input. **Est. token cost** compares those tokens at [Standard API rates](https://developers.openai.com/api/docs/pricing) in USD. It excludes speed, tool and cache-write premiums. Your ChatGPT plan or credits still apply. A dash means there is no reliable measurement or price.
 - Each percentage disappears after 15 minutes or at its reset, whichever comes first.
 - **Details…** opens the chat’s usage breakdown. **Manage usage** opens [ChatGPT Usage](https://chatgpt.com/settings/usage) in your default browser. Verify the account there. Your browser can be signed in to a different account.

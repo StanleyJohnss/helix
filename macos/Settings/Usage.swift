@@ -1,6 +1,6 @@
 import AppKit
 import SwiftUI
-import WebKit // Removal of the retired Usage store only.
+import WebKit
 
 /// The last model request is a measurement, not a running token count.
 /// In particular a local edit cannot predict the next provider reading.
@@ -61,7 +61,10 @@ struct HelixUsageControl: View {
     static let panelWidth: CGFloat = 310
     typealias Compaction = @MainActor () async throws -> Bool
     private let account: String?
-    private let report: UsageSource?
+    typealias CheckLimits = @MainActor () async throws -> Void
+    private let check: CheckLimits?
+    private let report: UsageReadings
+    private let accountName: String
     private let paused: Bool
     private let showUsage: (() -> Void)?
     private let reset: Date?
@@ -81,11 +84,13 @@ struct HelixUsageControl: View {
     }
 
     init(provider: HelixObject, context: HelixObject, runs: [HelixObject], selected: Binding<Meter?>,
-         compact: Compaction?, showUsage: (() -> Void)? = nil, showMemory: (() -> Void)? = nil) {
+         compact: Compaction?, check: CheckLimits? = nil, showUsage: (() -> Void)? = nil, showMemory: (() -> Void)? = nil) {
         let connected = provider.flag("connected") && !provider.flag("pending_removal")
         account = connected ? provider["account"] as? String : nil
         paused = connected && provider.flag("usage_limited")
-        report = UsageSource.report(for: provider)
+        report = UsageReadings(provider: provider, website: UsageWebsite.shared.report)
+        accountName = HelixAccountNames.shared.name(for: provider)
+        self.check = check
         let seconds = provider.number("usage_resets_at")
         reset = seconds > 0 ? Date(timeIntervalSince1970: Double(seconds)) : nil
         self.showUsage = showUsage
@@ -97,7 +102,7 @@ struct HelixUsageControl: View {
     }
 
     private func hint(_ windows: [UsageSource.Window], now: Date) -> String {
-        var lines = ["Usage · ChatGPT plan"]
+        var lines = [report.fromWebsite(at: now) ? "Usage · ChatGPT website" : "Usage · ChatGPT plan"]
         if paused { lines.append("Helix requests are paused.") }
         for window in windows {
             var label = window.label + " · " + window.percent + " left"
@@ -110,9 +115,9 @@ struct HelixUsageControl: View {
     var body: some View {
         HStack(spacing: 0) {
             if account != nil || !runs.isEmpty {
-                TimelineView(.explicit(report?.ticks ?? [.now])) { _ in
+                TimelineView(.explicit(report.ticks)) { _ in
                     let now = Date.now
-                    let windows = report?.current(at: now) ?? []
+                    let windows = report.current(at: now)
                     let limit = windows.min { $0.remaining < $1.remaining }
                     MeterButton(title: "Usage", value: limit.map { $0.percent + " left" },
                                 hint: account == nil ? "Usage for this chat" : hint(windows, now: now),
@@ -131,6 +136,16 @@ struct HelixUsageControl: View {
             }
         }
         .onChange(of: account) { selected = nil }
+        .task(id: account) {
+            guard let account else { return }
+            while !Task.isCancelled {
+                if NSApp.isActive { UsageWebsite.shared.refresh(account, maxAge: 300) }
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if let account { UsageWebsite.shared.refresh(account, maxAge: 300) }
+        }
     }
 
     func panel(_ anchors: MeterAnchors.Value) -> some View {
@@ -188,13 +203,22 @@ struct HelixUsageControl: View {
 
     var usageDetails: some View {
         let chat = ChatUsage(runs)
-        return TimelineView(.explicit(report?.ticks ?? [.now])) { _ in
+        return TimelineView(.explicit(report.ticks)) { _ in
             let now = Date.now
-            let windows = report?.current(at: now) ?? []
-            let hasPlan = paused || !windows.isEmpty
+            let windows = report.current(at: now)
+            let hasPlan = paused || !windows.isEmpty || check != nil
             VStack(alignment: .leading, spacing: 10) {
                 if hasPlan {
-                    Text("ChatGPT limits").font(.headline)
+                    HStack {
+                        Text("ChatGPT limits").font(.headline)
+                        Spacer()
+                        if report.fromWebsite(at: now), let date = windows.first?.observedAt {
+                            Text("Web · \(date, style: .time)").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if windows.isEmpty, let account, let check {
+                        MissingPlanReading(account: account, name: accountName, check: check).id(account)
+                    }
                     if paused {
                         Label {
                             if let reset, reset > now {
@@ -219,6 +243,9 @@ struct HelixUsageControl: View {
                 }
             }
             .meterPanel()
+        }
+        .onAppear {
+            if let account { UsageWebsite.shared.refresh(account, maxAge: 60) }
         }
     }
 
@@ -345,6 +372,41 @@ struct HelixUsageControl: View {
     }
 }
 
+@MainActor
+private struct MissingPlanReading: View {
+    let account: String
+    let name: String
+    let check: HelixUsageControl.CheckLimits
+    @ObservedObject private var website = UsageWebsite.shared
+    @State private var checking = true
+    @State private var failed = false
+
+    var body: some View {
+        let linked = website.account == account && website.linked
+        VStack(alignment: .leading, spacing: 5) {
+            if linked && website.checking {
+                Text("Checking ChatGPT Usage…")
+            } else if linked, let message = website.message {
+                Text(message)
+            } else if checking {
+                Text("Checking limits…")
+            } else {
+                Text(failed ? "Couldn’t check limits." : "ChatGPT didn’t report a balance.")
+            }
+            if !linked || (!website.checking && website.message != nil) {
+                Button(linked ? "Reconnect Usage…" : "Sign in to see limits…") {
+                    website.show(account, name: name)
+                }.buttonStyle(.link)
+            }
+        }
+        .font(.callout).foregroundStyle(.secondary)
+        .task {
+            do { try await check() } catch { failed = true }
+            checking = false
+        }
+    }
+}
+
 private extension View {
     func meterPanel() -> some View {
         font(.system(size: 13))
@@ -435,22 +497,23 @@ private struct CompactContext: View {
 /// The limits ChatGPT reported for the selected account, for Settings.
 @MainActor
 struct HelixPlanLimits: View {
-    private let report: UsageSource?
-
-    init(provider: HelixObject) { report = UsageSource.report(for: provider) }
+    let provider: HelixObject
+    @ObservedObject private var website = UsageWebsite.shared
 
     var body: some View {
-        if let report {
-            TimelineView(.explicit(report.ticks)) { _ in
-                let now = Date.now
-                let windows = report.current(at: now)
-                if !windows.isEmpty {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 16) {
-                        ForEach(windows) { UsageBar(limit: $0, now: now) }
+        let report = UsageReadings(provider: provider, website: website.report)
+        TimelineView(.explicit(report.ticks)) { _ in
+            let now = Date.now
+            let windows = report.current(at: now)
+            if !windows.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 16) {
+                    if report.fromWebsite(at: now), let date = windows.first?.observedAt {
+                        Text("ChatGPT Usage · \(date, style: .time)").font(.callout).foregroundStyle(.secondary)
                     }
-                    .padding(.top, 14)
+                    ForEach(windows) { UsageBar(limit: $0, now: now) }
                 }
+                .padding(.top, 14)
             }
         }
     }

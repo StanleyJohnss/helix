@@ -316,6 +316,11 @@ final class SettingsSession<Status: Decodable>: ObservableObject {
                 // A disconnect may have cleared local tokens despite a failed revocation.
                 status = action == "status" ? nil : try? await request("status")
             }
+            if action == "logout", let id = args["account"] as? String,
+               let plan = status as? PlanStatus,
+               plan.accounts.first(where: { $0.id == id })?.connected != true {
+                UsageWebsite.shared.disconnect(id)
+            }
             pending = nil
             cancelling = false
             if action != "status" { onChange() }

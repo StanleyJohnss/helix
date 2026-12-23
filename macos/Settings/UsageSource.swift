@@ -39,8 +39,8 @@ struct ChatUsage {
     }
 }
 
-/// A passive snapshot from the selected ChatGPT registration. Token totals,
-/// activity in other apps and prior web sessions cannot establish a balance.
+/// A single dated reading. Service metadata and the optional Usage page
+/// share the same expiry and percentage formatting rules.
 struct UsageSource: Decodable {
     enum Period: String, Decodable, CaseIterable {
         case fiveHours, weekly, monthly, primary, secondary
@@ -87,9 +87,9 @@ struct UsageSource: Decodable {
         }
     }
 
-    private let account: String
+    let account: String
     let observedAt: Date
-    private let windows: [Window]
+    let windows: [Window]
     private static let maxMinutes = 15
     // A small backwards clock correction should not hide an accepted
     // provider report. Expiry and reset still use their exact timestamps.
@@ -156,5 +156,34 @@ enum LegacyUsageStore {
         bytes[6] = bytes[6] & 15 | 0x80
         bytes[8] = bytes[8] & 63 | 0x80
         return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+    }
+}
+
+/// Prefer a current provider reading. A web sign-in is user-confirmed and
+/// must never affect request admission, recovery or a different registration.
+struct UsageReadings {
+    private let plan: UsageSource?
+    private let website: UsageSource?
+
+    init(provider: [String: Any], website: UsageSource?) {
+        plan = UsageSource.report(for: provider)
+        if provider["connected"] as? Bool == true, provider["pending_removal"] as? Bool != true,
+           let account = provider["account"] as? String, !account.isEmpty, website?.account == account {
+            self.website = website
+        } else { self.website = nil }
+    }
+
+    func current(at now: Date) -> [UsageSource.Window] {
+        let windows = plan?.current(at: now) ?? []
+        return windows.isEmpty ? website?.current(at: now) ?? [] : windows
+    }
+
+    func fromWebsite(at now: Date) -> Bool {
+        plan?.current(at: now).isEmpty != false && website?.current(at: now).isEmpty == false
+    }
+
+    var ticks: [Date] {
+        let dates = (plan?.ticks ?? []) + (website?.ticks ?? [])
+        return dates.isEmpty ? [.now] : Set(dates).sorted()
     }
 }

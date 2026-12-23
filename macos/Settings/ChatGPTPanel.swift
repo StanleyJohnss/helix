@@ -25,6 +25,10 @@ struct PlanStatus: Decodable {
     let capabilities: Capabilities?
     let usage_resets_at: Int64?
 
+    var canShowUsage: Bool {
+        connected && pending_removal != true && (plan_enabled || usage_limited)
+    }
+
     var reset: Date? {
         guard usage_limited, let usage_resets_at, usage_resets_at > 0 else { return nil }
         let date = Date(timeIntervalSince1970: TimeInterval(usage_resets_at))
@@ -108,7 +112,7 @@ struct ChatGPTPanel: View {
         if let id = status.account {
             // Usually empty, so it must not add a second gap below the plan.
             VStack(alignment: .leading, spacing: 0) {
-                if status.connected, status.pending_removal != true, status.plan_enabled || status.usage_limited {
+                if status.canShowUsage {
                     plan(id)
                 }
                 HelixLegacyUsageRemoval(account: id)
@@ -138,7 +142,7 @@ struct ChatGPTPanel: View {
                         session.perform("logout", ["account": id])
                     }
                 } message: {
-                    Text("Helix will cancel active tasks for this account. Schedules will wait for it to reconnect. Your chats stay on this Mac.")
+                    Text("Helix will cancel active tasks for this account. Schedules will wait for it to reconnect. Helix will clear its separate Usage sign-in. Your chats stay on this Mac.")
                 }
         }
     }
@@ -170,6 +174,8 @@ struct ChatGPTPanel: View {
                     SettingsRow(issue.title, detail: issue.detail) { checkAgain(id) }
                 }
             }
+            Divider()
+            HelixUsageConnection(account: id, name: status.accountName ?? "ChatGPT")
         }
         .id(id)
         .task(id: status.reset) {

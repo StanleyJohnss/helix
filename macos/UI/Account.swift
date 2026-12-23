@@ -83,6 +83,7 @@ private struct HelixInitials: View {
 }
 
 @MainActor struct HelixAccountMenu: View {
+    @ObservedObject private var website = UsageWebsite.shared
     @ObservedObject private var accountNames = HelixAccountNames.shared
     @ObservedObject var session: HelixSession
     let dismiss: () -> Void
@@ -125,7 +126,7 @@ private struct HelixInitials: View {
 
     /// The tightest plan limit, the same one the composer shows.
     private var usage: String {
-        guard let limit = UsageSource.report(for: session.provider)?.current(at: .now)
+        guard let limit = UsageReadings(provider: session.provider, website: website.report).current(at: .now)
             .min(by: { $0.remaining < $1.remaining }) else { return "" }
         return limit.percent + " left"
     }

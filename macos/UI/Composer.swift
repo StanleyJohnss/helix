@@ -18,8 +18,16 @@ extension HelixUsageControl {
             }
         }
         let provider: HelixObject = session.otherAccount ? [:] : session.provider
+        var check: CheckLimits?
+        if let id = provider["account"] as? String, provider.flag("connected"), provider.flag("plan_enabled"),
+           !provider.flag("pending_removal"), session.connected, !session.fixture {
+            check = {
+                _ = try await session.transport.send("provider.limits", ["account": id, "if_stale": true])
+                await session.refresh()
+            }
+        }
         self.init(provider: provider, context: context, runs: session.runs, selected: selected,
-                  compact: compact, showUsage: session.runs.isEmpty ? nil : { session.showUsage() },
+                  compact: compact, check: check, showUsage: session.runs.isEmpty ? nil : { session.showUsage() },
                   showMemory: compact == nil ? nil : { session.inspector = .memory(.current) })
     }
 }
