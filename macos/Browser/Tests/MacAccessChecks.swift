@@ -33,10 +33,16 @@ struct MacAccessChecks {
         var windows = [window(1, pid: 42), window(2, layer: 7), window(3), window(4)]
         var changeWindow = false
         var changedPixel = false
+        var missingOnce = true
         let control = HelixMacControl(access: access, frontWindow: {
             HelixMacControl.ScreenWindow.front(bundle: $0, pid: 17, windows: windows)
         }, captureImage: { selected, rect, active in
             try require(active() && selected.id == 3 && selected.bundle == bundle, "Wrong capture target")
+            // Simulate a window missing from the first ScreenCaptureKit listing.
+            if missingOnce {
+                missingOnce = false
+                return nil
+            }
             return try await access.withCaptureAccess {
                 let bitmap = CGContext(data: nil, width: Int(rect.width), height: Int(rect.height), bitsPerComponent: 8,
                                        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),

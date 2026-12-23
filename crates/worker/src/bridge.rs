@@ -83,7 +83,7 @@ impl<'a> Bridge<'a> {
                     Ok((name, args)) => {
                         let reply = self.tools.call(name, args, &cancel).await;
                         match reply.result {
-                            Ok(value) => serde_json::to_vec(&(true, value))?,
+                            Ok(value) => serde_json::to_vec(&(true, value, reply.operation_id))?,
                             Err(error) => {
                                 serde_json::to_vec(&(false, error.to_string(), reply.operation_id))?
                             }

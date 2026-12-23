@@ -535,7 +535,7 @@ pub fn help() -> Value {
         "background":"Use background:true without shell &. Call wait with {for:'job:ID'} using the returned job ID. Optional timeout_secs (positive integer) covers the whole job.",
         "code": {
             "example": {"op":"code","script":"return {dir:bash('pwd').trim(), jobs:tool('jobs').jobs.length}"},
-            "script":"QuickJS async body. Synchronous bash(command) returns combined text, patch(diff) an edit summary and tool(name,args={}) a JSON result. Use print(value) or return for selected output.",
+            "script":"QuickJS async body. Synchronous bash(command) returns combined text directly, e.g. return bash('cat \"$HELIX_SCRATCH/file\"'). Use .preview on the result of tool('workspace',{op:'bash',command}), never on bash(). patch(diff) returns an edit summary and tool(name,args={}) a JSON result. Use print(value) or return for selected output.",
             "errors":"bash and patch throw on failure. Check tool results for error, ok and retry_allowed. On dispatch exceptions, check error.operation_id before retrying. Edits persist.",
             "wait":"Foreground tool('wait',args) registers a chat wait and returns immediately. In background code it suspends only the script and returns resumed_by and optional source. An answer event grants no permission."
         },

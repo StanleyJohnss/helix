@@ -199,7 +199,7 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
     }
     instructions.push_str(
         " Reply in the user's language. Use commentary for progress. Use wait to sleep or when blocked on background work. For repeated checks until a cutoff, wait between checks in this run. Keep the requested cadence and time zone. Check the cutoff after waking and before each wait. Give the final answer only when finished. After code changes run relevant checks and report results and gaps.\n\
-         Local tools accept extra fields shown in descriptions or help, plus optional status (brief user-visible action in the user's language). Save deliverables in the workspace. Use $HELIX_SCRATCH for temporary files across commands. Helix removes them 30 days after the run ends. ",
+         Local tools accept extra fields shown in descriptions or help, plus optional status (brief user-visible action in the user's language). Save deliverables in the workspace. Use $HELIX_SCRATCH for temporary files across commands. Helix removes them 30 days after the run ends. Quote paths in Bash, e.g. cat \"$HELIX_SCRATCH/file\". ",
     );
     if r.protected {
         instructions.push_str("Protected Mode: commands run offline (even localhost) with private HOME and TMPDIR, no login secrets. Write only in the workspace, scratch and temp. Web, extensions, Gmail, browser/Mac control and scheduling require disabling Protected Mode in Settings. For blocked commands show the owner what to run.");

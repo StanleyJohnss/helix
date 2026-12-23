@@ -61,7 +61,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     }
     list.push(tool(
         "workspace",
-        "op:'bash' takes command. op:'code' takes script (QuickJS body), e.g. return bash('pwd'). Sync bash(command), patch(diff), tool(name,args). Return or print selected output. Long commands and downloads: background:true (no &). Use returned job in wait {for:'job:ID'}. Also patch, image, wait_file, fetch (Cargo), snapshot, fork. See help by topic.",
+        "op:'bash' takes command. op:'code' takes a QuickJS script. Sync bash(command) returns a string directly, patch(diff) an edit summary, tool(name,args) JSON. Return or print selected output. Long commands and downloads: background:true (no &). Use returned job in wait {for:'job:ID'}. Also patch, image, wait_file, fetch (Cargo), snapshot, fork. See help by topic.",
         json!({"op":text,"command":text,"script":text,"action":text,"fork":text,"folder":text,"background":{"type":"boolean"}}),
     ));
     if r.protected {
@@ -72,7 +72,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix browser: {surface:'browser',action:'open',url} returns tab. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns bundle. Pass surface and tab or bundle to read, then click/type with fresh element IDs. Helix js takes script. Also key and snapshot. Verify changes.",
+            "Helix browser: {surface:'browser',action:'open',url} returns tab. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app. Pass surface and tab or bundle to read, then click/type with fresh IDs. Helix js takes script. Also key and snapshot. In Code Mode use screen(args) for dependent steps. It throws on failure. Verify changes before retrying.",
             json!({"surface":text,"action":text,"tab":text,"bundle":text}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
@@ -231,6 +231,10 @@ pub async fn execute_with_preview(
                 if r.protected {
                     help["approval"] = json!(
                         "Cargo fetch requires owner approval. If it returns a job, continue independent work then wait for job:ID."
+                    );
+                } else {
+                    help["code"]["screen"] = json!(
+                        "For dependent actions use screen(args). If it throws, check error.result and error.operation_id before retrying. Example with a known bundle: screen({surface:'mac',action:'focus',bundle}); return screen({surface:'mac',action:'read',bundle})"
                     );
                 }
                 let shared: &[&str] = match s(topic) {
