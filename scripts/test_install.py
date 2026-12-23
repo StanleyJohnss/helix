@@ -62,6 +62,8 @@ def scenario(scratch):
 
     package = ["/usr/bin/python3", "-I", "-B", "desktop/package.py", build, tools, "false", "false"]
     install = "scripts/install.sh"
+    profile = home / ".helix"
+    rules = profile / "agents.md"
     original = checkout / "dist/Helix.app"
     apps = home / "Applications"
     live = apps / "Helix.app"
@@ -116,7 +118,16 @@ def scenario(scratch):
     plist.chmod(mode | 0o020)
     run(install, "--check", rejected=True)
     plist.chmod(mode)
+    assert not profile.exists()
     run(install)
+    assert rules.read_bytes() == b"" and rules.stat().st_mode & 0o777 == 0o600
+    for folder in (profile, profile / "skills", profile / "scratch"):
+        assert folder.is_dir() and folder.stat().st_mode & 0o777 == 0o700
+    rules.write_text("Keep my instructions.")
+    run(install, "--undo")
+    run(install)
+    assert rules.read_text() == "Keep my instructions."
+    print("Verified private Helix folders before first launch and preserved instructions on reinstall.")
     assert live.stat().st_ino == inode and not original.exists()
     assert feed.stat().st_mode & 0o777 == 0o700
     assert (private / "installation.json").stat().st_mode & 0o777 == 0o600
@@ -186,6 +197,7 @@ def scenario(scratch):
     assert original.stat().st_ino == inode and not live.exists()
     assert not (private / "installation.json").exists() and (feed / "latest.json").is_file()
     assert (support / "org.helix.desktop/history.sqlite3").is_file()
+    assert rules.read_text() == "Keep my instructions."
     run("codesign", "--verify", "--deep", "--strict", original)
     print("The service prepared the hidden update and blocked a live move. Undo preserved data and signatures.")
 

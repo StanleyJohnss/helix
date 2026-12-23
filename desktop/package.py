@@ -143,6 +143,19 @@ def check_user_feed(feed, receipt):
     record_matches(feed / ".channel.json", receipt)
 
 
+def prepare_user_home():
+    home = Path.home() / ".helix"
+    for folder in (home, home / "skills", home / "scratch"):
+        folder.mkdir(mode=0o700, exist_ok=True)
+    # Existing profiles may still need the service to migrate saved instructions.
+    history = Path.home() / "Library/Application Support/org.helix.desktop/history.sqlite3"
+    if not history.exists() and not (home / "AGENTS.md").exists():
+        try:
+            (home / "agents.md").touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            pass
+
+
 def user_install(updater, private, keys, operation):
     """Move the exact verified build. Neither a marker nor a CLI flag can select a path."""
     if os.geteuid() == 0 or operation not in ("install", "--undo", "--check"):
@@ -176,6 +189,8 @@ def user_install(updater, private, keys, operation):
         print("Verified inactive signed build. Ready to move to", destination)
         return
 
+    if not undo:
+        prepare_user_home()
     if not dest.exists():
         dest.mkdir(mode=0o700)
     owned_folder(dest)

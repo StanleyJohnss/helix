@@ -26,6 +26,8 @@ open "$HOME/Applications/Helix.app"
 
 The check verifies the stopped application, bundle ownership, code signature, signing key and destination. Installation moves it from `dist/Helix.app` to `~/Applications/Helix.app` on the same volume. It refuses to overwrite another app or follow a symlink. No second copy or alias is left in `dist`. It does not activate login items, request permissions, register browser extensions or move account data.
 
+On a fresh install, the installer creates an empty `~/.helix/agents.md` and the `~/.helix/skills` and `~/.helix/scratch` folders for the current Mac user. Reinstalling preserves existing files. For an older profile with instructions in the database, the service migrates them on first launch if the file is missing. Launching directly from `dist` also initializes these paths.
+
 The checkout records the choice in `.helix-local/update/installation.json`. Subsequent `scripts/build.sh` commands prepare optimized updates for the installed copy, even while the app is closed. The hidden channel is `~/Applications/.helix-update-feed.noindex`. Keep this directory, the installation record and the [private signing key](#one-click-updates). The script stops if the installed copy, key or channel no longer matches. Fixtures keep their separate paths.
 
 When Helix is already installed, a fresh checkout without an installation record builds into `dist/.development.noindex/Helix.app`. A hidden relative link keeps `open dist/Helix.app` working. Rebuilding that checkout updates only its development copy. Use the checkout with the installation record for updates to the installed app. Use `--fixture` for an isolated profile.
