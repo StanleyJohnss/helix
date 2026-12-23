@@ -819,7 +819,7 @@ async fn consume(
     credentials: &Credentials,
     model: &str,
 ) -> Result<Terminal> {
-    limits.headers(response.headers());
+    limits.headers(response.headers(), Some(model));
     let id = request_id(&response);
     let status = response.status().as_u16();
     if !response.status().is_success() {
@@ -987,7 +987,7 @@ impl Provider {
                 .send()
                 .await
                 .map_err(|e| network_error("ChatGPT model catalog is unreachable.", e))?;
-            let mut reported = account.session.limits.headers(response.headers());
+            let mut reported = account.session.limits.headers(response.headers(), None);
             if !response.status().is_success() {
                 let (error, _) = admission(response, &credentials).await;
                 if let Some(next) = retries.retry(self, account, &error, credentials).await? {

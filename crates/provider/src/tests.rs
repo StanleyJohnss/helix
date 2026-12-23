@@ -1471,6 +1471,31 @@ async fn a_clock_refusal_is_distinct_from_an_unrelated_unsupported_tool() -> Res
 }
 
 #[tokio::test]
+async fn inference_reads_the_selected_meter_when_default_headers_are_missing() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    server.push_headers(
+        200,
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\r\n\r\n",
+        concat!(
+            "x-codex-astra-limit-name: GPT-6.3 Astra\r\n",
+            "x-codex-astra-primary-used-percent: 62.5\r\n",
+            "x-codex-astra-primary-window-minutes: 10080\r\n",
+            "x-codex-other-primary-used-percent: 100\r\n",
+            "x-codex-other-secondary-used-percent: 100\r\n",
+        )
+        .into(),
+    );
+    run(&provider, &account, json!({"input":[]})).await?;
+    let status = provider.status();
+    let windows = &status["limits"]["windows"];
+    assert_eq!(windows[0]["remaining"], 37.5);
+    assert_eq!(windows[0]["period"], "weekly");
+    assert_eq!(windows.as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn plan_windows_only_follow_their_own_session_and_authentic_metadata() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
     let now = Utc::now().timestamp();
