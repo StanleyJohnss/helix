@@ -51,6 +51,17 @@ struct AppearancePanel: View {
             }
         }
 
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Dock icon").font(.headline).accessibilityAddTraits(.isHeader)
+            HStack(spacing: 14) {
+                ForEach(HelixDockIcon.allCases, id: \.self) { icon in
+                    DockIconChoice(icon: icon, selected: appearance.icon == icon) {
+                        appearance.icon = icon
+                    }
+                }
+            }
+        }
+
         SettingsGroup("Chat text") {
             SettingsRow("Font") {
                 if HelixTypography.available || HelixStyle.current.textFace != nil {
@@ -94,6 +105,39 @@ struct AppearancePanel: View {
             .padding(20)
             .overlay(HelixShape(12).strokeBorder(Color.helixLine))
         }
+    }
+}
+
+private struct DockIconChoice: View {
+    let icon: HelixDockIcon
+    let selected: Bool
+    let select: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: select) {
+            HStack(spacing: 6) {
+                if let image = icon.image {
+                    Image(nsImage: image)
+                        .resizable().interpolation(.high)
+                        .frame(width: 54, height: 54)
+                        .accessibilityHidden(true)
+                }
+                Text(icon.rawValue.capitalized).fontWeight(selected ? .medium : .regular)
+            }
+            .padding(.leading, 3).padding(.trailing, 14).padding(.vertical, 3)
+            .background(Color.helixPanel, in: HelixShape(10))
+            .overlay {
+                HelixShape(10)
+                    .strokeBorder(selected ? Color.helixMint : Color.primary.opacity(hovering ? 0.3 : 0.14),
+                                  lineWidth: selected ? 2 : 1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityLabel("\(icon.rawValue.capitalized) Dock icon")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

@@ -23,14 +23,27 @@ enum HelixTheme: String, CaseIterable {
     }
 }
 
+enum HelixDockIcon: String, CaseIterable {
+    case white, black
+
+    private static let original = Bundle.main.url(forResource: "Helix", withExtension: "icns")
+        .flatMap { NSImage(contentsOf: $0) }
+    private static let dark = Bundle.main.url(forResource: "helixCoilBlack", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+
+    var image: NSImage? { self == .white ? Self.original : Self.dark }
+}
+
 /// The View menu and Settings edit the same in-process preferences. The
 /// application decides when to read and write them, which keeps fixture builds
 /// isolated.
 @MainActor
 final class HelixAppearance: ObservableObject {
     static let themeKey = "HelixTheme"
+    static let iconKey = "HelixDockIcon"
     static let styleKey = "HelixStyle"
 
+    @Published var icon = HelixDockIcon.white
     @Published var typography = HelixTypography()
     @Published var theme = HelixTheme.system
     @Published var style = HelixStyle.instrument {
@@ -38,11 +51,13 @@ final class HelixAppearance: ObservableObject {
     }
 
     func load(from defaults: UserDefaults) {
+        icon = HelixDockIcon(rawValue: defaults.string(forKey: Self.iconKey) ?? "") ?? .white
         theme = HelixTheme(rawValue: defaults.string(forKey: Self.themeKey) ?? "") ?? .system
         style = HelixStyle.named(defaults.string(forKey: Self.styleKey))
     }
 
     func save(to defaults: UserDefaults) {
+        defaults.set(icon.rawValue, forKey: Self.iconKey)
         defaults.set(theme.rawValue, forKey: Self.themeKey)
         defaults.set(style.id, forKey: Self.styleKey)
     }

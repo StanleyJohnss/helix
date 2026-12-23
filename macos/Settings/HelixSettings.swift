@@ -19,7 +19,7 @@ enum SettingsPane: String, CaseIterable {
 
     var summary: String {
         switch self {
-        case .appearance: "The theme for every window and the text in chats."
+        case .appearance: "Window theme, Dock icon and chat text."
         case .instructions: "What Helix should know or do in every chat, scheduled task and subagent."
         case .safety: "Optional, for projects you don’t trust."
         case .chatgpt: "The account and plan your requests use."

@@ -55,6 +55,7 @@ enum HelixRestartError: LocalizedError {
     private var statusSignature: [String] = []
     private var chatFonts: NSMenu?
     private var appearanceChanges: AnyCancellable?
+    private var iconChanges: AnyCancellable?
     private var themeChanges: AnyCancellable?
     var exitCode: Int32 = 0
 
@@ -84,6 +85,13 @@ enum HelixRestartError: LocalizedError {
         session.typography.system = defaults.bool(forKey: "SystemChatFont")
         session.appearance.load(from: defaults)
         #endif
+        iconChanges = session.appearance.$icon.removeDuplicates().sink { icon in
+            // Passing nil restores the signed bundle's original white icon.
+            NSApp.applicationIconImage = icon == .white ? nil : icon.image
+            #if !HELIX_UI_TESTING
+            UserDefaults.standard.set(icon.rawValue, forKey: HelixAppearance.iconKey)
+            #endif
+        }
         themeChanges = session.appearance.$theme.removeDuplicates()
             .combineLatest(session.appearance.$style.removeDuplicates())
             .sink { [weak self] theme, style in
