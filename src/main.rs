@@ -32,6 +32,7 @@ mod copies;
 mod fixture;
 mod folders;
 mod followups;
+mod guidance;
 mod history;
 mod inference;
 mod ipc;
@@ -83,6 +84,7 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
 
 struct Service {
     root: PathBuf,
+    home: PathBuf,
     db: Mutex<Connection>,
     cursor: AtomicI64,
     instance: i64,
@@ -120,6 +122,7 @@ impl Service {
         config::init(&root)?;
         let mut db = Connection::open(root.join("history.sqlite3"))?;
         let startup = store::init(&mut db, &root)?;
+        let home = guidance::init(&db, &root, fixture)?;
         // Existing tests exercise every tool. Protected mode has its own tests.
         #[cfg(test)]
         db.execute("UPDATE service_settings SET protected=0", [])?;
@@ -154,6 +157,7 @@ impl Service {
         let instance = chrono::Utc::now().timestamp_micros();
         let app = Arc::new(Self {
             root,
+            home,
             db: Mutex::new(db),
             cursor: AtomicI64::new(instance),
             instance,

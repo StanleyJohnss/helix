@@ -144,10 +144,10 @@ impl Directory {
         })
     }
 
-    pub fn catalog(&self) -> Result<Value> {
+    pub fn catalog(&self, home: &Path) -> Result<Value> {
         let mut skills = vec![];
         let mut issues = vec![];
-        for (name, (source, dir)) in self.skill_paths()? {
+        for (name, (source, dir)) in self.skill_paths(home)? {
             match self.load(&name, source, &dir) {
                 Ok(Some((metadata, _))) => skills.push(metadata),
                 Ok(None) => (),
@@ -243,10 +243,11 @@ impl Directory {
     }
 
     // Resolve the same override for catalog entries, instructions and resources.
-    fn skill_paths(&self) -> Result<BTreeMap<String, (&'static str, PathBuf)>> {
+    fn skill_paths(&self, home: &Path) -> Result<BTreeMap<String, (&'static str, PathBuf)>> {
         let mut paths = BTreeMap::new();
         for (source, parent) in [
             ("user/skills", self.base.join("skills")),
+            ("~/.helix/skills", home.join("skills")),
             ("project/.helix/skills", self.cwd.join(".helix/skills")),
         ] {
             if !check_directory(&parent)? {
@@ -292,7 +293,7 @@ impl Directory {
         }
         let local = source == "project/.helix/skills";
         // The same SKILL.md in two directories can refer to different resources.
-        let version = if local {
+        let version = if source != "user/skills" {
             digest(&serde_json::to_vec(&(dir, &text))?)
         } else {
             digest(text.as_bytes())
@@ -306,9 +307,15 @@ impl Directory {
         Ok(Some((metadata, text)))
     }
 
-    pub fn skill(&self, name: &str, version: &str, path: Option<&str>) -> Result<Value> {
+    pub fn skill(
+        &self,
+        home: &Path,
+        name: &str,
+        version: &str,
+        path: Option<&str>,
+    ) -> Result<Value> {
         let (source, mut dir) = self
-            .skill_paths()?
+            .skill_paths(home)?
             .remove(name)
             .context("Skill is unavailable")?;
         let (mut result, text) = self

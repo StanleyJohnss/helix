@@ -83,7 +83,14 @@ impl Scratch {
         &self.identity
     }
 
-    pub(super) fn verify(&self, private: &Path) -> Result<()> {
+    /// Reopen under the original allocation root, which can differ from
+    /// the worker's service data directory.
+    pub fn verify(&self) -> Result<()> {
+        let private = self
+            .path
+            .ancestors()
+            .nth(2)
+            .context("Invalid scratch path")?;
         let token = self
             .path
             .file_name()

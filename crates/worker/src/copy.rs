@@ -533,7 +533,11 @@ fn runs_code(rel: &Path, exec: bool) -> bool {
             | ".npmrc"
             | ".mcp.json"
             | "AGENTS.md"
+            | "agents.md"
+            | "AGENTS.override.md"
+            | "agents.override.md"
             | "CLAUDE.md"
+            | "claude.md"
             | "rust-toolchain"
             | "rust-toolchain.toml"
     ) || name.ends_with(".sh")

@@ -68,10 +68,23 @@ pub fn run(source: &str) -> Result<()> {
         globals.set("dispatchTool", dispatch)?;
         globals.set("writeLine", Function::new(ctx.clone(), |line: String| println!("{line}"))?)?;
         ctx.eval::<(), _>(r#"
-            globalThis.tool = (dispatch => (name, args = {}) => {
-                const [ok, result, operation_id] = JSON.parse(dispatch(JSON.stringify([name, args ?? {}])));
-                if (!ok) throw Object.assign(new Error(result), {operation_id});
-                return result;
+            ((dispatch) => {
+                function call(name, args) {
+                    const [ok, result, operation_id] = JSON.parse(dispatch(JSON.stringify([name, args ?? {}])));
+                    if (!ok) throw Object.assign(new Error(result), {operation_id});
+                    return {result, operation_id};
+                }
+                globalThis.tool = (name, args = {}) => call(name, args).result;
+                globalThis.screen = args => {
+                    const {result, operation_id} = call("screen", args);
+                    if (result?.ok === true && !result.outcome_unknown && result.executed !== false) return result;
+                    const reason = result?.error ?? (result?.waiting_for === "interface"
+                        ? "Waiting for the Helix interface. Recheck the target after reconnecting."
+                        : "Action was not confirmed.");
+                    const verify = result?.outcome_unknown
+                        ? ` Outcome unknown for ${operation_id}. Verify the result before retrying.` : "";
+                    throw Object.assign(new Error(`screen ${args?.action}: ${reason}${verify}`), {operation_id, result});
+                };
             })(dispatchTool);
             delete globalThis.dispatchTool;
             globalThis.print = (...items) => writeLine(items.map(x =>

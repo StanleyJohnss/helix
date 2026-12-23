@@ -176,6 +176,69 @@ async fn even_an_inheritable_control_descriptor_is_closed() -> Result<()> {
 }
 
 #[tokio::test]
+async fn code_mode_stops_screen_sequence_when_focus_is_refused() -> Result<()> {
+    #[derive(Default)]
+    struct Mac(Vec<String>);
+    impl helix_worker::CodeTools for Mac {
+        fn call<'a>(
+            &'a mut self,
+            name: String,
+            args: Value,
+            _: &'a CancellationToken,
+        ) -> std::pin::Pin<Box<dyn Future<Output = helix_worker::ToolReply> + Send + 'a>> {
+            assert_eq!(name, "screen");
+            let action = args["action"].as_str().unwrap();
+            self.0.push(action.to_owned());
+            let result = match action {
+                "status" => json!({"ok":true,"bundle":"example.editor"}),
+                "focus" => {
+                    json!({"ok":false,"error":"Focus declined","foreground_bundle":"example.editor"})
+                }
+                _ => json!({"ok":true}),
+            };
+            Box::pin(async move {
+                helix_worker::ToolReply {
+                    operation_id: "fixture".into(),
+                    result: Ok(result),
+                }
+            })
+        }
+    }
+    let f = Fixture::new()?;
+    let mut mac = Mac::default();
+    let script = r#"
+        const step = action => screen({surface:"mac", bundle:"example.browser", action});
+        print(step("status").bundle);
+        try { step("focus") } catch (error) {
+            print(error.operation_id, error.result.foreground_bundle);
+            throw error;
+        }
+        step("inspect");
+        step("click");
+    "#;
+    let result = f
+        .worker
+        .execute_with_tools(
+            "code",
+            &f.root,
+            &f.dir.path().join("log"),
+            json!({"op":"code","script":script}),
+            CancellationToken::new(),
+            Some(&mut mac),
+        )
+        .await?;
+    assert_eq!(mac.0, ["status", "focus"]);
+    assert_eq!(result["ok"], false, "{result}");
+    let output = result["preview"].as_str().unwrap();
+    assert!(
+        output.contains("example.editor\nfixture example.editor")
+            && output.contains("Focus declined"),
+        "{result}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn code_mode_stops_after_failed_check() -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.root.join("example"), "v1\n")?;
@@ -485,7 +548,8 @@ async fn bash_and_code_mode_share_the_assigned_scratch_folder() -> Result<()> {
     const OWN: &str = "95c61567-e9d0-4b31-8d65-7b5a7a19dd91";
     const OTHER: &str = "93a5818d-13b4-4b55-a7ae-e2b93b420c08";
     let mut f = Fixture::new()?;
-    let data = f.dir.path().canonicalize()?;
+    let data = f.dir.path().canonicalize()?.join(".helix");
+    fs::create_dir(&data)?;
     let scratch = helix_worker::Scratch::create(&data, OWN)?;
     let other = helix_worker::Scratch::create(&data, OTHER)?;
     fs::write(other.path().join("message"), "other")?;

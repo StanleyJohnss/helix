@@ -539,7 +539,7 @@ pub(crate) fn command(
         .flat_map(|home| HOME_SECRETS.iter().map(move |s| home.join(s)))
         .collect();
     profile.rule("deny file-read* file-write*", "subpath", &secrets);
-    // The service keeps chat workspaces, scratch folders and notes under
+    // The service keeps chat workspaces, legacy scratch and notes under
     // ~/Library/Application Support, so grant the job's own folders again.
     // Only the granted subfolders reopen; the rest of a secret folder, such
     // as the service database, stays denied.

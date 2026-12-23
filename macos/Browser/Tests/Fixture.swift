@@ -557,6 +557,19 @@ struct BrowserChecks {
               fixture.bundleURL?.resolvingSymlinksInPath() == scratch.appendingPathComponent("Form.app").resolvingSymlinksInPath()
         else { throw HelixBrowserError("Unexpected fixture identity") }
         let broker = HelixBrowserBroker.shared
+        // Simulate a rejected AppKit activation from a background controller.
+        // The fallback must actually bring this process to the front.
+        var declined: pid_t?
+        let background = HelixMacControl(requestActivation: { app in
+            declined = app.processIdentifier
+            return false
+        })
+        let recovered = try await background.run("focus", request: ["bundle": bundle], active: {
+            !fixture.isTerminated && HelixBrowserSafety.unlocked()
+        })
+        try require(declined == pid && recovered["pid"] as? pid_t == pid &&
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                    "Could not recover focus after a declined activation")
         let focusedApp = await broker.execute(["owner": "fixture", "surface": "mac", "bundle": bundle, "action": "focus"])
         try require(focusedApp["pid"] as? pid_t == pid && focusedApp["active"] as? Bool == true,
                     focusedApp["error"] as? String ?? "The form did not take focus")
@@ -580,6 +593,19 @@ struct BrowserChecks {
         }
         try await Task.sleep(for: .milliseconds(300))
         let capture = CommandLine.arguments.contains("--capture-fixture") && CGPreflightScreenCaptureAccess()
+        let missing = bundle + ".unavailable"
+        let failedFocus = await broker.execute(["owner": "fixture", "surface": "mac", "action": "focus", "bundle": missing])
+        let previous = try await field("Original")
+        let inactive = await broker.execute(["owner": "fixture", "surface": "mac", "action": "inspect",
+                                             "bundle": missing, "x": 10, "y": 10])
+        let reuse = try await run("type", ["element": previous, "text": "Stale"])
+        try require(reuse["ok"] as? Bool == false, "An inactive app check left a previous element usable")
+        for result in [failedFocus, inactive] {
+            try require(result["ok"] as? Bool == false && result["outcome_unknown"] as? Bool == false &&
+                        result["requested_bundle"] as? String == missing && result["foreground_bundle"] as? String == bundle &&
+                        (result["error"] as? String)?.contains(missing) == true,
+                        "Missing foreground or target after a failed Mac action")
+        }
         let first = try await run("read")
         guard let firstHeight = first["window_height"] as? CGFloat else { throw HelixBrowserError("Missing form size") }
         let secure = try await run("inspect", ["x": 150, "y": firstHeight - 69])

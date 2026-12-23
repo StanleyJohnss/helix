@@ -42,9 +42,9 @@ For example, a user configuration can include a local Node process and an HTTP s
 Place an [Agent Skills](https://agentskills.io/specification) document in one of these locations. Match the skill name to the folder name.
 
 - For the current project, use `.helix/skills/check-report/SKILL.md` in its working directory.
-- For all projects, use `~/Library/Application Support/org.helix.desktop/extensions/skills/check-report/SKILL.md`.
+- For all projects, use `~/.helix/skills/check-report/SKILL.md`.
 
-A project folder overrides a user skill with the same name, including its resources. The catalog identifies the source. If you change which copy is active, reload the catalog before requesting a file.
+Helix still reads existing skills from `~/Library/Application Support/org.helix.desktop/extensions/skills/`. When names match, the project skill takes precedence, followed by the skill in `~/.helix/skills/`, then the older location. All resources come from the selected folder. The catalog identifies the source. If you change which copy is active, reload the catalog before requesting a file.
 
 ```markdown
 ---

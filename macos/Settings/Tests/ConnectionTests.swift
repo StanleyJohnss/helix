@@ -9,6 +9,8 @@ final class Transport {
     var starting = false
     var login: CheckedContinuation<Void, Error>?
     var instructions = "Original instructions"
+    var instructionsFile = "~/.helix/agents.md"
+    var claude = true
 
     func serviceRunning() async -> Bool {
         serviceChecks += 1
@@ -25,11 +27,19 @@ final class Transport {
         case "gmail.status":
             return ["configured": true, "connected": false]
         case "instructions.get":
-            return ["text": instructions]
+            return ["text": instructions, "file": instructionsFile]
         case "instructions.set":
             guard !stopped else { throw CocoaError(.fileWriteUnknown) }
+            guard args["file"] as? String == instructionsFile, args["previous"] as? String == instructions else {
+                throw CocoaError(.fileWriteFileExists)
+            }
             instructions = args["text"] as! String
-            return ["text": instructions]
+            return ["text": instructions, "file": instructionsFile]
+        case "claude.get":
+            return ["enabled": claude]
+        case "claude.set":
+            claude = args["enabled"] as! Bool
+            return ["enabled": claude]
         case "tip.get":
             return ["enabled": false]
         case "wake.refresh":
@@ -209,8 +219,12 @@ struct ConnectionTests {
         let model = HelixSettingsModel(transport: transport, onChange: {}, onStop: {})
         model.open("instructions")
         let first = window(model)
-        until { model.instructions.saved != nil && !model.instructions.pending }
+        until { model.instructions.saved != nil && !model.instructions.pending && !model.claude.pending }
+        precondition(model.claude.enabled == true)
         model.instructions.draft = "Unsaved"
+        model.claude.set(false)
+        until { !model.claude.pending }
+        precondition(!transport.claude && transport.instructions == "Original instructions")
         model.open("gmail")
         until { model.mail.pending == nil && model.mail.status != nil }
         model.mail.perform("login")
@@ -219,7 +233,8 @@ struct ConnectionTests {
         first.close()
         model.open("instructions")
         let second = window(model)
-        until { !model.instructions.pending }
+        until { !model.instructions.pending && !model.claude.pending }
+        precondition(model.claude.enabled == false)
         precondition(model.instructions.draft == "Unsaved" && model.mail.pending == "login")
         model.mail.cancelLogin()
         until { model.mail.pending == nil }
@@ -268,6 +283,17 @@ struct ConnectionTests {
         until { !session.pending }
         precondition(transport.instructions == text && session.saved == text)
         precondition(session.changed && session.draft == text + "One more rule.")
+
+        // An override may have appeared outside Helix while the draft was open.
+        transport.instructionsFile = "~/.helix/AGENTS.override.md"
+        session.save()
+        until { !session.pending }
+        precondition(session.error != nil && session.draft == text + "One more rule.")
+        transport.instructions = "External edit"
+        session.reload()
+        until { !session.pending }
+        precondition(session.draft == "External edit" && session.file == transport.instructionsFile)
+        precondition(!session.changed && session.error == nil)
     }
 
     /// Reflect the state macOS accepted, even after a registration request

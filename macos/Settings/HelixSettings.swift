@@ -75,6 +75,7 @@ final class HelixSettingsModel: ObservableObject {
     let service: SettingsService
     let appearance: HelixAppearance
     let instructions: InstructionsSession
+    let claude: ServiceSwitch
     let protection: ServiceSwitch
     let tip: ServiceSwitch
     let plan: SettingsSession<PlanStatus>
@@ -91,6 +92,7 @@ final class HelixSettingsModel: ObservableObject {
         self.onStop = onStop
         service = SettingsService(serviceStopped, onStart: onStart)
         instructions = InstructionsSession(transport)
+        claude = ServiceSwitch("claude", transport)
         protection = ServiceSwitch("protected", transport)
         tip = ServiceSwitch("tip", transport) {
             NotificationCenter.default.post(name: .helixDailyTip, object: nil)
@@ -113,7 +115,9 @@ final class HelixSettingsModel: ObservableObject {
         case .overview:
             plan.perform("status")
             mail.perform("status")
-        case .instructions: instructions.load()
+        case .instructions:
+            instructions.load()
+            claude.load()
         case .safety: protection.load()
         case .chatgpt: plan.perform("status"); tip.load()
         case .gmail: mail.perform("status")
@@ -178,6 +182,12 @@ struct HelixSettings: View {
             service.startRow("Start it to view and edit your instructions.")
         case .instructions:
             InstructionsPanel(session: model.instructions)
+            SettingsGroup("Project instructions") {
+                ServiceSwitchPanel(
+                    title: "Fall back to CLAUDE.md",
+                    detail: "Use CLAUDE.md in project folders where AGENTS.md and AGENTS.override.md are missing or empty. Changes apply to new tasks.",
+                    session: model.claude)
+            }
         case .safety where service.stopped:
             service.startRow("Start it to view and change protected mode.")
         case .safety:
