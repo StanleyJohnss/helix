@@ -44,7 +44,8 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         "broker.reply" => return app.broker.reply(args),
         "wake.refresh" => return calendar::refresh(app).await,
         "stop" => return Ok(json!({})),
-        "instructions.get" => return Ok(json!({"text":owner_instructions(&app.db.lock())?})),
+        "instructions.get" => return guidance::settings(&app.home, None),
+        "claude.get" => return Ok(json!({"enabled":guidance::claude(&app.db.lock())?})),
         "protected.get" => return Ok(json!({"enabled":protected_mode(&app.db.lock())?})),
         "tip.get" => return tips::command(app, "get", a).await,
         "tip.set" => return tips::command(app, "set", a).await,
@@ -82,7 +83,10 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
             if cmd == "instructions.set" {
-                return Ok(json!({"text":owner_instructions(db)?}));
+                return guidance::settings(&app.home, None);
+            }
+            if cmd == "claude.set" {
+                return Ok(json!({"enabled":guidance::claude(db)?}));
             }
             if cmd == "protected.set" {
                 return Ok(json!({"enabled":protected_mode(db)?}));
@@ -95,15 +99,11 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         }
         ensure!(find(db, "SELECT id FROM receipts WHERE id=?", [id])?.is_none(), "Command was already used for another action.");
         let result = match cmd {
-            "instructions.set" => {
-                let text = a["text"].as_str().context("Expected instruction text.")?;
-                if text.is_empty() {
-                    db.execute("DELETE FROM owner_instructions", [])?;
-                } else {
-                    db.execute("INSERT INTO owner_instructions VALUES(1,?)
-                        ON CONFLICT(singleton) DO UPDATE SET text=excluded.text", [text])?;
-                }
-                json!({"text":text})
+            "instructions.set" => guidance::settings(&app.home, Some(a))?,
+            "claude.set" => {
+                let enabled = a["enabled"].as_bool().context("Expected enabled as a boolean.")?;
+                db.execute("UPDATE instruction_settings SET claude=? WHERE singleton=1", [enabled])?;
+                json!({"enabled":enabled})
             }
             "protected.set" => {
                 let enabled = a["enabled"].as_bool().context("Expected enabled as a boolean.")?;
@@ -527,14 +527,17 @@ pub(super) fn project_guidance(file: &Path) -> String {
     if fs::symlink_metadata(file).is_err() {
         return String::new();
     }
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
     let Ok(data) = read() else {
-        return "Could not read the project AGENTS.md. Check it in the workspace before making changes.".into();
+        return format!(
+            "Could not read the project {name}. Check it in the workspace before making changes."
+        );
     };
     let prefix = String::from_utf8_lossy(&data[..data.len().min(PREFIX)]);
     let incomplete = data.len() > PREFIX || matches!(prefix, std::borrow::Cow::Owned(_));
     let mut text = prefix[..prefix.floor_char_boundary(PREFIX)].to_string();
     if incomplete {
-        text.push_str("\n\n[The project AGENTS.md was truncated or contains non-UTF-8 bytes. Read the original with workspace before making changes.]");
+        text.push_str(&format!("\n\n[The project {name} was truncated or contains non-UTF-8 bytes. Read the original with workspace before making changes.]"));
     }
     text
 }
@@ -615,7 +618,8 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     };
     ensure!(path.is_dir(), "Project folder has moved");
     helix_worker::project_root(&path, &app.root)?;
-    let instructions = project_guidance(&path.join("AGENTS.md"));
+    let original = scope[1].as_str().map(Path::new).unwrap_or(&path);
+    let instructions = guidance::project(db, app, original, &path)?;
     for p in &prior {
         ensure!(
             p[0] == account,
