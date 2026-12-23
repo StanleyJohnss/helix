@@ -180,17 +180,19 @@ struct HelixIconButton: View {
     let icon: String
     let label: String
     var size: CGFloat = 29
+    let glyphSize: CGFloat
     var circular = false
     var selected = false
     var action: () -> Void
     @State private var hover = false
     @Environment(\.isEnabled) private var isEnabled
 
-    init(_ icon: String, _ label: String, size: CGFloat = 29, circular: Bool = false, selected: Bool = false,
-         action: @escaping () -> Void) {
+    init(_ icon: String, _ label: String, size: CGFloat = 29, glyphSize: CGFloat? = nil,
+         circular: Bool = false, selected: Bool = false, action: @escaping () -> Void) {
         self.icon = icon
         self.label = label
         self.size = size
+        self.glyphSize = glyphSize ?? (size < 26 ? 14 : 16)
         self.circular = circular
         self.selected = selected
         self.action = action
@@ -198,7 +200,7 @@ struct HelixIconButton: View {
 
     var body: some View {
         Button(action: action) {
-            HelixGlyph(icon, size: size < 26 ? 14 : 16)
+            HelixGlyph(icon, size: glyphSize)
                 .frame(width: size, height: size)
                 .background {
                     if selected {

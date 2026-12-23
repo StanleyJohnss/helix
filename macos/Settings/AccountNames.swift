@@ -46,6 +46,17 @@ final class HelixAccountNames: ObservableObject {
         return name(id, profile: provider["display_name"] as? String, accounts: accounts)
     }
 
+    func switchTargets(for provider: HelixObject) -> [(id: String, name: String)] {
+        let active = provider.string("account")
+        let accounts = provider.rows("accounts")
+        let profiles = accounts.map { ($0.recordID, $0["display_name"] as? String) }
+        let signedIn = accounts.filter { $0.flag("connected") && !$0.flag("pending_removal") }
+        guard signedIn.count > 1 else { return [] }
+        return signedIn.filter { $0.recordID != active }.map {
+            ($0.recordID, name($0.recordID, profile: $0["display_name"] as? String, accounts: profiles))
+        }
+    }
+
     func name(_ id: String, profile: String?, accounts: [(String, String?)]) -> String {
         // Legacy registration labels contain emails. Never use them as a name.
         func base(_ id: String, _ value: String?) -> String {

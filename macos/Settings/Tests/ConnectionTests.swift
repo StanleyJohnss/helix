@@ -59,6 +59,7 @@ struct ConnectionTests {
         try firstRun()
         try accountNames()
         localNames()
+        accountSwitchTargets()
         switchAccountPanes()
         leavingSettings()
         stoppedSettings()
@@ -90,6 +91,22 @@ struct ConnectionTests {
         precondition(named.accountName == "Ada")
         precondition(duplicate.accountName == "Ada · 00000000")
         precondition(unnamed.accountName == "ChatGPT")
+    }
+
+    static func accountSwitchTargets() {
+        let names = HelixAccountNames.shared
+        var accounts: [HelixObject] = [
+            ["id": "current", "connected": true, "display_name": "Ada"],
+            ["id": "offline", "connected": false],
+            ["id": "leaving", "connected": true, "pending_removal": true]
+        ]
+        func targets() -> [(id: String, name: String)] {
+            names.switchTargets(for: ["account": "current", "accounts": accounts])
+        }
+        precondition(targets().isEmpty)
+        accounts.append(["id": "other", "connected": true, "display_name": "Ada"])
+        let choices = targets()
+        precondition(choices.count == 1 && choices[0].id == "other" && choices[0].name == "Ada · other")
     }
 
     static func localNames() {
