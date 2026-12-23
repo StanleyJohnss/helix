@@ -12,16 +12,16 @@ import SwiftUI
         let account = HelixAccountSummary(session, names: accountNames)
         HStack(spacing: 2) {
             Button { presented.toggle() } label: {
-                HStack(spacing: 11) {
-                    HelixInitials(account: account, size: 36)
+                HStack(spacing: 8) {
+                    HelixInitials(account: account, size: 26)
                     Text(verbatim: account.title)
-                        .font(.system(size: 15, weight: .medium))
+                        .fontWeight(.medium)
                         .lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
                 }
                 .foregroundStyle(hover || presented ? Color.helixConversation : .helixOutput)
                 .padding(.horizontal, 9)
-                .frame(height: 60)
+                .frame(height: 38)
                 .background(presented ? Color.helixSelection : hover ? .helixHover : .clear,
                             in: HelixShape(10, .continuous))
                 .contentShape(Rectangle())
@@ -34,7 +34,7 @@ import SwiftUI
             .popover(isPresented: $presented, arrowEdge: .top) {
                 HelixAccountMenu(session: session) { presented = false }
             }
-            HelixIconButton("gearshape", "Settings (⌘,)", size: 44, glyphSize: 24) { session.openSettings() }
+            HelixIconButton("gearshape", "Settings (⌘,)", size: 36, glyphSize: 18) { session.openSettings() }
                 .foregroundStyle(Color.helixMuted)
         }
         .onChange(of: session.settingsOpen) { presented = false }

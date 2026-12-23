@@ -291,7 +291,16 @@ def pending_inputs(private, feed, installed):
 
 
 def package(build, tools, out, private, keys, fixture, requested, installed_copy):
-    app = out / "Helix.app"
+    # System Settings can show the filename even when CFBundleDisplayName differs.
+    app = out / ("Helix Fixture.app" if fixture else "Helix.app")
+    if fixture and not os.path.lexists(app):
+        legacy = out / "Helix.app"
+        if legacy.is_dir() and not legacy.is_symlink():
+            previous = plistlib.loads((legacy / "Contents/Info.plist").read_bytes())
+            if previous.get("CFBundleIdentifier") == "org.helix.desktop.fixture" and previous.get("HelixFixture") is True:
+                if active(legacy):
+                    raise ValueError("Stop the old Helix Fixture and its service before renaming the test app.")
+                legacy.rename(app)
     feed = out / (USER_FEED if installed_copy else "Updates")
     updater = build / "helix-update"
     info = plistlib.loads((ROOT / "macos/Info.plist").read_bytes())

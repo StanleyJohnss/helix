@@ -104,7 +104,7 @@ struct MacAccessChecks {
     static func main() async throws {
         try await screenOnly()
         let settings = Probe()
-        let afterGrant = HelixMacAccess(accessibility: { false }, preflight: settings.query, verifyWindows: {
+        let afterGrant = HelixMacAccess(accessibility: { settings.trusted }, preflight: settings.query, verifyWindows: {
             settings.checks += 1
             return try settings.verification.get()
         })
@@ -115,6 +115,28 @@ struct MacAccessChecks {
         await afterGrant.refreshAfterActivation(delays: [.zero])
         try require(settings.checks == 1 && afterGrant.status()["screen_capture"] as? Bool == true,
                     "Returning from System Settings lost a grant because preflight was stale")
+        let declined = NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userDeclined.rawValue)
+        settings.trusted = true
+        settings.verification = .failure(declined)
+        await afterGrant.verifyScreenRecording()
+        try require(settings.checks == 2 && afterGrant.accessibility && afterGrant.capture == .denied,
+                    "Verify Access reused a stale verification or missed an Accessibility change")
+
+        settings.preflight = true
+        afterGrant.refresh()
+        afterGrant.openingScreenSettings()
+        await afterGrant.refreshAfterActivation(delays: [.zero])
+        await afterGrant.refreshAfterActivation(delays: [.zero])
+        try require(settings.checks == 3 && afterGrant.capture == .denied,
+                    "A stale positive preflight skipped the one check after visiting Screen Recording")
+        settings.verification = .success(false)
+        await afterGrant.verifyScreenRecording()
+        try require(afterGrant.capture == .noWindow, "A stale positive preflight counted as verification")
+        settings.verification = .success(true)
+        await afterGrant.verifyScreenRecording()
+        try require(settings.checks == 5 && afterGrant.capture == .verified,
+                    "An explicit retry could not recover after the user restored access")
+
         let probe = Probe()
         let access = HelixMacAccess(accessibility: { probe.trusted }, preflight: probe.query)
         func enumerate() async throws {
@@ -144,7 +166,6 @@ struct MacAccessChecks {
         try require(confirmed["screen_capture"] as? Bool == true && access.capture == .verified &&
                     image == "mock image" && probe.checks == 1, "False preflight erased a verified grant")
 
-        let declined = NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userDeclined.rawValue)
         do {
             try await access.withCaptureAccess { throw declined }
         } catch is HelixBrowserError {}

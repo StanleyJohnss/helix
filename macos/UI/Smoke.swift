@@ -76,8 +76,7 @@ import SwiftUI
                             if surface == "setup" {
                                 HelixSetupView(transport: session.transport,
                                     plan: SettingsSession("provider", session.transport, {}, initial: session.provider),
-                                    mail: SettingsSession("gmail", session.transport, {}, initial: session.gmail),
-                                    firstRun: true) { _ in }
+                                    mail: SettingsSession("gmail", session.transport, {}, initial: session.gmail)) { _ in }
                             } else if surface == "account" {
                                 HelixAccountMenu(session: session) {}
                             } else if surface == "tabs" {

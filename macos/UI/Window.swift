@@ -614,7 +614,7 @@ private struct HelixDragRegion: NSViewRepresentable {
             if !session.stopped { HelixUpdateButton(session: session) }
             Color.helixLine.frame(height: 1).padding(.horizontal, -8)
             HelixAccountButton(session: session)
-                .padding(.vertical, 10)
+                .padding(.vertical, 7)
         }
     }
 }

@@ -3,10 +3,11 @@ import Combine
 import SwiftUI
 
 enum SettingsPane: String, CaseIterable {
-    case appearance, instructions, browser, background, safety, chatgpt, gmail
+    case overview, appearance, instructions, browser, background, safety, chatgpt, gmail
 
     var title: String {
         switch self {
+        case .overview: "Overview"
         case .appearance: "Appearance"
         case .instructions: "Instructions"
         case .safety: "Protected Mode"
@@ -19,6 +20,7 @@ enum SettingsPane: String, CaseIterable {
 
     var summary: String {
         switch self {
+        case .overview: "Your ChatGPT account, Mac permissions and optional services."
         case .appearance: "Window theme, Dock icon and chat text."
         case .instructions: "What Helix should know or do in every chat, scheduled task and subagent."
         case .safety: "Optional, for projects you don’t trust."
@@ -31,6 +33,7 @@ enum SettingsPane: String, CaseIterable {
 
     var symbol: String {
         switch self {
+        case .overview: "square.grid.2x2"
         case .appearance: "circle.lefthalf.filled"
         case .instructions: "text.alignleft"
         case .safety: "lock.shield"
@@ -68,7 +71,6 @@ final class SettingsService: ObservableObject {
 @MainActor
 final class HelixSettingsModel: ObservableObject {
     @Published private(set) var pane = SettingsPane.appearance
-    @Published var setupVisible = false
     let transport: Transport
     let service: SettingsService
     let appearance: HelixAppearance
@@ -108,6 +110,9 @@ final class HelixSettingsModel: ObservableObject {
     func refresh() {
         guard !service.stopped else { return }
         switch pane {
+        case .overview:
+            plan.perform("status")
+            mail.perform("status")
         case .instructions: instructions.load()
         case .safety: protection.load()
         case .chatgpt: plan.perform("status"); tip.load()
@@ -122,7 +127,6 @@ final class HelixSettingsModel: ObservableObject {
 struct HelixSettings: View {
     @ObservedObject private var model: HelixSettingsModel
     @ObservedObject private var service: SettingsService
-    @State private var setupDestination = SetupDestination.close
     private let provider: HelixObject
 
     /// `provider` is the live account state. It carries the plan limits.
@@ -133,48 +137,41 @@ struct HelixSettings: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 26) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(model.pane.title)
-                        .font(.system(size: 24, weight: .semibold))
-                        .helixTitle(24)
-                        .accessibilityAddTraits(.isHeader)
-                    Text(model.pane.summary).foregroundStyle(Color.helixMuted)
-                        .fixedSize(horizontal: false, vertical: true)
+        ScrollViewReader { reader in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 26) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(model.pane.title)
+                            .font(.system(size: 24, weight: .semibold))
+                            .helixTitle(24)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(model.pane.summary).foregroundStyle(Color.helixMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    content(reader)
                 }
-                content
+                .buttonStyle(.helixSoft)
+                .frame(maxWidth: 660, alignment: .leading)
+                .padding(.horizontal, 30)
+                .padding(.top, 12)
+                .padding(.bottom, 32)
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.helixSoft)
-            .frame(maxWidth: 660, alignment: .leading)
-            .padding(.horizontal, 30)
-            .padding(.top, 12)
-            .padding(.bottom, 32)
-            .frame(maxWidth: .infinity)
+            .helixCleanScroll()
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .helixCleanScroll()
-        .scrollBounceBehavior(.basedOnSize)
         .id(model.pane)
         .onChange(of: service.stopped) { model.refresh() }
-        .sheet(isPresented: $model.setupVisible, onDismiss: {
-            switch setupDestination {
-            case .close: break
-            case .settings(let pane): model.open(pane)
-            case .restart: SetupDestination.requestRestart()
-            }
-            setupDestination = .close
-            if !service.stopped { model.onChange() }
-        }) {
-            HelixSetupView(transport: model.transport, plan: model.plan, mail: model.mail, firstRun: false,
-                           service: service) { destination in
-                setupDestination = destination
-                model.setupVisible = false
-            }
-        }
     }
 
-    @ViewBuilder private var content: some View {
+    @ViewBuilder private func content(_ reader: ScrollViewProxy) -> some View {
         switch model.pane {
+        case .overview:
+            VStack(alignment: .leading, spacing: 14) {
+                HelixSetupForm(transport: model.transport, plan: model.plan, mail: model.mail, service: service,
+                               reader: reader, manage: { model.select(.chatgpt) }, restart: SetupDestination.requestRestart)
+                Text(HelixSetupView.commandNotice).font(.callout).foregroundStyle(.secondary)
+            }
         case .appearance:
             AppearancePanel(appearance: model.appearance)
         case .instructions where service.stopped:
@@ -222,16 +219,12 @@ struct HelixSettings: View {
 @MainActor
 struct HelixSettingsSidebar: View {
     @ObservedObject private var model: HelixSettingsModel
-    @ObservedObject private var plan: SettingsSession<PlanStatus>
-    @ObservedObject private var mail: SettingsSession<MailStatus>
     @FocusState private var focusedPane: SettingsPane?
     private let onSelect: () -> Void
     private let onBack: () -> Void
 
     init(model: HelixSettingsModel, onSelect: @escaping () -> Void, onBack: @escaping () -> Void) {
         self.model = model
-        plan = model.plan
-        mail = model.mail
         self.onSelect = onSelect
         self.onBack = onBack
     }
@@ -257,14 +250,7 @@ struct HelixSettingsSidebar: View {
                     focusedPane = panes[next]
                 }
             }
-            Spacer(minLength: 12)
-            Color.helixLine.frame(height: 1).padding(.horizontal, -8)
-            HelixNavRow("Set Up Helix…", "slider.horizontal.3") {
-                onSelect()
-                model.setupVisible = true
-            }
-            .disabled(plan.pending != nil || mail.pending != nil)
-            .padding(.vertical, 9)
+            Spacer(minLength: 0)
         }
     }
 

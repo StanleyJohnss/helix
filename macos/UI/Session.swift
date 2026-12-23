@@ -302,8 +302,6 @@ enum HelixDialog: Identifiable {
     /// another page may open next.
     private func uncover() {
         settingsOpen = false
-        // A sheet can't outlive the page that shows it.
-        settings.setupVisible = false
         // The chat is built again, so return to the row that was in view.
         if let draft = threadID.flatMap({ drafts[$0] }), !draft.pinned { locating = draft.visibleRow }
     }

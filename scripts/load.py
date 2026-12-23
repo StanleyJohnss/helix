@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 
-BUNDLE = Path(__file__).resolve().parents[1] / "dist/.fixture.noindex/Helix.app"
+BUNDLE = Path(__file__).resolve().parents[1] / "dist/.fixture.noindex/Helix Fixture.app"
 LIBPROC = c.CDLL("/usr/lib/libproc.dylib")
 LIBC = c.CDLL(None)
 MIB = 1024 * 1024

@@ -75,13 +75,13 @@ To uninstall, disable the services as above. For a user installation, run `scrip
 
 After a release build, `/usr/bin/python3 -B scripts/test_install.py` packages the release binaries with a fresh signing key and a temporary home. It checks rejected moves, the app signature, key mismatches, update discovery by the service and undo. It never launches the interface or installs an update.
 
-`scripts/build.sh --fixture` writes a separate ad hoc app under `dist/.fixture.noindex/Helix.app`. **Helix Fixture** has bundle ID `org.helix.desktop.fixture`, runs without a Dock icon and stays in a hidden directory excluded from Spotlight. Use the command below for an interactive test session. The build leaves existing copies in other locations untouched.
+`scripts/build.sh --fixture` writes a separate ad hoc app under `dist/.fixture.noindex/Helix Fixture.app`. The first build renames the previous inactive test bundle in that directory so the filename distinguishes it from the installed app in System Settings. **Helix Fixture** has bundle ID `org.helix.desktop.fixture`, runs without a Dock icon and stays in a hidden directory excluded from Spotlight. Use the command below for an interactive test session. The build leaves existing copies in other locations untouched.
 
 Add `--update` to stage a local test archive under `dist/.fixture.noindex/Updates`. This channel uses its own `~/Library/Application Support/org.helix.signing/update-fixture/channel.key` and ignores the HTTPS feed. The fixture uses a temporary data directory, test provider and test power adapter. It cannot check a real ChatGPT account or the Mac's ability to wake.
 
 ```sh
 test_home=$(mktemp -d)
-HELIX_HOME="$test_home" HELIX_FIXTURE=1 dist/.fixture.noindex/Helix.app/Contents/MacOS/Helix
+HELIX_HOME="$test_home" HELIX_FIXTURE=1 "dist/.fixture.noindex/Helix Fixture.app/Contents/MacOS/Helix"
 ```
 
 Before quitting the test interface, use **Stop Helix Service**. Closing a window leaves the service running. Remove only the temporary directory you created for that test. Production data lives separately under `~/Library/Application Support/org.helix.desktop`.
