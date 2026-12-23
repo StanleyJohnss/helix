@@ -52,15 +52,18 @@ final class HelixMacControl {
     }
 
     private typealias Target = HelixMacFocus<AXUIElement>
-    typealias CaptureImage = @MainActor (ScreenWindow, CGRect, @MainActor () -> Bool) async throws -> CGImage
+    typealias CaptureImage = @MainActor (ScreenWindow, CGRect, @MainActor () -> Bool) async throws -> CGImage?
+    private let requestActivation: @MainActor (NSRunningApplication) -> Bool
     private let access: HelixMacAccess
     private let frontWindow: @MainActor (String) -> ScreenWindow?
     private let captureImage: CaptureImage
 
     init(access: HelixMacAccess? = nil,
+         requestActivation: @escaping @MainActor (NSRunningApplication) -> Bool = { $0.activate(options: []) },
          frontWindow: (@MainActor (String) -> ScreenWindow?)? = nil,
          captureImage: CaptureImage? = nil) {
         let access = access ?? .shared
+        self.requestActivation = requestActivation
         self.access = access
         self.frontWindow = frontWindow ?? Self.foregroundWindow
         self.captureImage = captureImage ?? { window, rect, active in
@@ -103,6 +106,7 @@ final class HelixMacControl {
         }
     }
     private var comparison: (id: String, frame: Comparison)?
+    private let inactiveApp = HelixBrowserError("The requested app is not in front. Check status, then focus the intended app before reading it again.")
     private let focusError = HelixBrowserError("The app, window or field changed. Read the foreground window again.")
 
     func reset() {
@@ -164,7 +168,18 @@ final class HelixMacControl {
             application = app
             if !app.isActive {
                 guard active() else { throw CancellationError() }
-                guard app.activate(options: []) else { throw HelixBrowserError("macOS declined the focus request.") }
+                if !requestActivation(app) {
+                    // A background controller can lose AppKit activation. Only
+                    // an explicit focus/activate may bring the app forward.
+                    guard active() else { throw CancellationError() }
+                    guard !app.isTerminated else { throw HelixBrowserError("The app quit before it took focus.") }
+                    let declined = HelixBrowserError("macOS declined focus. Bring the app forward and check status.")
+                    guard AXIsProcessTrusted() else { throw declined }
+                    let handle = AXUIElementCreateApplication(app.processIdentifier)
+                    _ = AXUIElementSetMessagingTimeout(handle, 0.25)
+                    let status = AXUIElementSetAttributeValue(handle, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                    guard status == .success || status == .cannotComplete else { throw declined }
+                }
             }
         } else {
             guard launch else { throw HelixBrowserError("The app isn’t running. Use activate to open it.") }
@@ -197,7 +212,7 @@ final class HelixMacControl {
 
     private func target(_ bundle: String) throws -> Target {
         guard AXIsProcessTrusted() else { throw HelixBrowserError("Allow Accessibility for Helix in System Settings to read controls or send input.") }
-        guard let pid = Self.foregroundPID(bundle) else { throw focusError }
+        guard let pid = Self.foregroundPID(bundle) else { throw inactiveApp }
         let handle = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(handle, 0.25)
         guard let fields = attributes(handle, Self.focusKeys, allowSingleReads: true),
@@ -517,10 +532,24 @@ final class HelixMacControl {
     }
 
     private func snapshot(_ bundle: String, request: [String: Any], active: () -> Bool) async throws -> [String: Any] {
-        guard active(), let target = frontWindow(bundle) else { throw focusError }
+        guard active() else { throw CancellationError() }
+        guard let target = frontWindow(bundle) else {
+            if Self.foregroundPID(bundle) == nil { throw inactiveApp }
+            throw HelixBrowserError("The app has no visible window to capture.")
+        }
         let rect = try HelixBrowserSafety.crop(for: request, bounds: CGRect(origin: .zero, size: target.frame.size))
         func current() -> Bool { active() && frontWindow(bundle) == target }
-        let image = try await captureImage(target, rect, current)
+        var shot = try await captureImage(target, rect, current)
+        // WindowServer can list a new window before ScreenCaptureKit does.
+        // Retry only a missing listing, never a capture failure or a new target.
+        if shot == nil, current() {
+            try await Task.sleep(for: .milliseconds(50))
+            guard current() else { throw focusError }
+            shot = try await captureImage(target, rect, current)
+        }
+        guard let image = shot else {
+            throw HelixBrowserError("The foreground window is unavailable. Check status and request another snapshot.")
+        }
         guard active() else { throw CancellationError() }
         let token = request["compare"] as? String
         let frame = token == nil ? nil : await Comparison.make(image, window: target, area: rect)
@@ -545,7 +574,7 @@ final class HelixMacControl {
     }
 
     private static func capture(_ target: ScreenWindow, rect: CGRect, access: HelixMacAccess,
-                                active: @MainActor () -> Bool) async throws -> CGImage {
+                                active: @MainActor () -> Bool) async throws -> CGImage? {
         let verify: ((SCShareableContent) -> Bool)?
         #if HELIX_UI_TESTING
         // A fixture must pass the passive check before enumerating real windows.
@@ -556,9 +585,10 @@ final class HelixMacControl {
         let content = try await access.withCaptureAccess(verifyingWindows: verify) {
             try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         }
-        guard active(), let window = content.windows.first(where: {
+        guard active() else { throw HelixBrowserError("The foreground window changed. Request another snapshot.") }
+        guard let window = content.windows.first(where: {
             $0.windowID == target.id && $0.owningApplication?.processID == target.pid
-        }) else { throw HelixBrowserError("The foreground window changed. Request another snapshot.") }
+        }) else { return nil }
         let config = SCStreamConfiguration()
         config.ignoreShadowsSingleWindow = true
         config.sourceRect = rect
