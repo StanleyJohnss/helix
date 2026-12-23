@@ -680,6 +680,19 @@ async fn only_a_successful_check_again_clears_quota_and_web_refusal() -> Result<
 }
 
 #[tokio::test]
+async fn opening_usage_during_a_background_check_shares_the_result() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models(); // A successful check may omit all plan windows.
+    let background = provider.command("limits", json!({"account":account.id}));
+    let open = provider.command("limits", json!({"account":account.id,"if_stale":true}));
+    let (first, second) = tokio::join!(biased; background, open);
+    assert_eq!(first?["limits_reported"], false);
+    assert_eq!(second?["limits_reported"], false);
+    assert_eq!(server.calls.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn checking_limits_reads_fresh_metadata_without_resuming_or_changing_models() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
     let args = json!({"account":account.id});

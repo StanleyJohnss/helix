@@ -37,7 +37,9 @@ pub async fn monitor(app: App) {
         {
             // Even a failed GET can supply quota headers. Publish only current
             // provider state, never the potentially stale response to the GET.
-            let _ = provider.command("limits", json!({"account":account})).await;
+            let _ = provider
+                .command("limits", json!({"account":account, "if_stale":true}))
+                .await;
             refresh_after_request(&app);
         }
         let checked = now();
