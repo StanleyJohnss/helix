@@ -85,6 +85,16 @@ return {
 
 The service checks the current task, revision and accounts before dispatch. Each call appears in activity and has its own operation ID. The model receives what the script prints or returns. A dispatch failure or a failed `bash()` or `patch()` throws. Check structured results such as `ok: false`, `retry_allowed: false` and `error` before taking another action. If a call reports an unknown outcome, use `error.operation_id` to check the original operation before retrying. A later exception cannot undo a completed action.
 
+When a later action depends on an earlier one, use `screen(args)` in Code Mode. It returns the usual screen result on success. A refusal, an unknown outcome or a wait for the interface throws before the next step. An uncaught exception stops the script. If you catch it, inspect `error.result` for the original reply and `error.operation_id` for the operation. Check the actual state before retrying an uncertain action. Use `tool("screen", args)` for scripts that handle structured replies themselves.
+
+```js
+const target = {surface: "mac", bundle: "com.apple.TextEdit"};
+screen({...target, action: "focus"});
+return screen({...target, action: "read"});
+```
+
+The local `bash()` helper returns a string. For example, `bash('cat "$HELIX_SCRATCH/report.txt"')` reads the file even when its directory contains spaces. The separate `tool("workspace", {op: "bash", command})` call returns an object with a `preview` field for foreground output.
+
 Each lead can have four unfinished subagents by default. `tool("config", {})` shows the current `max_subagents` setting. Queued, running, waiting and paused subagents count across restarts. Lowering the limit leaves existing work intact. Zero blocks new delegations. At capacity, use `tool("wait", {for: "child"})` to wait for a slot. All chats share the service’s eight running tasks and five concurrent model requests, so additional work may queue.
 
 In a foreground script, `tool("wait", {for: "job:" + id})` returns a receipt immediately and schedules the chat's wait at the end of the turn. Return the receipt when the script has finished its other work. In a background script, the same call suspends that script until the requested event or deadline. It reports `resumed_by` and, for an event, `source`. The script follows events from its launch in order. The chat keeps its own wait and inbox. A notification about an answer conveys no choice or permission.
