@@ -1,6 +1,6 @@
 # Setting up Helix
 
-A new, empty profile opens **Set up Helix** once. Connect ChatGPT there or choose **Skip for now**. After connecting a plan, you can [sign in separately to show remaining limits](#usage-limits). Expand **Mac control**, **Chrome tabs**, **Startup and wake** or **Gmail** to configure them. Reopen setup in **Settings → Set Up Helix…**.
+A new, empty profile opens **Set up Helix** once. Connect ChatGPT there or choose **Skip for now**. After connecting a plan, you can [sign in separately to show remaining limits](#usage-limits). Expand **Mac control**, **Chrome tabs**, **Startup and wake** or **Gmail** to configure them. To check their status or change these options later, open **Settings → Overview**.
 
 Your selected model and its subagents have tools by default in chats and scheduled tasks, including existing ones. A project sets the working directory. Commands run with your macOS account’s file and network access. The model can use conversation context to form web searches. Restarting, updating Helix or switching projects keeps the same tool access.
 

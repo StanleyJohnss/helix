@@ -45,8 +45,10 @@ enum HelixFirstRun {
         sheet.titlebarAppearsTransparent = true
         sheet.isReleasedWhenClosed = false
         var action = SetupDestination.close
-        let view = HelixSetupView(transport: transport, plan: plan, mail: mail, firstRun: true) { [weak main, weak sheet] next in
+        let view = HelixSetupView(transport: transport, plan: plan, mail: mail) { [weak main, weak sheet] next in
             guard let sheet else { return }
+            plan.cancelLogin()
+            mail.cancelLogin()
             action = next
             main?.endSheet(sheet)
         }
@@ -76,13 +78,55 @@ enum SetupDestination {
 
 @MainActor
 struct HelixSetupView: View {
-    static let size = NSSize(width: 484, height: 408)
+    static let size = NSSize(width: 510, height: 430)
+    static let commandNotice = "Commands run as you, with access to your files and network."
+    let transport: Transport
+    @ObservedObject var plan: SettingsSession<PlanStatus>
+    let mail: SettingsSession<MailStatus>
+    @StateObject private var service = SettingsService()
+    let finish: (SetupDestination) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                HelixMark(size: 42)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Set up Helix")
+                        .font(.system(size: 19, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                    Text("Helix uses your ChatGPT plan or credits.").foregroundStyle(.secondary)
+                }
+            }
+            ScrollViewReader { reader in
+                ScrollView {
+                    HelixSetupForm(transport: transport, plan: plan, mail: mail, service: service, reader: reader,
+                                   manage: { finish(.settings("chatgpt")) }, restart: { finish(.restart) })
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            }
+            HStack(spacing: 16) {
+                Text(Self.commandNotice)
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(plan.status?.connected == true ? "Done" : "Skip for now") { finish(.close) }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: Self.size.width, height: Self.size.height)
+        .background(Color.helixSidebar)
+    }
+}
+
+@MainActor
+struct HelixSetupForm: View {
     let transport: Transport
     @ObservedObject var plan: SettingsSession<PlanStatus>
     @ObservedObject var mail: SettingsSession<MailStatus>
-    let firstRun: Bool
-    @ObservedObject var service = SettingsService()
-    let finish: (SetupDestination) -> Void
+    @ObservedObject var service: SettingsService
+    let reader: ScrollViewProxy
+    let manage: () -> Void
+    let restart: () -> Void
     @State private var expanded: Option?
     @State private var login = HelixServices.agentRegistration
     @State private var wake = HelixServices.wakeRegistration
@@ -92,81 +136,51 @@ struct HelixSetupView: View {
     private enum Option { case mac, chrome, background, gmail }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
-                HelixMark(size: 48)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Set up Helix")
-                        .font(.system(size: 21, weight: .semibold)).accessibilityAddTraits(.isHeader)
-                    Text("Helix uses your ChatGPT plan or credits.").foregroundStyle(.secondary)
-                }
-            }
+        VStack(alignment: .leading, spacing: 12) {
             if service.stopped {
                 service.startRow("Start it to manage accounts and schedules.")
             } else {
                 account
+                if let error = plan.error { SettingsWarning(message: error) }
                 if let status = plan.status, status.canShowUsage, let id = status.account {
                     HelixUsageConnection(account: id, name: status.accountName ?? "ChatGPT")
                         .id(id)
                         .disabled(plan.pending != nil)
                 }
             }
-            ScrollViewReader { reader in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if !service.stopped, let error = plan.error { SettingsWarning(message: error).padding(.bottom, 10) }
-                        Text("Optional setup").font(.headline).padding(.bottom, 8)
-                        VStack(spacing: 0) {
-                            row(.mac, "Mac control", "cursorarrow", access.accessSummary) {
-                                HelixMacControlsPanel(access: access, canRestart: !service.stopped, restart: { close(.restart) })
-                            }
-                            Divider()
-                            row(.chrome, "Chrome tabs", "rectangle.on.rectangle", personal.shareSummary) {
-                                HelixChromePanel(personal: personal)
-                            }
-                            Divider()
-                            row(.background, "Startup and wake", "clock.arrow.circlepath", backgroundSummary) {
-                                BackgroundPanel(transport: transport, service: service, onChange: refreshPermissions, onStop: nil)
-                            }
-                            Divider()
-                            row(.gmail, "Gmail", "envelope", mailSummary) {
-                                if service.stopped {
-                                    service.startRow("Start it to manage Gmail.")
-                                } else {
-                                    ConnectorPane(session: mail) { GmailPanel(session: mail, status: $0, embedded: true) }
-                                }
-                            }
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Optional features").font(.headline).padding(.bottom, 8)
+                VStack(spacing: 0) {
+                    row(.mac, "Mac control", "cursorarrow", access.accessSummary) {
+                        HelixMacControlsPanel(access: access, canRestart: !service.stopped, restart: restart)
+                    }
+                    Divider()
+                    row(.chrome, "Chrome tabs", "rectangle.on.rectangle", personal.shareSummary) {
+                        HelixChromePanel(personal: personal)
+                    }
+                    Divider()
+                    row(.background, "Startup and wake", "clock.arrow.circlepath", backgroundSummary) {
+                        BackgroundPanel(transport: transport, service: service, onChange: refreshPermissions, onStop: nil)
+                    }
+                    Divider()
+                    row(.gmail, "Gmail", "envelope", mailSummary) {
+                        if service.stopped {
+                            service.startRow("Start it to manage Gmail.")
+                        } else {
+                            ConnectorPane(session: mail) { GmailPanel(session: mail, status: $0, embedded: true) }
                         }
-                        .padding(.horizontal, 14)
-                        .background(Color.helixTint, in: HelixShape(12))
                     }
                 }
-                .scrollBounceBehavior(.basedOnSize)
-                .onChange(of: expanded) {
-                    guard let expanded else { return }
-                    if expanded == .gmail, !service.stopped, mail.status == nil { mail.perform("status") }
-                    reader.scrollTo(expanded, anchor: .top)
-                }
-            }
-            HStack(spacing: 16) {
-                Text("Commands run as you, with access to your files and network.")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button(firstRun && plan.status?.connected != true ? "Skip for now" : "Done") { close(.close) }
-                    .keyboardShortcut(.cancelAction)
+                .padding(.horizontal, 14)
+                .background(Color.helixTint, in: HelixShape(12))
             }
         }
-        .padding(24)
-        .frame(width: Self.size.width, height: Self.size.height)
-        .background(Color.helixSidebar)
+        .onChange(of: expanded) {
+            guard let expanded else { return }
+            if expanded == .gmail, !service.stopped, mail.status == nil { mail.perform("status") }
+            reader.scrollTo(expanded, anchor: .top)
+        }
         .onAppear(perform: refreshPermissions)
-        .onChange(of: service.stopped) {
-            if !service.stopped {
-                plan.perform("status")
-                mail.perform("status")
-            }
-        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshPermissions()
         }
@@ -198,7 +212,7 @@ struct HelixSetupView: View {
                     else if status.usage_limited { Text("Paused").foregroundStyle(.secondary) }
                     else if !status.plan_enabled { Text("Plan off").foregroundStyle(.secondary) }
                 }
-                Button("Manage…") { close(.settings("chatgpt")) }
+                Button("Manage account", action: manage)
             }.frame(height: 32)
         }
     }
@@ -225,14 +239,6 @@ struct HelixSetupView: View {
         wake = HelixServices.wakeRegistration
     }
 
-    private func close(_ next: SetupDestination) {
-        if firstRun {
-            plan.cancelLogin()
-            mail.cancelLogin()
-        }
-        finish(next)
-    }
-
     private func row<Content: View>(_ option: Option, _ title: String, _ symbol: String, _ status: String,
                                     @ViewBuilder detail: () -> Content) -> some View {
         let open = expanded == option
@@ -248,7 +254,7 @@ struct HelixSetupView: View {
                     Image(systemName: open ? "chevron.down" : "chevron.right")
                         .font(.system(size: 10, weight: .semibold)).frame(width: 10).foregroundStyle(.secondary)
                 }
-                .frame(height: 42).contentShape(Rectangle())
+                .frame(minHeight: 40).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(title)

@@ -250,7 +250,7 @@ struct HelixUsageControl: View {
     }
 
     private var usageActions: some View {
-        HStack {
+        HStack(spacing: 8) {
             if account != nil {
                 Button {
                     #if !HELIX_UI_TESTING
@@ -263,21 +263,21 @@ struct HelixUsageControl: View {
                         Image(systemName: "arrow.up.right").font(.caption)
                     }
                 }
-                .buttonStyle(.link)
                 .help("Open ChatGPT usage in your default browser")
                 #if HELIX_UI_TESTING
                 .disabled(true)
                 #endif
             }
-            Spacer()
             if let showUsage {
                 Button("Details…") {
                     selected = nil
                     showUsage()
                 }
+                .fixedSize()
                 .help("Show chat usage details")
             }
         }
+        .buttonStyle(UsageActionStyle())
     }
 
     private func chatDetails(_ chat: ChatUsage) -> some View {
@@ -396,7 +396,8 @@ private struct MissingPlanReading: View {
             if !linked || (!website.checking && website.message != nil) {
                 Button(linked ? "Reconnect Usage…" : "Sign in to see limits…") {
                     website.show(account, name: name)
-                }.buttonStyle(.link)
+                }
+                .buttonStyle(UsageActionStyle())
             }
         }
         .font(.callout).foregroundStyle(.secondary)
@@ -413,6 +414,24 @@ private extension View {
             .padding(16)
             .frame(width: HelixUsageControl.panelWidth, alignment: .leading)
             .background(Color.helixSurface)
+    }
+}
+
+private struct UsageActionStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(Color.helixConversation)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+            .background(configuration.isPressed ? Color.helixPress : (hovering && enabled ? .helixSelection : .helixTint),
+                        in: HelixShape(8, .continuous))
+            .opacity(enabled ? 1 : 0.45)
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
     }
 }
 
@@ -436,9 +455,9 @@ private struct MeterButton<Icon: View>: View {
                 }
             }
             .font(.system(size: 12)).monospacedDigit()
-            .foregroundStyle(warning ? Color.helixAmber : Color.helixMuted)
+            .foregroundStyle(warning ? Color.helixAmber : (open || hovering ? .helixConversation : .helixMuted))
             .padding(.horizontal, 8)
-            .frame(minHeight: 28)
+            .frame(minHeight: 30)
             .background(open ? Color.helixSelection : hovering ? .helixHover : .clear,
                         in: HelixShape(8, .continuous))
             .contentShape(Rectangle())
@@ -606,6 +625,7 @@ private struct LegacyRemovalButton: View {
         VStack(alignment: .leading, spacing: 6) {
             if exists {
                 Button("Remove old Usage data…") { confirm = true }
+                    .padding(.top, 12)
                     .disabled(busy)
                     .confirmationDialog("Remove the old Usage sign-in?", isPresented: $confirm) {
                         Button("Remove data", role: .destructive) { remove() }

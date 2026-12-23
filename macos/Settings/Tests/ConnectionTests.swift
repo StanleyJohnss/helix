@@ -57,6 +57,7 @@ struct ConnectionTests {
         until { found != nil }
         precondition(found == false)
         try firstRun()
+        setupFitsAfterSignIn()
         try accountNames()
         localNames()
         accountSwitchTargets()
@@ -139,12 +140,36 @@ struct ConnectionTests {
         let transport = Transport()
         let plan = SettingsSession<PlanStatus>("provider", transport, {}, initial: provider)
         let mail = SettingsSession<MailStatus>("gmail", transport, {}, initial: gmail)
-        let setup = HelixSetupView(transport: transport, plan: plan, mail: mail, firstRun: true, finish: { _ in })
+        let setup = HelixSetupView(transport: transport, plan: plan, mail: mail, finish: { _ in })
         let host = NSHostingView(rootView: setup)
         host.frame.size = HelixSetupView.size
         host.layoutSubtreeIfNeeded()
         precondition(transport.sent.isEmpty && transport.serviceChecks == 0)
         precondition(plan.status?.connected == false && mail.status?.configured == false)
+    }
+
+    /// Adding Usage after sign-in must not push Gmail below the fold.
+    static func setupFitsAfterSignIn() {
+        let transport = Transport()
+        let provider: HelixObject = ["connected": true, "plan_enabled": true, "usage_limited": false,
+                                     "account": "sample", "display_name": "Ada", "accounts": []]
+        let plan = SettingsSession<PlanStatus>("provider", transport, {}, initial: provider)
+        let mail = SettingsSession<MailStatus>("gmail", transport, {})
+        precondition(plan.status?.canShowUsage == true)
+        let setup = HelixSetupView(transport: transport, plan: plan, mail: mail) { _ in }
+        let host = NSHostingView(rootView: setup)
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: HelixSetupView.size),
+                            styleMask: .borderless, backing: .buffered, defer: false)
+        panel.contentView = host
+        host.layoutSubtreeIfNeeded()
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.compactMap { scrollView(in: $0) }.first
+        }
+        guard let scroll = scrollView(in: host), let document = scroll.documentView else {
+            preconditionFailure("Missing setup scroll view")
+        }
+        precondition(document.bounds.height <= scroll.contentSize.height + 1, "Setup clips the last option")
     }
 
     private static func window(_ model: HelixSettingsModel) -> NSWindow {
