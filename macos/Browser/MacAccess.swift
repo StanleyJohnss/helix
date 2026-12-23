@@ -19,7 +19,7 @@ final class HelixMacAccess: ObservableObject {
             case .noWindow:
                 "Bring another app’s window onscreen and try again."
             case .denied:
-                "macOS declined access. Enable Screen Recording for Helix in System Settings. If it’s already on, restart Helix."
+                "macOS blocked Screen Recording for this copy of Helix. Check its entry in System Settings."
             case .failed:
                 "Helix couldn’t verify access. Try again or restart Helix."
             case .allowed:

@@ -39,16 +39,29 @@ struct HelixMacControlsPanel: View {
                        allowed: access.capture.available, destination: "Privacy_ScreenCapture")
             Text(captureDetail)
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if !access.checking && !access.capture.available {
+            Divider().padding(.vertical, 4)
+            if needsAccess {
+                Text("If Helix is missing or already on, use + in System Settings to add this copy. An older build can have the same name.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 10) {
-                    Button("Verify Access") { Task { await access.verifyScreenRecording() } }
-                        .help("Check whether macOS can list other apps’ windows. macOS may ask for permission.")
-                    if canRestart {
-                        Button("Restart Helix", action: restart)
-                            .help("Restart if macOS hasn’t applied a new permission.")
+                    Text(verbatim: (Bundle.main.bundlePath as NSString).abbreviatingWithTildeInPath)
+                        .font(.callout).lineLimit(1).truncationMode(.middle)
+                        .textSelection(.enabled).help(Bundle.main.bundlePath)
+                    Spacer(minLength: 0)
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
                     }
                 }
             }
+            HStack(spacing: 10) {
+                Button("Verify Access") { Task { await access.verifyScreenRecording() } }
+                    .help("Check both permissions without taking a snapshot. macOS may ask for access.")
+                if canRestart && needsAccess {
+                    Button("Restart Helix", action: restart)
+                        .help("Restart if macOS hasn’t applied a new permission.")
+                }
+            }
+            .disabled(access.checking)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
@@ -58,11 +71,15 @@ struct HelixMacControlsPanel: View {
         .task(id: activation) { await access.refreshAfterActivation() }
     }
 
+    private var needsAccess: Bool {
+        !access.accessibility || !access.capture.available
+    }
+
     private var captureDetail: String {
         if access.checking { return "Checking access with macOS…" }
         if access.capture.available { return "Helix can take snapshots of other apps’ windows." }
         if access.capture == .unverified {
-            return "Already enabled? Verify access without taking a snapshot. macOS may ask for permission."
+            return "Verify Access checks for other apps’ windows without taking a snapshot."
         }
         return access.capture.guidance
     }
