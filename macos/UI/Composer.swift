@@ -161,7 +161,7 @@ struct HelixComposer: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             VStack(spacing: 0) {
-                shelf(answerHeight: answerHeight, tight: tight)
+                shelf(answerHeight: answerHeight)
                 messageField(height: editor, tight: tight, answering: answering)
             }
             if !accountStatus.isEmpty && !session.otherAccount && !session.provider.flag("usage_limited") {
@@ -195,17 +195,15 @@ struct HelixComposer: View {
         }
     }
 
-    /// One pane tucked under the composer holds everything about the current
-    /// run: approvals, the open question and what is happening now.
-    @ViewBuilder private func shelf(answerHeight: CGFloat, tight: Bool) -> some View {
+    /// Keep decisions and explicit wake controls close to the editor.
+    @ViewBuilder private func shelf(answerHeight: CGFloat) -> some View {
         let empty = active == nil && (session.composingNewChat || session.thread?.flag("empty") == true)
         let question = session.selectedQuestion
-        if let active, session.connected, HelixWait.isResting(active),
-           question == nil, session.pendingApprovals.isEmpty {
+        if let active, HelixWait.showsCountdown(active, in: session) {
             HelixWorkingStatus(session: session, run: active, compactWait: true)
                 .id(active.number("wait_id"))
                 .frame(maxWidth: .infinity).padding(.bottom, 8)
-        } else if active != nil || draft.sending || empty || question != nil || !session.pendingApprovals.isEmpty {
+        } else if empty || question != nil || !session.pendingApprovals.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(session.pendingApprovals, id: \.recordID) { approval in
                     HelixApproval(session: session, approval: approval)
@@ -216,20 +214,8 @@ struct HelixComposer: View {
                     HelixQuestion(session: session, question: question, child: !child.isEmpty,
                                   answerHeight: answerHeight, collapsed: collapsed(question.recordID))
                         .id(question.recordID)
-                    if active != nil { Color.helixLine.frame(height: 1) }
                 }
-                if let active {
-                    // At the smallest size a decision needs the room more.
-                    if !tight || session.pendingApprovals.isEmpty {
-                        HelixWorkingStatus(session: session, run: active).id(active.recordID)
-                    }
-                } else if draft.sending {
-                    HStack(spacing: 9) {
-                        HelixStrand(state: .queue)
-                        Text("Starting").font(type.regular(13)).foregroundStyle(Color.helixOutput)
-                    }
-                    .padding(.horizontal, 14).frame(height: 36)
-                } else if empty {
+                if empty {
                     HelixProjectBar(session: session, draft: draft, threadID: threadID)
                 }
             }
@@ -352,7 +338,9 @@ struct HelixComposer: View {
             if stops { if let active { session.stopTask(active) } } else { submit() }
         } label: {
             ZStack {
-                if sendingWakesRun && !stops {
+                if draft.sending && active == nil {
+                    HelixStrand(state: .queue).frame(width: 30)
+                } else if sendingWakesRun && !stops {
                     Text("Wake & Send").font(type.medium(12)).fixedSize().padding(.horizontal, 10)
                 } else {
                     HelixGlyph(.send)
@@ -370,7 +358,7 @@ struct HelixComposer: View {
         .buttonStyle(HelixPressStyle())
         .helixMotion(HelixMotion.spring, value: stops)
         .disabled(!enabled)
-        .accessibilityLabel(title)
+        .accessibilityLabel(draft.sending && active == nil ? "Starting" : title)
         .help(stops ? "Stop task" : active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesRun
               ? "Send now and resume this task. Running commands keep going." : "Queue for the next step. Right-click to interrupt instead.")
         .questionControl(stops ? "stop" : "send")

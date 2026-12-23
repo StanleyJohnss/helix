@@ -7,17 +7,26 @@ struct HelixOperation: Identifiable {
     let event: HelixObject
     let data: HelixObject
     let id: String
+    let usesToolRow: Bool
     let activity: String
     let status: String
 
     init?(_ event: HelixObject, runStatus: String) {
         let data = event.object("data")
         let search = event.string("kind") == "activity" && data.string("tool") == "web_search"
-        guard search || (event.string("kind") == "tool" && data.string("tool") == "workspace") else { return nil }
+        guard search || event.string("kind") == "tool" else { return nil }
+        let tool = data.string("tool")
+        usesToolRow = !search && tool != "workspace"
         self.event = event
         self.data = data
-        id = "operation-" + String(event.number("id"))
-        activity = data.string("activity", search ? "web" : "command")
+        // Keep saved scroll positions and disclosures addressable across updates.
+        let prefix = usesToolRow ? "event-" + event.string("run") + "-" : "operation-"
+        id = prefix + String(event.number("id"))
+        if usesToolRow {
+            activity = tool == "help" ? "help" : "tool"
+        } else {
+            activity = data.string("activity", search ? "web" : "command")
+        }
         let state = data.string("status")
         if state == "failed" || state == "cancelled" || state == "success" {
             status = state
@@ -50,9 +59,9 @@ struct HelixOperation: Identifiable {
         return Self(latest, runStatus: run.string("status")) ?? self
     }
 
-    var commandSummary: String? {
-        guard !isWeb, title == "Shell", !data.string("command").isEmpty else { return nil }
-        return data.string("command").prefix(300).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    var showsCommand: Bool {
+        !isWeb && title == "Shell" && !data.string("command").isEmpty
+            && (status != "running" || data.string("title").isEmpty)
     }
 
     private var output: String {
@@ -81,16 +90,17 @@ struct HelixOperation: Identifiable {
     }
 
     var icon: String {
+        if usesToolRow { return HelixFormat.icon(event) }
         switch activity {
-        case "web", "find_in_page": return "magnifyingglass"
+        case "web": return "magnifyingglass"
+        case "find_in_page": return "text.magnifyingglass"
         case "open_page": return "globe"
         case "read": return "book"
-        case "search": return "magnifyingglass"
+        case "search": return "doc.text.magnifyingglass"
         case "edit": return "pencil"
         case "image": return "photo"
         case "wait": return "clock"
-
-        default: return "terminal"
+        default: return data.string("op") == "code" ? "chevron.left.forwardslash.chevron.right" : "terminal"
         }
     }
 
@@ -121,10 +131,10 @@ struct HelixOperation: Identifiable {
             let scope = activity == "find_in_page" ? "a page" : "the web"
             return (running ? "Searching " : "Searched ") + scope + (query.isEmpty ? "" : " for " + query)
         }
-        if let commandSummary {
-            return commandSummary
+        if showsCommand {
+            return data.string("command").prefix(300).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         }
-        if status == "running" { return event.string("text") }
+        if status == "running" { return data.string("title", event.string("text")) }
         switch title {
         case "Code Mode": return "Ran Code Mode"
         case "Patch": return status == "success" ? "Applied a patch" : "Patch"
@@ -146,7 +156,8 @@ struct HelixOperationGroup {
 
     init(first: HelixOperation, operations: [HelixOperation], choices: [String: Bool]) {
         id = "group-" + first.id
-        icon = first.icon
+        let current = operations.last { $0.status == "running" }
+        icon = current?.icon ?? first.icon
         failures = operations.lazy.filter { $0.status == "failed" }.count
         let liveCount = operations.lazy.filter { $0.status == "running" }.count
         running = liveCount > 0
@@ -162,12 +173,16 @@ struct HelixOperationGroup {
             if order == ["web"] { category = "web searches" }
             else if order == ["command"] { category = "commands" }
             else { category = "actions" }
-            title = "\(operations.count) \(category) · \(liveCount) running"
+            let action = current?.data.string("title") ?? ""
+            title = !open && liveCount == 1 && !action.isEmpty
+                ? action : "\(operations.count) \(category) · \(liveCount) running"
             return
         }
         let summary = order.map { kind -> String in
             let count = counts[kind] ?? 1
             switch kind {
+            case "help": return "read documentation"
+            case "tool": return count == 1 ? "used a tool" : "made \(count) tool calls"
             case "web": return "searched the web" + (count == 1 ? "" : " \(count) times")
             case "open_page": return count == 1 ? "opened a page" : "opened \(count) pages"
             case "find_in_page": return count == 1 ? "searched a page" : "searched pages \(count) times"
@@ -183,6 +198,28 @@ struct HelixOperationGroup {
     }
 }
 
+/// Keep the same symbol when a receipt arrives. Only live, visible actions pulse.
+struct HelixActionIcon: View {
+    let icon: String
+    let active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let symbol = Image(systemName: icon).font(.system(size: 12.5))
+        Group {
+            if active && !reduceMotion {
+                HelixVisibleMotion { visible in
+                    symbol.symbolEffect(.pulse, isActive: visible)
+                }
+            } else {
+                symbol
+            }
+        }
+        .frame(width: 18, height: 18)
+        .accessibilityHidden(true)
+    }
+}
+
 /// The disclosure button is separate from selectable command text so that
 /// a drag to copy output never folds the history.
 struct HelixLogButton: View {
@@ -192,53 +229,40 @@ struct HelixLogButton: View {
     let open: Bool
     let failed: Bool
     var active = false
-    var command: String?
+    var command = false
     var detail = ""
     var time = ""
     var started: Int64 = 0
     let toggle: () -> Void
     @State private var hover = false
     @FocusState private var focused: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var label: AttributedString {
-        var label = AttributedString(title)
-        if let command, let range = label.range(of: command, options: [.backwards, .anchored]) {
-            label[range].font = .system(size: type.monoSize, design: .monospaced)
-            label[range].foregroundColor = .helixConversation
-        }
-        return label
-    }
 
     var body: some View {
         Button(action: toggle) {
             HStack(spacing: 0) {
-                Group {
-                    if active { HelixStrand(state: .run, hue: .machine) }
-                    else { HelixGlyph(icon) }
-                }
-                .frame(width: 18)
-                .accessibilityHidden(true)
-                Text(label)
-                    .font(type.regular(type.monoSize)).monospacedDigit()
+                HelixActionIcon(icon: icon, active: active)
+                Text(verbatim: title)
+                    .font(command ? type.code(type.monoSize) : type.regular(type.monoSize)).monospacedDigit()
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .layoutPriority(1)
                     .padding(.leading, 8)
-                if !detail.isEmpty {
+                HelixGlyph(.chevr, size: 12)
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .helixMotion(HelixMotion.quick, value: open)
+                    .padding(.leading, 5)
+                    .opacity(hover || open || focused ? 1 : 0.65)
+                if (hover || focused) && !detail.isEmpty {
                     Text(verbatim: detail).font(type.regular(12)).monospacedDigit().lineLimit(1)
                         .foregroundStyle(Color.helixMuted).padding(.leading, 8)
                 }
-                HelixGlyph(.chevr, size: 12)
-                    .rotationEffect(.degrees(open ? 90 : 0))
-                    .animation(reduceMotion ? nil : HelixMotion.quick, value: open)
-                    .padding(.leading, 5)
-                    .opacity(hover || open || focused ? 1 : 0)
                 Spacer(minLength: 8)
                 Group {
-                    if !time.isEmpty { Text(time).monospacedDigit().fixedSize() }
-                    else if active && started > 0 { HelixElapsed(started: started) }
-                    else if failed { Text("failed").fixedSize() }
+                    if failed || time == "stopped" || hover || focused || open {
+                        if !time.isEmpty { Text(time).monospacedDigit().fixedSize() }
+                        else if active && started > 0 { HelixElapsed(started: started) }
+                        else if failed { Text("failed").fixedSize() }
+                    }
                 }
                 .font(type.regular(12))
                 .foregroundStyle(failed ? Color.helixBad : .helixMuted)
@@ -252,7 +276,7 @@ struct HelixLogButton: View {
         .focusEffectDisabled()
         .onHover { hover = $0 }
         .onDisappear { hover = false }
-        .accessibilityLabel(command == nil ? title : "Command " + title)
+        .accessibilityLabel(command ? "Command " + title : title)
         .accessibilityValue((open ? "Expanded" : "Collapsed") + (active ? ", running" : "") + (failed ? ", failed" : ""))
         .accessibilityHint(open ? "Collapse details" : "Expand details")
     }
@@ -263,7 +287,6 @@ struct HelixLogButton: View {
     @ObservedObject var session: HelixSession
     let operation: HelixOperation
     let open: Bool
-    let nested: Bool
     var readOnly = false
     let toggle: () -> Void
 
@@ -271,7 +294,7 @@ struct HelixLogButton: View {
         VStack(alignment: .leading, spacing: operation.isWeb ? 1 : open ? 12 : 6) {
             HelixLogButton(icon: operation.icon, title: operation.label, open: open,
                            failed: operation.status == "failed", active: operation.status == "running",
-                           command: operation.commandSummary, detail: open ? "" : operation.lastLine,
+                           command: operation.showsCommand, detail: open ? "" : operation.lastLine,
                            time: operation.time, started: operation.event.number("at"), toggle: toggle)
             if !open, operation.status == "failed", !operation.failure.isEmpty {
                 // A failure explains itself without another click.
@@ -289,7 +312,6 @@ struct HelixLogButton: View {
                 }
             }
         }
-        .padding(.leading, nested ? 16 : 0)
     }
 }
 

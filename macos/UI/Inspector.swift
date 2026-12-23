@@ -315,7 +315,7 @@ private struct HelixFigure: LabeledContentStyle {
             }
         }
         if !output.isEmpty, output != data.string("error") {
-            HelixOutputBlock(label: "Output preview", text: output, literal: literal)
+            HelixOutputBlock(label: data.string("tool") == "help" ? "Documentation" : "Output preview", text: output, literal: literal)
                 .defaultScrollAnchor(tail ? .bottom : .top)
         }
         if let error = data["error"] as? String { Text(verbatim: error).foregroundStyle(Color.helixBad).textSelection(.enabled) }
@@ -444,39 +444,27 @@ private struct HelixFigure: LabeledContentStyle {
         }
     }
 
-    var body: some View {
-        let data = event.object("data")
-        let status = effectiveStatus
-        if data.string("tool") == "help" {
-            documentation(data, status: status)
-        } else {
-            disclosure(data, status: status)
-        }
-    }
-
-    private func documentation(_ data: HelixObject, status: String) -> some View {
+    private func documentationTitle(_ data: HelixObject, status: String) -> String {
         let topic = data.string("topic")
         let subject = topic.isEmpty || topic == "tools" ? "tool documentation" : topic + " documentation"
-        let label = switch status {
+        return switch status {
         case "running": "Reading " + subject
         case "cancelled": "Stopped reading " + subject
         case "failed", "unknown": "Couldn’t read " + subject
         default: "Read " + subject
         }
-        return HStack(spacing: 8) {
-            HelixGlyph(.file).frame(width: 18)
-            Text(verbatim: label).font(.system(size: 13)).lineLimit(1)
-        }
-        .foregroundStyle(status == "failed" ? Color.helixBad : Color.helixMuted)
-        .frame(minHeight: 20)
-        .help(data.string("error"))
     }
 
-    private func disclosure(_ data: HelixObject, status: String) -> some View {
+    var body: some View {
+        let data = event.object("data")
+        let status = effectiveStatus
         let running = status == "running"
-        return VStack(alignment: .leading, spacing: 9) {
-            HelixLogButton(icon: HelixFormat.icon(event), title: readOnly && running ? data.string("title", title) : title,
-                           open: expanded, failed: status == "failed", active: running, toggle: toggle)
+        let label = data.string("tool") == "help" ? documentationTitle(data, status: status)
+            : running ? data.string("title", title) : title
+        VStack(alignment: .leading, spacing: 9) {
+            HelixLogButton(icon: HelixFormat.icon(event), title: label,
+                           open: expanded, failed: status == "failed", active: running,
+                           time: status == "cancelled" ? "stopped" : "", toggle: toggle)
             if expanded {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
