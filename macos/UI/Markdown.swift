@@ -9,12 +9,14 @@ struct HelixMarkdown: View {
     var commentary = false
     var streaming = false
     var showsCopyButton = true
+    var answeredAt: Int64 = 0
 
     var body: some View {
         // Activity clocks and unrelated streams can update the surrounding
         // chat many times per second. Only parse when this answer changes.
         MarkdownAnswer(text: text, sources: citations.enumerated().compactMap(MarkdownSource.init),
-                       commentary: commentary, streaming: streaming, showsCopyButton: showsCopyButton, type: type)
+                       commentary: commentary, streaming: streaming, showsCopyButton: showsCopyButton,
+                       answeredAt: answeredAt, type: type)
             .equatable()
     }
 }
@@ -36,11 +38,13 @@ private struct MarkdownAnswer: View, Equatable {
     let commentary: Bool
     let streaming: Bool
     let showsCopyButton: Bool
+    let answeredAt: Int64
     let type: HelixTypography
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.text == rhs.text && lhs.sources == rhs.sources && lhs.commentary == rhs.commentary &&
-        lhs.streaming == rhs.streaming && lhs.showsCopyButton == rhs.showsCopyButton && lhs.type == rhs.type
+        lhs.streaming == rhs.streaming && lhs.showsCopyButton == rhs.showsCopyButton &&
+        lhs.answeredAt == rhs.answeredAt && lhs.type == rhs.type
     }
 
     var body: some View {
@@ -54,8 +58,9 @@ private struct MarkdownAnswer: View, Equatable {
                 }
             }
             let canCopy = showsCopyButton && !blocks.isEmpty && !commentary && !streaming
-            if canCopy || !sources.isEmpty {
-                MarkdownActions(text: canCopy ? text : nil, sources: sources, hover: hover)
+            let time = streaming || commentary || blocks.isEmpty ? 0 : answeredAt
+            if canCopy || !sources.isEmpty || time > 0 {
+                MarkdownActions(text: canCopy ? text : nil, sources: sources, hover: hover, answeredAt: time)
                     .padding(.top, 4)
             }
         }
@@ -235,6 +240,7 @@ private struct MarkdownActions: View {
     let text: String?
     let sources: [MarkdownSource]
     let hover: MarkdownHover
+    let answeredAt: Int64
     @State private var expanded = false
 
     var body: some View {
@@ -255,10 +261,18 @@ private struct MarkdownActions: View {
                     .buttonStyle(.plain)
                     .accessibilityHint(expanded ? "Hide sources" : "Show sources")
                 }
+                if answeredAt > 0 {
+                    let date = Date(timeIntervalSince1970: Double(answeredAt))
+                    Text(date, style: .time)
+                        .font(.system(size: 11.5)).monospacedDigit()
+                        .foregroundStyle(Color.helixMuted)
+                        .textSelection(.disabled)
+                        .help(HelixFormat.date(answeredAt))
+                }
                 if let text {
                     // The glyph, not its hover box, lines up with the text.
                     HelixCopyButton(text: text, label: "Copy response", visible: hover.inside)
-                        .padding(.leading, sources.isEmpty ? -5 : 0)
+                        .padding(.leading, sources.isEmpty && answeredAt == 0 ? -5 : 0)
                 }
             }
             if expanded {

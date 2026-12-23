@@ -19,7 +19,7 @@ enum SettingsPane: String, CaseIterable {
 
     var summary: String {
         switch self {
-        case .appearance: "The theme for every window and the text in chats."
+        case .appearance: "Window theme, Dock icon and chat text."
         case .instructions: "What Helix should know or do in every chat, scheduled task and subagent."
         case .safety: "Optional, for projects you don’t trust."
         case .chatgpt: "The account and plan your requests use."
@@ -315,6 +315,11 @@ final class SettingsSession<Status: Decodable>: ObservableObject {
                 self.error = error.localizedDescription
                 // A disconnect may have cleared local tokens despite a failed revocation.
                 status = action == "status" ? nil : try? await request("status")
+            }
+            if action == "logout", let id = args["account"] as? String,
+               let plan = status as? PlanStatus,
+               plan.accounts.first(where: { $0.id == id })?.connected != true {
+                UsageWebsite.shared.disconnect(id)
             }
             pending = nil
             cancelling = false

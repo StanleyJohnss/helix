@@ -12,15 +12,16 @@ import SwiftUI
         let account = HelixAccountSummary(session, names: accountNames)
         HStack(spacing: 2) {
             Button { presented.toggle() } label: {
-                HStack(spacing: 9) {
-                    HelixInitials(account: account)
-                    Text(verbatim: account.title).lineLimit(1)
+                HStack(spacing: 11) {
+                    HelixInitials(account: account, size: 36)
+                    Text(verbatim: account.title)
+                        .font(.system(size: 15, weight: .medium))
+                        .lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
-                    HelixGlyph(.updown, size: 12).foregroundStyle(Color.helixFaint)
                 }
                 .foregroundStyle(hover || presented ? Color.helixConversation : .helixOutput)
                 .padding(.horizontal, 9)
-                .frame(height: 36)
+                .frame(height: 60)
                 .background(presented ? Color.helixSelection : hover ? .helixHover : .clear,
                             in: HelixShape(10, .continuous))
                 .contentShape(Rectangle())
@@ -33,7 +34,7 @@ import SwiftUI
             .popover(isPresented: $presented, arrowEdge: .top) {
                 HelixAccountMenu(session: session) { presented = false }
             }
-            HelixIconButton("gearshape", "Settings (⌘,)") { session.openSettings() }
+            HelixIconButton("gearshape", "Settings (⌘,)", size: 44, glyphSize: 24) { session.openSettings() }
                 .foregroundStyle(Color.helixMuted)
         }
         .onChange(of: session.settingsOpen) { presented = false }
@@ -65,7 +66,7 @@ import SwiftUI
 
 private struct HelixInitials: View {
     let account: HelixAccountSummary
-    var size: CGFloat = 24
+    let size: CGFloat
 
     var body: some View {
         Group {
@@ -83,6 +84,7 @@ private struct HelixInitials: View {
 }
 
 @MainActor struct HelixAccountMenu: View {
+    @ObservedObject private var website = UsageWebsite.shared
     @ObservedObject private var accountNames = HelixAccountNames.shared
     @ObservedObject var session: HelixSession
     let dismiss: () -> Void
@@ -100,6 +102,26 @@ private struct HelixInitials: View {
             .padding(.horizontal, 9).padding(.vertical, 6)
             .accessibilityElement(children: .combine)
             line
+            let alternatives = accountNames.switchTargets(for: session.provider)
+            if !alternatives.isEmpty {
+                ScrollView {
+                    VStack(spacing: 1) {
+                        ForEach(alternatives, id: \.id) { target in
+                            HelixPopoverRow(action: {
+                                dismiss()
+                                session.request("provider.select", ["account": target.id], key: "provider.select")
+                            }) {
+                                HelixGlyph("person.crop.circle").frame(width: 18).foregroundStyle(Color.helixMuted)
+                                Text(verbatim: "Switch to " + target.name).lineLimit(1).truncationMode(.middle)
+                            }
+                        }
+                    }
+                }
+                .frame(height: min(123, CGFloat(alternatives.count * 31 - 1)))
+                .scrollBounceBehavior(.basedOnSize)
+                .disabled(!session.connected || session.fixture || session.working.contains("provider.select"))
+                line
+            }
             row("Settings", .gear, hint: "⌘,") { session.openSettings() }
             row(account.signedIn ? "Manage Account" : "Sign In", .chat) { session.openSettings("chatgpt") }
             if account.signedIn {
@@ -125,7 +147,7 @@ private struct HelixInitials: View {
 
     /// The tightest plan limit, the same one the composer shows.
     private var usage: String {
-        guard let limit = UsageSource.report(for: session.provider)?.current(at: .now)
+        guard let limit = UsageReadings(provider: session.provider, website: website.report).current(at: .now)
             .min(by: { $0.remaining < $1.remaining }) else { return "" }
         return limit.percent + " left"
     }

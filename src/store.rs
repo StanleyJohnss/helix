@@ -72,6 +72,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
         tx.execute_batch(include_str!("migration_006_archive.sql"))?;
     }
     helix_calendar::init(&tx)?;
+    folders::init(&tx)?;
     uploads::init(&tx)?;
     scratch::init(&tx)?;
     titles::init(&tx)?;
@@ -339,6 +340,9 @@ pub struct Run {
     pub root_run: String,
     pub parent: Option<String>,
     pub cwd: PathBuf,
+    // Set for a workspace invocation, inherited by nested Code Mode calls.
+    #[serde(skip)]
+    pub folder: Option<String>,
     #[serde(default)]
     pub fork: Option<String>,
     pub account: String,
@@ -389,6 +393,7 @@ impl Run {
                 root_run: row.get(3)?,
                 parent: row.get(4)?,
                 cwd: PathBuf::from(row.get::<_, String>(5)?),
+                folder: None,
                 account: row.get(6)?,
                 model: row.get(7)?,
                 context_window: row.get(8)?,

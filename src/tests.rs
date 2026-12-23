@@ -1155,7 +1155,11 @@ async fn a_speed_covers_the_whole_task_and_needs_a_model_that_offers_it() -> Res
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
     let mut args = json!({"thread":uuid(),"project":null,"text":"Read these notes","mode":"persistent",
         "model":"gpt-6.3-astra","speed":"ultrafast"});
-    for (mode, model) in [("persistent", "gpt-6.3-astra"), ("local", "fixture-mini")] {
+    for (mode, model) in [
+        ("persistent", "gpt-6.2-astra"),
+        ("local", "gpt-6.3-astra"),
+        ("local", "fixture-mini"),
+    ] {
         args["mode"] = json!(mode);
         args["model"] = json!(model);
         assert!(
@@ -1164,7 +1168,7 @@ async fn a_speed_covers_the_whole_task_and_needs_a_model_that_offers_it() -> Res
                 .is_err()
         );
     }
-    args["model"] = json!("gpt-6.3-astra");
+    args["model"] = json!("gpt-6.2-astra");
     args["speed"] = json!("unlisted");
     assert!(
         commands::handle(&app, "chat.start", &args, &uuid())
@@ -2861,5 +2865,118 @@ async fn automatic_recall_quotes_only_missing_evidence_from_visible_commands() -
         &[],
     )?;
     assert!(m.prepare_auto_recall(&m.input()?)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn linked_folder_commands_review_and_trust_target_the_selected_folder() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let app = Service::open(home.path().canonicalize()?, true).await?;
+    let extra = tempfile::tempdir()?;
+    let path = extra.path().canonicalize()?;
+    std::fs::write(path.join("AGENTS.md"), "Linked folder guidance")?;
+    std::fs::write(path.join("notes.txt"), "before")?;
+    let project = commands::handle(
+        &app,
+        "project.create",
+        &json!({"name":"Linked","folders":[path]}),
+        &uuid(),
+    )
+    .await?;
+    let id = &project["id"];
+    let snap = commands::handle(&app, "snapshot", &json!({}), &uuid()).await?;
+    assert_eq!(snap["projects"][0]["folders"], json!([path]));
+    let thread = commands::handle(&app, "thread.create", &json!({"project":id}), &uuid()).await?;
+    let send = json!({"thread":thread["id"],"text":"Edit notes"});
+    let sent = commands::handle(&app, "send", &send, &uuid()).await?;
+    let run = app.transaction(|db| {
+        db.execute(
+            "UPDATE runs SET status='running' WHERE id=?",
+            [s(&sent["run"])],
+        )?;
+        Run::get(db, s(&sent["run"]))
+    })?;
+    assert_eq!(run.cwd, Path::new(s(&project["path"])));
+    let body = inference::request(&run, &app.db.lock(), &app)?;
+    assert!(body["input"].to_string().contains("Linked folder guidance"));
+    assert!(!s(&body["instructions"]).contains("Linked folder guidance"));
+    let result = workspace(
+        &app,
+        &run,
+        json!({"op":"bash","folder":path,"command":"printf after > notes.txt"}),
+    )
+    .await?;
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(!run.cwd.join("notes.txt").exists());
+    assert_eq!(std::fs::read_to_string(path.join("notes.txt"))?, "before");
+    let changes = commands::handle(
+        &app,
+        "project.changes",
+        &json!({"project":id,"folder":path}),
+        &uuid(),
+    )
+    .await?;
+    assert_eq!(changes["files"][0]["path"], "notes.txt");
+    commands::handle(
+        &app,
+        "project.apply",
+        &json!({"project":id,"folder":path,"files":changes["files"]}),
+        &uuid(),
+    )
+    .await?;
+    assert_eq!(std::fs::read_to_string(path.join("notes.txt"))?, "after");
+    commands::handle(&app, "cancel", &json!({"run":run.id}), &uuid()).await?;
+    commands::handle(
+        &app,
+        "project.trust",
+        &json!({"project":id,"trusted":true}),
+        &uuid(),
+    )
+    .await?;
+    let sent = commands::handle(&app, "send", &send, &uuid()).await?;
+    let run = Run::get(&app.db.lock(), s(&sent["run"]))?;
+    assert_eq!(
+        folders::resolve(&app.db.lock(), &run, path.to_str().unwrap())?,
+        path
+    );
+    commands::handle(
+        &app,
+        "project.trust",
+        &json!({"project":id,"trusted":false}),
+        &uuid(),
+    )
+    .await?;
+    assert_eq!(Run::get(&app.db.lock(), &run.id)?.status, "cancelled");
+    Ok(())
+}
+
+#[tokio::test]
+async fn linked_folder_edits_are_atomic_and_keep_the_original_project_and_files() -> Result<()> {
+    let (_home, app, run) = setup().await?;
+    let extra = tempfile::tempdir()?;
+    let path = extra.path().canonicalize()?;
+    std::fs::create_dir(path.join("nested"))?;
+    let mut args =
+        json!({"project":run.project,"previous":[],"folders":[path,path.join("nested")]});
+    assert!(
+        commands::handle(&app, "project.folders", &args, &uuid())
+            .await
+            .is_err()
+    );
+    args["folders"] = json!([path]);
+    commands::handle(&app, "project.folders", &args, &uuid()).await?;
+    assert!(folders::resolve(&app.db.lock(), &run, path.to_str().unwrap()).is_err());
+    args["previous"] = json!([path]);
+    args["folders"] = json!([]);
+    assert!(
+        commands::handle(&app, "project.folders", &args, &uuid())
+            .await
+            .is_err()
+    );
+    commands::handle(&app, "cancel", &json!({"run":run.id}), &uuid()).await?;
+    commands::handle(&app, "project.folders", &args, &uuid()).await?;
+    assert!(path.join("nested").is_dir());
+    assert_eq!(Run::get(&app.db.lock(), &run.id)?.cwd, run.cwd);
+    assert!(folders::paths(&app.db.lock(), &run.project)?.is_empty());
     Ok(())
 }

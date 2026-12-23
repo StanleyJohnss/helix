@@ -84,7 +84,7 @@ private struct HelixQuickItem: Identifiable {
             }
             if session.panelTabs.contains(.changes) { add("Review Changes", "", .merge) { session.openTab(.changes) } }
             add("Working Memory", "", .memory) { session.openTab(.memory) }
-            add("Usage", "", .gauge) { session.openTab(.usage) }
+            add("Usage Details", "⇧⌘U", .gauge) { session.showUsage() }
         }
         if let thread = session.thread, !session.composingNewChat, !thread.isActive {
             if HelixArchive.shared.contains(thread) {

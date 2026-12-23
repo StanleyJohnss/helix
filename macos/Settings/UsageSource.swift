@@ -39,8 +39,8 @@ struct ChatUsage {
     }
 }
 
-/// A passive snapshot from the selected ChatGPT registration. Token totals,
-/// activity in other apps and prior web sessions cannot establish a balance.
+/// A single dated reading. Service metadata and the optional Usage page
+/// share the same expiry and percentage formatting rules.
 struct UsageSource: Decodable {
     enum Period: String, Decodable, CaseIterable {
         case fiveHours, weekly, monthly, primary, secondary
@@ -87,9 +87,9 @@ struct UsageSource: Decodable {
         }
     }
 
-    private let account: String
+    let account: String
     let observedAt: Date
-    private let windows: [Window]
+    let windows: [Window]
     private static let maxMinutes = 15
     // A small backwards clock correction should not hide an accepted
     // provider report. Expiry and reset still use their exact timestamps.
@@ -98,13 +98,6 @@ struct UsageSource: Decodable {
     private func expiry(of window: Window) -> Date {
         let deadline = (window.observedAt ?? observedAt) + Double(Self.maxMinutes * 60)
         return min(deadline, window.resetsAt ?? .distantFuture)
-    }
-
-    // A dated balance can still be useful until reset, but it must never
-    // be presented as a current percentage on the composer.
-    func previous(at now: Date) -> [Window] {
-        guard now + Self.clockTolerance >= observedAt else { return [] }
-        return windows.filter { now >= expiry(of: $0) && ($0.resetsAt ?? .distantPast) > now }
     }
 
     static func report(for provider: [String: Any]) -> Self? {
@@ -144,7 +137,6 @@ struct UsageSource: Decodable {
             let end = expiry(of: window)
             if end > observedAt { dates.insert(end) }
             if let reset = window.resetsAt {
-                if reset > observedAt { dates.insert(reset) }
                 for threshold in [86399.0, 3599.0, 59.0] {
                     let change = reset - threshold
                     if change > observedAt && change < end { dates.insert(change) }
@@ -164,5 +156,34 @@ enum LegacyUsageStore {
         bytes[6] = bytes[6] & 15 | 0x80
         bytes[8] = bytes[8] & 63 | 0x80
         return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+    }
+}
+
+/// Prefer a current provider reading. A web sign-in is user-confirmed and
+/// must never affect request admission, recovery or a different registration.
+struct UsageReadings {
+    private let plan: UsageSource?
+    private let website: UsageSource?
+
+    init(provider: [String: Any], website: UsageSource?) {
+        plan = UsageSource.report(for: provider)
+        if provider["connected"] as? Bool == true, provider["pending_removal"] as? Bool != true,
+           let account = provider["account"] as? String, !account.isEmpty, website?.account == account {
+            self.website = website
+        } else { self.website = nil }
+    }
+
+    func current(at now: Date) -> [UsageSource.Window] {
+        let windows = plan?.current(at: now) ?? []
+        return windows.isEmpty ? website?.current(at: now) ?? [] : windows
+    }
+
+    func fromWebsite(at now: Date) -> Bool {
+        plan?.current(at: now).isEmpty != false && website?.current(at: now).isEmpty == false
+    }
+
+    var ticks: [Date] {
+        let dates = (plan?.ticks ?? []) + (website?.ticks ?? [])
+        return dates.isEmpty ? [.now] : Set(dates).sorted()
     }
 }

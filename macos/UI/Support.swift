@@ -11,6 +11,10 @@ extension Dictionary where Key == String, Value == Any {
     func rows(_ key: String) -> [HelixObject] { self[key] as? [HelixObject] ?? [] }
     func strings(_ key: String) -> [String] { self[key] as? [String] ?? [] }
     var recordID: String { string("id") }
+    var answeredAt: Int64 {
+        let completed = object("data").number("completed_at")
+        return completed > 0 ? completed : number("at")
+    }
     var isActive: Bool { ["ready", "running", "waiting", "paused"].contains(string("status")) }
 }
 
@@ -31,22 +35,6 @@ enum HelixFormat {
 
     static func date(_ stamp: Int64) -> String {
         Date(timeIntervalSince1970: TimeInterval(stamp)).formatted(date: .abbreviated, time: .standard)
-    }
-
-    /// The time alone for today, with the day for anything older.
-    static func moment(_ stamp: Int64) -> String {
-        let date = Date(timeIntervalSince1970: TimeInterval(stamp))
-        let time = date.formatted(date: .omitted, time: .shortened)
-        return Calendar.current.isDateInToday(date) ? time
-            : date.formatted(.dateTime.month(.abbreviated).day()) + " at " + time
-    }
-
-    static func json(_ value: Any) -> String {
-        if let value = value as? String { return value }
-        guard let data = try? JSONSerialization.data(
-            withJSONObject: value, options: [.prettyPrinted, .fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]
-        ) else { return "" }
-        return String(decoding: data, as: UTF8.self)
     }
 
     static func webURL(_ string: String) -> URL? {
@@ -93,7 +81,10 @@ enum HelixFormat {
         if tool.contains("wait") || tool == "status" { return "clock" }
         if tool.contains("memory") { return "books.vertical" }
         switch tool {
-        case "help": return "book"
+        case "help": return "doc.text"
+        case "config": return "gearshape"
+        case "video_read_call": return "video"
+        case "video_metadata_call": return "film"
         case "schedule": return "calendar"
         case "jobs": return "list.bullet"
         case "extensions": return "puzzlepiece.extension"
@@ -189,17 +180,19 @@ struct HelixIconButton: View {
     let icon: String
     let label: String
     var size: CGFloat = 29
+    let glyphSize: CGFloat
     var circular = false
     var selected = false
     var action: () -> Void
     @State private var hover = false
     @Environment(\.isEnabled) private var isEnabled
 
-    init(_ icon: String, _ label: String, size: CGFloat = 29, circular: Bool = false, selected: Bool = false,
-         action: @escaping () -> Void) {
+    init(_ icon: String, _ label: String, size: CGFloat = 29, glyphSize: CGFloat? = nil,
+         circular: Bool = false, selected: Bool = false, action: @escaping () -> Void) {
         self.icon = icon
         self.label = label
         self.size = size
+        self.glyphSize = glyphSize ?? (size < 26 ? 14 : 16)
         self.circular = circular
         self.selected = selected
         self.action = action
@@ -207,7 +200,7 @@ struct HelixIconButton: View {
 
     var body: some View {
         Button(action: action) {
-            HelixGlyph(icon, size: size < 26 ? 14 : 16)
+            HelixGlyph(icon, size: glyphSize)
                 .frame(width: size, height: size)
                 .background {
                     if selected {

@@ -105,6 +105,11 @@ struct HelixSetupView: View {
                 service.startRow("Start it to manage accounts and schedules.")
             } else {
                 account
+                if let status = plan.status, status.canShowUsage, let id = status.account {
+                    HelixUsageConnection(account: id, name: status.accountName ?? "ChatGPT")
+                        .id(id)
+                        .disabled(plan.pending != nil)
+                }
             }
             ScrollViewReader { reader in
                 ScrollView {

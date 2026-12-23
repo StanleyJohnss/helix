@@ -115,6 +115,7 @@ impl<'a> Job<'a> {
             // Preserve the selected directory across nested calls without
             // replacing the saved run, revision, account or job ownership.
             current.cwd.clone_from(&self.run.cwd);
+            current.folder.clone_from(&self.run.folder);
             current.fork.clone_from(&self.run.fork);
             current.job = if self.background {
                 Some(self.id.to_owned())

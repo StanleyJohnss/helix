@@ -253,6 +253,7 @@ pub(crate) struct Session {
     pub renew: tokio::sync::Mutex<()>,
     pub catalog: tokio::sync::Mutex<Option<tokio::time::Instant>>,
     pub limits: PlanLimits,
+    pub last_limits_check: tokio::sync::Mutex<Option<(tokio::time::Instant, bool)>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

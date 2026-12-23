@@ -373,7 +373,7 @@ import SwiftUI
                     case "questions": session.show(.questions)
                     case "scheduled": session.show(.scheduled)
                     case "settings": session.openSettings(step.string("pane"))
-                    case "usage": session.inspector = .usage
+                    case "usage": session.showUsage()
                     case "changes": session.inspector = .changes(session.projects.first?.recordID ?? "")
                     case "memory":
                         let version = step.number("revision")
@@ -493,10 +493,11 @@ import SwiftUI
         switch row.kind {
         case .step: response["output"] = row.record.object("data").string("output")
         case .group(let group): response["summary"] = group.title
-        case .command(let item, _):
+        case .command(let item):
             if step.flag("pin") { session.inspector = .shell(item) }
             response["summary"] = item.label
             response["status"] = item.status
+            response["time"] = item.time
             response["exit"] = item.data["exit_code"]
             response["source"] = item.data["source_id"]
             if item.isWeb { response["sources"] = HelixWebSource.links(item.data).count }
@@ -598,6 +599,13 @@ import SwiftUI
         report["settings"] = session.settingsOpen ? session.settings.pane.rawValue : ""
         report["activity"] = session.activityPresented
         report["inspector"] = session.shownPanel != nil
+        report["run_status"] = rows.compactMap { row -> String? in
+            switch row.kind {
+            case .header: return "header"
+            case .tail: return HelixRunStatus(row.record, in: session).progress.label
+            default: return nil
+            }
+        }
         report["inline_details"] = rows.compactMap { row -> String? in
             guard case .step = row.kind, draft?.expanded[row.id] == true else { return nil }
             return row.id

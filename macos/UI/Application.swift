@@ -55,6 +55,7 @@ enum HelixRestartError: LocalizedError {
     private var statusSignature: [String] = []
     private var chatFonts: NSMenu?
     private var appearanceChanges: AnyCancellable?
+    private var iconChanges: AnyCancellable?
     private var themeChanges: AnyCancellable?
     var exitCode: Int32 = 0
 
@@ -84,6 +85,13 @@ enum HelixRestartError: LocalizedError {
         session.typography.system = defaults.bool(forKey: "SystemChatFont")
         session.appearance.load(from: defaults)
         #endif
+        iconChanges = session.appearance.$icon.removeDuplicates().sink { icon in
+            // Passing nil restores the signed bundle's original white icon.
+            NSApp.applicationIconImage = icon == .white ? nil : icon.image
+            #if !HELIX_UI_TESTING
+            UserDefaults.standard.set(icon.rawValue, forKey: HelixAppearance.iconKey)
+            #endif
+        }
         themeChanges = session.appearance.$theme.removeDuplicates()
             .combineLatest(session.appearance.$style.removeDuplicates())
             .sink { [weak self] theme, style in
@@ -379,7 +387,7 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Questions", action: #selector(showQuestions), keyEquivalent: "3")
         view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
-        view.addItem(withTitle: "Usage and Activity", action: #selector(showUsage), keyEquivalent: "u")
+        view.addItem(withTitle: "Usage Details…", action: #selector(showUsage), keyEquivalent: "u")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Working Memory", action: #selector(showMemory), keyEquivalent: "").target = self
         view.addItem(withTitle: "Review Changes", action: #selector(showChanges), keyEquivalent: "").target = self
@@ -517,7 +525,7 @@ enum HelixRestartError: LocalizedError {
     @objc private func showUsage() {
         guard session.current else { return }
         showMain()
-        session.inspector = .usage
+        session.showUsage()
     }
     @objc private func showChanges() {
         guard session.current, let project = session.project else { return }

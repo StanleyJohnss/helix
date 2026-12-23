@@ -632,6 +632,18 @@ async fn execute_turn(
             };
         }
         if waiting || waits::outstanding(db, r, "any")? {
+            // Providers can omit the message phase or mark a pre-wait update
+            // as final. Keep the original output in replay, but present this
+            // turn's messages as progress when the run actually goes to sleep.
+            for (index, item) in output.iter().enumerate() {
+                if item["type"] == "message" && item["phase"] != "commentary" {
+                    db.execute(
+                        "UPDATE events SET kind='commentary', data=json_set(data,'$.phase','commentary')
+                         WHERE run=? AND source=? AND kind='assistant'",
+                        params![r.id, format!("{turn}:{index}")],
+                    )?;
+                }
+            }
             waits::enter(db, &r.id, wait_note.as_deref())?;
         } else if !answered(output) && request_answer(db, r, &app.root)? {
             return Ok(true);

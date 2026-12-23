@@ -2,7 +2,7 @@ import Foundation
 
 /// The pages of the panel beside a chat.
 enum HelixPanelTab: String, CaseIterable {
-    case activity, changes, memory, usage
+    case activity, changes, memory
 }
 
 /// How the user arranged the sidebar and the panel. It belongs to the
@@ -41,6 +41,10 @@ enum HelixPanelTab: String, CaseIterable {
         file = root.appendingPathComponent("layout.json")
         do {
             saved = try JSONDecoder().decode(Saved.self, from: Data(contentsOf: file))
+            // Usage could be the only tab left in a standalone chat.
+            if isHidden(.activity) && isHidden(.memory) {
+                saved.hiddenTabs?.removeAll { $0 == HelixPanelTab.activity.rawValue }
+            }
         } catch CocoaError.fileReadNoSuchFile {
             return
         } catch {

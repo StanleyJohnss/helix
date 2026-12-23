@@ -10,6 +10,15 @@ struct HelixWait {
     let forAnswer: Bool
     let canWake: Bool
 
+    static func isResting(_ run: HelixObject) -> Bool {
+        run.string("status") == "waiting" && HelixWait(run).canWake
+    }
+
+    /// A decision takes the space above the editor. Keep Wake in the chat in that case.
+    @MainActor static func showsCountdown(_ run: HelixObject, in session: HelixSession) -> Bool {
+        isResting(run) && session.connected && session.selectedQuestion == nil && session.pendingApprovals.isEmpty
+    }
+
     init(_ data: HelixObject) {
         let condition = data.string("wait_for").split(separator: ":").first
         let stage = data.string("stage")
@@ -43,8 +52,37 @@ struct HelixWait {
     }
 }
 
-/// What the run is doing now. The header, the last line of the strand and the
-/// line over the composer all read it, so they can never disagree.
+/// Count down to the service deadline even after a hidden window or Mac sleep.
+private struct HelixCountdown: View {
+    let deadline: Date
+    @Environment(\.helixWindowVisible) private var visible
+
+    var body: some View {
+        if visible {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                label(at: context.date)
+            }
+        } else {
+            label(at: .now)
+        }
+    }
+
+    private func label(at date: Date) -> some View {
+        let remaining = max(0, Int(deadline.timeIntervalSince(date).rounded(.up)))
+        return Text(verbatim: Self.duration(remaining)).monospacedDigit().fixedSize()
+    }
+
+    private static func duration(_ seconds: Int) -> String {
+        let hours = seconds / 3600
+        let minutes = seconds / 60 % 60
+        let tail = seconds % 60
+        if hours > 0 { return String(format: "%dh %02dm", hours, minutes) }
+        if minutes > 0 { return String(format: "%dm %02ds", minutes, tail) }
+        return "\(tail)s"
+    }
+}
+
+/// The service state takes priority over the model's current stage.
 @MainActor struct HelixRunStatus {
     let wait: HelixWait
     let progress: HelixRunProgress
@@ -88,12 +126,12 @@ struct HelixWait {
     }
 }
 
-/// The line over the composer. It says who is working or what the run is
-/// waiting for, and offers the one action that can change that.
+/// The live row in the transcript, or a compact wake control by the editor.
 @MainActor struct HelixWorkingStatus: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
     let run: HelixObject
+    var compactWait = false
     @State private var details = false
 
     private var persistent: Bool { run.string("mode") == "persistent" }
@@ -101,7 +139,7 @@ struct HelixWait {
     private var paused: Bool { run.string("status") == "paused" }
 
     // The activity list includes queued jobs and agents waiting for an answer.
-    // Only actually running work should turn a model or Ask wait into Working.
+    // Only running work should turn a model wait into Working.
     static func background(in session: HelixSession) -> String {
         let agents = session.snapshot.rows("subagents").filter { $0.string("status") == "running" }
         let commands = session.snapshot.rows("background_commands").filter { $0.string("status") == "running" }
@@ -117,38 +155,74 @@ struct HelixWait {
 
     var body: some View {
         let status = HelixRunStatus(run, in: session)
-        let busy = HelixActivityItem.items(.subagent, in: session).filter(\.running)
-            + HelixActivityItem.items(.command, in: session).filter(\.running)
+        if compactWait {
+            waitButton(status)
+        } else {
+            statusLine(status)
+        }
+    }
+
+    private func waitButton(_ status: HelixRunStatus) -> some View {
+        let wait = status.wait
+        let timed = wait.timerOnly || (wait.wake != nil && run.string("wait_for") == "any")
+        return Button { details.toggle() } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "infinity").foregroundStyle(Color.helixOutput)
+                Text(timed ? "Sleeping" : wait.reason).lineLimit(1)
+                if let deadline = wait.wake {
+                    HelixCountdown(deadline: deadline).foregroundStyle(Color.helixOutput)
+                }
+            }
+            .font(type.regular(13))
+            .foregroundStyle(Color.helixConversation)
+            .padding(.horizontal, 13).frame(height: 34)
+            .background {
+                let shape = RoundedRectangle(cornerRadius: 17, style: .circular)
+                shape.fill(Color.helixSurface).overlay(shape.strokeBorder(Color.helixComposerLine))
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(HelixPressStyle())
+        .help("Show wait details or wake Helix")
+        .accessibilityHint("Show wait details or wake Helix")
+        .popover(isPresented: $details, arrowEdge: .top) {
+            summary(wait, progress: status.progress)
+        }
+        .accessibilityAction(named: "Wake") { session.wake(run) }
+    }
+
+    private func statusLine(_ status: HelixRunStatus) -> some View {
         HStack(spacing: 8) {
             Button { details.toggle() } label: {
                 HStack(spacing: 9) {
                     HelixStrand(state: status.state)
-                    HelixLiveLabel(progress: status.progress).helixLit(status.state == .run)
+                    Text(verbatim: status.progress.label).lineLimit(1).foregroundStyle(Color.helixOutput)
                     Group {
                         if status.quiet { Text("no model requests").lineLimit(1) }
                         else { HelixElapsed(started: run.number("started")) }
                     }
                     .font(type.regular(12)).foregroundStyle(Color.helixMuted)
                 }
+                .frame(minHeight: 26)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(status.progress.detail.isEmpty ? "Show task status" : status.progress.detail)
             .popover(isPresented: $details, arrowEdge: .top) { summary(status.wait, progress: status.progress) }
-            Spacer(minLength: 4).layoutPriority(-2)
-            if !busy.isEmpty { chips(busy).layoutPriority(-1) }
             if session.connected && (paused || (waiting && status.wait.canWake)) {
-                Button(paused ? "Resume" : "Wake") { session.wake(run) }
-                    .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
-                    .fixedSize()
-                    .disabled(session.working.contains("control-" + run.recordID))
-                    .help(paused ? "Resume this task" : "Continue now without stopping background work")
+                wakeButton
             }
         }
         .font(type.regular(13))
         .foregroundStyle(Color.helixConversation)
-        .padding(.leading, 14).padding(.trailing, 6)
-        .frame(height: 38)
+    }
+
+    private var wakeButton: some View {
+        Button(paused ? "Resume" : "Wake") { session.wake(run) }
+            .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
+            .fixedSize()
+            .disabled(session.working.contains("control-" + run.recordID))
+            .help(paused ? "Resume this task" : "Continue now without stopping background work")
     }
 
     /// Every running agent and command has its own way in. Titles give way
@@ -173,7 +247,9 @@ struct HelixWait {
     private func open(_ item: HelixActivityItem) { session.showActivity(item) }
 
     private func summary(_ wait: HelixWait, progress: HelixRunProgress) -> some View {
-        VStack(alignment: .leading, spacing: 11) {
+        let busy = HelixActivityItem.items(.subagent, in: session).filter(\.running)
+            + HelixActivityItem.items(.command, in: session).filter(\.running)
+        return VStack(alignment: .leading, spacing: 11) {
             Text(verbatim: progress.label).font(type.heading(14))
             if !progress.detail.isEmpty && (!waiting || progress.detail != wait.note) {
                 Text(verbatim: progress.detail).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
@@ -200,6 +276,13 @@ struct HelixWait {
             }
             LabeledContent("Started", value: HelixFormat.date(run.number("started")))
             LabeledContent("Mode", value: persistent ? "Persistent" : "Local continuation")
+            if compactWait || !busy.isEmpty {
+                HStack {
+                    if !busy.isEmpty { chips(busy) }
+                    Spacer(minLength: 6)
+                    if compactWait { wakeButton }
+                }
+            }
         }
         .font(type.regular(13))
         .padding(16).frame(width: 326)

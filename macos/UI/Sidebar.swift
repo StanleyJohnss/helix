@@ -1008,7 +1008,7 @@ private struct HelixMoreRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityValue(collapsed ? "Collapsed" : "Expanded")
-            .help(project.string("path"))
+            .help(project.folderHint)
             .accessibilityAction(named: "New Chat in Project") { if session.connected { create() } }
             HelixIconButton("plus", "New Chat in " + project.string("name"), size: 25, action: create)
                 .foregroundStyle(Color.helixMuted)
@@ -1019,7 +1019,8 @@ private struct HelixMoreRow: View {
         .onHover { hover = $0 }
         .contextMenu {
             Button("New Chat in Project", action: create).disabled(!session.connected)
-            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.string("path"))]) }
+            Button("Project Folders…") { session.dialog = .projectFolders(project) }.disabled(!session.connected)
+            Button("Show in Finder") { project.revealFolders() }
             Divider()
             Button("Review Changes…") { session.inspector = .changes(project.recordID) }.disabled(!session.connected)
             if project.flag("trusted") {
@@ -1038,7 +1039,7 @@ private struct HelixMoreRow: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Tasks will edit the original folder directly, without a working copy to review first, and project code (build scripts, git hooks, .envrc) runs against it.")
+            Text("Tasks will edit all current and future project folders directly. Project code, including build scripts, git hooks and .envrc, can run in the original folders.")
         }
     }
 }

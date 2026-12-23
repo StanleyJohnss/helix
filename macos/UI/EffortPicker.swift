@@ -11,8 +11,7 @@ struct HelixEffortLabel: View {
     let effort: String
     let levels: [String]
     let presented: Bool
-    /// The place of the chosen speed in the model's list. Zero is the normal one.
-    var speed = 0
+    var speed: HelixSpeed?
     @State private var hovering = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -37,12 +36,10 @@ struct HelixEffortLabel: View {
                 Text(HelixEffortPicker.label(effort))
                     .foregroundStyle(persistent ? Color.helixPersistent : .helixOutput)
                     .contentTransition(.opacity)
-                if speed > 0 && !persistent {
-                    HStack(spacing: -1) {
-                        ForEach(0..<min(speed, 2), id: \.self) { _ in Image(systemName: "bolt.fill") }
-                    }
-                    .font(.system(size: 10)).foregroundStyle(Color.helixAmber)
-                    .padding(.leading, -2)
+                if let speed, !persistent {
+                    SpeedBolts(double: speed.ultrafast)
+                        .font(.system(size: 10)).foregroundStyle(Color.helixAmber)
+                        .padding(.leading, -2)
                 }
             }
             .fixedSize()
@@ -68,8 +65,48 @@ struct HelixEffortLabel: View {
 struct HelixSpeed: Hashable {
     let id, name, note: String
 
+    // Catalog order varies by model and can change after a refusal.
+    var ultrafast: Bool { id == "ultrafast" || name.lowercased() == "ultrafast" }
+
+    /// Published token speeds for catalog entries without a numeric speed.
+    /// Keep credit and allowance multipliers separate from generation speed.
+    func detail(model: String) -> String {
+        if note.lowercased().contains("speed") && note.contains(where: \.isNumber) { return note }
+        if ultrafast {
+            switch model {
+            case "gpt-6.2-astra", "gpt-6.2-sol": return "Up to 4.5× speed, more usage"
+            case "gpt-6-astra", "gpt-6.1-sol": return "Up to 8× speed, more usage"
+            default: break
+            }
+        } else if id == "fast" || id == "priority" || name.lowercased() == "fast" {
+            switch model {
+            case "gpt-6.2-astra": return "1.5× speed, more usage"
+            case "gpt-6-astra": return "2× speed, more usage"
+            default: break
+            }
+        }
+        return note.isEmpty ? "Quicker replies, more usage" : note
+    }
+
+    func hint(model: String) -> String {
+        if id.isEmpty { return "Standard speed" }
+        return note.isEmpty ? detail(model: model) : note
+    }
+
     static func offered(by model: HelixObject) -> [HelixSpeed] {
         model.rows("speed_tiers").map { .init(id: $0.string("id"), name: $0.string("name"), note: $0.string("note")) }
+    }
+}
+
+private struct SpeedBolts: View {
+    let double: Bool
+
+    var body: some View {
+        HStack(spacing: -1) {
+            Image(systemName: "bolt.fill")
+            if double { Image(systemName: "bolt.fill") }
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -239,16 +276,18 @@ struct HelixEffortPicker: View {
     @ViewBuilder private func speedRow(_ speeds: [HelixSpeed], persistent: Bool, night: Bool) -> some View {
         let chosen = persistent ? nil : speeds.first { $0.id == speed.wrappedValue }
         let set = { (id: String) in haptic(); speed.wrappedValue = id }
-        let note = persistent ? "Off while Persistent is on" : chosen.map(Self.describe)
+        let slug = model.string("slug")
+        let note = persistent ? "Off while Persistent is on" : chosen?.detail(model: slug)
         if speeds.count == 1 {
-            option(speeds[0].name, icon: "bolt.fill", tint: .helixAmber, note: note ?? Self.describe(speeds[0]),
+            option(speeds[0].name, icon: "bolt.fill", tint: .helixAmber, note: note ?? speeds[0].detail(model: slug),
+                   doubleBolt: speeds[0].ultrafast,
                    isOn: Binding(get: { chosen != nil }, set: { set($0 ? speeds[0].id : "") }),
                    allowed: !persistent, night: night)
-                .help(speeds[0].note)
+                .help(speeds[0].hint(model: slug))
         } else {
             VStack(spacing: 4) {
                 heading("Speed", icon: "bolt.fill", tint: .helixAmber, note: note ?? "Normal speed and usage",
-                        on: chosen != nil, night: night)
+                        doubleBolt: chosen?.ultrafast == true, on: chosen != nil, night: night)
                     .frame(height: 40)
                 HStack(spacing: 0) {
                     ForEach([HelixSpeed(id: "", name: "Standard", note: "")] + speeds, id: \.id) { item in
@@ -271,7 +310,7 @@ struct HelixEffortPicker: View {
                         .focusEffectDisabled()
                         .accessibilityLabel(item.name + " speed")
                         .accessibilityAddTraits(on ? .isSelected : [])
-                        .help(item.note)
+                        .help(item.hint(model: slug))
                     }
                 }
                 .padding(2)
@@ -284,18 +323,19 @@ struct HelixEffortPicker: View {
         }
     }
 
-    private static func describe(_ speed: HelixSpeed) -> String {
-        speed.note.isEmpty ? "Quicker replies, more usage" : speed.note
-    }
-
-    private func heading(_ title: String, icon: String, tint: Color, note: String, on: Bool, night: Bool) -> some View {
+    private func heading(_ title: String, icon: String, tint: Color, note: String, doubleBolt: Bool,
+                         on: Bool, night: Bool) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: icon).font(.system(size: 12, weight: .medium))
-                .foregroundStyle(on ? (night ? Color.white : tint) : night ? .white.opacity(0.8) : .helixOutput)
-                .frame(width: 26, height: 26)
-                .background(night ? Color.white.opacity(0.12) : on ? tint.opacity(0.16) : .helixTint,
-                            in: HelixShape(7, .continuous))
-                .accessibilityHidden(true)
+            Group {
+                if doubleBolt { SpeedBolts(double: true) }
+                else { Image(systemName: icon) }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(on ? (night ? Color.white : tint) : night ? .white.opacity(0.8) : .helixOutput)
+            .frame(width: 26, height: 26)
+            .background(night ? Color.white.opacity(0.12) : on ? tint.opacity(0.16) : .helixTint,
+                        in: HelixShape(7, .continuous))
+            .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: title).font(.system(size: 13, weight: .medium)).foregroundStyle(night ? Color.white : .helixConversation)
                 Text(verbatim: note).font(.system(size: 11)).foregroundStyle(night ? Color.white.opacity(0.78) : .helixMuted)
@@ -305,10 +345,10 @@ struct HelixEffortPicker: View {
         }
     }
 
-    private func option(_ title: String, icon: String, tint: Color, note: String, isOn: Binding<Bool>,
-                        allowed: Bool, night: Bool) -> some View {
+    private func option(_ title: String, icon: String, tint: Color, note: String, doubleBolt: Bool = false,
+                        isOn: Binding<Bool>, allowed: Bool, night: Bool) -> some View {
         HStack(spacing: 10) {
-            heading(title, icon: icon, tint: tint, note: note, on: isOn.wrappedValue, night: night)
+            heading(title, icon: icon, tint: tint, note: note, doubleBolt: doubleBolt, on: isOn.wrappedValue, night: night)
             Toggle(title, isOn: isOn).labelsHidden().toggleStyle(.switch).controlSize(.small).tint(tint)
                 .disabled(!enabled || !allowed)
         }

@@ -680,6 +680,19 @@ async fn only_a_successful_check_again_clears_quota_and_web_refusal() -> Result<
 }
 
 #[tokio::test]
+async fn opening_usage_during_a_background_check_shares_the_result() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models(); // A successful check may omit all plan windows.
+    let background = provider.command("limits", json!({"account":account.id}));
+    let open = provider.command("limits", json!({"account":account.id,"if_stale":true}));
+    let (first, second) = tokio::join!(biased; background, open);
+    assert_eq!(first?["limits_reported"], false);
+    assert_eq!(second?["limits_reported"], false);
+    assert_eq!(server.calls.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn checking_limits_reads_fresh_metadata_without_resuming_or_changing_models() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
     let args = json!({"account":account.id});
@@ -1458,6 +1471,31 @@ async fn a_clock_refusal_is_distinct_from_an_unrelated_unsupported_tool() -> Res
 }
 
 #[tokio::test]
+async fn inference_reads_the_selected_meter_when_default_headers_are_missing() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    server.push_headers(
+        200,
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\r\n\r\n",
+        concat!(
+            "x-codex-astra-limit-name: GPT-6.3 Astra\r\n",
+            "x-codex-astra-primary-used-percent: 62.5\r\n",
+            "x-codex-astra-primary-window-minutes: 10080\r\n",
+            "x-codex-other-primary-used-percent: 100\r\n",
+            "x-codex-other-secondary-used-percent: 100\r\n",
+        )
+        .into(),
+    );
+    run(&provider, &account, json!({"input":[]})).await?;
+    let status = provider.status();
+    let windows = &status["limits"]["windows"];
+    assert_eq!(windows[0]["remaining"], 37.5);
+    assert_eq!(windows[0]["period"], "weekly");
+    assert_eq!(windows.as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn plan_windows_only_follow_their_own_session_and_authentic_metadata() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
     let now = Utc::now().timestamp();
@@ -1555,14 +1593,17 @@ async fn unsupported_optional_fields_retry_only_before_work_without_changing_the
 #[tokio::test]
 async fn speeds_come_from_the_catalog_and_a_refusal_continues_at_normal_speed() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
-    server.push(200,json!({"models":[{"visibility":"list","slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra",
+    server.push(
+        200,
+        json!({"models":[{"visibility":"list","slug":"gpt-6.2-astra","display_name":"GPT-6.2 Astra",
         "service_tiers":[{"id":"default","name":"Standard"},
-            {"id":"priority","name":"Fast","description":"2x speed, increased usage"},
-            {"id":"ultrafast","name":"Ultrafast"},{"id":"ultrafast","name":"Again"},{"name":"No id"}]}]}));
+            {"id":"priority","name":"Fast","description":"1.5x speed, more usage"},
+            {"id":"ultrafast"},{"id":"ultrafast","name":"Again"},{"name":"No id"}]}]}),
+    );
     let status = provider.command("models", json!({})).await?;
     assert_eq!(
         status["models"][0]["speed_tiers"],
-        json!([{"id":"priority","name":"Fast","note":"2x speed, increased usage"},
+        json!([{"id":"priority","name":"Fast","note":"1.5x speed, more usage"},
             {"id":"ultrafast","name":"Ultrafast","note":""}])
     );
     let output = json!([{"type":"message","content":[{"text":"Done"}]}]);
@@ -1574,7 +1615,7 @@ async fn speeds_come_from_the_catalog_and_a_refusal_continues_at_normal_speed() 
     for _ in 0..3 {
         server.complete(output.clone(), Value::Null);
     }
-    let body = json!({"input":[],"service_tier":"priority"});
+    let body = json!({"input":[],"model":"gpt-6.2-astra","service_tier":"priority"});
     for _ in 0..3 {
         run(&provider, &account, body.clone()).await?;
     }
@@ -1582,7 +1623,7 @@ async fn speeds_come_from_the_catalog_and_a_refusal_continues_at_normal_speed() 
     run(
         &provider,
         &account,
-        json!({"input":[],"service_tier":"ultrafast"}),
+        json!({"input":[],"model":"gpt-6.2-astra","service_tier":"ultrafast"}),
     )
     .await?;
     assert_eq!(

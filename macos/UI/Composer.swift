@@ -19,15 +19,15 @@ extension HelixUsageControl {
         }
         let provider: HelixObject = session.otherAccount ? [:] : session.provider
         var check: CheckLimits?
-        if let account = provider["account"] as? String, provider.flag("plan_enabled"), session.connected, !session.fixture {
+        if let id = provider["account"] as? String, provider.flag("connected"), provider.flag("plan_enabled"),
+           !provider.flag("pending_removal"), session.connected, !session.fixture {
             check = {
-                defer { session.reload() }
-                let result = try await session.transport.send("provider.limits", ["account": account])
-                return (result as? HelixObject)?.flag("limits_reported") == true
+                _ = try await session.transport.send("provider.limits", ["account": id, "if_stale": true])
+                await session.refresh()
             }
         }
         self.init(provider: provider, context: context, runs: session.runs, selected: selected,
-                  compact: compact, check: check,
+                  compact: compact, check: check, showUsage: session.runs.isEmpty ? nil : { session.showUsage() },
                   showMemory: compact == nil ? nil : { session.inspector = .memory(.current) })
     }
 }
@@ -69,19 +69,17 @@ struct HelixComposer: View {
         let id = active.map { $0.string("speed") } ?? draft.speed
         return speeds.first { $0.id == id }
     }
-    private var speedRank: Int {
-        guard let speed, let index = speeds.firstIndex(of: speed) else { return 0 }
-        return index + 1
-    }
     private var modelSummary: String {
         let effort = modelName + ", " + HelixEffortPicker.label(selectedEffort)
-        return speed.map { effort + ", " + $0.name } ?? effort
+        return speed.map { effort + ", " + $0.name + ", " + $0.detail(model: session.selectedModel.string("slug")) } ?? effort
     }
     private var pickedEffort: Binding<String> {
         Binding(get: { active == nil ? draft.effort : selectedEffort }, set: { if active == nil { draft.effort = $0 } })
     }
     private var pickedSpeed: Binding<String> {
-        Binding(get: { speed?.id ?? "" }, set: { if active == nil { draft.speed = $0 } })
+        Binding(get: { speed?.id ?? "" }, set: {
+            if active == nil { draft.speed = $0; draft.speedReset = false }
+        })
     }
     private var hasMessage: Bool {
         !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.files.isEmpty
@@ -101,7 +99,7 @@ struct HelixComposer: View {
         Button { showModel = true } label: {
             HelixEffortLabel(model: modelName, effort: selectedEffort,
                              levels: session.selectedModel.strings("effort_levels"), presented: showModel,
-                             speed: speedRank)
+                             speed: speed)
         }
         .buttonStyle(.plain)
         .help(canChange ? "Choose a model and reasoning effort" : "Model and effort are fixed for this task.")
@@ -122,10 +120,8 @@ struct HelixComposer: View {
         .onChange(of: showModel) { _, open in if open { session.refreshModels() } }
     }
 
-    private var sendingWakesTimer: Bool {
-        guard let active, active.string("status") == "waiting" else { return false }
-        let wait = HelixWait(active)
-        return wait.wake != nil && (wait.timerOnly || active.string("wait_for") == "any")
+    private var sendingWakesRun: Bool {
+        active.map(HelixWait.isResting) ?? false
     }
 
     private var accountStatus: String {
@@ -168,8 +164,12 @@ struct HelixComposer: View {
                     Button("Review Accounts") { session.openSettings("chatgpt") }.buttonStyle(.link)
                 }
             }
+            if draft.speedReset, speed == nil, selectedEffort != "persistent", !session.otherAccount, session.hasModel {
+                Text("The selected speed is unavailable. Using Standard.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             VStack(spacing: 0) {
-                shelf(answerHeight: answerHeight, tight: tight)
+                shelf(answerHeight: answerHeight)
                 messageField(height: editor, tight: tight, answering: answering)
             }
             if !accountStatus.isEmpty && !session.otherAccount && !session.provider.flag("usage_limited") {
@@ -203,12 +203,15 @@ struct HelixComposer: View {
         }
     }
 
-    /// One pane tucked under the composer holds everything about the current
-    /// run: approvals, the open question and what is happening now.
-    @ViewBuilder private func shelf(answerHeight: CGFloat, tight: Bool) -> some View {
+    /// Keep decisions and explicit wake controls close to the editor.
+    @ViewBuilder private func shelf(answerHeight: CGFloat) -> some View {
         let empty = active == nil && (session.composingNewChat || session.thread?.flag("empty") == true)
         let question = session.selectedQuestion
-        if active != nil || draft.sending || empty || question != nil || !session.pendingApprovals.isEmpty {
+        if let active, HelixWait.showsCountdown(active, in: session) {
+            HelixWorkingStatus(session: session, run: active, compactWait: true)
+                .id(active.number("wait_id"))
+                .frame(maxWidth: .infinity).padding(.bottom, 8)
+        } else if empty || question != nil || !session.pendingApprovals.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(session.pendingApprovals, id: \.recordID) { approval in
                     HelixApproval(session: session, approval: approval)
@@ -219,20 +222,8 @@ struct HelixComposer: View {
                     HelixQuestion(session: session, question: question, child: !child.isEmpty,
                                   answerHeight: answerHeight, collapsed: collapsed(question.recordID))
                         .id(question.recordID)
-                    if active != nil { Color.helixLine.frame(height: 1) }
                 }
-                if let active {
-                    // At the smallest size a decision needs the room more.
-                    if !tight || session.pendingApprovals.isEmpty {
-                        HelixWorkingStatus(session: session, run: active).id(active.recordID)
-                    }
-                } else if draft.sending {
-                    HStack(spacing: 9) {
-                        HelixStrand(state: .queue)
-                        Text("Starting").font(type.regular(13)).foregroundStyle(Color.helixOutput)
-                    }
-                    .padding(.horizontal, 14).frame(height: 36)
-                } else if empty {
+                if empty {
                     HelixProjectBar(session: session, draft: draft, threadID: threadID)
                 }
             }
@@ -350,12 +341,14 @@ struct HelixComposer: View {
     private func mainButton(stops: Bool) -> some View {
         let enabled = stops ? session.connected && !session.working.contains("control-" + (active?.recordID ?? "")) : canSend
         let title = stops ? "Stop task" : active == nil ? "Send message"
-            : sendingWakesTimer ? "Wake and send" : "Queue message for the next step"
+            : sendingWakesRun ? "Wake and send" : "Queue message for the next step"
         return Button {
             if stops { if let active { session.stopTask(active) } } else { submit() }
         } label: {
             ZStack {
-                if sendingWakesTimer && !stops {
+                if draft.sending && active == nil {
+                    HelixStrand(state: .queue).frame(width: 30)
+                } else if sendingWakesRun && !stops {
                     Text("Wake & Send").font(type.medium(12)).fixedSize().padding(.horizontal, 10)
                 } else {
                     HelixGlyph(.send)
@@ -373,13 +366,13 @@ struct HelixComposer: View {
         .buttonStyle(HelixPressStyle())
         .helixMotion(HelixMotion.spring, value: stops)
         .disabled(!enabled)
-        .accessibilityLabel(title)
-        .help(stops ? "Stop task" : active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesTimer
-              ? "Send now and end the current timer." : "Queue for the next step. Right-click to interrupt instead.")
+        .accessibilityLabel(draft.sending && active == nil ? "Starting" : title)
+        .help(stops ? "Stop task" : active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesRun
+              ? "Send now and resume this task. Running commands keep going." : "Queue for the next step. Right-click to interrupt instead.")
         .questionControl(stops ? "stop" : "send")
         .contextMenu {
             if !stops, let run = active {
-                Button(sendingWakesTimer ? "Wake & Send" : "Queue for Next Step") { submit() }
+                Button(sendingWakesRun ? "Wake & Send" : "Queue for Next Step") { submit() }
                 Button("Interrupt and Send", role: .destructive) { submit(interrupting: run) }
             }
         }

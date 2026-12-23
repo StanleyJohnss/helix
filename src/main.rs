@@ -30,6 +30,7 @@ mod config;
 mod copies;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;
+mod folders;
 mod followups;
 mod history;
 mod inference;
@@ -268,6 +269,7 @@ async fn main() -> Result<()> {
     let calendar = tokio::spawn(calendar::run(app.clone()));
     tokio::spawn(updates::monitor(app.clone()));
     tokio::spawn(scratch::monitor(app.clone()));
+    tokio::spawn(availability::monitor(app.clone()));
     let runtime = tokio::spawn(runtime::dispatch(app.clone()));
     let slots = Arc::new(Semaphore::new(64));
     loop {

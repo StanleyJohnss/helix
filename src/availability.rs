@@ -1,6 +1,61 @@
-//! Keep the service's view of plan access current without making a request.
-//! Calendar timers and clock notifications already cover sleep and clock changes.
+//! Calendar resets are local. A separate service task reads optional plan balances.
 use crate::*;
+
+// During logout the service disconnects the registration before the provider
+// finishes revocation. Never start a check from the top-level flag alone.
+fn limits_account(provider: &Value) -> Option<&str> {
+    let selected = provider["account"].as_str()?;
+    let row = provider["accounts"]
+        .as_array()?
+        .iter()
+        .find(|row| row["id"] == selected)?;
+    [provider, row]
+        .iter()
+        .all(|entry| {
+            entry["connected"] == true
+                && entry["plan_enabled"] == true
+                && entry["pending_removal"] != true
+        })
+        .then_some(selected)
+}
+
+/// One check at a time, including while the UI is closed. The provider binds
+/// each reading to its registration and never generates a model response.
+pub async fn monitor(app: App) {
+    let Some(provider) = &app.provider else {
+        return;
+    };
+    if !app.updates.wait_for_window(&app.shutdown).await {
+        return;
+    }
+    let mut clock = app.power.subscribe();
+    while !app.shutdown.is_cancelled() {
+        let account = limits_account(&app.profiles.lock()["provider"]).map(str::to_owned);
+        if let Some(account) = account
+            && let Ok(_activity) = app.updates.activity()
+            && !app.updates.draining()
+        {
+            // Even a failed GET can supply quota headers. Publish only current
+            // provider state, never the potentially stale response to the GET.
+            let _ = provider
+                .command("limits", json!({"account":account, "if_stale":true}))
+                .await;
+            refresh_after_request(&app);
+        }
+        let checked = now();
+        loop {
+            let elapsed = checked.abs_diff(now());
+            if elapsed >= 60 {
+                break;
+            }
+            tokio::select! {
+                _ = app.shutdown.cancelled() => return,
+                _ = clock.changed() => {},
+                _ = tokio::time::sleep(Duration::from_secs(60 - elapsed)) => break,
+            }
+        }
+    }
+}
 
 fn earliest(provider: &Value) -> Option<i64> {
     // A scheduled task may belong to a registration other than the selected one.
@@ -143,6 +198,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let app = Service::open(tmp.path().canonicalize()?, true).await?;
         let mut status = app.profiles.lock()["provider"].clone();
+        assert_eq!(limits_account(&status), Some("fixture"));
         status["accounts"].as_array_mut().unwrap().push(json!({
             "id":"other", "connected":true, "plan_enabled":true, "usage_limited":true
         }));
@@ -152,6 +208,7 @@ mod tests {
             profiles["provider"]["accounts"][0]["connected"] = json!(false);
         }
         assert_eq!(next_reset(&app), None);
+        assert_eq!(limits_account(&app.profiles.lock()["provider"]), None);
         refresh(&app, None, || status.clone());
         assert_ne!(
             app.profiles.lock()["provider"]["accounts"][0]["connected"],

@@ -12,6 +12,54 @@ const MAX_MINUTES: i64 = 366 * 24 * 60;
 const SLOTS: [&str; 2] = ["primary", "secondary"];
 const CLOCK_SKEW: i64 = 5;
 
+fn matches_model(name: &str, model: &str) -> bool {
+    let astra = |label: &str| {
+        label
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part.eq_ignore_ascii_case("astra"))
+    };
+    name.replace(' ', "-").eq_ignore_ascii_case(model) || (astra(model) && astra(name))
+}
+
+fn header(headers: &HeaderMap, name: String) -> Option<&str> {
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let value = values.next()?.to_str().ok()?.trim();
+    values.next().is_none().then_some(value)
+}
+
+// Only an inference request identifies a model. An ambiguous set of meters
+// must not let header iteration order decide which balance to display.
+fn model_meter<'a>(headers: &'a HeaderMap, model: &str) -> Option<&'a str> {
+    let mut selected = None;
+    for key in headers.keys() {
+        let key = key.as_str();
+        let Some(id) = key
+            .strip_suffix("-primary-used-percent")
+            .or_else(|| key.strip_suffix("-secondary-used-percent"))
+            .and_then(|prefix| prefix.strip_prefix("x-"))
+        else {
+            continue;
+        };
+        if id == "codex" || id.is_empty() {
+            continue;
+        }
+        let name = format!("x-{id}-limit-name");
+        let label = if headers.contains_key(&name) {
+            header(headers, name)
+        } else {
+            Some(id.strip_prefix("codex-").unwrap_or(id))
+        };
+        if label.is_some_and(|label| matches_model(label, model)) {
+            if selected.is_some_and(|other| other != id) {
+                return None;
+            }
+            selected = Some(id);
+        }
+    }
+    selected
+}
+
 /// Only structured provider fields can establish a quota reset. A rejection
 /// may have crossed its own deadline by the time it reaches this Mac.
 pub(crate) fn reset_time(fields: &Value, now: i64) -> Option<i64> {
@@ -102,17 +150,21 @@ impl PlanLimits {
 
     /// An explicit check needs to distinguish a fresh reading from a snapshot
     /// retained from an earlier request, even within the same second.
-    pub fn headers(&self, headers: &HeaderMap) -> bool {
-        let mut reported = false;
+    pub fn headers(&self, headers: &HeaderMap, model: Option<&str>) -> bool {
         let now = Utc::now().timestamp();
+        // Keep the default plan when present. Slots from different meters
+        // on the same response need not refer to the same periods.
+        self.header_windows(headers, "codex", now)
+            || model
+                .and_then(|model| model_meter(headers, model))
+                .is_some_and(|id| self.header_windows(headers, id, now))
+    }
+
+    fn header_windows(&self, headers: &HeaderMap, id: &str, now: i64) -> bool {
+        let mut reported = false;
         for slot in SLOTS {
-            let name = |field: &str| format!("x-codex-{slot}-{field}");
-            let read = |field: &str| {
-                let values = headers.get_all(name(field));
-                let mut values = values.iter();
-                let value = values.next()?.to_str().ok()?.trim();
-                values.next().is_none().then_some(value)
-            };
+            let name = |field: &str| format!("x-{id}-{slot}-{field}");
+            let read = |field: &str| header(headers, name(field));
             let Some(used) = read("used-percent").and_then(|s| s.parse().ok()) else {
                 continue;
             };
@@ -154,11 +206,6 @@ impl PlanLimits {
         }
         let mut named = false;
         let mut selected = false;
-        let astra = |label: &str| {
-            label
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|part| part.eq_ignore_ascii_case("astra"))
-        };
         for scope in [envelope, limits] {
             for field in ["metered_limit_name", "limit_name"] {
                 if let Some(name) = scope[field]
@@ -168,10 +215,7 @@ impl PlanLimits {
                 {
                     named = true;
                     selected |= name.eq_ignore_ascii_case("codex")
-                        || model.is_some_and(|model| {
-                            name.replace(' ', "-").eq_ignore_ascii_case(model)
-                                || (astra(model) && astra(name))
-                        });
+                        || model.is_some_and(|model| matches_model(name, model));
                 }
             }
         }
@@ -242,7 +286,7 @@ mod tests {
             "x-codex-primary-reset-after-seconds",
             "150".parse().unwrap(),
         );
-        limits.headers(&headers);
+        limits.headers(&headers, None);
         let report = limits.snapshot("fixture", Utc::now().timestamp());
         let observed = report["observed_at"].as_i64().unwrap();
         assert_eq!(report["windows"][0]["resets_at"], observed + 150);
@@ -257,7 +301,10 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-codex-primary-used-percent", "35".parse().unwrap());
         headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
-        limits.headers(&headers);
+        headers.insert("x-astra-primary-used-percent", "98".parse().unwrap());
+        limits.headers(&headers, Some("gpt-6.3-astra"));
+        let report = limits.snapshot("fixture", Utc::now().timestamp());
+        assert_eq!(report["windows"][0]["remaining"], 65.0);
         limits.event(
             &json!({"type":"codex.rate_limits","limit_name":"GPT-6.3 Astra","rate_limits":{
             "metered_limit_name":"astra","primary":{"used_percent":41,"window_minutes":300}}}),
@@ -280,7 +327,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-codex-primary-used-percent", "35".parse().unwrap());
         headers.insert("x-codex-primary-window-minutes", "60".parse().unwrap());
-        limits.headers(&headers);
+        limits.headers(&headers, None);
         limits.event(
             &json!({"type":"codex.rate_limits","rate_limits":{
                 "secondary":{"used_percent":8.5}

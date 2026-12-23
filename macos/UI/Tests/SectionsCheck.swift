@@ -99,7 +99,11 @@ import Foundation
     }
 
     @MainActor static func layout(_ root: URL) throws {
+        let oldLayout = #"{"tabs":["usage","activity","changes","memory"],"hiddenTabs":["activity","memory"],"visits":[{"chat":"x","tab":"usage"}]}"#
+        try Data(oldLayout.utf8).write(to: root.appendingPathComponent("layout.json"))
         let layout = HelixLayout(root: root)
+        precondition(layout.shownTabs == [.activity, .changes] && layout.tab(in: "x") == nil)
+        precondition(layout.setHidden(.memory, false))
         precondition(layout.order(["a", "b"]) == ["a", "b", "needs", "running", "pinned", "projects", "chats"])
         precondition(layout.isHidden("running") && !layout.isHidden("needs") && !layout.compact)
         precondition(layout.move("projects", to: 0, sections: ["a", "b"]) && layout.move("a", to: 6, sections: ["a", "b"]))
@@ -115,12 +119,12 @@ import Foundation
         precondition(layout.tab(in: "x") == nil && layout.tabs == HelixPanelTab.allCases)
         layout.remember(.memory, in: "x")
         layout.remember(.changes, in: "y")
-        precondition(layout.move(.usage, to: 0) && layout.setHidden(.changes, true))
-        precondition(layout.shownTabs == [.usage, .activity, .memory] && layout.tab(in: "y") == nil)
+        precondition(layout.move(.memory, to: 0) && layout.setHidden(.changes, true))
+        precondition(layout.shownTabs == [.memory, .activity] && layout.tab(in: "y") == nil)
         layout.remember(.changes, in: "x")
         precondition(layout.tab(in: "x") == .memory, "A hidden tab is not remembered")
-        precondition(layout.setHidden(.usage, true) && layout.setHidden(.activity, true) && layout.setHidden(.memory, true))
-        precondition(layout.setHidden(.changes, false) && layout.setHidden(.memory, true) && layout.shownTabs == [.changes, .memory],
+        precondition(layout.setHidden(.activity, true) && layout.setHidden(.memory, true))
+        precondition(layout.setHidden(.changes, false) && layout.setHidden(.memory, true) && layout.shownTabs == [.memory, .changes],
                      "One tab that every chat has stays")
         for index in 0..<HelixLayout.visitLimit { layout.remember(.memory, in: String(index)) }
         precondition(layout.tab(in: "x") == nil && layout.tab(in: "0") == .memory)

@@ -12,7 +12,6 @@ enum HelixMemoryPage: Equatable {
 enum HelixInspector {
     case activity(HelixActivityItem)
     case activityList
-    case usage
     case memory(HelixMemoryPage)
     case shell(HelixOperation)
     case changes(String)
@@ -25,7 +24,7 @@ enum HelixInspector {
     var isActivity: Bool {
         switch self {
         case .activityList, .activity: true
-        case .usage, .memory, .shell, .changes: false
+        case .memory, .shell, .changes: false
         }
     }
 
@@ -35,7 +34,6 @@ enum HelixInspector {
         switch self {
         case .activityList, .activity: .activity
         case .memory: .memory
-        case .usage: .usage
         case .changes(let id): !project.isEmpty && id == project ? .changes : nil
         case .shell: nil
         }
@@ -43,11 +41,14 @@ enum HelixInspector {
 }
 
 enum HelixDialog: Identifiable {
-    case newProject, linkProject(String), update, deleteProject(HelixObject), deleteThread(HelixObject)
+    case usage
+    case newProject, linkProject(String), projectFolders(HelixObject), update, deleteProject(HelixObject), deleteThread(HelixObject)
     var id: String {
         switch self {
+        case .usage: return "usage"
         case .newProject: return "new"
         case .linkProject(let id): return "link-" + id
+        case .projectFolders(let record): return "folders-" + record.recordID
         case .update: return "update"
         case .deleteProject(let record), .deleteThread(let record): return record.recordID
         }
@@ -62,6 +63,7 @@ enum HelixDialog: Identifiable {
     @Published var model = ""
     @Published var effort = ""
     @Published var speed = ""
+    @Published var speedReset = false
     fileprivate var selectionLoaded = false
     var mode: String { effort == "persistent" ? "persistent" : "local" }
     @Published var sending = false
@@ -100,7 +102,6 @@ enum HelixDialog: Identifiable {
                 runPositions.removeAll()
                 rootPositions.removeAll()
                 agentHues.removeAll()
-                childCounts.removeAll()
                 familyPositions.removeAll()
             }
             // Run IDs, parents and insertion order are immutable within a chat.
@@ -111,7 +112,6 @@ enum HelixDialog: Identifiable {
                 if parent.isEmpty {
                     rootPositions.append(index)
                 } else {
-                    childCounts[parent, default: 0] += 1
                     familyPositions[run.string("root_run", parent), default: []].append(index)
                     agentHues[run.recordID] = HelixHue.agent(agentHues.count)
                 }
@@ -130,7 +130,6 @@ enum HelixDialog: Identifiable {
     private var currentRuns: [HelixObject] = []
     private var runPositions: [String: Int] = [:]
     private var familyPositions: [String: [Int]] = [:]
-    private(set) var childCounts: [String: Int] = [:]
     private(set) var rootPositions: [Int] = []
     private(set) var events: [HelixObject] = []
     private(set) var snapshotVersion: UInt64 = 0
@@ -196,7 +195,6 @@ enum HelixDialog: Identifiable {
         case .activity: showActivity()
         case .changes: inspector = .changes(projectID)
         case .memory: inspector = .memory(.current)
-        case .usage: inspector = .usage
         }
     }
 
@@ -249,6 +247,13 @@ enum HelixDialog: Identifiable {
         inspector = nil
         closeActivity()
     }
+
+    func showUsage() {
+        guard current, dialog == nil else { return }
+        closeSettings()
+        dialog = .usage
+    }
+
     @Published var dialog: HelixDialog?
     @Published var sidebar = true
     @Published var searchRequest: UUID?
@@ -396,7 +401,9 @@ enum HelixDialog: Identifiable {
 
     /// A speed costs more, so one that left the picker never returns by itself.
     private func dropSpeed(_ draft: HelixDraft, for model: HelixObject) {
-        if !HelixSpeed.offered(by: model).contains(where: { $0.id == draft.speed }) { draft.speed = "" }
+        guard !draft.speed.isEmpty, !HelixSpeed.offered(by: model).contains(where: { $0.id == draft.speed }) else { return }
+        draft.speed = ""
+        draft.speedReset = true
     }
 
     func selectModel(_ slug: String) {
@@ -408,6 +415,7 @@ enum HelixDialog: Identifiable {
             ? model["persistent_available"] as? Bool != false
             : model.strings("effort_levels").contains(draft.effort)
         if !supported { draft.effort = "" }
+        draft.speedReset = false
         dropSpeed(draft, for: model)
         draft.model = slug
     }
@@ -698,6 +706,8 @@ enum HelixDialog: Identifiable {
 
     private func apply(_ new: HelixObject) {
         snapshot = new
+        let active = provider.flag("connected") && !provider.flag("pending_removal") && provider.flag("plan_enabled")
+        UsageWebsite.shared.select(active ? provider["account"] as? String : nil)
         let stored = Set(threads.map(\.recordID))
         if !fetched { restoreViewedResults() }
         if !viewedResults.keys.allSatisfy(stored.contains) {
@@ -748,7 +758,10 @@ enum HelixDialog: Identifiable {
                 page = .home
             }
         }
-        if current, let id = threadID, let draft = drafts[id] { loadSelection(draft) }
+        if current, let id = threadID, let draft = drafts[id] {
+            loadSelection(draft)
+            if !draft.speed.isEmpty, !otherAccount, hasModel { dropSpeed(draft, for: selectedModel) }
+        }
         collectPastes()
         markViewed()
         refreshMenu()
@@ -950,8 +963,8 @@ enum HelixDialog: Identifiable {
         }
     }
 
-    func newProject(name: String, path: String?, forChat thread: String? = nil) {
-        var args: HelixObject = ["name": name]
+    func newProject(name: String, path: String?, folders: [String] = [], forChat thread: String? = nil) {
+        var args: HelixObject = ["name": name, "folders": folders]
         if let path { args["path"] = path }
         request("project.create", args, key: "newProject") { value in
             if let id = (value as? HelixObject)?["id"] as? String {
@@ -1086,6 +1099,7 @@ enum HelixDialog: Identifiable {
             if let connectedMailbox { args["gmail"] = connectedMailbox }
             _ = try await transport.send(initial ? "chat.start" : "send", args)
             draft.model = model
+            draft.speedReset = false
             if initial, threadID == id { try? id.write(to: selectionFile, atomically: true, encoding: .utf8) }
         }
         if draft.text == text { draft.text = "" }

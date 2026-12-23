@@ -8,6 +8,7 @@ struct HelixRunProgress {
 
     static func live(_ run: HelixObject, history: @autoclosure () -> [HelixObject], background: String = "") -> Self {
         let stage = run.string("stage")
+        if stage == "queued" || run.string("status") == "ready" { return Self(label: "Queued") }
         if ["command", "tool", "agent", "search"].contains(stage) {
             return Self(label: "Working", detail: action(run, history: history()))
         }
@@ -19,7 +20,7 @@ struct HelixRunProgress {
             }
             return Self(label: message?.string("kind") == "commentary" ? "Writing an update" : "Writing a reply")
         }
-        // Includes queueing, request preparation and the first-token gap.
+        // Preparation and the first-token gap have no public reasoning text.
         return Self(label: "Thinking")
     }
 
@@ -121,22 +122,16 @@ struct HelixElapsed: View {
     }
 }
 
-/// The one line that names a run in the conversation.
+/// A completed turn can reveal its steps without hiding the answer.
 struct HelixRunHeader: View {
     @Environment(\.helixType) private var type
     let run: HelixObject
-    let summary: String
-    let status: HelixRunStatus
     var open: Bool?
     @State private var hover = false
 
     private var label: String {
         let elapsed = HelixFormat.elapsed(run.number("ended") - run.number("started"))
         switch run.string("status") {
-        case "running": return "Working"
-        case "waiting": return status.state == .ask ? "Needs your answer" : status.wait.timerOnly ? status.wait.title : "Waiting"
-        case "paused": return "Paused"
-        case "ready": return "Queued"
         case "failed": return "Failed after " + elapsed
         case "cancelled": return "Stopped after " + elapsed
         default: return "Worked for " + elapsed
@@ -144,26 +139,17 @@ struct HelixRunHeader: View {
     }
 
     var body: some View {
-        HStack(spacing: 9) {
-            HelixStrand(state: run.isActive ? status.state : HelixState(run.string("status")))
-            Text(label).font(type.medium(13)).foregroundStyle(Color.helixConversation).monospacedDigit().lineLimit(1)
-            Group {
-                if status.quiet { Text("no model requests") }
-                else if run.isActive { HelixElapsed(started: run.number("started")) }
-                if !summary.isEmpty { Text(summary).lineLimit(1) }
-            }
-            .font(type.regular(12))
+        HStack(spacing: 5) {
+            Text(label).font(type.regular(13)).monospacedDigit().lineLimit(1)
             if let open {
                 HelixGlyph(.chevr, size: 12)
                     .rotationEffect(.degrees(open ? 90 : 0))
                     .helixMotion(HelixMotion.quick, value: open)
+                    .accessibilityHidden(true)
             }
         }
-        .foregroundStyle(Color.helixMuted)
-        .frame(height: 30)
-        .padding(.trailing, 10).padding(.leading, 6)
-        .background(hover && open != nil ? Color.helixHover : .clear, in: HelixShape(9, .continuous))
-        .padding(.leading, -6)
+        .foregroundStyle(hover && open != nil ? Color.helixConversation : .helixMuted)
+        .frame(minHeight: 26)
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .accessibilityElement(children: .combine)

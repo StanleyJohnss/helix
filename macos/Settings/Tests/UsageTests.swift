@@ -25,6 +25,19 @@ struct UsageTests {
             "limits": ["account": "A", "observed_at": observed, "windows": [recent, weekly]] as Object
         ]
         let report = UsageSource.report(for: provider)!
+        // A separate Usage sign-in can fill a gap, never replace a current
+        // service reading or cross an account change.
+        let page = UsageSource(account: "A", observedAt: start + 60,
+                               windows: [.init(period: .weekly, used: 87, remaining: 13,
+                                               resetsAt: start + 1000, observedAt: start + 60, windowMinutes: 10080)])
+        let readings = UsageReadings(provider: provider, website: page)
+        precondition(readings.current(at: start + 60).map(\.remaining) == [68, 84.5])
+        precondition(readings.current(at: start + 900).map(\.remaining) == [13])
+        precondition(readings.current(at: start + 960).isEmpty)
+        for change: Object in [["account": "B"], ["pending_removal": true], ["connected": false]] {
+            let other = UsageReadings(provider: provider.merging(change) { _, new in new }, website: page)
+            precondition(other.current(at: start + 60).isEmpty)
+        }
         let windows = report.current(at: start)
         precondition(windows.map(\.remaining) == [68, 84.5])
         precondition(report.ticks.contains(start + 95))
@@ -32,9 +45,6 @@ struct UsageTests {
         precondition(report.current(at: start + 869).count == 1)
         precondition(report.current(at: start + 870).isEmpty)
         precondition(report.ticks.contains(start + 870))
-        precondition(report.previous(at: start + 870).map(\.period) == [.weekly])
-        precondition(report.previous(at: start + 190800).isEmpty)
-        precondition(report.ticks.contains(start + 190800))
         precondition(report.current(at: start - 1).count == 2)
         precondition(report.current(at: start - 5).count == 2)
         precondition(report.current(at: start - 6).isEmpty)
@@ -42,8 +52,8 @@ struct UsageTests {
         let archived = weekly.merging(["observed_at": observed - 1_000]) { _, new in new }
         older["limits"] = ["account": "A", "observed_at": observed, "windows": [recent, archived]] as Object
         let saved = UsageSource.report(for: older)!
-        precondition(saved.previous(at: start - 5).map(\.period) == [.weekly])
-        precondition(saved.previous(at: start - 6).isEmpty)
+        precondition(saved.current(at: start - 5).map(\.period) == [.fiveHours])
+        precondition(saved.current(at: start - 6).isEmpty)
 
         // A cached provider payload from the previous selection cannot supply
         // a reading after switching, signing out or disconnecting an account.

@@ -39,7 +39,7 @@ fn uses_copy(app: &Service, id: &str, path: &Path) -> bool {
     !path.starts_with(&app.root) && !trusted(app, id)
 }
 
-fn active(db: &Connection, id: &str) -> Result<bool> {
+pub fn active(db: &Connection, id: &str) -> Result<bool> {
     Ok(find(
         db,
         "SELECT r.id FROM runs r JOIN threads t ON t.id=r.thread WHERE t.project=? AND r.status NOT IN ('completed','cancelled','failed') LIMIT 1",
@@ -52,10 +52,20 @@ fn active(db: &Connection, id: &str) -> Result<bool> {
 /// use. When it holds no changes and no other task uses it, files the owner
 /// changed in the original are brought in; the copy's Git history stays.
 pub fn cwd(app: &Service, db: &Connection, id: &str, path: &Path) -> Result<PathBuf> {
+    folder_cwd(app, db, id, id, path)
+}
+
+pub fn folder_cwd(
+    app: &Service,
+    db: &Connection,
+    id: &str,
+    key: &str,
+    path: &Path,
+) -> Result<PathBuf> {
     if !uses_copy(app, id, path) {
         return Ok(path.to_owned());
     }
-    let layout = layout(app, id, path);
+    let layout = layout(app, key, path);
     let lock = project_lock(id);
     let _guard = lock.lock();
     if !layout.work.exists() {
@@ -100,13 +110,30 @@ fn original(db: &Connection, id: &str) -> Result<PathBuf> {
         .context("Unknown project")
 }
 
+fn folder_layout(app: &Service, db: &Connection, id: &str, path: &Path) -> Result<Layout> {
+    if path == original(db, id)? {
+        return Ok(layout(app, id, path));
+    }
+    let path = path.to_str().context("Choose a UTF-8 path")?;
+    ensure!(
+        find(
+            db,
+            "SELECT path FROM project_folders WHERE project=? AND path=?",
+            [id, path]
+        )?
+        .is_some(),
+        "Project folder changed"
+    );
+    Ok(layout(app, &folders::key(id, path), Path::new(path)))
+}
+
 /// Stop servers before replacing their working folder. Recheck the project
 /// after each await so a new task can never lose its working copy.
 async fn retire_copy(app: &Service, id: &str, layout: &Layout, discard: bool) -> Result<()> {
     loop {
         let pending = {
             let db = app.db.lock();
-            ensure!(original(&db, id)? == layout.original, "Project changed");
+            folder_layout(app, &db, id, &layout.original)?;
             if active(&db, id)? {
                 ensure!(
                     !discard,
@@ -141,12 +168,17 @@ async fn retire_copy(app: &Service, id: &str, layout: &Layout, discard: bool) ->
 
 pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
     let id = required(a, "project")?.to_owned();
-    let path = original(&app.db.lock(), &id)?;
+    let path = match a["folder"].as_str() {
+        Some(path) => PathBuf::from(path),
+        None => original(&app.db.lock(), &id)?,
+    };
     ensure!(
-        !path.starts_with(&app.root),
+        !path.starts_with(&app.root)
+            || (cmd == "project.trust"
+                && (trusted(app, &id) || !folders::paths(&app.db.lock(), &id)?.is_empty())),
         "This project lives in Helix storage and has no working copy"
     );
-    let layout = layout(app, &id, &path);
+    let layout = folder_layout(app, &app.db.lock(), &id, &path)?;
     let has_copy = layout.work.exists();
     let result = match cmd {
         "project.changes" => {
@@ -199,6 +231,15 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
             json!({})
         }
         "project.trust" => {
+            ensure!(a["folder"].is_null(), "Trust applies to the whole project");
+            let mut layouts = vec![];
+            if !path.starts_with(&app.root) {
+                layouts.push(layout);
+            }
+            for folder in folders::paths(&app.db.lock(), &id)? {
+                let path = s(&folder);
+                layouts.push(self::layout(app, &folders::key(&id, path), Path::new(path)));
+            }
             let on = a["trusted"]
                 .as_bool()
                 .context("Expected trusted as a boolean")?;
@@ -206,8 +247,10 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
             if on {
                 fs::create_dir_all(project_dir(app, &id))?;
                 fs::write(&marker, b"")?;
-                if has_copy {
-                    retire_copy(app, &id, &layout, false).await?;
+                for folder in &layouts {
+                    if folder.work.exists() {
+                        retire_copy(app, &id, folder, false).await?;
+                    }
                 }
             } else if marker.exists() {
                 fs::remove_file(&marker)?;
@@ -221,9 +264,10 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                     for run in rows(
                         db,
                         "SELECT json_quote(r.id) FROM runs r JOIN threads t ON t.id=r.thread
-                         WHERE t.project=?1 AND r.parent IS NULL AND r.cwd=?2
+                         WHERE t.project=?1 AND r.parent IS NULL
+                           AND ((r.cwd=?2 AND ?3) OR EXISTS(SELECT 1 FROM run_folders f WHERE f.run=r.id AND f.cwd=f.path))
                            AND r.status IN ('ready','running','waiting','paused')",
-                        params![id, path.to_str()],
+                        params![id, path.to_str(), !path.starts_with(&app.root)],
                     )? {
                         commands::cancel_tree(db, s(&run), &mut cancel)?;
                     }
@@ -234,8 +278,10 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                 app.cancel_tasks(&run);
             }
             if !on {
-                let closing = app.extensions.lock().release_project(&layout.original);
-                closing.await;
+                for folder in layouts {
+                    let closing = app.extensions.lock().release_project(&folder.original);
+                    closing.await;
+                }
             }
             json!({"trusted":on})
         }

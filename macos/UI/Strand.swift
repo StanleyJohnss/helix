@@ -61,8 +61,7 @@ extension EnvironmentValues {
     }
 }
 
-/// The strand on an 18 × 12 grid. Two strands turn while work runs. That is
-/// the only looping motion in the app and it runs on the compositor.
+/// Two strands turn on an 18 × 12 grid. The compositor drives the animation.
 struct HelixStrand: View {
     let state: HelixState
     var hue = HelixHue.mint

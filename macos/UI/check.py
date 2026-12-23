@@ -148,22 +148,22 @@ def standalone(home):
         section("add", name="Later"), layout("move", group="projects", to=0), layout("hide", group="pinned"),
         layout("show", group="running"), layout("edit", on=True), {"cmd": "escape"},
         {"cmd": "show", "thread": linked["thread"]}, layout("tab", group="changes"), view,
-        {"cmd": "show", "thread": other["thread"]}, view, layout("tab", group="usage"), view,
+        {"cmd": "show", "thread": other["thread"]}, view, layout("tab", group="memory"), view,
         {"cmd": "show", "thread": linked["thread"]}, view,
         {"cmd": "assignProject"}, view, {"cmd": "assignProject", "args": project},
         layout("moveTab", group="memory", to=0), layout("hideTab", group="activity"),
     ])
-    changes, plain, usage, returned, unlinked = [v for v in arranged if "panel_tabs" in v]
+    changes, plain, memory, returned, unlinked = [v for v in arranged if "panel_tabs" in v]
     assert changes["order"][0] == "projects" and changes["order"][2] == "needs" and "running" in changes["order"]
     assert "pinned" not in changes["order"] and len(changes["order"]) == 5
-    assert changes["tab"] == returned["tab"] == "changes" and usage["tab"] == "usage"
+    assert changes["tab"] == returned["tab"] == "changes" and memory["tab"] == "memory"
     assert plain["tab"] not in ("", "changes") and "changes" not in plain["panel_tabs"]
     assert unlinked["tab"] == "activity" and "changes" not in unlinked["panel_tabs"]
     kept, usual = [v for v in interface(home, [
         {"cmd": "show", "thread": other["thread"]}, view, section("remove", section="Later"), layout("reset"),
         layout("moveTab", group="activity", to=0), layout("showTab", group="activity"), view,
     ]) if "panel_tabs" in v]
-    assert kept["order"] == changes["order"] and kept["panel_tabs"] == ["memory", "usage"]
+    assert kept["order"] == changes["order"] and kept["panel_tabs"] == ["memory"]
     assert usual["order"] == ["needs", "pinned", "projects", "chats"]
     # The open chat gives way when it is put away, Undo opens it again, and a new task brings a chat back.
     away = {"cmd": "archive", "args": {"thread": other["thread"]}}
@@ -180,7 +180,7 @@ def standalone(home):
     assert kept["sidebar_archived"] == [other["thread"]] and kept["thread"] != other["thread"], (kept["thread"], kept["sidebar_archived"], other["thread"], linked["thread"])
     assert not back["sidebar_archived"] and other["thread"] in back["sidebar_chats"]
     print("Passed the archive with Undo, a relaunch and a new message")
-    assert usual["panel_tabs"] == ["activity", "memory", "usage"]
+    assert usual["panel_tabs"] == ["activity", "memory"]
     print("Passed arranged sidebar groups, panel tabs and the tab of each chat")
     # Settings cover the chat in the same window and give it back unchanged.
     covered = interface(home, [
@@ -346,18 +346,30 @@ def stop_during_question(home):
 
 def tool_history(home, project):
     thread = call(home, "thread.create", project=project["id"], title="Tool details")["id"]
-    script = [[{"name": "help", "args": {"name": "workspace"}}], ["Ready"]]
+    # Keep a foreground tool in flight until the UI has inspected its status.
+    script = [[
+        {"name": "help", "args": {"name": "workspace"}},
+        {"name": "workspace", "args": {"op": "bash", "timeout_secs": 30,
+            "command": "while test ! -f inspected; do sleep 0.1; done"}},
+    ], ["Ready"]]
     call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
+    show = {"cmd": "show", "thread": thread}
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][0]["stage"] == "command",
+             "Command did not start")
+    live = interface(home, [show, {"cmd": "inspect"}])[1]
+    (Path(project["path"]) / "inspected").touch()
+    assert live["run_status"] == ["Working"], "Show one status in the transcript"
     result = interface(home, [
-        {"cmd": "show", "thread": thread}, {"cmd": "wait", "status": "completed"},
+        show, {"cmd": "wait", "status": "completed"}, {"cmd": "inspect"},
         {"cmd": "history", "level": "turn", "align": False},
+        {"cmd": "history", "level": "group", "align": False},
         {"cmd": "history", "level": "step", "align": False},
         {"cmd": "inspect"}])
+    assert result[2]["run_status"] == ["header"]
     detail, chat = result[-3:-1]
     assert detail["id"] in chat["inline_details"] and not chat["inspector"]
-    assert chat["pinned"], "Expanding a tool unexpectedly stopped following the task"
     assert "timeout_secs" in detail["output"]
-    print("Passed inline tool disclosure with the returned documentation")
+    print("Passed one live status and nested tool details above the completed reply")
 
 
 def agent_history(home, project):
@@ -406,8 +418,9 @@ def job_history(home, project):
     group = {"cmd": "history", "level": "group"}
     operation = {"cmd": "history", "level": "command", "index": 1}
     pending = interface(home, [show, {"cmd": "wait", "status": "waiting"}, group, operation])
-    assert pending[-3]["summary"] == "2 commands · 1 running"
+    assert pending[-3]["summary"] == "Checking the job history"
     assert pending[-2]["status"] == "running"
+    assert not pending[-2]["time"], "The launch receipt must not replace the live clock"
     [live] = call(home, "snapshot", thread=thread)["background_commands"]
     assert live["controllable"] and live["event"]["data"]["job"] == live["id"]
     assert live["event"]["data"]["title"] == "Checking the job history"

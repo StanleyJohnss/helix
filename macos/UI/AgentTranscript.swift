@@ -237,7 +237,7 @@ private extension Dictionary where Key == String, Value == Any {
             bubble("You", text, copy: true)
         } else if kind == "assistant" || kind == "commentary" {
             HelixMarkdown(text: text, citations: data.rows("citations"),
-                          commentary: kind == "commentary", streaming: data.flag("streaming"))
+                          commentary: kind == "commentary", streaming: data.flag("streaming"), answeredAt: event.answeredAt)
         } else if kind == "summary" {
             HelixReasoningSummary(event: event, onInspect: onInspect)
         } else if kind == "error" {
@@ -250,8 +250,8 @@ private extension Dictionary where Key == String, Value == Any {
             bubble("Question", titles ?? text)
         } else if kind == "status", ["waiting", "resume", "timer", "offline"].contains(data.string("phase")) {
             HelixWakeEvent(event: event)
-        } else if let operation = HelixOperation(event, runStatus: item.status) {
-            HelixCommandRow(session: session, operation: operation, open: expanded, nested: false,
+        } else if let operation = HelixOperation(event, runStatus: item.status), !operation.usesToolRow {
+            HelixCommandRow(session: session, operation: operation, open: expanded,
                             readOnly: true, toggle: toggle)
         } else if ["tool", "result", "job"].contains(kind) {
             HelixToolRow(session: session, event: event, title: text, expanded: expanded,

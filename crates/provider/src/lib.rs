@@ -123,7 +123,21 @@ impl Provider {
             "limits" => {
                 let account = state.selected(&Value::Null)?;
                 ensure!(args["account"] == account.id, "ChatGPT account changed.");
-                let reported = self.catalog(&account, chat::Catalog::LimitsOnly).await?;
+                // Opening Usage can coincide with the service poll. Share even an
+                // empty result, but let an explicit check always request new data.
+                let mut last = account.session.last_limits_check.lock().await;
+                self.current(&account)?;
+                let reported = if args["if_stale"] == true
+                    && let Some((at, reported)) = *last
+                    && at.elapsed() < Duration::from_secs(10)
+                {
+                    reported
+                } else {
+                    *last = None;
+                    let reported = self.catalog(&account, chat::Catalog::LimitsOnly).await?;
+                    *last = Some((tokio::time::Instant::now(), reported));
+                    reported
+                };
                 let mut status = self.status();
                 ensure!(status["account"] == account.id, "ChatGPT account changed.");
                 status["limits_reported"] = reported.into();
