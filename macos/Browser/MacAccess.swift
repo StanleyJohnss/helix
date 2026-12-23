@@ -87,10 +87,7 @@ final class HelixMacAccess: ObservableObject {
 
     func refreshAfterActivation(delays: [Duration] = [.milliseconds(350), .seconds(1), .seconds(2)]) async {
         refresh()
-        if verifyOnReturn {
-            verifyOnReturn = false
-            await verifyScreenRecording()
-        }
+        if verifyOnReturn { await verifyScreenRecording() }
         for delay in delays {
             do { try await Task.sleep(for: delay) } catch { return }
             refresh()
@@ -100,16 +97,14 @@ final class HelixMacAccess: ObservableObject {
     func openingScreenSettings() {
         // Never trigger a system prompt on ordinary focus or status requests.
         // Only a visit to Screen Recording starts a one-time check on return.
-        verifyOnReturn = capture != .allowed
+        verifyOnReturn = true
         if capture == .denied || !lastPreflight { capture = .unverified }
     }
 
     func verifyScreenRecording() async {
-        refresh()
-        guard !checking, !capture.available else { return }
-        if capture == .denied { capture = .unverified }
-        // Only the Boolean leaves this check. No image or window list is retained.
-        _ = try? await withCaptureAccess(verifyingWindows: { $0 }, verifyWindows)
+        verifyOnReturn = false
+        // A user check must reach ScreenCaptureKit even if the cached answer is positive.
+        _ = try? await withCaptureAccess(verifyingWindows: { $0 }, recheck: true, verifyWindows)
     }
 
     private func recordFailure(_ error: Error) {
@@ -131,10 +126,11 @@ final class HelixMacAccess: ObservableObject {
 
     /// Settings verification and actual snapshots both use ScreenCaptureKit
     /// to recover from stale preflight. Capturing pixels still requires a grant.
-    func withCaptureAccess<T>(verifyingWindows: ((T) -> Bool)? = nil,
+    func withCaptureAccess<T>(verifyingWindows: ((T) -> Bool)? = nil, recheck: Bool = false,
                               _ operation: () async throws -> T) async throws -> T {
         refresh()
         if checking { throw HelixBrowserError("Wait for the access check to finish.") }
+        if recheck { capture = .unverified }
         guard capture != .denied, capture.available || verifyingWindows != nil else { throw unavailable }
         let beganWithGrant = lastPreflight
         let verifying = !capture.available
@@ -150,7 +146,9 @@ final class HelixMacAccess: ObservableObject {
             throw HelixBrowserError(capture.guidance)
         }
         refresh()
-        if let verifyingWindows, !lastPreflight, !beganWithGrant, capture != .denied {
+        // An enumeration started before revocation cannot restore access.
+        if beganWithGrant && !lastPreflight { throw unavailable }
+        if let verifyingWindows, capture != .denied, recheck || !lastPreflight {
             capture = verifyingWindows(result) ? .verified : .noWindow
         } else if lastPreflight, capture == .failed || capture == .unverified {
             capture = .allowed
