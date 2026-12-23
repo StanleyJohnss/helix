@@ -458,9 +458,10 @@ final class HelixMacControl {
             selections.removeAll()
             return try await snapshot(bundle, request: request, active: active)
         }
-        let focus = try target(bundle)
+        // A failed foreground check must also consume the previous one-use IDs.
         let selected = (request["element"] as? String).flatMap { selections[$0] }
         selections.removeAll()
+        let focus = try target(bundle)
         if action == "read" { return try await scan(focus, active: active) }
         if action == "inspect" { return try inspect(request, in: focus, active: active) }
         if request.screenOption("element") == nil {

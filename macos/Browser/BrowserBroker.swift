@@ -285,6 +285,22 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         let active = { [weak self] in
             !Task.isCancelled && self?.generation == lease && HelixBrowserSafety.unlocked()
         }
+        // Sample the foreground at failure time. A later status call may see
+        // another app. Keep the original action's outcome and recovery advice.
+        func macFailure(_ reply: [String: Any]) -> [String: Any] {
+            guard surface == "mac", let target = request["bundle"] as? String, !target.isEmpty,
+                  let message = reply["error"] as? String, active() else { return reply }
+            let foreground = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            #if HELIX_UI_TESTING
+            guard foreground?.hasPrefix("org.helix.fixture.form.") == true else { return reply }
+            #endif
+            guard target != foreground || action == "focus" || action == "activate" else { return reply }
+            var failure = reply
+            failure["requested_bundle"] = target
+            failure["foreground_bundle"] = foreground
+            failure["error"] = "\(message) Requested \(target). Foreground app is \(foreground ?? "unknown")."
+            return failure
+        }
         do {
             let result: [String: Any]
             switch surface {
@@ -304,11 +320,12 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
                 if owner != caller { owner = caller }
                 ownedSurface = surface
             }
-            return result
+            return result["ok"] as? Bool == false ? macFailure(result) : result
         } catch {
-            return ["ok": false, "error": (error as? HelixBrowserError)?.message ?? "The app or page did not confirm this action.",
-                    "outcome_unknown": !(error is HelixBrowserError) &&
-                        ["click", "type", "key", "scroll", "upload", "activate", "focus", "js"].contains(action)]
+            let unknown = !(error is HelixBrowserError) &&
+                ["click", "type", "key", "scroll", "upload", "activate", "focus", "js"].contains(action)
+            let message = (error as? HelixBrowserError)?.message ?? "The app or page did not confirm this action."
+            return macFailure(["ok": false, "error": message, "outcome_unknown": unknown])
         }
     }
 
