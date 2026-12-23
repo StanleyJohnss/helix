@@ -137,32 +137,61 @@ async fn linked_skill_resources_respect_the_selected_project_and_version() -> Re
 }
 
 #[tokio::test]
-async fn a_project_skill_overrides_the_user_copy_and_keeps_its_own_resources() -> Result<()> {
+async fn skill_resources_follow_project_then_home_then_legacy_precedence() -> Result<()> {
     let f = Fixture::new("normal")?;
     let instructions = include_str!("fixtures/check-report/SKILL.md");
     fs::write(
         f.root.join("extensions/skills/check-report/SKILL.md"),
         instructions,
     )?;
-    let user = catalog(&f.root, &f.project)?["skills"][0].clone();
+    let mut pool = Pool::default();
+    let profile = f._temp.path().join(".helix");
+    let session = pool.for_run_with_home("run", &f.root, &f.project, &profile);
+    let slots = Semaphore::new(1);
+    let log = f.root.join("stderr");
+    let run = |args| session.execute(args, CancellationToken::new(), &log, &slots);
+    let legacy = run(json!({"op":"catalog"})).await?["skills"][0].clone();
+    assert_eq!(legacy["source"], "user/skills");
+
+    // The same instructions can refer to different files in all three locations.
+    let home = profile.join("skills/check-report");
+    fs::create_dir_all(home.join("references"))?;
+    fs::write(home.join("SKILL.md"), instructions)?;
+    fs::write(home.join("references/checklist.md"), "Home checklist")?;
+    let user = run(json!({"op":"catalog"})).await?["skills"][0].clone();
+    assert_eq!(user["source"], "~/.helix/skills");
+    assert_eq!(user["scope"], "all projects");
+    let mut request = json!({
+        "op":"skill","name":"check-report","version":legacy["version"],
+        "path":"references/checklist.md"
+    });
+    assert!(run(request.clone()).await.is_err());
+    request["version"] = user["version"].clone();
+    assert_eq!(run(request.clone()).await?["text"], "Home checklist");
+
     let dir = f.project.join(".helix/skills/check-report");
     fs::create_dir_all(dir.join("references"))?;
-    // Identical text can point to different resources in the two folders.
     fs::write(dir.join("SKILL.md"), instructions)?;
     fs::write(dir.join("references/checklist.md"), "Project checklist")?;
-    let listing = catalog(&f.root, &f.project)?;
+    let listing = run(json!({"op":"catalog"})).await?;
     let skills = listing["skills"].as_array().unwrap();
     assert_eq!(skills.len(), 1);
     assert_eq!(skills[0]["source"], "project/.helix/skills");
     assert_eq!(skills[0]["scope"], "current project");
-    assert_eq!(catalog(&f.root, &f.other)?["skills"][0], user);
-    let mut request = json!({
-        "op":"skill","name":"check-report","version":user["version"],
-        "path":"references/checklist.md"
-    });
-    assert!(f.run(request.clone()).await.is_err());
+    let other = pool
+        .for_run_with_home("other", &f.root, &f.other, &profile)
+        .execute(
+            json!({"op":"catalog"}),
+            CancellationToken::new(),
+            &log,
+            &slots,
+        )
+        .await?;
+    assert_eq!(other["skills"][0], user);
+    assert!(run(request.clone()).await.is_err());
     request["version"] = skills[0]["version"].clone();
-    assert_eq!(f.run(request).await?["text"], "Project checklist");
+    assert_eq!(run(request).await?["text"], "Project checklist");
+    pool.shutdown().await;
     Ok(())
 }
 

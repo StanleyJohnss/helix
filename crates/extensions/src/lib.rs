@@ -24,7 +24,7 @@ pub fn help() -> Value {
             {"op":"schema","server":"server name","tool":"tool name"},
             {"op":"call","server":"server name","tool":"tool name","version":"optional tool version from tools or schema","arguments":{}}
         ],
-        "skills":"A project skill in .helix/skills overrides the user skill with the same name. Omit path to read SKILL.md.",
+        "skills":"Project skills in .helix/skills override user skills in ~/.helix/skills with the same name. Omit path to read SKILL.md.",
         "sessions":"Each run shares a session with Code Mode. With persistent:true in mcp.json, runs and agents in the same canonical working directory share that server's state. Forks have separate sessions. The catalog shows idle_timeout_secs (default 1800). Calls to one session run in order.",
         "recovery":"Configuration and tool schemas are checked before each operation. Persistent servers restart on changes or loss of connection. Cancellation targets the current request. Check its outcome before retrying.",
         "scope":"User and project skills and MCP servers over stdio or HTTP. Tools may write files or perform external actions. Follow the user's instructions."
@@ -33,7 +33,7 @@ pub fn help() -> Value {
 
 /// Metadata only. Listing extensions never starts an executable.
 pub fn catalog(root: &Path, cwd: &Path) -> Result<Value> {
-    config::Directory::new(root, cwd)?.catalog()
+    config::Directory::new(root, cwd)?.catalog(&root.join(".helix"))
 }
 
 #[derive(Deserialize)]
@@ -108,14 +108,16 @@ async fn request(
         anyhow::anyhow!("Invalid extension request. Check the operation and fields.")
     })?;
     let name = match request {
-        Request::Catalog => return local(root, cwd, cancel, |dir| dir.catalog()).await,
+        Request::Catalog => {
+            return local(root, cwd, sessions, cancel, |dir, home| dir.catalog(home)).await;
+        }
         Request::Skill {
             name,
             version,
             path,
         } => {
-            return local(root, cwd, cancel, move |dir| {
-                dir.skill(&name, &version, path.as_deref())
+            return local(root, cwd, sessions, cancel, move |dir, home| {
+                dir.skill(home, &name, &version, path.as_deref())
             })
             .await;
         }
@@ -142,15 +144,17 @@ async fn request(
 async fn local(
     root: &Path,
     cwd: &Path,
+    sessions: Option<&RunSessions>,
     cancel: CancellationToken,
-    read: impl FnOnce(config::Directory) -> Result<Value> + Send + 'static,
+    read: impl FnOnce(config::Directory, &Path) -> Result<Value> + Send + 'static,
 ) -> Result<Value> {
+    let home = sessions.map_or_else(|| root.join(".helix"), |s| s.home.clone());
     let root = root.to_owned();
     let cwd = cwd.to_owned();
     tokio::select! {
         biased;
         _ = cancel.cancelled() => anyhow::bail!("Extension request cancelled"),
-        result = tokio::task::spawn_blocking(move || read(config::Directory::new(&root, &cwd)?)) =>
+        result = tokio::task::spawn_blocking(move || read(config::Directory::new(&root, &cwd)?, &home)) =>
             result.context("Could not load extensions")?,
     }
 }

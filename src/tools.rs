@@ -410,7 +410,9 @@ pub async fn execute_with_preview(
                     !protected_mode(&db)?,
                     "Extensions unavailable in Protected Mode"
                 );
-                app.extensions.lock().for_run(&r.id, &app.root, &r.cwd)
+                app.extensions
+                    .lock()
+                    .for_run_with_home(&r.id, &app.root, &r.cwd, &app.home)
             };
             let spool = app.root.join("spool");
             fs::create_dir_all(&spool)?;
