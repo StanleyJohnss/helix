@@ -56,7 +56,7 @@ pub fn claude(db: &Connection) -> Result<bool> {
     )?)
 }
 
-fn global(home: &Path) -> Result<(&'static str, String)> {
+pub fn global(home: &Path) -> Result<(&'static str, String)> {
     for name in OVERRIDES.into_iter().chain([GLOBAL, "AGENTS.md"]) {
         let file = home.join(name);
         let mut input = match fs::OpenOptions::new()

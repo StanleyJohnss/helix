@@ -66,7 +66,7 @@ codesign --verify --deep --strict --verbose=2 "$app"
 ## Manual replacement and rollback
 
 1. Before manually replacing the app, pause active schedules. In **Settings → Background**, if enabled, turn off **Wake this Mac** first, then **Start at macOS login**. The wake helper is shared by all users on this Mac. Coordinate its removal with other users first. Choose **Stop Helix Service**, then **Quit Interface**.
-2. Keep the previous app outside `dist`. Make a private backup of all of `~/Library/Application Support/org.helix.desktop`, including the SQLite files, managed projects and original outputs. Back up external project folders separately.
+2. Keep the previous app outside `dist`. Make a private backup of all of `~/Library/Application Support/org.helix.desktop`, including the SQLite files, managed projects and original outputs. Back up your instruction files and skills in `~/.helix` and external project folders separately. You can skip temporary files in `~/.helix/scratch`.
 3. To roll back, stop the newer service and keep its complete data directory as a separate backup. If the older app cannot read the newer schema, restore the matching pre-update copy. Never overwrite the newer data with a partial database backup. Before resuming, check any pending external actions and missed schedule periods.
 
 To uninstall, disable the services as above. For a user installation, run `scripts/install.sh --undo` before removing the application bundle from `dist` so future builds no longer target the installed path. Keep the data directory for future use. Disconnect accounts in Settings first if you also want to remove the app's saved login credentials.

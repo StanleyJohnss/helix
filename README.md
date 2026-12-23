@@ -37,7 +37,7 @@ open dist/Helix.app
 Choose **Continue with ChatGPT** and finish signing in through your browser. Helix uses your ChatGPT plan or credits. You don’t need an API key. Helix starts with GPT-6.3 Astra. Choose a model and effort level from the options your account provides.
 
 > [!IMPORTANT]
-> Open projects you trust. Shell commands and project MCP servers run with your Mac account’s file and network access. Helix stores history locally and can send tool output to the model.
+> Open projects you trust. Helix follows project instructions from `AGENTS.md` or, by default, `CLAUDE.md` when no agent rules are present. [Manage instructions](macos/Settings/README.md) in Settings. Shell commands and project MCP servers run with your Mac account’s file and network access. Helix stores history locally and can send tool output to the model.
 
 The update signing key for your macOS account is in `~/Library/Application Support/org.helix.signing/update/`. For an existing installation, back it up and keep the original checkout’s `.helix-local/update/` directory, which holds the installation record and build counter. See [updates and rollback](desktop/README.md#one-click-updates).
 

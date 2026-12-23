@@ -900,6 +900,7 @@ async fn long_histories_reopen_without_skipping_or_repeating_large_events() -> R
 #[tokio::test]
 async fn revised_task_can_search_with_a_new_query_right_away() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
+    std::fs::write(app.home.join("agents.md"), "Prefer primary sources.")?;
     commands::handle(
         &app,
         "steer",
