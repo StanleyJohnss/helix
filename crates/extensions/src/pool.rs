@@ -30,12 +30,26 @@ pub struct Pool {
 
 impl Pool {
     pub fn for_run(&mut self, run: &str, root: &Path, cwd: &Path) -> Arc<RunSessions> {
+        self.for_run_with_home(run, root, cwd, &root.join(".helix"))
+    }
+
+    pub fn for_run_with_home(
+        &mut self,
+        run: &str,
+        root: &Path,
+        cwd: &Path,
+        home: &Path,
+    ) -> Arc<RunSessions> {
         // The idle monitor stays in this set until shutdown.
         if self.closing.is_empty() {
             self.closing.spawn(self.projects.clone().monitor());
         }
         let key = (run.to_owned(), cwd.to_owned());
-        if self.runs.get(&key).is_some_and(|s| s.root != root) {
+        if self
+            .runs
+            .get(&key)
+            .is_some_and(|s| s.root != root || s.home != home)
+        {
             self.release(run);
         }
         self.runs
@@ -44,6 +58,7 @@ impl Pool {
                 Arc::new(RunSessions {
                     id: run.to_owned(),
                     root: root.to_owned(),
+                    home: home.to_owned(),
                     cwd: cwd.to_owned(),
                     projects: self.projects.clone(),
                     queues: Mutex::default(),
@@ -182,6 +197,7 @@ impl Projects {
 pub struct RunSessions {
     id: String,
     root: PathBuf,
+    pub(super) home: PathBuf,
     cwd: PathBuf,
     queues: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     projects: Arc<Projects>,

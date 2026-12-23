@@ -6,6 +6,7 @@ import SwiftUI
 final class InstructionsSession: ObservableObject {
     @Published var draft = ""
     @Published private(set) var saved: String?
+    @Published private(set) var file: String?
     @Published private(set) var pending = false
     @Published private(set) var error: String?
     private let transport: Transport
@@ -18,12 +19,14 @@ final class InstructionsSession: ObservableObject {
 
     func load() {
         guard !changed else { return }
-        request(update: false)
+        reload()
     }
 
+    func reload() { request("instructions.get") }
+
     func save() {
-        guard changed else { return }
-        request(update: true)
+        guard changed, let file, let saved else { return }
+        request("instructions.set", ["file": file, "previous": saved, "text": draft])
     }
 
     func revert() {
@@ -32,7 +35,7 @@ final class InstructionsSession: ObservableObject {
         error = nil
     }
 
-    private func request(update: Bool) {
+    private func request(_ command: String, _ args: [String: Any] = [:]) {
         guard !pending else { return }
         let original = draft
         error = nil
@@ -40,11 +43,15 @@ final class InstructionsSession: ObservableObject {
         Task {
             defer { pending = false }
             do {
-                let response = try await transport.send(update ? "instructions.set" : "instructions.get",
-                                                        update ? ["text": original] : [:])
-                guard let reply = response as? [String: Any], let text = reply["text"] as? String else {
+                let response = try await transport.send(command, args)
+                guard let reply = response as? [String: Any], let text = reply["text"] as? String,
+                      let path = reply["file"] as? String else {
                     throw CocoaError(.coderReadCorrupt)
                 }
+                // If editing began during a refresh, keep the file and revision
+                // the draft was based on. Save can then detect external edits.
+                if command == "instructions.get", draft != original { return }
+                file = path
                 saved = text
                 if draft == original { draft = text }
             } catch {
@@ -61,7 +68,11 @@ struct InstructionsPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if session.saved != nil {
+            if let file = session.file {
+                HStack(spacing: 12) {
+                    Text("Global instructions").font(.headline).accessibilityAddTraits(.isHeader)
+                    Text(file).font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                }
                 editor
                 HStack(spacing: 12) {
                     if session.pending {
@@ -85,9 +96,7 @@ struct InstructionsPanel: View {
             }
             if let error = session.error {
                 SettingsWarning(message: error)
-                if session.saved == nil {
-                    Button("Try again") { session.load() }
-                }
+                Button(session.changed ? "Discard Draft and Reload" : "Try again") { session.reload() }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -112,7 +121,7 @@ struct InstructionsPanel: View {
                 }
             }
             .padding(12)
-            .containerRelativeFrame(.vertical) { height, _ in max(240, height - 190) }
+            .containerRelativeFrame(.vertical) { height, _ in max(136, height - 348) }
             .background(Color.helixPanel, in: HelixShape(12))
             .overlay {
                 HelixShape(12)
