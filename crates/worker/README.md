@@ -107,7 +107,7 @@ With Protected Mode off, use an ordinary command for a long download. Query para
 
 ## Temporary files
 
-Use `$HELIX_SCRATCH` for a run's private directory outside the project. Bash and Code Mode jobs in that run share it across service restarts. A subagent or a later run in the same chat gets a different directory. Commands still start in the project, so explicitly writing a relative file creates a project file.
+Use `$HELIX_SCRATCH` for a run's private directory at `~/.helix/scratch/<UUID>`. Bash and Code Mode jobs in that run share it across service restarts. A subagent or a later run in the same chat gets a different directory. Commands still start in the project, so explicitly writing a relative file creates a project file.
 
 ```bash
 work=$(mktemp -d "$HELIX_SCRATCH/helix-XXXXXXXX")
@@ -116,7 +116,7 @@ printf 'temporary data\n' > "$work/input.txt"
 
 In Protected Mode, each job has a private `$TMPDIR` that disappears on exit. Otherwise, `$TMPDIR` keeps the normal temporary path from the environment, with `/tmp` as a fallback. Helix leaves cleanup of that directory to the tools and macOS.
 
-Keep deliverables in the project. Once per UTC calendar month, the running service checks for scratch directories belonging to runs that finished more than 30 days ago. It catches up when available, without a model call or a Mac wake request. Paused, waiting, active and leased work stays in place. Cleanup uses the registered directory's filesystem identity and skips unrecognized or replaced folders. Links inside temporary data are removed without following their targets. This policy does not apply to project files, chat history, evidence, attachments or artifacts.
+Keep deliverables in the project. At startup and once an hour, the service deletes scratch directories for runs that finished at least 30 days ago. This check runs without a model call or a Mac wake request. Existing runs keep any directories allocated under the service data folder before the update, with the same retention period. Paused, waiting, active and leased work stays in place. Cleanup uses the registered directory's filesystem identity and skips unrecognized or replaced folders. Links inside temporary data are removed without following their targets. This policy does not apply to project files, chat history, evidence, attachments or artifacts.
 
 ## Process environment
 

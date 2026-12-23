@@ -485,7 +485,8 @@ async fn bash_and_code_mode_share_the_assigned_scratch_folder() -> Result<()> {
     const OWN: &str = "95c61567-e9d0-4b31-8d65-7b5a7a19dd91";
     const OTHER: &str = "93a5818d-13b4-4b55-a7ae-e2b93b420c08";
     let mut f = Fixture::new()?;
-    let data = f.dir.path().canonicalize()?;
+    let data = f.dir.path().canonicalize()?.join(".helix");
+    fs::create_dir(&data)?;
     let scratch = helix_worker::Scratch::create(&data, OWN)?;
     let other = helix_worker::Scratch::create(&data, OTHER)?;
     fs::write(other.path().join("message"), "other")?;

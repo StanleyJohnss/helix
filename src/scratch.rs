@@ -2,7 +2,6 @@
 //! token, never a model argument, chat ID, project path or retained attachment.
 use crate::{App, Connection, Duration, Mutex, Path, Result, ensure, now, params, uuid};
 use anyhow::Context;
-use chrono::Datelike;
 use helix_worker::{Scratch, Worker};
 use rusqlite::OptionalExtension;
 use std::{ffi::CString, fs::TryLockError, io, os::fd::AsRawFd};
@@ -17,9 +16,6 @@ pub fn init(db: &Connection) -> Result<()> {
             token TEXT PRIMARY KEY, run TEXT UNIQUE REFERENCES runs(id) ON DELETE SET NULL,
             identity TEXT NOT NULL, created INTEGER NOT NULL, retired INTEGER
          );
-         CREATE TABLE IF NOT EXISTS scratch_maintenance (
-            singleton INTEGER PRIMARY KEY CHECK(singleton=1), month INTEGER NOT NULL
-         );
          CREATE TRIGGER IF NOT EXISTS scratch_retire BEFORE DELETE ON runs
          WHEN OLD.status IN ('completed','failed','cancelled') AND OLD.ended IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM jobs WHERE run=OLD.id AND status IN ('queued','running'))
@@ -32,12 +28,23 @@ pub fn init(db: &Connection) -> Result<()> {
 
 pub fn worker(app: &App, run: &str, base: &Worker) -> Result<Worker> {
     let db = app.db.lock();
-    base.with_scratch(assign(&db, &app.root, run, now())?)
+    base.with_scratch(assign(&db, &app.home, &app.root, run, now())?)
+}
+
+// Keep existing allocations where running jobs expect them. The recorded
+// identity includes the original root and scratch parent, even if both
+// locations contain a directory with the same token.
+fn registered(home: &Path, legacy: &Path, token: &str, identity: &str) -> Result<Scratch> {
+    [home, legacy]
+        .into_iter()
+        .filter_map(|root| Scratch::open(root, token).ok())
+        .find(|space| space.identity() == identity)
+        .context("Scratch folder unavailable or changed")
 }
 
 // The service serializes this assignment with all other run state changes.
 // Only the caller's exact run shares a directory across commands and restarts.
-fn assign(db: &Connection, root: &Path, run: &str, at: i64) -> Result<Scratch> {
+fn assign(db: &Connection, home: &Path, legacy: &Path, run: &str, at: i64) -> Result<Scratch> {
     ensure!(
         db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs r JOIN runs owner ON owner.id=r.root_run
@@ -56,12 +63,10 @@ fn assign(db: &Connection, root: &Path, run: &str, at: i64) -> Result<Scratch> {
         )
         .optional()?;
     if let Some((token, identity)) = registration {
-        let space = Scratch::open(root, &token).context("Scratch folder unavailable")?;
-        ensure!(space.identity() == identity, "Scratch folder changed");
-        return Ok(space);
+        return registered(home, legacy, &token, &identity);
     }
     let token = uuid();
-    let space = Scratch::create(root, &token).context("Cannot create scratch folder")?;
+    let space = Scratch::create(home, &token).context("Cannot create scratch folder")?;
     db.execute(
         "INSERT INTO scratch_spaces(token,run,identity,created) VALUES(?,?,?,?)",
         params![token, run, space.identity(), at],
@@ -78,8 +83,8 @@ pub async fn monitor(app: App) {
         let result = tokio::task::spawn_blocking(move || -> Result<()> {
             let _activity = service.updates.activity()?;
             if !service.updates.draining() && !service.shutdown.is_cancelled() {
-                crate::workspace::collect(&service, now())?;
-                collect(&service.db, &service.root, now(), |id| {
+                let workspace = crate::workspace::collect(&service, now());
+                collect(&service.db, &service.home, &service.root, now(), |id| {
                     service.active.lock().contains_key(id)
                         || service
                             .jobs
@@ -87,6 +92,7 @@ pub async fn monitor(app: App) {
                             .keys()
                             .any(|key| key.split_once(':').is_some_and(|(run, _)| run == id))
                 })?;
+                workspace?;
             }
             Ok(())
         })
@@ -104,24 +110,16 @@ pub async fn monitor(app: App) {
 
 fn collect(
     db: &Mutex<Connection>,
-    root: &Path,
+    home: &Path,
+    legacy: &Path,
     at: i64,
     live: impl Fn(&str) -> bool,
 ) -> Result<usize> {
-    let date = chrono::DateTime::from_timestamp(at, 0).context("Invalid service time")?;
-    let month = date.year() * 12 + date.month0() as i32;
     let cutoff = at.saturating_sub(RETENTION);
     let tokens = {
         let db = db.lock();
-        if db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM scratch_maintenance WHERE month>=?)",
-            [month],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Ok(0);
-        }
         // Never enumerate the data root or adopt unknown entries by name.
-        let mut stmt = db.prepare("SELECT token FROM scratch_spaces WHERE created<?")?;
+        let mut stmt = db.prepare("SELECT token FROM scratch_spaces WHERE created<=?")?;
         stmt.query_map([cutoff], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
@@ -132,9 +130,9 @@ fn collect(
         let registration: Option<(String,Option<String>)> = db.lock().query_row(
             "SELECT s.identity,s.run FROM scratch_spaces s
              LEFT JOIN runs r ON r.id=s.run LEFT JOIN runs owner ON owner.id=r.root_run
-             WHERE s.token=?1 AND s.created<?2 AND (
-                (s.run IS NULL AND s.retired<?2) OR
-                (r.status IN ('completed','cancelled','failed') AND r.ended<?2
+             WHERE s.token=?1 AND s.created<=?2 AND (
+                (s.run IS NULL AND s.retired<=?2) OR
+                (r.status IN ('completed','cancelled','failed') AND r.ended<=?2
                  AND owner.status IN ('completed','cancelled','failed')
                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE run=r.id AND status IN ('queued','running')))
              )",
@@ -149,7 +147,7 @@ fn collect(
         // Keep the SQLite writer available during the potentially large walk.
         // Terminal runs cannot be assigned new work. An existing worker still
         // holds a shared directory lock until its last job has released it.
-        match purge(root, &token, &identity) {
+        match purge(home, legacy, &token, &identity) {
             Ok(true) => {
                 db.lock().execute(
                     "DELETE FROM scratch_spaces WHERE token=? AND identity=?",
@@ -161,20 +159,14 @@ fn collect(
             Err(_) => skipped = true,
         }
     }
-    db.lock().execute(
-        "INSERT INTO scratch_maintenance(singleton,month) VALUES(1,?)
-         ON CONFLICT(singleton) DO UPDATE SET month=max(month,excluded.month)",
-        [month],
-    )?;
     if skipped {
         eprintln!("Some scratch folders were unavailable or changed and were left in place.");
     }
     Ok(removed)
 }
 
-fn purge(root: &Path, token: &str, identity: &str) -> Result<bool> {
-    let space = Scratch::open(root, token)?;
-    ensure!(space.identity() == identity, "Changed scratch directory");
+fn purge(home: &Path, legacy: &Path, token: &str, identity: &str) -> Result<bool> {
+    let space = registered(home, legacy, token, identity)?;
     match space.directory().try_lock() {
         Err(TryLockError::WouldBlock) => return Ok(false),
         Err(e) => return Err(e.into()),
@@ -182,10 +174,7 @@ fn purge(root: &Path, token: &str, identity: &str) -> Result<bool> {
     }
     clear_directory(space.directory())?;
     let name = CString::new(token)?;
-    ensure!(
-        Scratch::open(root, token)?.identity() == identity,
-        "Scratch folder moved"
-    );
+    space.verify()?;
     // SAFETY: the parent descriptor is still pinned and the token was checked
     // to be one UUID component. AT_REMOVEDIR cannot unlink a substituted link.
     if unsafe {
@@ -264,25 +253,29 @@ mod tests {
         db.execute("INSERT INTO runs(id,thread,parent,root_run,cwd,account,mode,grants,status,started,budget,instructions)
             VALUES(?1,?2,?3,?2,'workspace','test','local','[\"workspace\"]','running',?4,1,'test')",
             params![id,owner,parent,OLD])?;
-        let space = assign(db, root, id, OLD)?;
+        let space = assign(db, root, &root.join("legacy"), id, OLD)?;
+        assert!(space.path().starts_with(root.join("scratch")));
         fs::write(space.path().join("temp"), "cache")?;
         Ok(space.path().to_path_buf())
     }
 
     #[test]
-    fn once_a_month_clean_only_terminal_unleased_runs_older_than_thirty_days() -> Result<()> {
+    fn collect_only_terminal_unleased_runs_after_thirty_days() -> Result<()> {
         let (_temp, root, db) = setup()?;
+        let home = root.join(".helix");
+        fs::create_dir(&home)?;
         let mut paths = std::collections::HashMap::new();
         for id in [
             "old", "boundary", "running", "waiting", "paused", "queued", "busy", "leased",
             "deleted",
         ] {
-            paths.insert(id, start(&db.lock(), &root, id, None)?);
+            paths.insert(id, start(&db.lock(), &home, id, None)?);
         }
-        let child = start(&db.lock(), &root, "child", Some("waiting"))?;
+        let child = start(&db.lock(), &home, "child", Some("waiting"))?;
         assert_ne!(child, paths["waiting"]);
         let lease = Worker::with_private_root(&root)?.with_scratch(assign(
             &db.lock(),
+            &home,
             &root,
             "leased",
             OLD,
@@ -290,27 +283,25 @@ mod tests {
         {
             let db = db.lock();
             assert_eq!(
-                assign(&db, &root, "running", CHECK)?.path(),
+                assign(&db, &home, &root, "running", CHECK)?.path(),
                 paths["running"]
             );
             db.execute(
                 "UPDATE runs SET status=CASE WHEN id IN ('running','waiting','paused') THEN id
                 ELSE 'completed' END,ended=CASE WHEN id='boundary' THEN ?1 ELSE ?2 END",
-                params![CHECK - RETENTION, OLD],
+                params![CHECK - RETENTION + 3600, OLD],
             )?;
             db.execute("INSERT INTO jobs(id,run,revision,args,status,started) VALUES('j','queued',1,'{}','running',?)",[OLD])?;
             db.execute("DELETE FROM threads WHERE id='deleted'", [])?;
         }
-        assert_eq!(collect(&db, &root, CHECK, |id| id == "busy")?, 2);
+        assert_eq!(collect(&db, &home, &root, CHECK, |id| id == "busy")?, 2);
         for (id, path) in &paths {
             assert_eq!(path.exists(), !matches!(*id, "old" | "deleted"), "{id}");
         }
         assert!(child.exists());
         drop(lease);
         init(&db.lock())?;
-        assert_eq!(collect(&db, &root, CHECK + DAY, |_| false)?, 0);
-        assert!(paths["leased"].exists());
-        assert_eq!(collect(&db, &root, CHECK + 31 * DAY, |_| false)?, 3);
+        assert_eq!(collect(&db, &home, &root, CHECK + 3600, |_| false)?, 3);
         for id in ["busy", "leased", "boundary"] {
             assert!(!paths[id].exists());
         }
@@ -321,8 +312,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_runs_keep_their_own_files_until_expiry() -> Result<()> {
+        let (_temp, root, db) = setup()?;
+        let old = start(&db.lock(), &root, "legacy", None)?;
+        let home = root.join(".helix");
+        fs::create_dir(&home)?;
+        let token = old.file_name().unwrap().to_str().unwrap();
+        let unrelated = Scratch::create(&home, token)?;
+        fs::write(unrelated.path().join("original"), "keep")?;
+        let resumed = assign(&db.lock(), &home, &root, "legacy", CHECK)?;
+        assert_eq!(resumed.path(), old);
+        assert_eq!(fs::read_to_string(resumed.path().join("temp"))?, "cache");
+        db.lock()
+            .execute("UPDATE runs SET status='completed',ended=?", [OLD])?;
+        assert_eq!(collect(&db, &home, &root, CHECK, |_| false)?, 1);
+        assert!(!old.exists());
+        assert_eq!(
+            fs::read_to_string(unrelated.path().join("original"))?,
+            "keep"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn cleanup_never_adopts_substitutes_unknown_directories_or_link_targets() -> Result<()> {
         let (_temp, root, db) = setup()?;
+        let legacy = root.join("legacy");
         let work = root.join("projects/p/workspace");
         fs::create_dir_all(&work)?;
         fs::write(work.join("original"), "user")?;
@@ -339,11 +354,11 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
             fs::write(path.join("unknown"), "keep")?;
         }
-        assert!(assign(&db.lock(), &root, "linked", CHECK).is_err());
-        assert!(assign(&db.lock(), &root, "replaced", CHECK).is_err());
+        assert!(assign(&db.lock(), &root, &legacy, "linked", CHECK).is_err());
+        assert!(assign(&db.lock(), &root, &legacy, "replaced", CHECK).is_err());
         db.lock()
             .execute("UPDATE runs SET status='cancelled',ended=?", [OLD])?;
-        assert_eq!(collect(&db, &root, CHECK, |_| false)?, 1);
+        assert_eq!(collect(&db, &root, &legacy, CHECK, |_| false)?, 1);
         assert!(!valid.exists());
         assert!(linked.is_symlink());
         assert_eq!(fs::read_to_string(work.join("original"))?, "user");

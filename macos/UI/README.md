@@ -83,7 +83,7 @@ To change the list later, choose **Project Folders…** in the sidebar project�
 
 Use **×** in a new draft or **Unlink Project** in the header of an existing chat. Its history, draft and explicit attachments stay with it. Available tools stay enabled when you move the chat. Files stay where they were created. Finish or stop active work before changing projects. Scheduled chats stay in their project.
 
-The first standalone task creates a local folder at `~/Library/Application Support/org.helix.desktop/chats/<chat ID>/workspace`. Choose **Show Chat Files** in the chat’s shortcut menu to reveal it. This folder survives unlinking and history deletion. For temporary command files use the separate `$HELIX_SCRATCH` directory. Use the shorter `$TMPDIR` for sockets. A monthly sweep removes eligible temporary directories more than 30 days after their tasks finish.
+The first standalone task creates a local folder at `~/Library/Application Support/org.helix.desktop/chats/<chat ID>/workspace`. Choose **Show Chat Files** in the chat’s shortcut menu to reveal it. This folder survives unlinking and history deletion. Use `$HELIX_SCRATCH` for temporary command files and the shorter `$TMPDIR` for sockets. Each run gets its own directory in `~/.helix/scratch/`. Helix deletes that directory 30 days after the run ends. The service checks on startup and hourly while running.
 
 ## Working copies and Changes
 

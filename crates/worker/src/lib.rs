@@ -158,17 +158,13 @@ impl Worker {
     }
 
     /// Keep a shared lease until every clone assigned to this job is dropped.
-    /// Monthly cleanup requires a separate, exclusive descriptor lock.
+    /// Cleanup requires a separate, exclusive descriptor lock.
     pub fn with_scratch(&self, scratch: Scratch) -> Result<Self> {
         scratch
             .directory()
             .try_lock_shared()
             .context("Scratch folder is busy")?;
-        scratch.verify(
-            self.private
-                .as_deref()
-                .context("Missing Helix data directory")?,
-        )?;
+        scratch.verify()?;
         Ok(Self {
             scratch: Some(Arc::new(scratch)),
             ..self.clone()
@@ -239,11 +235,7 @@ impl Worker {
         }
         let root = launch::workspace(cwd, self.private.as_deref())?;
         if let Some(scratch) = &self.scratch {
-            scratch.verify(
-                self.private
-                    .as_deref()
-                    .context("Missing Helix data directory")?,
-            )?;
+            scratch.verify()?;
         }
         if let Some(notes) = &self.notes {
             ensure!(
