@@ -66,6 +66,7 @@ struct HelixStrand: View {
     let state: HelixState
     var hue = HelixHue.mint
     var large = false
+    var animateRunning = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.helixOnSelection) private var onSelection
 
@@ -82,7 +83,7 @@ struct HelixStrand: View {
         ZStack {
             if state == .run {
                 HelixVisibleMotion { visible in
-                    HelixTurning(hue: hue, tone: onSelection, moving: visible && !reduceMotion)
+                    HelixTurning(hue: hue, tone: onSelection, moving: animateRunning && visible && !reduceMotion)
                 }
                 .transition(.modifier(active: HelixFlat(amount: 0), identity: HelixFlat(amount: 1)))
             } else if state == .ask {

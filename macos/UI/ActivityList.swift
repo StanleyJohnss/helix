@@ -143,7 +143,9 @@ struct HelixActivityItem: Identifiable {
             HStack(spacing: 7) {
                 if count > 0 {
                     let agents = session.snapshot.rows("subagents").contains(where: HelixActivityItem.isActive)
-                    HelixStrand(state: .run, hue: agents ? .mint : .machine)
+                    // Keep the count live without a second animation that expands
+                    // the bounds of each frame’s changes from the row to the toolbar.
+                    HelixStrand(state: .run, hue: agents ? .mint : .machine, animateRunning: false)
                     Text(String(count)).font(.system(size: 12, weight: .medium)).monospacedDigit()
                 }
                 Image(systemName: "sidebar.right")
