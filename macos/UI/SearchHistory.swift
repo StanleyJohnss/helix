@@ -50,11 +50,10 @@ struct HelixSourceGrid: View {
 private struct HelixSourceChip: View {
     @Environment(\.helixType) private var type
     let source: HelixWebSource
+    @State private var icon: CGImage?
     @State private var hover = false
     @FocusState private var focus: Bool
 
-    // Stable local monograms avoid revealing a private browsing session to
-    // source hosts or requesting any network resources while rendering history.
     private var domainInitial: Character? {
         let parts = source.host.split(separator: ".")
         if parts.count >= 3, ["docs", "doc", "developer"].contains(parts[0]) { return parts[1].first }
@@ -72,7 +71,12 @@ private struct HelixSourceChip: View {
     var body: some View {
         Link(destination: source.url) {
             HStack(spacing: 8) {
-                if let first = domainInitial, first.isLetter {
+                if let icon {
+                    Image(decorative: icon, scale: 2)
+                        .resizable().scaledToFit()
+                        .frame(width: 18, height: 18)
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                } else if let first = domainInitial, first.isLetter {
                     Text(first.uppercased()).font(.system(size: 11, weight: .bold))
                         .lineLimit(1)
                         .foregroundStyle(.white)
@@ -93,6 +97,10 @@ private struct HelixSourceChip: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .task(id: source.url) {
+            let image = await HelixSourceIcons.shared.image(for: source.url)
+            if !Task.isCancelled { icon = image }
+        }
         .focused($focus)
         .focusEffectDisabled()
         .onHover { hover = $0 }
