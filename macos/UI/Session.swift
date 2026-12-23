@@ -102,7 +102,6 @@ enum HelixDialog: Identifiable {
                 runPositions.removeAll()
                 rootPositions.removeAll()
                 agentHues.removeAll()
-                childCounts.removeAll()
                 familyPositions.removeAll()
             }
             // Run IDs, parents and insertion order are immutable within a chat.
@@ -113,7 +112,6 @@ enum HelixDialog: Identifiable {
                 if parent.isEmpty {
                     rootPositions.append(index)
                 } else {
-                    childCounts[parent, default: 0] += 1
                     familyPositions[run.string("root_run", parent), default: []].append(index)
                     agentHues[run.recordID] = HelixHue.agent(agentHues.count)
                 }
@@ -132,7 +130,6 @@ enum HelixDialog: Identifiable {
     private var currentRuns: [HelixObject] = []
     private var runPositions: [String: Int] = [:]
     private var familyPositions: [String: [Int]] = [:]
-    private(set) var childCounts: [String: Int] = [:]
     private(set) var rootPositions: [Int] = []
     private(set) var events: [HelixObject] = []
     private(set) var snapshotVersion: UInt64 = 0

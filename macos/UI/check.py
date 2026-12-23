@@ -346,18 +346,30 @@ def stop_during_question(home):
 
 def tool_history(home, project):
     thread = call(home, "thread.create", project=project["id"], title="Tool details")["id"]
-    script = [[{"name": "help", "args": {"name": "workspace"}}], ["Ready"]]
+    # Keep a foreground tool in flight until the UI has inspected its status.
+    script = [[
+        {"name": "help", "args": {"name": "workspace"}},
+        {"name": "workspace", "args": {"op": "bash", "timeout_secs": 30,
+            "command": "while test ! -f inspected; do sleep 0.1; done"}},
+    ], ["Ready"]]
     call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
+    show = {"cmd": "show", "thread": thread}
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][0]["stage"] == "command",
+             "Command did not start")
+    live = interface(home, [show, {"cmd": "inspect"}])[1]
+    (Path(project["path"]) / "inspected").touch()
+    assert live["run_status"] == ["Working"], "Show one status in the transcript"
     result = interface(home, [
-        {"cmd": "show", "thread": thread}, {"cmd": "wait", "status": "completed"},
+        show, {"cmd": "wait", "status": "completed"}, {"cmd": "inspect"},
         {"cmd": "history", "level": "turn", "align": False},
+        {"cmd": "history", "level": "group", "align": False},
         {"cmd": "history", "level": "step", "align": False},
         {"cmd": "inspect"}])
+    assert result[2]["run_status"] == ["header"]
     detail, chat = result[-3:-1]
-    assert detail["id"] not in chat["inline_details"] and not chat["inspector"]
-    assert chat["pinned"], "A documentation row unexpectedly stopped following the task"
+    assert detail["id"] in chat["inline_details"] and not chat["inspector"]
     assert "timeout_secs" in detail["output"]
-    print("Passed noninteractive help row with the original documentation preserved")
+    print("Passed one live status and nested tool details above the completed reply")
 
 
 def agent_history(home, project):
@@ -406,7 +418,7 @@ def job_history(home, project):
     group = {"cmd": "history", "level": "group"}
     operation = {"cmd": "history", "level": "command", "index": 1}
     pending = interface(home, [show, {"cmd": "wait", "status": "waiting"}, group, operation])
-    assert pending[-3]["summary"] == "2 commands · 1 running"
+    assert pending[-3]["summary"] == "Checking the job history"
     assert pending[-2]["status"] == "running"
     assert not pending[-2]["time"], "The launch receipt must not replace the live clock"
     [live] = call(home, "snapshot", thread=thread)["background_commands"]

@@ -81,7 +81,10 @@ enum HelixFormat {
         if tool.contains("wait") || tool == "status" { return "clock" }
         if tool.contains("memory") { return "books.vertical" }
         switch tool {
-        case "help": return "book"
+        case "help": return "doc.text"
+        case "config": return "gearshape"
+        case "video_read_call": return "video"
+        case "video_metadata_call": return "film"
         case "schedule": return "calendar"
         case "jobs": return "list.bullet"
         case "extensions": return "puzzlepiece.extension"
