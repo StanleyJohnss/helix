@@ -344,8 +344,8 @@ async fn an_attachment_is_found_after_gmail_renames_it() {
     let args = json!({"action":"message","id":"m"});
     let (listed, _) = exercise(Access::Readonly, args, vec![(200, message("first"))]).await;
     let handle = listed.unwrap()["attachments"][0]["attachment_id"].clone();
-    // A chat saved by an earlier version holds the name from Gmail.
-    for requested in [handle, json!("second")] {
+    // A chat saved by an earlier version holds the name from Gmail or its number.
+    for requested in [handle, json!("second"), json!("inline:1")] {
         let (file, calls) = exercise(
             Access::Readonly,
             json!({"action":"attachment","id":"m","attachment_id":requested}),
@@ -357,6 +357,70 @@ async fn an_attachment_is_found_after_gmail_renames_it() {
         .await;
         assert_eq!(file.unwrap()["text"], "hello");
         assert!(calls[1].0.contains("/attachments/second"));
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_is_one_file_can_be_opened() {
+    let data = URL_SAFE_NO_PAD.encode("hello");
+    let message = json!({"id":"m","threadId":"t","payload":{
+        "partId":"","filename":"a.txt","mimeType":"text/plain","body":{"size":5,"data":data}
+    }});
+    let args = json!({"action":"message","id":"m"});
+    let (listed, _) = exercise(Access::Readonly, args, vec![(200, message.clone())]).await;
+    let handle = listed.unwrap()["attachments"][0]["attachment_id"].clone();
+    for requested in [handle, json!("inline:")] {
+        let args = json!({"action":"attachment","id":"m","attachment_id":requested});
+        let (file, _) = exercise(Access::Readonly, args, vec![(200, message.clone())]).await;
+        assert_eq!(file.unwrap()["text"], "hello");
+    }
+}
+
+#[tokio::test]
+async fn a_forward_keeps_the_html_version_and_the_footer() {
+    let raw = format!(
+        "From: {TARGET}\r\nTo: {ACCOUNT}\r\nSubject: Old\r\n\
+         Content-Type: multipart/mixed; boundary=a\r\n\r\n\
+         --a\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\n \r\n\
+         --b\r\nContent-Type: text/html\r\n\r\n<p>Meet at noon</p>\r\n--b--\r\n\
+         --a\r\nContent-Type: text/plain\r\n\r\nList footer\r\n--a--\r\n"
+    );
+    let source = json!({"id":"m","threadId":"tid","raw":URL_SAFE_NO_PAD.encode(raw)});
+    let (result, calls) = exercise(
+        Access::Compose,
+        json!({"action":"forward","id":"m","to":[TARGET],"body":"See below"}),
+        vec![(200, source), (200, json!({"id":"x","threadId":"y"}))],
+    )
+    .await;
+    assert_eq!(result.unwrap()["state"], "sent");
+    let message = parsed(&calls[1].1);
+    let body = message.body_text(0).unwrap();
+    assert!(body.contains("Meet at noon") && !body.contains("<p>"));
+    assert_eq!(body.matches("List footer").count(), 1);
+}
+
+#[tokio::test]
+async fn updating_a_reply_draft_without_a_parent_identifier_keeps_its_thread() {
+    let raw = format!("From: {ACCOUNT}\r\nTo: {TARGET}\r\nSubject: Old\r\n\r\nfirst");
+    let draft =
+        json!({"id":"d","message":{"id":"v1","threadId":"tid","raw":URL_SAFE_NO_PAD.encode(raw)}});
+    for (subject, thread) in [("Old", json!("tid")), ("New", Value::Null)] {
+        let (result, calls) = exercise(
+            Access::Compose,
+            json!({"action":"draft_update","id":"d","version":"v1","to":[TARGET],
+                "subject":subject,"body":"second"}),
+            vec![
+                (200, draft.clone()),
+                (
+                    200,
+                    json!({"id":"d","message":{"id":"v2","threadId":"tid"}}),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(result.unwrap()["state"], "draft");
+        assert_eq!(calls[1].1["message"]["threadId"], thread);
     }
 }
 

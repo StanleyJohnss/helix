@@ -114,11 +114,21 @@ pub(crate) fn header<'a>(payload: &'a Value, name: &str) -> Option<&'a str> {
 /// A message never changes, so its part numbers are lasting names. Gmail may
 /// issue another attachmentId each time the same message is fetched.
 fn attachment_id(part: &Value) -> String {
-    let body = part["body"]["attachmentId"].as_str();
-    match part["partId"].as_str().filter(|id| !id.is_empty()) {
+    // A message that is itself one file has an empty number.
+    match part["partId"].as_str() {
         Some(number) => format!("part:{number}"),
-        None => body.unwrap_or("inline:").to_owned(),
+        None => part["body"]["attachmentId"]
+            .as_str()
+            .unwrap_or("part:")
+            .to_owned(),
     }
+}
+
+/// Chats may still hold a name from Gmail or from an earlier version.
+fn has_name(part: &Value, requested: &str) -> bool {
+    attachment_id(part) == requested
+        || part["body"]["attachmentId"] == requested
+        || requested.strip_prefix("inline:") == Some(part["partId"].as_str().unwrap_or_default())
 }
 
 fn is_file(part: &Value) -> bool {
@@ -224,11 +234,7 @@ impl Api<'_> {
         );
         let part = leaf_parts(&message["payload"])
             .into_iter()
-            .find(|p| {
-                // Chats may still hold the name that Gmail itself gave.
-                is_file(p)
-                    && (attachment_id(p) == requested || p["body"]["attachmentId"] == requested)
-            })
+            .find(|p| is_file(p) && has_name(p, requested))
             .context("The selected attachment is unavailable.")?;
         let size = part["body"]["size"]
             .as_u64()

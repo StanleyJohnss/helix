@@ -327,21 +327,24 @@ fn forward_text(original: &Message<'_>) -> String {
     let mut text = format!(
         "\n\n---------- Forwarded message ----------\nFrom: {from}\nDate: {date}\nSubject: {subject}\n"
     );
-    let plain: Vec<_> = (0..original.text_body().count())
-        .filter_map(|i| original.body_text(i))
-        .collect();
     // Some senders leave the plain version blank and write only the HTML one.
-    let parts = if plain.iter().all(|part| part.trim().is_empty()) {
-        (0..original.html_body().count())
-            .filter_map(|i| original.body_html(i))
-            .map(|part| html_to_text(&part).into())
-            .collect()
+    // Parts outside an alternative are in both lists.
+    let blank = original
+        .text_body()
+        .any(|part| !part.in_html_body() && part.text().is_none_or(|text| text.trim().is_empty()));
+    let parts: Vec<_> = if blank {
+        original.html_body().collect()
     } else {
-        plain
+        original.text_body().collect()
     };
     for part in parts {
+        let Some(content) = part.text() else { continue };
         text.push('\n');
-        text.push_str(&part);
+        if matches!(part.kind(), mail_parser::PartKind::Html) {
+            text.push_str(&html_to_text(&content));
+        } else {
+            text.push_str(&content);
+        }
     }
     text
 }
@@ -526,11 +529,14 @@ impl Api<'_> {
                     if args["replace_attachments"] != true {
                         retain_files(&source, &mut files)?;
                     }
-                    if source.in_reply_to().is_some() {
-                        ensure!(
-                            source.subject().unwrap_or_default() == text,
-                            "Keep the reply subject or start a new draft."
-                        );
+                    let same = source.subject().unwrap_or_default() == text;
+                    ensure!(
+                        same || source.in_reply_to().is_none(),
+                        "Keep the reply subject or start a new draft."
+                    );
+                    // A reply to a message without a usable identifier has no
+                    // In-Reply-To. Only its thread and subject connect it.
+                    if same {
                         builder = thread_headers(builder, &source, false);
                         thread = Some(tid);
                     }
