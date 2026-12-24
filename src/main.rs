@@ -44,6 +44,9 @@ mod policy;
 mod power;
 mod prompts;
 mod research;
+mod rewind;
+#[cfg(test)]
+mod rewind_tests;
 mod runtime;
 mod scratch;
 mod sources;
@@ -99,6 +102,10 @@ struct Service {
     login: Mutex<HashMap<String, CancellationToken>>,
     worker: helix_worker::Worker,
     workspaces: workspace::Workspaces,
+    /// Chats being rewound. New work waits until the move is done.
+    rewinding: Mutex<std::collections::HashSet<String>>,
+    /// Cursor of the last rewind. Older clients reload the whole window.
+    rewound: AtomicI64,
     extensions: Mutex<helix_extensions::Pool>,
     power: power::Power,
     wake: Mutex<Value>,
@@ -173,6 +180,8 @@ impl Service {
             login: Mutex::default(),
             worker,
             workspaces: workspace::Workspaces::default(),
+            rewinding: Default::default(),
+            rewound: AtomicI64::new(0),
             extensions: Mutex::default(),
             power,
             wake: Mutex::new(json!({"ok":false,"status":"unavailable"})),

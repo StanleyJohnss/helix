@@ -238,6 +238,29 @@ impl Workspace<'_> {
         Ok(())
     }
 
+    /// Returns applied, conflicting and failed paths.
+    pub(super) fn transfer_detached(
+        &self,
+        root: &Path,
+        base: &Tree,
+        current: &Tree,
+        target: &Tree,
+        snapshot: &Snapshot,
+    ) -> Result<(Vec<String>, Vec<String>, Vec<Value>)> {
+        let incoming = Input {
+            tree: &snapshot.tree,
+            head: &snapshot.head,
+            skipped: &snapshot.skipped,
+            ignored: &snapshot.ignored,
+        };
+        let changes = self.transfer(root, base, current, target, &incoming, None)?;
+        Ok((
+            names(&changes.applied),
+            names(&changes.conflicts),
+            changes.errors,
+        ))
+    }
+
     fn transfer(
         &self,
         root: &Path,

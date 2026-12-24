@@ -1,0 +1,502 @@
+//! Return a chat, and optionally its folder, to the state before a message.
+//! Nothing is deleted: the later turns move to a chat of their own.
+use crate::*;
+use serde::{Deserialize, Serialize};
+
+const LIVE: &str = "('ready','running','paused','waiting')";
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    id: String,
+    thread: String,
+    branch: String,
+    /// Root runs that moved, oldest first.
+    roots: Vec<String>,
+    /// Snapshot before the write, the snapshot written and the paths changed.
+    safety: Option<String>,
+    target: Option<String>,
+    paths: Vec<String>,
+    conflicts: Vec<String>,
+    at: i64,
+    undone: bool,
+}
+
+struct Boundary {
+    run: String,
+    roots: Vec<String>,
+    runs: Vec<String>,
+}
+
+fn records(app: &Service) -> Vec<Record> {
+    let mut list: Vec<Record> = std::fs::read_dir(app.root.join("rewinds"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.ok()?.path()).ok()?).ok())
+        .collect();
+    list.sort_by_key(|r| r.at);
+    list
+}
+
+fn save(app: &Service, record: &Record) -> Result<()> {
+    let folder = app.root.join("rewinds");
+    std::fs::create_dir_all(&folder)?;
+    let file = folder.join(format!("{}.json", record.id));
+    let temporary = file.with_extension("tmp");
+    std::fs::write(&temporary, serde_json::to_vec(record)?)?;
+    std::fs::rename(temporary, file)?;
+    Ok(())
+}
+
+/// The last rewind of this chat that can still be undone.
+pub fn latest(app: &Service, thread: &str) -> Value {
+    records(app)
+        .into_iter()
+        .rev()
+        .find(|r| !r.undone && (r.thread == thread || r.branch == thread))
+        .map(|r| {
+            json!({"id":r.id,"thread":r.thread,"branch":r.branch,"at":r.at,"turns":r.roots.len(),
+                "files":r.paths.len(),"conflicts":r.conflicts})
+        })
+        .unwrap_or(Value::Null)
+}
+
+/// Drop state of chats that no longer exist.
+pub fn prune(app: &Service) -> Result<()> {
+    let db = app.db.lock();
+    let exists = |id: &str| -> Result<bool> {
+        Ok(find(&db, "SELECT id FROM threads WHERE id=?", [id])?.is_some())
+    };
+    for record in records(app) {
+        if !exists(&record.thread)? || !exists(&record.branch)? {
+            let _ =
+                std::fs::remove_file(app.root.join("rewinds").join(format!("{}.json", record.id)));
+        }
+    }
+    Ok(())
+}
+
+fn texts(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<String>> {
+    Ok(rows(db, sql, params)?
+        .iter()
+        .map(|v| s(v).to_owned())
+        .collect())
+}
+
+fn boundary(db: &Connection, thread: &str, event: i64) -> Result<Boundary> {
+    let run = find(
+        db,
+        "SELECT r.id FROM events e JOIN runs r ON r.id=e.run
+         WHERE e.id=?1 AND r.thread=?2 AND r.parent IS NULL AND e.kind='user'
+           AND e.id=(SELECT min(id) FROM events WHERE run=r.id AND kind='user')",
+        params![event, thread],
+    )?
+    .context("Rewind starts from a message that began a turn of this chat.")?;
+    ensure!(
+        find(
+            db,
+            "SELECT id FROM runs WHERE thread=? AND scheduled LIMIT 1",
+            [thread]
+        )?
+        .is_none(),
+        "Scheduled chats cannot be rewound."
+    );
+    let roots = texts(
+        db,
+        "SELECT json_quote(id) FROM runs WHERE thread=?1 AND parent IS NULL
+         AND rowid>=(SELECT rowid FROM runs WHERE id=?2) ORDER BY rowid",
+        params![thread, run],
+    )?;
+    let runs = members(db, thread, &roots)?;
+    Ok(Boundary { run, roots, runs })
+}
+
+fn members(db: &Connection, thread: &str, roots: &[String]) -> Result<Vec<String>> {
+    texts(
+        db,
+        "SELECT json_quote(id) FROM runs WHERE thread=?1
+         AND root_run IN (SELECT value FROM json_each(?2)) ORDER BY rowid",
+        params![thread, serde_json::to_string(roots)?],
+    )
+}
+
+fn idle(app: &Service, db: &Connection, thread: &str) -> Result<()> {
+    let busy = find(
+        db,
+        &format!(
+            "SELECT id FROM runs WHERE thread=? AND (status IN {LIVE} OR fork_pending) LIMIT 1"
+        ),
+        [thread],
+    )?;
+    let runs = texts(
+        db,
+        "SELECT json_quote(id) FROM runs WHERE thread=?",
+        [thread],
+    )?;
+    let active = app.active.lock();
+    let jobs = app.jobs.lock();
+    ensure!(
+        busy.is_none()
+            && !runs.iter().any(|id| {
+                let prefix = format!("{id}:");
+                active.contains_key(id) || jobs.keys().any(|key| key.starts_with(&prefix))
+            }),
+        "Stop active work in this chat first."
+    );
+    Ok(())
+}
+
+fn folder_idle(db: &Connection, run: &str) -> Result<()> {
+    ensure!(
+        find(
+            db,
+            &format!(
+                "SELECT id FROM runs WHERE cwd=(SELECT cwd FROM runs WHERE id=?) AND status IN {LIVE} LIMIT 1"
+            ),
+            [run],
+        )?
+        .is_none(),
+        "Another task is working in this folder. Stop it before restoring files."
+    );
+    Ok(())
+}
+
+/// The first state Helix recorded before the moved turns touched the folder.
+fn target(db: &Connection, runs: &[String]) -> Result<Option<String>> {
+    find(
+        db,
+        "SELECT id FROM workspace_snapshots WHERE kind='baseline' AND fork IS NULL
+         AND run IN (SELECT value FROM json_each(?)) ORDER BY rowid LIMIT 1",
+        [serde_json::to_string(runs)?],
+    )
+}
+
+/// Snapshots of finished turns expire, so the oldest one left can be later
+/// than the chosen message.
+fn expired(db: &Connection, run: &str, snapshot: &str) -> Result<bool> {
+    Ok(find(
+        db,
+        "SELECT r.id FROM runs r, workspace_snapshots w WHERE r.id=?1 AND w.id=?2
+         AND w.run<>r.id AND r.ended<?3",
+        params![run, snapshot, now() - 30 * 24 * 3600],
+    )?
+    .is_some())
+}
+
+/// Effects that moving the chat and restoring files leaves in place.
+fn effects(db: &Connection, runs: &[String]) -> Result<Vec<Value>> {
+    let ids = serde_json::to_string(runs)?;
+    let mut list = rows(
+        db,
+        "SELECT json_object('kind',coalesce(json_extract(request,'$.action'),'external action'),
+                'count',count(*),'outcome',status)
+         FROM effects WHERE run IN (SELECT value FROM json_each(?)) AND status<>'rejected'
+         GROUP BY json_extract(request,'$.action'),status",
+        [&ids],
+    )?;
+    list.extend(rows(
+        db,
+        "SELECT json_object('kind',step,'count',count(*),'outcome','done') FROM (
+           SELECT CASE json_extract(data,'$.tool') WHEN 'screen' THEN 'browser or Mac control step'
+             WHEN 'schedule' THEN 'scheduled task change' WHEN 'extensions' THEN 'extension call'
+             WHEN 'web_search' THEN 'web search' ELSE 'shell command' END AS step
+           FROM events WHERE run IN (SELECT value FROM json_each(?))
+             AND ((kind='tool' AND json_extract(data,'$.tool') IN ('screen','schedule','extensions'))
+               OR (kind='tool' AND json_extract(data,'$.tool')='workspace' AND json_extract(data,'$.command') IS NOT NULL)
+               OR (kind='activity' AND json_extract(data,'$.tool')='web_search'))
+         ) GROUP BY step",
+        [&ids],
+    )?);
+    Ok(list)
+}
+
+/// Move whole runs, with their memory, to another chat of the same project.
+fn transfer(db: &Connection, from: &str, to: &str, runs: &[String]) -> Result<()> {
+    let project = |thread: &str| {
+        one(
+            db,
+            "SELECT json_quote(project) FROM threads WHERE id=?",
+            [thread],
+        )
+    };
+    let (old, new) = (project(from)?, project(to)?);
+    let ids = serde_json::to_string(runs)?;
+    db.execute(
+        "UPDATE runs SET thread=?1 WHERE thread=?2 AND id IN (SELECT value FROM json_each(?3))",
+        params![to, from, ids],
+    )?;
+    for table in ["memory_blocks", "memory_revisions"] {
+        db.execute(
+            &format!(
+                "UPDATE {table} SET thread=iif(thread=?1,?2,thread),project=?3
+                 WHERE project=?4 AND run IN (SELECT value FROM json_each(?5))"
+            ),
+            params![
+                from,
+                to,
+                chats::scope(to, &new),
+                chats::scope(from, &old),
+                ids
+            ],
+        )?;
+    }
+    db.execute(
+        "UPDATE threads SET updated=? WHERE id IN (?,?)",
+        params![now(), from, to],
+    )?;
+    Ok(())
+}
+
+fn branch(db: &Connection, thread: &str) -> Result<String> {
+    let row = one(
+        db,
+        "SELECT json_array(project,title) FROM threads WHERE id=?",
+        [thread],
+    )?;
+    let id = uuid();
+    let title = format!("{} (before rewind)", clip(s(&row[1]), 100));
+    chats::insert(db, &id, &row[0], &title)?;
+    Ok(id)
+}
+
+struct Hold<'a>(&'a Service, Vec<String>);
+
+impl<'a> Hold<'a> {
+    fn new(app: &'a Service, threads: Vec<String>) -> Result<Self> {
+        let mut held = app.rewinding.lock();
+        ensure!(
+            !threads.iter().any(|t| held.contains(t)),
+            "This chat is already being rewound."
+        );
+        held.extend(threads.iter().cloned());
+        drop(held);
+        Ok(Self(app, threads))
+    }
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        let mut held = self.0.rewinding.lock();
+        for thread in &self.1 {
+            held.remove(thread);
+        }
+    }
+}
+
+fn moved(app: &Service) {
+    app.rewound
+        .store(app.cursor.load(Ordering::Acquire) + 1, Ordering::Release);
+}
+
+async fn preview(app: &App, a: &Value) -> Result<Value> {
+    let thread = required(a, "thread")?;
+    let event = a["event"].as_i64().context("Choose a message")?;
+    let (found, snapshot, effects, blocked, run, older) = {
+        let db = app.db.lock();
+        let found = boundary(&db, thread, event)?;
+        let blocked = idle(app, &db, thread).err().map(|e| e.to_string());
+        let folder = folder_idle(&db, &found.run).err().map(|e| e.to_string());
+        let run = Run::get(&db, &found.run)?;
+        let snapshot = target(&db, &found.runs)?;
+        let effects = effects(&db, &found.runs)?;
+        let older = match &snapshot {
+            Some(snapshot) => expired(&db, &found.run, snapshot)?,
+            None => false,
+        };
+        (found, snapshot, effects, blocked.or(folder), run, older)
+    };
+    let (files, note) = match snapshot {
+        None => (
+            vec![],
+            "Helix recorded no snapshot for these turns, so no files can be restored.".to_owned(),
+        ),
+        Some(snapshot) => match workspace::differences(app, &run, snapshot).await {
+            Ok(files) => (
+                files,
+                if older {
+                    "Older snapshots expired: files may only return to a later point than this message."
+                        .to_owned()
+                } else {
+                    String::new()
+                },
+            ),
+            Err(e) => (vec![], format!("Files cannot be restored. {e}")),
+        },
+    };
+    Ok(
+        json!({"turns":found.roots.len(),"files":files,"files_note":note,"effects":effects,
+        "blocked":blocked}),
+    )
+}
+
+async fn apply(app: &App, a: &Value) -> Result<Value> {
+    let thread = required(a, "thread")?.to_owned();
+    let event = a["event"].as_i64().context("Choose a message")?;
+    let restore = a["files"].as_bool().unwrap_or(false);
+    let _hold = Hold::new(app, vec![thread.clone()])?;
+    let (found, snapshot, run) = {
+        let db = app.db.lock();
+        let found = boundary(&db, &thread, event)?;
+        idle(app, &db, &thread)?;
+        if restore {
+            folder_idle(&db, &found.run)?;
+        }
+        let snapshot = if restore {
+            target(&db, &found.runs)?
+        } else {
+            None
+        };
+        let run = Run::get(&db, &found.run)?;
+        (found, snapshot, run)
+    };
+    let mut record = Record {
+        id: uuid(),
+        thread: thread.clone(),
+        branch: String::new(),
+        roots: found.roots.clone(),
+        safety: None,
+        target: snapshot.clone(),
+        paths: vec![],
+        conflicts: vec![],
+        at: now(),
+        undone: false,
+    };
+    if let Some(snapshot) = snapshot.clone() {
+        let differences = workspace::differences(app, &run, snapshot).await?;
+        record.paths = differences.into_iter().map(|d| d.path).collect();
+    }
+    // The chat moves and the record is saved before any file changes, so an
+    // interrupted restore can still be undone.
+    app.transaction(|db| {
+        idle(app, db, &thread)?;
+        record.branch = branch(db, &thread)?;
+        transfer(db, &thread, &record.branch, &found.runs)?;
+        moved(app);
+        save(app, &record)
+    })?;
+    let mut errors = json!([]);
+    if let Some(snapshot) = snapshot.filter(|_| !record.paths.is_empty()) {
+        let paths = record.paths.clone();
+        let (service, mut saved, folder) = (app.clone(), record.clone(), found.run.clone());
+        let before = move |safety: &str| {
+            folder_idle(&service.db.lock(), &folder)?;
+            saved.safety = Some(safety.to_owned());
+            save(&service, &saved)
+        };
+        match workspace::revert(app, &run, None, snapshot, paths, before).await {
+            Ok(result) => {
+                record.safety = result["safety"].as_str().map(str::to_owned);
+                record.paths = serde_json::from_value(result["files"].clone())?;
+                record.conflicts = serde_json::from_value(result["conflicts"].clone())?;
+                errors = result["errors"].clone();
+            }
+            Err(error) => {
+                record = records(app)
+                    .into_iter()
+                    .find(|r| r.id == record.id)
+                    .context("Missing rewind record")?;
+                if record.safety.is_none() {
+                    record.paths.clear();
+                }
+                errors = json!([{"error":error.to_string()}]);
+            }
+        }
+        save(app, &record)?;
+    }
+    app.dispatch.notify_one();
+    Ok(
+        json!({"id":record.id,"branch":record.branch,"files":record.paths,
+            "conflicts":record.conflicts,"errors":errors}),
+    )
+}
+
+async fn undo(app: &App, a: &Value) -> Result<Value> {
+    let id = required(a, "id")?;
+    let mut record = records(app)
+        .into_iter()
+        .find(|r| r.id == id && !r.undone)
+        .context("This rewind can no longer be undone.")?;
+    let _hold = Hold::new(app, vec![record.thread.clone(), record.branch.clone()])?;
+    let run = {
+        let db = app.db.lock();
+        idle(app, &db, &record.thread)?;
+        idle(app, &db, &record.branch)?;
+        let run = Run::get(&db, record.roots.first().context("Empty rewind")?)
+            .context("The rewound turns were deleted.")?;
+        ensure!(
+            run.thread == record.branch,
+            "The rewound turns have moved. Undo is no longer possible."
+        );
+        ensure!(
+            find(
+                &db,
+                "SELECT a.id FROM threads a, threads b WHERE a.id=?1 AND b.id=?2 AND a.project IS NOT b.project",
+                params![record.thread, record.branch],
+            )?
+            .is_none(),
+            "Move both chats back into one project before undoing."
+        );
+        if record.safety.is_some() {
+            folder_idle(&db, &run.id)?;
+        }
+        run
+    };
+    let mut conflicts: Vec<String> = vec![];
+    if let (Some(target), Some(safety)) = (&record.target, &record.safety) {
+        let result = workspace::revert(
+            app,
+            &run,
+            Some(target.clone()),
+            safety.clone(),
+            record.paths.clone(),
+            {
+                let (service, folder) = (app.clone(), run.id.clone());
+                move |_: &str| folder_idle(&service.db.lock(), &folder)
+            },
+        )
+        .await?;
+        conflicts = serde_json::from_value(result["conflicts"].clone())?;
+        let failed = result["errors"].as_array().filter(|e| !e.is_empty());
+        ensure!(
+            failed.is_none(),
+            "Some files could not be restored, so the rewind stays. Try Undo again. {}",
+            clip(&result["errors"].to_string(), 1024)
+        );
+    }
+    let mut kept = None;
+    app.transaction(|db| {
+        idle(app, db, &record.thread)?;
+        // Turns made since the rewind move aside, so nothing is overwritten.
+        let newer = texts(
+            db,
+            "SELECT json_quote(id) FROM runs WHERE thread=?1 AND parent IS NULL
+             AND rowid>(SELECT rowid FROM runs WHERE id=?2) ORDER BY rowid",
+            params![record.thread, run.id],
+        )?;
+        if !newer.is_empty() {
+            let aside = branch(db, &record.thread)?;
+            let runs = members(db, &record.thread, &newer)?;
+            transfer(db, &record.thread, &aside, &runs)?;
+            kept = Some(aside);
+        }
+        let runs = members(db, &record.branch, &record.roots)?;
+        transfer(db, &record.branch, &record.thread, &runs)?;
+        db.execute(
+            "DELETE FROM threads WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM runs WHERE thread=?1)",
+            [&record.branch],
+        )?;
+        moved(app);
+        record.undone = true;
+        save(app, &record)
+    })?;
+    app.dispatch.notify_one();
+    Ok(json!({"thread":record.thread,"conflicts":conflicts,"kept":kept}))
+}
+
+pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
+    match cmd {
+        "rewind.preview" => preview(app, a).await,
+        "rewind.apply" => apply(app, a).await,
+        "rewind.undo" => undo(app, a).await,
+        _ => bail!("Unknown rewind command"),
+    }
+}

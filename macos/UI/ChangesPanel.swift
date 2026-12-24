@@ -113,6 +113,27 @@ import SwiftUI
         loading = false
         await refresh()
     }
+
+    /// Drops one file's changes from the working copy, only if it still is the
+    /// version on screen.
+    func discard(_ file: File) async {
+        loading = true
+        message = nil
+        var failed: String?
+        do {
+            let payload: [HelixObject] = [["path": file.path, "digest": file.digest]]
+            let value = try await session.transport.send("project.discard", target.merging(["files": payload]) { _, value in value })
+            let result = value as? HelixObject ?? [:]
+            let discarded = result.strings("discarded")
+            skipped = result.rows("skipped").map { ($0.string("path"), $0.string("reason")) }
+            message = discarded.isEmpty ? nil : "Discarded changes to \(discarded.joined(separator: ", "))."
+        } catch {
+            failed = error.localizedDescription
+        }
+        loading = false
+        await refresh()
+        if let failed { error = failed }
+    }
 }
 
 @MainActor struct HelixChangesPanel: View {
@@ -145,6 +166,7 @@ import SwiftUI
     @ObservedObject var session: HelixSession
     @StateObject private var model: HelixChangesModel
     @State private var confirmDiscard = false
+    @State private var discarding: HelixChangesModel.File?
 
     init(session: HelixSession, project: String, folder: String) {
         self.session = session
@@ -175,6 +197,14 @@ import SwiftUI
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("The working copy is replaced with a fresh copy of the original folder. Every change in it is lost. The original folder is not touched.")
+        }
+        .confirmationDialog("Discard changes to this file?", isPresented: Binding(
+            get: { discarding != nil }, set: { if !$0 { discarding = nil } }
+        ), titleVisibility: .visible, presenting: discarding) { file in
+            Button("Discard", role: .destructive) { Task { await model.discard(file) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { file in
+            Text(verbatim: "\(file.path) returns to the version the working copy was made from. Its changes here are lost. The original folder is not touched.")
         }
     }
 
@@ -267,7 +297,11 @@ import SwiftUI
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { open(file) }
         .onTapGesture { model.selection = file.path }
-        .contextMenu { Button("Open in Panel") { open(file) } }
+        .contextMenu {
+            Button("Open in Panel") { open(file) }
+            Button("Discard…", role: .destructive) { discarding = file }
+                .disabled(model.loading || !session.connected)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityAction(named: "Open in Panel") { open(file) }
     }
@@ -299,6 +333,15 @@ import SwiftUI
 
     @ViewBuilder private var diff: some View {
         if let file = model.files.first(where: { $0.path == model.selection }) {
+            HStack {
+                Text(verbatim: file.path).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 8)
+                Button("Discard…") { discarding = file }
+                    .buttonStyle(.helixSoft)
+                    .disabled(model.loading || !session.connected)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 4)
             if let text = file.diff, !text.isEmpty {
                 GeometryReader { area in
                     ScrollView([.vertical, .horizontal]) {

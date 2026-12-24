@@ -264,6 +264,8 @@ extension Transport: HelixDocumentService {}
     }
 
     @Published var dialog: HelixDialog?
+    @Published var rewindTarget: HelixRewindTarget?
+    @Published var rewindReport: HelixRewindReport?
     @Published var sidebar = true
     @Published var searchRequest: UUID?
     @Published var controlsInset: CGFloat = 0

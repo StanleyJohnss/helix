@@ -1,0 +1,217 @@
+//! Rewind, driven through the run loop with fixture turns.
+use crate::*;
+
+fn bash(command: &str) -> Value {
+    json!({"name":"workspace","args":{"op":"bash","command":command}})
+}
+
+struct Chat {
+    _tmp: tempfile::TempDir,
+    app: App,
+    thread: String,
+    dispatch: tokio::task::JoinHandle<()>,
+}
+
+impl Chat {
+    async fn open() -> Result<Self> {
+        let tmp = tempfile::tempdir()?;
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+        Ok(Self {
+            _tmp: tmp,
+            app,
+            thread: uuid(),
+            dispatch,
+        })
+    }
+
+    async fn start(&self, script: Value) -> Result<Run> {
+        let first = find(
+            &self.app.db.lock(),
+            "SELECT id FROM threads WHERE id=?",
+            [&self.thread],
+        )?
+        .is_none();
+        let args = json!({"thread":self.thread,"text":format!("fixture:{script}")});
+        let name = if first { "chat.start" } else { "send" };
+        let started = commands::handle(&self.app, name, &args, &uuid()).await?;
+        let db = self.app.db.lock();
+        Run::get(&db, required(&started, "run")?)
+    }
+
+    /// Wait until the run stops working.
+    async fn stopped(&self, id: &str) -> Result<Run> {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let run = Run::get(&self.app.db.lock(), id)?;
+                if !matches!(run.status.as_str(), "ready" | "running" | "waiting")
+                    && !self.app.active.lock().contains_key(id)
+                {
+                    return Ok::<_, anyhow::Error>(run);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("The task did not stop")?
+    }
+
+    async fn until(&self, mut ready: impl FnMut() -> bool) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("Condition not reached")
+    }
+
+    async fn command(&self, name: &str, args: Value) -> Result<Value> {
+        commands::handle(&self.app, name, &args, &uuid()).await
+    }
+
+    fn event_id(&self, run: &str) -> Result<i64> {
+        Ok(self.app.db.lock().query_row(
+            "SELECT min(id) FROM events WHERE run=? AND kind='user'",
+            [run],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn count(&self, sql: &str, value: &str) -> Result<i64> {
+        Ok(self.app.db.lock().query_row(sql, [value], |r| r.get(0))?)
+    }
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        self.dispatch.abort();
+    }
+}
+
+/// Two turns: the second changes one file and adds another.
+async fn two_turns() -> Result<(Chat, Run, Run)> {
+    let chat = Chat::open().await?;
+    let first = chat
+        .start(json!([[bash("echo one > a")], ["First."]]))
+        .await?;
+    let first = chat.stopped(&first.id).await?;
+    let second = chat
+        .start(json!([[bash("echo two > a; echo new > b")], ["Second."]]))
+        .await?;
+    let second = chat.stopped(&second.id).await?;
+    Ok((chat, first, second))
+}
+
+/// The model input of a run's next request.
+fn request_input(chat: &Chat, run: &str) -> Result<String> {
+    let db = chat.app.db.lock();
+    let run = Run::get(&db, run)?;
+    Ok(json!(run.history(&db, &chat.app.root).input()?).to_string())
+}
+
+fn read(run: &Run, name: &str) -> String {
+    std::fs::read_to_string(run.cwd.join(name)).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn rewind_restores_chat_and_files_and_undo_brings_them_back() -> Result<()> {
+    let (chat, first, second) = two_turns().await?;
+    let event = chat.event_id(&second.id)?;
+    let args = json!({"thread":chat.thread,"event":event});
+    let preview = chat.command("rewind.preview", args.clone()).await?;
+    assert_eq!(preview["turns"], 1, "{preview}");
+    assert_eq!(
+        preview["files"],
+        json!([{"path":"a","change":"modified"},{"path":"b","change":"deleted"}])
+    );
+    assert_eq!(preview["effects"][0]["kind"], "shell command");
+    assert!(preview["blocked"].is_null());
+
+    let mut apply = args;
+    apply["files"] = json!(true);
+    let done = chat.command("rewind.apply", apply).await?;
+    let branch = required(&done, "branch")?.to_owned();
+    assert_eq!(read(&second, "a"), "one\n");
+    assert!(!second.cwd.join("b").exists());
+    let runs = "SELECT count(*) FROM runs WHERE thread=?";
+    assert_eq!(chat.count(runs, &chat.thread)?, 1);
+    assert_eq!(chat.count(runs, &branch)?, 1);
+    // The next request of this chat no longer contains the rewound turn.
+    let input = request_input(&chat, &first.id)?;
+    assert!(
+        input.contains("First.") && !input.contains("Second."),
+        "{input}"
+    );
+    let view = chat
+        .command("snapshot", json!({"thread":chat.thread}))
+        .await?;
+    assert_eq!(view["rewind"]["id"], done["id"]);
+    assert!(!view["events"].to_string().contains("Second."));
+
+    let undone = chat
+        .command("rewind.undo", json!({"id":done["id"]}))
+        .await?;
+    assert_eq!(undone["conflicts"], json!([]));
+    assert_eq!(
+        (read(&second, "a"), read(&second, "b")),
+        ("two\n".into(), "new\n".into())
+    );
+    assert_eq!(chat.count(runs, &chat.thread)?, 2);
+    assert_eq!(
+        chat.count("SELECT count(*) FROM threads WHERE id=?", &branch)?,
+        0
+    );
+    let input = request_input(&chat, &second.id)?;
+    assert!(input.contains("First.") && input.contains("Second."));
+    Ok(())
+}
+
+#[tokio::test]
+async fn undo_keeps_later_edits_and_later_turns() -> Result<()> {
+    let (chat, _, second) = two_turns().await?;
+    let event = chat.event_id(&second.id)?;
+    let done = chat
+        .command(
+            "rewind.apply",
+            json!({"thread":chat.thread,"event":event,"files":true}),
+        )
+        .await?;
+    std::fs::write(second.cwd.join("a"), "mine\n")?;
+    let third = chat.start(json!([["Third."]])).await?;
+    chat.stopped(&third.id).await?;
+    let undone = chat
+        .command("rewind.undo", json!({"id":done["id"]}))
+        .await?;
+    assert_eq!(undone["conflicts"], json!(["a"]));
+    assert_eq!(
+        (read(&second, "a"), read(&second, "b")),
+        ("mine\n".into(), "new\n".into())
+    );
+    let kept = required(&undone, "kept")?;
+    assert_eq!(
+        chat.count("SELECT count(*) FROM runs WHERE thread=?", kept)?,
+        1
+    );
+    assert_eq!(
+        chat.count("SELECT count(*) FROM runs WHERE thread=?", &chat.thread)?,
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rewind_is_refused_while_work_is_active() -> Result<()> {
+    let (chat, _, second) = two_turns().await?;
+    let event = chat.event_id(&second.id)?;
+    let third = chat.start(json!([[bash("touch began; sleep 30")]])).await?;
+    chat.until(|| third.cwd.join("began").exists()).await?;
+    let args = json!({"thread":chat.thread,"event":event,"files":true});
+    let preview = chat.command("rewind.preview", args.clone()).await?;
+    assert!(preview["blocked"].is_string(), "{preview}");
+    assert!(chat.command("rewind.apply", args).await.is_err());
+    assert_eq!(read(&second, "a"), "two\n");
+    chat.command("cancel", json!({"run":third.id})).await?;
+    chat.stopped(&third.id).await?;
+    Ok(())
+}

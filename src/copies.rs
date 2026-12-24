@@ -166,6 +166,29 @@ async fn retire_copy(app: &Service, id: &str, layout: &Layout, discard: bool) ->
     }
 }
 
+/// Each file with the digest of the version the owner saw.
+fn reviewed(a: &Value) -> Result<Vec<(String, String)>> {
+    let files = a["files"]
+        .as_array()
+        .context("Expected files")?
+        .iter()
+        .map(|f| {
+            Ok((
+                required(f, "path")?.to_owned(),
+                required(f, "digest")?.to_owned(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(files.len() <= 5000, "Too many files");
+    Ok(files)
+}
+
+fn skipped(list: Vec<(String, String)>) -> Vec<Value> {
+    list.into_iter()
+        .map(|(path, reason)| json!({"path":path,"reason":reason}))
+        .collect()
+}
+
 pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
     let id = required(a, "project")?.to_owned();
     let path = match a["folder"].as_str() {
@@ -201,30 +224,34 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
         }
         "project.apply" => {
             ensure!(has_copy, "This project has no working copy");
-            let files = a["files"]
-                .as_array()
-                .context("Expected files")?
-                .iter()
-                .map(|f| {
-                    Ok((
-                        required(f, "path")?.to_owned(),
-                        required(f, "digest")?.to_owned(),
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            ensure!(files.len() <= 5000, "Too many files");
+            let files = reviewed(a)?;
             let lock = project_lock(&id);
             let done = tokio::task::spawn_blocking(move || {
                 let _guard = lock.lock();
                 copy::apply(&layout, &files)
             })
             .await??;
-            let skipped: Vec<Value> = done
-                .skipped
-                .into_iter()
-                .map(|(path, reason)| json!({"path":path,"reason":reason}))
-                .collect();
-            json!({"applied":done.applied,"skipped":skipped})
+            json!({"applied":done.applied,"skipped":skipped(done.skipped)})
+        }
+        "project.discard" if a["files"].is_array() => {
+            ensure!(has_copy, "This project has no working copy");
+            let files = reviewed(a)?;
+            // A running task must not have its files change underneath it, so
+            // take the project lock before releasing the database.
+            let (service, project) = (app.clone(), id.clone());
+            let done = tokio::task::spawn_blocking(move || {
+                let db = service.db.lock();
+                ensure!(
+                    !active(&db, &project)?,
+                    "Stop the tasks in this project before discarding its changes"
+                );
+                let lock = project_lock(&project);
+                let _guard = lock.lock();
+                drop(db);
+                copy::discard(&layout, &files)
+            })
+            .await??;
+            json!({"discarded":done.applied,"skipped":skipped(done.skipped)})
         }
         "project.discard" => {
             retire_copy(app, &id, &layout, true).await?;

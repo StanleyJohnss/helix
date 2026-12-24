@@ -65,6 +65,9 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         "project.changes" | "project.apply" | "project.discard" | "project.trust" => {
             return copies::command(app, cmd, a).await;
         }
+        "rewind.preview" | "rewind.apply" | "rewind.undo" => {
+            return rewind::command(app, cmd, a).await;
+        }
         "run.thread" => {
             return one(
                 &app.db.lock(),
@@ -252,6 +255,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         }
     }
     if matches!(cmd, "thread.delete" | "project.delete") {
+        rewind::prune(app)?;
         tips::prune(app)?;
         helix_memory::collect(&app.db.lock(), &app.root)?;
     }
@@ -587,6 +591,10 @@ fn compact_context(app: &Service, db: &Connection, args: &Value) -> Result<Value
 
 pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Result<Value> {
     let thread = required(a, "thread")?;
+    ensure!(
+        !app.rewinding.lock().contains(thread),
+        "This chat is being rewound. Try again in a moment."
+    );
     let text = uploads::text(a)?;
     let selected = documents::context::parse(a)?;
     let prior = rows(
@@ -855,8 +863,12 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
         .or_else(|| (a["draft"] != true).then(|| threads.first()).flatten())
         .map(|t| s(&t["id"]));
     let previous = a["cursor"].as_i64().unwrap_or_default();
+    // Rewinding removes rows, which a delta cannot express.
     let mut after = a["after_event"].as_i64().filter(|n| {
-        *n > 0 && thread == a["thread"].as_str() && (app.instance..cursor).contains(&previous)
+        *n > 0
+            && thread == a["thread"].as_str()
+            && (app.instance..cursor).contains(&previous)
+            && previous >= app.rewound.load(Ordering::Acquire)
     });
     let page = history::snapshot(&db, thread, &mut after, previous, a["windowed"] == true)?;
     // Only the native window opts in. A page reset or a service restart
@@ -956,6 +968,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     // Move large arrays into the reply. json! on an existing Value tree
     // serializes every string and map into a second allocation.
     reply["projects"] = Value::Array(projects);
+    reply["rewind"] = thread.map_or(Value::Null, |id| rewind::latest(app, id));
     reply["threads"] = Value::Array(threads);
     reply["runs"] = Value::Array(runs);
     reply["events"] = Value::Array(page.events);

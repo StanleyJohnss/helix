@@ -359,6 +359,7 @@ struct HelixRow: Identifiable {
         GeometryReader { area in
             let usage = HelixUsageControl(session: session, selected: $meter)
             VStack(spacing: 0) {
+                HelixRewindBanner(session: session, threadID: threadID)
                 Group {
                     if session.runs.isEmpty {
                         emptyChat
@@ -373,6 +374,7 @@ struct HelixRow: Identifiable {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlayPreferenceValue(MeterAnchors.self) { anchors in usage.panel(anchors) }
+            .sheet(item: $session.rewindTarget) { HelixRewindSheet(session: session, target: $0) }
         }
     }
 
@@ -626,6 +628,7 @@ struct HelixRow: Identifiable {
         case .user:
             HelixUserMessage(text: item.string("text"), files: Self.sent(item),
                              places: HelixSession.places(item))
+                .modifier(HelixRewindAction(session: session, row: row))
         case .header(let disclosure):
             if disclosure {
                 let open = expanded[row.owner] == true
