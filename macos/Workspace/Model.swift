@@ -69,6 +69,14 @@ struct HelixSelection: Equatable {
     func find(_ query: String, step: Int) async -> (count: Int, index: Int)
     func zoom(_ step: Int)
     func clearSelection()
+    /// Applies an edit still being typed.
+    func commit() async
+    func close()
+}
+
+extension HelixDocumentViewer {
+    func commit() async {}
+    func close() {}
 }
 
 /// Astra's unreviewed work, or a comparison the user asked for.
@@ -123,6 +131,10 @@ struct HelixReview: Equatable {
     @Published var thumbnails = false
 
     weak var viewer: HelixDocumentViewer?
+    /// The viewer page, kept while the tab is open.
+    var page: HelixDocumentViewer?
+    /// The version the viewer shows, which its edits are based on.
+    private var base = ""
     var service: HelixDocumentService?
     var thread: () -> String? = { nil }
 
@@ -154,6 +166,8 @@ struct HelixReview: Equatable {
     }
 
     func stop() {
+        page?.close()
+        page = nil
         watcher?.stop()
         watcher = nil
         opening?.cancel()
@@ -204,6 +218,7 @@ struct HelixReview: Equatable {
             load = .unreadable(failure ?? "Helix couldn’t read this file.")
             return
         }
+        base = version
         load = .ready
         revision += 1
         await updateReview()
@@ -227,10 +242,12 @@ struct HelixReview: Equatable {
             if date != modified { modified = date; revision += 1 }
             return
         }
-        let before = version
         modified = date
+        guard (reply["document"] as? [String: Any])?.string("version") != version else { apply(reply); return }
+        // What is being typed belongs to the old version, so it goes first and is held.
+        await commit()
+        let before = version
         apply(reply)
-        guard version != before else { return }
         remember(before)
         await reload()
     }
@@ -238,6 +255,12 @@ struct HelixReview: Equatable {
     private func reload() async {
         selection = nil
         await read()
+    }
+
+    /// Applies what is being typed and waits until it is saved.
+    func commit() async {
+        await page?.commit()
+        await edits?.value
     }
 
     private func remember(_ before: String) {
@@ -260,13 +283,14 @@ struct HelixReview: Equatable {
 
     private func apply(changes: [[String: Any]]) async {
         guard let service else { return }
-        let base = version
+        let base = self.base
         var args: [String: Any] = ["path": path, "base": base, "changes": changes]
         args["thread"] = thread()
         do {
             guard let reply = try await service.send("document.edit", args) as? [String: Any]
             else { throw CocoaError(.coderReadCorrupt) }
             apply(reply)
+            self.base = version
             remember(base)
             held = nil
             await reload()
@@ -298,7 +322,7 @@ struct HelixReview: Equatable {
     func redo() async { await step(undoing: false) }
 
     private func step(undoing: Bool) async {
-        await edits?.value
+        await commit()
         guard let target = undoing ? undoStack.last : redoStack.last else { return }
         let before = version
         guard await restore(target, record: false) else { return }
@@ -315,6 +339,7 @@ struct HelixReview: Equatable {
     @discardableResult
     func restore(_ target: String, record: Bool = true) async -> Bool {
         guard let service else { return false }
+        await commit()
         let before = version
         do {
             var args: [String: Any] = ["path": path, "version": target]
@@ -411,8 +436,13 @@ struct HelixReview: Equatable {
         guard let viewer else { return }
         Task {
             let result = await viewer.find(query, step: step)
-            found = query.isEmpty ? "" : result.count == 0 ? "No matches" : "\(result.index + 1) of \(result.count)"
+            if query.isEmpty { found = "" } else { setFound(count: result.count, index: result.index) }
         }
+    }
+
+    /// `index` counts from 1. A long sheet reports again as rows arrive.
+    func setFound(count: Int, index: Int) {
+        found = count == 0 ? "No matches" : "\(index) of \(count)"
     }
 
     /// Cell windows the page asks for while scrolling.

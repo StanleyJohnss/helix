@@ -654,6 +654,11 @@ V.views.sheet = {
   },
 
   commit() {
+    // The formula bar holds its own pending text.
+    if (this.bars && this.input.value !== this.bars.text) {
+      this.write(this.bars.sheet, this.bars.cell, this.input.value)
+      this.bars.text = this.input.value
+    }
     if (!this.editing) return
     const { field, cell, text, sheet } = this.editing, value = field.value
     this.stop()

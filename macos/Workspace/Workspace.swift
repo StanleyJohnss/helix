@@ -127,12 +127,22 @@ private struct HelixWorkspaceState: Codable {
     }
 
     func select(_ tab: HelixDocumentTab?) {
-        if selected !== tab { selected = tab }
+        if selected !== tab {
+            if let old = selected { Task { await old.commit() } }
+            selected = tab
+        }
         if let tab {
             fresh.remove(tab.id)
             tab.start()
         }
         save()
+    }
+
+    /// Web tabs take their place in the strip as they open.
+    func added(_ id: String) { order.append(id) }
+    func removed(_ id: String) {
+        order.removeAll { $0 == id }
+        fresh.remove(id)
     }
 
     func seen(_ id: String) { if fresh.contains(id) { fresh.remove(id) } }
@@ -151,7 +161,10 @@ private struct HelixWorkspaceState: Codable {
     func close(_ tab: HelixDocumentTab, web: [String]) -> String? {
         let ids = strip(web)
         let next = HelixTabStrip.neighbor(ids, closing: tab.id)
-        tab.stop()
+        Task {
+            await tab.commit()
+            tab.stop()
+        }
         note(tab.path)
         documents.removeAll { $0 === tab }
         order = ids.filter { $0 != tab.id }
@@ -184,6 +197,13 @@ private struct HelixWorkspaceState: Codable {
 
     // MARK: Persistence
 
+    var hasPages: Bool { documents.contains { $0.page != nil } }
+
+    /// Saves what is being typed in any open document.
+    func commit() async {
+        for tab in documents { await tab.commit() }
+    }
+
     /// Restores the open documents and saves later changes under `root`.
     func restore(from root: URL) {
         mediaRoot = root
@@ -194,7 +214,6 @@ private struct HelixWorkspaceState: Codable {
         recents = state.recents
         for item in state.tabs.sorted(by: { $0.index < $1.index }) where document(at: item.path) == nil {
             let tab = make(item.path, location: item.location)
-            if !item.location.isEmpty { tab.go(to: item.location) }
             documents.append(tab)
             order.insert(tab.id, at: min(item.index, order.count))
         }

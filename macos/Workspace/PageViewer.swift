@@ -94,7 +94,7 @@ final class HelixMediaScheme: NSObject, WKURLSchemeHandler {
 }
 
 private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
-    weak var owner: HelixPageContainer.Coordinator?
+    weak var owner: HelixPage?
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         MainActor.assumeIsolated {
             if let body = message.body as? [String: Any] { owner?.receive(body) }
@@ -117,16 +117,16 @@ struct HelixPageContainer: NSViewRepresentable {
                                 reduceMotion: reduceMotion, size: type.size)
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> NSView { NSView() }
 
-    func makeNSView(context: Context) -> WKWebView { context.coordinator.make() }
-
-    func updateNSView(_ view: WKWebView, context: Context) {
-        context.coordinator.parent = self
-        context.coordinator.update(theme)
+    func updateNSView(_ host: NSView, context: Context) {
+        let page = tab.page as? HelixPage ?? HelixPage(tab)
+        page.workspace = workspace
+        page.openLink = openLink
+        page.comment = comment
+        page.attach(to: host)
+        page.update(theme)
     }
-
-    static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) { coordinator.close() }
 
     /// No request may leave the Mac. Only the two scheme hosts load.
     static let rules = """
@@ -135,198 +135,233 @@ struct HelixPageContainer: NSViewRepresentable {
      {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}},
      {"trigger":{"url-filter":"^blob:"},"action":{"type":"ignore-previous-rules"}}]
     """
+}
 
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, HelixDocumentViewer {
-        var parent: HelixPageContainer
-        private(set) var web: WKWebView?
-        private var ready = false
-        private var revision = -1
-        private var comments: [HelixComment] = []
-        private var changes: [String]?
-        private var token = 0
-        private var sent: NSDictionary?
-        private var theme: [String: Any] = [:]
-        private var scale = 1.0
+/// One web view per tab. It outlives the SwiftUI views so the page keeps its
+/// scroll, sheet, selection and half typed edit while another tab is shown.
+@MainActor final class HelixPage: NSObject, WKNavigationDelegate, HelixDocumentViewer {
+    var workspace: HelixWorkspace?
+    var openLink: (URL) -> Void = { _ in }
+    var comment: (HelixSelection) -> Void = { _ in }
+    private var web: WKWebView?
+    private var loaded = false
+    private var ready = false
+    private var revision = -1
+    private var comments: [HelixComment] = []
+    private var changes: [String]?
+    private var token = 0
+    private var sent: NSDictionary?
+    private var theme: [String: Any] = [:]
+    private var scale = 1.0
 
-        private var tab: HelixDocumentTab { parent.tab }
+    private unowned let tab: HelixDocumentTab
 
-        init(_ parent: HelixPageContainer) { self.parent = parent }
+    init(_ tab: HelixDocumentTab) {
+        self.tab = tab
+        super.init()
+        web = make()
+        tab.page = self
+        tab.viewer = self
+    }
 
-        func make() -> WKWebView {
-            let config = WKWebViewConfiguration()
-            config.websiteDataStore = .nonPersistent()
-            let messages = HelixViewerMessages()
-            messages.owner = self
-            config.userContentController.add(messages, name: "workspace")
-            let tab = self.tab
-            let scheme = HelixMediaScheme(
-                viewer: Bundle.main.resourceURL?.appendingPathComponent("Viewer", isDirectory: true),
-                image: tab.kind == .image ? tab.url : nil,
-                media: { [weak tab] in MainActor.assumeIsolated { tab?.mediaFolder } })
-            config.setURLSchemeHandler(scheme, forURLScheme: "helix-media")
-            let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 500), configuration: config)
-            view.navigationDelegate = self
-            view.underPageBackgroundColor = NSColor(Color.helixSidebar)
-            view.setValue(false, forKey: "drawsBackground")
-            view.unregisterDraggedTypes()
-            view.setAccessibilityLabel(tab.name)
-            web = view
-            tab.viewer = self
-            // Load only once the block list is in place.
-            WKContentRuleListStore.default().compileContentRuleList(
-                forIdentifier: "helix-viewer", encodedContentRuleList: HelixPageContainer.rules) { [weak self] list, _ in
-                guard let self, let web = self.web, let list else {
-                    self?.tab.notice = "Helix couldn’t prepare the viewer."
-                    return
-                }
-                web.configuration.userContentController.add(list)
-                web.load(URLRequest(url: URL(string: "helix-media://viewer/index.html")!))
-            }
-            return view
-        }
+    func attach(to host: NSView) {
+        guard let web, web.superview !== host else { return }
+        web.frame = host.bounds
+        web.autoresizingMask = [.width, .height]
+        host.addSubview(web)
+    }
 
-        func close() {
-            web?.configuration.userContentController.removeScriptMessageHandler(forName: "workspace")
-            web?.stopLoading()
-            if tab.viewer === self { tab.viewer = nil }
-        }
-
-        private func call(_ source: String, _ arguments: [String: Any]) {
-            web?.callAsyncJavaScript(source, arguments: arguments, in: nil, in: .page, completionHandler: nil)
-        }
-
-        func update(_ theme: [String: Any]) {
-            self.theme = theme
-            guard ready, let model = tab.model else { return }
-            let places = tab.review?.places
-            if revision != tab.revision {
-                revision = tab.revision
-                var options: [String: Any] = ["theme": theme, "editable": tab.editable,
-                                              "comments": tab.comments.map(\.wire)]
-                if !tab.location.isEmpty { options["at"] = tab.location }
-                call("workspace.load(model, options)", ["model": model, "options": options])
-                sent = theme as NSDictionary
-                comments = tab.comments
-                changes = nil
-                token = tab.reveal?.token ?? 0
-                if let review = tab.review {
-                    changes = review.places
-                    call("workspace.changes(list)", ["list": review.differences])
-                }
-                if scale != 1 { call("workspace.zoom(scale)", ["scale": scale]) }
+    private func make() -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let messages = HelixViewerMessages()
+        messages.owner = self
+        config.userContentController.add(messages, name: "workspace")
+        let scheme = HelixMediaScheme(
+            viewer: Bundle.main.resourceURL?.appendingPathComponent("Viewer", isDirectory: true),
+            image: tab.kind == .image ? tab.url : nil,
+            media: { [weak tab] in MainActor.assumeIsolated { tab?.mediaFolder } })
+        config.setURLSchemeHandler(scheme, forURLScheme: "helix-media")
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 500), configuration: config)
+        view.navigationDelegate = self
+        view.underPageBackgroundColor = NSColor(Color.helixSidebar)
+        view.setValue(false, forKey: "drawsBackground")
+        view.unregisterDraggedTypes()
+        view.setAccessibilityLabel(tab.name)
+        // Load only once the block list is in place.
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "helix-viewer", encodedContentRuleList: HelixPageContainer.rules) { [weak self] list, _ in
+            guard let self, let web = self.web else { return }
+            guard let list else {
+                self.tab.notice = "Helix couldn’t prepare the viewer."
                 return
             }
-            if sent != theme as NSDictionary {
-                sent = theme as NSDictionary
-                call("workspace.theme(theme)", ["theme": theme])
-            }
-            if comments != tab.comments {
-                comments = tab.comments
-                call("workspace.comments(list)", ["list": comments.map(\.wire)])
-            }
-            if changes != places {
-                changes = places
-                call("workspace.changes(list)", ["list": tab.review?.differences ?? []])
-            }
+            web.configuration.userContentController.add(list)
+            web.load(URLRequest(url: URL(string: "helix-media://viewer/index.html")!))
+        }
+        return view
+    }
+
+    func close() {
+        web?.configuration.userContentController.removeScriptMessageHandler(forName: "workspace")
+        web?.stopLoading()
+        web?.removeFromSuperview()
+        web = nil
+    }
+
+    /// Applies a pending edit and returns once it has arrived.
+    func commit() async {
+        guard ready else { return }
+        _ = try? await web?.callAsyncJavaScript("workspace.commit()", contentWorld: .page)
+    }
+
+    private func call(_ source: String, _ arguments: [String: Any]) {
+        web?.callAsyncJavaScript(source, arguments: arguments, in: nil, in: .page, completionHandler: nil)
+    }
+
+    func update(_ theme: [String: Any]) {
+        self.theme = theme
+        guard ready, let model = tab.model else { return }
+        let places = tab.review?.places
+        if revision != tab.revision {
+            revision = tab.revision
+            var options: [String: Any] = ["theme": theme, "editable": tab.editable,
+                                          "comments": tab.comments.map(\.wire)]
             if let reveal = tab.reveal, reveal.token != token {
-                token = reveal.token
-                call("workspace.show(at)", ["at": reveal.at])
+                options["at"] = reveal.at
+            } else if !loaded && !tab.location.isEmpty {
+                // A restored position is where the reader was, not a request for the source.
+                options["at"] = tab.location
+                options["source"] = false
             }
-        }
-
-        static func rect(_ value: Any?) -> CGRect? {
-            guard let value = value as? [String: Any] else { return nil }
-            func number(_ key: String) -> CGFloat { CGFloat((value[key] as? NSNumber)?.doubleValue ?? 0) }
-            return CGRect(x: number("x"), y: number("y"), width: number("w"), height: number("h"))
-        }
-
-        func receive(_ message: [String: Any]) {
-            switch message.string("type") {
-            case "ready":
-                ready = true
-                revision = -1
-                update(theme)
-            case "selection":
-                if let at = message["at"] as? String, let rect = Self.rect(message["rect"]) {
-                    tab.selection = HelixSelection(at: at, text: message.string("text"), rect: rect)
-                } else {
-                    tab.selection = nil
-                }
-            case "menu":
-                if let at = message["at"] as? String, let rect = Self.rect(message["rect"]) {
-                    let selection = HelixSelection(at: at, text: message.string("text"), rect: rect)
-                    tab.selection = selection
-                    menu(selection)
-                }
-            case "edit":
-                let changes = message.rows("changes")
-                if changes.isEmpty && message.flag("undo") { Task { await tab.undo() } }
-                else { tab.edit(changes) }
-            case "copy":
-                HelixFormat.copy(message.string("text"))
-            case "comment":
-                tab.openComment = message.string("id")
-            case "cells":
-                let sheet = message.string("sheet")
-                let from = Int(message.number("from")), to = Int(message.number("to"))
-                Task {
-                    if let payload = await tab.cells(sheet: sheet, from: from, to: to) {
-                        call("workspace.cells(sheet, payload)", ["sheet": sheet, "payload": payload])
-                    }
-                }
-            case "position":
-                tab.location = message.string("at")
-                tab.position = message.string("label")
-            case "link":
-                if let url = URL(string: message.string("url")),
-                   ["http", "https", "helix-doc"].contains(url.scheme?.lowercased() ?? "") { parent.openLink(url) }
-            case "change":
-                tab.changeSeen(Int(message.number("index")))
-            default:
-                break
+            // A reload applies what is being typed first, then the page keeps its own place.
+            call(loaded ? "workspace.commit(); workspace.load(model, options)" : "workspace.load(model, options)",
+                 ["model": model, "options": options])
+            loaded = true
+            sent = theme as NSDictionary
+            comments = tab.comments
+            changes = nil
+            token = tab.reveal?.token ?? 0
+            if let review = tab.review {
+                changes = review.places
+                call("workspace.changes(list)", ["list": review.differences])
             }
+            if scale != 1 { call("workspace.zoom(scale)", ["scale": scale]) }
+            return
         }
+        if sent != theme as NSDictionary {
+            sent = theme as NSDictionary
+            call("workspace.theme(theme)", ["theme": theme])
+        }
+        if comments != tab.comments {
+            comments = tab.comments
+            call("workspace.comments(list)", ["list": comments.map(\.wire)])
+        }
+        if changes != places {
+            changes = places
+            call("workspace.changes(list)", ["list": tab.review?.differences ?? []])
+        }
+        if let reveal = tab.reveal, reveal.token != token {
+            token = reveal.token
+            call("workspace.show(at)", ["at": reveal.at])
+        }
+    }
 
-        private func menu(_ selection: HelixSelection) {
-            guard let web else { return }
-            let menu = NSMenu()
-            let workspace = parent.workspace, tab = self.tab, comment = parent.comment
-            menu.addItem(HelixMenuItem("Ask Astra") {
-                workspace.ask(HelixContext(path: tab.path, title: tab.name, at: selection.at, quote: selection.text), nil)
-            })
-            menu.addItem(HelixMenuItem("Comment") { comment(selection) })
-            menu.addItem(HelixMenuItem("Copy") { HelixFormat.copy(selection.text) })
-            let y = web.isFlipped ? selection.rect.maxY : web.bounds.height - selection.rect.maxY
-            menu.popUp(positioning: nil, at: NSPoint(x: selection.rect.minX, y: y), in: web)
-        }
+    static func rect(_ value: Any?) -> CGRect? {
+        guard let value = value as? [String: Any] else { return nil }
+        func number(_ key: String) -> CGFloat { CGFloat((value[key] as? NSNumber)?.doubleValue ?? 0) }
+        return CGRect(x: number("x"), y: number("y"), width: number("w"), height: number("h"))
+    }
 
-        func find(_ query: String, step: Int) async -> (count: Int, index: Int) {
-            guard ready, let value = try? await web?.callAsyncJavaScript(
-                "return workspace.find(query, step)", arguments: ["query": query, "step": step], contentWorld: .page),
-                  let result = value as? [String: Any] else { return (0, 0) }
-            return (Int(result.number("count")), Int(result.number("index")))
+    func receive(_ message: [String: Any]) {
+        switch message.string("type") {
+        case "ready":
+            ready = true
+            loaded = false
+            revision = -1
+            update(theme)
+        case "selection":
+            if let at = message["at"] as? String, let rect = Self.rect(message["rect"]) {
+                tab.selection = HelixSelection(at: at, text: message.string("text"), rect: rect)
+            } else {
+                tab.selection = nil
+            }
+        case "menu":
+            if let at = message["at"] as? String, let rect = Self.rect(message["rect"]) {
+                let selection = HelixSelection(at: at, text: message.string("text"), rect: rect)
+                tab.selection = selection
+                menu(selection)
+            }
+        case "edit":
+            let changes = message.rows("changes")
+            if changes.isEmpty && message.flag("undo") { Task { await tab.undo() } }
+            else { tab.edit(changes) }
+        case "copy":
+            HelixFormat.copy(message.string("text"))
+        case "comment":
+            tab.openComment = message.string("id")
+        case "cells":
+            let sheet = message.string("sheet")
+            let from = Int(message.number("from")), to = Int(message.number("to"))
+            Task {
+                if let payload = await tab.cells(sheet: sheet, from: from, to: to) {
+                    call("workspace.cells(sheet, payload)", ["sheet": sheet, "payload": payload])
+                }
+            }
+        case "found":
+            tab.setFound(count: Int(message.number("count")), index: Int(message.number("index")))
+        case "position":
+            tab.location = message.string("at")
+            tab.position = message.string("label")
+        case "link":
+            if let url = URL(string: message.string("url")),
+               ["http", "https", "helix-doc"].contains(url.scheme?.lowercased() ?? "") { openLink(url) }
+        case "change":
+            tab.changeSeen(Int(message.number("index")))
+        default:
+            break
         }
+    }
 
-        func zoom(_ step: Int) {
-            scale = step == 0 ? 1 : min(3, max(0.5, ((scale + Double(step) * 0.1) * 10).rounded() / 10))
-            call("workspace.zoom(scale)", ["scale": scale])
-        }
+    private func menu(_ selection: HelixSelection) {
+        guard let web, let workspace else { return }
+        let menu = NSMenu()
+        let tab = self.tab, comment = self.comment
+        menu.addItem(HelixMenuItem("Ask Astra") {
+            workspace.ask(HelixContext(path: tab.path, title: tab.name, at: selection.at, quote: selection.text), nil)
+        })
+        menu.addItem(HelixMenuItem("Comment") { comment(selection) })
+        menu.addItem(HelixMenuItem("Copy") { HelixFormat.copy(selection.text) })
+        let y = web.isFlipped ? selection.rect.maxY : web.bounds.height - selection.rect.maxY
+        menu.popUp(positioning: nil, at: NSPoint(x: selection.rect.minX, y: y), in: web)
+    }
 
-        func clearSelection() {
-            tab.selection = nil
-            call("getSelection().removeAllRanges()", [:])
-        }
+    func find(_ query: String, step: Int) async -> (count: Int, index: Int) {
+        guard ready, let value = try? await web?.callAsyncJavaScript(
+            "return workspace.find(query, step)", arguments: ["query": query, "step": step], contentWorld: .page),
+              let result = value as? [String: Any] else { return (0, 0) }
+        return (Int(result.number("count")), Int(result.number("index")))
+    }
 
-        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            let url = action.request.url
-            decisionHandler(url?.scheme == "helix-media" && url?.host == "viewer" ? .allow : .cancel)
-        }
+    func zoom(_ step: Int) {
+        scale = step == 0 ? 1 : min(3, max(0.5, ((scale + Double(step) * 0.1) * 10).rounded() / 10))
+        call("workspace.zoom(scale)", ["scale": scale])
+    }
 
-        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            ready = false
-            webView.reload()
-        }
+    func clearSelection() {
+        tab.selection = nil
+        call("getSelection().removeAllRanges()", [:])
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let url = action.request.url
+        decisionHandler(url?.scheme == "helix-media" && url?.host == "viewer" ? .allow : .cancel)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        ready = false
+        webView.reload()
     }
 }
 

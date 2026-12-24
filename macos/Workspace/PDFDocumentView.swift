@@ -317,7 +317,7 @@ struct HelixPDFContainer: NSViewRepresentable {
             } else {
                 view.clearSelection()
             }
-            return (matches.count, max(0, match))
+            return (matches.count, matches.isEmpty ? 0 : match + 1)
         }
 
         func zoom(_ step: Int) {

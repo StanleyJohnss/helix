@@ -252,6 +252,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             }
         }
         tabs.append(tab)
+        workspace.added(tab.id)
         if select || current == nil {
             current = tab
             if select { workspace.select(nil) }
@@ -264,7 +265,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         tab.stop()
         tabs.removeAll { $0 === tab }
         if current === tab { current = tabs.last }
-        workspace.seen(tab.id)
+        workspace.removed(tab.id)
         if tabs.isEmpty {
             if !workspace.documents.isEmpty {
                 if workspace.selected == nil { workspace.select(workspace.documents.last) }

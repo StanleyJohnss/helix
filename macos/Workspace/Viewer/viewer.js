@@ -269,7 +269,9 @@ const V = {
   bounds(targets) {
     let box = null
     for (const target of targets) {
-      const r = target.getBoundingClientRect()
+      let r = target.getBoundingClientRect()
+      // WebKit gives no box inside a row it has not painted, so take the row.
+      if (!r.width && !r.height && target instanceof Range) r = target.startContainer.parentElement?.closest('.row')?.getBoundingClientRect() ?? r
       if (!r.width && !r.height) continue
       box = box ? { left: Math.min(box.left, r.left), top: Math.min(box.top, r.top), right: Math.max(box.right, r.right), bottom: Math.max(box.bottom, r.bottom) }
         : { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
@@ -334,7 +336,7 @@ const V = {
     if (!found.ranges.length) return { count: 0, index: 0 }
     if (found.index < 0) {
       const top = V.stage.getBoundingClientRect().top
-      const next = found.ranges.findIndex(range => range.getBoundingClientRect().bottom > top)
+      const next = found.ranges.findIndex(range => V.bounds([range])?.bottom > top)
       found.index = next < 0 ? 0 : next
     } else found.index = (found.index + step + found.ranges.length) % found.ranges.length
     CSS.highlights.set('found', new Highlight(...found.ranges))

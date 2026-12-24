@@ -238,6 +238,27 @@ enum HelixRestartError: LocalizedError {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    /// An edit still being typed in a document is saved before quitting.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let workspace = HelixBrowserBroker.shared.workspace
+        guard workspace.hasPages else { return .terminateNow }
+        var done = false
+        let finish = { @MainActor in
+            guard !done else { return }
+            done = true
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        Task { @MainActor in
+            await workspace.commit()
+            finish()
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            finish()
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         HelixBrowserBroker.shared.suspendInput()
         HelixBrowserBroker.shared.workspace.flush()
