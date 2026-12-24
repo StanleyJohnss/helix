@@ -150,6 +150,8 @@ struct HelixPageContainer: NSViewRepresentable {
     private var comments: [HelixComment] = []
     private var changes: [String]?
     private var token = 0
+    /// The failed saves the page has been redrawn after.
+    private var redrawn = 0
     private var sent: NSDictionary?
     private var theme: [String: Any] = [:]
     private var scale = 1.0
@@ -240,8 +242,12 @@ struct HelixPageContainer: NSViewRepresentable {
         if revision != tab.revision {
             revision = tab.revision
             var options: [String: Any] = ["theme": theme, "editable": tab.editable,
-                                          "comments": tab.comments.map(\.wire), "version": tab.shown]
-            tab.shows(tab.shown)
+                                          "comments": tab.comments.map(\.wire), "version": tab.shown,
+                                          "load": tab.nextLoad()]
+            if redrawn != tab.failures {
+                redrawn = tab.failures
+                options["reset"] = true
+            }
             if let reveal = tab.reveal, reveal.token != token {
                 options["at"] = reveal.at
             } else if !loaded && !tab.location.isEmpty {
@@ -330,7 +336,7 @@ struct HelixPageContainer: NSViewRepresentable {
         case "edit":
             let changes = message.rows("changes")
             if changes.isEmpty && message.flag("undo") { Task { await tab.undo() } }
-            else { tab.edit(changes, from: message["version"] as? String) }
+            else { tab.edit(changes, from: message["version"] as? String, load: (message["load"] as? NSNumber)?.intValue) }
         case "notice":
             tab.notice = String(message.string("text").prefix(300))
         case "editing":
