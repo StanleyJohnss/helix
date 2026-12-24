@@ -320,6 +320,20 @@ import SwiftUI
               case .flow(let states) = MarkdownDiagram.parse("stateDiagram-v2\n[*] --> Idle\nIdle --> Busy: start\nBusy --> [*]"), states.nodes.count == 4,
               MarkdownDiagram.parse("gantt\ntitle x") == nil, MarkdownDiagram.parse("graph TD\nA[broken") == nil,
               MarkdownDiagram.parse("") == nil, MarkdownDiagram.parse("pie\n\"A\": -1") == nil else { fail("A sequence, state or unsupported diagram was read incorrectly.") }
+        let hostile = Date()
+        guard MarkdownDiagram.parse("pie\n\"a\": 1e999") == nil, MarkdownDiagram.parse("pie\n\"a\": nan") == nil,
+              MarkdownDiagram.parse("xychart-beta\nbar [1, inf]") == nil else { fail("A chart accepted a number that cannot be drawn.") }
+        let crowd = Array(repeating: "a", count: 1_000).joined(separator: "&")
+        guard MarkdownDiagram.parse("graph TD\n\(crowd)-->\(crowd)") == nil else { fail("A flowchart accepted too many edges.") }
+        for formula in ["a" + String(repeating: "^1", count: 1_000), String(repeating: "\\sqrt", count: 1_000), String(repeating: "\\frac{", count: 1_000),
+                        String(repeating: "x", count: 9_000)] {
+            guard case .text(formula, _) = MarkdownMath.parse(formula) else { fail("A formula nested without a limit.") }
+        }
+        let deep = String(repeating: "\\sqrt{x+", count: 11) + String(repeating: "}", count: 11)
+        guard case .root = MarkdownMath.parse(deep) else { fail("A formula of ordinary depth was given up.") }
+        guard let formula = ImageRenderer(content: MarkdownFormula(source: deep, commentary: false).frame(width: 600)).nsImage, formula.size.height > 0 else { fail("A deep formula did not draw.") }
+        _ = HelixMarkdown.parse(String(repeating: "<b>x ", count: 2_000))
+        guard Date().timeIntervalSince(hostile) < 3 else { fail("Hostile Markdown took \(Date().timeIntervalSince(hostile)) s.") }
     }
 
     static func verifyCallouts() {

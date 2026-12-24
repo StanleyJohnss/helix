@@ -110,6 +110,7 @@ struct HelixPDFContainer: NSViewRepresentable {
         private var matches: [PDFSelection] = []
         private var query = ""
         private var match = 0
+        private var located: [String: PDFSelection?] = [:]
 
         init(_ tab: HelixDocumentTab) {
             self.tab = tab
@@ -154,6 +155,7 @@ struct HelixPDFContainer: NSViewRepresentable {
         }
 
         func close() {
+            view.document?.cancelFindString()
             observers.forEach(NotificationCenter.default.removeObserver)
             observers = []
             if tab.viewer === self { tab.viewer = nil }
@@ -175,6 +177,7 @@ struct HelixPDFContainer: NSViewRepresentable {
             let place = view.currentPage.flatMap { page in view.document.map { $0.index(for: page) } }
             let destination = view.currentDestination
             guard let document = PDFDocument(url: tab.url) else { return }
+            view.document?.cancelFindString()
             view.document = document
             marked = []
             changes = []
@@ -182,6 +185,7 @@ struct HelixPDFContainer: NSViewRepresentable {
             flash = []
             matches = []
             query = ""
+            located = [:]
             if let place, let page = document.page(at: min(place, document.pageCount - 1)) {
                 view.go(to: PDFDestination(page: page, at: destination?.point ?? page.bounds(for: .cropBox).origin))
             } else if let saved = HelixLocation(tab.location).page, let page = document.page(at: saved - 1) {
@@ -199,10 +203,24 @@ struct HelixPDFContainer: NSViewRepresentable {
             location.rect.map { HelixPageMath.page($0, box: page.bounds(for: .cropBox), rotation: page.rotation) }
         }
 
+        /// Looks on the named page first: a search of a whole long document stops the window.
         private func text(_ quote: String, on page: PDFPage?) -> PDFSelection? {
             guard let document = view.document, !quote.isEmpty else { return nil }
-            let found = document.findString(String(quote.prefix(200)), withOptions: [.caseInsensitive])
-            return found.first { page == nil || $0.pages.first === page } ?? found.first
+            let key = "\(page.map(document.index(for:)) ?? -1) \(quote)"
+            if let known = located[key] { return known }
+            let found = page.flatMap { Self.quote(quote, on: $0) }
+                ?? document.findString(String(quote.prefix(200)), withOptions: [.caseInsensitive]).first
+            located[key] = .some(found)
+            return found
+        }
+
+        private static func quote(_ quote: String, on page: PDFPage) -> PDFSelection? {
+            // Lines break in other places than in the quote.
+            let words = quote.prefix(200).split(whereSeparator: \.isWhitespace).map { NSRegularExpression.escapedPattern(for: String($0)) }
+            guard let content = page.string, !words.isEmpty,
+                  let pattern = try? NSRegularExpression(pattern: words.joined(separator: "\\s+"), options: [.caseInsensitive]),
+                  let match = pattern.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)) else { return nil }
+            return page.selection(for: match.range)
         }
 
         /// Comment marks and changed places live in memory only; nothing is saved.
@@ -305,8 +323,17 @@ struct HelixPDFContainer: NSViewRepresentable {
         func find(_ text: String, step: Int) async -> (count: Int, index: Int) {
             if text != query {
                 query = text
-                matches = text.isEmpty ? [] : view.document?.findString(text, withOptions: [.caseInsensitive]) ?? []
-                match = step < 0 ? matches.count - 1 : 0
+                matches = []
+                view.document?.cancelFindString()
+                if !text.isEmpty, let document = view.document {
+                    // Wait for a pause in typing, then search without stopping the window.
+                    try? await Task.sleep(for: .milliseconds(200))
+                    guard query == text, view.document === document else { return (0, 0) }
+                    let found = await Self.search(document, text)
+                    guard query == text, view.document === document else { return (0, 0) }
+                    matches = found
+                }
+                match = step < 0 ? max(0, matches.count - 1) : 0
             } else if !matches.isEmpty {
                 match = (match + step + matches.count) % matches.count
             }
@@ -318,6 +345,20 @@ struct HelixPDFContainer: NSViewRepresentable {
                 view.clearSelection()
             }
             return (matches.count, matches.isEmpty ? 0 : match + 1)
+        }
+
+        private static func search(_ document: PDFDocument, _ text: String) async -> [PDFSelection] {
+            var found: [PDFSelection] = []
+            let center = NotificationCenter.default
+            let matched = center.addObserver(forName: .PDFDocumentDidFindMatch, object: document, queue: nil) { note in
+                MainActor.assumeIsolated {
+                    if let selection = note.userInfo?["PDFDocumentFoundSelection"] as? PDFSelection { found.append(selection) }
+                }
+            }
+            defer { center.removeObserver(matched) }
+            document.beginFindString(text, withOptions: [.caseInsensitive])
+            while document.isFinding { try? await Task.sleep(for: .milliseconds(20)) }
+            return found
         }
 
         func zoom(_ step: Int) {

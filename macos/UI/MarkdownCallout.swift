@@ -76,7 +76,7 @@ struct MarkdownTag {
 
         mutating func toggle(_ tag: MarkdownTag) {
             guard let name = tag.name else { return }
-            if tag.closes { if let i = names.lastIndex(of: name) { names.remove(at: i) } } else { names.append(name) }
+            if tag.closes { if let i = names.lastIndex(of: name) { names.remove(at: i) } } else if names.count < 16 { names.append(name) }
         }
 
         func apply(to text: AttributedString) -> AttributedString {

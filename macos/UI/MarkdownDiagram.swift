@@ -100,6 +100,7 @@ enum MarkdownDiagram: Equatable {
                     text = Substring(piece[Range(match.range, in: piece)!.upperBound...])
                     guard let right = group(&text, &flow, &index) else { return nil }
                     let line = part(2) ?? part(6) ?? "", arrow = part(5) ?? part(7)
+                    guard flow.edges.count + left.count * right.count <= 120 else { return nil }
                     for a in left {
                         for b in right {
                             flow.edges.append(.init(from: a, to: b, label: clean(part(8) ?? part(3) ?? ""), dashed: line.hasPrefix("-."),
@@ -135,7 +136,7 @@ enum MarkdownDiagram: Equatable {
                     id.append(c)
                     text.removeFirst()
                 }
-                guard !id.isEmpty else { return nil }
+                guard !id.isEmpty, result.count < 60 else { return nil }
                 var label: String?, shape = Flow.Shape.box
                 for item in shapes where text.hasPrefix(item.open) {
                     let inner = text.dropFirst(item.open.count)
@@ -247,6 +248,9 @@ enum MarkdownDiagram: Equatable {
 
     // MARK: Charts
 
+    /// Swift also reads "inf", "nan" and numbers that overflow an axis.
+    private static func drawable(_ value: Double) -> Bool { value.isFinite && abs(value) <= 1e100 }
+
     private static func pie(_ first: String, _ body: [String]) -> MarkdownDiagram? {
         var data = ChartData(pie: true)
         if let title = first.range(of: "title ") { data.title = clean(first[title.upperBound...]) }
@@ -257,7 +261,7 @@ enum MarkdownDiagram: Equatable {
             data.labels.append(clean(line[..<colon]))
             values.append(value)
         }
-        guard (1...24).contains(values.count), values.reduce(0, +) > 0 else { return nil }
+        guard (1...24).contains(values.count), values.allSatisfy(drawable), values.reduce(0, +) > 0 else { return nil }
         data.series = [.init(name: "", values: values, line: false)]
         return .chart(data)
     }
@@ -279,7 +283,7 @@ enum MarkdownDiagram: Equatable {
             else if line.hasPrefix("y-axis") { data.axis = name(line, "y-axis") }
             else if line.hasPrefix("bar") || line.hasPrefix("line") {
                 let word = line.hasPrefix("bar") ? "bar" : "line"
-                guard let values = list(line)?.map({ Double($0) }), values.allSatisfy({ $0 != nil }) else { return nil }
+                guard let values = list(line)?.map({ Double($0) }), values.allSatisfy({ $0.map(drawable) == true }) else { return nil }
                 data.series.append(.init(name: name(line, word), values: values.compactMap { $0 }, line: word == "line"))
             }
         }

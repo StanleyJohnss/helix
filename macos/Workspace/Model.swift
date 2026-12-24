@@ -452,10 +452,15 @@ struct HelixReview: Equatable {
 
     // MARK: Find
 
+    /// The latest words asked for. Answers for earlier ones are dropped.
+    private var wanted = ""
+
     func find(_ query: String, step: Int) {
         guard let viewer else { return }
+        wanted = query
         Task {
             let result = await viewer.find(query, step: step)
+            guard wanted == query else { return }
             if query.isEmpty { found = "" } else { setFound(count: result.count, index: result.index) }
         }
     }

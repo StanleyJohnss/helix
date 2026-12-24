@@ -150,15 +150,21 @@ indirect enum MarkdownMath: Equatable {
 
     static func parse(_ source: String) -> MarkdownMath {
         var parser = Parser(Array(source))
-        return parser.row(until: nil)
+        let result = parser.row(until: nil)
+        return parser.tooComplex ? .text(source.trimmingCharacters(in: .whitespacesAndNewlines), italic: false) : result
     }
 
     private struct Parser {
         let input: [Character]
         var i = 0
         var depth = 0
+        var atoms = 0
+        /// Such a formula is shown as its source. Laying it out would stall the window.
+        var tooComplex = false
 
         init(_ input: [Character]) { self.input = Array(input.prefix(20_000)) }
+
+        mutating func giveUp() { tooComplex = true; i = input.count }
 
         mutating func space() { while i < input.count, input[i].isWhitespace { i += 1 } }
 
@@ -194,6 +200,9 @@ indirect enum MarkdownMath: Equatable {
         }
 
         mutating func argument() -> MarkdownMath {
+            depth += 1
+            defer { depth -= 1 }
+            if depth > 24 { giveUp() }
             space()
             guard i < input.count else { return .row([]) }
             if input[i] == "{" { i += 1; return row(until: "}") }
@@ -205,7 +214,9 @@ indirect enum MarkdownMath: Equatable {
         mutating func row(until end: String?) -> MarkdownMath {
             depth += 1
             defer { depth -= 1 }
+            if depth > 24 { giveUp() }
             var items: [MarkdownMath] = []
+            var scripts = 0
             while true {
                 space()
                 guard i < input.count else { break }
@@ -214,6 +225,8 @@ indirect enum MarkdownMath: Equatable {
                 if input[i] == "^" || input[i] == "_" {
                     let up = input[i] == "^"
                     i += 1
+                    scripts += 1
+                    if scripts > 8 { giveUp() }
                     let script = argument()
                     let base = items.popLast() ?? .row([])
                     if case .script(let inner, let a, let b, let limits) = base, (up ? a : b) == nil {
@@ -230,7 +243,7 @@ indirect enum MarkdownMath: Equatable {
                     continue
                 }
                 if peek("\\\\") || input[i] == "&" { i += input[i] == "&" ? 1 : 2; items.append(.text("  ", italic: false)); continue }
-                guard depth < 60 else { i = input.count; break }
+                scripts = 0
                 // A sign before a value has no space after it.
                 if items.isEmpty, input[i] == "-" { i += 1; items.append(.text("−", italic: false)); continue }
                 if let item = atom() { items.append(item) }
@@ -241,6 +254,8 @@ indirect enum MarkdownMath: Equatable {
         mutating func atom() -> MarkdownMath? {
             space()
             guard i < input.count else { return nil }
+            atoms += 1
+            if atoms > 4_000 { giveUp(); return nil }
             let c = input[i]
             if c == "{" { i += 1; return row(until: "}") }
             if c == "}" { i += 1; return nil }
