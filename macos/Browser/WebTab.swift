@@ -35,6 +35,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     let id = UUID().uuidString.lowercased()
     let owner: String?
     let web: WKWebView
+    let marks = HelixWebMarks()
     private let hasAdapter: Bool
     private let world = WKContentWorld.world(name: "org.helix.desktop.page")
     #if HELIX_UI_TESTING
@@ -83,6 +84,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                 config.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart,
                                                                          forMainFrameOnly: true, in: world))
             }
+            HelixWebMarks.install(on: config.userContentController)
             // The delegate cannot distinguish a page-generated click from a
             // real click. Bind each navigation to its event in an isolated world.
             let gestures = """
@@ -99,6 +101,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
         web = WKWebView(frame: CGRect(x: 0, y: 0, width: 900, height: 620), configuration: config)
         super.init()
+        marks.attach(web)
         web.navigationDelegate = self
         web.uiDelegate = self
         web.allowsBackForwardNavigationGestures = true
@@ -258,6 +261,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         self.navigation = UUID()
+        marks.reset()
         if failure != nil { failure = nil }
         if activeDownload == nil && !transfer.isEmpty { transfer = "" }
         picker?.cancel(nil)

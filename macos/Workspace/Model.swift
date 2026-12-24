@@ -1,0 +1,430 @@
+import AppKit
+import Combine
+
+/// The service's `document.*` commands. A check injects its own replies.
+@MainActor protocol HelixDocumentService: AnyObject {
+    func send(_ cmd: String, _ args: [String: Any]) async throws -> Any
+}
+
+struct HelixVersion: Equatable, Identifiable {
+    let id: String
+    let at: Int64
+    let author: String
+    let note: String
+    let digest: String
+
+    init(_ value: [String: Any]) {
+        id = value.string("id")
+        at = value.number("at")
+        author = value.string("author")
+        note = value.string("note")
+        digest = value.string("digest")
+    }
+
+    var authorName: String { author == "astra" ? "Astra" : author == "user" ? "You" : "Another app" }
+}
+
+struct HelixComment: Equatable, Identifiable {
+    struct Reply: Equatable {
+        let author: String
+        let text: String
+    }
+
+    let id: String
+    let place: String
+    let quote: String
+    let text: String
+    let author: String
+    let state: String
+    let replies: [Reply]
+
+    init(_ value: [String: Any]) {
+        id = value.string("id")
+        place = value.string("at_place")
+        quote = value.string("quote")
+        text = value.string("text")
+        author = value.string("author")
+        state = value.string("state")
+        replies = value.rows("replies").map { Reply(author: $0.string("author"), text: $0.string("text")) }
+    }
+
+    var draft: Bool { state == "draft" }
+    var resolved: Bool { state == "resolved" }
+    /// The shape the viewer page takes.
+    var wire: [String: Any] { ["id": id, "at": place, "quote": quote, "text": text, "state": state, "count": replies.count] }
+}
+
+/// What the user has selected. The rect is in the content view's points from
+/// its top left corner.
+struct HelixSelection: Equatable {
+    var at: String
+    var text: String
+    var rect: CGRect
+    /// PNG of a selected area.
+    var image: Data?
+}
+
+/// What a viewer does on request. Content and marks reach it through the tab.
+@MainActor protocol HelixDocumentViewer: AnyObject {
+    func find(_ query: String, step: Int) async -> (count: Int, index: Int)
+    func zoom(_ step: Int)
+    func clearSelection()
+}
+
+/// Astra's unreviewed work, or a comparison the user asked for.
+struct HelixReview: Equatable {
+    var base: String
+    var differences: [[String: AnyHashable]] = []
+    var index = 0
+    var comparing = false
+
+    var places: [String] { differences.map { $0["at"] as? String ?? "" } }
+
+    /// The version before Astra's first change since the last review.
+    static func base(versions: [HelixVersion], reviewed: String?) -> String? {
+        let start = reviewed.flatMap { id in versions.firstIndex { $0.id == id } }.map { $0 + 1 } ?? 0
+        guard start < versions.count,
+              let first = versions[start...].firstIndex(where: { $0.author == "astra" }), first > 0,
+              let current = versions.last, versions[first - 1].digest != current.digest else { return nil }
+        return versions[first - 1].id
+    }
+}
+
+@MainActor final class HelixDocumentTab: ObservableObject, Identifiable {
+    enum Load: Equatable { case loading, ready, missing, unreadable(String) }
+    struct Reveal: Equatable { let at: String; let token: Int }
+
+    let id = UUID().uuidString.lowercased()
+    let path: String
+    let kind: HelixDocumentKind
+    var url: URL { URL(fileURLWithPath: path) }
+    var name: String { url.lastPathComponent }
+
+    @Published private(set) var load = Load.loading
+    @Published private(set) var info: [String: Any] = [:]
+    @Published private(set) var model: [String: Any]?
+    @Published private(set) var comments: [HelixComment] = []
+    @Published private(set) var versions: [HelixVersion] = []
+    /// Grows whenever the content on screen is out of date.
+    @Published private(set) var revision = 0
+    @Published private(set) var review: HelixReview?
+    @Published private(set) var reveal: Reveal?
+    @Published var selection: HelixSelection?
+    @Published var position = ""
+    /// Where the reader is, restored after a reload or a restart.
+    var location = ""
+    @Published var notice: String?
+    /// Edits the service refused because the file had moved on.
+    @Published private(set) var held: [[String: Any]]?
+    @Published var openComment: String?
+    @Published var finding = false
+    @Published private(set) var found = ""
+    @Published var source = false
+    @Published var thumbnails = false
+
+    weak var viewer: HelixDocumentViewer?
+    var service: HelixDocumentService?
+    var thread: () -> String? = { nil }
+
+    private var watcher: HelixFileWatcher?
+    private var opening: Task<Void, Never>?
+    private var edits: Task<Void, Never>?
+    private var tokens = 0
+    private var modified: Date?
+    private(set) var undoStack: [String] = []
+    private(set) var redoStack: [String] = []
+
+    init(path: String, location: String = "") {
+        self.path = path
+        self.location = location
+        kind = HelixDocumentKind(path: path)
+    }
+
+    var version: String { info.string("version") }
+    var editable: Bool { info.flag("editable") }
+    var approximate: [String] { model?.strings("approximate") ?? [] }
+    var canUndo: Bool { !undoStack.isEmpty }
+    var canRedo: Bool { !redoStack.isEmpty }
+
+    /// Starts loading once. Views call this when the tab first appears.
+    func start() {
+        guard opening == nil else { return }
+        watcher = HelixFileWatcher(path: path) { [weak self] in Task { await self?.diskChanged() } }
+        opening = Task { await read() }
+    }
+
+    func stop() {
+        watcher?.stop()
+        watcher = nil
+        opening?.cancel()
+        opening = nil
+    }
+
+    func settled() async {
+        start()
+        await opening?.value
+        await edits?.value
+    }
+
+    func go(to at: String) {
+        guard !at.isEmpty else { return }
+        location = at
+        tokens += 1
+        reveal = Reveal(at: at, token: tokens)
+    }
+
+    private var needsModel: Bool { kind == .page }
+
+    private func modificationDate() -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+    }
+
+    func read() async {
+        var folder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &folder) else { load = .missing; return }
+        guard !folder.boolValue, FileManager.default.isReadableFile(atPath: path) else {
+            load = .unreadable(folder.boolValue ? "This is a folder." : "Helix doesn’t have permission to read this file.")
+            return
+        }
+        modified = modificationDate()
+        var failure: String?
+        if let service {
+            do {
+                guard let reply = try await service.send("document.open", ["path": path]) as? [String: Any]
+                else { throw CocoaError(.coderReadCorrupt) }
+                apply(reply)
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+        if kind == .image {
+            model = ["kind": "image", "src": name, "name": name]
+        }
+        if needsModel && model == nil {
+            load = .unreadable(failure ?? "Helix couldn’t read this file.")
+            return
+        }
+        load = .ready
+        revision += 1
+        await updateReview()
+    }
+
+    private func apply(_ reply: [String: Any]) {
+        if let value = reply["document"] as? [String: Any] { info = value }
+        if let value = reply["model"] as? [String: Any] { model = value }
+        if reply["comments"] != nil { comments = reply.rows("comments").map(HelixComment.init) }
+        if reply["versions"] != nil { versions = reply.rows("versions").map(HelixVersion.init) }
+        // The first look seeds undo from the stored history.
+        if undoStack.isEmpty && redoStack.isEmpty && versions.count > 1 { undoStack = versions.dropLast().map(\.id) }
+    }
+
+    func diskChanged() async {
+        await opening?.value
+        guard FileManager.default.fileExists(atPath: path) else { load = .missing; return }
+        if load != .ready { await read(); return }
+        let date = modificationDate()
+        guard let service, let reply = try? await service.send("document.state", ["path": path]) as? [String: Any] else {
+            if date != modified { modified = date; revision += 1 }
+            return
+        }
+        let before = version
+        modified = date
+        apply(reply)
+        guard version != before else { return }
+        remember(before)
+        await reload()
+    }
+
+    private func reload() async {
+        selection = nil
+        await read()
+    }
+
+    private func remember(_ before: String) {
+        guard !before.isEmpty, before != version else { return }
+        if undoStack.last != before { undoStack.append(before) }
+        redoStack = []
+    }
+
+    // MARK: Editing
+
+    /// Edits run one after another, each on the version the last one produced.
+    func edit(_ changes: [[String: Any]]) {
+        guard !changes.isEmpty else { return }
+        let previous = edits
+        edits = Task {
+            await previous?.value
+            await apply(changes: changes)
+        }
+    }
+
+    private func apply(changes: [[String: Any]]) async {
+        guard let service else { return }
+        let base = version
+        var args: [String: Any] = ["path": path, "base": base, "changes": changes]
+        args["thread"] = thread()
+        do {
+            guard let reply = try await service.send("document.edit", args) as? [String: Any]
+            else { throw CocoaError(.coderReadCorrupt) }
+            apply(reply)
+            remember(base)
+            held = nil
+            await reload()
+        } catch {
+            if error.localizedDescription.contains("document changed") {
+                held = changes
+                await reload()
+                notice = "The file changed before your edit was saved. Your text is kept."
+            } else {
+                held = changes
+                notice = "Your edit wasn’t saved. " + error.localizedDescription
+                revision += 1
+            }
+        }
+    }
+
+    var heldText: String {
+        (held ?? []).compactMap { change in
+            (change["text"] ?? change["formula"] ?? change["replace"] ?? change["value"]).map { "\($0)" }
+        }.joined(separator: "\n")
+    }
+
+    func discardHeld() {
+        held = nil
+        notice = nil
+    }
+
+    func undo() async { await step(undoing: true) }
+    func redo() async { await step(undoing: false) }
+
+    private func step(undoing: Bool) async {
+        await edits?.value
+        guard let target = undoing ? undoStack.last : redoStack.last else { return }
+        let before = version
+        guard await restore(target, record: false) else { return }
+        if undoing {
+            undoStack.removeLast()
+            redoStack.append(before)
+        } else {
+            redoStack.removeLast()
+            undoStack.append(before)
+        }
+    }
+
+    /// Writes an earlier version as a new one.
+    @discardableResult
+    func restore(_ target: String, record: Bool = true) async -> Bool {
+        guard let service else { return false }
+        let before = version
+        do {
+            var args: [String: Any] = ["path": path, "version": target]
+            args["thread"] = thread()
+            _ = try await service.send("document.restore", args)
+        } catch {
+            notice = "Couldn’t restore that version. " + error.localizedDescription
+            return false
+        }
+        review = nil
+        let kept = (undoStack, redoStack)
+        await reload()
+        if record { remember(before) } else { (undoStack, redoStack) = kept }
+        return true
+    }
+
+    // MARK: Review
+
+    private func updateReview() async {
+        guard let base = HelixReview.base(versions: versions, reviewed: info["reviewed"] as? String) else {
+            if review?.comparing != true { review = nil }
+            return
+        }
+        await compare(from: base, comparing: false)
+    }
+
+    func compare(from base: String, comparing: Bool = true) async {
+        guard let service,
+              let reply = try? await service.send("document.compare", ["path": path, "from": base]) as? [String: Any]
+        else {
+            if comparing { notice = "Couldn’t compare these versions." }
+            return
+        }
+        let rows = reply.rows("differences").map { row in row.compactMapValues { $0 as? AnyHashable } }
+        if rows.isEmpty {
+            review = nil
+            if comparing { notice = "That version has the same contents." }
+            return
+        }
+        review = HelixReview(base: base, differences: rows, index: 0, comparing: comparing)
+    }
+
+    func showChange(_ index: Int) {
+        guard let count = review?.differences.count, count > 0 else { return }
+        let next = (index % count + count) % count
+        review?.index = next
+        if let at = review?.places[next] { go(to: at) }
+    }
+
+    func changeSeen(_ index: Int) {
+        if let count = review?.differences.count, (0..<count).contains(index) { review?.index = index }
+    }
+
+    func dismissReview() { review = nil }
+
+    func keep() async {
+        guard let service else { return }
+        do {
+            _ = try await service.send("document.review", ["path": path, "version": version])
+            info["reviewed"] = version
+            review = nil
+        } catch {
+            notice = "Couldn’t keep these changes. " + error.localizedDescription
+        }
+    }
+
+    // MARK: Comments
+
+    func comment(_ op: String, _ extra: [String: Any] = [:]) async {
+        guard let service else { return }
+        var args = extra
+        args["path"] = path
+        args["op"] = op
+        args["thread"] = thread()
+        do {
+            if let reply = try await service.send("document.comment", args) as? [String: Any], reply["comments"] != nil {
+                comments = reply.rows("comments").map(HelixComment.init)
+            }
+        } catch {
+            notice = "Couldn’t save the comment. " + error.localizedDescription
+        }
+    }
+
+    var drafts: [HelixComment] { comments.filter(\.draft) }
+
+    func context(for comment: HelixComment) -> HelixContext {
+        HelixContext(path: path, title: name, at: comment.place, quote: comment.quote,
+                     comment: comment.text, commentID: comment.id)
+    }
+
+    // MARK: Find
+
+    func find(_ query: String, step: Int) {
+        guard let viewer else { return }
+        Task {
+            let result = await viewer.find(query, step: step)
+            found = query.isEmpty ? "" : result.count == 0 ? "No matches" : "\(result.index + 1) of \(result.count)"
+        }
+    }
+
+    /// Cell windows the page asks for while scrolling.
+    func cells(sheet: String, from: Int, to: Int) async -> [String: Any]? {
+        try? await service?.send("document.cells", ["path": path, "sheet": sheet, "from": from, "to": to]) as? [String: Any]
+    }
+
+    var mediaFolder: URL? {
+        if let media = info["media"] as? String { return URL(fileURLWithPath: media, isDirectory: true) }
+        let id = info.string("id")
+        guard !id.isEmpty, !id.contains("/"), id != "..", let root = mediaRoot else { return nil }
+        return root.appendingPathComponent("documents/\(id)/media", isDirectory: true)
+    }
+    var mediaRoot: URL?
+}

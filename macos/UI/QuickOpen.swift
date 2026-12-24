@@ -97,6 +97,7 @@ private struct HelixQuickItem: Identifiable {
         add("Customize Sidebar", "", .tune) { session.customizeSidebar() }
         if !session.settingsOpen { add("Toggle Sidebar", "⌘B", .sidebar) { session.sidebar.toggle() } }
         add("Toggle Browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
+        add("Open File…", "⌘O", .file) { HelixBrowserBroker.shared.chooseFile() }
         add("Find Chats", "⌘F", .search) { session.findChat() }
         return items
     }

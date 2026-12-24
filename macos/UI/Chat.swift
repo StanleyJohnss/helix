@@ -620,7 +620,8 @@ struct HelixRow: Identifiable {
         let child = item.string("run") != row.owner
         switch row.kind {
         case .user:
-            HelixUserMessage(text: item.string("text"), files: item.object("data").strings("files"))
+            HelixUserMessage(text: item.string("text"), files: item.object("data").strings("files"),
+                             places: HelixSession.places(item))
         case .header(let disclosure):
             if disclosure {
                 let open = expanded[row.owner] == true
@@ -644,7 +645,8 @@ struct HelixRow: Identifiable {
             VStack(alignment: .leading, spacing: 6) {
                 HelixStepLine(icon: .goal, title: item.string("kind") == "answer" ? "Your answer" : "Your message joined this run",
                               ink: .helixConversation, at: item.number("at"))
-                HelixSaid(text: item.string("text"), files: item.object("data").strings("files"))
+                HelixSaid(text: item.string("text"), files: item.object("data").strings("files"),
+                          places: HelixSession.places(item))
             }
         case .asked:
             let answered = item.string("status") == "answered"
@@ -748,17 +750,43 @@ struct HelixStepLine: View {
     }
 }
 
+/// The places and files of a sent message. Each opens in the panel.
+private struct HelixSentItems: View {
+    let places: [HelixContext]
+    let files: [String]
+
+    var body: some View {
+        ForEach(places) { place in
+            HelixContextChip(item: place) { HelixBrowserBroker.shared.openPlace(place) }
+        }
+        ForEach(files.indices, id: \.self) { index in
+            let path = files[index]
+            Button {
+                var folder: ObjCBool = false
+                if FileManager.default.fileExists(atPath: path, isDirectory: &folder), folder.boolValue {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                } else if let address = HelixDocumentAddress(text: path) {
+                    HelixBrowserBroker.shared.openDocument(address)
+                }
+            } label: {
+                Label(path, systemImage: "paperclip").font(.callout.monospaced()).foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .disabled(!path.hasPrefix("/"))
+        }
+    }
+}
+
 /// The user's own words inside a run.
 private struct HelixSaid: View {
     @Environment(\.helixType) private var type
     let text: String
     var files: [String] = []
+    var places: [HelixContext] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            ForEach(files.indices, id: \.self) { index in
-                Label(files[index], systemImage: "paperclip").font(.callout.monospaced()).foregroundStyle(.secondary)
-            }
+            HelixSentItems(places: places, files: files)
             if !text.isEmpty {
                 (Text("You").font(type.regular(11)).foregroundColor(.helixMuted) + Text(verbatim: "  " + text).font(type.regular(13)))
                     .lineSpacing(3)
@@ -953,6 +981,7 @@ private struct HelixUserMessage: View {
     @Environment(\.helixType) private var type
     let text: String
     let files: [String]
+    let places: [HelixContext]
     @State private var hover = false
 
     var body: some View {
@@ -962,10 +991,7 @@ private struct HelixUserMessage: View {
                     .padding(.bottom, 8)
             }
             VStack(alignment: .leading, spacing: 7) {
-                ForEach(files.indices, id: \.self) { index in
-                    Label(files[index], systemImage: "paperclip")
-                        .font(.callout.monospaced()).foregroundStyle(.secondary)
-                }
+                HelixSentItems(places: places, files: files)
                 if !text.isEmpty {
                     Text(verbatim: text)
                         .font(type.body)

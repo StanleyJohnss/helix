@@ -126,8 +126,10 @@ import SwiftUI
 
     static func verifyLinks() {
         let unsafe = "[file](file:///tmp/none) [account](https://person@example.invalid) ![preview](https://example.invalid/p.png)"
+        // A file link opens in the panel. It never reaches the system.
         let content = HelixMarkdown.parse(unsafe).flatMap { $0.content.runs }
-        guard content.allSatisfy({ $0.link == nil && $0.imageURL == nil }) else {
+        guard content.allSatisfy({ ($0.link == nil || $0.link?.scheme == "helix-doc") && $0.imageURL == nil }),
+              content.filter({ $0.link != nil }).count == 1 else {
             fail("An unsafe link or automatic image load survived parsing.")
         }
         let sources = citations.enumerated().compactMap(MarkdownSource.init)

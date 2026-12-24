@@ -1,0 +1,258 @@
+import AppKit
+import Combine
+
+/// Order of the one strip that web pages and documents share.
+enum HelixTabStrip {
+    /// Keeps the known order, drops closed tabs and appends new ones.
+    static func merge(_ order: [String], _ ids: [String]) -> [String] {
+        let present = Set(ids)
+        var result = order.filter(present.contains)
+        let known = Set(result)
+        result += ids.filter { !known.contains($0) }
+        return result
+    }
+
+    /// The dragged tab takes the place of the one it is dropped on.
+    static func move(_ order: [String], _ id: String, onto target: String) -> [String] {
+        guard id != target, let from = order.firstIndex(of: id), let to = order.firstIndex(of: target) else { return order }
+        var result = order
+        result.remove(at: from)
+        result.insert(id, at: to)
+        return result
+    }
+
+    /// What becomes selected when `id` closes.
+    static func neighbor(_ order: [String], closing id: String) -> String? {
+        guard let index = order.firstIndex(of: id) else { return nil }
+        if index + 1 < order.count { return order[index + 1] }
+        return index > 0 ? order[index - 1] : nil
+    }
+}
+
+/// Whether a tab Astra shows may take the place of what the user is looking at.
+enum HelixShowRules {
+    static let recent: TimeInterval = 8
+
+    static func switches(presented: Bool, sameThread: Bool, typing: Bool, selecting: Bool, readingOther: Bool,
+                         coversComposer: Bool) -> Bool {
+        guard sameThread else { return false }
+        if !presented { return !coversComposer }
+        return !typing && !selecting && !readingOther
+    }
+}
+
+struct HelixRecentDocument: Codable, Equatable, Identifiable {
+    let path: String
+    var at: Int64
+    var id: String { path }
+    var name: String { (path as NSString).lastPathComponent }
+}
+
+private struct HelixWorkspaceState: Codable {
+    struct Tab: Codable {
+        let path: String
+        let index: Int
+        let location: String
+    }
+    var tabs: [Tab]
+    var selected: String?
+    var recents: [HelixRecentDocument]
+}
+
+/// Document tabs beside the web tabs, and what the two share.
+@MainActor final class HelixWorkspace: ObservableObject {
+    @Published private(set) var documents: [HelixDocumentTab] = []
+    /// Nil shows the current web tab.
+    @Published private(set) var selected: HelixDocumentTab?
+    @Published private(set) var order: [String] = []
+    /// Tabs with something the user has not seen.
+    @Published private(set) var fresh: Set<String> = []
+    @Published private(set) var recents: [HelixRecentDocument] = []
+    /// Draft comments on web pages, by address.
+    @Published private(set) var webComments: [String: [HelixComment]] = [:]
+    @Published var notice: String?
+
+    var service: HelixDocumentService?
+    var thread: () -> String? = { nil }
+    var mediaRoot: URL?
+    /// Puts a place in the message field.
+    var ask: (HelixContext, Data?) -> Void = { _, _ in }
+    /// Sends places with comments to Astra.
+    var send: ([HelixContext]) async -> Bool = { _ in false }
+    var composing: () -> Bool = { false }
+
+    /// Last click, key or scroll in the panel.
+    var touched: Date?
+    var typing = false
+    var clickedInside = false
+    weak var anchor: NSView?
+
+    private var file: URL?
+    private var saving: Task<Void, Never>?
+    private var watching: [AnyCancellable] = []
+
+    static let recentLimit = 12
+
+    // MARK: Tabs
+
+    func document(at path: String) -> HelixDocumentTab? { documents.first { $0.path == path } }
+
+    private func make(_ path: String, location: String = "") -> HelixDocumentTab {
+        let tab = HelixDocumentTab(path: path, location: location)
+        tab.service = service
+        tab.mediaRoot = mediaRoot
+        tab.thread = { [weak self] in self?.thread() }
+        // A mint dot marks a background tab Astra changed.
+        watching.append(tab.$review.dropFirst().sink { [weak self, weak tab] review in
+            guard let self, let tab, review?.comparing == false, self.selected !== tab else { return }
+            self.fresh.insert(tab.id)
+        })
+        return tab
+    }
+
+    /// Adds or reuses the tab for a file.
+    @discardableResult
+    func open(_ address: HelixDocumentAddress, select: Bool = true) -> HelixDocumentTab {
+        let path = URL(fileURLWithPath: address.path).standardizedFileURL.path
+        let tab = document(at: path) ?? {
+            let tab = make(path, location: address.location)
+            documents.append(tab)
+            order.append(tab.id)
+            return tab
+        }()
+        if !address.location.isEmpty { tab.go(to: address.location) }
+        if select { self.select(tab) } else { fresh.insert(tab.id) }
+        note(path)
+        return tab
+    }
+
+    func select(_ tab: HelixDocumentTab?) {
+        if selected !== tab { selected = tab }
+        if let tab {
+            fresh.remove(tab.id)
+            tab.start()
+        }
+        save()
+    }
+
+    func seen(_ id: String) { if fresh.contains(id) { fresh.remove(id) } }
+    func mark(_ id: String) { fresh.insert(id) }
+
+    /// The strip's ids, with the web tabs supplied by the browser.
+    func strip(_ web: [String]) -> [String] { HelixTabStrip.merge(order, web + documents.map(\.id)) }
+
+    func move(_ id: String, onto target: String, web: [String]) {
+        order = HelixTabStrip.move(strip(web), id, onto: target)
+        save()
+    }
+
+    /// Returns the id that should be selected next when the closed tab was.
+    @discardableResult
+    func close(_ tab: HelixDocumentTab, web: [String]) -> String? {
+        let ids = strip(web)
+        let next = HelixTabStrip.neighbor(ids, closing: tab.id)
+        tab.stop()
+        note(tab.path)
+        documents.removeAll { $0 === tab }
+        order = ids.filter { $0 != tab.id }
+        fresh.remove(tab.id)
+        if selected === tab {
+            selected = documents.first { $0.id == next }
+            selected?.start()
+        }
+        save()
+        return next
+    }
+
+    private func note(_ path: String) {
+        recents.removeAll { $0.path == path }
+        recents.insert(HelixRecentDocument(path: path, at: Int64(Date().timeIntervalSince1970)), at: 0)
+        recents = Array(recents.prefix(Self.recentLimit))
+        save()
+    }
+
+    /// Merges what the service knows, including files Astra opened.
+    func refreshRecents() async {
+        guard let reply = try? await service?.send("document.recent", [:]) as? [String: Any] else { return }
+        var merged = recents
+        for row in reply.rows("documents") where !merged.contains(where: { $0.path == row.string("path") }) {
+            merged.append(HelixRecentDocument(path: row.string("path"), at: row.number("at")))
+        }
+        merged = Array(merged.sorted { $0.at > $1.at }.prefix(Self.recentLimit))
+        if merged != recents { recents = merged }
+    }
+
+    // MARK: Persistence
+
+    /// Restores the open documents and saves later changes under `root`.
+    func restore(from root: URL) {
+        mediaRoot = root
+        file = root.appendingPathComponent("workspace.json")
+        documents.forEach { $0.mediaRoot = root }
+        guard let file, let data = try? Data(contentsOf: file),
+              let state = try? JSONDecoder().decode(HelixWorkspaceState.self, from: data) else { return }
+        recents = state.recents
+        for item in state.tabs.sorted(by: { $0.index < $1.index }) where document(at: item.path) == nil {
+            let tab = make(item.path, location: item.location)
+            if !item.location.isEmpty { tab.go(to: item.location) }
+            documents.append(tab)
+            order.insert(tab.id, at: min(item.index, order.count))
+        }
+        selected = state.selected.flatMap(document(at:))
+        selected?.start()
+    }
+
+    private func save() {
+        guard file != nil, saving == nil else { return }
+        saving = Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            saving = nil
+            flush()
+        }
+    }
+
+    func flush() {
+        guard let file else { return }
+        let tabs = documents.map { tab in
+            HelixWorkspaceState.Tab(path: tab.path, index: order.firstIndex(of: tab.id) ?? 0, location: tab.location)
+        }
+        let state = HelixWorkspaceState(tabs: tabs, selected: selected?.path, recents: recents)
+        guard let data = try? JSONEncoder().encode(state), (try? data.write(to: file, options: .atomic)) != nil else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+
+    // MARK: Web comments
+
+    func loadComments(url: String) async {
+        guard !url.isEmpty, let reply = try? await service?.send("document.comments", ["url": url]) as? [String: Any]
+        else { return }
+        webComments[url] = reply.rows("comments").map(HelixComment.init)
+    }
+
+    func comment(url: String, title: String, _ op: String, _ extra: [String: Any] = [:]) async {
+        guard let service else { return }
+        var args = extra
+        args["url"] = url
+        args["title"] = title
+        args["op"] = op
+        args["thread"] = thread()
+        do {
+            if let reply = try await service.send("document.comment", args) as? [String: Any], reply["comments"] != nil {
+                webComments[url] = reply.rows("comments").map(HelixComment.init)
+            }
+        } catch {
+            notice = "Couldn’t save the comment. " + error.localizedDescription
+        }
+    }
+
+    /// Whether the keyboard belongs to the panel.
+    func hasFocus(in window: NSWindow) -> Bool {
+        guard window.attachedSheet == nil, let anchor, anchor.window === window else { return false }
+        if let view = window.firstResponder as? NSView {
+            let frame = anchor.convert(view.bounds, from: view)
+            if anchor.bounds.insetBy(dx: -1, dy: -1).contains(frame) { return true }
+            if view is NSText { return false }
+        }
+        return clickedInside
+    }
+}

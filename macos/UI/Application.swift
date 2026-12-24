@@ -240,6 +240,7 @@ enum HelixRestartError: LocalizedError {
 
     func applicationWillTerminate(_ notification: Notification) {
         HelixBrowserBroker.shared.suspendInput()
+        HelixBrowserBroker.shared.workspace.flush()
         if let item { NSStatusBar.system.removeStatusItem(item) }
     }
 
@@ -353,6 +354,7 @@ enum HelixRestartError: LocalizedError {
         file.addItem(withTitle: "New Chat", action: #selector(newChat), keyEquivalent: "n")
         file.addItem(withTitle: "New Project…", action: #selector(newProject), keyEquivalent: "n")
             .keyEquivalentModifierMask = [.command, .shift]
+        file.addItem(withTitle: "Open File…", action: #selector(openFile), keyEquivalent: "o").target = self
         file.addItem(.separator())
         file.addItem(withTitle: "Close", action: #selector(closeWindowOrTab), keyEquivalent: "w").target = self
         let edit = submenu("Edit")
@@ -552,6 +554,11 @@ enum HelixRestartError: LocalizedError {
             return true
         default: return true
         }
+    }
+
+    @objc private func openFile() {
+        showMain()
+        HelixBrowserBroker.shared.chooseFile()
     }
 
     @objc private func closeWindowOrTab() {

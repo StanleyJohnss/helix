@@ -289,7 +289,10 @@ private struct MarkdownReferences {
         var start = inline.startIndex
         for run in inline.runs {
             if let url = run.link, HelixFormat.webURL(url.absoluteString) == nil {
-                inline[run.range].link = nil
+                inline[run.range].link = HelixDocumentAddress(url: url)?.url
+            } else if run.link == nil, run.inlinePresentationIntent?.contains(.code) == true,
+                      let address = HelixDocumentAddress.inCode(String(inline[run.range].characters)) {
+                inline[run.range].link = address.url
             }
             // Foundation folds soft breaks to spaces. Restore the author's
             // line breaks after resolving citations against the original text.
