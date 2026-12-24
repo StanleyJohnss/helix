@@ -1,46 +1,65 @@
-# Реализация и проверка
+# Implementation and acceptance criteria
 
-Цель одной сессии — функциональный Helix на Mac со всем перечисленным объёмом. Срезы нужны для интеграции и отладки. Завершение одного среза не означает окончания работы. Первым проходить самые рискованные границы.
+The goal for the implementation session is a working Mac app covering the scope below. Use intermediate milestones to integrate and debug the app. Keep going after each milestone and test the riskiest interactions first.
 
-[Журнал реализации и проверки](progress.md) различает действия с настоящими процессами, локальные замены внешних сервисов и проверки, требующие участия владельца. [Нагрузка](load.md) измеряется на изолированной сборке без запросов к подписке.
+The [implementation and verification log](progress.md) distinguishes real processes, local substitutes for external services and checks that need the owner’s participation. Measure [load](load.md) on an isolated build without using the ChatGPT plan.
 
-## Порядок
+## Implementation order
 
-1. **Ранние проверки.** Минимальное окно на Rust, поток текста, встраивание WebKit, взаимодействие со службой, доступность официального входа и чтение каталога. Выявить требования к подписи, локальным OAuth-настройкам и правам macOS. Задавать действительно блокирующие вопросы параллельно независимым шагам.
-2. **Первый работающий путь.** Новый проект, запуск пользовательской службы, вход, чат с Astra, команда, сохранённый результат, свёрнутая история. Перезапуск интерфейса возвращает тот же диалог. Локальный проверочный провайдер годится для разработки при отсутствии входа.
-3. **Длинная работа.** Ask, вмешательство, фон, остановка, восстановление, локальное продолжение, нативный Persistent при доступности, память и архив. Проверить пограничные последовательности ниже до подключения реальных внешних действий.
-4. **Расширение возможностей.** Поиск и исследование, встроенный браузер и личная вкладка, управление Mac, Gmail, навыки, MCP, Code Mode, сабагенты. Подключить визуализации к настоящему потоку ответов. Сначала сверить взаимодействия на синтетических данных.
-5. **Работа без окна.** Расписания, пробуждение, упаковка служб, доступность интерфейса, контроль нагрузки. Пройти весь сценарий из README через собранное приложение. Закончить инструкциями по запуску, диагностике, отключению служб и удалению приложения без потери данных.
+1. **Check dependencies early.** Try a minimal Rust window, text streaming, embedded WebKit, service communication, official sign-in and catalog access. Identify signing requirements, local OAuth settings and macOS permissions. Ask about genuine blockers while continuing independent work.
+2. **Complete the first workflow.** Create a project, start the per-user service, sign in, chat with Astra, run a command, save the result and collapse the history. Restart the interface and return to the same conversation. A local test provider is suitable for development when sign-in is unavailable.
+3. **Run a long task.** Exercise Ask, user intervention, background work, cancellation, recovery, local continuation, native Persistent where available, memory and the archive. Test the event sequences below before enabling real external actions.
+4. **Connect the tools.** Add search and research, the built-in browser and a personal tab, Mac control, Gmail, skills, MCP, Code Mode and subagents. Connect visualizations to the actual reply stream. Test interactions with synthetic data first.
+5. **Work with the window closed.** Cover schedules, waking the Mac, packaging services, UI accessibility and resource usage. Follow the README from start to finish in the built app. Document startup, diagnostics, disabling services and uninstalling without losing data.
 
-## Как оценивать
+## Recording results
 
-Статусы в отчёте — `Verified live` для реально пройденного пути, `Verified locally` с точным указанием подменённых границ, `Blocked` с конкретной внешней причиной и `Not implemented`. Компоненты могут иметь разные статусы внутри одного пункта. Записывать команду или воспроизводимые действия и наблюдаемый результат. Не выдавать рисунок, пустое окно, мок или удачную компиляцию за работающее подключение.
+Assign a status to each component, even when parts of the same workflow have different results.
 
-Следующая таблица задаёт проверки поведения. Она не требует заводить тест на каждую строку. Автоматизировать риски и реальные ошибки, по одному случаю на правило. Остальное подтверждать минимальным воспроизводимым сценарием.
-
-| Область | Условие приёмки |
+| Status | Evidence |
 |---|---|
-| Доставка | На чистой копии собирается и открывается Helix.app. Есть оригинальный Dock, шаблон строки меню, английский UI. Нет зависимости от старого Codex. |
-| Провайдер | Отказ или несоответствие OAuth-состояния не создаёт сессию. Два агента одновременно не обновляют один refresh-токен. На разрешённом аккаунте есть каталог, реальный ответ Astra и видимый расход. При отсутствии режима нет незаметного переключения. |
-| Лимиты | Подтверждённый сброс снимает блокировку без дополнительного обращения к модели. Проверка каталога восстанавливает возможность запроса. После начала потока и при известном расходе нет автоматического повтора. |
-| Чат | Показаны текст, комментарии, шаги с иконками, длительность и результат. Проверить поток, закрепление Shell, загрузку старых строк без сдвига, остановку через ⌘., возврат через ⌘1 и поиск через ⌘F при скрытой панели. Проверить копирование сообщений и кода, включая последний блок у сабагента. |
-| Ask | Вопрос с вариантами и свой ответ, отдельный свободный вопрос. Агент продолжает независимую задачу. Ответ после перезапуска попадает к правильному владельцу один раз. При высоте окна 460 пт открыт один редактор. Esc возвращает черновик. Для `options: null` доступен свободный ответ. Первый вариант без явной рекомендации не помечается. |
-| Bash и Code Mode | Проверить обычное окружение и PATH, доступ к Git, скрытым файлам и ссылкам, фоновую загрузку с параметрами и перенаправлением, отмену и возврат результата. Проверить маски 022 и 077 для рабочих и служебных файлов, приоритет оболочки входа, сокет в `$TMPDIR` и снимок из `$HELIX_SCRATCH`. Собственные токены Helix не попадают в журнал. |
-| Сон и фон | Закончить процесс до регистрации ожидания, вернуть событие дважды и перезапустить окно. Ровно одно продолжение, никаких запросов к модели в период простоя. Отмена исключает позднее пробуждение. Повторное нажатие **Wake** не отменяет следующее ожидание. При занятых фоновых местах команда переднего плана может завершить ожидаемую работу. |
-| Контекст | Astra убирает тяжёлый лог из следующего запроса, меняет заметку, возвращает точный фрагмент и восстанавливает прошлую редакцию. Запрет пользователя остаётся. Код, результат команды, вложение и ответ с именами `token`, `password` и `secret` сохраняются без искажений. Нарушенная ссылка не разрушает последнюю корректную версию. Во время поиска доступны записи в SQLite. Вставка изображения и очередь вложений переживают обновление. Для большого файла проверить начало, конец и полный источник. |
-| Поиск | Astra самостоятельно формирует запрос без обязательного Ask, открывает первоисточники, замечает расхождение, даёт проверяемые ссылки у выводов. Зафиксированы доступность нативного поиска и происхождение каждого источника. Закрытая переписка не попадает в публичный запрос. |
-| Визуализации | Получить в сообщениях четыре работающих вида. Изменить параметр, раскрыть, перезапустить, вернуть выбор и экспортировать результат. Убедиться, что код объекта не может прочитать профиль, вызвать Gmail или обратиться в сеть. |
-| Сабагенты и расширения | Два агента видят общий проект с dotfiles и инструментами родителя, сохраняют свои результаты и останавливаются вместе с ним. Проектный stdio MCP с env и HTTP MCP обнаруживают и вызывают инструменты без обязательного списка и хэша. Отказ от `server/discover` не блокирует запуск. Проверить доступ родителя к файлам потомка в задаче без проекта по расписанию и отмену потомков при падении агента. |
-| Браузер | Сессия переживает перезапуск. Проверить клик, редирект и переход между доменами, снимок страницы с iframe и полем пароля, ввод в contenteditable, ссылки `javascript:`, `mailto:` и `tel:` и замену файла после системного подтверждения. Владелец выбирает личную вкладку Chrome. |
-| Управление Mac | При наличии системных прав работают CGEvent, клавиатура и снимок большого окна. Для снимка достаточно только Screen Recording. При исчезновении цели ввод не попадает в другое окно. Скрытие окна не оставляет постоянной паузы. Явная передача управления действует. |
-| Gmail | Проверить поиск, ветку, вложение, создание и редактирование черновика на тестовом профиле. Явное поручение по черновикам и меткам выполняется без серии подтверждений. Отправка, ответ, пересылка, метки, архив и корзина проверяются на контролируемых данных. Потеря ответа после принятой отправки не порождает дубль. После отказа 400, 403 или 404 доступен повтор. Перестановка частей ответа не меняет получателей результатов. |
-| Расписание | Проверить **Run Now** без сдвига следующей даты и удаление завершённого задания с сохранением чатов и файлов. С закрытым UI остаётся служба. Три пропуска дают один отложенный запуск с опозданием от последнего срока. Отмена и смена часового пояса корректны. При отказе в системном пробуждении честно показан режим запуска при доступности. Физическое пробуждение проверяется отдельно. |
-| Восстановление | Сбой между записью намерения и подтверждением результата не повторяет внешний эффект. Миграция тестовой базы сохраняет старую сессию и ссылки. Инструменты остаются доступны после перезапуска, смены проекта, обновления и уточнения. Удалённые из истории данные не возвращаются следующему чату. |
+| `Verified live` | The real workflow ran successfully. |
+| `Verified locally` | The local check passed. Specify exactly which parts used substitutes. |
+| `Blocked` | Name the external condition preventing verification. |
+| `Not implemented` | The capability is missing. |
 
-## Три сквозных эксперимента
+Record the command or reproducible steps and what you observed. An illustration, an empty window, a mock or a successful build alone cannot establish that an integration works.
 
-**Качество памяти.** В начале дать одноразовый лог и запрет на изменение публичного API. Через серию независимых шагов поменять требование, опровергнуть раннюю гипотезу и изменить рабочий файл. После перезапуска запросить решение, которому нужна старая строка. Отдельно оценить воспроизведение факта, его правильное применение, повторную проверку изменённых файлов и отсутствие выдуманных подтверждений. Сравнить при одинаковых условиях обычное сжатие, доступ к архиву и архив с управлением рабочей памятью. Если штатное сжатие недоступно, описать реальную базовую линию.
+## Behavior to verify
 
-**Гонка событий.** У задания A открыт вопрос о содержании отчёта. Одновременно приходят ответ, готовность файла и срок другой сводки B. После рестарта B не получает ответ A. Отменённая или заменённая версия A не рассылает старую сводку. Если отправка уже началась и результат неизвестен, проверить исход. Внешние эффекты имитируются локально.
+Automate risks and real regressions with one case per rule. A minimal reproducible scenario is enough for the other checks.
 
-**Нагрузка и цена.** Повторить одинаковый поток событий на 1, 5 и 20 агентах, включая сон, вывод логов, обновление UI и отмену. Сравнить CPU, память всего дерева процессов, [давление на память](https://support.apple.com/guide/activity-monitor/view-memory-usage-actmntr1004/mac), задержку до кадра и оставшиеся процессы. Число активных моделей и сборок фиксировать отдельно. Не запускать 20 платных сессий ради измерения UI. При доступном сравнении с Codex учитывать долю принятых решений, время до результата, долю попаданий в кэш и расход всех попыток на принятое решение, включая сабагентов. Не смешивать стоимость API с лимитом подписки.
+| Area | Acceptance criteria |
+|---|---|
+| Distribution | Build and open `Helix.app` from a clean checkout. Verify the original Dock icon, menu bar template and English interface. Helix runs independently of the old Codex app. |
+| Provider | OAuth denial or a state mismatch leaves no session. Two agents cannot refresh the same token concurrently. An eligible account shows the catalog, a live Astra reply and usage. An unavailable mode never causes a silent switch. |
+| Limits | A confirmed reset clears the block without another model call. A catalog check restores the ability to make a request. Do not retry automatically once streaming has started or usage is known. |
+| Chat | Show text, updates, steps with icons, duration and result. Verify streaming, pinning Shell, loading older rows without shifting the viewport, stopping with `⌘.`, returning with ⌘1 and searching with ⌘F while the sidebar is hidden. Copy messages and code, including the last block in a subagent’s chat. |
+| Ask | Try a question with choices and a custom answer, then a separate free-text question. The agent continues independent work. After a restart, the reply reaches the correct owner exactly once. At a window height of 460 points, only one editor is open. Esc restores the draft. `options: null` accepts free text. The first option has no recommendation marker unless explicitly recommended. |
+| Bash and Code Mode | Check the normal environment and `PATH`, access to Git, hidden files and links, a background download with parameters and a redirect, cancellation and result delivery. Verify file creation masks 022 and 077 for work and service files, login shell precedence, a socket in `$TMPDIR` and a snapshot from `$HELIX_SCRATCH`. Logs contain no Helix credentials. |
+| Waiting and background work | Finish a process before registering the wait, deliver the event twice and reopen the window. Work resumes exactly once, with no model calls while idle. Cancellation prevents a late wake. Pressing **Wake** twice leaves the next wait intact. When all background slots are busy, a foreground command can still finish the work the task is waiting for. |
+| Context | Astra excludes a large log from the next request, edits a note, retrieves an exact excerpt and restores an earlier revision. The user’s prohibition remains in force. Code, command results, attachments and replies containing the names `token`, `password` and `secret` stay intact. A broken reference preserves the last valid version. SQLite writes remain possible during search. A pasted image and queued attachments survive an update. For a large file, inspect the beginning, end and full source. |
+| Search | Astra writes its own query without a mandatory Ask, opens primary sources, spots a discrepancy and cites verifiable links next to its conclusions. Record native search availability and each source’s origin. Private correspondence stays out of public queries. |
+| Visualizations | Exercise all four interactive formats in messages. Change a parameter, expand the object, restart, restore the selection and export the result. Confirm that the object’s code cannot read the profile, invoke Gmail or access the network. |
+| Subagents and extensions | Two agents see the shared project, including dotfiles, and have the parent’s tools. They save results and stop with the parent. Project stdio MCP with environment variables and HTTP MCP discover and call tools without a required allowlist or hash. A rejected `server/discover` does not block startup. In a scheduled task without a project, verify that the parent can access the child’s files. If an agent crashes, its descendants are cancelled. |
+| Browser | The session survives a restart. Test a click, a redirect, cross-domain navigation, a screenshot of a page with an iframe and password field, input in `contenteditable`, `javascript:`, `mailto:` and `tel:` links, and file replacement after system confirmation. The owner selects a personal Chrome tab. |
+| Mac control | With the required macOS permissions, verify CGEvent, keyboard input and a screenshot of a large window. Screen Recording alone suffices for screenshots. If the target disappears, input never lands in another window. Hiding a window leaves no permanent pause. Explicit handoff works. |
+| Gmail | Use a test profile to search, read a thread, open an attachment and create and edit a draft. Carry out explicit draft and label instructions without repeated confirmations. Use controlled data for sending, replying, forwarding, labeling, archiving and moving to Trash. Losing the response after an accepted send produces no duplicate. A 400, 403 or 404 rejection permits retry. Reordering response parts preserves the mapping of results to recipients. |
+| Schedules | **Run Now** preserves the next scheduled date. Deleting a completed task keeps its chats and files. The service stays up after the interface quits. Three missed runs produce one deferred run with lateness measured from the last deadline. Check cancellation and time zone changes. If macOS denies a wake request, the UI explains that the task will run when the Mac is available. Test physical wake separately. |
+| Recovery | A crash between recording intent and confirming the outcome never repeats an external effect. Migrating a test database preserves the old session and references. Tools stay available after a restart, project switch, update or clarification. The next chat cannot retrieve data deleted from history. |
+
+## Three end-to-end experiments
+
+### Memory quality
+
+Give the agent a log once and prohibit changes to the public API. Over a series of independent steps, change a requirement, disprove an early hypothesis and modify a working file. After a restart, ask for a solution that depends on an old log line. Score recall, correct application, rechecking changed files and avoidance of invented approvals separately. Under identical conditions, compare ordinary compaction, archive access alone and archive access with managed working memory. If standard compaction is unavailable, describe the actual baseline.
+
+### Competing events
+
+Task A has an open question about a report. Deliver the answer, a file-ready event and the deadline for a separate summary B at the same time. After a restart, B must never receive A’s answer. A cancelled or superseded version of A must never send the old summary. If sending already began and the result is unknown, verify the outcome. Simulate external effects locally.
+
+### Load and cost
+
+Replay the same events with 1, 5 and 20 agents, including sleep, log output, UI updates and cancellation. Compare CPU usage, memory across the entire process tree, [memory pressure](https://support.apple.com/guide/activity-monitor/view-memory-usage-actmntr1004/mac), frame latency and processes left running. Record the number of active models and builds separately. Avoid running 20 paid sessions just to measure the interface.
+
+When a comparison with Codex is available, measure the share of accepted solutions, time to result, cache hit rate and total usage across all attempts per accepted solution, including subagents. Report API costs and subscription limits separately.
