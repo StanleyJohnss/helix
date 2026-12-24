@@ -474,13 +474,16 @@ async fn crash_at_dispatch_preserves_the_intent_and_does_not_replay_the_call() -
         find(&db, "SELECT status FROM calls WHERE id='operation'", [])?.as_deref(),
         Some("unknown")
     );
-    let interrupted = one(
-        &db,
-        "SELECT data FROM events WHERE source='partial:callback' AND kind='result'",
-        [],
-    )?;
-    assert_eq!(interrupted["operation_id"], "callback");
-    assert_eq!(interrupted["status"], "failed");
+    for (id, name) in [("callback", "research"), ("operation", "gmail")] {
+        let interrupted = one(
+            &db,
+            "SELECT data FROM events WHERE source='partial:'||? AND kind='result'",
+            [id],
+        )?;
+        assert_eq!(interrupted["operation_id"], id);
+        assert_eq!(interrupted["tool"], name);
+        assert_eq!(interrupted["status"], "failed");
+    }
     assert_eq!(
         rows(&db, "SELECT data FROM events WHERE kind='error'", [])?.len(),
         1

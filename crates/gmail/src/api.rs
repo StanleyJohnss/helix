@@ -37,6 +37,11 @@ pub(crate) struct Rejected {
 }
 
 impl Rejected {
+    /// Whether the reply proves that a write was not applied.
+    pub fn refused(&self) -> bool {
+        self.status.is_client_error() && self.status != StatusCode::REQUEST_TIMEOUT
+    }
+
     fn new(status: StatusCode, body: &Value, token: &str) -> Self {
         let error = body.get("error").unwrap_or(body);
         // Google reports both quota and permission failures as HTTP 403.

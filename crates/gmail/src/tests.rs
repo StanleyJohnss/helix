@@ -371,6 +371,11 @@ async fn the_same_http_rejection_only_starts_a_write_after_sender_validation() {
         200,
         json!({"sendAs":[{"sendAsEmail":"team@example.invalid","verificationStatus":"accepted"}]}),
     );
+    // A timeout reply does not prove that the mail was not sent.
+    let timeout = (408, json!({"error":{"message":"Request Timeout"}}));
+    let replies = vec![aliases.clone(), timeout];
+    let (late, _) = exercise(Access::Compose, mail.clone(), replies).await;
+    assert_eq!(write_outcome(&late), WriteOutcome::Unknown);
     let (after, calls) = exercise(Access::Compose, mail, vec![aliases, failure]).await;
     assert_eq!(write_outcome(&after), WriteOutcome::Rejected);
     assert_eq!(calls.len(), 2);
