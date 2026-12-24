@@ -105,7 +105,7 @@ In an unscheduled chat, hover over the message that started a turn and choose **
 - The project and chat shortcut menus offer permanent deletion of local history. Deleting a project also removes its schedules. Stop active tasks first. Files in the workspace stay on disk. To preserve data when removing Helix, stop the service, quit the interface and remove the app bundle, leaving `~/Library/Application Support/org.helix.desktop`, `~/.helix` and any project folders in place.
 - ⌘K or ⌘F focuses chat search, even when the sidebar is hidden. ⇧⌘K opens **Quick Open** to search chats, commands and saved prompts.
 - ⌘1 returns to the chat, ⌘2 opens **Schedules**, ⌘3 jumps to the next chat waiting for an answer or approval, even if **Needs You** is hidden, and ⌘4 toggles **Archived Chats**.
-- ⌘B toggles the left sidebar and ⇧⌘B toggles the browser. With the browser focused, ⌘W closes its current tab. **Take Control** pauses active automated input. Native notification permission is requested only when you explicitly enable question notifications in the Helix menu.
+- ⌘B toggles the left sidebar and ⇧⌘B toggles the browser. With the browser focused, ⌘W closes its current tab. **Take Control** pauses active automated input. Native notification permission is requested only when you choose **Enable Notifications…** in the Helix menu or **Allow…** in **Settings → Background**. That page also chooses what Helix reports: questions, approvals and tasks over a minute that finish or fail while another app is in front, only what needs you, or nothing. A click opens the chat. Stopped tasks, subagents and tasks that ended while the interface was not running are not reported.
 
 ## Updates
 

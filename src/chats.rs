@@ -20,6 +20,7 @@ pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
               SELECT 1 FROM runs r WHERE r.thread=t.id AND r.status IN ('ready','running','paused','waiting')
           ),'false','true')),
           'status',coalesce(last.status,'idle'),'last_run',last.id,
+          'last_started',last.started,'last_ended',last.ended,
           'wake_at',iif(last.status='waiting',last.wake_at,NULL),
           -- Start order picks an agent's color, so it must not depend on who has finished.
           'agents',json(iif(last.status IN ('ready','running','paused','waiting'),(
@@ -236,10 +237,17 @@ mod tests {
         assert_eq!(waiting["agents"], json!([1, 3]));
         assert_eq!(waiting["wake_at"], 42);
 
-        db.execute("UPDATE runs SET status='completed' WHERE id='lead'", [])?;
+        db.execute(
+            "UPDATE runs SET status='completed',ended=90 WHERE id='lead'",
+            [],
+        )?;
         let completed = get(&db, "a")?;
         assert_eq!(completed["agents"], json!([]));
         assert_eq!(completed["wake_at"], Value::Null);
+        assert_eq!(
+            (&completed["last_started"], &completed["last_ended"]),
+            (&json!(0), &json!(90))
+        );
         Ok(())
     }
 }
