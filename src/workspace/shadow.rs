@@ -16,6 +16,7 @@ mod capture;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone)]
 pub(super) struct Shadow {
     dir: PathBuf,
 }

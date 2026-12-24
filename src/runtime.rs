@@ -26,7 +26,7 @@ pub async fn dispatch(app: App) {
 
 const MAX_RUNNING: usize = 8;
 
-fn claim(app: &App) -> Result<()> {
+pub(crate) fn claim(app: &App) -> Result<()> {
     let ready = app.transaction(|db| {
         let mut selected = vec![];
         if app.updates.draining() {
@@ -171,8 +171,8 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
 
 /// Consecutive turns that made the same calls and got the same results. Kept
 /// in memory only: a wait, a pause or a restart starts over.
-#[derive(Default)]
-struct Repeats {
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Repeats {
     last: Vec<[u8; 32]>,
     count: u32,
     noted: bool,
@@ -186,6 +186,12 @@ enum Repeated {
 }
 
 impl Repeats {
+    /// Goal verification uses the same counter: true at the third identical failure.
+    pub(crate) fn same_failure(&mut self, failure: &Value) -> Result<bool> {
+        let call = observation("goal", "{}", failure)?;
+        Ok(!matches!(self.observe(&[call], false), Repeated::No))
+    }
+
     fn observe(&mut self, calls: &[Observation], polling: bool) -> Repeated {
         let key: Vec<_> = calls.iter().map(|call| call.digest).collect();
         if key != self.last {
@@ -354,6 +360,12 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
         let turn = find(&app.db.lock(), "SELECT id FROM turns WHERE run=?", [id])?;
         if let Some(turn) = turn {
             if !execute_turn(app, &r, &turn, &mut repeats, cancel).await? {
+                return Ok(());
+            }
+            continue;
+        }
+        if goals::due(app, &r)? {
+            if !goals::verify(app, &r, cancel).await? {
                 return Ok(());
             }
             continue;
@@ -645,7 +657,9 @@ async fn execute_turn(
                 }
             }
             waits::enter(db, &r.id, wait_note.as_deref())?;
-        } else if !answered(output) && request_answer(db, r, &app.root)? {
+        } else if (!answered(output) && request_answer(db, r, &app.root)?)
+            || goals::hold_completion(app, r)?
+        {
             return Ok(true);
         } else {
             finish(db, &r.id, "completed", None)?;

@@ -18,12 +18,14 @@ mod edits;
 mod forks;
 mod merge;
 mod retention;
+mod rewind;
 mod shadow;
 mod snapshots;
 
 pub use edits::Observation;
 pub use forks::{Selection, publish};
 pub use retention::collect;
+pub use rewind::{differences, revert};
 
 #[cfg(test)]
 mod tests;
@@ -86,11 +88,16 @@ struct Workspace<'a> {
     project: &'a str,
     git: Shadow,
     cancel: &'a CancellationToken,
+    /// Set for an owner action on runs that already ended.
+    detached: bool,
 }
 
 impl Workspace<'_> {
     fn current(&self) -> Result<()> {
         ensure!(!self.cancel.is_cancelled(), "Cancelled");
+        if self.detached {
+            return Ok(());
+        }
         self.run.check_effect(&self.app.db.lock())
     }
 
@@ -197,6 +204,7 @@ async fn serialized<T: Send + 'static>(
             project: &project,
             git,
             cancel: &cancel,
+            detached: false,
         })
     })
     .await?

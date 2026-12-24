@@ -872,6 +872,58 @@ pub fn apply(layout: &Layout, files: &[(String, String)]) -> Result<Applied> {
     Ok(result)
 }
 
+/// Put reviewed files in the copy back to their starting state. The original
+/// folder is not touched. A file that changed since the review is skipped.
+pub fn discard(layout: &Layout, files: &[(String, String)]) -> Result<Applied> {
+    let (current, _) = changes(layout)?;
+    let by_path: BTreeMap<&str, &Change> = current.iter().map(|c| (c.path.as_str(), c)).collect();
+    let base = Tree::open(&layout.base)?;
+    let copy = Tree::open(&layout.work)?;
+    let work = open_root(&layout.work)?;
+    let mut result = Applied::default();
+    for (path, digest) in files {
+        let skip = |reason: &str| (path.clone(), reason.to_owned());
+        let outcome = match (clean(path), by_path.get(path.as_str())) {
+            (Err(_), _) => Err(skip("Invalid path")),
+            (_, None) => Err(skip("No longer changed")),
+            (_, Some(change)) if change.digest == "unavailable" => {
+                Err(skip("This file can only be discarded with Discard All"))
+            }
+            (_, Some(change)) if change.digest != *digest => {
+                Err(skip("Changed since review; refresh"))
+            }
+            (Ok(rel), Some(change)) => (|| -> Result<()> {
+                // The scan takes time: check the bytes again before replacing them.
+                let meta = copy.meta(&rel)?;
+                match meta {
+                    Some(meta) if change.status != "deleted" => {
+                        let data = copy.read(&rel, MAX_CONTENT)?;
+                        ensure!(
+                            self::digest(&data, meta.exec()) == *digest,
+                            "Changed since review; refresh"
+                        );
+                    }
+                    None if change.status == "deleted" => {}
+                    _ => bail!("Changed since review; refresh"),
+                }
+                match base.meta(&rel)? {
+                    Some(meta) => {
+                        let data = base.read(&rel, MAX_CONTENT)?;
+                        write_file(&work, &rel, &data, meta.exec())
+                    }
+                    None => remove_file(&work, &rel),
+                }
+            })()
+            .map_err(|e| skip(&e.to_string())),
+        };
+        match outcome {
+            Ok(()) => result.applied.push(path.clone()),
+            Err(skipped) => result.skipped.push(skipped),
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,6 +950,32 @@ mod tests {
             .iter()
             .map(|c| (c.path.as_str(), c.status))
             .collect()
+    }
+
+    #[test]
+    fn discard_restores_one_reviewed_file_and_leaves_the_rest() {
+        let (_dir, layout) = layout();
+        fs::write(layout.work.join("README.md"), "changed\n").unwrap();
+        fs::write(layout.work.join("src/lib.rs"), "fn b() {}\n").unwrap();
+        fs::write(layout.work.join("new.txt"), "new\n").unwrap();
+        let (list, _) = changes(&layout).unwrap();
+        let pick = |name: &str| {
+            let change = list.iter().find(|c| c.path == name).unwrap();
+            (change.path.clone(), change.digest.clone())
+        };
+        let done = discard(&layout, &[pick("README.md"), pick("new.txt")]).unwrap();
+        assert_eq!(done.applied, ["README.md", "new.txt"]);
+        assert_eq!(
+            fs::read_to_string(layout.work.join("README.md")).unwrap(),
+            "hello\n"
+        );
+        assert!(!layout.work.join("new.txt").exists());
+        assert_eq!(
+            fs::read_to_string(layout.work.join("src/lib.rs")).unwrap(),
+            "fn b() {}\n"
+        );
+        let stale = discard(&layout, &[("src/lib.rs".into(), "old".into())]).unwrap();
+        assert!(stale.applied.is_empty() && stale.skipped.len() == 1);
     }
 
     #[test]

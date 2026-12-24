@@ -63,6 +63,9 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         "project.changes" | "project.apply" | "project.discard" | "project.trust" => {
             return copies::command(app, cmd, a).await;
         }
+        "rewind.preview" | "rewind.apply" | "rewind.undo" => {
+            return rewind::command(app, cmd, a).await;
+        }
         "run.thread" => {
             return one(
                 &app.db.lock(),
@@ -117,13 +120,26 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
                 // First send and its thread are one transaction. A rejected
                 // submission leaves the original draft entirely in the UI.
                 chats::insert(db, required(a, "thread")?, &a["project"], "New Chat")?;
+                if a["goal"].is_object() {
+                    goals::set(app, db, required(a, "thread")?, &a["goal"])?;
+                } else {
+                    // Left by an earlier first send that was rejected.
+                    goals::remove(&app.root, required(a, "thread")?);
+                }
                 new_run(app, db, a, false)?
             }
             "thread.assign" => chats::assign(app, db, a)?,
             "thread.pin" => chats::pin(db, a)?,
             "thread.rename" => chats::rename(db, a)?,
             "project.delete" | "thread.delete" => remove(app, db, a, cmd == "project.delete", &mut retired)?,
-            "send" => new_run(app, db, a, false)?,
+            "send" => {
+                if a["goal"].is_object() {
+                    goals::set(app, db, required(a, "thread")?, &a["goal"])?;
+                }
+                new_run(app, db, a, false)?
+            }
+            "goal.set" => goals::set(app, db, required(a, "thread")?, a)?,
+            "goal.clear" => goals::clear(app, db, required(a, "thread")?)?,
             "context.compact" => compact_context(app, db, a)?,
             "followup.queue" => followups::queue(app, db, a, id)?,
             "followup.retract" => followups::retract(db, a)?,
@@ -236,6 +252,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         }
     }
     if matches!(cmd, "thread.delete" | "project.delete") {
+        rewind::prune(app)?;
         tips::prune(app)?;
         helix_memory::collect(&app.db.lock(), &app.root)?;
     }
@@ -571,6 +588,10 @@ fn compact_context(app: &Service, db: &Connection, args: &Value) -> Result<Value
 
 pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Result<Value> {
     let thread = required(a, "thread")?;
+    ensure!(
+        !app.rewinding.lock().contains(thread),
+        "This chat is being rewound. Try again in a moment."
+    );
     let text = uploads::text(a)?;
     let prior = rows(
         db,
@@ -834,8 +855,12 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
         .or_else(|| (a["draft"] != true).then(|| threads.first()).flatten())
         .map(|t| s(&t["id"]));
     let previous = a["cursor"].as_i64().unwrap_or_default();
+    // Rewinding removes rows, which a delta cannot express.
     let mut after = a["after_event"].as_i64().filter(|n| {
-        *n > 0 && thread == a["thread"].as_str() && (app.instance..cursor).contains(&previous)
+        *n > 0
+            && thread == a["thread"].as_str()
+            && (app.instance..cursor).contains(&previous)
+            && previous >= app.rewound.load(Ordering::Acquire)
     });
     let page = history::snapshot(&db, thread, &mut after, previous, a["windowed"] == true)?;
     // Only the native window opts in. A page reset or a service restart
@@ -905,6 +930,10 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     };
     let subagents = activity::subagents(&db, thread)?;
     let followups = followups::list(&db, thread)?;
+    let (goal, rewound) = match thread {
+        Some(thread) => (goals::view(app, &db, thread)?, rewind::latest(app, thread)),
+        None => (Value::Null, Value::Null),
+    };
     let pending_pastes = rows(
         &db,
         "SELECT DISTINCT json_quote(path) FROM pending_uploads WHERE path LIKE '%/draft-images/%/Pasted image.png'",
@@ -939,6 +968,8 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     reply["runs"] = Value::Array(runs);
     reply["events"] = Value::Array(page.events);
     reply["context_state"] = context;
+    reply["goal"] = goal;
+    reply["rewind"] = rewound;
     reply["subagents"] = Value::Array(subagents);
     reply["background_commands"] = Value::Array(background_commands);
     reply["followups"] = Value::Array(followups);

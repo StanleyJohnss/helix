@@ -64,6 +64,8 @@ enum HelixDialog: Identifiable {
     @Published var effort = ""
     @Published var speed = ""
     @Published var speedReset = false
+    /// The goal of a chat that has not been sent yet.
+    @Published var goal: HelixGoalSpec?
     fileprivate var selectionLoaded = false
     var mode: String { effort == "persistent" ? "persistent" : "local" }
     @Published var sending = false
@@ -255,6 +257,8 @@ enum HelixDialog: Identifiable {
     }
 
     @Published var dialog: HelixDialog?
+    @Published var rewindTarget: HelixRewindTarget?
+    @Published var rewindReport: HelixRewindReport?
     @Published var sidebar = true
     @Published var searchRequest: UUID?
     @Published var controlsInset: CGFloat = 0
@@ -1095,7 +1099,10 @@ enum HelixDialog: Identifiable {
             if initial || thread.flag("empty") { args["auto_title"] = true }
             if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
             if let connectedMailbox { args["gmail"] = connectedMailbox }
+            let goal = initial ? draft.goal : nil
+            if let goal { args["goal"] = goal.args }
             _ = try await transport.send(initial ? "chat.start" : "send", args)
+            if initial { draft.goal = nil }
             draft.model = model
             draft.speedReset = false
             if initial, threadID == id { try? id.write(to: selectionFile, atomically: true, encoding: .utf8) }
@@ -1296,7 +1303,7 @@ extension HelixSession {
                 text: draft.text, files: draft.files, mode: draft.mode,
                 row: draft.pinned ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
                 effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String,
-                model: draft.selectionLoaded ? draft.model : nil, speed: draft.speed
+                model: draft.selectionLoaded ? draft.model : nil, speed: draft.speed, goal: draft.goal
             )
         }
         let pending = Set(questions.map(\.recordID))
@@ -1329,6 +1336,7 @@ extension HelixSession {
                 draft.effort = item.effort ?? (item.mode == "persistent" ? "persistent" : "")
                 draft.speed = item.speed ?? (item.fast == true ? "priority" : "")
                 draft.expanded = item.expanded
+                draft.goal = item.goal
                 draft.questionID = item.question
                 draft.visibleRow = item.row
                 draft.pinned = item.row == nil

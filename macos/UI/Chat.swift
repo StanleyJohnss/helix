@@ -3,7 +3,7 @@ import SwiftUI
 
 struct HelixRow: Identifiable {
     enum Kind {
-        case user, said, step, asked, note, summary, answer, research, question, artifact, error, wake, halt, tail
+        case user, said, step, asked, note, summary, answer, research, question, artifact, error, wake, halt, tail, goal
         case header(disclosure: Bool)
         case agent(HelixActivityItem)
         case returned(HelixActivityItem)
@@ -257,6 +257,7 @@ struct HelixRow: Identifiable {
                 case "answer" where isRoot: add(visible ? .said : .user, key, event)
                 case "assistant" where isRoot: add(.answer, key, event)
                 case "error": add(.error, key, event, detail: !isRoot)
+                case "goal" where isRoot: add(.goal, key, event)
                 case "ask":
                     let question = data.string("question", data.string("question_id"))
                     if let match = answers.first(where: { $0.recordID == question }) {
@@ -359,6 +360,7 @@ struct HelixRow: Identifiable {
         GeometryReader { area in
             let usage = HelixUsageControl(session: session, selected: $meter)
             VStack(spacing: 0) {
+                HelixRewindBanner(session: session, threadID: threadID)
                 Group {
                     if session.runs.isEmpty {
                         emptyChat
@@ -373,6 +375,7 @@ struct HelixRow: Identifiable {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlayPreferenceValue(MeterAnchors.self) { anchors in usage.panel(anchors) }
+            .sheet(item: $session.rewindTarget) { HelixRewindSheet(session: session, target: $0) }
         }
     }
 
@@ -621,6 +624,7 @@ struct HelixRow: Identifiable {
         switch row.kind {
         case .user:
             HelixUserMessage(text: item.string("text"), files: item.object("data").strings("files"))
+                .modifier(HelixRewindAction(session: session, row: row))
         case .header(let disclosure):
             if disclosure {
                 let open = expanded[row.owner] == true
@@ -689,6 +693,8 @@ struct HelixRow: Identifiable {
             }
         case .summary:
             HelixReasoningSummary(event: item)
+        case .goal:
+            HelixGoalCard(event: item)
         case .note, .answer:
             let data = item.object("data")
             HelixMarkdown(text: item.string("text"), citations: data.rows("citations"),

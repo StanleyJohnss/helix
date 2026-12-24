@@ -277,6 +277,8 @@ struct Stream {
     commentary: std::collections::HashSet<i64>,
     pending: std::collections::BTreeMap<i64, String>,
     searches: std::collections::BTreeMap<i64, Value>,
+    /// Reply text read by the service and kept out of the chat.
+    quiet: bool,
     summaries: std::collections::BTreeMap<i64, u64>,
     ready_summaries: std::collections::BTreeMap<i64, String>,
 }
@@ -351,7 +353,7 @@ impl Stream {
                         db.execute("UPDATE events SET text=text||?,data='{}' WHERE run=? AND source=? AND kind='summary'",
                             params![text, r.id, source])?;
                     }
-                } else {
+                } else if !self.quiet || self.summaries.contains_key(&index) {
                     let kind = if self.summaries.contains_key(&index) {
                         "summary"
                     } else if public || self.commentary.contains(&index) {
@@ -381,6 +383,7 @@ pub(super) fn prepare_request(
     app: &Service,
 ) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
     runtime::receive(app, db, r)?;
+    goals::intake(app, db, r)?;
     let body = request(r, db, app)?;
     let input = body["input"].as_array().context("Missing replay")?;
     let recall = r.history(db, &app.root).prepare_auto_recall(input)?;
@@ -402,6 +405,9 @@ pub async fn respond(
     // Waiting agents retain neither replay data nor an early copy of the inbox.
     // Intake and registration commit together after the run is revalidated.
     let public = research.is_some();
+    let quiet = research
+        .as_ref()
+        .is_some_and(|body| s(&body["instructions"]).starts_with(goals::JUDGE));
     let (mut request, recall, started) = app.transaction(|db| {
         r.check(db)?;
         let (body, recall) = match research {
@@ -424,7 +430,10 @@ pub async fn respond(
         provider(app, r, request, sender, cancel, public, attempts.clone()).await
     };
     tokio::pin!(response);
-    let mut stream = Stream::default();
+    let mut stream = Stream {
+        quiet,
+        ..Stream::default()
+    };
     let mut interval = tokio::time::interval(Duration::from_millis(50));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut closed = false;
