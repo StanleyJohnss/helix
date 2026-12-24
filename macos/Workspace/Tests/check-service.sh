@@ -1,7 +1,8 @@
 #!/bin/sh
 # The viewer page against the real document service, on a private data folder.
 # Build the service with `cargo build --features fixture`.
-#   check-service.sh <helix-service> <folder with memo.docx, deck.pptx, notes.md, main.rs> [render folder]
+#   check-service.sh <helix-service> <folder with memo.docx, deck.pptx, notes.md, main.rs,
+#   budget.xlsx (sheet Data with 1500 numbered rows and a total) and people.csv> [render folder]
 set -eu
 macos="$(cd "$(dirname "$0")/../.." && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/helix-service-check.XXXXXXXX")"
@@ -10,7 +11,7 @@ ui="$macos/UI"
 mkdir -p "$work/Contents/MacOS" "$work/Contents/Resources" "$work/home" "$work/files"
 chmod 700 "$work/home"
 cp "$1" "$work/Contents/MacOS/helix-service"
-cp "$2"/memo.docx "$2"/deck.pptx "$2"/notes.md "$2"/main.rs "$work/files/"
+cp "$2"/memo.docx "$2"/deck.pptx "$2"/notes.md "$2"/main.rs "$2"/budget.xlsx "$2"/people.csv "$work/files/"
 xcrun swiftc -j 2 -target "$(uname -m)-apple-macosx14.4" -swift-version 5 -parse-as-library -D HELIX_UI_TESTING \
     "$macos"/Transport.swift "$macos"/System/Services.swift "$macos"/System/WakeProtocol.swift \
     "$macos"/Browser/*.swift "$macos"/Workspace/*.swift "$ui"/Palette.swift "$ui"/Theme.swift "$ui"/Surfaces.swift \
