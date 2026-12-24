@@ -88,6 +88,7 @@ html:not(.dark) .paper { background: #fff; color: #17191d }
 .shape p { margin: 0 0 .25em; position: relative; white-space: pre-wrap }
 .shape .marker { position: absolute; margin-left: -1.05em; user-select: none }
 .shape img, .shape .chart { width: 100%; height: 100%; object-fit: fill }
+.shape .crop { position: absolute; inset: 0; overflow: hidden }
 .shape .outline { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible }
 .shape table { width: 100%; height: 100%; border-collapse: collapse; table-layout: fixed; font-size: calc(14 * var(--pt)) }
 .shape td { border: 1px solid #c9ccd1; padding: calc(3 * var(--pt)) calc(6 * var(--pt)); vertical-align: top }

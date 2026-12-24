@@ -1049,11 +1049,16 @@ extension Transport: HelixDocumentService {}
         guard let id = threadID, let run = active, run.recordID == item.string("run") else { return }
         let args: HelixObject = ["id": item.recordID, "run": run.recordID, "revision": run.number("revision"),
                                 "account": run.string("account")]
-        request("followup.retract", args, key: item.recordID) { _ in
+        request("followup.retract", args, key: item.recordID) { reply in
             let draft = self.draft(id)
             if !draft.text.isEmpty && !item.string("text").isEmpty { draft.text += "\n" }
             draft.text += item.string("text")
-            for place in Self.places(item) { draft.context = HelixContext.adding(place, to: draft.context) ?? draft.context }
+            let returned = Self.places(reply as? HelixObject ?? [:])
+            for place in returned.isEmpty ? Self.places(item) : returned {
+                draft.context = HelixContext.adding(place, to: draft.context) ?? draft.context
+            }
+            // Comments named by the message are drafts again.
+            HelixBrowserBroker.shared.workspace.refreshComments()
             draft.attach(item.strings("files").map { URL(fileURLWithPath: $0) })
             draft.focus += 1
         }

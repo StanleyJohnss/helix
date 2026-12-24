@@ -1,0 +1,201 @@
+import AppKit
+import SwiftUI
+import WebKit
+
+extension Transport: HelixDocumentService {}
+
+private struct Failure: LocalizedError {
+    let errorDescription: String?
+}
+
+@MainActor @main struct ServiceCheck {
+    static func require(_ value: Bool, _ message: String, line: Int = #line) throws {
+        if !value { throw Failure(errorDescription: "Line \(line): \(message)") }
+    }
+
+    static func wait(_ message: String, line: Int = #line, _ done: () async -> Bool) async throws {
+        for _ in 0..<400 {
+            if await done() { return }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        throw Failure(errorDescription: "Line \(line): \(message)")
+    }
+
+    static func main() {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let transport = Transport()
+        Task {
+            var code: Int32 = 0
+            do {
+                try await run(transport, URL(fileURLWithPath: CommandLine.arguments[1]),
+                              renders: CommandLine.arguments[2])
+                print("Service checks passed")
+            } catch {
+                print(error.localizedDescription)
+                code = 1
+            }
+            _ = try? await transport.send("stop", [:])
+            exit(code)
+        }
+        NSApplication.shared.run()
+    }
+
+    @discardableResult
+    static func script(_ web: WKWebView, _ source: String, line: Int = #line) async throws -> Any? {
+        do {
+            return try await web.callAsyncJavaScript(source, contentWorld: .page)
+        } catch {
+            let detail = (error as NSError).userInfo["WKJavaScriptExceptionMessage"] as? String
+            throw Failure(errorDescription: "Line \(line): \(detail ?? error.localizedDescription)")
+        }
+    }
+
+    static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        if let view = view as? T { return view }
+        return view.subviews.lazy.compactMap { find(type, in: $0) }.first
+    }
+
+    static func open(_ workspace: HelixWorkspace, _ file: URL) async throws
+        -> (HelixDocumentTab, NSWindow, WKWebView) {
+        let tab = workspace.open(HelixDocumentAddress(path: file.path))
+        await tab.settled()
+        try require(tab.load == .ready, "\(file.lastPathComponent): \(tab.load)")
+        try require(tab.editable && !tab.version.isEmpty, "\(file.lastPathComponent): not editable \(tab.info)")
+        let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 620, height: 720),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
+        window.orderBack(nil)
+        try await wait("\(file.lastPathComponent): the page did not load") { !tab.position.isEmpty }
+        guard let web = find(WKWebView.self, in: window.contentView!) else { throw Failure(errorDescription: "No web view") }
+        return (tab, window, web)
+    }
+
+    static func picture(_ web: WKWebView, _ window: NSWindow, _ folder: String, _ name: String) async throws {
+        guard !folder.isEmpty else { return }
+        try await Task.sleep(for: .milliseconds(500))
+        let image = try await web.takeSnapshot(configuration: nil)
+        let data = NSBitmapImageRep(data: image.tiffRepresentation!)!.representation(using: .png, properties: [:])!
+        try data.write(to: URL(fileURLWithPath: folder).appendingPathComponent("real-\(name).png"))
+    }
+
+    static func run(_ transport: Transport, _ folder: URL, renders: String) async throws {
+        let workspace = HelixWorkspace()
+        workspace.service = transport
+        workspace.restore(from: Transport.root)
+        var reads: [String: Any] = [:]
+
+        func edited(_ tab: HelixDocumentTab, _ before: String, _ expect: String, line: Int = #line) async throws {
+            try await wait("no new version \(tab.notice ?? "")", line: line) { tab.version != before }
+            try require(tab.notice == nil && tab.versions.last?.author == "user", "author \(tab.versions)", line: line)
+            reads = try await transport.send("document.open", ["path": tab.path]) as? [String: Any] ?? [:]
+            let model = String(data: try JSONSerialization.data(withJSONObject: reads["model"] ?? [:]), encoding: .utf8)!
+            try require(model.contains(expect), "model lacks \(expect): \(model.prefix(600))", line: line)
+        }
+
+        // Word
+        var (tab, window, web) = try await open(workspace, folder.appendingPathComponent("memo.docx"))
+        try require(try await script(web, "return document.querySelector('.paper h1')?.textContent") as? String
+                    == "Quarterly memo", "heading level")
+        let levels = try await script(web,
+            "return [...document.querySelectorAll('.paper p.li')].map(n => parseFloat(getComputedStyle(n).marginLeft))")
+        let margins = levels as? [Double] ?? []
+        try require(margins.count == 2 && margins[1] > margins[0] && margins[0] > 0, "list levels \(margins)")
+        try await picture(web, window, renders, "word")
+        var before = tab.version
+        try await script(web, """
+            const line = [...document.querySelectorAll('.paper p .line')].find(n => n.textContent.startsWith('Revenue'));
+            line.dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));
+            line.textContent = 'Revenue grew by fifteen percent.';
+            """)
+        await tab.commit()
+        try await edited(tab, before, "fifteen percent")
+        // A comment, a selection and undo.
+        try await script(web, "getSelection().selectAllChildren(document.querySelector('.paper h1 .line'))")
+        try await wait("selection") { tab.selection?.text == "Quarterly memo" }
+        let at = tab.selection!.at
+        await tab.comment("add", ["at": at, "quote": tab.selection!.text, "text": "Rename this"])
+        try require(tab.drafts.first?.place == at, "comment place \(tab.comments)")
+        before = tab.version
+        await tab.undo()
+        try require(tab.version != before && tab.notice == nil, "undo \(tab.notice ?? "")")
+        try await wait("undone text") {
+            (try? await script(web, "return document.querySelector('.paper').textContent.includes('twelve percent')")) as? Bool == true
+        }
+        // An outside change is never put on Astra.
+        before = tab.version
+        await tab.comment("delete", ["id": tab.drafts.first!.id])
+        try require(tab.drafts.isEmpty && tab.review == nil, "review without Astra")
+        window.close()
+
+        // PowerPoint
+        (tab, window, web) = try await open(workspace, folder.appendingPathComponent("deck.pptx"))
+        let deck = try await script(web, """
+            const image = document.querySelector('.slide[data-slide="3"] .shape.image img');
+            await image.decode();
+            return [document.querySelectorAll('.slide').length, document.querySelectorAll('.shape table col').length,
+                    image.naturalWidth, parseFloat(image.style.width), parseFloat(image.style.left),
+                    [...document.querySelectorAll('.slide[data-slide="1"] .shape p')].map(p => p.style.paddingLeft).join()]
+            """) as? [Any] ?? []
+        try require(deck.count == 6 && deck[0] as? Int == 3 && deck[1] as? Int == 2 && deck[2] as? Int == 80,
+                    "slides, table widths and media \(deck)")
+        try require(deck[3] as? Double == 200 && deck[4] as? Double == -100, "crop \(deck)")
+        try require((deck[5] as? String)?.contains("2.4em") == true, "slide list level \(deck)")
+        try await picture(web, window, renders, "slides")
+        before = tab.version
+        try await script(web, """
+            const words = document.querySelector('.slide[data-slide="1"] .shape .words');
+            words.dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));
+            words.textContent = 'Roadmap';
+            """)
+        await tab.commit()
+        try await edited(tab, before, "Roadmap")
+        window.close()
+
+        // Markdown, through its source
+        (tab, window, web) = try await open(workspace, folder.appendingPathComponent("notes.md"))
+        try require(try await script(web, "return !!document.querySelector('article.markdown blockquote.note strong, article.markdown blockquote.note')") as? Bool == true, "callout")
+        try await picture(web, window, renders, "markdown")
+        before = tab.version
+        try await script(web, """
+            document.querySelectorAll('.modes button')[1].click();
+            const field = document.querySelector('textarea');
+            field.focus();
+            field.value = field.value.replace('# Notes', '# Field notes');
+            field.dispatchEvent(new Event('input'));
+            """)
+        await tab.commit()
+        try await edited(tab, before, "Field notes")
+        window.close()
+
+        // Code
+        let source = folder.appendingPathComponent("main.rs")
+        (tab, window, web) = try await open(workspace, source)
+        try await picture(web, window, renders, "code")
+        before = tab.version
+        try await script(web, """
+            const field = document.querySelector('textarea');
+            field.focus();
+            field.value = field.value.replace('total = 1', 'total = 2');
+            field.dispatchEvent(new Event('input'));
+            """)
+        await tab.commit()
+        try await edited(tab, before, "total = 2")
+        try require(try String(contentsOf: source, encoding: .utf8).contains("total = 2"), "the file on disk")
+
+        // Another app writes: the page follows and Astra is not blamed.
+        before = tab.version
+        try Data("fn main() {\n    let total = 9;\n}\n".utf8).write(to: source, options: .atomic)
+        try await wait("outside change") { tab.version != before }
+        try require(tab.versions.last?.author == "outside" && tab.review == nil, "outside \(tab.versions)")
+        try await wait("page follows") {
+            (try? await script(web, "return document.querySelector('textarea').value.includes('total = 9')")) as? Bool == true
+        }
+        await tab.compare(from: tab.versions.first!.id)
+        try require(tab.review?.comparing == true && !(tab.review?.places.isEmpty ?? true), "compare \(tab.notice ?? "")")
+        window.close()
+
+        await workspace.refreshRecents()
+        try require(workspace.recents.count == 4, "recents \(workspace.recents)")
+    }
+}

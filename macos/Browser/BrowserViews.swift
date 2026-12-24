@@ -81,7 +81,8 @@ private struct HelixPanelContent: View {
                 }
             }
         } label: {
-            HelixGlyph(.plus)
+            // A menu label draws only system images and text.
+            Image(systemName: "plus")
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         .frame(width: 29, height: 29)

@@ -163,7 +163,7 @@ struct HelixDocumentView: View {
             }
         } label: {
             HStack(spacing: 3) {
-                HelixGlyph("bubble.left", size: 16)
+                Image(systemName: "bubble.left")
                 if !open.isEmpty { Text("\(open.count)").font(.system(size: 11)) }
             }
         }
@@ -225,7 +225,9 @@ struct HelixDocumentView: View {
         let count = review.differences.count
         let places = count == 1 ? "1 place" : "\(count) places"
         let current = review.differences.indices.contains(review.index) ? review.differences[review.index] : [:]
-        return HelixBar(text: review.comparing ? "\(places) differ from that version" : "Astra changed \(places)") {
+        let text = review.comparing ? "\(places) differ from that version"
+            : review.mixed ? "\(places) changed since Astra started, not all by Astra" : "Astra changed \(places)"
+        return HelixBar(text: text) {
             HStack(spacing: 2) {
                 HelixIconButton("chevron.left", "Previous change", size: 24) { tab.showChange(review.index - 1) }
                 Text("\(review.index + 1) of \(count)").font(.system(size: 11)).foregroundStyle(Color.helixMuted)
@@ -240,7 +242,8 @@ struct HelixDocumentView: View {
                 Button("Done") { tab.dismissReview() }
             } else {
                 Button("Review") { tab.showChange(review.index) }
-                Button("Undo") { Task { await tab.restore(review.base) } }
+                Button(review.mixed ? "Undo All" : "Undo") { Task { await tab.restore(review.base) } }
+                    .help(review.mixed ? "Also undoes the changes made outside Astra" : "Undo Astra’s changes")
                 Button("Keep") { Task { await tab.keep() } }.buttonStyle(.helixPrimary).controlSize(.small)
             }
         }

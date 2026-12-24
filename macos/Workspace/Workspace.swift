@@ -95,7 +95,13 @@ private struct HelixWorkspaceState: Codable {
 
     // MARK: Tabs
 
-    func document(at path: String) -> HelixDocumentTab? { documents.first { $0.path == path } }
+    /// The service answers with canonical paths, so links and their targets are one file.
+    private static func key(_ path: String) -> String { URL(fileURLWithPath: path).resolvingSymlinksInPath().path }
+
+    func document(at path: String) -> HelixDocumentTab? {
+        let key = Self.key(path)
+        return documents.first { $0.path == path || Self.key($0.path) == key }
+    }
 
     private func make(_ path: String, location: String = "") -> HelixDocumentTab {
         let tab = HelixDocumentTab(path: path, location: location)
@@ -130,6 +136,7 @@ private struct HelixWorkspaceState: Codable {
         if selected !== tab {
             if let old = selected { Task { await old.commit() } }
             selected = tab
+            if let tab, tab.load == .ready { Task { await tab.refreshComments() } }
         }
         if let tab {
             fresh.remove(tab.id)
@@ -178,7 +185,8 @@ private struct HelixWorkspaceState: Codable {
     }
 
     private func note(_ path: String) {
-        recents.removeAll { $0.path == path }
+        let key = Self.key(path)
+        recents.removeAll { Self.key($0.path) == key }
         recents.insert(HelixRecentDocument(path: path, at: Int64(Date().timeIntervalSince1970)), at: 0)
         recents = Array(recents.prefix(Self.recentLimit))
         save()
@@ -188,7 +196,8 @@ private struct HelixWorkspaceState: Codable {
     func refreshRecents() async {
         guard let reply = try? await service?.send("document.recent", [:]) as? [String: Any] else { return }
         var merged = recents
-        for row in reply.rows("documents") where !merged.contains(where: { $0.path == row.string("path") }) {
+        var known = Set(merged.map { Self.key($0.path) })
+        for row in reply.rows("documents") where known.insert(Self.key(row.string("path"))).inserted {
             merged.append(HelixRecentDocument(path: row.string("path"), at: row.number("at")))
         }
         merged = Array(merged.sorted { $0.at > $1.at }.prefix(Self.recentLimit))
@@ -196,6 +205,10 @@ private struct HelixWorkspaceState: Codable {
     }
 
     // MARK: Persistence
+
+    func refreshComments() {
+        for tab in documents where tab.load == .ready { Task { await tab.refreshComments() } }
+    }
 
     var hasPages: Bool { documents.contains { $0.page != nil } }
 

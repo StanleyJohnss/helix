@@ -42,15 +42,28 @@ V.views.slides = {
       }
     })
     if (drawn) node.append(this.outline(shape, outline, flat))
-    if (shape.type === 'image' && shape.src) node.append(el('img', { src: V.media(shape.src), alt: shape.name ?? '', draggable: 'false' }))
+    if (shape.type === 'image' && shape.src) node.append(this.picture(shape))
     else if (shape.type === 'chart' && shape.chart) node.append(V.chart(shape.chart, { paper: true }))
     else if (shape.type === 'table') {
-      node.append(el('table', {}, el('tbody', {}, (shape.rows ?? []).map(row => el('tr', {}, row.map(cell =>
+      const total = shape.widths?.reduce((sum, width) => sum + width, 0)
+      node.append(el('table', {},
+        total && el('colgroup', {}, shape.widths.map(width => el('col', { style: { width: `${width / total * 100}%` } }))),
+        el('tbody', {}, (shape.rows ?? []).map(row => el('tr', {}, row.map(cell =>
         el('td', { colspan: cell.colspan, rowspan: cell.rowspan, style: { backgroundColor: cell.fill } },
           (cell.blocks ?? cell.paragraphs ?? []).map(part => this.paragraph(part)))))))))
-    } else if (shape.type === 'other') node.append(el('span', { class: 'unknown', 'data-skip': true }, shape.name || 'Object'))
+    } else if (shape.type === 'other' && !shape.fill && !shape.line) node.append(el('span', { class: 'unknown', 'data-skip': true }, shape.name || 'Object'))
     if (shape.paragraphs?.length) node.append(el('div', { class: 'words' }, shape.paragraphs.map(part => this.paragraph(part))))
     return node
+  },
+
+  /// Crop sides are fractions of the source picture: scale it up and clip.
+  picture(shape) {
+    const { el } = V, { l = 0, t = 0, r = 0, b = 0 } = shape.crop ?? {}
+    const image = el('img', { src: V.media(shape.src), alt: shape.name ?? '', draggable: 'false' })
+    const w = 1 - l - r, h = 1 - t - b
+    if (!shape.crop || w <= 0 || h <= 0) return image
+    Object.assign(image.style, { position: 'absolute', maxWidth: 'none', width: `${100 / w}%`, height: `${100 / h}%`, left: `${-l / w * 100}%`, top: `${-t / h * 100}%` })
+    return el('div', { class: 'crop' }, image)
   },
 
   outline(shape, points, flat) {

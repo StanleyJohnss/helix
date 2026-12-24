@@ -86,6 +86,9 @@ struct HelixReview: Equatable {
     var index = 0
     var comparing = false
 
+    /// Others changed the file too after Astra's first change.
+    var mixed = false
+
     var places: [String] { differences.map { $0["at"] as? String ?? "" } }
 
     /// The version before Astra's first change since the last review.
@@ -95,6 +98,11 @@ struct HelixReview: Equatable {
               let first = versions[start...].firstIndex(where: { $0.author == "astra" }), first > 0,
               let current = versions.last, versions[first - 1].digest != current.digest else { return nil }
         return versions[first - 1].id
+    }
+
+    static func mixed(versions: [HelixVersion], base: String) -> Bool {
+        guard let start = versions.firstIndex(where: { $0.id == base }) else { return false }
+        return versions[(start + 1)...].contains { $0.author != "astra" }
     }
 }
 
@@ -226,7 +234,10 @@ struct HelixReview: Equatable {
 
     private func apply(_ reply: [String: Any]) {
         if let value = reply["document"] as? [String: Any] { info = value }
-        if let value = reply["model"] as? [String: Any] { model = value }
+        if let value = reply["model"] as? [String: Any] {
+            model = value
+            media = reply["media"] as? String
+        }
         if reply["comments"] != nil { comments = reply.rows("comments").map(HelixComment.init) }
         if reply["versions"] != nil { versions = reply.rows("versions").map(HelixVersion.init) }
         // The first look seeds undo from the stored history.
@@ -379,7 +390,8 @@ struct HelixReview: Equatable {
             if comparing { notice = "That version has the same contents." }
             return
         }
-        review = HelixReview(base: base, differences: rows, index: 0, comparing: comparing)
+        review = HelixReview(base: base, differences: rows, index: 0, comparing: comparing,
+                             mixed: HelixReview.mixed(versions: versions, base: base))
     }
 
     func showChange(_ index: Int) {
@@ -425,6 +437,14 @@ struct HelixReview: Equatable {
 
     var drafts: [HelixComment] { comments.filter(\.draft) }
 
+    /// Astra replies and message withdrawals change comments without touching the file.
+    func refreshComments() async {
+        guard let reply = try? await service?.send("document.comments", ["path": path]) as? [String: Any],
+              reply["comments"] != nil else { return }
+        let next = reply.rows("comments").map(HelixComment.init)
+        if next != comments { comments = next }
+    }
+
     func context(for comment: HelixComment) -> HelixContext {
         HelixContext(path: path, title: name, at: comment.place, quote: comment.quote,
                      comment: comment.text, commentID: comment.id)
@@ -451,10 +471,11 @@ struct HelixReview: Equatable {
     }
 
     var mediaFolder: URL? {
-        if let media = info["media"] as? String { return URL(fileURLWithPath: media, isDirectory: true) }
+        if let media { return URL(fileURLWithPath: media, isDirectory: true) }
         let id = info.string("id")
         guard !id.isEmpty, !id.contains("/"), id != "..", let root = mediaRoot else { return nil }
         return root.appendingPathComponent("documents/\(id)/media", isDirectory: true)
     }
     var mediaRoot: URL?
+    private var media: String?
 }

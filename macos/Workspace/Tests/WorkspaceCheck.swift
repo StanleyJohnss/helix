@@ -48,6 +48,7 @@ private struct Failure: LocalizedError {
                 try media(folder)
                 try await viewer(folder)
                 try await web()
+                try await paged(folder)
                 if CommandLine.arguments.count > 1 { try await render(folder, into: CommandLine.arguments[1]) }
                 print("Workspace checks passed")
                 exit(0)
@@ -535,6 +536,37 @@ private struct Failure: LocalizedError {
         photo.stop()
     }
 
+    static func paged(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("paged.pdf")
+        pdf(file)
+        let service = Service()
+        service.reply = { _, _ in
+            ["document": ["id": "d", "version": "1"], "comments": [["id": "c", "state": "draft", "text": "Check",
+                "at_place": "page=1&rect=0.1,0.1,0.5,0.05"]]]
+        }
+        let workspace = HelixWorkspace()
+        workspace.service = service
+        let tab = workspace.open(HelixDocumentAddress(path: file.path))
+        await tab.settled()
+        let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
+        try await wait("PDF position") { tab.position == "Page 1 of 3" }
+        try await wait("PDF view") { find(PDFView.self, in: window.contentView!) != nil }
+        let view = find(PDFView.self, in: window.contentView!)!
+        let marks = view.document!.page(at: 0)!.annotations
+        try require(marks.count == 1 && marks[0].userName == "c" && abs(marks[0].bounds.minX - 61.2) < 1
+                    && abs(marks[0].bounds.maxY - 712.8) < 1, "comment mark \(marks.map(\.bounds))")
+        tab.find("Revenue", step: 1)
+        try await wait("PDF find \(tab.found)") { tab.found == "1 of 42" }
+        tab.go(to: "page=3")
+        try await wait("PDF show") { tab.position == "Page 3 of 3" }
+        view.setCurrentSelection(view.document!.findString("page 3", withOptions: [])[0], animate: false)
+        try await wait("PDF selection") {
+            tab.selection?.text == "page 3" && tab.selection?.at.hasPrefix("page=3&rect=") == true
+        }
+        window.close()
+        tab.stop()
+    }
+
     // MARK: Web pages
 
     static func web() async throws {
@@ -590,6 +622,8 @@ private struct Failure: LocalizedError {
             if let web = node as? WKWebView, web.url != nil, !web.isHiddenOrHasHiddenAncestor, web.bounds.width > 1 {
                 var frame = view.convert(web.bounds, from: web)
                 if view.isFlipped { frame.origin.y = view.bounds.height - frame.maxY }
+                // An offscreen page runs no animation frames, which the sheet draws in.
+                _ = try? await web.callAsyncJavaScript("V.view?.paint?.()", contentWorld: .page)
                 pages.append((try await web.takeSnapshot(configuration: nil), frame))
                 return
             }

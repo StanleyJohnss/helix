@@ -214,7 +214,6 @@ struct HelixCommentTray: View {
                 .frame(maxHeight: 260)
                 .helixPopoverSurface()
             }
-            Text("·").foregroundStyle(Color.helixFaint).accessibilityHidden(true)
             Spacer(minLength: 0)
             Button("Send to Astra", action: send).buttonStyle(.helixPrimary).controlSize(.small)
         }
