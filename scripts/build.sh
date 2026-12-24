@@ -56,13 +56,21 @@ fi
 
 # Keep a standalone rg. Some Homebrew builds link PCRE2 from a path on the build host.
 tools="$target/helix-tools/$arch-$MACOSX_DEPLOYMENT_TARGET"
-if ! [[ -x "$tools/bin/rg" && -e "$tools/ripgrep-15.2.0-notices.txt" ]]; then
+if ! [[ -x "$tools/bin/rg" && -e "$tools/ripgrep-15.2.0-notices.txt" &&
+        ! scripts/notices.py -nt "$tools/ripgrep-15.2.0-notices.txt" ]]; then
     cargo install --locked --force ripgrep --version 15.2.0 --root "$tools" --target-dir "$target/helix-tools/build"
     sources=("${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/ripgrep-15.2.0/Cargo.toml)
     /usr/bin/python3 -I -B scripts/notices.py "${sources[0]}" "$tools/ripgrep-15.2.0-notices.txt"
 fi
 cargo build "${cargo_args[@]}" --target-dir "$build_target"
 /usr/bin/python3 -I -B scripts/notices.py Cargo.toml "$tools/THIRD-PARTY-NOTICES.txt"
+standard=$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html
+if [[ -e "$standard" ]]; then
+    install -m 644 "$standard" "$tools/Rust-standard-library.html"
+else
+    rm -f "$tools/Rust-standard-library.html"
+    echo "This Rust toolchain has no COPYRIGHT-library.html. Add it before sharing the app." >&2
+fi
 
 if $migrate; then
     exec /usr/bin/python3 -I -B desktop/migrate_signing.py "$build_target/$profile" "$tools"

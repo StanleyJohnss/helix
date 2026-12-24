@@ -434,6 +434,7 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
     resources.extend(ROOT / "assets/macos/Fonts" / f
                      for f in ("InterVariable.ttf", "InterVariable-Italic.ttf", "Inter-OFL.txt"))
     resources.extend([ROOT / "LICENSE", tools / "THIRD-PARTY-NOTICES.txt", tools / "ripgrep-15.2.0-notices.txt"])
+    resources.extend(p for p in [tools / "Rust-standard-library.html"] if p.exists())
     binaries = [build / n for n in ("Helix", "helix-service", "helix-update", "helix-worker")] + [tools / "bin/rg"]
     if local_wake:
         info["HelixLocalWake"] = True

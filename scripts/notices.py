@@ -3,7 +3,8 @@
 
 Usage: notices.py MANIFEST OUTPUT. It reads the locked dependency graph and the
 crate sources Cargo downloaded. `assets/licenses` holds the upstream texts of
-crates that publish none. A crate without any text fails the build.
+crates that publish none. A crate without any text fails the build. The Rust
+standard library is not in the graph. `build.sh` copies its own notice.
 """
 import json
 from pathlib import Path
@@ -13,8 +14,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMES = ("licen", "copying", "copyright", "notice", "unlicense")
-CODE = {".rs", ".c", ".h", ".toml", ".json", ".py", ".sh", ".html"}
-SKIPPED = {"tests", "test", "benches", "examples", "fuzz"}
+CODE = {".rs", ".c", ".h", ".toml", ".json", ".py", ".sh", ".html", ".yml"}
+SKIPPED = {".github", "tests", "test", "benches", "examples", "fuzz", "contrib", "resources"}
 UPSTREAM = {
     "eventsource-stream.txt": ("eventsource-stream",),
     "jsonschema.txt": ("jsonschema-graph", "jsonschema-regex", "jsonschema-value"),
@@ -30,7 +31,7 @@ def linked(manifest):
         "cargo", "metadata", "--locked", "--format-version", "1",
         "--filter-platform", arch + "-apple-darwin", "--manifest-path", manifest]))
     nodes = {n["id"]: n for n in graph["resolve"]["nodes"]}
-    todo, found = list(graph["workspace_default_members"]), set()
+    todo, found = list(graph["workspace_members"]), set()
     while todo:
         node = todo.pop()
         if node not in found:
@@ -42,7 +43,7 @@ def linked(manifest):
 def texts(package):
     folder = Path(package["manifest_path"]).parent
     files = [p for p in sorted(folder.rglob("*"))
-             if (p.name.lower().startswith(NAMES) or p.parent.name.lower().startswith("licen"))
+             if (p.name.lower().startswith(NAMES) or p.parent.name.lower().lstrip(".").startswith("licen"))
              and p.suffix.lower() not in CODE
              and p.is_file() and not SKIPPED & set(p.relative_to(folder).parts)]
     files += [ROOT / "assets/licenses" / name for name, crates in UPSTREAM.items() if package["name"] in crates]
