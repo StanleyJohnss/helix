@@ -735,19 +735,19 @@ fn spawn_job(app: &App, selection: workspace::Selection, id: &str, auth: Authori
         data["job"] = json!(job);
         data["fork"] = json!(run.fork);
         data["duration_ms"] = json!(start.elapsed().as_millis());
+        // The outcome is what was true when the work ended, not when a full
+        // disk finally let it be stored.
+        let (stopping, stopped) = (app.shutdown.is_cancelled(), token.is_cancelled());
         let done = runtime::settle(&app, |db| {
             let mut data = data.clone();
             let state = Run::get(db, &run.id)?;
             // A service stop interrupts a job, but its owner still needs that event on restart.
-            let interrupted = app.shutdown.is_cancelled() && state.status != "cancelled";
+            let interrupted = stopping && state.status != "cancelled";
             let status = if interrupted {
                 data["error"] =
                     json!("Interrupted by service shutdown. Inspect results before retrying.");
                 "interrupted"
-            } else if token.is_cancelled()
-                || state.revision != run.revision
-                || state.status == "cancelled"
-            {
+            } else if stopped || state.revision != run.revision || state.status == "cancelled" {
                 "cancelled"
             } else if data["ok"] == true {
                 "completed"
@@ -783,7 +783,7 @@ fn spawn_job(app: &App, selection: workspace::Selection, id: &str, auth: Authori
                     state.status.as_str(),
                     "running" | "waiting" | "paused" | "ready"
                 )
-                && (!token.is_cancelled() || interrupted)
+                && (!stopped || interrupted)
             {
                 if status == "completed" && !selected.is_empty() {
                     sources::select_preview(&mut data, selected.clone());
