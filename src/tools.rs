@@ -172,14 +172,12 @@ fn screen_title(surface: &str, action: &str) -> &'static str {
 fn gmail_title(action: &str) -> &'static str {
     match action {
         "search" | "drafts" => "Search Gmail",
-        "message" | "thread" | "attachment" => "Read Gmail",
+        "message" | "thread" | "attachment" | "draft" | "label" | "labels" => "Read Gmail",
         "send" | "draft_send" => "Send an email",
         "reply" => "Reply to an email",
         "forward" => "Forward an email",
-        "draft" | "draft_create" | "draft_update" => "Draft an email",
-        "modify" | "archive" | "trash" | "label" | "labels" | "label_create" | "label_color" => {
-            "Organize Gmail"
-        }
+        "draft_create" | "draft_update" => "Draft an email",
+        "modify" | "archive" | "trash" | "label_create" | "label_color" => "Organize Gmail",
         _ => "Gmail",
     }
 }

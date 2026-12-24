@@ -31,6 +31,11 @@ enum HelixStepKind: String, CaseIterable {
             case "wait": return .fileWatch
             default: return .terminal
             }
+        // Background job events carry the operation as their tool.
+        case "bash", "job": return .terminal
+        case "code": return .codeMode
+        case "fetch": return .download
+        case "wait_file": return .fileWatch
         case "web_search":
             return activity == "open_page" ? .pageOpen : activity == "find_in_page" ? .findInPage : .webSearch
         case "research": return .webSearch

@@ -14,6 +14,7 @@ struct StepKindCheck {
         precondition(HelixStepKind.of(tool: "workspace", op: "code") == .codeMode)
         precondition(HelixStepKind.of(tool: "web_search", activity: "open_page") == .pageOpen)
         precondition(HelixStepKind.of(tool: "help") == .documentation)
+        precondition(HelixStepKind.of(tool: "job") == .terminal && HelixStepKind.of(tool: "fetch") == .download)
         print("Step kinds OK")
     }
 }
