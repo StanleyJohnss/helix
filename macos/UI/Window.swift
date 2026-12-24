@@ -393,7 +393,8 @@ struct HelixWindow: View {
                 HelixNow(session: session)
             case .scheduled:
                 ScheduledTasksView(
-                    state: session.scheduleState, transport: session.transport, snapshot: session.snapshot,
+                    state: session.scheduleState, transport: session.transport, service: session.settings.service,
+                    snapshot: session.snapshot,
                     onChange: session.reload, onRun: session.showRun, onSettings: session.openSettings
                 )
             }

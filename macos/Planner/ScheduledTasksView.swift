@@ -29,15 +29,19 @@ struct ScheduledTasksView: View {
     @State private var visible = false
     @State private var error: String?
     @State private var historyVersion = 0
-    @State private var agentStatus = HelixServices.Registration.checking
-    @State private var wakeStatus = HelixServices.Registration.checking
-    @State private var running: Bool?
-    @State private var check = 0
+    private let service: SettingsService
+    @ObservedObject private var background: BackgroundControls
+    @Environment(\.isEnabled) private var enabled
+    @State private var permission: Permission?
+    @AppStorage("HelixScheduleLoginPromptShown") private var askedLogin = false
+    @AppStorage("HelixScheduleWakePromptShown") private var askedWake = WakePrompt.none
 
-    init(state: PlannerViewState, transport: Transport, snapshot: [String: Any], onChange: @escaping () -> Void,
-         onRun: @escaping (String) -> Void, onSettings: @escaping (String) -> Void) {
+    init(state: PlannerViewState, transport: Transport, service: SettingsService, snapshot: [String: Any],
+         onChange: @escaping () -> Void, onRun: @escaping (String) -> Void, onSettings: @escaping (String) -> Void) {
         self.state = state
         self.transport = transport
+        self.service = service
+        self.background = service.background
         self.onChange = onChange
         self.onRun = onRun
         self.onSettings = onSettings
@@ -47,7 +51,7 @@ struct ScheduledTasksView: View {
     }
 
     private var wakeAvailable: Bool {
-        (wakeStatus == .enabled || context.fixture) && context.wake["ok"] as? Bool == true
+        (background.wake == .enabled || context.fixture) && context.wake["ok"] as? Bool == true
     }
 
     var body: some View {
@@ -79,23 +83,24 @@ struct ScheduledTasksView: View {
                 ContentUnavailableView("Couldn’t load scheduled tasks", systemImage: "calendar.badge.exclamationmark")
                 Button("Reload", action: onChange).padding()
             }
-            Divider()
-            serviceStatus
+            if context.wake["status"] as? String == "error", let message = context.wake["error"] as? String {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(Color.helixBad)
+                    .textSelection(.enabled)
+                    .padding()
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { visible = true }
         .onDisappear { visible = false }
-        .task(id: check) {
-            agentStatus = HelixServices.agentRegistration
-            wakeStatus = HelixServices.wakeRegistration
-            let connected = await transport.serviceRunning()
-            if !Task.isCancelled { running = connected }
-        }
+        .onChange(of: canPrompt, initial: true) { checkPermissions() }
+        .onChange(of: needsWake) { checkPermissions() }
         .onChange(of: threadCount) { previous, current in
             if current < previous { historyVersion += 1 }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            check += 1
+            checkPermissions()
         }
         .sheet(item: $editor) { draft in
             let current = tasks?.first { $0.id == draft.source?.id }
@@ -132,55 +137,72 @@ struct ScheduledTasksView: View {
         } message: {
             Text(error ?? "")
         }
-    }
-
-    private var serviceSummary: String {
-        if context.fixture { return "Test mode · System changes disabled" }
-        guard let running else { return "Checking Helix service…" }
-        guard running else { return "Can’t reach Helix service" }
-        if agentStatus == .enabled { return "Helix service running" }
-        return "Service running. Open Helix after each Mac login."
-    }
-
-    @ViewBuilder private var registrationLabels: some View {
-        let wake = wakeStatus == .enabled && !wakeAvailable ? .unconfirmed : wakeStatus
-        Text("Start at macOS login · \(agentStatus.rawValue)")
-        Text("Wake this Mac · \(wake.rawValue)")
-    }
-
-    private var serviceStatus: some View {
-        HStack(alignment: .center, spacing: 10) {
-            Image(systemName: running == true ? "clock.badge.checkmark" : "clock")
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(serviceSummary)
-                if !context.fixture {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 16) { registrationLabels }
-                        VStack(alignment: .leading, spacing: 3) { registrationLabels }
-                    }
-                    .foregroundStyle(.secondary)
-                }
-                if let message = context.wake["error"] as? String,
-                   context.wake["status"] as? String == "error" {
-                    Text(message).foregroundStyle(Color.helixBad).textSelection(.enabled)
-                } else if wakeAvailable, context.wake["status"] as? String == "scheduled",
-                          let at = context.wake["at"] as? Int64 {
-                    let title = context.fixture ? "Simulated wake" : "Next Mac wake"
-                    Text("\(title) · \(plannerStamp(at, zone: TimeZone.current.identifier)) local")
-                        .foregroundStyle(.secondary)
-                }
+        .alert(permission?.title ?? "", isPresented: .init(get: { permission != nil }, set: {
+            if !$0 { permission = nil }
+        }), presenting: permission) { request in
+            if request.wake == .setup {
+                Button("Open Background Settings…") { onSettings("background") }
+            } else {
+                Button("Open Login Items…") { HelixServices.openSettings() }
             }
-            .font(.callout)
-            Spacer(minLength: 0)
-            Button("Manage…") { onSettings("background") }
-                .buttonStyle(.link)
-                .help("Manage background runs and Mac wake")
-                .accessibilityLabel("Manage background runs and Mac wake")
+            Button("Not Now", role: .cancel) {}
+        } message: { request in
+            Text(request.message)
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 10)
+    }
+
+    private enum WakePrompt: String { case none, setup, approval }
+
+    private struct Permission {
+        let login: Bool
+        let wake: WakePrompt
+
+        var title: String {
+            if login && wake != .none { return "Allow Helix to start at login and wake this Mac?" }
+            return login ? "Start Helix when you log in?" : "Allow Helix to wake this Mac?"
+        }
+
+        var message: String {
+            if wake == .setup {
+                let loginStep = login ? "Allow Helix in Login Items to start at login. " : ""
+                return loginStep + "Turn on “Wake this Mac” in Background settings. Otherwise, tasks wait until your Mac is awake."
+            }
+            if login && wake == .approval {
+                return "Allow Helix in Login Items to start at login and wake this Mac for scheduled tasks."
+            }
+            return login
+                ? "Allow Helix in Login Items. Otherwise, open Helix after each login to resume scheduled tasks."
+                : "Allow Helix in Login Items. Otherwise, tasks wait until your Mac is awake."
+        }
+    }
+
+    private var needsWake: Bool {
+        tasks?.contains { $0.wake && $0.status == "active" && $0.nextDue != nil } == true
+    }
+
+    // Settings covers the planner without removing it from the window.
+    private var canPrompt: Bool {
+        enabled && !context.fixture && tasks != nil && background.pending == nil &&
+            editor == nil && cancelling == nil && deleting == nil && error == nil
+    }
+
+    private func checkPermissions() {
+        guard canPrompt, permission == nil else { return }
+        background.activated(service: service, transport: transport)
+        if background.login != .approval && askedLogin { askedLogin = false }
+        if background.wake == .enabled && askedWake != .none { askedWake = .none }
+
+        let login = background.login == .approval && !askedLogin
+        var wake = WakePrompt.none
+        if background.wake == .approval && askedWake != .approval {
+            wake = .approval
+        } else if needsWake && background.wake.canEnable && askedWake == .none {
+            wake = .setup
+        }
+        guard login || wake != .none else { return }
+        permission = Permission(login: login, wake: wake)
+        if login { askedLogin = true }
+        if wake != .none { askedWake = wake }
     }
 
     @ViewBuilder private var createTask: some View {

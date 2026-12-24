@@ -13,7 +13,7 @@ The Rust service owns the calendar and decides when to start a run. A power even
 
 ## Personal builds
 
-Build with `scripts/build.sh --release` and the default ad hoc identity. In **Settings → Background**, turn on **Wake this Mac** and respond to the macOS administrator prompt. Select **Wake Mac for this task** on a scheduled task. Check **Next Mac wake** in Scheduled Tasks. You can quit the interface. Keep the service running and your Mac account signed in. A pending wake can still be missed on battery or with the lid closed.
+Build with `scripts/build.sh --release` and the default ad hoc identity. In **Settings → Background**, turn on **Wake this Mac** and respond to the macOS administrator prompt. Select **Wake Mac for this task** on a scheduled task. Select the next task that requests a wake and check **Mac wake** in its details. You can quit the interface. Keep the service running and your Mac account signed in. A pending wake can still be missed on battery or with the lid closed.
 
 Only enable this on a trusted build. An [ad hoc signature](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) verifies code integrity without authenticating the publisher. The local daemon accepts wake operations for the Mac user who installed it. Another program running as that user could present the same signing identifier and manage that user's Helix wake. It cannot use this interface to run commands.
 
