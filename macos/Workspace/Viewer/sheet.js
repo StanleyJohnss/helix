@@ -860,12 +860,20 @@ V.views.sheet = {
   /// mark that opens no whole cell is part of the words.
   pasted(text) {
     if (!/[\t\n]/.test(text)) return [[text]]
-    const rows = [[]], cell = /"((?:[^"]|"")*)"(?=[\t\n]|$)|[^\t\n]*/y
+    const rows = [[]], stop = /[\t\n]|$/g
+    // Where the cell that opens at `at` closes, if it does.
+    const closing = at => {
+      for (let end = at; (end = text.indexOf('"', end + 1)) > 0; end++) if (text[end + 1] !== '"') return end + 1
+      return 0
+    }
     for (let at = 0; ;) {
-      cell.lastIndex = at
-      const [all, inside] = cell.exec(text)
-      rows.at(-1).push(inside !== undefined && /[\t\n]/.test(inside) ? inside.replaceAll('""', '"') : all)
-      at += all.length
+      const quoted = text[at] === '"' && closing(at)
+      const whole = quoted && (quoted === text.length || /[\t\n]/.test(text[quoted]))
+      stop.lastIndex = at
+      const end = whole ? quoted : stop.exec(text).index
+      const all = text.slice(at, end), inside = all.slice(1, -1)
+      rows.at(-1).push(whole && /[\t\n]/.test(inside) ? inside.replaceAll('""', '"') : all)
+      at = end
       if (at >= text.length) return rows
       if (text[at++] === '\n') rows.push([])
     }

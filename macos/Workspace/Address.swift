@@ -15,7 +15,12 @@ struct HelixDocumentAddress: Equatable {
         switch url.scheme?.lowercased() {
         case "helix-doc", "file":
             guard url.host == nil || url.host == "" || url.host == "localhost", url.path.hasPrefix("/") else { return nil }
-            self.init(path: url.path, location: url.fragment(percentEncoded: false) ?? "")
+            var location = url.fragment(percentEncoded: false) ?? ""
+            // Words that hold something like `%20` themselves are not decoded twice.
+            if location.range(of: "%[0-9A-Fa-f]{2}", options: .regularExpression) != nil {
+                location = location.replacingOccurrences(of: "%", with: "%25")
+            }
+            self.init(path: url.path, location: location)
         case nil:
             let raw = url.absoluteString.removingPercentEncoding ?? url.absoluteString
             guard raw.hasPrefix("/"), !raw.hasPrefix("//") else { return nil }

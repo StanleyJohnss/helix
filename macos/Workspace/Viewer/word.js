@@ -78,7 +78,15 @@ V.views.word = {
     const cell = this.cell(event.target)
     if (cell && cell.querySelectorAll('.line').length !== 1) return
     const at = `p=${top.dataset.i}` + (cell ? `&cell=${cell.dataset.cell}` : '')
-    V.edit(line, { at, text: line.textContent })
+    // Notes, pictures and equations with where each one's mark is in the text.
+    const objects = []
+    let text = ''
+    for (const node of line.childNodes) {
+      const mark = node.dataset?.mark
+      if (mark) objects.push([node, text.length])
+      text += mark ?? node.textContent
+    }
+    V.edit(line, { at, text, objects })
   },
 
   /// The cell of the block's own table. A table inside a cell has no addresses.

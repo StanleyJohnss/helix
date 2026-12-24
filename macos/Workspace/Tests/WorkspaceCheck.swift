@@ -1079,6 +1079,7 @@ private struct Failure: LocalizedError {
         var failures: [String] = []
         let cases: [(String, () async throws -> Void)] = [
             ("tables", { try await tables(folder) }), ("untouched", { try await untouched(folder) }),
+            ("objects", { try await objects(folder) }),
             ("comparing", { try await comparing(folder) }), ("keeping", { try await keeping(folder) }),
             ("late reading", { try await lateReading(folder) }), ("watching", { try await watching(folder) }),
             ("places", { try await places(folder) }), ("rows", { try await lateRows(folder) }),
@@ -1168,6 +1169,35 @@ private struct Failure: LocalizedError {
         for _ in 0..<80 where left().tabs + left().pages > 0 { try await Task.sleep(for: .milliseconds(50)) }
         if count > 6 { print("after \(count) closed tabs:", left()) }
         try require(subscriptions.count == 2 * count && left() == (0, 0, 0), "after \(count) closed tabs \(left())")
+    }
+
+    /// Notes and pictures stay whole while the words around them are edited, and are sent by their marks.
+    fileprivate static func objects(_ folder: URL) async throws {
+        let (tab, service, window, web) = try await page(folder, "objects.docx",
+            ["kind": "docx", "page": [String: Any](), "blocks": [
+                ["i": 1, "type": "h", "runs": [["t": "Title"]]],
+                ["i": 2, "type": "p", "runs": [["t": "Sales in [^1] 202"], ["t": "1", "sup": true, "mark": "[^1]"], ["t": " and "],
+                                               ["img": ["src": "x.png"], "mark": "[image: Chart]"], ["t": " end"]]]]])
+        defer { window.close(); tab.stop() }
+        let open = "document.querySelector('[data-i=\"2\"] .line').dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));"
+        try await run(web, open)
+        await tab.commit()
+        try require(service.changes.isEmpty, "looking rewrote \(service.changes)")
+        let kept = try await run(web, open + """
+            const line = document.querySelector('.editing'), first = line.firstChild
+            const marks = [...line.querySelectorAll('[data-mark]')]
+            const kept = [marks.length, line.querySelectorAll('img').length, marks.every(node => !node.isContentEditable)].join()
+            getSelection().collapse(first, first.length)
+            document.execCommand('insertText', false, '6')
+            getSelection().collapse(line.lastChild, 0)
+            document.execCommand('insertText', false, '!')
+            return kept
+            """) as? String
+        try require(kept == "2,1,true", "objects while editing \(kept ?? "")")
+        await tab.commit()
+        try await wait("the edit") { !service.changes.isEmpty }
+        let sent = service.changes.first?["text"] as? String
+        try require(sent == "Sales in [^1] 2026[^1] and [image: Chart]! end", "sent \(sent ?? "")")
     }
 
     /// Lets a check decide when each reply arrives.
@@ -1332,6 +1362,15 @@ private struct Failure: LocalizedError {
         await old.value
         try require(tab.version == "2" && tab.model?["text"] as? String == "text 2",
                     "went back to version \(tab.version)")
+
+        // The second notice of one save is answered before the contents arrive.
+        current = 3
+        let first = Task { await tab.diskChanged() }
+        try await wait("contents") { service.waiting.count == 1 }
+        await tab.diskChanged()
+        service.letGo()
+        await first.value
+        try require(tab.model?["text"] as? String == "text 3", "stays on \(tab.model?["text"] ?? "")")
     }
 
     /// A branch switch can remove the whole folder and bring it back.
@@ -1368,6 +1407,9 @@ private struct Failure: LocalizedError {
         let link = HelixDocumentAddress(path: "/a.xlsx", location: "cells=R%26D!B2").url
         try require(link.fragment(percentEncoded: true) == "cells=R%26D!B2", "copied link \(link)")
         try require(HelixLocation("page=1&text=50% more").text == "50% more", "plain percent sign")
+        let words = HelixDocumentAddress(url: URL(string: "helix-doc:///a.md#text=a%2520b%20at%2050%25")!)!
+        try require(HelixLocation(words.location).text == "a%20b at 50%"
+                    && HelixDocumentAddress(url: words.url) == words, "words decoded twice: \(words.location)")
         let named = folder.appendingPathComponent("C# notes")
         try FileManager.default.createDirectory(at: named, withIntermediateDirectories: true)
         let file = named.appendingPathComponent("a.md")
@@ -1500,6 +1542,12 @@ private struct Failure: LocalizedError {
         // A quotation mark inside plain words is not a quoted cell.
         let plain = try await run(web, "return JSON.stringify(V.view.pasted('5\" pipe\\tb\\n\"open\\tc'))") as? String
         try require(plain == #"[["5\" pipe","b"],["\"open","c"]]"#, "plain quotes \(plain ?? "")")
+        // A mark that never closes belongs to its words, however long the rest is.
+        let long = try await run(web, """
+            const rows = V.view.pasted('"open\\tb\\n' + 'x\\n'.repeat(1500000))
+            return [rows[0].join('|'), rows.length > 1500000].join()
+            """) as? String
+        try require(long == "\"open|b,true", "long paste \(long ?? "")")
     }
 
     /// A PDF written again keeps the reader's page, wherever a link led before.

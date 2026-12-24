@@ -130,7 +130,7 @@ const V = {
       if (run.img) {
         const width = run.img.w ? `calc(${run.img.w} * ${unit})` : undefined
         return V.el('img', {
-          src: V.media(run.img.src), alt: run.img.alt ?? '', draggable: 'false',
+          src: V.media(run.img.src), alt: run.img.alt ?? '', draggable: 'false', 'data-mark': run.mark,
           style: { width, aspectRatio: run.img.w && run.img.h ? `${run.img.w} / ${run.img.h}` : undefined }
         })
       }
@@ -145,7 +145,7 @@ const V = {
       }
       const text = run.t ?? ''
       const tag = run.link ? 'a' : run.sup ? 'sup' : run.sub ? 'sub' : 'span'
-      return V.el(tag, { style, href: run.link, class: run.code ? 'code' : undefined, title: run.link }, text)
+      return V.el(tag, { style, href: run.link, class: run.code ? 'code' : undefined, title: run.link, 'data-mark': run.mark }, text)
     })
   },
 
@@ -516,7 +516,8 @@ const V = {
   // MARK: Editing
 
   /// Edits one block of text in place. Return applies it, Escape restores it.
-  edit(node, { at, text, multiline, done }) {
+  /// `text` names each of the `objects` by its mark, and they stay whole.
+  edit(node, { at, text, multiline, done, objects = [] }) {
     if (!V.options.editable || V.editor) return
     const before = [...node.childNodes]
     node.replaceChildren(text)
@@ -524,15 +525,27 @@ const V = {
     node.spellcheck = true
     node.classList.add('editing')
     node.focus()
+    const opened = node.innerText
+    if (objects.length) {
+      let rest = text
+      const parts = objects.flatMap(([object, at]) => {
+        const start = at - (text.length - rest.length), words = rest.slice(0, start)
+        rest = rest.slice(start + object.dataset.mark.length)
+        const copy = object.cloneNode(true)
+        copy.contentEditable = 'false'
+        return [words, copy]
+      })
+      node.replaceChildren(...parts, rest)
+    }
     getSelection().selectAllChildren(node)
     getSelection().collapseToEnd()
     V.select(null)
-    const opened = node.innerText
     const finish = apply => {
       if (V.editor !== editor) return
       V.editor = null
       node.removeEventListener('blur', commit)
       node.removeEventListener('keydown', key)
+      for (const object of node.querySelectorAll('[data-mark]')) object.replaceWith(object.dataset.mark)
       // Read while spaces are still kept as typed.
       const typed = node.innerText
       // An empty last line needs a break of its own, unless the text ended in one.

@@ -306,13 +306,14 @@ struct HelixReview: Equatable {
         }
         // Something was saved or read meanwhile, so this answer is out of date.
         if request < applied { return await diskChanged() }
-        applied = request
         modified = date
         guard (reply["document"] as? [String: Any])?.string("version") != version else {
+            // Nothing new. A reading still on its way brings the contents, so it stays due.
             apply(reply)
             if blocked { await reload() }
             return
         }
+        applied = request
         // What is being typed belongs to the old version, so it goes first and is held.
         await commit()
         let before = version
