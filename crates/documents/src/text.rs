@@ -22,17 +22,16 @@ fn detect(bytes: &[u8]) -> Option<(String, Coding)> {
     let big = bytes.starts_with(b"\xfe\xff");
     if big || bytes.starts_with(b"\xff\xfe") {
         let body = &bytes[2..];
-        if !body.len().is_multiple_of(2) {
+        let (pairs, rest) = body.as_chunks::<2>();
+        if !rest.is_empty() {
             return None;
         }
-        let units = body.chunks_exact(2).map(|p| {
-            let pair = [p[0], p[1]];
-            if big {
-                u16::from_be_bytes(pair)
-            } else {
-                u16::from_le_bytes(pair)
-            }
-        });
+        let read = if big {
+            u16::from_be_bytes
+        } else {
+            u16::from_le_bytes
+        };
+        let units = pairs.iter().map(|p| read(*p));
         let text: String = char::decode_utf16(units).collect::<Result<_, _>>().ok()?;
         return (!text.contains('\0')).then_some((text, Coding::Utf16 { big }));
     }
@@ -89,7 +88,11 @@ fn encode(text: &str, coding: Coding) -> Result<Vec<u8>> {
         }
         Coding::Utf16 { big } => {
             let order = |u: u16| {
-                if big { u.to_be_bytes() } else { u.to_le_bytes() }
+                if big {
+                    u.to_be_bytes()
+                } else {
+                    u.to_le_bytes()
+                }
             };
             std::iter::once(0xfeff)
                 .chain(text.encode_utf16())
@@ -350,7 +353,10 @@ pub fn edit(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     for change in changes {
         if let Some(find) = change.find.as_deref() {
-            let replacement = change.replace.as_deref().context("`find` needs `replace`.")?;
+            let replacement = change
+                .replace
+                .as_deref()
+                .context("`find` needs `replace`.")?;
             let find = find.replace("\r\n", "\n");
             ensure!(!find.is_empty(), "`find` can't be empty.");
             let found: Vec<usize> = flat.match_indices(&find).map(|(i, _)| i).collect();
@@ -368,7 +374,10 @@ pub fn edit(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
             );
             continue;
         }
-        let at = change.at.as_deref().context("A change needs `at` or `find`.")?;
+        let at = change
+            .at
+            .as_deref()
+            .context("A change needs `at` or `find`.")?;
         let (from, to) = span(&Location::parse(at)?, total)?;
         let bounds = lines.get(from - 1).zip(lines.get(to - 1));
         if change.delete {

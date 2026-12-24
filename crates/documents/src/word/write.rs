@@ -444,7 +444,7 @@ impl<'a> Writer<'a> {
                     ["w:pStyle", "w:spacing", "w:ind", "w:jc"]
                         .iter()
                         .filter_map(|tag| p.child(tag))
-                        .map(|n| render(n))
+                        .map(render)
                         .collect()
                 })
                 .unwrap_or_default(),

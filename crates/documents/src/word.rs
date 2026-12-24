@@ -384,8 +384,10 @@ pub fn open(bytes: &[u8]) -> Result<Opened> {
     })
 }
 
-/// The block range and cell named by a location.
-pub fn place(at: &Location, total: usize) -> Result<(usize, usize, Option<(usize, usize)>)> {
+/// First and last block, and a cell as (row, column).
+pub type Range = (usize, usize, Option<(usize, usize)>);
+
+pub fn place(at: &Location, total: usize) -> Result<Range> {
     let Place::Block(from, to, cell) = at.place else {
         bail!("Word places look like p=12, p=12-15 or p=12&cell=2,3.");
     };
