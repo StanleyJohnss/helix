@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use quick_xml::{Reader, events::Event};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     io::{Cursor, Read, Write},
     ops::Range,
@@ -375,7 +376,8 @@ pub struct Rel {
 }
 
 pub struct Package<'a> {
-    source: &'a [u8],
+    /// Parsed once. Reading needs `&mut`, and callers share the package.
+    zip: RefCell<ZipArchive<Cursor<&'a [u8]>>>,
     names: Vec<String>,
     /// New contents. `None` removes the part.
     changed: BTreeMap<String, Option<Vec<u8>>>,
@@ -404,7 +406,7 @@ impl<'a> Package<'a> {
             names.push(name);
         }
         Ok(Self {
-            source,
+            zip: RefCell::new(zip),
             names,
             changed: BTreeMap::new(),
         })
@@ -429,15 +431,18 @@ impl<'a> Package<'a> {
         if let Some(part) = self.changed.get(name) {
             return part.clone().context("The part was removed.");
         }
-        let mut zip = ZipArchive::new(Cursor::new(self.source))?;
+        let mut zip = self.zip.borrow_mut();
         let file = zip
             .by_name(name)
             .with_context(|| format!("The package has no part {name}."))?;
+        // The declared sizes were checked against the total, so hold to them.
+        let size = file.size();
+        ensure!(size <= PART, "A part is too large.");
         let mut out = Vec::new();
-        file.take(PART + 1)
+        file.take(size + 1)
             .read_to_end(&mut out)
             .context("A part is damaged.")?;
-        ensure!(out.len() as u64 <= PART, "A part is too large.");
+        ensure!(out.len() as u64 <= size, "A part is larger than it claims.");
         Ok(out)
     }
 
@@ -593,7 +598,7 @@ impl<'a> Package<'a> {
     }
 
     pub fn save(&self) -> Result<Vec<u8>> {
-        let mut zip = ZipArchive::new(Cursor::new(self.source))?;
+        let mut zip = self.zip.borrow_mut();
         let mut out = ZipWriter::new(Cursor::new(Vec::new()));
         for i in 0..zip.len() {
             let file = zip.by_index_raw(i)?;

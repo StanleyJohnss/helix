@@ -309,3 +309,111 @@ fn writes_samples_for_outside_checks() {
     .unwrap();
     std::fs::write(Path::new(&dir).join("edited.docx"), edited).unwrap();
 }
+
+#[test]
+fn survives_damage_and_deep_nesting() {
+    let mut nested = String::from("<w:p/>");
+    for _ in 0..55 {
+        nested = format!("<w:tbl><w:tr><w:tc>{nested}<w:p/></w:tc></w:tr></w:tbl>");
+    }
+    let bytes = handwritten(&nested);
+    open(path(), &bytes).unwrap();
+    search(path(), &bytes, "x", 5).unwrap();
+
+    // Cut and scramble the XML in many places. Errors are fine, panics aren't.
+    let body =
+        format!("{BODY}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>end &amp; more</w:t></w:r></w:p>");
+    let step = (body.len() / 150).max(1);
+    for at in (0..body.len()).step_by(step) {
+        for insert in ["", "<", "&", "</w:p>", "<w:tc>", "\"", "é"] {
+            let mut damaged = body.clone();
+            let mut at = at;
+            while !damaged.is_char_boundary(at) {
+                at -= 1;
+            }
+            if insert.is_empty() {
+                damaged.truncate(at);
+            } else {
+                damaged.insert_str(at, insert);
+            }
+            let bytes = handwritten(&damaged);
+            let _ = open(path(), &bytes);
+            let _ = text_of(&bytes);
+            let _ = edit(
+                path(),
+                &bytes,
+                &[change(serde_json::json!({"at": "p=1", "text": "x"}))],
+            );
+            let _ = compare(path(), &bytes, &bytes);
+        }
+    }
+    let package = sample();
+    for at in (0..package.len()).step_by(97) {
+        let mut damaged = package.clone();
+        damaged[at] ^= 0x5a;
+        let _ = open(path(), &damaged);
+        let _ = edit(
+            path(),
+            &damaged,
+            &[change(serde_json::json!({"at": "p=1", "text": "x"}))],
+        );
+    }
+}
+
+fn text_of(bytes: &[u8]) -> anyhow::Result<String> {
+    Ok(read(path(), bytes, None, 10_000)?.text)
+}
+
+#[test]
+fn stays_quick_on_long_documents() {
+    let source: String = (0..4000)
+        .map(|i| format!("Paragraph number {i} with **some** text.\n\n"))
+        .collect();
+    let started = std::time::Instant::now();
+    let bytes = create(path(), &source.into(), &no_images).unwrap();
+    open(path(), &bytes).unwrap();
+    let edited = edit(
+        path(),
+        &bytes,
+        &[change(
+            serde_json::json!({"find": "number 3999 ", "replace": "last "}),
+        )],
+    )
+    .unwrap();
+    assert_eq!(compare(path(), &bytes, &edited).unwrap().len(), 1);
+    assert!(started.elapsed().as_secs() < 30);
+}
+
+#[test]
+fn typing_back_what_the_viewer_shows_changes_nothing_else() {
+    let bytes = handwritten(BODY);
+    let model = open(path(), &bytes).unwrap().model;
+    let shown: String = model["blocks"][0]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["t"].as_str().unwrap())
+        .collect();
+    assert_eq!(shown, "Sales & marketing1");
+    for (typed, expected) in [
+        (shown.clone(), "Sales & marketing[^1]"),
+        (
+            "Sales & marketing1 today".into(),
+            "Sales & marketing[^1] today",
+        ),
+        ("Sales & growth1".into(), "Sales & growth[^1]"),
+        ("Sales, marketing".into(), "Sales, marketing[^1]"),
+    ] {
+        let edited = edit(
+            path(),
+            &bytes,
+            &[change(serde_json::json!({"at": "p=1", "text": typed}))],
+        )
+        .unwrap();
+        assert!(
+            text(&edited).contains(&format!("[p=1] {expected}\n")),
+            "{typed}: {}",
+            text(&edited)
+        );
+    }
+}

@@ -109,7 +109,6 @@ pub struct RunProps {
     font: Option<String>,
     vert: Option<&'static str>,
     code: bool,
-    caps: bool,
 }
 
 impl RunProps {
@@ -120,7 +119,6 @@ impl RunProps {
                 "w:i" => self.i = Some(on(p)),
                 "w:u" => self.u = Some(on(p)),
                 "w:strike" | "w:dstrike" => self.s = Some(on(p)),
-                "w:caps" => self.caps = on(p),
                 "w:color" => self.color = word_color(p, "w:val", "theme", theme),
                 "w:highlight" => self.hl = p.attr("w:val").and_then(highlight),
                 "w:shd" => {
@@ -159,11 +157,6 @@ impl RunProps {
 
     pub fn run(&self, text: &str) -> Map<String, Value> {
         let mut run = Map::new();
-        let text = if self.caps {
-            text.to_uppercase()
-        } else {
-            text.to_owned()
-        };
         run.insert("t".into(), text.into());
         for (key, flag) in [("b", self.b), ("i", self.i), ("u", self.u), ("s", self.s)] {
             if flag == Some(true) {

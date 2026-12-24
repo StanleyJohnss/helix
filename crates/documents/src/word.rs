@@ -83,6 +83,26 @@ impl<'a> Doc<'a> {
         }
     }
 
+    /// What the viewer model shows for an object, which may come back in
+    /// text typed there.
+    pub fn viewed(&self, node: &Node) -> String {
+        match node.tag.as_str() {
+            "w:br" => String::new(),
+            "w:footnoteReference" | "w:endnoteReference" => self
+                .note_number(node)
+                .map_or_else(String::new, |n| n.to_string()),
+            "m:oMath" | "m:oMathPara" => node.content(),
+            _ if node.find("w:txbxContent").is_some() => textbox_paragraphs(node)
+                .iter()
+                .map(|p| format!("\n{}", Para::read(p, Dialect::Word).text))
+                .collect(),
+            _ if node.find("a:blip").is_some() || node.find("v:imagedata").is_some() => {
+                String::new()
+            }
+            _ => label_marker(node),
+        }
+    }
+
     /// A paragraph with its text boxes, as one line of text.
     pub fn text(&self, node: &Node) -> String {
         let marker = |n: &Node| self.marker(n);

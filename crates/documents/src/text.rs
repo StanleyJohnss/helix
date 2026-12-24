@@ -308,8 +308,12 @@ pub fn search(bytes: &[u8], query: &str, limit: usize) -> Result<Vec<Match>> {
         .collect())
 }
 
-/// Text with every line ending as `\n`, and where each byte of it was.
+/// Text with every line ending as `\n`, and where each byte of it was. An
+/// empty map means nothing moved.
 fn normalize(text: &str) -> (String, Vec<usize>) {
+    if !text.contains('\r') {
+        return (text.to_owned(), Vec::new());
+    }
     let mut out = String::with_capacity(text.len());
     let mut map = Vec::with_capacity(text.len() + 1);
     let mut chars = text.char_indices().peekable();
@@ -367,11 +371,10 @@ pub fn edit(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
                 found.len()
             );
             let replacement = replacement.replace("\r\n", "\n").replace('\n', eol);
-            edits.extend(
-                found
-                    .into_iter()
-                    .map(|i| (map[i]..map[i + find.len()], replacement.clone())),
-            );
+            edits.extend(found.into_iter().map(|i| {
+                let original = |k: usize| map.get(k).copied().unwrap_or(k);
+                (original(i)..original(i + find.len()), replacement.clone())
+            }));
             continue;
         }
         let at = change

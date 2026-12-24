@@ -1,4 +1,4 @@
-use super::para::{Dialect, Para, Step, diff, plan, rewrite};
+use super::para::{Dialect, Kind, Para, Step, diff, plan, rewrite, run, whole};
 use super::write::Writer;
 use super::{Doc, cell_at, cell_blocks, markdown, paragraphs, place};
 use crate::address::Place;
@@ -22,6 +22,77 @@ fn record<'a>(edits: &mut Edits<'a>, para: Para<'a>, new: Vec<(std::ops::Range<u
 
 fn has_section(node: &Node) -> bool {
     node.path(&["w:pPr", "w:sectPr"]).is_some()
+}
+
+/// The edits that give a paragraph this text. Objects stay where they are,
+/// so their markers and whatever the viewer showed for them are ignored.
+/// Text typed right after an object becomes a new run behind it.
+fn retext(
+    doc: &Doc,
+    para: &Para,
+    text: &str,
+    splices: &mut Vec<Splice>,
+) -> Vec<(std::ops::Range<usize>, String)> {
+    let text = para.without_markers(text, &|n| doc.marker(n));
+    // The viewer's text, with the ranges that belong to objects.
+    let mut shown = String::new();
+    let mut objects = Vec::new();
+    for atom in &para.atoms {
+        let start = shown.len();
+        if atom.kind == Kind::Object {
+            shown.push_str(&doc.viewed(atom.node));
+            if shown.len() > start {
+                objects.push((start..shown.len(), atom.run));
+            }
+        } else {
+            shown.push_str(&para.text[atom.range.clone()]);
+        }
+    }
+    if objects.is_empty() {
+        return diff(&para.text, &text);
+    }
+    // An object's text can touch a word, so compare by character.
+    let hidden = |at: usize| {
+        objects
+            .iter()
+            .map(|(o, _)| at.min(o.end).saturating_sub(o.start))
+            .sum::<usize>()
+    };
+    let changes = similar::TextDiff::from_chars(shown.as_str(), text.as_str());
+    let offsets = |s: &str| {
+        s.char_indices()
+            .map(|c| c.0)
+            .chain([s.len()])
+            .collect::<Vec<_>>()
+    };
+    let (old, new) = (offsets(&shown), offsets(&text));
+    changes
+        .ops()
+        .iter()
+        .filter(|op| !matches!(op, similar::DiffOp::Equal { .. }))
+        .filter_map(|op| {
+            let (a, b) = (op.old_range(), op.new_range());
+            let (a, b) = (old[a.start]..old[a.end], new[b.start]..new[b.end]);
+            let range = a.start - hidden(a.start)..a.end - hidden(a.end);
+            let replacement = text[b].to_owned();
+            let behind = objects
+                .iter()
+                .find(|(o, _)| a.is_empty() && o.end == a.start)
+                .and_then(|(_, run)| *run);
+            if let Some(object) = behind {
+                let style = para
+                    .atoms
+                    .iter()
+                    .rev()
+                    .find(|t| t.kind == Kind::Text && t.range.end <= range.start)
+                    .map_or("", |t| whole(&doc.xml, t.run, Dialect::Word));
+                let added = run(&doc.xml, &replacement, style, Dialect::Word);
+                splices.push((object.span.end..object.span.end, added));
+                return None;
+            }
+            (!range.is_empty() || !replacement.is_empty()).then_some((range, replacement))
+        })
+        .collect()
 }
 
 /// Removes a block but keeps section breaks and range markers.
@@ -122,8 +193,7 @@ fn replace<'a>(
                 let Some(para) = paras.get_mut(i).and_then(Option::take) else {
                     continue;
                 };
-                let text = para.without_markers(&text, &marker);
-                let new = diff(&para.text, &text);
+                let new = retext(doc, &para, &text, splices);
                 record(edits, para, new);
             }
             Step::Insert(after, line) => {

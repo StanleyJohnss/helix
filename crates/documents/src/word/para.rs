@@ -262,7 +262,7 @@ fn properties<'a>(xml: &'a Xml, run: Option<&Node>, dialect: Dialect) -> Vec<&'a
 }
 
 /// The `rPr` of a run as written, or empty.
-fn whole<'a>(xml: &'a Xml, run: Option<&Node>, dialect: Dialect) -> &'a str {
+pub fn whole<'a>(xml: &'a Xml, run: Option<&Node>, dialect: Dialect) -> &'a str {
     run.and_then(|r| r.child(run_properties(dialect)))
         .map_or("", |p| xml.raw(p))
 }
@@ -317,7 +317,7 @@ fn run_tags(xml: &Xml, dialect: Dialect) -> (String, String) {
 }
 
 /// A new run holding `text`, with `rpr` as written.
-fn run(xml: &Xml, text: &str, rpr: &str, dialect: Dialect) -> String {
+pub fn run(xml: &Xml, text: &str, rpr: &str, dialect: Dialect) -> String {
     let (start, end) = run_tags(xml, dialect);
     format!(
         "{start}{rpr}{}{}{}{end}",

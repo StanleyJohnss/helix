@@ -64,8 +64,9 @@ fn source(doc: &Doc, numbering: &mut Numbering, node: &Node) -> Option<String> {
     let inline = |p: &Node| {
         let (_, base, heading) = doc.styles.paragraph(p, &doc.theme);
         let mut out = String::new();
-        for atom in &Para::read(p, Dialect::Word).atoms {
-            let text = &Para::read(p, Dialect::Word).text[atom.range.clone()];
+        let para = Para::read(p, Dialect::Word);
+        for atom in &para.atoms {
+            let text = &para.text[atom.range.clone()];
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 out.push_str(text);
