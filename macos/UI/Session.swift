@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum HelixPage: Equatable {
-    case home, scheduled, questions, chat(String)
+    case home, scheduled, now, chat(String)
 }
 
 enum HelixMemoryPage: Equatable {
@@ -70,6 +70,11 @@ enum HelixDialog: Identifiable {
     var mode: String { effort == "persistent" ? "persistent" : "local" }
     @Published var sending = false
     @Published var focus = 0
+    /// A saved prompt that Quick Open sent to the composer.
+    @Published var prompt: HelixPrompt?
+    /// Kept here so the fields survive leaving the chat.
+    @Published var step: HelixPromptStep?
+    @Published var stepValues: [String: String] = [:]
     @Published var questionID: String?
     @Published var questionFocus: UUID?
     var expanded: [String: Bool] = [:]
@@ -1408,7 +1413,7 @@ extension HelixSession {
         }
         let pending = Set(questions.map(\.recordID))
         let state = HelixRestartState(
-            page: page == .scheduled ? "scheduled" : page == .questions ? "questions" : "chat",
+            page: page == .scheduled ? "scheduled" : page == .now ? "now" : "chat",
             thread: threadID ?? lastThread, sidebar: sidebar, activityVisible: activityPanel != nil || inspector?.tab(in: projectID) != nil, drafts: saved,
             answers: answerDrafts.filter { pending.contains($0.key) }
         )
@@ -1445,7 +1450,7 @@ extension HelixSession {
             answerDrafts = state.answers.filter { pending.contains($0.key) }
             if let id = state.thread, valid.contains(id) { lastThread = id }
             if state.page == "scheduled" { page = .scheduled }
-            if state.page == "questions" { page = .questions }
+            if state.page == "now" || state.page == "questions" { page = .now }
             sidebar = state.sidebar
             if state.activityVisible == true {
                 activityPanel = .activityList

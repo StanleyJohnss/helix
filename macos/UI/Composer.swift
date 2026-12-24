@@ -47,6 +47,8 @@ struct HelixComposer: View {
     @State private var focused = false
     /// Only a shelf that appears while the chat is open rises into place.
     @State private var settled = false
+    @StateObject private var slash = HelixSlashController()
+    @StateObject private var prompts = HelixPrompts()
 
     private var active: HelixObject? { session.active }
     private var modelName: String {
@@ -137,7 +139,7 @@ struct HelixComposer: View {
     // Never displace a message being composed, including uncommitted IME
     // input. The user can explicitly open the question whenever ready.
     private func collapsed(_ id: String) -> Binding<Bool> {
-        Binding(get: { draft.foldedRequests.contains(id) || writingMessage }, set: { fold in
+        Binding(get: { draft.foldedRequests.contains(id) || writingMessage || draft.step != nil }, set: { fold in
             if fold {
                 draft.foldedRequests.insert(id)
             } else {
@@ -149,6 +151,8 @@ struct HelixComposer: View {
 
     var body: some View {
         let question = session.selectedQuestion
+        let _ = (slash.source = { slashEntries }, slash.choose = { run($0, $1) },
+                 slash.blocked = { [weak draft] in draft?.step != nil })
         let answering = question.map { !collapsed($0.recordID).wrappedValue } ?? false
         let tight = availableHeight < 460
         let extra = (session.otherAccount ? 30.0 : 0) + (session.followups.isEmpty ? 0 : queueHeight + 8)
@@ -168,6 +172,15 @@ struct HelixComposer: View {
                 Text("The selected speed is unavailable. Using Standard.")
                     .font(.callout).foregroundStyle(.secondary)
             }
+            if !answering {
+                if let step = draft.step {
+                    HelixPromptStepView(slash: slash, draft: draft, step: step, transport: session.transport,
+                                        project: session.project)
+                        .id(step.id)
+                } else if focused {
+                    HelixSlashPanel(slash: slash, maxHeight: max(96, min(320, availableHeight * 0.42)))
+                }
+            }
             VStack(spacing: 0) {
                 shelf(answerHeight: answerHeight)
                 messageField(height: editor, tight: tight, answering: answering)
@@ -182,11 +195,28 @@ struct HelixComposer: View {
                 .padding(.horizontal, 5)
             }
         }
+        .task(id: session.project?.recordID) { loadPrompts() }
+        .onChange(of: slash.state.query != nil) { _, open in if open { loadPrompts() } }
+        .onChange(of: draft.prompt, initial: true) { _, prompt in
+            guard let prompt else { return }
+            draft.prompt = nil
+            // An expanded question stands where the editor goes.
+            if let id = session.selectedQuestion?.recordID { draft.foldedRequests.insert(id) }
+            Task {
+                await Task.yield()
+                use(prompt, at: nil)
+            }
+        }
+        .onDisappear {
+            // Both closures hold this view, which holds the controller.
+            slash.source = { [] }
+            slash.choose = { _, _ in }
+        }
         .frame(maxWidth: 744)
         .padding(.horizontal, 20).padding(.bottom, 13).padding(.top, 6)
         .onChange(of: session.pendingQuestions.map(\.recordID), initial: true) { _, ids in
             var folded = draft.foldedRequests.intersection(ids)
-            if writingMessage, let id = session.selectedQuestion?.recordID { folded.insert(id) }
+            if writingMessage || draft.step != nil, let id = session.selectedQuestion?.recordID { folded.insert(id) }
             if folded != draft.foldedRequests { draft.foldedRequests = folded }
         }
         .onChange(of: draft.focus) {
@@ -253,7 +283,7 @@ struct HelixComposer: View {
                             .foregroundStyle(Color.helixPlaceholder)
                             .allowsHitTesting(false)
                     }
-                    HelixMessageEditor(draft: draft, height: $editorHeight, writing: $writingMessage, focused: $focused,
+                    HelixMessageEditor(draft: draft, slash: slash, height: $editorHeight, writing: $writingMessage, focused: $focused,
                                        attach: attach, paste: { session.attachPaste($0, to: draft) }) { submit() }
                         .frame(height: height)
                 }
@@ -280,6 +310,75 @@ struct HelixComposer: View {
             attach(urls)
             return true
         } isTargeted: { hoveringFiles = $0 && !draft.sending }
+    }
+
+    private func loadPrompts() {
+        Task { await prompts.load(session.transport, project: session.project?.recordID) }
+    }
+
+    private var slashEntries: [HelixSlashEntry] {
+        func command(_ name: String, _ title: String, _ detail: String) -> HelixSlashEntry {
+            HelixSlashEntry(kind: .command, name: name, title: title, detail: detail)
+        }
+        var entries = [command("new", "New Chat", "Start a separate chat")]
+        if usage.compact != nil { entries.append(command("compact", "Compact Context", "Summarize the conversation to free room")) }
+        if active == nil && !session.otherAccount {
+            entries.append(command("model", "Model and Effort", modelSummary))
+        }
+        if draft.text.trimmingCharacters(in: .whitespacesAndNewlines) != "/" + (slash.state.query?.query ?? "") {
+            entries.append(command("save", "Save Draft as Prompt", "Keep this text to use again"))
+        }
+        entries.append(command("prompts", "Manage Prompts", "Edit, rename and delete saved prompts"))
+        entries.append(command("now", "Now", "Work in all chats"))
+        entries.append(command("settings", "Settings", ""))
+        entries += prompts.effective.map {
+            HelixSlashEntry(kind: .prompt, name: $0.name, title: $0.name, detail: $0.description)
+        }
+        entries += prompts.skills.map {
+            HelixSlashEntry(kind: .skill, name: $0.string("name"), title: $0.string("name"),
+                            detail: $0.string("description"))
+        }
+        return entries
+    }
+
+    private func use(_ prompt: HelixPrompt, at location: Int?) {
+        if prompt.arguments.isEmpty {
+            draft.place(prompt.body, at: location, through: slash)
+        } else {
+            draft.stepValues = [:]
+            draft.step = .fill(prompt, at: location ?? draft.text.utf16.count, text: draft.text)
+        }
+    }
+
+    private func run(_ entry: HelixSlashEntry, _ query: HelixSlashQuery) {
+        if entry.kind == .skill {
+            slash.replace(query.range, with: "Use the \(entry.name) skill. ")
+            return
+        }
+        slash.replace(query.range, with: "")
+        if entry.kind == .prompt {
+            if let prompt = prompts.effective.first(where: { $0.name == entry.name }) {
+                use(prompt, at: query.range.location)
+            }
+            return
+        }
+        switch entry.name {
+        case "new": session.newChat()
+        case "model": showModel = true
+        case "prompts": session.openSettings("prompts")
+        case "settings": session.openSettings()
+        case "now": session.show(.now)
+        case "save":
+            let body = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !body.isEmpty { draft.step = .save(body: body) }
+        case "compact":
+            guard let compact = usage.compact else { return }
+            Task {
+                do { _ = try await compact() }
+                catch { session.failure = error.localizedDescription }
+            }
+        default: break
+        }
     }
 
     private func attach(_ urls: [URL]) {
@@ -550,6 +649,7 @@ private struct HelixDraftAttachment: View {
 private struct HelixMessageEditor: NSViewRepresentable {
     @Environment(\.helixType) private var type
     @ObservedObject var draft: HelixDraft
+    let slash: HelixSlashController
     @Binding var height: CGFloat
     @Binding var writing: Bool
     @Binding var focused: Bool
@@ -587,6 +687,7 @@ private struct HelixMessageEditor: NSViewRepresentable {
         text.string = draft.text
         text.setAccessibilityLabel("Message Helix")
         text.delegate = context.coordinator
+        slash.editor = text
         return scroll
     }
 
@@ -601,9 +702,13 @@ private struct HelixMessageEditor: NSViewRepresentable {
             text.font = type.editor
         }
         if text.string != draft.text, !text.hasMarkedText() {
+            coordinator.updating = true
             text.string = draft.text
             text.setSelectedRange(NSRange(location: text.string.utf16.count, length: 0))
+            coordinator.updating = false
             text.undoManager?.removeAllActions(withTarget: text)
+            let slash = slash
+            DispatchQueue.main.async { slash.update(text) }
         }
         let needsFocus = coordinator.focus != draft.focus
         coordinator.focus = draft.focus
@@ -616,6 +721,7 @@ private struct HelixMessageEditor: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: HelixMessageEditor
         var focus = -1
+        var updating = false
 
         init(_ parent: HelixMessageEditor) { self.parent = parent }
         func textDidBeginEditing(_ notification: Notification) {
@@ -625,7 +731,13 @@ private struct HelixMessageEditor: NSViewRepresentable {
             guard let text = notification.object as? NSTextView else { return }
             parent.writing = text.hasMarkedText() || !text.string.isEmpty
             parent.draft.text = text.string
+            parent.slash.update(text)
             measure(text)
+        }
+        func textViewDidChangeSelection(_ notification: Notification) {
+            // Text set from the draft reports itself after the view update.
+            guard !updating, let text = notification.object as? NSTextView, text.string == parent.draft.text else { return }
+            parent.slash.update(text)
         }
         func measure(_ text: NSTextView) {
             guard let container = text.textContainer, let manager = text.layoutManager else { return }
@@ -635,6 +747,9 @@ private struct HelixMessageEditor: NSViewRepresentable {
             if parent.height != next { parent.height = next }
         }
         func textView(_ text: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            // Shift-Return stays a new line while the list is open.
+            let shifted = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+            if !shifted, parent.slash.handle(commandSelector, text) { return true }
             guard commandSelector == #selector(NSResponder.insertNewline(_:)), !text.hasMarkedText() else { return false }
             if NSApp.currentEvent?.modifierFlags.contains(.shift) == true { return false }
             parent.send()

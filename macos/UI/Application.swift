@@ -407,7 +407,7 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Customize Sidebar…", action: #selector(customizeSidebar), keyEquivalent: "").target = self
         view.addItem(withTitle: "Chat", action: #selector(showChat), keyEquivalent: "1").target = self
         view.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "2")
-        view.addItem(withTitle: "Questions", action: #selector(showQuestions), keyEquivalent: "3")
+        view.addItem(withTitle: "Now", action: #selector(showNow), keyEquivalent: "3")
         view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Usage Details…", action: #selector(showUsage), keyEquivalent: "u")
@@ -543,7 +543,7 @@ enum HelixRestartError: LocalizedError {
     }
     @objc private func newProject() { showMain(); if session.connected { session.dialog = .newProject } }
     @objc private func scheduled() { session.show(.scheduled) }
-    @objc private func showQuestions() { session.show(.questions) }
+    @objc private func showNow() { session.show(.now) }
     @objc private func browser() { HelixBrowserBroker.shared.toggle() }
     @objc private func showUsage() {
         guard session.current else { return }

@@ -144,7 +144,15 @@ impl Directory {
         })
     }
 
-    pub fn catalog(&self, home: &Path) -> Result<Value> {
+    /// Skills that need no project, such as for a chat without one.
+    pub fn unbound(root: &Path, home: &Path) -> Result<Self> {
+        Ok(Self {
+            cwd: home.to_owned(),
+            base: root.canonicalize()?.join("extensions"),
+        })
+    }
+
+    pub fn skills(&self, home: &Path) -> Result<(Vec<Value>, Vec<String>)> {
         let mut skills = vec![];
         let mut issues = vec![];
         for (name, (source, dir)) in self.skill_paths(home)? {
@@ -154,6 +162,11 @@ impl Directory {
                 Err(error) => issues.push(format!("{source}/{name}/SKILL.md: {error:#}")),
             }
         }
+        Ok((skills, issues))
+    }
+
+    pub fn catalog(&self, home: &Path) -> Result<Value> {
+        let (skills, mut issues) = self.skills(home)?;
         let mut servers = Vec::new();
         for (name, server) in self.servers(&mut issues) {
             let mut entry = json!({
