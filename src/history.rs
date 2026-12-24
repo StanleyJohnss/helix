@@ -636,4 +636,27 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), waiting).await???;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn a_poll_ends_when_its_interface_quits() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (_tmp, app, _run) = crate::tests::setup().await?;
+        for (cmd, args) in [
+            ("broker.next", json!({"hold_ms":15_000})),
+            (
+                "snapshot.wait",
+                json!({"cursor":app.cursor.load(Ordering::Acquire)}),
+            ),
+        ] {
+            let (mut client, server) = tokio::net::UnixStream::pair()?;
+            let poll = tokio::spawn(ipc::serve(app.clone(), server));
+            let request = json!({"cmd":cmd,"args":args,"id":uuid()});
+            client.write_all(format!("{request}\n").as_bytes()).await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!poll.is_finished(), "{cmd} returned without work");
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(5), poll).await???;
+        }
+        Ok(())
+    }
 }

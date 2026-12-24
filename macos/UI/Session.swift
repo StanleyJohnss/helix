@@ -331,6 +331,8 @@ extension Transport: HelixDocumentService {}
     private var pendingStates: [String: HelixObject] = [:]
     private var savingStates = Set<String>()
     private var poller: Task<Void, Never>?
+    /// Ends when the service has something new. Cancel it to poll sooner.
+    private var idleWait: Task<Void, Error>?
     private var generation = 0
     private var fetched = false
     private var pollInFlight = false
@@ -476,9 +478,10 @@ extension Transport: HelixDocumentService {}
         offline = nil
         transport.start()
         poller?.cancel()
+        idleWait?.cancel()
         poller = Task { [weak self] in
             while let self, !Task.isCancelled && !self.stopped {
-                // Also bounds the rate when the service reports many changes.
+                // Bounds the rate when an idle service reports many changes.
                 let earliest = ContinuousClock.now.advanced(by: .milliseconds(300))
                 await self.refresh()
                 let updating = ["checking", "downloading", "deferred"].contains(self.update.string("status"))
@@ -486,13 +489,20 @@ extension Transport: HelixDocumentService {}
                     try? await Task.sleep(for: .seconds(2))
                 } else if !self.hasActiveWork, !updating, let cursor = self.cursor {
                     // Nothing is running, so the service says when to look again.
+                    let wait = Task { [transport = self.transport] in
+                        _ = try await transport.send("snapshot.wait", ["cursor": cursor])
+                    }
+                    self.idleWait = wait
                     do {
-                        _ = try await self.transport.send("snapshot.wait", ["cursor": cursor])
+                        try await wait.value
+                        try? await Task.sleep(for: .milliseconds(50))
+                        try? await Task.sleep(until: earliest)
                     } catch {
                         try? await Task.sleep(for: .seconds(2))
                     }
+                } else {
+                    try? await Task.sleep(for: .milliseconds(300))
                 }
-                try? await Task.sleep(until: earliest)
             }
         }
     }
@@ -623,6 +633,8 @@ extension Transport: HelixDocumentService {}
             guard requestGeneration == generation, !stopped, !Task.isCancelled else { return }
             cursor = nil
             listCursor = nil
+            // Another request failed while the poller was idle. Retry soon.
+            idleWait?.cancel()
             offline = error.localizedDescription
             refreshMenu()
         }
