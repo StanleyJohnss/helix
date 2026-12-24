@@ -177,32 +177,77 @@ fn remove_tree(path: &Path) -> Result<()> {
     if std::fs::remove_dir_all(path).is_ok() {
         return Ok(());
     }
-    empty(&open_root(path)?)?;
-    Ok(std::fs::remove_dir(path)?)
+    let entry = cstr(path.as_os_str())?;
+    // SAFETY: valid path; a link is not followed.
+    unsafe {
+        libc::fchmodat(
+            libc::AT_FDCWD,
+            entry.as_ptr(),
+            0o700,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    let root = open_root(path)?;
+    make_writable(&root);
+    // Nested folders move up first, so any depth needs only a few descriptors.
+    loop {
+        let entries = names(&root)?;
+        if entries.is_empty() {
+            return Ok(std::fs::remove_dir(path)?);
+        }
+        for name in entries {
+            let Some(dir) = delete_file_or_open(&root, &name)? else {
+                continue;
+            };
+            for child in names(&dir)? {
+                if delete_file_or_open(&dir, &child)?.is_some() {
+                    move_up(&dir, &child, &root)?;
+                }
+            }
+            unlink_at(&root, &name, libc::AT_REMOVEDIR)?;
+        }
+    }
 }
 
-/// Holds one descriptor per level: the service may open only 256.
-fn empty(dir: &OwnedFd) -> Result<()> {
+fn make_writable(dir: &OwnedFd) {
     unlock(dir);
     // SAFETY: valid descriptor.
     unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) };
-    for name in names(dir)? {
-        let folder = stat_at(dir, &name)?.is_some_and(|m| m.kind == Kind::Dir);
-        if folder {
-            let sub = open_subdir(dir, &name).or_else(|_| {
-                let entry = cstr(&name)?;
-                let link = libc::AT_SYMLINK_NOFOLLOW;
-                // SAFETY: valid descriptor and name; links are not followed.
-                unsafe { libc::fchmodat(dir.as_raw_fd(), entry.as_ptr(), 0o700, link) };
-                open_subdir(dir, &name)
-            })?;
-            empty(&sub)?;
-        }
-        let flags = if folder { libc::AT_REMOVEDIR } else { 0 };
-        if unlink_at(dir, &name, flags).is_err() {
-            unlock(&open_at(dir, &name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?);
-            unlink_at(dir, &name, flags)?;
-        }
+}
+
+/// Returns a folder ready to be emptied or moved. Anything else is deleted.
+fn delete_file_or_open(dir: &OwnedFd, name: &OsStr) -> Result<Option<OwnedFd>> {
+    if stat_at(dir, name)?.is_some_and(|m| m.kind == Kind::Dir) {
+        let sub = open_subdir(dir, name).or_else(|_| {
+            let entry = cstr(name)?;
+            let link = libc::AT_SYMLINK_NOFOLLOW;
+            // SAFETY: valid descriptor and name; links are not followed.
+            unsafe { libc::fchmodat(dir.as_raw_fd(), entry.as_ptr(), 0o700, link) };
+            open_subdir(dir, name)
+        })?;
+        make_writable(&sub);
+        return Ok(Some(sub));
+    }
+    if unlink_at(dir, name, 0).is_err() {
+        unlock(&open_at(dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?);
+        unlink_at(dir, name, 0)?;
+    }
+    Ok(None)
+}
+
+fn move_up(dir: &OwnedFd, name: &OsStr, root: &OwnedFd) -> Result<()> {
+    let (from, to) = (cstr(name)?, cstr(&spare_name())?);
+    // SAFETY: valid descriptors and names.
+    if unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            from.as_ptr(),
+            root.as_raw_fd(),
+            to.as_ptr(),
+        )
+    } != 0
+    {
+        return Err(last_error("Cannot move folder"));
     }
     Ok(())
 }
@@ -474,7 +519,8 @@ fn stat_at(dir: &OwnedFd, name: &OsStr) -> Result<Option<Meta>> {
 }
 
 fn names(dir: &OwnedFd) -> Result<Vec<OsString>> {
-    let fd = dup(dir)?;
+    // A duplicate would share its position, so a second listing would be empty.
+    let fd = open_subdir(dir, OsStr::new("."))?;
     // SAFETY: fdopendir takes ownership of the duplicated descriptor.
     let stream = unsafe { libc::fdopendir(std::os::fd::IntoRawFd::into_raw_fd(fd)) };
     ensure!(!stream.is_null(), last_error("Cannot list folder"));
@@ -575,55 +621,87 @@ impl Tree {
         read_link_at(&dir, rel.file_name().context("Empty path")?)
     }
 
+    /// Open a folder below the root in one step, refusing links on the way.
+    fn folder(&self, rel: &Path) -> Result<OwnedFd> {
+        let path = cstr(rel.as_os_str())?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
+        // SAFETY: valid descriptor and path; the result is checked.
+        let fd = unsafe { libc::openat(self.root.as_raw_fd(), path.as_ptr(), flags) };
+        if fd >= 0 {
+            // SAFETY: fd is a fresh descriptor we own.
+            return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        let error = last_error("Cannot open folder");
+        if errno(&error) != Some(libc::ENAMETOOLONG) {
+            return Err(error);
+        }
+        let parent = open_parent(&self.root, rel, false)?;
+        open_subdir(&parent, rel.file_name().context("Empty path")?)
+    }
+
     /// Every file, link and special entry outside skipped folders. A folder
-    /// is listed only when it cannot be read, so that nobody takes its files
-    /// for deleted.
+    /// is listed only when access to it is denied, so that nobody takes its
+    /// files for deleted. Folders are opened one at a time, because the
+    /// service may open only 256 files.
     pub(crate) fn walk(&self) -> Result<BTreeMap<PathBuf, Meta>> {
         let mut out = BTreeMap::new();
-        walk_into(
-            &self.root,
-            Path::new(""),
-            names(&self.root)?,
-            &mut out,
-            &mut 0,
-        )?;
-        Ok(out)
-    }
-}
-
-/// Holds one descriptor per level: the service may open only 256.
-fn walk_into(
-    dir: &OwnedFd,
-    prefix: &Path,
-    names: Vec<OsString>,
-    out: &mut BTreeMap<PathBuf, Meta>,
-    seen: &mut usize,
-) -> Result<()> {
-    for name in names {
-        *seen += 1;
-        ensure!(
-            *seen <= MAX_ENTRIES,
-            "The project has too many files to compare"
-        );
-        let Some(meta) = stat_at(dir, &name)? else {
-            continue;
-        };
-        let rel = prefix.join(&name);
-        if meta.kind != Kind::Dir {
-            out.insert(rel, meta);
-        } else if !skipped(&name) {
-            let listed = open_subdir(dir, &name).and_then(|sub| Ok((self::names(&sub)?, sub)));
-            match listed {
-                Ok((names, sub)) => walk_into(&sub, &rel, names, out, seen)?,
-                // Deleted while we looked.
-                Err(error) if errno(&error) == Some(libc::ENOENT) => {}
-                Err(_) => {
+        let mut stack: Vec<(PathBuf, Option<Meta>)> = vec![(PathBuf::new(), None)];
+        let mut seen = 0usize;
+        while let Some((prefix, meta)) = stack.pop() {
+            let listed = match meta {
+                None => dup(&self.root),
+                Some(_) => self.folder(&prefix),
+            }
+            .and_then(|dir| Ok((names(&dir)?, dir)));
+            let (names, dir) = match (listed, meta) {
+                (Ok(listed), _) => listed,
+                (Err(error), Some(meta)) => match errno(&error) {
+                    // Deleted or replaced while we looked.
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => continue,
+                    Some(libc::EACCES | libc::EPERM) => {
+                        out.insert(prefix, meta);
+                        continue;
+                    }
+                    _ => return Err(error),
+                },
+                (Err(error), None) => return Err(error),
+            };
+            for name in names {
+                seen += 1;
+                ensure!(
+                    seen <= MAX_ENTRIES,
+                    "The project has too many files to compare"
+                );
+                let Some(meta) = stat_at(&dir, &name)? else {
+                    continue;
+                };
+                let rel = prefix.join(&name);
+                if meta.kind != Kind::Dir {
                     out.insert(rel, meta);
+                } else if !skipped(&name) {
+                    stack.push((rel, Some(meta)));
                 }
             }
         }
+        Ok(out)
     }
-    Ok(())
+
+    /// Whether a file of exactly this name is gone. A folder in its place or
+    /// a name that differs only in case does not count as the file.
+    fn gone(&self, rel: &Path) -> Result<bool> {
+        let name = rel.file_name().context("Empty path")?;
+        let dir = match open_parent(&self.root, rel, false) {
+            Ok(dir) => dir,
+            Err(error) => {
+                return match errno(&error) {
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => Ok(true),
+                    _ => Err(error),
+                };
+            }
+        };
+        Ok(!names(&dir)?.iter().any(|n| n == name)
+            || stat_at(&dir, name)?.is_none_or(|m| m.kind == Kind::Dir))
+    }
 }
 
 /// Folders that one of the sides could not read.
@@ -902,15 +980,18 @@ pub fn changes(layout: &Layout) -> Result<(Vec<Change>, bool)> {
             }
         }
         // The owner may have edited the original since the copy was made.
-        let current = original.meta(rel)?;
-        change.conflict = match (b, current.as_ref()) {
-            (None, None) => false,
-            (Some(bm), Some(om)) => !same_file(&base, bm, &original, om, rel)?,
-            _ => true,
-        };
+        let same = original.meta(rel).and_then(|current| match (b, &current) {
+            (None, None) => Ok(true),
+            (Some(bm), Some(om)) => same_file(&base, bm, &original, om, rel),
+            _ => Ok(false),
+        });
+        change.conflict = !matches!(same, Ok(true));
         if change.conflict {
             change.applicable = false;
-            change.note = Some(CONFLICT.into());
+            change.note = Some(match same {
+                Ok(_) => CONFLICT.into(),
+                Err(error) => format!("The original cannot be read: {error}"),
+            });
         }
         out.push(change);
     }
@@ -1034,8 +1115,9 @@ fn exchange(dir: &OwnedFd, name: &OsStr, old: Option<&Content>, next: Next) -> R
             _ if unsupported(&error) => swap(0),
             _ => Err(error),
         };
-        if result.is_err() {
-            discard_new();
+        // Nothing was exchanged, so the spare file is still ours.
+        if result.is_err() && new.is_some() {
+            let _ = unlink_at(dir, &tmp, 0);
         }
         return result;
     }
@@ -1140,12 +1222,13 @@ fn apply_scanned(
         }
         let outcome = (|| -> Result<Result<()>> {
             // Read once and check these exact bytes against the review.
-            let next = match work.meta(&rel)? {
-                Some(meta) if change.status != "deleted" => {
-                    Some((work.read(&rel, MAX_CONTENT)?, meta.exec()))
-                }
-                None if change.status == "deleted" => None,
-                _ => bail!("Changed since review; refresh"),
+            let next = if change.status == "deleted" {
+                ensure!(work.gone(&rel)?, "Changed since review; refresh");
+                None
+            } else {
+                let meta = work.meta(&rel)?;
+                let meta = meta.context("Changed since review; refresh")?;
+                Some((work.read(&rel, MAX_CONTENT)?, meta.exec()))
             };
             if let Some((data, exec)) = &next {
                 ensure!(
@@ -1415,11 +1498,18 @@ mod tests {
     #[test]
     fn a_file_the_task_made_again_is_not_deleted() {
         let (_dir, l) = layout();
-        fs::remove_file(l.work.join("README.md")).unwrap();
+        fs::write(l.original.join("NOTES.md"), "notes\n").unwrap();
+        reset(&l).unwrap();
+        for name in ["NOTES.md", "README.md"] {
+            fs::remove_file(l.work.join(name)).unwrap();
+        }
         let list = changes(&l).unwrap().0;
-        fs::write(l.work.join("README.md"), "again\n").unwrap();
+        for name in ["NOTES.md", "README.md"] {
+            fs::write(l.work.join(name), "again\n").unwrap();
+        }
         let done = apply_scanned(&l, &list, &reviewed(&list)).unwrap();
         assert!(done.applied.is_empty(), "{:?}", done.applied);
+        assert!(l.original.join("NOTES.md").exists());
         assert!(l.original.join("README.md").exists());
     }
 
@@ -1452,6 +1542,69 @@ mod tests {
         lock(&l.original.join("src"), 0o755);
         assert!(l.work.join("src/lib.rs").exists());
         assert!(l.base.join("src/lib.rs").exists());
+    }
+
+    #[test]
+    fn a_folder_can_replace_a_file() {
+        let (_dir, l) = layout();
+        fs::remove_file(l.work.join("README.md")).unwrap();
+        fs::create_dir(l.work.join("README.md")).unwrap();
+        fs::write(l.work.join("README.md/part"), "x\n").unwrap();
+        // The new path is free only once the file is gone.
+        for _ in 0..2 {
+            let list = changes(&l).unwrap().0;
+            apply(&l, &reviewed(&list)).unwrap();
+        }
+        assert!(l.original.join("README.md/part").exists());
+        assert!(changes(&l).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_rename_that_changes_only_case_is_applied() {
+        let (_dir, l) = layout();
+        fs::rename(l.work.join("README.md"), l.work.join("readme.md")).unwrap();
+        for _ in 0..2 {
+            let list = changes(&l).unwrap().0;
+            apply(&l, &reviewed(&list)).unwrap();
+        }
+        let names = names(&open_root(&l.original).unwrap()).unwrap();
+        assert!(names.iter().any(|n| n == "readme.md"), "{names:?}");
+        assert!(changes(&l).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_locked_folder_in_the_original_keeps_the_rest_reviewable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, l) = layout();
+        fs::write(l.work.join("README.md"), "agent\n").unwrap();
+        fs::write(l.work.join("src/lib.rs"), "agent\n").unwrap();
+        let src = l.original.join("src");
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o000)).unwrap();
+        let list = changes(&l);
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+        let list = list.unwrap().0;
+        assert!(list[0].applicable && !list[0].conflict);
+        assert!(list[1].conflict && !list[1].applicable);
+    }
+
+    #[test]
+    fn deep_folders_are_compared_and_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, l) = layout();
+        // Deeper than the descriptor limit and longer than PATH_MAX.
+        let mut dir = open_root(&l.work).unwrap();
+        for _ in 0..280 {
+            let name = OsStr::new("deep");
+            // SAFETY: valid descriptor and name.
+            unsafe { libc::mkdirat(dir.as_raw_fd(), c"deep".as_ptr(), 0o755) };
+            dir = open_subdir(&dir, name).unwrap();
+        }
+        let flags = libc::O_WRONLY | libc::O_CREAT;
+        open_at(&dir, OsStr::new("file"), flags, 0o600).unwrap();
+        assert_eq!(changes(&l).unwrap().0.len(), 1);
+        fs::set_permissions(&l.work, fs::Permissions::from_mode(0o000)).unwrap();
+        reset(&l).unwrap();
+        assert_eq!(fs::read_dir(l.work.parent().unwrap()).unwrap().count(), 2);
     }
 
     /// The service runs with 256 descriptors. Run the tests under
