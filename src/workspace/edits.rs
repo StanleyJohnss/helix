@@ -4,7 +4,7 @@
 //! history row or ref. A later save by the owner stays on the live side of
 //! the three-way merge. Code Mode suspends observation during service calls.
 use super::*;
-use shadow::{Gaps, covers, readable};
+use shadow::{Gaps, covers, folded, ignore_case, readable};
 use std::{ffi::OsStr, os::unix::fs::MetadataExt};
 
 #[derive(PartialEq)]
@@ -116,11 +116,18 @@ impl Observation {
             let (current, mut gaps) = Self::read(ws)?;
             // Without a version from before the command, an edit cannot be
             // told from the owner's. Such paths stay on the live side.
-            let known = |path: &Path, gaps: &Gaps| !covers(&self.gaps, path) && !covers(gaps, path);
+            let fold = ignore_case(ws.main())?;
+            let unknown: Gaps = self
+                .gaps
+                .iter()
+                .chain(&gaps)
+                .map(|gap| folded(gap, fold))
+                .collect();
+            let known = |path: &Path| unknown.is_empty() || !covers(&unknown, &folded(path, fold));
             let changed: Vec<_> =
                 current
                     .iter()
-                    .filter(|(p, stamp)| self.stamps.get(*p) != Some(*stamp) && known(p, &gaps))
+                    .filter(|(p, stamp)| self.stamps.get(*p) != Some(*stamp) && known(p))
                     // The command may have moved an older file out of a gap.
                     .filter(|(p, _)| {
                         self.gaps.is_empty()
@@ -136,7 +143,7 @@ impl Observation {
             for old in self
                 .stamps
                 .keys()
-                .filter(|p| !current.contains_key(*p) && known(p, &gaps))
+                .filter(|p| !current.contains_key(*p) && known(p))
             {
                 // A changed .gitignore can hide a file that still exists.
                 match ws.main().join(old).symlink_metadata() {

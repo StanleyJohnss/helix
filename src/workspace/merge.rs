@@ -2,8 +2,8 @@
 //! Conflicts leave the owner's file in place. Match the live preimage again
 //! immediately before installation: an editor may have saved since safety.
 use super::*;
-use shadow::Reader;
-use snapshots::{Gap, Snapshot, Version};
+use shadow::{Reader, folded, ignore_case};
+use snapshots::{Snapshot, Version};
 use std::{
     collections::HashSet,
     ffi::OsStr,
@@ -31,7 +31,7 @@ struct Input<'a> {
     head: &'a Option<String>,
     skipped: &'a [String],
     ignored: &'a [String],
-    gaps: Vec<(&'a Gap, Tree)>,
+    rescue: Rescue,
 }
 
 #[derive(Default)]
@@ -89,12 +89,49 @@ impl Workspace<'_> {
         }))
     }
 
-    pub(super) fn gaps<'a>(&self, versions: &[&'a Snapshot]) -> Result<Vec<(&'a Gap, Tree)>> {
-        versions
-            .iter()
-            .filter_map(|version| Some((version.gap.as_ref()?, &version.tree)))
-            .map(|(gap, tree)| Ok((gap, self.git.entries(tree)?)))
-            .collect()
+    /// Call this before a transfer writes anything. It can create an
+    /// unreadable path again that a command has moved.
+    pub(super) fn rescue(
+        &self,
+        root: &Path,
+        target: &Snapshot,
+        base: Option<&Snapshot>,
+    ) -> Result<Rescue> {
+        let fold = ignore_case(root)?;
+        // A later baseline can have missed files that the target never held.
+        let ids = rows(
+            &self.app.db.lock(),
+            "SELECT json_quote(id) FROM workspace_snapshots
+             WHERE project=?1 AND fork IS NULL AND kind='baseline'
+               AND metadata->'$.unreadable' IS NOT NULL
+               AND rowid>=(SELECT min(rowid) FROM workspace_snapshots WHERE id IN (?2,?3))",
+            params![self.project, target.id, base.map(|base| &base.id)],
+        )?;
+        let mut gaps = Vec::new();
+        for id in &ids {
+            let version = self.snapshot(s(id))?;
+            let Some(gap) = version.gap else {
+                continue;
+            };
+            gaps.push(Missed {
+                at: gap.at,
+                moved: gap.paths.iter().any(|path| {
+                    root.join(path).symlink_metadata().is_err_and(|e| {
+                        matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        )
+                    })
+                }),
+                held: self
+                    .git
+                    .entries(&version.tree)?
+                    .keys()
+                    .map(|name| folded(name, fold))
+                    .collect(),
+            });
+        }
+        Ok(Rescue { fold, gaps })
     }
 
     pub(super) fn apply(&self, a: &Value) -> Result<Value> {
@@ -109,7 +146,7 @@ impl Workspace<'_> {
             skipped: &image.skipped_large_files,
             ignored: &ignored,
             // A deletion in the fork is of a file that its base holds.
-            gaps: vec![],
+            rescue: Rescue::default(),
         };
         let mut result = self.integrate(&base, incoming, None, &files(a)?)?;
         result["fork"] = json!(id);
@@ -127,7 +164,7 @@ impl Workspace<'_> {
             head: &target.head,
             skipped: &target.skipped,
             ignored: &target.ignored,
-            gaps: self.gaps(&[&target, &base])?,
+            rescue: self.rescue(self.main(), &target, Some(&base))?,
         };
         let mut result = self.integrate(&base, incoming, Some(id), &files(a)?)?;
         result["id"] = json!(id);
@@ -239,7 +276,7 @@ impl Workspace<'_> {
             head: &target.head,
             skipped: &target.skipped,
             ignored: &target.ignored,
-            gaps: self.gaps(&[target])?,
+            rescue: self.rescue(root, target, None)?,
         };
         let changed = self.transfer(root, &current, &current, &target_files, &incoming, None)?;
         ensure!(
@@ -265,7 +302,7 @@ impl Workspace<'_> {
             head: &snapshot.head,
             skipped: &snapshot.skipped,
             ignored: &snapshot.ignored,
-            gaps: self.gaps(&[snapshot])?,
+            rescue: self.rescue(root, snapshot, None)?,
         };
         let changes = self.transfer(root, base, current, target, &incoming, None)?;
         Ok((
@@ -296,18 +333,18 @@ impl Workspace<'_> {
         let mut reader = self.git.reader()?;
         // Presence behind an ignore rule or a size threshold must never
         // look like an intentional deletion, even for a historical snapshot.
+        let fold = ignore_case(root)?;
         let excluded: HashSet<_> = incoming
             .ignored
             .iter()
             .chain(incoming.skipped)
-            .map(PathBuf::from)
+            .map(|name| folded(Path::new(name), fold))
             .collect();
         let additions: Vec<_> = delta
             .iter()
             .filter(|p| !current.contains_key(*p) && target.contains_key(*p))
             .cloned()
             .collect();
-        let recreated = recreated(current, target);
         let local = self.git.ignored(root, &additions)?;
         self.current()?;
         // Install additions before deletions. Two logical paths may name
@@ -369,8 +406,10 @@ impl Workspace<'_> {
                 continue;
             }
             if new.is_none()
-                && (name.ancestors().any(|p| excluded.contains(p))
-                    || old.is_some_and(|old| rescued(root, &name, old, &incoming.gaps, &recreated)))
+                && (folded(&name, fold)
+                    .ancestors()
+                    .any(|p| excluded.contains(p))
+                    || (old.is_some() && incoming.rescue.covers(root, &name)))
             {
                 changes.excluded.push(name);
                 continue;
@@ -446,47 +485,42 @@ impl Workspace<'_> {
     }
 }
 
-/// Contents that a transfer puts back under another name.
-pub(super) fn recreated<'a>(current: &Tree, target: &'a Tree) -> HashSet<&'a str> {
-    target
-        .iter()
-        .filter(|(name, _)| !current.contains_key(*name))
-        .map(|(_, entry)| entry.oid.as_str())
-        .collect()
+/// What a partial baseline did not see.
+struct Missed {
+    /// When it was made, in milliseconds.
+    at: i64,
+    /// One of its unreadable paths no longer exists.
+    moved: bool,
+    held: HashSet<PathBuf>,
 }
 
-/// Whether a file may have come out of a path that a snapshot could not read.
-/// Deleting it could then lose the owner's only copy.
-pub(super) fn rescued(
-    root: &Path,
-    name: &Path,
-    entry: &Entry,
-    gaps: &[(&Gap, Tree)],
-    recreated: &HashSet<&str>,
-) -> bool {
-    !recreated.contains(entry.oid.as_str())
-        && gaps
+/// Files that may have come out of a path that a baseline could not read.
+/// Deleting one could lose the owner's only copy.
+#[derive(Default)]
+pub(super) struct Rescue {
+    fold: bool,
+    gaps: Vec<Missed>,
+}
+
+impl Rescue {
+    pub(super) fn covers(&self, root: &Path, name: &Path) -> bool {
+        if self.gaps.is_empty() {
+            return false;
+        }
+        // A move keeps the time of creation. An edit or a copy may not, but
+        // then the unreadable path itself is often gone.
+        let created = root
+            .join(name)
+            .symlink_metadata()
+            .and_then(|meta| meta.created())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_millis() as i64);
+        let name = folded(name, self.fold);
+        self.gaps
             .iter()
-            .filter(|(_, tree)| !tree.contains_key(name))
-            .any(|(gap, _)| {
-                // A move keeps the time of creation. An edit or a copy may
-                // not, but then the unreadable path itself is often gone.
-                let older = root.join(name).symlink_metadata().is_ok_and(|meta| {
-                    meta.created().map_or(true, |time| {
-                        time.duration_since(std::time::UNIX_EPOCH)
-                            .is_ok_and(|time| (time.as_millis() as i64) < gap.at)
-                    })
-                });
-                older
-                    || gap.paths.iter().any(|path| {
-                        root.join(path).symlink_metadata().is_err_and(|e| {
-                            matches!(
-                                e.kind(),
-                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                            )
-                        })
-                    })
-            })
+            .any(|gap| (gap.moved || created < gap.at) && !gap.held.contains(&name))
+    }
 }
 
 #[derive(PartialEq)]

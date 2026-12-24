@@ -29,7 +29,7 @@ impl Workspace<'_> {
     pub(super) fn snapshot(&self, id: &str) -> Result<Snapshot> {
         let row = one(
             &self.app.db.lock(),
-            "SELECT json_array(tree,head,json(skipped),json(ignored),json(iif(kind='baseline',coalesce(json_extract(metadata,'$.unreadable'),'null'),'null'))) FROM workspace_snapshots WHERE id=? AND project=?",
+            "SELECT json_array(tree,head,json(skipped),json(ignored),json(iif(kind='baseline',metadata->'$.unreadable',NULL))) FROM workspace_snapshots WHERE id=? AND project=?",
             params![id, self.project],
         ).context("Unknown snapshot in this project")?;
         Ok(Snapshot {
@@ -38,7 +38,8 @@ impl Workspace<'_> {
             head: row[1].as_str().map(str::to_owned),
             skipped: serde_json::from_value(row[2].clone())?,
             ignored: serde_json::from_value(row[3].clone())?,
-            gap: serde_json::from_value(row[4].clone())?,
+            // The model may have used this key for something else.
+            gap: serde_json::from_value(row[4].clone()).ok(),
         })
     }
 
@@ -254,7 +255,10 @@ impl Workspace<'_> {
             }
             let value = a.get("metadata").context("Missing metadata")?;
             // Restores depend on this record.
-            let gap = metadata.get("unreadable").filter(|_| baseline).cloned();
+            let gap = metadata
+                .get("unreadable")
+                .filter(|gap| baseline && serde_json::from_value::<Gap>((*gap).clone()).is_ok())
+                .cloned();
             ensure!(
                 gap.is_none() || value.is_object(),
                 "Use an object. This baseline records unreadable paths."
@@ -264,9 +268,8 @@ impl Workspace<'_> {
             } else {
                 metadata = value.clone();
             }
-            if baseline && let Some(fields) = metadata.as_object_mut() {
-                fields.remove("unreadable");
-                fields.extend(gap.map(|gap| ("unreadable".to_owned(), gap)));
+            if let Some(gap) = gap {
+                metadata["unreadable"] = gap;
             }
             db.execute(
                 "UPDATE workspace_snapshots SET metadata=? WHERE id=?",

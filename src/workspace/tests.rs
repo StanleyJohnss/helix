@@ -1085,3 +1085,120 @@ async fn unusual_unreadable_entries_never_stop_a_command() -> Result<()> {
     assert_eq!(fs::read_to_string(r.cwd.join("file"))?, "owner");
     Ok(())
 }
+
+async fn restore(app: &App, r: &Run, id: &Value) -> Result<Value> {
+    let result = call(app, r, json!({"op":"snapshot","action":"restore","id":id})).await?;
+    assert_eq!(result["ok"], true, "{result}");
+    Ok(result)
+}
+
+#[tokio::test]
+async fn an_older_version_keeps_files_that_left_a_later_gap() -> Result<()> {
+    for rewind in [false, true] {
+        let (_tmp, app, r) = setup().await?;
+        let root = &r.cwd;
+        fs::create_dir(root.join("locked"))?;
+        fs::write(root.join("locked/file"), "first")?;
+        let complete = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+        fs::write(root.join("locked/file"), "owner")?;
+        fs::write(root.join("locked/new"), "owner")?;
+        mode(&root.join("locked"), 0)?;
+        let next = follow(&app, &r).await?;
+        bash(
+            &app,
+            &next,
+            "chmod 700 locked && cp -R locked open && rm -rf locked",
+        )
+        .await?;
+        if rewind {
+            let id = s(&complete["id"]).to_owned();
+            let paths: Vec<_> = differences(&app, &next, id.clone())
+                .await?
+                .into_iter()
+                .map(|d| d.path)
+                .collect();
+            assert_eq!(paths, ["locked/file"]);
+            revert(&app, &next, None, id, paths, |_| Ok(())).await?;
+        } else {
+            restore(&app, &next, &complete["id"]).await?;
+        }
+        for name in ["open/file", "open/new"] {
+            assert_eq!(fs::read_to_string(root.join(name))?, "owner", "{name}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn equal_content_elsewhere_never_exposes_a_file_that_left_a_gap() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = &r.cwd;
+    for dir in ["pkg", "locked"] {
+        fs::create_dir(root.join(dir))?;
+        fs::write(root.join(dir).join("__init__.py"), "")?;
+    }
+    mode(&root.join("locked"), 0)?;
+    bash(
+        &app,
+        &r,
+        "chmod 700 locked && mv locked open && rm pkg/__init__.py",
+    )
+    .await?;
+    let (listed, _) = back(&app, &r).await?;
+    assert_eq!(listed, [("pkg/__init__.py".into(), "recreated")]);
+    assert!(root.join("open/__init__.py").exists() && root.join("pkg/__init__.py").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gap_covers_its_folder_after_a_change_of_case() -> Result<()> {
+    let command = "chmod 700 locked && mv locked Locked && sed -i '' s/owner/agent/ Locked/file";
+    // The baseline has the gap, or only the observation of the second command.
+    for early in [true, false] {
+        let (_tmp, app, r) = setup().await?;
+        let folder = r.cwd.join("locked");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("file"), "owner")?;
+        if !early {
+            baseline(&app, &r, &app.shutdown).await?;
+        }
+        mode(&folder, 0)?;
+        bash(&app, &r, command).await?;
+        if early {
+            assert_eq!(back(&app, &r).await?.0, []);
+        } else {
+            let id = baseline_id(&app.db.lock(), &r.id)?;
+            restore(&app, &r, &json!(id)).await?;
+        }
+        assert!(r.cwd.join("Locked/file").exists(), "{early}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn custom_metadata_of_another_shape_never_blocks_a_project() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    fs::write(r.cwd.join("file"), "owner")?;
+    baseline(&app, &r, &app.shutdown).await?;
+    let id = baseline_id(&app.db.lock(), &r.id)?;
+    for value in [
+        json!("text"),
+        json!({"paths":[1],"at":2}),
+        json!({"paths":"x","at":"y"}),
+    ] {
+        app.db.lock().execute(
+            "UPDATE workspace_snapshots SET metadata=? WHERE id=?",
+            params![json!({"unreadable":value}).to_string(), id],
+        )?;
+        restore(&app, &r, &json!(id)).await?;
+        let label = json!({"op":"snapshot","action":"metadata","id":id,"metadata":"note"});
+        call(&app, &r, label).await?;
+    }
+    app.db.lock().execute(
+        "UPDATE workspace_snapshots SET metadata=? WHERE id=?",
+        params![json!({"unreadable":"text"}).to_string(), id],
+    )?;
+    let next = follow(&app, &r).await?;
+    bash(&app, &next, "true").await?;
+    Ok(())
+}

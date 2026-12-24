@@ -24,6 +24,15 @@ pub(in crate::workspace) fn covers(gaps: &Gaps, name: &Path) -> bool {
     !gaps.is_empty() && name.ancestors().any(|part| gaps.contains(part))
 }
 
+/// A name to compare on a volume that ignores case.
+pub(in crate::workspace) fn folded(name: &Path, fold: bool) -> PathBuf {
+    if fold {
+        name.to_string_lossy().to_lowercase().into()
+    } else {
+        name.to_owned()
+    }
+}
+
 fn missing(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -158,7 +167,7 @@ fn path(bytes: &[u8]) -> PathBuf {
 
 // Match Git's native .gitignore behavior on the source volume. The shadow
 // repository may live on a different volume with different case rules.
-fn ignore_case(root: &Path) -> Result<bool> {
+pub(in crate::workspace) fn ignore_case(root: &Path) -> Result<bool> {
     let root = std::ffi::CString::new(root.as_os_str().as_bytes())?;
     // Opening the folder would need permission to list it.
     // SAFETY: root is NUL terminated and lives for the call.
