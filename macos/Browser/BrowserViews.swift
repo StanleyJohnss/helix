@@ -5,77 +5,186 @@ import WebKit
 @MainActor
 struct HelixBrowserPanel: View {
     @ObservedObject var broker: HelixBrowserBroker
+
+    var body: some View { HelixPanelContent(broker: broker, workspace: broker.workspace) }
+}
+
+@MainActor
+private struct HelixPanelContent: View {
+    @ObservedObject var broker: HelixBrowserBroker
+    @ObservedObject var workspace: HelixWorkspace
     @State private var address = ""
     @State private var invalid = false
+    @State private var dropping = false
     @FocusState private var addressFocused: Bool
+
+    private func newTab() {
+        broker.manual()
+        broker.add(nil, owner: nil)
+        addressFocused = true
+    }
+
+    private func open(_ urls: [URL]) {
+        for url in urls where url.isFileURL { broker.openDocument(HelixDocumentAddress(path: url.path)) }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            if let tab = broker.current {
-                HStack(spacing: 4) {
-                    tabStrip
-                    HelixIconButton("plus", "New Tab") {
-                        broker.manual()
-                        broker.add(nil, owner: nil)
-                        addressFocused = true
-                    }
-                    .keyboardShortcut("t", modifiers: .command)
-                    HelixIconButton("sidebar.right", "Hide Browser", action: broker.hideBrowser)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 52)
-                BrowserAddressBar(tab: tab, address: $address, focused: $addressFocused, invalid: $invalid, broker: broker)
-                    .id(tab.id)
-                if broker.paused || broker.hasControl {
-                    HStack {
-                        Label(broker.paused ? "Control paused" : "Helix is in control",
-                              systemImage: broker.paused ? "pause.circle" : "cursorarrow")
-                            .font(.callout).lineLimit(1)
-                        Spacer(minLength: 4)
-                        if broker.paused {
-                            Button("Resume Control", action: broker.resume)
-                        } else {
-                            Button("Take Control", action: broker.handoff)
-                        }
-                    }
-                    .controlSize(.small)
-                    .padding(.horizontal, 14).padding(.bottom, 10)
-                }
+            HStack(spacing: 4) {
+                tabStrip
+                addMenu
+                HelixIconButton("sidebar.right", "Hide Panel", action: broker.hideBrowser)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 52)
+            if let notice = workspace.notice {
+                HelixBar(text: notice) { Button("Dismiss") { workspace.notice = nil } }
+            }
+            if let document = workspace.selected {
                 Divider()
-                ZStack {
-                    BrowserWebContainer(tab: tab, broker: broker).id(tab.id)
-                    BrowserPageState(tab: tab, focus: { addressFocused = true })
-                }
-                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-                .clipped()
+                HelixDocumentView(tab: document, workspace: workspace, openLink: broker.openLink).id(document.id)
+            } else if let tab = broker.current {
+                web(tab)
+            } else {
+                Divider()
+                HelixStartPage(workspace: workspace, browse: newTab, openFile: broker.chooseFile,
+                               open: { broker.openDocument(HelixDocumentAddress(path: $0)) })
             }
         }
         .frame(minWidth: 280, maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
         .font(.system(size: 13))
         .background(Color.helixSidebar)
+        .background(HelixPanelFocus(workspace: workspace))
+        .background {
+            Button("New Tab", action: newTab).keyboardShortcut("t", modifiers: .command)
+                .opacity(0).accessibilityHidden(true)
+        }
+        .overlay { if dropping { Rectangle().strokeBorder(Color.helixMint, lineWidth: 2).allowsHitTesting(false) } }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard urls.contains(where: \.isFileURL) else { return false }
+            open(urls)
+            return true
+        } isTargeted: { dropping = $0 }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Browser")
+        .accessibilityLabel("Panel")
+    }
+
+    private var addMenu: some View {
+        Menu {
+            Button("New Web Tab", action: newTab)
+            Button("Open File…", action: broker.chooseFile)
+            if !workspace.recents.isEmpty {
+                Section("Recent") {
+                    ForEach(workspace.recents.prefix(8)) { item in
+                        Button(item.name) { broker.openDocument(HelixDocumentAddress(path: item.path)) }
+                    }
+                }
+            }
+        } label: {
+            // A menu label draws only system images and text.
+            Image(systemName: "plus")
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .frame(width: 29, height: 29)
+        .help("New tab or open a file")
+        .accessibilityLabel("Add Tab")
+        .task { await workspace.refreshRecents() }
+    }
+
+    @ViewBuilder private func web(_ tab: HelixWebTab) -> some View {
+        BrowserAddressBar(tab: tab, address: $address, focused: $addressFocused, invalid: $invalid, broker: broker)
+            .id(tab.id)
+        if broker.paused || broker.hasControl {
+            HStack {
+                Label(broker.paused ? "Control paused" : "Helix is in control",
+                      systemImage: broker.paused ? "pause.circle" : "cursorarrow")
+                    .font(.callout).lineLimit(1)
+                Spacer(minLength: 4)
+                if broker.paused {
+                    Button("Resume Control", action: broker.resume)
+                } else {
+                    Button("Take Control", action: broker.handoff)
+                }
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 14).padding(.bottom, 10)
+        }
+        Divider()
+        ZStack {
+            BrowserWebContainer(tab: tab, broker: broker).id(tab.id)
+            BrowserPageState(tab: tab, workspace: workspace, focus: { addressFocused = true }, openFile: broker.chooseFile,
+                             open: { broker.openDocument(HelixDocumentAddress(path: $0)) })
+            BrowserMarks(tab: tab, marks: tab.marks, broker: broker, workspace: workspace)
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .clipped()
     }
 
     private var tabStrip: some View {
         ScrollViewReader { reader in
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 4) {
-                    ForEach(broker.tabs) { item in
-                        BrowserTabLabel(tab: item, selected: item === broker.current) {
-                            broker.manual()
-                            broker.select(item)
-                        } close: {
-                            broker.manual()
-                            broker.close(item)
+                    ForEach(broker.strip, id: \.self) { id in
+                        Group {
+                            if let item = broker.tabs.first(where: { $0.id == id }) {
+                                BrowserTabLabel(tab: item,
+                                                selected: workspace.selected == nil && item === broker.current,
+                                                fresh: workspace.fresh.contains(id)) {
+                                    broker.manual()
+                                    broker.select(item)
+                                } close: {
+                                    broker.manual()
+                                    broker.close(item)
+                                }
+                            } else if let document = workspace.documents.first(where: { $0.id == id }) {
+                                documentTab(document)
+                            }
                         }
-                        .id(item.id)
+                        .draggable(Self.drag + id)
+                        .dropDestination(for: String.self) { items, _ in
+                            guard let item = items.first, item.hasPrefix(Self.drag) else { return false }
+                            workspace.move(String(item.dropFirst(Self.drag.count)), onto: id, web: broker.tabs.map(\.id))
+                            return true
+                        }
+                        .id(id)
                     }
                 }
             }
-            .onChange(of: broker.current?.id, initial: true) { _, id in
+            .onChange(of: workspace.selected?.id ?? broker.current?.id, initial: true) { _, id in
                 if let id { reader.scrollTo(id) }
             }
+        }
+    }
+
+    private static let drag = "helix-tab:"
+
+    private func documentTab(_ document: HelixDocumentTab) -> some View {
+        HelixTabLabel(title: document.name, icon: HelixDocumentKind.icon(document.path), help: document.path,
+                      selected: workspace.selected === document, fresh: workspace.fresh.contains(document.id)) {
+            broker.manual()
+            workspace.select(document)
+        } close: {
+            broker.close(document)
+        }
+        .contextMenu {
+            Button("Close Tab") { broker.close(document) }
+            Button("Copy Path") { HelixFormat.copy(document.path) }
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([document.url]) }
+        }
+    }
+}
+
+@MainActor
+private struct BrowserMarks: View {
+    @ObservedObject var tab: HelixWebTab
+    let marks: HelixWebMarks
+    @ObservedObject var broker: HelixBrowserBroker
+    let workspace: HelixWorkspace
+
+    var body: some View {
+        if !tab.address.isEmpty && tab.failure == nil {
+            HelixWebOverlay(marks: marks, workspace: workspace, url: tab.address, title: tab.title,
+                            enabled: !broker.hasControl)
         }
     }
 }
@@ -89,6 +198,13 @@ private struct BrowserAddressBar: View {
     let broker: HelixBrowserBroker
 
     private func navigate() {
+        if let file = HelixDocumentAddress(typed: address) {
+            invalid = false
+            focused = false
+            address = tab.address
+            broker.openDocument(file)
+            return
+        }
         guard let url = HelixBrowserSafety.destination(for: address) else { invalid = true; return }
         broker.manual()
         invalid = false
@@ -140,8 +256,19 @@ private struct BrowserAddressBar: View {
                 .overlay(HelixShape(9).strokeBorder(focused ? Color.helixMint : Color.helixLine))
                 .padding(.leading, 5)
             }
-            if !tab.transfer.isEmpty {
-                Text(tab.transfer).font(.caption).foregroundStyle(.secondary).lineLimit(1).padding(.leading, 6)
+            if !tab.transfer.isEmpty || tab.pdf {
+                HStack(spacing: 8) {
+                    if !tab.transfer.isEmpty {
+                        Text(tab.transfer).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if let file = tab.saved {
+                        Button("Open") { broker.openDocument(HelixDocumentAddress(path: file.path)) }
+                    }
+                    if tab.pdf {
+                        Button("Open as Document") { broker.manual(); tab.openAsDocument() }
+                    }
+                }
+                .buttonStyle(.helixSoft).controlSize(.small).padding(.leading, 6)
             }
         }
         .padding(.horizontal, 10).padding(.bottom, 10)
@@ -164,24 +291,12 @@ private struct AddressArea: NSViewRepresentable {
 private struct BrowserTabLabel: View {
     @ObservedObject var tab: HelixWebTab
     let selected: Bool
+    let fresh: Bool
     let choose: () -> Void
     let close: () -> Void
     var body: some View {
-        HStack(spacing: 6) {
-            Button(action: choose) {
-                HStack(spacing: 7) {
-                    Image(systemName: "globe").font(.system(size: 12)).foregroundStyle(.secondary)
-                    Text(tab.title).lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.help(tab.address)
-            HelixIconButton("xmark", "Close Tab", size: 20, action: close)
-        }
-        .font(.callout).buttonStyle(.plain)
-        .padding(.leading, 10).padding(.trailing, 5).frame(width: 148, height: 30)
-        .foregroundStyle(selected ? .primary : .secondary)
-        .background(selected ? Color.helixTint : .clear, in: HelixShape(8))
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
+        HelixTabLabel(title: tab.title, icon: "globe", help: tab.address, selected: selected, fresh: fresh,
+                      choose: choose, close: close)
     }
 }
 
@@ -229,24 +344,16 @@ private struct BrowserWebContainer: NSViewRepresentable {
 @MainActor
 private struct BrowserPageState: View {
     @ObservedObject var tab: HelixWebTab
+    let workspace: HelixWorkspace
     let focus: () -> Void
+    let openFile: () -> Void
+    let open: (String) -> Void
     var body: some View {
         if let message = tab.failure {
             ContentUnavailableView("Page unavailable", systemImage: "network.slash", description: Text(message))
                 .background(Color.helixSidebar)
         } else if tab.address.isEmpty && !tab.loading {
-            VStack(spacing: 10) {
-                Image(systemName: "globe").font(.system(size: 30, weight: .light)).foregroundStyle(.secondary)
-                Text("Helix Browser").font(.title3.weight(.semibold))
-                Text("Search Google, enter a web address or open a link from chat.")
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: 240)
-                Button("Search or Browse", action: focus).padding(.top, 4)
-            }
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.helixSidebar)
+            HelixStartPage(workspace: workspace, browse: focus, openFile: openFile, open: open)
         }
     }
 }

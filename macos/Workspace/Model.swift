@@ -1,0 +1,583 @@
+import AppKit
+import Combine
+import SwiftUI
+import WebKit
+
+/// The service's `document.*` commands. A check injects its own replies.
+@MainActor protocol HelixDocumentService: AnyObject {
+    func send(_ cmd: String, _ args: [String: Any]) async throws -> Any
+}
+
+struct HelixVersion: Equatable, Identifiable {
+    let id: String
+    let at: Int64
+    let author: String
+    let note: String
+    let digest: String
+
+    init(_ value: [String: Any]) {
+        id = value.string("id")
+        at = value.number("at")
+        author = value.string("author")
+        note = value.string("note")
+        digest = value.string("digest")
+    }
+
+    var authorName: String { author == "astra" ? "Astra" : author == "user" ? "You" : "Another app" }
+}
+
+struct HelixComment: Equatable, Identifiable {
+    struct Reply: Equatable {
+        let author: String
+        let text: String
+    }
+
+    let id: String
+    let place: String
+    let quote: String
+    let text: String
+    let author: String
+    let state: String
+    let replies: [Reply]
+
+    init(_ value: [String: Any]) {
+        id = value.string("id")
+        place = value.string("at_place")
+        quote = value.string("quote")
+        text = value.string("text")
+        author = value.string("author")
+        state = value.string("state")
+        replies = value.rows("replies").map { Reply(author: $0.string("author"), text: $0.string("text")) }
+    }
+
+    var draft: Bool { state == "draft" }
+    var resolved: Bool { state == "resolved" }
+    /// The shape the viewer page takes.
+    var wire: [String: Any] { ["id": id, "at": place, "quote": quote, "text": text, "state": state, "count": replies.count] }
+}
+
+/// What the user has selected. The rect is in the content view's points from
+/// its top left corner.
+struct HelixSelection: Equatable {
+    var at: String
+    var text: String
+    var rect: CGRect
+    /// PNG of a selected area.
+    var image: Data?
+}
+
+/// What a viewer does on request. Content and marks reach it through the tab.
+@MainActor protocol HelixDocumentViewer: AnyObject {
+    func find(_ query: String, step: Int) async -> (count: Int, index: Int)
+    func zoom(_ step: Int)
+    func clearSelection()
+    /// Applies an edit still being typed.
+    func commit() async
+    func close()
+}
+
+extension HelixDocumentViewer {
+    func commit() async {}
+    func close() {}
+}
+
+/// Astra's unreviewed work, or a comparison the user asked for.
+struct HelixReview: Equatable {
+    var base: String
+    var differences: [[String: AnyHashable]] = []
+    var index = 0
+    var comparing = false
+
+    /// Others changed the file too after Astra's first change.
+    var mixed = false
+
+    var places: [String] { differences.map { $0["at"] as? String ?? "" } }
+
+    /// The version before Astra's first change since the last review.
+    static func base(versions: [HelixVersion], reviewed: String?) -> String? {
+        let start = reviewed.flatMap { id in versions.firstIndex { $0.id == id } }.map { $0 + 1 } ?? 0
+        guard start < versions.count,
+              let first = versions[start...].firstIndex(where: { $0.author == "astra" }), first > 0,
+              let current = versions.last, versions[first - 1].digest != current.digest else { return nil }
+        return versions[first - 1].id
+    }
+
+    static func mixed(versions: [HelixVersion], base: String) -> Bool {
+        guard let start = versions.firstIndex(where: { $0.id == base }) else { return false }
+        return versions[(start + 1)...].contains { $0.author != "astra" }
+    }
+}
+
+@MainActor final class HelixDocumentTab: ObservableObject, Identifiable {
+    enum Load: Equatable { case loading, ready, missing, unreadable(String) }
+    struct Reveal: Equatable { let at: String; let token: Int }
+
+    let id = UUID().uuidString.lowercased()
+    let path: String
+    let kind: HelixDocumentKind
+    var url: URL { URL(fileURLWithPath: path) }
+    var name: String { title ?? url.lastPathComponent }
+    /// For a tab that is not a file: its title and what it shows.
+    private var title: String?
+    private(set) var embedded: (() -> AnyView)?
+
+    @Published private(set) var load = Load.loading
+    @Published private(set) var info: [String: Any] = [:]
+    @Published private(set) var model: [String: Any]?
+    @Published private(set) var comments: [HelixComment] = []
+    @Published private(set) var versions: [HelixVersion] = []
+    /// Grows whenever the content on screen is out of date.
+    @Published private(set) var revision = 0
+    @Published private(set) var review: HelixReview?
+    @Published private(set) var reveal: Reveal?
+    @Published var selection: HelixSelection?
+    @Published var position = ""
+    /// Where the reader is, restored after a reload or a restart.
+    var location = ""
+    @Published var notice: String?
+    /// Edits the service refused because the file had moved on.
+    @Published private(set) var held: [[String: Any]]?
+    @Published var openComment: String?
+    @Published private(set) var draft: HelixCommentDraft?
+    @Published var finding = false
+    @Published private(set) var found = ""
+    @Published var source = false
+    @Published var thumbnails = false
+
+    weak var viewer: HelixDocumentViewer?
+    /// The viewer page, kept while the tab is open.
+    var page: HelixDocumentViewer?
+    /// The version of `model`, which the viewer page sends back with its edits.
+    private(set) var shown = ""
+    /// What the user's own edits made of a version the page may still show.
+    private var own: [String: String] = [:]
+    /// Edits that are on their way to the service.
+    private var queued: [[[String: Any]]] = []
+    private(set) var failures = 0
+    /// Page loads handed out, and the last one that predates a failed save.
+    private var loads = 0, barred = 0
+    /// From a failed save until the file has been read again.
+    private var blocked = false
+    /// Whether the viewer page has an open editor.
+    var typing = false
+    var service: HelixDocumentService?
+    var thread: () -> String? = { nil }
+
+    private var watcher: HelixFileWatcher?
+    private var opening: Task<Void, Never>?
+    private var edits: Task<Void, Never>?
+    private var tokens = 0
+    private var modified: Date?
+    private(set) var undoStack: [String] = []
+    private(set) var redoStack: [String] = []
+
+    init(path: String, location: String = "") {
+        self.path = path
+        self.location = location
+        kind = HelixDocumentKind(path: path)
+    }
+
+    /// A tab for something that lives in the chat rather than on disk.
+    init(artifact key: String, title: String, content: @escaping () -> AnyView) {
+        path = "helix-artifact:" + key
+        kind = .artifact
+        self.title = title
+        embedded = content
+        load = .ready
+    }
+
+    var version: String { info.string("version") }
+    var editable: Bool { info.flag("editable") }
+    var approximate: [String] { model?.strings("approximate") ?? [] }
+    var canUndo: Bool { !undoStack.isEmpty }
+    var canRedo: Bool { !redoStack.isEmpty }
+
+    /// Starts loading once. Views call this when the tab first appears.
+    func start() {
+        guard kind != .artifact, opening == nil else { return }
+        watcher = HelixFileWatcher(path: path) { [weak self] in Task { await self?.diskChanged() } }
+        opening = Task { await read() }
+    }
+
+    /// The viewer could not make sense of the file. A later change reads it again.
+    func fail(_ reason: String) { load = .unreadable(reason) }
+
+    func stop() {
+        page?.close()
+        page = nil
+        watcher?.stop()
+        watcher = nil
+        opening?.cancel()
+        opening = nil
+    }
+
+    func settled() async {
+        start()
+        await opening?.value
+        await edits?.value
+    }
+
+    func go(to at: String) {
+        guard !at.isEmpty else { return }
+        location = at
+        tokens += 1
+        reveal = Reveal(at: at, token: tokens)
+    }
+
+    private var needsModel: Bool { kind == .page }
+
+    private func modificationDate() -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+    }
+
+    /// `own` marks the reading that follows the user's own save.
+    func read(own saved: Bool = false) async {
+        var folder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &folder) else { load = .missing; return }
+        guard !folder.boolValue, FileManager.default.isReadableFile(atPath: path) else {
+            load = .unreadable(folder.boolValue ? "This is a folder." : "Helix doesn’t have permission to read this file.")
+            return
+        }
+        modified = modificationDate()
+        var failure: String?
+        if let service {
+            do {
+                guard let reply = try await service.send("document.open", ["path": path]) as? [String: Any]
+                else { throw CocoaError(.coderReadCorrupt) }
+                // Words sent while this was read are missing from it. Their own saving reads again.
+                if saved && queued.count > 1 { return }
+                apply(reply)
+                // Every page loaded until now may show words that were never saved.
+                if blocked { (blocked, barred) = (false, loads) }
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+        if kind == .image {
+            model = ["kind": "image", "src": name, "name": name]
+        }
+        if needsModel && model == nil {
+            load = .unreadable(failure ?? "Helix couldn’t read this file.")
+            return
+        }
+        load = .ready
+        revision += 1
+        await updateReview()
+    }
+
+    private func apply(_ reply: [String: Any]) {
+        if let value = reply["document"] as? [String: Any] { info = value }
+        if let value = reply["model"] as? [String: Any] {
+            model = value
+            media = reply["media"] as? String
+            shown = version
+        }
+        if reply["comments"] != nil { comments = reply.rows("comments").map(HelixComment.init) }
+        if reply["versions"] != nil { versions = reply.rows("versions").map(HelixVersion.init) }
+    }
+
+    func diskChanged() async {
+        await opening?.value
+        // The user's own save also changes the file.
+        await edits?.value
+        guard FileManager.default.fileExists(atPath: path) else { load = .missing; return }
+        if load != .ready { await read(); return }
+        let date = modificationDate()
+        guard let service, let reply = try? await service.send("document.state", ["path": path]) as? [String: Any] else {
+            if date != modified { modified = date; revision += 1 }
+            return
+        }
+        modified = date
+        guard (reply["document"] as? [String: Any])?.string("version") != version else {
+            apply(reply)
+            if blocked { await reload() }
+            return
+        }
+        // What is being typed belongs to the old version, so it goes first and is held.
+        await commit()
+        let before = version
+        apply(reply)
+        remember(before)
+        await reload()
+    }
+
+    private func reload(own: Bool = false) async {
+        selection = nil
+        await read(own: own)
+    }
+
+    /// Applies what is being typed and waits until it is saved.
+    func commit() async {
+        await page?.commit()
+        await edits?.value
+    }
+
+    private func remember(_ before: String) {
+        guard !before.isEmpty, before != version else { return }
+        if undoStack.last != before { undoStack.append(before) }
+        redoStack = []
+    }
+
+    // MARK: Editing
+
+    /// Numbers a load of the page, which sends the number back with its edits.
+    func nextLoad() -> Int {
+        loads += 1
+        return loads
+    }
+
+    /// Whether ⌘Z belongs to the text being typed rather than to the file.
+    func keepsUndo(_ responder: NSResponder?) -> Bool { responder is NSText || typing && responder is WKWebView }
+
+    /// Edits run one after another. `version` is what the writer was looking at;
+    /// only the user's own saved edits move it forward. After a failed save
+    /// nothing is sent from a page that has not been loaded again: its places
+    /// may count words that the file never got.
+    func edit(_ changes: [[String: Any]], from version: String? = nil, load: Int? = nil) {
+        guard !changes.isEmpty else { return }
+        let previous = edits, seen = version ?? shown, failed = failures
+        queued.append(changes)
+        edits = Task {
+            await previous?.value
+            // The reading after the failure may have failed as well.
+            if blocked { await reload() }
+            if blocked || failed != failures || load.map({ $0 <= barred }) == true {
+                hold(changes)
+                if notice == nil { notice = "Your edit wasn’t saved. Your text is kept." }
+            } else {
+                await apply(changes, from: seen)
+            }
+            queued.removeFirst()
+        }
+    }
+
+    private func apply(_ changes: [[String: Any]], from seen: String) async {
+        guard let service else { return }
+        let base = own[seen] ?? seen
+        var args: [String: Any] = ["path": path, "base": base, "changes": changes]
+        args["thread"] = thread()
+        do {
+            guard let reply = try await service.send("document.edit", args) as? [String: Any]
+            else { throw CocoaError(.coderReadCorrupt) }
+            apply(reply)
+            for (start, latest) in own where latest == base { own[start] = version }
+            // A page may still show either of these, or have been loaded with the base.
+            (own[seen], own[base]) = (version, version)
+            remember(base)
+            // The page already shows what is still on its way.
+            if queued.count == 1 { await reload(own: true) }
+        } catch {
+            failures += 1
+            blocked = true
+            hold(changes)
+            let moved = error.localizedDescription.contains("document changed")
+            await reload()
+            notice = moved ? "The file changed before your edit was saved. Your text is kept."
+                : "Your edit wasn’t saved. " + error.localizedDescription
+        }
+    }
+
+    private func hold(_ changes: [[String: Any]]) { held = (held ?? []) + changes }
+
+    /// Everything typed that the file doesn't have yet, kept across a restart.
+    var unsaved: String? {
+        let changes = (held ?? []) + queued.flatMap { $0 }
+        guard !changes.isEmpty, let data = try? JSONSerialization.data(withJSONObject: changes) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Takes back what a closed app had not saved.
+    func recover(_ unsaved: String?) {
+        guard let unsaved, let changes = try? JSONSerialization.jsonObject(with: Data(unsaved.utf8)) as? [[String: Any]],
+              !changes.isEmpty else { return }
+        hold(changes)
+        notice = "Your edit wasn’t saved. Your text is kept."
+    }
+
+    /// What was held, to put on the clipboard. Cells come as rows of tabs, and
+    /// a removal is described, so it is never empty.
+    var heldText: String {
+        (held ?? []).map { change in
+            let place = HelixLocation(change["at"] as? String ?? "").label
+            if let rows = change["values"] as? [[Any]], !rows.joined().allSatisfy({ $0 is NSNull }) {
+                return rows.map { row in row.map { $0 is NSNull ? "" : "\($0)" }.joined(separator: "\t") }
+                    .joined(separator: "\n")
+            }
+            if let value = change["text"] ?? change["formula"] ?? change["replace"] ?? change["value"],
+               !(value is NSNull), !"\(value)".isEmpty { return "\(value)" }
+            if let find = change["find"] as? String { return "Removed “\(find)”" }
+            return (change["delete"] == nil ? "Cleared " : "Deleted ") + place
+        }.joined(separator: "\n")
+    }
+
+    func discardHeld() {
+        held = nil
+        notice = nil
+    }
+
+    func undo() async { await step(undoing: true) }
+    func redo() async { await step(undoing: false) }
+
+    private func step(undoing: Bool) async {
+        await commit()
+        guard let target = undoing ? undoStack.last : redoStack.last else { return }
+        let before = version
+        guard await restore(target, record: false) else { return }
+        if undoing {
+            undoStack.removeLast()
+            redoStack.append(before)
+        } else {
+            redoStack.removeLast()
+            undoStack.append(before)
+        }
+    }
+
+    /// Writes an earlier version as a new one.
+    @discardableResult
+    func restore(_ target: String, record: Bool = true) async -> Bool {
+        guard let service else { return false }
+        await commit()
+        let before = version
+        do {
+            var args: [String: Any] = ["path": path, "version": target]
+            args["thread"] = thread()
+            _ = try await service.send("document.restore", args)
+        } catch {
+            notice = "Couldn’t restore that version. " + error.localizedDescription
+            return false
+        }
+        review = nil
+        let kept = (undoStack, redoStack)
+        await reload()
+        if record { remember(before) } else { (undoStack, redoStack) = kept }
+        return true
+    }
+
+    // MARK: Review
+
+    private func updateReview() async {
+        guard let base = HelixReview.base(versions: versions, reviewed: info["reviewed"] as? String) else {
+            if review?.comparing != true { review = nil }
+            return
+        }
+        await compare(from: base, comparing: false)
+    }
+
+    func compare(from base: String, comparing: Bool = true) async {
+        guard let service,
+              let reply = try? await service.send("document.compare", ["path": path, "from": base]) as? [String: Any]
+        else {
+            if comparing { notice = "Couldn’t compare these versions." }
+            return
+        }
+        let rows = reply.rows("differences").map { row in row.compactMapValues { $0 as? AnyHashable } }
+        if rows.isEmpty {
+            review = nil
+            if comparing { notice = "That version has the same contents." }
+            return
+        }
+        review = HelixReview(base: base, differences: rows, index: 0, comparing: comparing,
+                             mixed: HelixReview.mixed(versions: versions, base: base))
+    }
+
+    func showChange(_ index: Int) {
+        guard let count = review?.differences.count, count > 0 else { return }
+        let next = (index % count + count) % count
+        review?.index = next
+        if let at = review?.places[next] { go(to: at) }
+    }
+
+    func changeSeen(_ index: Int) {
+        if let count = review?.differences.count, (0..<count).contains(index) { review?.index = index }
+    }
+
+    func dismissReview() { review = nil }
+
+    func keep() async {
+        guard let service else { return }
+        do {
+            _ = try await service.send("document.review", ["path": path, "version": version])
+            info["reviewed"] = version
+            review = nil
+        } catch {
+            notice = "Couldn’t keep these changes. " + error.localizedDescription
+        }
+    }
+
+    // MARK: Comments
+
+    /// Starts a comment on a place. Words already typed move with it.
+    func compose(_ selection: HelixSelection) {
+        let next = HelixCommentDraft(selection)
+        next.text = draft?.text ?? ""
+        draft = next
+    }
+
+    func endComment() { draft = nil }
+
+    func comment(_ op: String, _ extra: [String: Any] = [:]) async {
+        guard let service else { return }
+        var args = extra
+        args["path"] = path
+        args["op"] = op
+        args["thread"] = thread()
+        do {
+            if let reply = try await service.send("document.comment", args) as? [String: Any], reply["comments"] != nil {
+                comments = reply.rows("comments").map(HelixComment.init)
+            }
+        } catch {
+            notice = "Couldn’t save the comment. " + error.localizedDescription
+        }
+    }
+
+    var drafts: [HelixComment] { comments.filter(\.draft) }
+
+    /// Astra replies and message withdrawals change comments without touching the file.
+    func refreshComments() async {
+        guard let reply = try? await service?.send("document.comments", ["path": path]) as? [String: Any],
+              reply["comments"] != nil else { return }
+        let next = reply.rows("comments").map(HelixComment.init)
+        if next != comments { comments = next }
+    }
+
+    func context(for comment: HelixComment) -> HelixContext {
+        HelixContext(path: path, title: name, at: comment.place, quote: comment.quote,
+                     comment: comment.text, commentID: comment.id)
+    }
+
+    // MARK: Find
+
+    /// The latest words asked for. Answers for earlier ones are dropped.
+    private var wanted = ""
+
+    func find(_ query: String, step: Int) {
+        guard let viewer else { return }
+        wanted = query
+        Task {
+            let result = await viewer.find(query, step: step)
+            guard wanted == query else { return }
+            if query.isEmpty { found = "" } else { setFound(count: result.count, index: result.index) }
+        }
+    }
+
+    /// `index` counts from 1. A long sheet reports again as rows arrive.
+    /// A negative count means there is a match but no telling how many.
+    func setFound(count: Int, index: Int) {
+        let text = count < 0 ? "Found" : count == 0 ? "No matches" : index == 0 ? "\(count) matches" : "\(index) of \(count)"
+        found = model?.flag("truncated") == true ? "\(text) in the shown part" : text
+    }
+
+    /// Cell windows the page asks for while scrolling.
+    func cells(sheet: String, from: Int, to: Int) async -> [String: Any]? {
+        try? await service?.send("document.cells", ["path": path, "sheet": sheet, "from": from, "to": to]) as? [String: Any]
+    }
+
+    var mediaFolder: URL? {
+        if let media { return URL(fileURLWithPath: media, isDirectory: true) }
+        let id = info.string("id")
+        guard !id.isEmpty, !id.contains("/"), id != "..", let root = mediaRoot else { return nil }
+        return root.appendingPathComponent("documents/\(id)/media", isDirectory: true)
+    }
+    var mediaRoot: URL?
+    private var media: String?
+}

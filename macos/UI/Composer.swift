@@ -84,7 +84,7 @@ struct HelixComposer: View {
         })
     }
     private var hasMessage: Bool {
-        !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.files.isEmpty
+        !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.files.isEmpty || !draft.context.isEmpty
     }
     private var canSend: Bool {
         !draft.sending && draft.pendingPaste == 0 && !session.assigningProject && session.connected
@@ -228,7 +228,7 @@ struct HelixComposer: View {
             settled = true
         }
         .onChange(of: draft.sending) { if draft.sending { writingMessage = false } }
-        .onChange(of: draft.pendingPaste > 0 || !draft.files.isEmpty) { _, attaching in
+        .onChange(of: draft.pendingPaste > 0 || !draft.files.isEmpty || !draft.context.isEmpty) { _, attaching in
             if attaching || draft.text.isEmpty { writingMessage = attaching }
         }
     }
@@ -274,6 +274,7 @@ struct HelixComposer: View {
         let lift = HelixStyle.current.lift
         return VStack(alignment: .leading, spacing: 6) {
             if !answering {
+                if !draft.context.isEmpty { placeBar }
                 if !draft.files.isEmpty || draft.pendingPaste > 0 { fileBar }
                 ZStack(alignment: .topLeading) {
                     if draft.text.isEmpty {
@@ -490,7 +491,8 @@ struct HelixComposer: View {
                         Text("Next step").fontWeight(.medium)
                         let text = item.string("text")
                         let files = item.strings("files").map { ($0 as NSString).lastPathComponent }
-                        let label = ([text] + files).filter { !$0.isEmpty }.joined(separator: " · ")
+                        let places = HelixSession.places(item).map { [$0.name, $0.place].filter { !$0.isEmpty }.joined(separator: " ") }
+                        let label = ([text] + places + files).filter { !$0.isEmpty }.joined(separator: " · ")
                         Text(verbatim: label).lineLimit(1).help(label)
                         Spacer(minLength: 0)
                         HelixIconButton("arrow.uturn.backward", "Return to draft", size: 23) {
@@ -505,6 +507,19 @@ struct HelixComposer: View {
         .foregroundStyle(.secondary)
         .frame(height: queueHeight)
         .padding(.horizontal, 10)
+    }
+
+    private var placeBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 7) {
+                ForEach(draft.context) { place in
+                    HelixContextChip(item: place, open: { HelixBrowserBroker.shared.openPlace(place) },
+                                     remove: { session.removeContext(place, from: draft) })
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+        .frame(height: 28)
     }
 
     private var fileBar: some View {
@@ -551,16 +566,21 @@ private struct HelixDraftAttachment: View {
     var body: some View {
         Group {
             if thumbnail != nil || (loading && Self.isImage(path)) {
-                Group {
-                    if let thumbnail {
-                        Image(thumbnail, scale: 1, label: Text(verbatim: name)).resizable().scaledToFit()
-                    } else {
-                        Image(systemName: "photo").foregroundStyle(Color.helixControl)
+                Button { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) } label: {
+                    Group {
+                        if let thumbnail {
+                            Image(thumbnail, scale: 1, label: Text(verbatim: name)).resizable().scaledToFit()
+                        } else {
+                            Image(systemName: "photo").foregroundStyle(Color.helixControl)
+                        }
                     }
+                    .frame(width: (height * 1.4).rounded(), height: height)
+                    .background(Color.helixTint)
+                    .clipShape(HelixShape(8))
+                    .contentShape(Rectangle())
                 }
-                .frame(width: (height * 1.4).rounded(), height: height)
-                .background(Color.helixTint)
-                .clipShape(HelixShape(8))
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open " + name)
                 .overlay(alignment: .topTrailing) {
                     Button(action: remove) {
                         Image(systemName: "xmark")
@@ -575,9 +595,18 @@ private struct HelixDraftAttachment: View {
                 }
             } else {
                 HStack(spacing: 6) {
-                    Image(systemName: folder ? "folder" : "doc")
-                    Text(verbatim: name)
-                        .lineLimit(1).truncationMode(.middle).frame(maxWidth: 180)
+                    Button {
+                        if folder { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+                        else { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: folder ? "folder" : "doc")
+                            Text(verbatim: name)
+                                .lineLimit(1).truncationMode(.middle).frame(maxWidth: 180)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open " + name)
                     HelixIconButton("xmark", "Remove " + name, size: 24, action: remove)
                 }
                 .font(.callout)

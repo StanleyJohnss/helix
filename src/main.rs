@@ -28,6 +28,7 @@ mod chats;
 mod commands;
 mod config;
 mod copies;
+mod documents;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;
 mod folders;
@@ -107,6 +108,7 @@ struct Service {
     /// Foreground workspace calls running without the sandbox, by call id.
     unconfined: Mutex<HashMap<String, CancellationToken>>,
     tips: tips::Tips,
+    documents: documents::Documents,
     schedule: Notify,
     dispatch: Notify,
     job_events: waits::Listeners,
@@ -179,6 +181,7 @@ impl Service {
             jobs: Mutex::default(),
             unconfined: Mutex::default(),
             tips: tips::Tips::default(),
+            documents: documents::Documents::default(),
             schedule: Notify::new(),
             dispatch: Notify::new(),
             job_events: waits::Listeners::default(),

@@ -265,8 +265,16 @@ import SwiftUI
         .padding(.horizontal, 12).padding(.vertical, 5)
         .background(selected ? Color.helixTint : .clear)
         .contentShape(Rectangle())
+        .onTapGesture(count: 2) { open(file) }
         .onTapGesture { model.selection = file.path }
+        .contextMenu { Button("Open in Panel") { open(file) } }
         .accessibilityElement(children: .contain)
+        .accessibilityAction(named: "Open in Panel") { open(file) }
+    }
+
+    private func open(_ file: HelixChangesModel.File) {
+        let path = (model.folder as NSString).appendingPathComponent(file.path)
+        HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path))
     }
 
     private func badge(_ status: String) -> some View {
