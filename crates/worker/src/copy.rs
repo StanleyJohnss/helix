@@ -46,6 +46,7 @@ const MAX_FILE_DIFF: u64 = 512 * 1024;
 const MAX_TOTAL_DIFF: usize = 4 * 1024 * 1024;
 /// Larger files are never read, hashed or applied.
 const MAX_CONTENT: u64 = 16 * 1024 * 1024;
+const CONFLICT: &str = "Changed in the original since the copy was made.";
 
 /// The three folders of one working copy.
 #[derive(Clone, Debug)]
@@ -74,11 +75,15 @@ pub struct Applied {
     pub skipped: Vec<(String, String)>,
 }
 
+/// Names for a clone in progress and for folders waiting to be deleted.
+const PARTIAL: &str = ".helix-partial-";
+
 /// Clone `original` into `base`, then `base` into `work`, so both start from
-/// the same state even if the original changes meanwhile.
+/// the same state even if the original changes meanwhile. `work` gets its name
+/// last: without it, whatever an interrupted call left is replaced.
 pub fn create(layout: &Layout) -> Result<()> {
     ensure!(
-        !layout.base.exists() && !layout.work.exists(),
+        std::fs::symlink_metadata(&layout.work).is_err(),
         "The working copy already exists"
     );
     let original = layout
@@ -89,25 +94,91 @@ pub fn create(layout: &Layout) -> Result<()> {
     if let Some(parent) = layout.base.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    clone_tree(&original, &layout.base)?;
-    let signing = layout.base.join(SIGNING);
-    if std::fs::symlink_metadata(&signing).is_ok_and(|m| m.is_dir()) {
-        std::fs::remove_dir_all(&signing)?;
+    set_aside(&layout.base)?;
+    sweep(layout);
+    let partial = partial(&layout.work);
+    let cloned = (|| -> Result<()> {
+        clone_tree(&original, &layout.base)?;
+        let signing = layout.base.join(SIGNING);
+        if std::fs::symlink_metadata(&signing).is_ok_and(|m| m.is_dir()) {
+            std::fs::remove_dir_all(&signing)?;
+        }
+        clone_tree(&layout.base, &partial)?;
+        Ok(std::fs::rename(&partial, &layout.work)?)
+    })();
+    if cloned.is_err() {
+        let _ = set_aside(&layout.base);
+        sweep(layout);
     }
-    if let Err(error) = clone_tree(&layout.base, &layout.work) {
-        let _ = std::fs::remove_dir_all(&layout.base);
-        return Err(error);
-    }
+    cloned
+}
+
+/// Delete the copy with its changes. `work` disappears in one step, so an
+/// interrupted call never leaves part of it for the next task.
+pub fn remove(layout: &Layout) -> Result<()> {
+    set_aside(&layout.work)?;
+    set_aside(&layout.base)?;
+    sweep(layout);
     Ok(())
+}
+
+fn partial(path: &Path) -> PathBuf {
+    path.with_file_name(format!("{PARTIAL}{}", rand_suffix()))
+}
+
+fn set_aside(path: &Path) -> Result<()> {
+    match std::fs::rename(path, partial(path)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Delete what was set aside, now or by an interrupted call. A folder that
+/// cannot be deleted is tried again the next time.
+fn sweep(layout: &Layout) {
+    let Some(entries) = layout.base.parent().and_then(|p| p.read_dir().ok()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().as_bytes().starts_with(PARTIAL.as_bytes())
+            && let Err(error) = remove_tree(&entry.path())
+        {
+            eprintln!("Unable to delete an old working copy: {error:#}");
+        }
+    }
+}
+
+/// Some tools keep read-only folders, which must be unlocked first.
+fn remove_tree(path: &Path) -> Result<()> {
+    if std::fs::remove_dir_all(path).is_ok() {
+        return Ok(());
+    }
+    let mut stack = vec![open_root(path)?];
+    while let Some(dir) = stack.pop() {
+        // SAFETY: valid descriptor.
+        unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) };
+        for name in names(&dir)? {
+            if stat_at(&dir, &name)?.is_some_and(|m| m.kind == Kind::Dir) {
+                let entry = cstr(&name)?;
+                // SAFETY: valid descriptor and name; links are not followed.
+                unsafe {
+                    libc::fchmodat(
+                        dir.as_raw_fd(),
+                        entry.as_ptr(),
+                        0o700,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                stack.push(open_subdir(&dir, &name)?);
+            }
+        }
+    }
+    Ok(std::fs::remove_dir_all(path)?)
 }
 
 /// Replace the copy with a fresh clone of the original, dropping its changes.
 pub fn reset(layout: &Layout) -> Result<()> {
-    for dir in [&layout.work, &layout.base] {
-        if std::fs::symlink_metadata(dir).is_ok() {
-            std::fs::remove_dir_all(dir)?;
-        }
-    }
+    remove(layout)?;
     create(layout)
 }
 
@@ -716,7 +787,7 @@ pub fn changes(layout: &Layout) -> Result<(Vec<Change>, bool)> {
         };
         if change.conflict {
             change.applicable = false;
-            change.note = Some("Changed in the original since the copy was made.".into());
+            change.note = Some(CONFLICT.into());
         }
         out.push(change);
     }
@@ -740,6 +811,18 @@ fn clean(path: &str) -> Result<PathBuf> {
 }
 
 fn write_file(root: &OwnedFd, rel: &Path, data: &[u8], exec: bool) -> Result<()> {
+    write_checked(root, rel, data, exec, || Ok(()))
+}
+
+/// `check` runs after the new content is on disk, just before it takes the
+/// place of the current file.
+fn write_checked(
+    root: &OwnedFd,
+    rel: &Path,
+    data: &[u8],
+    exec: bool,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let dir = open_parent(root, rel, true)?;
     let name = rel.file_name().context("Empty path")?;
     let existing = stat_at(&dir, name)?;
@@ -772,6 +855,7 @@ fn write_file(root: &OwnedFd, rel: &Path, data: &[u8], exec: bool) -> Result<()>
             return Err(last_error("Cannot set permissions"));
         }
         file.sync_all()?;
+        check()?;
         let (from, to) = (cstr(&tmp)?, cstr(name)?);
         // SAFETY: valid descriptor and names.
         if unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) }
@@ -816,11 +900,28 @@ fn rand_suffix() -> String {
 /// Apply reviewed files to the original. Each entry pairs a path with the
 /// digest the owner saw; a file that changed since then is skipped.
 pub fn apply(layout: &Layout, files: &[(String, String)]) -> Result<Applied> {
-    let (current, _) = changes(layout)?;
+    apply_scanned(layout, &changes(layout)?.0, files)
+}
+
+fn apply_scanned(
+    layout: &Layout,
+    current: &[Change],
+    files: &[(String, String)],
+) -> Result<Applied> {
     let by_path: BTreeMap<&str, &Change> = current.iter().map(|c| (c.path.as_str(), c)).collect();
     let work = Tree::open(&layout.work)?;
-    let original = open_root(&layout.original.canonicalize()?)?;
-    let base = open_root(&layout.base)?;
+    let original = Tree::open(&layout.original.canonicalize()?)?;
+    let base = Tree::open(&layout.base)?;
+    // The scan and earlier files take time, and the owner may save meanwhile.
+    let unchanged = |rel: &Path| -> Result<()> {
+        let same = match (base.meta(rel)?, original.meta(rel)?) {
+            (None, None) => true,
+            (Some(b), Some(o)) => same_file(&base, &b, &original, &o, rel)?,
+            _ => false,
+        };
+        ensure!(same, CONFLICT);
+        Ok(())
+    };
     let mut result = Applied::default();
     // Deletions first, so a file replaced by a folder of the same name works.
     let mut order: Vec<&(String, String)> = files.iter().collect();
@@ -850,7 +951,9 @@ pub fn apply(layout: &Layout, files: &[(String, String)]) -> Result<Applied> {
             continue;
         }
         let outcome = if change.status == "deleted" {
-            remove_file(&original, &rel).and_then(|()| remove_file(&base, &rel))
+            unchanged(&rel)
+                .and_then(|()| remove_file(&original.root, &rel))
+                .and_then(|()| remove_file(&base.root, &rel))
         } else {
             (|| -> Result<()> {
                 // Read once and check these exact bytes against the review.
@@ -860,8 +963,8 @@ pub fn apply(layout: &Layout, files: &[(String, String)]) -> Result<Applied> {
                     self::digest(&data, exec) == *digest,
                     "Changed since review; refresh"
                 );
-                write_file(&original, &rel, &data, exec)?;
-                write_file(&base, &rel, &data, exec)
+                write_checked(&original.root, &rel, &data, exec, || unchanged(&rel))?;
+                write_file(&base.root, &rel, &data, exec)
             })()
         };
         match outcome {
@@ -1045,6 +1148,66 @@ mod tests {
             fs::read_to_string(l.original.join("README.md")).unwrap(),
             "owner\n"
         );
+    }
+
+    #[test]
+    fn owner_edits_saved_while_applying_are_kept() {
+        let (_dir, l) = layout();
+        fs::write(l.work.join("README.md"), "agent\n").unwrap();
+        fs::write(l.work.join("new.txt"), "agent\n").unwrap();
+        fs::remove_file(l.work.join("src/lib.rs")).unwrap();
+        let list = changes(&l).unwrap().0;
+        let files: Vec<(String, String)> = list
+            .iter()
+            .map(|c| (c.path.clone(), c.digest.clone()))
+            .collect();
+        // The owner saves after the scan and before the files are written.
+        for name in ["README.md", "new.txt", "src/lib.rs"] {
+            fs::write(l.original.join(name), "owner\n").unwrap();
+        }
+        let done = apply_scanned(&l, &list, &files).unwrap();
+        for name in ["README.md", "new.txt", "src/lib.rs"] {
+            assert_eq!(
+                fs::read_to_string(l.original.join(name)).ok().as_deref(),
+                Some("owner\n"),
+                "{name}"
+            );
+        }
+        assert!(done.applied.is_empty(), "{:?}", done.applied);
+        assert!(done.skipped.iter().all(|(_, why)| why == CONFLICT));
+        assert_eq!(fs::read_dir(&l.original).unwrap().count(), 3);
+        assert!(changes(&l).unwrap().0.iter().all(|c| c.conflict));
+    }
+
+    #[test]
+    fn an_interrupted_copy_is_made_again() {
+        let (_dir, l) = layout();
+        // Stopped between the two clones, or between the two removals.
+        fs::remove_dir_all(&l.work).unwrap();
+        fs::write(l.base.join("README.md"), "older state\n").unwrap();
+        create(&l).unwrap();
+        assert!(changes(&l).unwrap().0.is_empty());
+        assert_eq!(
+            fs::read_to_string(l.work.join("README.md")).unwrap(),
+            "hello\n"
+        );
+    }
+
+    #[test]
+    fn a_reset_never_leaves_part_of_the_copy_in_use() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, l) = layout();
+        // Tools such as Go keep read-only folders, which cannot be emptied.
+        let locked = l.work.join("cache");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("module"), "x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::write(l.work.join("README.md"), "agent\n").unwrap();
+        let result = reset(&l);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!l.work.join("cache").exists());
+        assert!(changes(&l).unwrap().0.is_empty());
+        assert_eq!(fs::read_dir(l.work.parent().unwrap()).unwrap().count(), 2);
     }
 
     #[test]

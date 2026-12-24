@@ -155,8 +155,7 @@ async fn retire_copy(app: &Service, id: &str, layout: &Layout, discard: bool) ->
                     copy::reset(layout)?;
                 } else if copy::changes(layout).is_ok_and(|(files, _)| files.is_empty()) {
                     // A copy without changes would only go stale.
-                    let _ = fs::remove_dir_all(&layout.work);
-                    let _ = fs::remove_dir_all(&layout.base);
+                    let _ = copy::remove(layout);
                 }
                 return Ok(());
             };
