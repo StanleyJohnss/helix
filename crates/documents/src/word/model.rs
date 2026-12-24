@@ -821,7 +821,7 @@ impl<'a, 'd> Builder<'a, 'd> {
         let grid = rows(node);
         let mut table = Vec::new();
         for (r, row) in grid.iter().enumerate() {
-            let mut cells = Vec::new();
+            let mut cells: Vec<Value> = Vec::new();
             for cell in row {
                 if cell.merge == Some(false) {
                     continue;
@@ -831,6 +831,11 @@ impl<'a, 'd> Builder<'a, 'd> {
                     self.block(block, None, &mut blocks);
                 }
                 let mut value = json!({"blocks": blocks});
+                // `cell=row,column` counts grid columns, which spans, merges
+                // and skipped columns move away from the place in the row.
+                if cell.column != cells.len() {
+                    value["col"] = (cell.column + 1).into();
+                }
                 if cell.span > 1 {
                     value["colspan"] = cell.span.into();
                 }

@@ -133,6 +133,12 @@ impl Xml {
         let src = String::from_utf8(bytes)
             .ok()
             .context("A part isn't UTF-8 XML.")?;
+        // The reader skips a byte order mark without counting it, which would
+        // shift every span.
+        let src = match src.strip_prefix('\u{feff}') {
+            Some(rest) => rest.to_owned(),
+            None => src,
+        };
         let mut reader = Reader::from_str(&src);
         let mut stack: Vec<(Node, usize)> = vec![(Node::default(), 0)];
         let mut scopes: Vec<(String, String)> = Vec::new();
@@ -708,6 +714,34 @@ fn resolve(base: &str, target: &str) -> String {
 /// When a diff should settle for larger changed blocks.
 pub fn diff_deadline() -> Instant {
     Instant::now() + Duration::from_secs(1)
+}
+
+/// Differences whose ranges follow one another. The library can hand
+/// out ranges that overlap, which would cut text apart, so anything out of
+/// order is replaced as a whole.
+pub fn diff_ops<T: Eq + std::hash::Hash + Ord>(
+    algorithm: similar::Algorithm,
+    a: &[T],
+    b: &[T],
+) -> Vec<similar::DiffOp> {
+    use similar::DiffOp;
+    let ops = similar::capture_diff_slices_deadline(algorithm, a, b, Some(diff_deadline()));
+    let (mut i, mut j) = (0, 0);
+    let ordered = ops.iter().all(|op| {
+        let (x, y) = (op.old_range(), op.new_range());
+        let follows = x.start == i && y.start == j && x.end <= a.len() && y.end <= b.len();
+        (i, j) = (x.end, y.end);
+        follows && (!matches!(op, DiffOp::Equal { .. }) || a[x] == b[y])
+    });
+    if ordered && i == a.len() && j == b.len() {
+        return ops;
+    }
+    vec![DiffOp::Replace {
+        old_index: 0,
+        old_len: a.len(),
+        new_index: 0,
+        new_len: b.len(),
+    }]
 }
 
 /// English Metric Units per point.

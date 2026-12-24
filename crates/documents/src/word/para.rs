@@ -1,9 +1,9 @@
 //! The editable text of one Word or DrawingML paragraph. Only the character
 //! data of text elements changes, so run formatting, images, note references
 //! and markers around the changed words stay where they are.
-use crate::package::{Node, Splice, Xml, diff_deadline, escape};
+use crate::package::{Node, Splice, Xml, diff_ops, escape};
 use anyhow::{Result, ensure};
-use similar::{Algorithm, DiffOp};
+use similar::DiffOp;
 use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -28,6 +28,14 @@ pub struct Atom<'a> {
     pub node: &'a Node,
     pub run: Option<&'a Node>,
     pub link: Option<&'a Node>,
+    /// A link or field that typing next to it must not grow.
+    pub bound: Option<Bound>,
+}
+
+#[derive(Clone)]
+pub struct Bound {
+    key: String,
+    span: Range<usize>,
 }
 
 pub struct Para<'a> {
@@ -46,7 +54,8 @@ impl<'a> Para<'a> {
             atoms: Vec::new(),
             text: String::new(),
         };
-        para.walk(node, dialect, None, None);
+        let mut fields = Vec::new();
+        para.walk(node, dialect, None, None, &mut fields);
         para
     }
 
@@ -66,6 +75,10 @@ impl<'a> Para<'a> {
             node,
             run,
             link,
+            bound: link.map(|l| Bound {
+                key: l.span.start.to_string(),
+                span: l.span.clone(),
+            }),
         });
     }
 
@@ -75,12 +88,43 @@ impl<'a> Para<'a> {
         dialect: Dialect,
         run: Option<&'a Node>,
         link: Option<&'a Node>,
+        fields: &mut Vec<(usize, usize)>,
     ) {
         for kid in &node.kids {
             match (dialect, kid.tag.as_str()) {
-                (Dialect::Word, "w:r") | (Dialect::Drawing, "a:r" | "a:fld") => {
-                    self.walk(kid, dialect, Some(kid), link)
+                (Dialect::Word, "w:r") => self.walk(kid, dialect, Some(kid), link, fields),
+                (Dialect::Drawing, "a:r" | "a:fld") => {
+                    let first = self.atoms.len();
+                    self.walk(kid, dialect, Some(kid), link, fields);
+                    // A link is a property of each of its runs here.
+                    let target = kid
+                        .path(&["a:rPr", "a:hlinkClick"])
+                        .and_then(|h| h.attr("r:id"));
+                    if let Some(target) = target {
+                        for atom in &mut self.atoms[first..] {
+                            atom.bound = Some(Bound {
+                                key: target.to_owned(),
+                                span: kid.span.clone(),
+                            });
+                        }
+                    }
                 }
+                // A complex field spans runs, from `begin` to `end`.
+                (Dialect::Word, "w:fldChar") => match (kid.attr("w:fldCharType"), run) {
+                    (Some("begin"), Some(run)) => fields.push((self.atoms.len(), run.span.start)),
+                    (Some("end"), Some(run)) => {
+                        if let Some((first, start)) = fields.pop() {
+                            let bound = Bound {
+                                key: start.to_string(),
+                                span: start..run.span.end,
+                            };
+                            for atom in &mut self.atoms[first..] {
+                                atom.bound = Some(bound.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                },
                 (Dialect::Word, "w:t") | (Dialect::Drawing, "a:t") => {
                     self.push(&kid.content(), Kind::Text, kid, run, link)
                 }
@@ -118,17 +162,17 @@ impl<'a> Para<'a> {
                 }
                 (Dialect::Word, "mc:AlternateContent") => {
                     if let Some(choice) = kid.choice() {
-                        self.walk(choice, dialect, run, link)
+                        self.walk(choice, dialect, run, link, fields)
                     }
                 }
                 (Dialect::Word, "w:hyperlink" | "w:fldSimple") => {
-                    self.walk(kid, dialect, run, Some(kid))
+                    self.walk(kid, dialect, run, Some(kid), fields)
                 }
                 (
                     Dialect::Word,
                     "w:ins" | "w:moveTo" | "w:sdt" | "w:sdtContent" | "w:smartTag" | "w:customXml"
                     | "w:dir" | "w:bdo",
-                ) => self.walk(kid, dialect, run, link),
+                ) => self.walk(kid, dialect, run, link, fields),
                 _ => {}
             }
         }
@@ -222,8 +266,7 @@ pub fn diff(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
     };
     let (ai, bi) = (offsets(&a), offsets(&b));
     let mut out: Vec<(Range<usize>, Range<usize>)> = Vec::new();
-    for op in similar::capture_diff_slices_deadline(Algorithm::Myers, &a, &b, Some(diff_deadline()))
-    {
+    for op in diff_ops(similar::Algorithm::Myers, &a, &b) {
         if matches!(op, DiffOp::Equal { .. }) {
             continue;
         }
@@ -381,6 +424,7 @@ pub fn rewrite(
     let mut adds: Vec<Vec<(usize, String, Option<String>)>> = vec![Vec::new(); para.atoms.len()];
     let mut removed = vec![false; para.atoms.len()];
     let mut appended = String::new();
+    let mut between: Vec<Splice> = Vec::new();
     let texts: Vec<usize> = (0..para.atoms.len())
         .filter(|&i| para.atoms[i].kind == Kind::Text)
         .collect();
@@ -452,31 +496,78 @@ pub fn rewrite(
             .iter()
             .copied()
             .find(|&i| para.atoms[i].range.start == at);
-        // Typing right after a link doesn't extend the link.
-        let leaving = before.zip(after).is_some_and(|(b, a)| {
-            para.atoms[b].link.is_some_and(|link| {
-                para.atoms[a].link.map(|l| l.span.start) != Some(link.span.start)
+        let bound = |i: Option<usize>| i.and_then(|i| para.atoms[i].bound.as_ref());
+        let key = |i: Option<usize>| bound(i).map(|b| b.key.as_str());
+        // Typing next to a link or field doesn't extend it.
+        let inside = before.is_some_and(|i| at < para.atoms[i].range.end);
+        // Outside means nothing of the link or field lies on the other side.
+        let holds = |i: Option<usize>, side: &dyn Fn(&Range<usize>) -> bool| {
+            key(i).is_some_and(|k| {
+                para.atoms
+                    .iter()
+                    .any(|a| a.bound.as_ref().is_some_and(|b| b.key == k) && side(&a.range))
             })
-        });
-        let around = texts
+        };
+        let leaving =
+            !inside && key(before).is_some() && !holds(before, &|r: &Range<usize>| r.end > at);
+        let entering =
+            !inside && key(after).is_some() && !holds(after, &|r: &Range<usize>| r.start < at);
+        let target = before.filter(|_| !leaving).or(after.filter(|_| !entering));
+        if let Some(i) = target {
+            let offset = at - para.atoms[i].range.start;
+            adds[i].push((offset, new.clone(), None));
+            continue;
+        }
+        // A new run of its own, beside the link or field or between elements.
+        let plain = |i: &usize| para.atoms[*i].bound.is_none() && para.atoms[*i].range.end <= at;
+        let rpr = texts
             .iter()
             .copied()
-            .find(|&i| para.atoms[i].range.start <= at && at <= para.atoms[i].range.end);
-        match before.filter(|_| !leaving).or(after).or(around) {
-            Some(i) => {
-                let offset = at - para.atoms[i].range.start;
-                adds[i].push((offset, new.clone(), None));
-            }
-            None => {
-                let rpr = para
-                    .atoms
+            .rfind(plain)
+            .map(|i| whole(xml, para.atoms[i].run, dialect).to_owned())
+            .or_else(|| {
+                para.atoms
                     .iter()
-                    .rev()
-                    .find(|a| a.kind == Kind::Element)
+                    .rfind(|a| a.kind == Kind::Element && a.range.end <= at)
                     .map(|a| whole(xml, a.run, dialect).to_owned())
-                    .unwrap_or_else(|| mark_properties(xml, para.node, dialect));
-                appended.push_str(&run(xml, new, &rpr, dialect));
+            })
+            .unwrap_or_else(|| mark_properties(xml, para.node, dialect));
+        let edge = leaving
+            .then(|| bound(before).map(|b| b.span.end))
+            .flatten()
+            .or_else(|| {
+                entering
+                    .then(|| bound(after).map(|b| b.span.start))
+                    .flatten()
+            });
+        if let Some(edge) = edge {
+            between.push((edge..edge, run(xml, new, &rpr, dialect)));
+            continue;
+        }
+        let element = |end: bool| {
+            para.atoms.iter().find(|a| {
+                a.kind == Kind::Element && (if end { a.range.end } else { a.range.start }) == at
+            })
+        };
+        let beside = element(true)
+            .map(|a| (a, a.node.span.end))
+            .or_else(|| element(false).map(|a| (a, a.node.span.start)));
+        match beside {
+            // A break in DrawingML stands between runs, not inside one.
+            Some((atom, point)) if dialect == Dialect::Drawing => {
+                let rpr = whole(xml, atom.run, dialect);
+                between.push((point..point, run(xml, new, rpr, dialect)));
             }
+            Some((atom, point)) => {
+                let text = format!(
+                    "{}{}{}",
+                    open_text(xml, dialect),
+                    encode(xml, new, whole(xml, atom.run, dialect), dialect, false),
+                    close_text(xml, dialect)
+                );
+                between.push((point..point, text));
+            }
+            None => appended.push_str(&run(xml, new, &rpr, dialect)),
         }
     }
     let mut out = Vec::new();
@@ -499,7 +590,7 @@ pub fn rewrite(
         points.dedup();
         for point in points {
             if point > done {
-                content.push_str(&encode(xml, &old[done..point], rpr, dialect, field));
+                content.push_str(&escape(&old[done..point]));
                 done = point;
             }
             for (_, new, other) in adds[i].iter().filter(|a| a.0 == point) {
@@ -521,10 +612,11 @@ pub fn rewrite(
                 done = done.max(cut.end);
             }
         }
-        content.push_str(&encode(xml, &old[done..], rpr, dialect, field));
+        content.push_str(&escape(&old[done..]));
         content.push_str(&close_text(xml, dialect));
         out.push((atom.node.span.clone(), content));
     }
+    out.append(&mut between);
     if !appended.is_empty() {
         let before = match dialect {
             Dialect::Word => None,
@@ -562,25 +654,49 @@ pub fn plan(old: &[String], new: &str) -> Vec<Step> {
             })
             .collect();
     }
-    let old: Vec<&str> = old.iter().map(String::as_str).collect();
-    let mut out = Vec::new();
-    for op in
-        similar::capture_diff_slices_deadline(Algorithm::Myers, &old, &lines, Some(diff_deadline()))
+    // Unchanged paragraphs at both ends keep their own line breaks.
+    let mut head = 0;
+    let mut top = 0;
+    while head < old.len()
+        && lines
+            .get(top..top + breaks[head])
+            .is_some_and(|l| l.join("\n") == old[head])
     {
+        top += breaks[head];
+        head += 1;
+    }
+    let mut tail = old.len();
+    let mut bottom = lines.len();
+    while tail > head
+        && bottom
+            .checked_sub(breaks[tail - 1])
+            .filter(|&from| from >= top)
+            .is_some_and(|from| lines[from..bottom].join("\n") == old[tail - 1])
+    {
+        bottom -= breaks[tail - 1];
+        tail -= 1;
+    }
+    let lines = &lines[top..bottom];
+    let old: Vec<&str> = old[head..tail].iter().map(String::as_str).collect();
+    let mut out = Vec::new();
+    for op in diff_ops(similar::Algorithm::Myers, &old, lines) {
         if matches!(op, DiffOp::Equal { .. }) {
             continue;
         }
         let (a, b) = (op.old_range(), op.new_range());
         let pairs = a.len().min(b.len());
         for k in 0..pairs {
-            out.push(Step::Replace(a.start + k, lines[b.start + k].to_owned()));
+            out.push(Step::Replace(
+                head + a.start + k,
+                lines[b.start + k].to_owned(),
+            ));
         }
         for i in a.start + pairs..a.end {
-            out.push(Step::Delete(i));
+            out.push(Step::Delete(head + i));
         }
         for line in &lines[b.start + pairs..b.end] {
             out.push(Step::Insert(
-                (a.start + pairs).checked_sub(1),
+                (head + a.start + pairs).checked_sub(1),
                 (*line).to_owned(),
             ));
         }

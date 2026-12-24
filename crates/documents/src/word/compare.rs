@@ -1,18 +1,25 @@
 //! Block differences between two versions, each with a change that undoes it.
-use super::markdown::escape;
+use super::markdown::{self, Block, Span, escape};
 use super::model::Numbering;
-use super::para::{Dialect, Para};
-use super::{Doc, cell_at, paragraphs, rows};
-use crate::package::{Node, diff_deadline};
+use super::para::{Dialect, Kind, Para};
+use super::{Doc, cell_at, label_marker, paragraphs, rows};
+use crate::package::{Node, diff_deadline, diff_ops};
 use crate::{Change, Difference, Location, address::Place};
 use anyhow::Result;
-use similar::{Algorithm, DiffOp, TextDiff};
+use similar::{DiffOp, TextDiff};
 
 struct Entry {
     table: bool,
     /// Text of a paragraph, or of each cell with its row and column.
     text: String,
+    /// The text with object markers, which puts typed text on the right side
+    /// of each object.
+    shown: String,
+    /// Pictures, notes and breaks, which no text change can bring back.
+    objects: String,
     cells: Vec<((usize, usize), String)>,
+    /// `shown` for each of the cells.
+    shown_cells: Vec<String>,
     /// What the text looks like, to notice formatting changes.
     format: String,
     /// Markdown that restores a removed block. `None` if it would lose an object.
@@ -26,6 +33,32 @@ fn plain(node: &Node) -> String {
         .map(|p| Para::read(p, Dialect::Word).text)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn shown(doc: &Doc, node: &Node) -> String {
+    paragraphs(node)
+        .iter()
+        .map(|p| Para::read(p, Dialect::Word).shown(&|n| doc.marker(n)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn objects(node: &Node) -> String {
+    let mut out = String::new();
+    for paragraph in paragraphs(node) {
+        for atom in &Para::read(paragraph, Dialect::Word).atoms {
+            if atom.kind == Kind::Object {
+                out.push_str(&format!(
+                    "{}{}{}{};",
+                    atom.node.tag,
+                    label_marker(atom.node),
+                    atom.node.attr("w:id").unwrap_or_default(),
+                    atom.node.attr("w:type").unwrap_or_default(),
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn format(doc: &Doc, node: &Node) -> String {
@@ -56,42 +89,147 @@ fn format(doc: &Doc, node: &Node) -> String {
     out
 }
 
+/// What a piece of restored text has to keep: bold, italic and link.
+#[derive(Clone, Default, PartialEq)]
+struct Marks {
+    bold: bool,
+    italic: bool,
+    link: Option<String>,
+}
+
+fn marked(text: &str, marks: &Marks) -> String {
+    let trimmed = text.trim();
+    let mark = match (marks.bold, marks.italic) {
+        _ if trimmed.is_empty() => "",
+        (true, true) => "**_",
+        (true, false) => "**",
+        (false, true) => "*",
+        _ => "",
+    };
+    let start = text.len() - text.trim_start().len();
+    let close: String = mark.chars().rev().collect();
+    let spaces = |s: &str| {
+        s.chars()
+            .map(|c| format!("&#{};", u32::from(c)))
+            .collect::<String>()
+    };
+    // Inside a link the label carries its spaces as they are.
+    format!(
+        "{}{mark}{}{close}{}",
+        spaces(&text[..start]),
+        escape(trimmed).replace('\n', "&#10;").replace('\t', "&#9;"),
+        spaces(&text[start + trimmed.len()..]),
+    )
+}
+
+/// One line of Markdown that reads back as this text with these links, or
+/// nothing. Bold and italic are dropped if they can't be written.
+fn line(prefix: &str, pieces: &[(String, Marks)]) -> Option<String> {
+    let written = |styled: bool| {
+        let mut merged: Vec<(String, Marks)> = Vec::new();
+        for (text, marks) in pieces {
+            let marks = Marks {
+                bold: styled && marks.bold,
+                italic: styled && marks.italic,
+                link: marks.link.clone(),
+            };
+            match merged.last_mut() {
+                Some(last) if last.1 == marks => last.0.push_str(text),
+                _ => merged.push((text.clone(), marks)),
+            }
+        }
+        let mut out = prefix.to_owned();
+        let mut open: Option<&String> = None;
+        for (text, marks) in &merged {
+            if open != marks.link.as_ref() {
+                if let Some(url) = open {
+                    out.push_str(&format!("]({url})"));
+                }
+                open = marks.link.as_ref();
+                if open.is_some() {
+                    out.push('[');
+                }
+            }
+            out.push_str(&marked(text, marks));
+        }
+        if let Some(url) = open {
+            out.push_str(&format!("]({url})"));
+        }
+        // A heading drops trailing hashes.
+        if prefix.starts_with('#') && out.ends_with('#') {
+            out.pop();
+            if out.ends_with('\\') {
+                out.pop();
+            }
+            out.push_str("&#35;");
+        }
+        out
+    };
+    let expected: Vec<(char, Option<&str>)> = pieces
+        .iter()
+        .flat_map(|(text, marks)| text.chars().map(|c| (c, marks.link.as_deref())))
+        .collect();
+    let reads_back = |source: &str| {
+        let blocks = markdown::parse(source, false);
+        let spans: &[Span] = match blocks.as_slice() {
+            [] => &[],
+            [Block::Heading(_, spans)] if prefix.starts_with('#') => spans,
+            [Block::Item { spans, .. }] if !prefix.is_empty() && !prefix.starts_with('#') => spans,
+            [Block::Paragraph(spans)] if prefix.is_empty() => spans,
+            _ => return false,
+        };
+        spans.iter().all(|s| s.image.is_none())
+            && spans
+                .iter()
+                .flat_map(|s| s.text.chars().map(|c| (c, s.link.as_deref())))
+                .eq(expected.iter().copied())
+    };
+    [written(true), written(false)]
+        .into_iter()
+        .find(|source| reads_back(source))
+}
+
 fn source(doc: &Doc, numbering: &mut Numbering, node: &Node) -> Option<String> {
-    let keeps = |p: &Node| !Para::read(p, Dialect::Word).has_objects();
+    let keeps = |p: &Node| {
+        !Para::read(p, Dialect::Word).has_objects()
+            && p.find("w:fldChar").is_none()
+            && p.find("w:fldSimple").is_none()
+    };
     if !paragraphs(node).into_iter().all(keeps) {
         return None;
     }
-    let inline = |p: &Node| {
+    let rels = doc.pkg.rels(&doc.part).ok()?;
+    let pieces = |p: &Node| -> Option<Vec<(String, Marks)>> {
         let (_, base, heading) = doc.styles.paragraph(p, &doc.theme);
-        let mut out = String::new();
         let para = Para::read(p, Dialect::Word);
+        let mut out = Vec::new();
         for atom in &para.atoms {
             let text = &para.text[atom.range.clone()];
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                out.push_str(text);
+            if text.is_empty() {
                 continue;
             }
             let mut props = base.clone();
             if let Some(rpr) = atom.run.and_then(|r| r.child("w:rPr")) {
                 doc.styles.character(&mut props, rpr, &doc.theme);
             }
-            let run = props.run(trimmed);
-            let mark = match (run.contains_key("b"), run.contains_key("i")) {
-                // A heading is bold without being marked so.
-                (true, false) if heading.is_none() => "**",
-                (true, true) if heading.is_none() => "***",
-                (_, true) => "*",
-                _ => "",
+            let run = props.run(text);
+            let link = match atom.link {
+                Some(link) => Some(match (link.attr("r:id"), link.attr("w:anchor")) {
+                    (Some(id), None) => rels.iter().find(|r| r.id == id)?.target.clone(),
+                    (None, Some(anchor)) => format!("#{anchor}"),
+                    _ => return None,
+                }),
+                None => None,
             };
-            let start = text.len() - text.trim_start().len();
-            out.push_str(&text[..start]);
-            out.push_str(mark);
-            out.push_str(&escape(trimmed));
-            out.push_str(mark);
-            out.push_str(&text[start + trimmed.len()..]);
+            let marks = Marks {
+                // A heading is bold without being marked so.
+                bold: run.contains_key("b") && heading.is_none(),
+                italic: run.contains_key("i"),
+                link,
+            };
+            out.push((text.to_owned(), marks));
         }
-        out.replace('\n', " ")
+        Some(out)
     };
     if node.tag == "w:p" {
         let (props, _, heading) = doc.styles.paragraph(node, &doc.theme);
@@ -106,34 +244,39 @@ fn source(doc: &Doc, numbering: &mut Numbering, node: &Node) -> Option<String> {
             (None, Some(false)) => format!("{}- ", "  ".repeat(depth)),
             _ => String::new(),
         };
-        return Some(prefix + &inline(node));
+        return line(&prefix, &pieces(node)?);
     }
     let grid = rows(node);
     if grid
         .iter()
         .flatten()
-        .any(|c| c.span > 1 || c.merge.is_some())
+        .any(|c| c.span > 1 || c.merge.is_some() || c.node.find("w:tbl").is_some())
     {
         return None;
     }
     let mut out = String::new();
     for (r, row) in grid.iter().enumerate() {
-        let cells: Vec<String> = row
+        let cells = row
             .iter()
             .map(|c| {
-                paragraphs(c.node)
-                    .into_iter()
-                    .map(inline)
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                let mut all = Vec::new();
+                for (i, p) in paragraphs(c.node).into_iter().enumerate() {
+                    if i > 0 {
+                        all.push(("\n".to_owned(), Marks::default()));
+                    }
+                    all.extend(pieces(p)?);
+                }
+                line("", &all)
             })
-            .collect();
+            .collect::<Option<Vec<_>>>()?;
         out.push_str(&format!("| {} |\n", cells.join(" | ")));
         if r == 0 {
             out.push_str(&format!("|{}\n", "---|".repeat(row.len())));
         }
     }
-    Some(out)
+    // Uneven rows would come back padded with cells the table didn't have.
+    let even = grid.windows(2).all(|w| w[0].len() == w[1].len());
+    even.then_some(out)
 }
 
 fn entries(doc: &Doc) -> Result<Vec<Entry>> {
@@ -151,14 +294,21 @@ fn entries(doc: &Doc) -> Result<Vec<Entry>> {
                             .filter(|c| c.merge != Some(false))
                             .map(move |c| ((r + 1, c.column + 1), c.node))
                     })
-                    .map(|(at, cell)| (at, plain(cell)))
-                    .collect()
+                    .collect::<Vec<_>>()
             } else {
                 Vec::new()
             };
+            let shown_cells = cells.iter().map(|(_, cell)| shown(doc, cell)).collect();
+            let cells = cells
+                .into_iter()
+                .map(|(at, cell)| (at, plain(cell)))
+                .collect();
             Ok(Entry {
                 table,
                 text: plain(node),
+                shown: shown(doc, node),
+                shown_cells,
+                objects: objects(node),
                 cells,
                 format: format(doc, node),
                 source: source(doc, &mut numbering, node),
@@ -231,9 +381,21 @@ fn changed(old: &Entry, new: &Entry, n: usize, new_doc: &Doc, out: &mut Vec<Diff
     if old.table && new.table {
         let same_shape = old.cells.len() == new.cells.len()
             && old.cells.iter().zip(&new.cells).all(|(a, b)| a.0 == b.0);
-        if same_shape {
-            for ((cell, before), (_, after)) in old.cells.iter().zip(&new.cells) {
-                if before != after {
+        if same_shape && old.shown_cells == new.shown_cells && old.objects != new.objects {
+            out.push(Difference {
+                at: at(n, None),
+                change: "changed",
+                before: Some(old.text.clone()),
+                after: Some(new.text.clone()),
+                label: format!("Table {} · objects", n + 1),
+                revert: None,
+            });
+        } else if same_shape {
+            let shown = old.shown_cells.iter().zip(&new.shown_cells);
+            for (((cell, before), (_, after)), (typed, now)) in
+                old.cells.iter().zip(&new.cells).zip(shown)
+            {
+                if typed != now {
                     let location = at(n, Some(*cell));
                     // Cells with nested tables can't be addressed line by line.
                     let simple = new_doc
@@ -244,7 +406,10 @@ fn changed(old: &Entry, new: &Entry, n: usize, new_doc: &Doc, out: &mut Vec<Diff
                             c.find("w:tbl").is_none() && c.find("w:txbxContent").is_none()
                         });
                     out.push(Difference {
-                        revert: simple.then(|| text_change(location.clone(), before)),
+                        revert: simple.then(|| {
+                            let same = old.objects == new.objects;
+                            text_change(location.clone(), if same { typed } else { before })
+                        }),
                         at: location,
                         change: "changed",
                         before: Some(before.clone()),
@@ -265,6 +430,11 @@ fn changed(old: &Entry, new: &Entry, n: usize, new_doc: &Doc, out: &mut Vec<Diff
         }
         return;
     }
+    let typed = if old.objects == new.objects {
+        &old.shown
+    } else {
+        &old.text
+    };
     let boxed = new_doc
         .blocks()
         .ok()
@@ -276,7 +446,7 @@ fn changed(old: &Entry, new: &Entry, n: usize, new_doc: &Doc, out: &mut Vec<Diff
         before: Some(old.text.clone()),
         after: Some(new.text.clone()),
         label: format!("Paragraph {}", n + 1),
-        revert: (!boxed).then(|| text_change(at(n, None), &old.text)),
+        revert: (!boxed && old.shown != new.shown).then(|| text_change(at(n, None), typed)),
     });
 }
 
@@ -287,16 +457,11 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
     let new = entries(&new_doc)?;
     let keys = |e: &[Entry]| {
         e.iter()
-            .map(|e| format!("{}:{}", u8::from(e.table), e.text))
+            .map(|e| format!("{}:{}:{}", u8::from(e.table), e.objects, e.shown))
             .collect::<Vec<_>>()
     };
     let mut out = Vec::new();
-    for op in similar::capture_diff_slices_deadline(
-        Algorithm::Myers,
-        &keys(&old),
-        &keys(&new),
-        Some(diff_deadline()),
-    ) {
+    for op in diff_ops(similar::Algorithm::Myers, &keys(&old), &keys(&new)) {
         let (a, b) = (op.old_range(), op.new_range());
         if matches!(op, DiffOp::Equal { .. }) {
             for (i, n) in a.zip(b) {

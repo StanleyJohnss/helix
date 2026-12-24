@@ -403,6 +403,7 @@ pub fn read(bytes: &[u8], at: Option<&Location>, limit: usize) -> Result<Excerpt
                     end -= 1;
                 }
                 out.push_str(&unit[..end]);
+                out.push_str("\n[cut: read one shape at a time, such as slide=N&shape=ID]\n");
                 next = (only.is_none() && n < total).then(|| format!("slide={}", n + 1));
             } else {
                 next = Some(format!("slide={n}"));
@@ -433,6 +434,8 @@ pub fn search(bytes: &[u8], query: &str, limit: usize) -> Result<Vec<Match>> {
             if out.len() >= limit {
                 return Ok(out);
             }
+            // `read` labels tables; the label isn't in the file.
+            let text = text.strip_prefix("table:\n").unwrap_or(text);
             if let Some(text) = crate::word::snippet(text, query) {
                 out.push(Match {
                     at: Location::from(Place::Slide(i + 1, shape)).to_string(),

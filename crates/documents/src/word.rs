@@ -486,6 +486,11 @@ pub fn read(bytes: &[u8], at: Option<&Location>, limit: usize) -> Result<Excerpt
                     end -= 1;
                 }
                 text.push_str(&unit[..end]);
+                text.push_str(if node.tag == "w:tbl" {
+                    "\n[cut: read the other cells as p=N&cell=row,column]\n"
+                } else {
+                    "\n[cut]\n"
+                });
                 next = (n < to).then(|| format!("p={}", n + 1));
             } else {
                 next = Some(format!("p={n}"));

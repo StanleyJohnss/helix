@@ -1,8 +1,8 @@
 use super::para::{Dialect, Kind, Para, Step, diff, plan, rewrite, run, whole};
-use super::write::Writer;
+use super::write::{Writer, body};
 use super::{Doc, cell_at, cell_blocks, markdown, paragraphs, place};
 use crate::address::Place;
-use crate::package::{Node, Splice, Xml, diff_deadline, escape, splice};
+use crate::package::{Node, Splice, Xml, diff_ops, splice};
 use crate::{Change, Location};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
@@ -24,23 +24,55 @@ fn has_section(node: &Node) -> bool {
     node.path(&["w:pPr", "w:sectPr"]).is_some()
 }
 
-/// The edits that give a paragraph this text. Objects stay where they are,
-/// so their markers and whatever the viewer showed for them are ignored.
-/// Text typed right after an object becomes a new run behind it.
+/// Stands for one object while its paragraph is compared with new text.
+const OBJECT: char = '\u{f8ff}';
+
+/// `text` with every marker the paragraph reads with turned into `OBJECT`,
+/// if it names them all, in order.
+fn marked(doc: &Doc, para: &Para, text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    let mut found = false;
+    for atom in para.atoms.iter().filter(|a| a.kind == Kind::Object) {
+        let mark = doc.marker(atom.node);
+        if mark.is_empty() {
+            continue;
+        }
+        let at = rest.find(&mark)?;
+        out.push_str(&rest[..at]);
+        out.push(OBJECT);
+        rest = &rest[at + mark.len()..];
+        found = true;
+    }
+    out.push_str(rest);
+    found.then_some(out)
+}
+
+/// The edits that give a paragraph this text. Objects stay where they are.
+/// The text names them by their markers, as `read` shows them, or holds what
+/// the viewer showed for them, or neither. Text typed right after an object
+/// becomes a new run behind it.
 fn retext(
     doc: &Doc,
     para: &Para,
     text: &str,
     splices: &mut Vec<Splice>,
 ) -> Vec<(std::ops::Range<usize>, String)> {
-    let text = para.without_markers(text, &|n| doc.marker(n));
-    // The viewer's text, with the ranges that belong to objects.
+    let exact = marked(doc, para, text);
+    let by_marker = exact.is_some();
+    let text = exact.unwrap_or_else(|| para.without_markers(text, &|n| doc.marker(n)));
+    // The paragraph as the new text names it, with the ranges that belong to
+    // objects.
     let mut shown = String::new();
     let mut objects = Vec::new();
     for atom in &para.atoms {
         let start = shown.len();
         if atom.kind == Kind::Object {
-            shown.push_str(&doc.viewed(atom.node));
+            if !by_marker {
+                shown.push_str(&doc.viewed(atom.node));
+            } else if !doc.marker(atom.node).is_empty() {
+                shown.push(OBJECT);
+            }
             if shown.len() > start {
                 objects.push((start..shown.len(), atom.run));
             }
@@ -58,28 +90,50 @@ fn retext(
             .map(|(o, _)| at.min(o.end).saturating_sub(o.start))
             .sum::<usize>()
     };
-    let changes = similar::TextDiff::configure()
-        .deadline(diff_deadline())
-        .diff_chars(shown.as_str(), text.as_str());
-    let offsets = |s: &str| {
-        s.char_indices()
-            .map(|c| c.0)
-            .chain([s.len()])
-            .collect::<Vec<_>>()
+    // Markers fix where each object is, so the stretches between them are
+    // compared one by one.
+    let parts = |s: &str| -> Vec<String> {
+        if by_marker {
+            s.split(OBJECT).map(str::to_owned).collect()
+        } else {
+            vec![s.to_owned()]
+        }
     };
-    let (old, new) = (offsets(&shown), offsets(&text));
+    let mut changes = Vec::new();
+    let mut base = 0;
+    for (old, new) in parts(&shown).iter().zip(&parts(&text)) {
+        let offsets = |s: &str| {
+            s.char_indices()
+                .map(|c| c.0)
+                .chain([s.len()])
+                .collect::<Vec<_>>()
+        };
+        let (a, b) = (offsets(old), offsets(new));
+        let chars = |s: &str| s.chars().collect::<Vec<_>>();
+        for op in diff_ops(similar::Algorithm::Myers, &chars(old), &chars(new)) {
+            if matches!(op, similar::DiffOp::Equal { .. }) {
+                continue;
+            }
+            let (x, y) = (op.old_range(), op.new_range());
+            changes.push((
+                base + a[x.start]..base + a[x.end],
+                new[b[y.start]..b[y.end]].to_owned(),
+            ));
+        }
+        base += old.len() + OBJECT.len_utf8();
+    }
     changes
-        .ops()
-        .iter()
-        .filter(|op| !matches!(op, similar::DiffOp::Equal { .. }))
-        .filter_map(|op| {
-            let (a, b) = (op.old_range(), op.new_range());
-            let (a, b) = (old[a.start]..old[a.end], new[b.start]..new[b.end]);
+        .into_iter()
+        .filter_map(|(a, replacement)| {
             let range = a.start - hidden(a.start)..a.end - hidden(a.end);
-            let replacement = text[b].to_owned();
+            // An object has no width in the text, so text that replaces no
+            // other text there needs to be told which side it belongs on.
+            let loose = !para.atoms.iter().any(|t| {
+                t.kind == Kind::Text && t.range.start.max(range.start) < t.range.end.min(range.end)
+            });
             let behind = objects
                 .iter()
-                .find(|(o, _)| a.is_empty() && o.end == a.start)
+                .find(|(o, _)| loose && o.end == a.start)
                 .and_then(|(_, run)| *run);
             if let Some(object) = behind {
                 let style = para
@@ -89,8 +143,29 @@ fn retext(
                     .find(|t| t.kind == Kind::Text && t.range.end <= range.start)
                     .map_or("", |t| whole(&doc.xml, t.run, Dialect::Word));
                 let added = run(&doc.xml, &replacement, style, Dialect::Word);
-                splices.push((object.span.end..object.span.end, added));
-                return None;
+                if !replacement.is_empty() {
+                    splices.push((object.span.end..object.span.end, added));
+                }
+                return (!range.is_empty()).then_some((range, String::new()));
+            }
+            // Typed up to an object, so it belongs in front of it.
+            let ahead = objects
+                .iter()
+                .find(|(o, _)| loose && o.start == a.end)
+                .and_then(|(_, run)| *run);
+            if let Some(object) = ahead {
+                let style = para
+                    .atoms
+                    .iter()
+                    .rev()
+                    .find(|t| t.kind == Kind::Text && t.range.end <= range.start)
+                    .or_else(|| para.atoms.iter().find(|t| t.kind == Kind::Text))
+                    .map_or("", |t| whole(&doc.xml, t.run, Dialect::Word));
+                if !replacement.is_empty() {
+                    let added = run(&doc.xml, &replacement, style, Dialect::Word);
+                    splices.push((object.span.start..object.span.start, added));
+                }
+                return (!range.is_empty()).then_some((range, String::new()));
             }
             (!range.is_empty() || !replacement.is_empty()).then_some((range, replacement))
         })
@@ -157,7 +232,7 @@ fn sibling(xml: &Xml, like: &Node, text: &str) -> String {
         .find("w:r")
         .and_then(|r| r.child("w:rPr"))
         .map_or("", |p| xml.raw(p));
-    let body = escape(text).replace('\t', "</w:t><w:tab/><w:t xml:space=\"preserve\">");
+    let body = body(text);
     format!(
         "{}{properties}{}{run}{}",
         xml.adapt("<w:p><w:pPr>".into()),
@@ -310,7 +385,9 @@ pub fn apply(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
             let parsed = markdown::parse(text, false);
             let mut xml = writer.blocks(&parsed, Some((anchor, &numbering)))?;
             let table = anchor.tag == "w:tbl" || cell.is_some();
-            if table && after && xml.ends_with("</w:tbl>") {
+            // A paragraph that already follows keeps the tables apart.
+            let followed = cell.is_none() && blocks.get(to).is_some_and(|b| b.tag == "w:p");
+            if table && after && !followed && xml.ends_with("</w:tbl>") {
                 xml.push_str("<w:p/>");
             }
             if anchor.tag == "w:tbl" && xml.starts_with("<w:tbl>") {
