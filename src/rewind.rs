@@ -19,9 +19,6 @@ struct Record {
     conflicts: Vec<String>,
     at: i64,
     undone: bool,
-    /// The goal as it was, when it belonged to a moved turn.
-    #[serde(default)]
-    goal: Option<goals::Goal>,
 }
 
 struct Boundary {
@@ -73,17 +70,6 @@ pub fn prune(app: &Service) -> Result<()> {
         if !exists(&record.thread)? || !exists(&record.branch)? {
             let _ =
                 std::fs::remove_file(app.root.join("rewinds").join(format!("{}.json", record.id)));
-        }
-    }
-    for entry in std::fs::read_dir(app.root.join("goals"))
-        .into_iter()
-        .flatten()
-    {
-        let path = entry?.path();
-        if let Some(thread) = path.file_stem().and_then(|s| s.to_str())
-            && !exists(thread)?
-        {
-            goals::remove(&app.root, thread);
         }
     }
     Ok(())
@@ -216,7 +202,6 @@ fn effects(db: &Connection, runs: &[String]) -> Result<Vec<Value>> {
            FROM events WHERE run IN (SELECT value FROM json_each(?))
              AND ((kind='tool' AND json_extract(data,'$.tool') IN ('screen','schedule','extensions'))
                OR (kind='tool' AND json_extract(data,'$.tool')='workspace' AND json_extract(data,'$.command') IS NOT NULL)
-               OR (kind='status' AND json_extract(data,'$.phase')='goal_check')
                OR (kind='activity' AND json_extract(data,'$.tool')='web_search'))
          ) GROUP BY step",
         [&ids],
@@ -374,7 +359,6 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
         conflicts: vec![],
         at: now(),
         undone: false,
-        goal: None,
     };
     if let Some(snapshot) = snapshot.clone() {
         let differences = workspace::differences(app, &run, snapshot).await?;
@@ -386,7 +370,6 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
         idle(app, db, &thread)?;
         record.branch = branch(db, &thread)?;
         transfer(db, &thread, &record.branch, &found.runs)?;
-        record.goal = goals::detach(&app.root, &thread, &found.runs)?;
         moved(app);
         save(app, &record)
     })?;
@@ -497,9 +480,6 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
         }
         let runs = members(db, &record.branch, &record.roots)?;
         transfer(db, &record.branch, &record.thread, &runs)?;
-        if let Some(goal) = &record.goal {
-            goals::restore(&app.root, &record.thread, goal)?;
-        }
         db.execute(
             "DELETE FROM threads WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM runs WHERE thread=?1)",
             [&record.branch],

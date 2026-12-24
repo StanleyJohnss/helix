@@ -32,9 +32,6 @@ mod copies;
 mod fixture;
 mod folders;
 mod followups;
-mod goals;
-#[cfg(test)]
-mod goals_tests;
 mod guidance;
 mod history;
 mod inference;
@@ -45,6 +42,8 @@ mod policy;
 mod power;
 mod research;
 mod rewind;
+#[cfg(test)]
+mod rewind_tests;
 mod runtime;
 mod scratch;
 mod sources;

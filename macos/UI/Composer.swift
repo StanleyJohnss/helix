@@ -152,12 +152,10 @@ struct HelixComposer: View {
         let answering = question.map { !collapsed($0.recordID).wrappedValue } ?? false
         let tight = availableHeight < 460
         let extra = (session.otherAccount ? 30.0 : 0) + (session.followups.isEmpty ? 0 : queueHeight + 8)
-            + (session.goal == nil && draft.goal == nil ? 0 : 40)
         let answerHeight = min(248, max(58, availableHeight - extra - 288))
         let editor = min(editorHeight, max(type.size + 8, availableHeight - extra - (question == nil ? 270 : 360)))
         VStack(spacing: 8) {
             if !session.followups.isEmpty { queuedMessages }
-            HelixGoalStrip(session: session, draft: draft, availableHeight: availableHeight)
             if session.otherAccount {
                 HStack {
                     Text("This chat uses another ChatGPT account.")
@@ -305,7 +303,6 @@ struct HelixComposer: View {
                 panel.prompt = "Attach"
                 if panel.runModal() == .OK { attach(panel.urls) }
             }
-            HelixGoalButton(session: session, draft: draft)
 
             Spacer(minLength: 4)
 

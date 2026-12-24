@@ -78,25 +78,6 @@ fn objects() -> Vec<Value> {
         .collect()
 }
 
-/// A criterion "quote:words" passes citing those words, so a test decides
-/// whether the citation exists. Anything else fails.
-fn verdicts(input: &str) -> Result<String> {
-    let list = input
-        .lines()
-        .find_map(|line| line.strip_prefix("Criteria: "))
-        .context("Missing criteria")?;
-    let list: Vec<Value> = serde_json::from_str(list)?;
-    let results: Vec<Value> = list
-        .iter()
-        .map(|c| {
-            let quote = s(&c["criterion"]).strip_prefix("quote:");
-            json!({"id":c["id"],"verdict":if quote.is_some() {"pass"} else {"fail"},
-                "evidence":quote.unwrap_or_default(),"reason":"Fixture"})
-        })
-        .collect();
-    Ok(json!({"results":results}).to_string())
-}
-
 pub async fn response(
     app: &App,
     r: &Run,
@@ -114,12 +95,7 @@ pub async fn response(
     )?
     .unwrap_or_default();
     let mut output = vec![];
-    if public && s(&request["instructions"]).starts_with(goals::JUDGE) {
-        output.push(message(
-            &verdicts(s(&request["input"][0]["content"]))?,
-            "final_answer",
-        ));
-    } else if public {
+    if public {
         let topic = required(&request["input"][0], "content")?;
         ensure!(
             request["input"] == json!([{"role":"user","content":topic}]),

@@ -3,7 +3,7 @@ import SwiftUI
 
 struct HelixRow: Identifiable {
     enum Kind {
-        case user, said, step, asked, note, summary, answer, research, question, artifact, error, wake, halt, tail, goal
+        case user, said, step, asked, note, summary, answer, research, question, artifact, error, wake, halt, tail
         case header(disclosure: Bool)
         case agent(HelixActivityItem)
         case returned(HelixActivityItem)
@@ -257,7 +257,6 @@ struct HelixRow: Identifiable {
                 case "answer" where isRoot: add(visible ? .said : .user, key, event)
                 case "assistant" where isRoot: add(.answer, key, event)
                 case "error": add(.error, key, event, detail: !isRoot)
-                case "goal" where isRoot: add(.goal, key, event)
                 case "ask":
                     let question = data.string("question", data.string("question_id"))
                     if let match = answers.first(where: { $0.recordID == question }) {
@@ -693,8 +692,6 @@ struct HelixRow: Identifiable {
             }
         case .summary:
             HelixReasoningSummary(event: item)
-        case .goal:
-            HelixGoalCard(event: item)
         case .note, .answer:
             let data = item.object("data")
             HelixMarkdown(text: item.string("text"), citations: data.rows("citations"),
