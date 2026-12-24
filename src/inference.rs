@@ -209,7 +209,7 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
             " Project Git is read-only."
         });
     } else {
-        instructions.push_str("Commands use the owner's files, environment and network. Use extensions to discover and read available skills. Prefer web_search when available. Cite verified links beside claims.");
+        instructions.push_str("Commands use the owner's files, environment and network. Use extensions to discover and read available skills. Prefer web_search when available. Cite verified links beside claims. Cite documents as Markdown links with the returned link. Open a result with document show when it matters.");
     }
     let settings = config::load(&app.root);
     let (window, source) = window_size(r.model.as_deref(), r.context_window, &settings);

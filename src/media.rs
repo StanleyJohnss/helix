@@ -179,7 +179,15 @@ async fn refused_media_keeps_the_chat_usable_and_the_other_modality_intact() -> 
     std::fs::write(&video, b"....ftypisom")?;
     let files = uploads::capture(&app.root, &r.cwd, &json!({"files":[audio,video]}))?;
     app.transaction(|db| {
-        uploads::record(&r, db, &app.root, "media", "Keep this message.", &files)?;
+        uploads::record(
+            &r,
+            db,
+            &app.root,
+            "media",
+            "Keep this message.",
+            &files,
+            &[],
+        )?;
         let request = inference::request(&r, db, &app)?;
         let input = request["input"].as_array().unwrap();
         let attached = Attachments::from_input(input);

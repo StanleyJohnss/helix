@@ -41,9 +41,9 @@ pub fn text(args: &Value) -> Result<&str> {
     let value = args["text"].as_str().unwrap_or_default();
     ensure!(
         !value.trim().is_empty()
-            || args["files"]
-                .as_array()
-                .is_some_and(|files| !files.is_empty()),
+            || ["files", "context"]
+                .iter()
+                .any(|key| { args[*key].as_array().is_some_and(|items| !items.is_empty()) }),
         "Enter a message or add an attachment."
     );
     ensure!(value.len() <= 256 * 1024, "Message exceeds 256 KiB");
@@ -148,14 +148,21 @@ pub fn record(
     key: &str,
     text: &str,
     files: &[Upload],
+    selected: &[Value],
 ) -> Result<String> {
     let memory = r.history(db, root);
-    if files.is_empty() {
+    if files.is_empty() && selected.is_empty() {
         return memory.user(key, text);
     }
-    let mut parts = vec![
-        json!({"type":"input_text","text":if text.trim().is_empty() {"Attachments"} else {text}}),
-    ];
+    let mut parts = Vec::new();
+    if !text.trim().is_empty() {
+        parts.push(json!({"type":"input_text","text":text}));
+    } else if !files.is_empty() {
+        parts.push(json!({"type":"input_text","text":"Attachments"}));
+    }
+    if !selected.is_empty() {
+        parts.push(json!({"type":"input_text","text":documents::context::render(selected)}));
+    }
     // Keep upload labels next to their bodies. Replay uses the source ID to
     // compact and restore an individual body without losing user instructions.
     for (index, item) in files.iter().enumerate() {
@@ -211,6 +218,7 @@ pub fn include(
     r: &Run,
     source: &str,
     text: &str,
+    selected: &[Value],
 ) -> Result<String> {
     let mut statement = db.prepare_cached(
         "SELECT path,body FROM pending_uploads WHERE run=? AND source=? ORDER BY position",
@@ -223,7 +231,8 @@ pub fn include(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let id = record(r, db, &app.root, &format!("signal:{source}"), text, &files)?;
+    let key = format!("signal:{source}");
+    let id = record(r, db, &app.root, &key, text, &files, selected)?;
     discard(db, &r.id, source)?;
     Ok(id)
 }
