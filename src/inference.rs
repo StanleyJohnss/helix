@@ -498,7 +498,12 @@ pub async fn respond(
             fixture["input_tokens"].as_i64(),
             fixture["output_tokens"].as_i64(),
             fixture["input_tokens_details"]["cached_tokens"].as_i64(),
-            i64::from(fixture.is_null()),
+            // Like Attempts, count a request that lacks any of the three.
+            i64::from(
+                fixture["input_tokens"].is_null()
+                    || fixture["output_tokens"].is_null()
+                    || fixture["input_tokens_details"]["cached_tokens"].is_null(),
+            ),
         )
     } else {
         (

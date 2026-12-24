@@ -7,6 +7,8 @@ mod oauth;
 mod state;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+#[cfg(feature = "fixture")]
+pub use chat::wire;
 pub use chat::{Interruption, interruption, rejected_media};
 use chrono::Utc;
 use net::Http;
