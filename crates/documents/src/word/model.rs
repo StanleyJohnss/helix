@@ -729,6 +729,13 @@ impl<'a, 'd> Builder<'a, 'd> {
                     pieces.push(props.run(&para.text[atom.range.clone()]));
                 }
             }
+            // An object's run carries the marker `read` prints for it.
+            if atom.kind == Kind::Object {
+                let marker = self.doc.marker(atom.node);
+                if let Some(run) = pieces.first_mut().filter(|_| !marker.is_empty()) {
+                    run.insert("mark".into(), marker.into());
+                }
+            }
             for mut run in pieces {
                 if let Some(link) = &link {
                     run.insert("link".into(), link.clone().into());
@@ -882,6 +889,8 @@ fn push_run(out: &mut Vec<Map<String, Value>>, run: Map<String, Value>) {
     if let Some(last) = out.last_mut()
         && !run.contains_key("img")
         && !last.contains_key("img")
+        // Two objects stay two runs, even if they read alike.
+        && !run.contains_key("mark")
         && last.len() == run.len()
         && run.iter().all(|(k, v)| k == "t" || last.get(k) == Some(v))
     {

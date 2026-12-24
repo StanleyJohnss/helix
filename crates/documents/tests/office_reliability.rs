@@ -615,9 +615,475 @@ fn text_that_begins_like_a_note_number_is_not_swallowed() {
 #[test]
 fn restoring_a_table_before_a_paragraph_adds_no_blank_one() {
     let cell = "<w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc>";
-    let line = |t: &str| format!("<w:p><w:r><w:t>{t}</w:t></w:r></w:p>");
-    let table = format!("<w:tbl><w:tr>{cell}</w:tr></w:tbl>");
-    let before = word(&format!("{}{table}{}", line("one"), line("two")));
-    let after = word(&format!("{}{}", line("one"), line("two")));
-    assert_eq!(text(&reverted(docx(), &before, &after)), text(&before));
+    let line = "<w:p><w:r><w:t>two</w:t></w:r></w:p>";
+    let bytes = word(&format!("<w:tbl><w:tr>{cell}</w:tr></w:tbl>{line}"));
+    let restore = json!({"at": "p=1", "insert": "after", "text": "| b |\n|---|\n"});
+    let out = edit(docx(), &bytes, &[change(restore)]).unwrap();
+    // One paragraph between the tables, and only the one that was there after.
+    assert_eq!(part(&out, "word/document.xml").matches("<w:p/>").count(), 1);
+}
+
+const NOTE: &str = "<w:r><w:footnoteReference w:id=\"2\"/></w:r>";
+const SECOND: &str = "<w:r><w:footnoteReference w:id=\"3\"/></w:r>";
+const MATH: &str = "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><m:r><m:t>x=1</m:t></m:r></m:oMath>";
+const SHAPE: &str = "<w:r><w:pict/></w:r>";
+
+fn picture(id: &str) -> String {
+    format!(
+        "<w:drawing><wp:inline xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><wp:docPr id=\"1\" name=\"Logo\"/><a:blip r:embed=\"{id}\"/></wp:inline></w:drawing>"
+    )
+}
+
+fn run(text: &str) -> String {
+    format!("<w:r><w:t xml:space=\"preserve\">{text}</w:t></w:r>")
+}
+
+fn line(body: &str) -> Vec<u8> {
+    word(&format!("<w:p>{body}</w:p>"))
+}
+
+/// What read shows of the first paragraph.
+fn first(bytes: &[u8]) -> String {
+    let all = text(bytes);
+    let line = all.strip_prefix("[p=1] ").unwrap();
+    line.strip_suffix('\n').unwrap().to_owned()
+}
+
+fn retyped(body: &str, new: &str) -> String {
+    first(&set(&line(body), "p=1", new))
+}
+
+/// The text of the text elements alone.
+fn own(bytes: &[u8]) -> String {
+    let xml = part(bytes, "word/document.xml");
+    xml.split("<w:t")
+        .skip(1)
+        .filter(|rest| rest.starts_with(['>', ' ']))
+        .map(|rest| {
+            let rest = rest.split_once('>').unwrap().1;
+            rest.split_once("</w:t>").unwrap().0
+        })
+        .collect()
+}
+
+#[test]
+fn typed_characters_are_never_taken_for_part_of_an_object() {
+    let sales = format!("{}{NOTE}", run("Sales in 2020"));
+    assert_eq!(retyped(&sales, "Sales in 2021"), "Sales in 2021[^1]");
+    assert_eq!(retyped(&sales, "Sales in 20211"), "Sales in 20211[^1]");
+    assert_eq!(retyped(&sales, "Sales in 20201"), "Sales in 2020[^1]");
+    let see = format!("{}{SHAPE}{}{NOTE}", run("See "), run(" ok"));
+    assert_eq!(
+        retyped(&see, "See [drawing] fine1"),
+        "See [drawing] fine[^1]"
+    );
+    let chart = format!("{}{SHAPE}", run("Our results "));
+    assert_eq!(
+        retyped(&chart, "Our winning results"),
+        "Our winning results[drawing]"
+    );
+}
+
+#[test]
+fn a_private_use_character_is_ordinary_text() {
+    let mac = format!("{}{NOTE}", run("Buy a Mac"));
+    for new in [
+        "Buy a Mac[^1] by \u{f8ff} now",
+        "Buy a \u{f8ff} Mac today[^1]",
+    ] {
+        assert_eq!(retyped(&mac, new), new);
+    }
+}
+
+#[test]
+fn a_marker_typed_as_text_is_not_the_note() {
+    let body = format!("{}{NOTE}", run("Use [^1] syntax"));
+    let out = set(&line(&body), "p=1", "Use [^1] syntax!1");
+    assert_eq!(own(&out), "Use [^1] syntax!1");
+    let body = format!("{}{NOTE}{}", run("Use [^1]"), run(" here"));
+    assert_eq!(retyped(&body, "Use [^1] here"), "Use [^1][^1] here");
+}
+
+#[test]
+fn text_typed_beside_an_object_goes_where_it_was_typed() {
+    let shared = "<w:r><w:t>abc</w:t><w:footnoteReference w:id=\"2\"/><w:t>def</w:t></w:r>";
+    assert_eq!(retyped(shared, "abc[^1]Xdef"), "abc[^1]Xdef");
+    let ahead = format!("<w:r><w:tab/>{}<w:t>def</w:t></w:r>", picture("p"));
+    assert_eq!(
+        retyped(&ahead, "\tX[image: Logo]def"),
+        "\tX[image: Logo]def"
+    );
+    let math = format!("{}{MATH}", run("Let "));
+    assert_eq!(
+        retyped(&math, "Let [equation: x=1] hold"),
+        "Let [equation: x=1] hold"
+    );
+    assert_eq!(retyped(&math, "Let x=1 hold"), "Let [equation: x=1] hold");
+}
+
+#[test]
+fn a_note_does_not_cut_a_word_in_half_formatting() {
+    let bold = "<w:r><w:rPr><w:b/></w:rPr><w:t>red</w:t></w:r>";
+    let body = format!("{}{bold}{}{NOTE}", run("The "), run(" car"));
+    let out = set(&line(&body), "p=1", "The hired car[^1]");
+    let xml = part(&out, "word/document.xml");
+    assert!(xml.contains(">hired</w:t>"), "{xml}");
+}
+
+#[test]
+fn a_slide_number_field_does_not_take_the_text_typed_after_it() {
+    let path = Path::new("a.pptx");
+    let deck = create(
+        path,
+        &json!({"slides": [{"title": "T", "body": "b"}]}),
+        &no_images,
+    )
+    .unwrap();
+    let slide = part(&deck, "ppt/slides/slide1.xml").replace(
+        "<a:t>b</a:t></a:r>",
+        "<a:t>Page </a:t></a:r><a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}\" type=\"slidenum\"><a:t>3</a:t></a:fld>",
+    );
+    let deck = with(&deck, &[("ppt/slides/slide1.xml", &slide)]);
+    let typed = json!({"at": "slide=1&shape=3", "text": "Page 3 of 10"});
+    let out = edit(path, &deck, &[change(typed)]).unwrap();
+    let slide = part(&out, "ppt/slides/slide1.xml");
+    assert!(slide.contains("<a:t>3</a:t></a:fld>"), "{slide}");
+}
+
+/// Every revert offered for `after` brings `before` back.
+fn honest(before: &[u8], after: &[u8]) -> usize {
+    let differences = compare(docx(), before, after).unwrap();
+    assert!(!differences.is_empty(), "{}", text(before));
+    let changes: Vec<Change> = differences
+        .iter()
+        .filter_map(|d| d.revert.clone())
+        .collect();
+    let offered = changes.len();
+    if offered > 0 {
+        let back = edit(docx(), after, &changes).unwrap();
+        assert!(compare(docx(), before, &back).unwrap().is_empty());
+    }
+    offered
+}
+
+#[test]
+fn an_undo_is_offered_only_if_it_brings_the_content_back() {
+    let claim = run("Claim");
+    let pictured = format!("<w:r>{}</w:r>{claim}", picture("p"));
+    let cell =
+        |body: &str| format!("<w:tbl><w:tr><w:tc><w:p>{body}</w:p></w:tc></w:tr></w:tbl><w:p/>");
+    let other = MATH.replace("x=1", "x=2");
+    for (before, after) in [
+        (line(&format!("{claim}{NOTE}")), line(&claim)),
+        (line(&pictured), line(&run("Claims now"))),
+        (word(&cell(&pictured)), word(&cell(&claim))),
+        (
+            line(&format!("{claim}{MATH}")),
+            line(&format!("{claim}{other}")),
+        ),
+    ] {
+        assert_eq!(honest(&before, &after), 0);
+    }
+    let noted = format!("{claim}{NOTE}");
+    let changed = format!("{}{NOTE}", run("Claims"));
+    assert_eq!(honest(&line(&noted), &line(&changed)), 1);
+}
+
+#[test]
+fn compare_sees_what_pictures_and_links_point_at() {
+    // Two pictures with one name and different contents.
+    let kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let relate = |bytes: &[u8]| {
+        let rels = part(bytes, "word/_rels/document.xml.rels").replace(
+            "</Relationships>",
+            &format!("<Relationship Id=\"p1\" Type=\"{kind}/image\" Target=\"media/one.png\"/><Relationship Id=\"p2\" Type=\"{kind}/image\" Target=\"media/two.png\"/><Relationship Id=\"l1\" Type=\"{kind}/hyperlink\" Target=\"http://a.example/\" TargetMode=\"External\"/><Relationship Id=\"l2\" Type=\"{kind}/hyperlink\" Target=\"http://b.example/\" TargetMode=\"External\"/></Relationships>"),
+        );
+        with(
+            bytes,
+            &[
+                ("word/_rels/document.xml.rels", &rels),
+                ("word/media/one.png", "one"),
+                ("word/media/two.png", "two"),
+            ],
+        )
+    };
+    let shown = |id: &str| relate(&line(&format!("<w:r>{}</w:r>", picture(id))));
+    let link = |id: &str| {
+        relate(&line(&format!(
+            "<w:hyperlink r:id=\"{id}\">{}</w:hyperlink>",
+            run("s")
+        )))
+    };
+    let plain = relate(&line(&run("s")));
+    for (before, after) in [
+        (shown("p1"), shown("p2")),
+        (link("l1"), link("l2")),
+        (link("l1"), plain),
+    ] {
+        assert_eq!(honest(&before, &after), 0);
+    }
+}
+
+#[test]
+fn a_renumbered_note_is_not_a_change() {
+    let notes = |bytes: &[u8], id: u32| {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        let footnotes = format!(
+            "<w:footnotes xmlns:w=\"{w}\"><w:footnote w:id=\"{id}\"><w:p><w:r><w:t>Source.</w:t></w:r></w:p></w:footnote></w:footnotes>"
+        );
+        let rels = part(bytes, "word/_rels/document.xml.rels").replace(
+            "</Relationships>",
+            "<Relationship Id=\"fn\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes\" Target=\"footnotes.xml\"/></Relationships>",
+        );
+        with(
+            bytes,
+            &[
+                ("word/_rels/document.xml.rels", &rels),
+                ("word/footnotes.xml", &footnotes),
+            ],
+        )
+    };
+    let body = |id: u32| {
+        format!(
+            "{}<w:r><w:footnoteReference w:id=\"{id}\"/></w:r>",
+            run("A")
+        )
+    };
+    let before = notes(&line(&body(2)), 2);
+    let after = notes(&line(&body(7)), 7);
+    assert!(compare(docx(), &before, &after).unwrap().is_empty());
+}
+
+#[test]
+fn a_deleted_table_is_not_restored_with_an_extra_column() {
+    let kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let keep = format!("<w:p>{}</w:p>", run("keep"));
+    let cell = format!(
+        "<w:tc><w:p><w:hyperlink r:id=\"l\">{}</w:hyperlink></w:p></w:tc>",
+        run("L")
+    );
+    let relate = |bytes: &[u8]| {
+        let rels = part(bytes, "word/_rels/document.xml.rels").replace(
+            "</Relationships>",
+            &format!("<Relationship Id=\"l\" Type=\"{kind}/hyperlink\" Target=\"http://a.example/?q=a|b\" TargetMode=\"External\"/></Relationships>"),
+        );
+        with(bytes, &[("word/_rels/document.xml.rels", &rels)])
+    };
+    let before = relate(&word(&format!(
+        "{keep}<w:tbl><w:tr>{cell}</w:tr></w:tbl>{keep}"
+    )));
+    let after = relate(&word(&format!("{keep}{keep}")));
+    assert_eq!(honest(&before, &after), 0);
+}
+
+#[test]
+fn a_rewritten_part_keeps_its_byte_order_mark() {
+    let bytes = line(&run("Alpha"));
+    let marked = format!("\u{feff}{}", part(&bytes, "word/document.xml"));
+    let bytes = with(&bytes, &[("word/document.xml", &marked)]);
+    let out = set(&bytes, "p=1", "Beta");
+    assert!(part(&out, "word/document.xml").starts_with("\u{feff}<"));
+}
+
+#[test]
+fn the_viewer_learns_the_marker_of_every_object_run() {
+    let body = format!("{}{NOTE}{SECOND}{MATH}{MATH}{SHAPE}{SHAPE}", run("A"));
+    let model = helix_documents::open(docx(), &line(&body)).unwrap().model;
+    let runs = model["blocks"][0]["runs"].as_array().unwrap();
+    let marks: Vec<&str> = runs.iter().filter_map(|r| r["mark"].as_str()).collect();
+    assert_eq!(
+        marks,
+        [
+            "[^1]",
+            "[^2]",
+            "[equation: x=1]",
+            "[equation: x=1]",
+            "[drawing]",
+            "[drawing]"
+        ]
+    );
+}
+
+fn slides(count: usize) -> Vec<u8> {
+    let slides: Vec<_> = (0..count)
+        .map(|i| json!({"title": i.to_string(), "body": "b", "notes": "n"}))
+        .collect();
+    create(Path::new("a.pptx"), &json!({"slides": slides}), &no_images).unwrap()
+}
+
+fn relationship(bytes: &[u8], rels: &str) -> String {
+    part(bytes, rels).replace(
+        "</Relationships>",
+        "<Relationship Id=\"rId99\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"../slides/slide1.xml\"/></Relationships>",
+    )
+}
+
+fn without_first(deck: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let gone = change(json!({"at": "slide=1", "delete": true}));
+    edit(Path::new("a.pptx"), deck, &[gone])
+}
+
+#[test]
+fn deleting_a_slide_leaves_no_dangling_link() {
+    let deck = slides(2);
+    let master = "ppt/slideMasters/slideMaster1.xml";
+    let rels = "ppt/slideMasters/_rels/slideMaster1.xml.rels";
+    let shape = "<p:sp><p:nvSpPr><p:cNvPr id=\"77\" name=\"Home\"><a:hlinkClick r:id=\"rId99\"/></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp></p:spTree>";
+    let linked = with(
+        &deck,
+        &[
+            (rels, &relationship(&deck, rels)),
+            (master, &part(&deck, master).replace("</p:spTree>", shape)),
+        ],
+    );
+    assert!(without_first(&linked).is_err());
+
+    // A relationship nothing uses goes with the slide it pointed at.
+    let mut zip = zip::ZipArchive::new(Cursor::new(&deck[..])).unwrap();
+    let notes = (0..zip.len())
+        .map(|i| zip.by_index(i).unwrap().name().to_owned())
+        .filter(|n| n.starts_with("ppt/notesSlides/_rels/"))
+        .find(|n| part(&deck, n).contains("slide2.xml"))
+        .unwrap();
+    let linked = with(&deck, &[(&notes, &relationship(&deck, &notes))]);
+    let out = without_first(&linked).unwrap();
+    assert!(!part(&out, &notes).contains("slide1.xml"));
+}
+
+#[test]
+fn a_new_slide_id_is_above_the_ids_sections_list() {
+    let deck = slides(1);
+    let section = "<p:extLst><p:ext uri=\"{521415D9-36F7-43E2-AB2F-B90AF26B5E84}\"><p14:sectionLst xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\"><p14:section name=\"A\" id=\"{6A1B3C1E-0000-4000-8000-000000000001}\"><p14:sldIdLst><p14:sldId id=\"256\"/><p14:sldId id=\"900\"/></p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst></p:presentation>";
+    let presentation = part(&deck, "ppt/presentation.xml").replace("</p:presentation>", section);
+    let deck = with(&deck, &[("ppt/presentation.xml", &presentation)]);
+    let added = json!({"at": "slide=1", "insert": "after", "text": "X"});
+    let out = edit(Path::new("a.pptx"), &deck, &[change(added)]).unwrap();
+    let presentation = part(&out, "ppt/presentation.xml");
+    assert!(
+        presentation.contains("<p:sldId id=\"901\""),
+        "{presentation}"
+    );
+}
+
+/// A paragraph of text with objects in it, some sharing a run with text.
+fn around(objects: &[usize], text: &[String], shared: &[bool]) -> Vec<u8> {
+    let drawing = picture("p");
+    let inner = [
+        "<w:footnoteReference w:id=\"2\"/>",
+        "<w:footnoteReference w:id=\"3\"/>",
+        "<w:pict/>",
+        drawing.as_str(),
+    ];
+    let mut body = String::new();
+    let mut open = String::new();
+    for (i, stretch) in text.iter().enumerate() {
+        open += &format!("<w:t xml:space=\"preserve\">{stretch}</w:t>");
+        let Some(&object) = objects.get(i) else { break };
+        match inner.get(object) {
+            Some(object) if shared[i] => open += object,
+            Some(object) => {
+                body += &format!("<w:r>{open}</w:r><w:r>{object}</w:r>");
+                open.clear();
+            }
+            None => {
+                body += &format!("<w:r>{open}</w:r>{MATH}");
+                open.clear();
+            }
+        }
+    }
+    line(&format!("{body}<w:r>{open}</w:r>"))
+}
+
+/// The objects of the first paragraph, in order.
+fn order(bytes: &[u8]) -> Vec<String> {
+    let xml = part(bytes, "word/document.xml");
+    let mut found: Vec<(usize, &str)> = [
+        "footnoteReference w:id=\"2\"",
+        "footnoteReference w:id=\"3\"",
+        "<w:pict",
+        "<w:drawing",
+        "<m:oMath ",
+    ]
+    .iter()
+    .flat_map(|o| xml.match_indices(o))
+    .collect();
+    found.sort_unstable();
+    found.into_iter().map(|f| f.1.to_owned()).collect()
+}
+
+/// What the viewer showed before it sent markers.
+fn viewed(bytes: &[u8]) -> String {
+    let model = helix_documents::open(docx(), bytes).unwrap().model;
+    let runs = model["blocks"][0]["runs"].as_array().unwrap();
+    runs.iter()
+        .filter(|r| r["img"].is_null())
+        .map(|r| r["t"].as_str().unwrap_or_default())
+        .collect()
+}
+
+/// Typed words. None is a bare note number or a literal marker, which text
+/// alone can't tell apart from the note.
+const AROUND: &[&str] = &[
+    "Sales ",
+    "in ",
+    "2020 ",
+    "rose ",
+    "10",
+    "drawing ",
+    "\u{f8ff} ",
+    "profit",
+    ".",
+];
+
+#[test]
+fn seeded_text_around_objects_is_kept_in_all_three_forms() {
+    let count: u64 = std::env::var("HELIX_OFFICE_SEEDS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(400);
+    for start in 0..count {
+        let mut seed = Seed(start);
+        let mut objects = Vec::new();
+        for _ in 0..1 + seed.below(3) {
+            let object = seed.below(5);
+            if !objects.contains(&object) {
+                objects.push(object);
+            }
+        }
+        let shared: Vec<bool> = objects.iter().map(|_| seed.below(2) == 0).collect();
+        let words = |seed: &mut Seed| -> String {
+            (0..1 + seed.below(3)).map(|_| seed.pick(AROUND)).collect()
+        };
+        let old: Vec<String> = (0..=objects.len()).map(|_| words(&mut seed)).collect();
+        let before = around(&objects, &old, &shared);
+        for form in ["markers", "none", "viewer"] {
+            let mut new = old.clone();
+            // The old viewer's text names a note only beside an unchanged
+            // neighbour, so change one stretch there.
+            let only = seed.below(new.len());
+            for (i, stretch) in new.iter_mut().enumerate() {
+                if i == only || form != "viewer" && seed.below(2) == 0 {
+                    *stretch = words(&mut seed);
+                    // Digits typed against a note number would read as one
+                    // longer number in the old viewer's text.
+                    if form == "viewer" {
+                        *stretch = stretch.replace("2020", "year").replace("10", "ten");
+                    }
+                }
+            }
+            let want = around(&objects, &new, &shared);
+            let typed = match form {
+                "markers" => first(&want),
+                "none" => new.concat(),
+                _ => viewed(&want),
+            };
+            let out = set(&before, "p=1", &typed);
+            let context = || format!("seed {start} {form}: {} -> {typed:?}", first(&before));
+            assert_eq!(own(&out), new.concat(), "{}: {}", context(), first(&out));
+            assert_eq!(order(&out), order(&before), "{}", context());
+            if form == "markers" {
+                assert_eq!(first(&out), first(&want), "{}", context());
+            }
+        }
+    }
 }

@@ -2,66 +2,204 @@
 use super::markdown::{self, Block, Span, escape};
 use super::model::Numbering;
 use super::para::{Dialect, Kind, Para};
-use super::{Doc, cell_at, label_marker, paragraphs, rows};
-use crate::package::{Node, diff_deadline, diff_ops};
+use super::{Doc, label_marker, paragraphs, related, rows};
+use crate::package::{Node, Rel, diff_deadline, diff_ops};
 use crate::{Change, Difference, Location, address::Place};
 use anyhow::Result;
 use similar::{DiffOp, TextDiff};
+use std::collections::{BTreeMap, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
+
+/// A paragraph or a cell as far as a text change can restore it.
+struct Side {
+    /// The text `edit` sees, without object markers.
+    text: String,
+    /// The text between one object marker and the next, in every paragraph.
+    stretches: Vec<String>,
+    markers: Vec<String>,
+    /// What pictures, notes and equations hold, which no text change brings
+    /// back.
+    objects: String,
+    /// Where the links lead.
+    links: Vec<String>,
+}
+
+impl Side {
+    /// This text with the objects named as `other`, the version being edited,
+    /// names them. Only for versions with the same objects.
+    fn typed(&self, other: &Side) -> String {
+        let mut out = String::new();
+        for (i, stretch) in self.stretches.iter().enumerate() {
+            out.push_str(stretch);
+            if i + 1 < self.stretches.len() {
+                out.push_str(other.markers.get(i).map_or("", String::as_str));
+            }
+        }
+        out
+    }
+
+    fn restores(&self, new: &Side) -> bool {
+        self.stretches != new.stretches && self.objects == new.objects && self.links == new.links
+    }
+}
+
+struct Cell {
+    at: (usize, usize),
+    side: Side,
+    /// Without nested tables and text boxes, which have no address.
+    simple: bool,
+}
 
 struct Entry {
     table: bool,
-    /// Text of a paragraph, or of each cell with its row and column.
-    text: String,
-    /// The text with object markers, which puts typed text on the right side
-    /// of each object.
-    shown: String,
-    /// Pictures, notes and breaks, which no text change can bring back.
-    objects: String,
-    cells: Vec<((usize, usize), String)>,
-    /// `shown` for each of the cells.
-    shown_cells: Vec<String>,
+    side: Side,
+    cells: Vec<Cell>,
+    boxed: bool,
     /// What the text looks like, to notice formatting changes.
     format: String,
     /// Markdown that restores a removed block. `None` if it would lose an object.
     source: Option<String>,
 }
 
-/// The text that `edit` sees, without object markers.
-fn plain(node: &Node) -> String {
-    paragraphs(node)
-        .iter()
-        .map(|p| Para::read(p, Dialect::Word).text)
-        .collect::<Vec<_>>()
-        .join("\n")
+/// Resolves what a document's objects and links point at.
+struct Targets<'a, 'd> {
+    doc: &'d Doc<'a>,
+    rels: Vec<Rel>,
+    /// The text of each footnote and endnote, by reference tag and ID.
+    notes: BTreeMap<(String, String), String>,
+    parts: BTreeMap<String, u64>,
 }
 
-fn shown(doc: &Doc, node: &Node) -> String {
-    paragraphs(node)
-        .iter()
-        .map(|p| Para::read(p, Dialect::Word).shown(&|n| doc.marker(n)))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn objects(node: &Node) -> String {
-    let mut out = String::new();
-    for paragraph in paragraphs(node) {
-        for atom in &Para::read(paragraph, Dialect::Word).atoms {
-            if atom.kind == Kind::Object {
-                out.push_str(&format!(
-                    "{}{}{}{};",
-                    atom.node.tag,
-                    label_marker(atom.node),
-                    atom.node.attr("w:id").unwrap_or_default(),
-                    atom.node.attr("w:type").unwrap_or_default(),
-                ));
+impl<'a, 'd> Targets<'a, 'd> {
+    fn new(doc: &'d Doc<'a>) -> Result<Self> {
+        let mut notes = BTreeMap::new();
+        for (kind, note, reference) in [
+            ("footnotes", "w:footnote", "w:footnoteReference"),
+            ("endnotes", "w:endnote", "w:endnoteReference"),
+        ] {
+            let Some(part) = related(&doc.pkg, &doc.part, kind)? else {
+                continue;
+            };
+            for node in doc
+                .pkg
+                .xml(&part)?
+                .root
+                .kids
+                .iter()
+                .flat_map(|r| r.all(note))
+            {
+                if let Some(id) = node.attr("w:id") {
+                    notes.insert((reference.to_owned(), id.to_owned()), node.content());
+                }
             }
         }
+        Ok(Targets {
+            doc,
+            rels: doc.pkg.rels(&doc.part)?,
+            notes,
+            parts: BTreeMap::new(),
+        })
     }
-    out
+
+    fn link(&self, node: &Node) -> String {
+        match (node.attr("r:id"), node.attr("w:anchor")) {
+            (Some(id), anchor) => {
+                let target = self.rels.iter().find(|r| r.id == id);
+                format!(
+                    "{}#{}",
+                    target.map_or("", |r| r.target.as_str()),
+                    anchor.unwrap_or_default()
+                )
+            }
+            (None, Some(anchor)) => format!("#{anchor}"),
+            // A field instruction.
+            _ => node.attr("w:instr").unwrap_or_default().to_owned(),
+        }
+    }
+
+    /// The contents of everything an object points at.
+    fn referred(&mut self, node: &Node, out: &mut String) {
+        for (name, value) in &node.attrs {
+            if !name.starts_with("r:") {
+                continue;
+            }
+            let Some(rel) = self.rels.iter().find(|r| &r.id == value) else {
+                continue;
+            };
+            if rel.external {
+                out.push_str(&rel.target);
+                continue;
+            }
+            let pkg = &self.doc.pkg;
+            let hash = *self.parts.entry(rel.target.clone()).or_insert_with(|| {
+                let mut hasher = DefaultHasher::new();
+                pkg.read(&rel.target).ok().hash(&mut hasher);
+                hasher.finish()
+            });
+            out.push_str(&format!("{hash:x}"));
+        }
+        for kid in &node.kids {
+            self.referred(kid, out);
+        }
+    }
+
+    fn side(&mut self, node: &Node) -> Side {
+        let mut side = Side {
+            text: String::new(),
+            stretches: vec![String::new()],
+            markers: Vec::new(),
+            objects: String::new(),
+            links: Vec::new(),
+        };
+        for (i, paragraph) in paragraphs(node).into_iter().enumerate() {
+            if i > 0 {
+                side.text.push('\n');
+                if let Some(last) = side.stretches.last_mut() {
+                    last.push('\n');
+                }
+            }
+            let para = Para::read(paragraph, Dialect::Word);
+            side.text.push_str(&para.text);
+            let mut link = None;
+            for atom in &para.atoms {
+                if let Some(node) = atom.link
+                    && link != Some(node.span.start)
+                {
+                    link = Some(node.span.start);
+                    side.links.push(self.link(node));
+                }
+                if atom.kind != Kind::Object {
+                    if let Some(last) = side.stretches.last_mut() {
+                        last.push_str(&para.text[atom.range.clone()]);
+                    }
+                    continue;
+                }
+                let marker = self.doc.marker(atom.node);
+                if !marker.is_empty() {
+                    side.markers.push(marker);
+                    side.stretches.push(String::new());
+                }
+                let note = atom
+                    .node
+                    .attr("w:id")
+                    .and_then(|id| self.notes.get(&(atom.node.tag.clone(), id.to_owned())));
+                let content = note.cloned().unwrap_or_else(|| atom.node.content());
+                side.objects.push_str(&format!(
+                    "{}{}{}{content}",
+                    atom.node.tag,
+                    label_marker(atom.node),
+                    atom.node.attr("w:type").unwrap_or_default(),
+                ));
+                self.referred(atom.node, &mut side.objects);
+                side.objects.push(';');
+            }
+        }
+        side
+    }
 }
 
-fn format(doc: &Doc, node: &Node) -> String {
+fn format(targets: &Targets, node: &Node) -> String {
+    let doc = targets.doc;
     let mut out = String::new();
     for paragraph in paragraphs(node) {
         if let Some(ppr) = paragraph.child("w:pPr") {
@@ -72,16 +210,18 @@ fn format(doc: &Doc, node: &Node) -> String {
             }
         }
         // Splitting runs alone isn't a change.
-        let mut last = "";
+        let mut last = ("", String::new());
         for atom in &Para::read(paragraph, Dialect::Word).atoms {
             let rpr = atom
                 .run
                 .and_then(|r| r.child("w:rPr"))
                 .map_or("", |p| doc.xml.raw(p));
-            if !atom.range.is_empty() && rpr != last {
+            let link = atom.link.map_or_else(String::new, |l| targets.link(l));
+            if !atom.range.is_empty() && (rpr, &link) != (last.0, &last.1) {
                 out.push_str(rpr);
+                out.push_str(&link);
                 out.push_str(&atom.range.start.to_string());
-                last = rpr;
+                last = (rpr, link);
             }
         }
         out.push('\n');
@@ -189,7 +329,7 @@ fn line(prefix: &str, pieces: &[(String, Marks)]) -> Option<String> {
         .find(|source| reads_back(source))
 }
 
-fn source(doc: &Doc, numbering: &mut Numbering, node: &Node) -> Option<String> {
+fn source(doc: &Doc, rels: &[Rel], numbering: &mut Numbering, node: &Node) -> Option<String> {
     let keeps = |p: &Node| {
         !Para::read(p, Dialect::Word).has_objects()
             && p.find("w:fldChar").is_none()
@@ -198,7 +338,6 @@ fn source(doc: &Doc, numbering: &mut Numbering, node: &Node) -> Option<String> {
     if !paragraphs(node).into_iter().all(keeps) {
         return None;
     }
-    let rels = doc.pkg.rels(&doc.part).ok()?;
     let pieces = |p: &Node| -> Option<Vec<(String, Marks)>> {
         let (_, base, heading) = doc.styles.paragraph(p, &doc.theme);
         let para = Para::read(p, Dialect::Word);
@@ -255,20 +394,24 @@ fn source(doc: &Doc, numbering: &mut Numbering, node: &Node) -> Option<String> {
         return None;
     }
     let mut out = String::new();
+    let mut expected = Vec::new();
     for (r, row) in grid.iter().enumerate() {
-        let cells = row
-            .iter()
-            .map(|c| {
-                let mut all = Vec::new();
-                for (i, p) in paragraphs(c.node).into_iter().enumerate() {
-                    if i > 0 {
-                        all.push(("\n".to_owned(), Marks::default()));
-                    }
-                    all.extend(pieces(p)?);
+        let mut cells = Vec::new();
+        let mut reads = Vec::new();
+        for c in row {
+            let mut all = Vec::new();
+            for (i, p) in paragraphs(c.node).into_iter().enumerate() {
+                if i > 0 {
+                    all.push(("\n".to_owned(), Marks::default()));
                 }
-                line("", &all)
-            })
-            .collect::<Option<Vec<_>>>()?;
+                all.extend(pieces(p)?);
+            }
+            cells.push(line("", &all)?);
+            reads.push(characters(
+                all.iter().map(|(t, m)| (t.as_str(), m.link.as_deref())),
+            ));
+        }
+        expected.push(reads);
         out.push_str(&format!("| {} |\n", cells.join(" | ")));
         if r == 0 {
             out.push_str(&format!("|{}\n", "---|".repeat(row.len())));
@@ -276,42 +419,58 @@ fn source(doc: &Doc, numbering: &mut Numbering, node: &Node) -> Option<String> {
     }
     // Uneven rows would come back padded with cells the table didn't have.
     let even = grid.windows(2).all(|w| w[0].len() == w[1].len());
-    even.then_some(out)
+    // A `|` in a link would split its cell, so the whole table is read back.
+    let same = match markdown::parse(&out, false).as_slice() {
+        [Block::Table(rows)] => rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|spans| {
+                        characters(spans.iter().map(|s| (s.text.as_str(), s.link.as_deref())))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .eq(expected),
+        _ => false,
+    };
+    (even && same).then_some(out)
+}
+
+fn characters<'t>(
+    spans: impl Iterator<Item = (&'t str, Option<&'t str>)>,
+) -> Vec<(char, Option<String>)> {
+    spans
+        .flat_map(|(text, link)| text.chars().map(move |c| (c, link.map(str::to_owned))))
+        .collect()
 }
 
 fn entries(doc: &Doc) -> Result<Vec<Entry>> {
     let mut numbering = doc.numbering()?;
+    let mut targets = Targets::new(doc)?;
     doc.blocks()?
         .into_iter()
         .map(|node| {
             let table = node.tag == "w:tbl";
-            let cells = if table {
-                rows(node)
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(r, row)| {
-                        row.iter()
-                            .filter(|c| c.merge != Some(false))
-                            .map(move |c| ((r + 1, c.column + 1), c.node))
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            let shown_cells = cells.iter().map(|(_, cell)| shown(doc, cell)).collect();
-            let cells = cells
-                .into_iter()
-                .map(|(at, cell)| (at, plain(cell)))
-                .collect();
+            let mut cells = Vec::new();
+            if table {
+                for (r, row) in rows(node).iter().enumerate() {
+                    for c in row.iter().filter(|c| c.merge != Some(false)) {
+                        cells.push(Cell {
+                            at: (r + 1, c.column + 1),
+                            side: targets.side(c.node),
+                            simple: c.node.find("w:tbl").is_none()
+                                && c.node.find("w:txbxContent").is_none(),
+                        });
+                    }
+                }
+            }
             Ok(Entry {
                 table,
-                text: plain(node),
-                shown: shown(doc, node),
-                shown_cells,
-                objects: objects(node),
+                side: targets.side(node),
                 cells,
-                format: format(doc, node),
-                source: source(doc, &mut numbering, node),
+                boxed: node.find("w:txbxContent").is_some(),
+                format: format(&targets, node),
+                source: source(doc, &targets.rels, &mut numbering, node),
             })
         })
         .collect()
@@ -334,7 +493,7 @@ fn pair(old: &[Entry], new: &[Entry]) -> Vec<(usize, usize)> {
         }
         let ratio = TextDiff::configure()
             .deadline(deadline)
-            .diff_words(&old[i].text, &new[j].text)
+            .diff_words(&old[i].side.text, &new[j].side.text)
             .ratio();
         if ratio > 0.3 { ratio } else { 0.0 }
     };
@@ -377,77 +536,46 @@ fn text_change(at: String, text: &str) -> Change {
     }
 }
 
-fn changed(old: &Entry, new: &Entry, n: usize, new_doc: &Doc, out: &mut Vec<Difference>) {
+fn changed(old: &Entry, new: &Entry, n: usize, out: &mut Vec<Difference>) {
+    let difference = |at: String, label: String, old: &Side, new: &Side, restores: bool| {
+        let revert = restores.then(|| text_change(at.clone(), &old.typed(new)));
+        Difference {
+            at,
+            change: "changed",
+            before: Some(old.text.clone()),
+            after: Some(new.text.clone()),
+            label,
+            revert,
+        }
+    };
     if old.table && new.table {
         let same_shape = old.cells.len() == new.cells.len()
-            && old.cells.iter().zip(&new.cells).all(|(a, b)| a.0 == b.0);
-        if same_shape && old.shown_cells == new.shown_cells && old.objects != new.objects {
-            out.push(Difference {
-                at: at(n, None),
-                change: "changed",
-                before: Some(old.text.clone()),
-                after: Some(new.text.clone()),
-                label: format!("Table {} · objects", n + 1),
-                revert: None,
-            });
-        } else if same_shape {
-            let shown = old.shown_cells.iter().zip(&new.shown_cells);
-            for (((cell, before), (_, after)), (typed, now)) in
-                old.cells.iter().zip(&new.cells).zip(shown)
-            {
-                if typed != now {
-                    let location = at(n, Some(*cell));
-                    // Cells with nested tables can't be addressed line by line.
-                    let simple = new_doc
-                        .blocks()
-                        .ok()
-                        .and_then(|b| cell_at(b.get(n)?, cell.0, cell.1).ok())
-                        .is_some_and(|c| {
-                            c.find("w:tbl").is_none() && c.find("w:txbxContent").is_none()
-                        });
-                    out.push(Difference {
-                        revert: simple.then(|| {
-                            let same = old.objects == new.objects;
-                            text_change(location.clone(), if same { typed } else { before })
-                        }),
-                        at: location,
-                        change: "changed",
-                        before: Some(before.clone()),
-                        after: Some(after.clone()),
-                        label: format!("Table {} · R{}C{}", n + 1, cell.0, cell.1),
-                    });
-                }
+            && old.cells.iter().zip(&new.cells).all(|(a, b)| a.at == b.at);
+        if !same_shape {
+            let label = format!("Table {}", n + 1);
+            out.push(difference(at(n, None), label, &old.side, &new.side, false));
+            return;
+        }
+        for (before, after) in old.cells.iter().zip(&new.cells) {
+            let (a, b) = (&before.side, &after.side);
+            if a.stretches != b.stretches || a.objects != b.objects || a.links != b.links {
+                let (row, column) = before.at;
+                let label = format!("Table {} · R{row}C{column}", n + 1);
+                let restores = after.simple && a.restores(b);
+                out.push(difference(at(n, Some(before.at)), label, a, b, restores));
             }
-        } else {
-            out.push(Difference {
-                at: at(n, None),
-                change: "changed",
-                before: Some(old.text.clone()),
-                after: Some(new.text.clone()),
-                label: format!("Table {}", n + 1),
-                revert: None,
-            });
         }
         return;
     }
-    let typed = if old.objects == new.objects {
-        &old.shown
-    } else {
-        &old.text
-    };
-    let boxed = new_doc
-        .blocks()
-        .ok()
-        .and_then(|b| Some(b.get(n)?.find("w:txbxContent").is_some()))
-        .unwrap_or(true);
-    out.push(Difference {
-        at: at(n, None),
-        change: "changed",
-        before: Some(old.text.clone()),
-        after: Some(new.text.clone()),
-        label: format!("Paragraph {}", n + 1),
-        revert: (!boxed && old.shown != new.shown).then(|| text_change(at(n, None), typed)),
-    });
+    let label = format!("Paragraph {}", n + 1);
+    let restores = !new.boxed && old.side.restores(&new.side);
+    out.push(difference(
+        at(n, None),
+        label,
+        &old.side,
+        &new.side,
+        restores,
+    ));
 }
 
 pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
@@ -457,7 +585,11 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
     let new = entries(&new_doc)?;
     let keys = |e: &[Entry]| {
         e.iter()
-            .map(|e| format!("{}:{}:{}", u8::from(e.table), e.objects, e.shown))
+            .map(|e| {
+                let side = &e.side;
+                let text = side.stretches.join("\u{0}");
+                format!("{}:{}:{text}", u8::from(e.table), side.objects)
+            })
             .collect::<Vec<_>>()
     };
     let mut out = Vec::new();
@@ -469,8 +601,8 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
                     out.push(Difference {
                         at: at(n, None),
                         change: "changed",
-                        before: Some(old[i].text.clone()),
-                        after: Some(new[n].text.clone()),
+                        before: Some(old[i].side.text.clone()),
+                        after: Some(new[n].side.text.clone()),
                         label: format!("Paragraph {} · formatting", n + 1),
                         revert: None,
                     });
@@ -481,7 +613,7 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
         let pairs = pair(&old[a.clone()], &new[b.clone()]);
         for &(i, j) in &pairs {
             let n = b.start + j;
-            changed(&old[a.start + i], &new[n], n, &new_doc, &mut out);
+            changed(&old[a.start + i], &new[n], n, &mut out);
         }
         for i in 0..a.len() {
             if pairs.iter().any(|p| p.0 == i) {
@@ -502,7 +634,7 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
             out.push(Difference {
                 at: at(anchor.min(new.len().saturating_sub(1)), None),
                 change: "removed",
-                before: Some(entry.text.clone()),
+                before: Some(entry.side.text.clone()),
                 after: None,
                 label: format!("Removed before paragraph {}", position + 1),
                 revert: entry
@@ -526,7 +658,7 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
                 at: at(n, None),
                 change: "added",
                 before: None,
-                after: Some(new[n].text.clone()),
+                after: Some(new[n].side.text.clone()),
                 label: format!("Paragraph {}", n + 1),
                 revert: Some(Change {
                     at: Some(at(n, None)),

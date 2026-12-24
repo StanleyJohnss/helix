@@ -647,7 +647,15 @@ impl<'a> Package<'a> {
             match self.changed.get(&name) {
                 None => out.raw_copy_file(file)?,
                 Some(Some(bytes)) => {
+                    drop(file);
+                    // Parsing drops a byte order mark; the part keeps it.
+                    let mut head = [0; 3];
+                    let marked =
+                        zip.by_index(i)?.read_exact(&mut head).is_ok() && head == *b"\xef\xbb\xbf";
                     out.start_file(name, options())?;
+                    if marked && !bytes.starts_with(&head) {
+                        out.write_all(&head)?;
+                    }
                     out.write_all(bytes)?;
                 }
                 Some(None) => {}

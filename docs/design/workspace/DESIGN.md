@@ -31,7 +31,8 @@ Any location may add `&text=…`, the quoted words to highlight inside it. If a 
 `crates/documents` turns bytes into a JSON model for the viewer and into plain text with locations for Astra. Sizes are points, colors `#rrggbb`, indices in locations are 1-based. Absent fields mean the default. Image `src` is the name of a file in the document's `media` folder. A table cell has `col`, its grid column, when that differs from its position in the row.
 
 ```text
-run   = {t, b?, i?, u?, s?, code?, color?, hl?, size?, font?, link?, sup?, sub?, img?:{src,w,h,alt?}}
+run   = {t, b?, i?, u?, s?, code?, color?, hl?, size?, font?, link?, sup?, sub?, img?:{src,w,h,alt?}, mark?}
+        mark is what `read` prints for a note, picture, equation or labelled drawing; the viewer keeps such a run whole and sends mark in its place
 docx  = {kind:"docx", page:{w,h,top,right,bottom,left}, blocks:[block], header?:[block], footer?:[block], notes?:[{n,runs}], approximate?:[text]}
 block = {i, type:"p"|"h"|"li"|"table"|"break", level?, marker?, align?, indent?, before?, after?, fill?, runs?,
          widths?:[pt], rows?:[[{blocks:[block], col?, colspan?, rowspan?, fill?}]]}

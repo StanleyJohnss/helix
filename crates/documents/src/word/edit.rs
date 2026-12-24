@@ -1,11 +1,12 @@
-use super::para::{Dialect, Kind, Para, Step, diff, plan, rewrite, run, whole};
+use super::para::{Dialect, Kind, Para, Step, beside, diff, plan, rewrite, tokens, whole};
 use super::write::{Writer, body};
 use super::{Doc, cell_at, cell_blocks, markdown, paragraphs, place};
 use crate::address::Place;
-use crate::package::{Node, Splice, Xml, diff_ops, splice};
+use crate::package::{Node, Splice, Xml, splice};
 use crate::{Change, Location};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// Text edits gathered per paragraph, keyed by its position in the part.
 type Edits<'a> = BTreeMap<usize, (Para<'a>, Vec<(std::ops::Range<usize>, String)>)>;
@@ -24,152 +25,320 @@ fn has_section(node: &Node) -> bool {
     node.path(&["w:pPr", "w:sectPr"]).is_some()
 }
 
-/// Stands for one object while its paragraph is compared with new text.
-const OBJECT: char = '\u{f8ff}';
+/// An object a paragraph's text can name.
+struct Named {
+    atom: usize,
+    /// Where it sits in the editable text.
+    at: usize,
+    marker: String,
+    /// What the viewer showed for it, if that differs from the marker.
+    viewed: String,
+    /// The words next to it, with the spaces between, which show that a
+    /// number beside it is its own.
+    before: String,
+    after: String,
+}
 
-/// `text` with every marker the paragraph reads with turned into `OBJECT`,
-/// if it names them all, in order.
-fn marked(doc: &Doc, para: &Para, text: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut rest = text;
-    let mut found = false;
-    for atom in para.atoms.iter().filter(|a| a.kind == Kind::Object) {
-        let mark = doc.marker(atom.node);
-        if mark.is_empty() {
-            continue;
+impl Named {
+    /// Whether `text[range]` can be the viewer's string for this object. Text
+    /// that holds the marker isn't the viewer's. A number stands for a note
+    /// only where it still has one of its neighbours, and never as part of a
+    /// longer number that was typed.
+    fn viewed_at(&self, text: &str, range: &Range<usize>) -> bool {
+        let word = &text[range.clone()];
+        if self.viewed.is_empty()
+            || word != self.viewed
+            || !self.marker.is_empty() && text.contains(&self.marker)
+        {
+            return false;
         }
-        let at = rest.find(&mark)?;
-        out.push_str(&rest[..at]);
-        out.push(OBJECT);
-        rest = &rest[at + mark.len()..];
-        found = true;
+        if !word.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let (head, tail) = (&text[..range.start], &text[range.end..]);
+        let before = !self.before.is_empty() && head.ends_with(&self.before);
+        let after = !self.after.is_empty() && tail.starts_with(&self.after);
+        // A number set off by a space wasn't a note that followed a word.
+        let spaced = |s: &str| s.ends_with(char::is_whitespace);
+        if !before && !after && spaced(head) && !self.before.is_empty() && !spaced(&self.before) {
+            return false;
+        }
+        (before || !digit(head.chars().next_back()))
+            && (after || !digit(tail.chars().next()))
+            && (before
+                || after
+                || self.before.is_empty() && head.is_empty()
+                || self.after.is_empty() && tail.is_empty())
     }
-    out.push_str(rest);
-    found.then_some(out)
+}
+
+/// The words of `text`, with each of `whole` that `keep` accepts in one piece.
+fn pieces(
+    text: &str,
+    whole: &[&str],
+    keep: impl Fn(&str, &Range<usize>) -> bool,
+) -> Vec<Range<usize>> {
+    let mut found: Vec<Range<usize>> = Vec::new();
+    // Longer strings come first, so a marker wins over the number inside it.
+    for &string in whole {
+        for (at, _) in text.match_indices(string) {
+            let range = at..at + string.len();
+            let free = found
+                .iter()
+                .all(|f| f.end <= range.start || range.end <= f.start);
+            if free && keep(string, &range) {
+                found.push(range);
+            }
+        }
+    }
+    found.sort_by_key(|r| r.start);
+    let mut out = Vec::new();
+    let mut done = 0;
+    for range in found.into_iter().map(Some).chain([None]) {
+        let end = range.as_ref().map_or(text.len(), |r| r.start);
+        let mut at = done;
+        for token in tokens(&text[done..end]) {
+            out.push(at..at + token.len());
+            at += token.len();
+        }
+        if let Some(range) = range {
+            done = range.end;
+            out.push(range);
+        }
+    }
+    out
+}
+
+/// Which objects the new text names, and where. The text is lined up with the
+/// paragraph word by word, so a marker typed as text keeps to its own place.
+fn align(para: &Para, objects: &[Named], text: &str) -> Vec<(usize, Range<usize>)> {
+    // A marker outweighs any amount of ordinary text.
+    const MARK: u64 = 1 << 32;
+    const VIEWED: u64 = 1 << 16;
+    let mut markers: Vec<&str> = objects.iter().map(|o| o.marker.as_str()).collect();
+    markers.retain(|m| !m.is_empty());
+    markers.sort_by_key(|m| std::cmp::Reverse(m.len()));
+    let mut viewed: Vec<&str> = objects.iter().map(|o| o.viewed.as_str()).collect();
+    viewed.retain(|v| !v.is_empty());
+    // "x=1" before the note number inside it.
+    viewed.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let whole: Vec<&str> = markers.iter().chain(&viewed).copied().collect();
+    // A number inside a longer one is left alone in the paragraph.
+    let apart = |text: &str| {
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        pieces(text, &whole, |string, range| {
+            !string.bytes().all(|b| b.is_ascii_digit())
+                || !digit(text[..range.start].chars().next_back())
+                    && !digit(text[range.end..].chars().next())
+        })
+    };
+    enum Item<'a> {
+        Word(&'a str),
+        Object(usize),
+    }
+    let mut old = Vec::new();
+    let mut done = 0;
+    for (k, object) in objects.iter().enumerate() {
+        let stretch = &para.text[done..object.at];
+        old.extend(apart(stretch).into_iter().map(|r| Item::Word(&stretch[r])));
+        old.push(Item::Object(k));
+        done = object.at;
+    }
+    let stretch = &para.text[done..];
+    old.extend(apart(stretch).into_iter().map(|r| Item::Word(&stretch[r])));
+    // In the new text a number splits from what it is glued to only where it
+    // can stand for a note.
+    let new = pieces(text, &whole, |string, range| {
+        markers.contains(&string)
+            || !string.bytes().all(|b| b.is_ascii_digit())
+            || objects.iter().any(|o| o.viewed_at(text, range))
+    });
+    let weight = |item: &Item, range: &Range<usize>| -> u64 {
+        let word = &text[range.clone()];
+        let length = word.chars().count() as u64;
+        match item {
+            Item::Word(old) if *old != word => 0,
+            Item::Word(_) if markers.contains(&word) => MARK + 1,
+            Item::Word(_) => 2 * length,
+            Item::Object(k) => {
+                let object = &objects[*k];
+                if word == object.marker {
+                    MARK
+                } else if !object.viewed_at(text, range) {
+                    0
+                } else if word.bytes().all(|b| b.is_ascii_digit()) {
+                    2 * length - 1
+                } else {
+                    // An equation's words outweigh ordinary ones too.
+                    VIEWED
+                }
+            }
+        }
+    };
+    let width = new.len() + 1;
+    if old.len().saturating_mul(width) > 4_000_000 {
+        // Too long to line up: take the markers one after another.
+        let mut from = 0;
+        return objects
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| !o.marker.is_empty())
+            .filter_map(|(k, o)| {
+                let at = from + text[from..].find(&o.marker)?;
+                from = at + o.marker.len();
+                Some((k, at..from))
+            })
+            .collect();
+    }
+    let mut best = vec![0u64; (old.len() + 1) * width];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            let mut value = best[(i + 1) * width + j].max(best[i * width + j + 1]);
+            let w = weight(&old[i], &new[j]);
+            if w > 0 {
+                value = value.max(w + best[(i + 1) * width + j + 1]);
+            }
+            best[i * width + j] = value;
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < old.len() && j < new.len() {
+        let w = weight(&old[i], &new[j]);
+        if w > 0 && best[i * width + j] == w + best[(i + 1) * width + j + 1] {
+            if let Item::Object(k) = old[i] {
+                out.push((k, new[j].clone()));
+            }
+            i += 1;
+            j += 1;
+        } else if best[i * width + j] == best[(i + 1) * width + j] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// The nearest word of `tokens`, with any spaces on the way to it.
+fn neighbour<'t>(tokens: impl Iterator<Item = &'t str>, backwards: bool) -> String {
+    let mut found = Vec::new();
+    for token in tokens {
+        found.push(token);
+        if !token.trim().is_empty() {
+            break;
+        }
+    }
+    if backwards {
+        found.reverse();
+    }
+    found.concat()
 }
 
 /// The edits that give a paragraph this text. Objects stay where they are.
-/// The text names them by their markers, as `read` shows them, or holds what
-/// the viewer showed for them, or neither. Text typed right after an object
-/// becomes a new run behind it.
+/// The text names them by their markers, as `read` shows them, by what the
+/// viewer showed for them, or not at all.
 fn retext(
     doc: &Doc,
     para: &Para,
     text: &str,
     splices: &mut Vec<Splice>,
-) -> Vec<(std::ops::Range<usize>, String)> {
-    let exact = marked(doc, para, text);
-    let by_marker = exact.is_some();
-    let text = exact.unwrap_or_else(|| para.without_markers(text, &|n| doc.marker(n)));
-    // The paragraph as the new text names it, with the ranges that belong to
-    // objects.
-    let mut shown = String::new();
-    let mut objects = Vec::new();
-    for atom in &para.atoms {
-        let start = shown.len();
-        if atom.kind == Kind::Object {
-            if !by_marker {
-                shown.push_str(&doc.viewed(atom.node));
-            } else if !doc.marker(atom.node).is_empty() {
-                shown.push(OBJECT);
-            }
-            if shown.len() > start {
-                objects.push((start..shown.len(), atom.run));
-            }
-        } else {
-            shown.push_str(&para.text[atom.range.clone()]);
-        }
-    }
-    if objects.is_empty() {
-        return diff(&para.text, &text);
-    }
-    // An object's text can touch a word, so compare by character.
-    let hidden = |at: usize| {
-        objects
+) -> Vec<(Range<usize>, String)> {
+    let places = || {
+        para.atoms
             .iter()
-            .map(|(o, _)| at.min(o.end).saturating_sub(o.start))
-            .sum::<usize>()
+            .filter(|a| a.kind == Kind::Object)
+            .map(|a| a.range.start)
     };
-    // Markers fix where each object is, so the stretches between them are
-    // compared one by one.
-    let parts = |s: &str| -> Vec<String> {
-        if by_marker {
-            s.split(OBJECT).map(str::to_owned).collect()
-        } else {
-            vec![s.to_owned()]
-        }
-    };
-    let mut changes = Vec::new();
-    let mut base = 0;
-    for (old, new) in parts(&shown).iter().zip(&parts(&text)) {
-        let offsets = |s: &str| {
-            s.char_indices()
-                .map(|c| c.0)
-                .chain([s.len()])
-                .collect::<Vec<_>>()
-        };
-        let (a, b) = (offsets(old), offsets(new));
-        let chars = |s: &str| s.chars().collect::<Vec<_>>();
-        for op in diff_ops(similar::Algorithm::Myers, &chars(old), &chars(new)) {
-            if matches!(op, similar::DiffOp::Equal { .. }) {
-                continue;
+    let objects: Vec<Named> = para
+        .atoms
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.kind == Kind::Object)
+        .filter_map(|(i, atom)| {
+            let marker = doc.marker(atom.node);
+            let mut viewed = doc.viewed(atom.node);
+            if viewed == marker {
+                viewed.clear();
             }
-            let (x, y) = (op.old_range(), op.new_range());
-            changes.push((
-                base + a[x.start]..base + a[x.end],
-                new[b[y.start]..b[y.end]].to_owned(),
-            ));
-        }
-        base += old.len() + OBJECT.len_utf8();
+            let at = atom.range.start;
+            // Its own words: those between it and the objects next to it.
+            let from = places().filter(|&p| p < at).max().unwrap_or(0);
+            let to = places().find(|&p| p > at).unwrap_or(para.text.len());
+            (!marker.is_empty() || !viewed.is_empty()).then(|| Named {
+                atom: i,
+                at,
+                marker,
+                viewed,
+                before: neighbour(tokens(&para.text[from..at]).into_iter().rev(), true),
+                after: neighbour(tokens(&para.text[at..to]).into_iter(), false),
+            })
+        })
+        .collect();
+    if objects.is_empty() {
+        return diff(&para.text, text);
     }
-    changes
-        .into_iter()
-        .filter_map(|(a, replacement)| {
-            let range = a.start - hidden(a.start)..a.end - hidden(a.end);
+    let named = align(para, &objects, text);
+    // Stretches of the paragraph and of the new text between the named objects.
+    let mut stretches = Vec::new();
+    let (mut from, mut start, mut left) = (0, 0, None);
+    for (k, range) in &named {
+        let object = &objects[*k];
+        stretches.push((
+            from..object.at,
+            text[start..range.start].to_owned(),
+            left,
+            Some(object.atom),
+        ));
+        (from, start, left) = (object.at, range.end, Some(object.atom));
+    }
+    stretches.push((from..para.text.len(), text[start..].to_owned(), left, None));
+    // A marker out of order still only names an object that stays put.
+    for (k, object) in objects.iter().enumerate() {
+        if named.iter().any(|n| n.0 == k)
+            || object.marker.is_empty()
+            || object.viewed.is_empty() && doc.viewed(para.atoms[object.atom].node) == object.marker
+            || para.text.contains(&object.marker)
+        {
+            continue;
+        }
+        if let Some(stretch) = stretches.iter_mut().find(|s| s.1.contains(&object.marker)) {
+            stretch.1 = stretch.1.replacen(&object.marker, "", 1);
+        }
+    }
+    let mut out = Vec::new();
+    for (old, new, left, right) in stretches {
+        for (range, replacement) in diff(&para.text[old.clone()], &new) {
+            let range = old.start + range.start..old.start + range.end;
             // An object has no width in the text, so text that replaces no
             // other text there needs to be told which side it belongs on.
             let loose = !para.atoms.iter().any(|t| {
                 t.kind == Kind::Text && t.range.start.max(range.start) < t.range.end.min(range.end)
             });
-            let behind = objects
+            let behind = left.filter(|_| loose && range.start == old.start);
+            let ahead = right.filter(|_| loose && range.end == old.end);
+            let Some((object, after)) = behind
+                .map(|o| (o, true))
+                .or(ahead.map(|o| (o, false)))
+                .filter(|_| !replacement.is_empty())
+            else {
+                out.push((range, replacement));
+                continue;
+            };
+            let style = para
+                .atoms
                 .iter()
-                .find(|(o, _)| loose && o.end == a.start)
-                .and_then(|(_, run)| *run);
-            if let Some(object) = behind {
-                let style = para
-                    .atoms
-                    .iter()
-                    .rev()
-                    .find(|t| t.kind == Kind::Text && t.range.end <= range.start)
-                    .map_or("", |t| whole(&doc.xml, t.run, Dialect::Word));
-                let added = run(&doc.xml, &replacement, style, Dialect::Word);
-                if !replacement.is_empty() {
-                    splices.push((object.span.end..object.span.end, added));
-                }
-                return (!range.is_empty()).then_some((range, String::new()));
+                .rev()
+                .find(|t| t.kind == Kind::Text && t.range.end <= range.start)
+                .or_else(|| para.atoms.iter().find(|t| t.kind == Kind::Text))
+                .map_or("", |t| whole(&doc.xml, t.run, Dialect::Word));
+            splices.push(beside(&doc.xml, para, object, after, &replacement, style));
+            if !range.is_empty() {
+                out.push((range, String::new()));
             }
-            // Typed up to an object, so it belongs in front of it.
-            let ahead = objects
-                .iter()
-                .find(|(o, _)| loose && o.start == a.end)
-                .and_then(|(_, run)| *run);
-            if let Some(object) = ahead {
-                let style = para
-                    .atoms
-                    .iter()
-                    .rev()
-                    .find(|t| t.kind == Kind::Text && t.range.end <= range.start)
-                    .or_else(|| para.atoms.iter().find(|t| t.kind == Kind::Text))
-                    .map_or("", |t| whole(&doc.xml, t.run, Dialect::Word));
-                if !replacement.is_empty() {
-                    let added = run(&doc.xml, &replacement, style, Dialect::Word);
-                    splices.push((object.span.start..object.span.start, added));
-                }
-                return (!range.is_empty()).then_some((range, String::new()));
-            }
-            (!range.is_empty() || !replacement.is_empty()).then_some((range, replacement))
-        })
-        .collect()
+        }
+    }
+    out
 }
 
 /// Removes a block but keeps section breaks and range markers.

@@ -108,6 +108,15 @@ impl<'a> Para<'a> {
                             });
                         }
                     }
+                    // A field element holds only its own result.
+                    if kid.tag == "a:fld" {
+                        for atom in &mut self.atoms[first..] {
+                            atom.bound = Some(Bound {
+                                key: format!("fld{}", kid.span.start),
+                                span: kid.span.clone(),
+                            });
+                        }
+                    }
                 }
                 // A complex field spans runs, from `begin` to `end`.
                 (Dialect::Word, "w:fldChar") => match (kid.attr("w:fldCharType"), run) {
@@ -194,19 +203,6 @@ impl<'a> Para<'a> {
         }
         out
     }
-
-    /// Drops markers of this paragraph's objects from replacement text, since
-    /// the objects stay in place.
-    pub fn without_markers(&self, text: &str, marker: &Marker) -> String {
-        let mut out = text.to_owned();
-        for atom in self.atoms.iter().filter(|a| a.kind == Kind::Object) {
-            let mark = marker(atom.node);
-            if !mark.is_empty() && !self.text.contains(&mark) {
-                out = out.replacen(&mark, "", 1);
-            }
-        }
-        out
-    }
 }
 
 /// Private-use code points of the Symbol and Wingdings fonts that lists use.
@@ -224,7 +220,7 @@ pub fn symbol(code: u32) -> Option<char> {
     }
 }
 
-fn tokens(text: &str) -> Vec<&str> {
+pub fn tokens(text: &str) -> Vec<&str> {
     let class = |c: char| {
         if c.is_alphanumeric() {
             1
@@ -404,6 +400,56 @@ fn mark_properties(xml: &Xml, node: &Node, dialect: Dialect) -> String {
             .map(|p| xml.raw(p).replace("endParaRPr", "rPr"))
             .unwrap_or_default(),
     }
+}
+
+/// Types `text` right before or after the object at `para.atoms[object]`, in a
+/// Word paragraph. A run that holds more than the object takes the text in
+/// place; otherwise it gets a run of its own with `style`.
+pub fn beside(
+    xml: &Xml,
+    para: &Para,
+    object: usize,
+    after: bool,
+    text: &str,
+    style: &str,
+) -> Splice {
+    let atom = &para.atoms[object];
+    let edge = |span: &Range<usize>| if after { span.end } else { span.start };
+    // Typing at the end of a link or field stays outside it.
+    let outside = atom.bound.as_ref().filter(|bound| {
+        !para.atoms.iter().enumerate().any(|(i, other)| {
+            other.bound.as_ref().is_some_and(|b| b.key == bound.key)
+                && if after { i > object } else { i < object }
+        })
+    });
+    let shared = atom.run.filter(|r| {
+        r.kids.iter().any(|k| {
+            !matches!(k.tag.as_str(), "" | "w:rPr") && k.span.start != atom.node.span.start
+        })
+    });
+    let (point, added) = match (outside, shared, atom.run) {
+        (Some(bound), ..) => (edge(&bound.span), run(xml, text, style, Dialect::Word)),
+        (None, Some(r), _) => (
+            edge(&atom.node.span),
+            format!(
+                "{}{}{}",
+                open_text(xml, Dialect::Word),
+                encode(
+                    xml,
+                    text,
+                    whole(xml, Some(r), Dialect::Word),
+                    Dialect::Word,
+                    false
+                ),
+                close_text(xml, Dialect::Word)
+            ),
+        ),
+        (None, None, r) => (
+            edge(&r.unwrap_or(atom.node).span),
+            run(xml, text, style, Dialect::Word),
+        ),
+    };
+    (point..point, added)
 }
 
 /// Applies replacements, given as ranges of `para.text`, to the XML.

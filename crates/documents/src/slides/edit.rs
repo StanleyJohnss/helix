@@ -331,7 +331,8 @@ pub fn apply(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
     deck.pkg.save()
 }
 
-/// Drops what view properties and the like say about deleted slides.
+/// Drops what view properties and the like say about deleted slides. A link
+/// that would be left without its target refuses the deletion.
 fn unlink(pkg: &mut Package, gone: &[String], presentation: &str) -> Result<()> {
     let sources: Vec<String> = pkg
         .names()
@@ -340,8 +341,18 @@ fn unlink(pkg: &mut Package, gone: &[String], presentation: &str) -> Result<()> 
             Some(format!("{dir}{file}"))
         })
         .collect();
+    fn uses(node: &Node, ids: &[String]) -> bool {
+        node.kids.iter().any(|kid| {
+            let listed = kid.tag == "p:sld";
+            let used = kid
+                .attrs
+                .iter()
+                .any(|(name, value)| name.starts_with("r:") && ids.contains(value));
+            !listed && (used || uses(kid, ids))
+        })
+    }
     for source in sources {
-        if source == presentation || source.contains("Slide") || gone.contains(&source) {
+        if source == presentation || gone.contains(&source) || !pkg.has(&source) {
             continue;
         }
         let ids: Vec<String> = pkg
@@ -350,19 +361,25 @@ fn unlink(pkg: &mut Package, gone: &[String], presentation: &str) -> Result<()> 
             .filter(|r| !r.external && gone.contains(&r.target))
             .map(|r| r.id)
             .collect();
-        if ids.is_empty() || !pkg.has(&source) {
+        if ids.is_empty() {
             continue;
         }
         let xml = pkg.xml(&source)?;
+        ensure!(
+            !uses(&xml.root, &ids),
+            "`{source}` links to a slide being deleted. Remove that link first."
+        );
         let mut found = Vec::new();
         xml.root.collect("p:sld", &mut found);
-        let edits = found
+        let edits: Vec<Splice> = found
             .into_iter()
             .filter(|n| n.attr("r:id").is_some_and(|r| ids.iter().any(|i| i == r)))
             .map(|n| (n.span.clone(), String::new()))
             .collect();
-        let out = splice(&xml.src, edits)?;
-        pkg.put(&source, out);
+        if !edits.is_empty() {
+            let out = splice(&xml.src, edits)?;
+            pkg.put(&source, out);
+        }
         for id in ids {
             pkg.unrelate(&source, &id)?;
         }
@@ -380,6 +397,22 @@ fn section_entry<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
             section_entry(kid, id)
         }
     })
+}
+
+/// The highest slide ID that a section lists, which may belong to no slide.
+fn last_section_id(node: &Node) -> u64 {
+    node.kids
+        .iter()
+        .map(|kid| {
+            let listed = kid.tag.ends_with(":sldId") && !kid.tag.starts_with("p:");
+            let own = kid
+                .attr("id")
+                .filter(|_| listed)
+                .and_then(|i| i.parse().ok());
+            own.unwrap_or(0).max(last_section_id(kid))
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// Removes and adds slides in the slide list of the presentation.
@@ -405,7 +438,8 @@ fn reorder(
         .iter()
         .filter_map(|s| s.id.parse::<u64>().ok())
         .max()
-        .unwrap_or(255);
+        .unwrap_or(255)
+        .max(last_section_id(&deck.xml.root));
     for (slide, after, text) in added {
         let node = entry(*slide)?;
         let like = deck.slides[slide - 1].part.clone();
@@ -479,7 +513,11 @@ fn reorder(
             "Another slide links to a slide being deleted. Remove that link first."
         );
     }
-    unlink(&mut deck.pkg, &gone, &deck.part)?;
+    let mut leaving = gone.clone();
+    for slide in &gone {
+        leaving.extend(deck.linked(slide, "notesSlide")?);
+    }
+    unlink(&mut deck.pkg, &leaving, &deck.part)?;
     for &slide in removed {
         let gone = &deck.slides[slide - 1];
         let notes = deck.linked(&gone.part, "notesSlide")?;
