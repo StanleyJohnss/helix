@@ -54,10 +54,17 @@ elif [[ -f "$root/.helix-local/update/installation.json" && "$profile" == debug 
     cargo_args+=(--release)
 fi
 
+# Panic messages hold source paths. Keep the builder's home folder out of
+# binaries that go to other people.
+remap="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+if [[ "$profile" == release && -z "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+    export CARGO_ENCODED_RUSTFLAGS="$remap"
+fi
+
 # Keep a standalone rg. Some Homebrew builds link PCRE2 from a path on the build host.
 tools="$target/helix-tools/$arch-$MACOSX_DEPLOYMENT_TARGET"
 if ! [[ -x "$tools/bin/rg" && -e "$tools/ripgrep-15.2.0.txt" ]]; then
-    cargo install --locked ripgrep --version 15.2.0 --root "$tools" --target-dir "$target/helix-tools/build"
+    CARGO_ENCODED_RUSTFLAGS="$remap" cargo install --locked ripgrep --version 15.2.0 --root "$tools" --target-dir "$target/helix-tools/build"
     licenses=("${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/ripgrep-15.2.0/LICENSE-MIT)
     install -m 644 "${licenses[0]}" "$tools/ripgrep-15.2.0.txt"
 fi
