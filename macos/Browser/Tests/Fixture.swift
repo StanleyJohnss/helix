@@ -398,6 +398,45 @@ struct BrowserChecks {
             print("300 reads, \(updates) broker updates, \(seconds) s client CPU, \(elapsed) s elapsed")
         }
         counter.cancel()
+        // The page's content is the same, then a small marker moves before each capture.
+        _ = try await scriptResult("""
+            const mark = document.createElement('div');
+            mark.id = 'mark';
+            mark.style = 'position:fixed;width:20px;height:20px;background:rgb(255,0,0);left:0;top:0;z-index:9';
+            document.body.append(mark);
+            return true;
+            """)
+        for moving in [false, true] {
+            var wall: [Double] = [], bytes = 0, misses = 0
+            let cpu = clock()
+            for i in 0..<30 {
+                let x = moving ? 20 + i * 7 : 20
+                if moving || i == 0 {
+                    _ = try await scriptResult("""
+                        document.querySelector('#mark').style.left = args.x + 'px';
+                        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+                        return true;
+                        """, args: ["x": x])
+                }
+                let start = ProcessInfo.processInfo.systemUptime
+                let shot = await run("snapshot", target)
+                wall.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                guard let payload = shot["image_base64"] as? HelixSnapshotPayload, let scale = shot["scale_x"] as? CGFloat,
+                      let data = Data(base64Encoded: payload.base64), let bitmap = NSBitmapImageRep(data: data) else {
+                    throw HelixBrowserError(shot["error"] as? String ?? "No snapshot")
+                }
+                bytes = payload.base64.count
+                func red(_ point: Int) -> Bool {
+                    let color = bitmap.colorAt(x: Int(CGFloat(point) * scale), y: Int(10 * scale))?.usingColorSpace(.sRGB)
+                    return (color?.redComponent ?? 0) > 0.8 && (color?.greenComponent ?? 1) < 0.4
+                }
+                if !red(x + 2) || !red(x + 17) || red(x - 2) || red(x + 22) { misses += 1 }
+            }
+            wall.sort()
+            print("30 \(moving ? "changed" : "unchanged") snapshots, median \(wall[15]) ms, worst \(wall[29]) ms,",
+                  "\(bytes) base64 bytes, \(Double(clock() - cpu) / Double(CLOCKS_PER_SEC)) s client CPU with checks, \(misses) misplaced")
+        }
+        _ = try await scriptResult("document.querySelector('#mark').remove(); return true;")
         #endif
         let draft = await run("read", target)
         guard let fields = draft["elements"] as? [[String: Any]],

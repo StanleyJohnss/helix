@@ -67,6 +67,7 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
         subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "HELIX_UI_TESTING", "-warnings-as-errors",
                         "-target", platform.machine() + "-apple-macosx14.4",
                         *(browser / name for name in sources),
+                        browser.parent / "Workspace/Address.swift",
                         *(browser.parent / "UI" / name for name in ("Palette.swift", "Theme.swift", "Surfaces.swift")), "-o", runner], check=True)
         options = []
         if "--preview" in sys.argv:
