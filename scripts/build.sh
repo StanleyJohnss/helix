@@ -56,12 +56,13 @@ fi
 
 # Keep a standalone rg. Some Homebrew builds link PCRE2 from a path on the build host.
 tools="$target/helix-tools/$arch-$MACOSX_DEPLOYMENT_TARGET"
-if ! [[ -x "$tools/bin/rg" && -e "$tools/ripgrep-15.2.0.txt" ]]; then
-    cargo install --locked ripgrep --version 15.2.0 --root "$tools" --target-dir "$target/helix-tools/build"
-    licenses=("${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/ripgrep-15.2.0/LICENSE-MIT)
-    install -m 644 "${licenses[0]}" "$tools/ripgrep-15.2.0.txt"
+if ! [[ -x "$tools/bin/rg" && -e "$tools/ripgrep-15.2.0-notices.txt" ]]; then
+    cargo install --locked --force ripgrep --version 15.2.0 --root "$tools" --target-dir "$target/helix-tools/build"
+    sources=("${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/ripgrep-15.2.0/Cargo.toml)
+    /usr/bin/python3 -I -B scripts/notices.py "${sources[0]}" "$tools/ripgrep-15.2.0-notices.txt"
 fi
 cargo build "${cargo_args[@]}" --target-dir "$build_target"
+/usr/bin/python3 -I -B scripts/notices.py Cargo.toml "$tools/THIRD-PARTY-NOTICES.txt"
 
 if $migrate; then
     exec /usr/bin/python3 -I -B desktop/migrate_signing.py "$build_target/$profile" "$tools"
