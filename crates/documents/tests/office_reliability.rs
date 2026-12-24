@@ -996,6 +996,21 @@ fn replacing_text_across_a_field_or_link_writes_outside_it() {
         assert!(!inside.contains("None"), "{xml}");
     }
 
+    // As many words as before must not share themselves out over a field, which
+    // Word calculates again.
+    let mark = |kind: &str| format!("<w:r><w:fldChar w:fldCharType=\"{kind}\"/></w:r>");
+    let code = "<w:r><w:instrText> PAGE </w:instrText></w:r>";
+    let simple = format!("<w:fldSimple w:instr=\"PAGE\">{}</w:fldSimple>", run("7"));
+    let (begin, separate, end) = (mark("begin"), mark("separate"), mark("end"));
+    let complex = format!("{begin}{code}{separate}{}{end}", run("7"));
+    for field in [simple, complex] {
+        let out = set(&line(&format!("{BOLD_PAGE}{field}")), "p=1", "See below");
+        assert_eq!(own(&out), "See below");
+        let xml = part(&out, "word/document.xml");
+        assert!(xml.contains(">See below</w:t>"), "{xml}");
+        assert!(xml.find("See below") < xml.find("PAGE"), "{xml}");
+    }
+
     let path = Path::new("a.pptx");
     let deck = create(
         path,
@@ -1009,12 +1024,18 @@ fn replacing_text_across_a_field_or_link_writes_outside_it() {
     );
     assert!(slide.contains("slidenum"), "{slide}");
     let deck = with(&deck, &[("ppt/slides/slide1.xml", &slide)]);
-    let typed = json!({"at": "slide=1&shape=3", "text": "None"});
-    let out = edit(path, &deck, &[change(typed)]).unwrap();
-    let slide = part(&out, "ppt/slides/slide1.xml");
-    let field = slide.split_once("<a:fld").unwrap().1;
-    let field = field.split_once("</a:fld>").unwrap().0;
-    assert!(!field.contains("None") && slide.contains("None"), "{slide}");
+    for text in ["None", "See below"] {
+        let typed = json!({"at": "slide=1&shape=3", "text": text});
+        let out = edit(path, &deck, &[change(typed)]).unwrap();
+        let slide = part(&out, "ppt/slides/slide1.xml");
+        let (outside, field) = slide.split_once("<a:fld").unwrap();
+        let field = field.split_once("</a:fld>").unwrap().0;
+        assert!(
+            !field.contains("None") && !field.contains("below"),
+            "{slide}"
+        );
+        assert!(outside.contains(&format!(">{text}</a:t>")), "{slide}");
+    }
 }
 
 #[test]
@@ -1238,4 +1259,20 @@ fn changing_a_links_word_with_the_next_one_keeps_both_places() {
         "{xml}"
     );
     assert_eq!(honest(&before, &out), 1);
+}
+
+#[test]
+fn compare_sees_text_that_only_leaves_a_field() {
+    let field = |text: &str| format!("<w:fldSimple w:instr=\"PAGE\">{text}</w:fldSimple>");
+    let mark = |kind: &str| format!("<w:r><w:fldChar w:fldCharType=\"{kind}\"/></w:r>");
+    let complex = |text: &str, after: &str| {
+        let (begin, separate, end) = (mark("begin"), mark("separate"), mark("end"));
+        line(&format!(
+            "{}{begin}{separate}{text}{end}{after}",
+            run("Page ")
+        ))
+    };
+    let simple = |text: &str, after: &str| line(&format!("{}{}{after}", run("Page "), field(text)));
+    assert_eq!(honest(&simple(&run("7"), ""), &simple("", &run("7"))), 0);
+    assert_eq!(honest(&complex(&run("7"), ""), &complex("", &run("7"))), 0);
 }

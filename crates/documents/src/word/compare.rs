@@ -259,7 +259,10 @@ fn format(targets: &Targets, node: &Node) -> String {
                 .run
                 .and_then(|r| r.child("w:rPr"))
                 .map_or("", |p| doc.xml.raw(p));
-            let link = atom.link.map_or_else(String::new, |l| targets.link(l));
+            let mut link = atom.link.map_or_else(String::new, |l| targets.link(l));
+            if atom.bound.is_some() {
+                link.push_str(" inside");
+            }
             if !atom.range.is_empty() && (rpr, &link) != (last.0, &last.1) {
                 out.push_str(rpr);
                 out.push_str(&link);

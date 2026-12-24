@@ -35,6 +35,8 @@ pub struct Atom<'a> {
 #[derive(Clone)]
 pub struct Bound {
     pub key: String,
+    /// Its text is a result that is calculated again.
+    field: bool,
     span: Range<usize>,
 }
 
@@ -77,6 +79,7 @@ impl<'a> Para<'a> {
             link,
             bound: link.map(|l| Bound {
                 key: l.span.start.to_string(),
+                field: l.tag != "w:hyperlink",
                 span: l.span.clone(),
             }),
         });
@@ -104,6 +107,7 @@ impl<'a> Para<'a> {
                         for atom in &mut self.atoms[first..] {
                             atom.bound = Some(Bound {
                                 key: target.to_owned(),
+                                field: false,
                                 span: kid.span.clone(),
                             });
                         }
@@ -113,6 +117,7 @@ impl<'a> Para<'a> {
                         for atom in &mut self.atoms[first..] {
                             atom.bound = Some(Bound {
                                 key: format!("fld{}", kid.span.start),
+                                field: true,
                                 span: kid.span.clone(),
                             });
                         }
@@ -125,6 +130,7 @@ impl<'a> Para<'a> {
                         if let Some((first, start)) = fields.pop() {
                             let bound = Bound {
                                 key: start.to_string(),
+                                field: true,
                                 span: start..run.span.end,
                             };
                             for atom in &mut self.atoms[first..] {
@@ -452,22 +458,28 @@ pub fn beside(
     (point..point, added)
 }
 
-/// Splits changes at the edges of links and fields where the old and the new
-/// words match up one to one, so each word stays inside or outside.
+/// Splits changes at the edges of links where the old and the new words match
+/// up one to one, so each word stays inside or outside. A change that reaches
+/// into a field stays whole, since the field would lose its share.
 fn at_edges(para: &Para, edits: &[(Range<usize>, String)]) -> Vec<(Range<usize>, String)> {
     let key = |a: &Atom| a.bound.as_ref().map(|b| b.key.clone());
     let filled: Vec<&Atom> = para.atoms.iter().filter(|a| !a.range.is_empty()).collect();
-    let edges: Vec<usize> = filled
+    let field = |a: &Atom| a.bound.as_ref().is_some_and(|b| b.field);
+    // Where each edge is, and whether a field lies beside it.
+    let edges: Vec<(usize, bool)> = filled
         .windows(2)
         .filter(|w| key(w[0]) != key(w[1]))
-        .map(|w| w[1].range.start)
+        .map(|w| (w[1].range.start, field(w[0]) || field(w[1])))
         .collect();
     let mut out = Vec::new();
     for (range, new) in edits {
         let old = para.text.get(range.clone()).unwrap_or_default();
         let (a, b) = (tokens(old), tokens(new));
-        let crosses = edges.iter().any(|&e| range.start < e && e < range.end);
-        if !crosses || a.len() != b.len() {
+        let mut crossed = edges
+            .iter()
+            .filter(|(e, _)| range.start < *e && *e < range.end)
+            .peekable();
+        if crossed.peek().is_none() || crossed.any(|(_, field)| *field) || a.len() != b.len() {
             out.push((range.clone(), new.clone()));
             continue;
         }
@@ -476,7 +488,7 @@ fn at_edges(para: &Para, edits: &[(Range<usize>, String)]) -> Vec<(Range<usize>,
         for (a, b) in a.iter().zip(&b) {
             at += a.len();
             text.push_str(b);
-            if at == range.end || edges.contains(&at) {
+            if at == range.end || edges.iter().any(|(e, _)| *e == at) {
                 if para.text[from..at] != text {
                     out.push((from..at, std::mem::take(&mut text)));
                 }
