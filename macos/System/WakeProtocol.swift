@@ -71,21 +71,42 @@ struct LocalWake: Sendable {
     }
 
     #if HELIX_LOCAL_WAKE
+    struct Signature {
+        let hash: Data
+        let developmentTeam: String?
+    }
+
     /// Verify the local app and preserve the exact identity of its nested
     /// helper across the administrator prompt. Never persist a build hash.
-    static func verifiedCode(_ file: URL, role: String) -> Data? {
+    static func verifiedCode(_ file: URL, role: String) -> Signature? {
         var code: SecStaticCode?
         var information: CFDictionary?
         let strict = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode)
         guard SecStaticCodeCreateWithPath(file as CFURL, [], &code) == errSecSuccess, let code,
-              SecStaticCodeCheckValidity(code, strict, nil) == errSecSuccess,
-              SecCodeCopySigningInformation(code, [], &information) == errSecSuccess,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
               let info = information as? [String: Any],
               info[kSecCodeInfoIdentifier as String] as? String == role,
               let flags = info[kSecCodeInfoFlags as String] as? UInt32,
-              flags & SecCodeSignatureFlags.adhoc.rawValue != 0
+              let hash = info[kSecCodeInfoUnique as String] as? Data
         else { return nil }
-        return info[kSecCodeInfoUnique as String] as? Data
+        if flags & SecCodeSignatureFlags.adhoc.rawValue != 0 {
+            guard SecStaticCodeCheckValidity(code, strict, nil) == errSecSuccess else { return nil }
+            return Signature(hash: hash, developmentTeam: nil)
+        }
+        // A personal team may sign the local installer. The shared daemon
+        // remains restricted to Developer ID Application builds.
+        let development = """
+        anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.1] exists \
+        and certificate leaf[field.1.2.840.113635.100.6.1.12] exists \
+        and !(entitlement["com.apple.security.get-task-allow"] exists)
+        """
+        var requirement: SecRequirement?
+        guard let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty,
+              SecRequirementCreateWithString(development as CFString, [], &requirement) == errSecSuccess,
+              let requirement,
+              SecStaticCodeCheckValidity(code, strict, requirement) == errSecSuccess
+        else { return nil }
+        return Signature(hash: hash, developmentTeam: team)
     }
     #endif
 }
