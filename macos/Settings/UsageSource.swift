@@ -182,8 +182,10 @@ struct UsageReadings {
         plan?.current(at: now).isEmpty != false && website?.current(at: now).isEmpty == false
     }
 
+    /// SwiftUI redraws every frame once an explicit schedule runs out, so the
+    /// last date never comes.
     var ticks: [Date] {
         let dates = (plan?.ticks ?? []) + (website?.ticks ?? [])
-        return dates.isEmpty ? [.now] : Set(dates).sorted()
+        return (dates.isEmpty ? [.now] : Set(dates).sorted()) + [.distantFuture]
     }
 }
