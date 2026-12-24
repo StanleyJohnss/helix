@@ -193,3 +193,112 @@ async fn legacy_http_session_is_negotiated_used_and_released() -> Result<()> {
 async fn persistent_http_session_keeps_its_id_between_runs_until_shutdown() -> Result<()> {
     round_trip(true, true).await
 }
+
+/// A restarted server knows neither the old session nor its tools.
+#[tokio::test]
+async fn a_restarted_http_server_gets_a_new_session_before_the_call() -> Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("data");
+    let cwd = temp.path().join("project");
+    fs::create_dir_all(root.join("extensions"))?;
+    fs::create_dir_all(&cwd)?;
+    fs::write(
+        root.join("extensions/mcp.json"),
+        serde_json::to_vec(&json!({"mcpServers":{"local":{
+            "type":"http","persistent":true,
+            "url":format!("http://{}/mcp", listener.local_addr()?)
+        }}}))?,
+    )?;
+    let server = async {
+        let mut started = 0;
+        let mut calls = Vec::new();
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let mut reader = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                ensure!(reader.read_line(&mut headers).await? > 0);
+            }
+            let headers = headers.to_lowercase();
+            let mut body = vec![
+                0;
+                headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .map_or(Ok(0), str::parse)?
+            ];
+            reader.read_exact(&mut body).await?;
+            let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let method = msg["method"].as_str().unwrap_or("delete").to_owned();
+            // The first session ends after its first call.
+            let lost = !calls.is_empty() && headers.contains("mcp-session-id: session-1");
+            let mut session = String::new();
+            let (status, result) = match method.as_str() {
+                "server/discover" => ("501 Not Implemented", Value::Null),
+                _ if lost => ("404 Not Found", Value::Null),
+                "initialize" => {
+                    started += 1;
+                    session = format!("Mcp-Session-Id: session-{started}\r\n");
+                    (
+                        "200 OK",
+                        json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}),
+                    )
+                }
+                "tools/list" => (
+                    "200 OK",
+                    json!({"tools":[{"name":"save","inputSchema":{"type":"object"}}]}),
+                ),
+                "tools/call" => {
+                    calls.push(started);
+                    (
+                        "200 OK",
+                        json!({"content":[{"type":"text","text":"Saved"}]}),
+                    )
+                }
+                _ => ("202 Accepted", Value::Null),
+            };
+            let reply = if result.is_null() {
+                String::new()
+            } else {
+                json!({"jsonrpc":"2.0","id":msg["id"],"result":result}).to_string()
+            };
+            reader
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{session}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            if calls.len() == 2 {
+                return Ok::<_, anyhow::Error>(calls);
+            }
+        }
+    };
+    let client = async {
+        let mut pool = Pool::default();
+        for run in ["first", "second"] {
+            let output = pool
+                .for_run(run, &root, &cwd)
+                .execute(
+                    json!({"op":"call","server":"local","tool":"save"}),
+                    CancellationToken::new(),
+                    &root.join("unused"),
+                    &Semaphore::new(0),
+                )
+                .await?;
+            ensure!(output["text"] == json!(["Saved"]));
+            pool.release(run);
+        }
+        Ok(())
+    };
+    let (calls, ()) = timeout(Duration::from_secs(8), async {
+        tokio::try_join!(server, client)
+    })
+    .await??;
+    assert_eq!(calls, [1, 2]);
+    Ok(())
+}
