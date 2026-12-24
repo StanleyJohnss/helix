@@ -244,5 +244,36 @@ private struct Failure: LocalizedError {
 
         await workspace.refreshRecents()
         try require(workspace.recents.count == 6, "recents \(workspace.recents)")
+        window.close()
+
+        // Line ends survive autosave exactly, and saving leaves the caret where it was.
+        let lines = folder.appendingPathComponent("lines.txt")
+        try Data("one\r\ntwo\r\n".utf8).write(to: lines)
+        (tab, window, web) = try await open(workspace, lines)
+        func retype(_ text: String, _ disk: String, line: Int = #line) async throws {
+            try await script(web, """
+                const field = document.querySelector('textarea');
+                field.focus();
+                field.value = \(String(data: try JSONEncoder().encode(text), encoding: .utf8)!);
+                field.dispatchEvent(new Event('input'));
+                workspace.commit();
+                """, line: line)
+            try await wait("saved \(tab.notice ?? "") \((try? String(contentsOf: lines, encoding: .utf8))?.debugDescription ?? "")", line: line) {
+                (try? Data(contentsOf: lines)) == Data(disk.utf8)
+            }
+            await tab.settled()
+            try await Task.sleep(for: .milliseconds(300))
+            try require(tab.notice == nil, tab.notice ?? "", line: line)
+            try require(try await script(web, "return document.activeElement.tagName") as? String == "TEXTAREA",
+                        "saving took the focus", line: line)
+        }
+        try await retype("one\ntwo\nthree", "one\r\ntwo\r\nthree")
+        try await retype("one\ntwo\nthree\n", "one\r\ntwo\r\nthree\r\n")
+        try await retype("one\ntwo\nthree", "one\r\ntwo\r\nthree")
+        try await retype("one\ntwo\nthree\n", "one\r\ntwo\r\nthree\r\n")
+        try await retype("one!\n\ntwo\nthree\n", "one!\r\n\r\ntwo\r\nthree\r\n")
+        try await retype("one!\n\n\ntwo\nthree\n", "one!\r\n\r\n\r\ntwo\r\nthree\r\n")
+        try await retype("", "")
+        try await retype("again\n", "again\n")
     }
 }

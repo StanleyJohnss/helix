@@ -663,6 +663,7 @@ V.views.sheet = {
     this.editing = null
     editing?.field.remove()
     this.grid.focus({ preventScroll: true })
+    queueMicrotask(V.resume)
   },
 
   commit() {
@@ -733,7 +734,10 @@ V.views.sheet = {
     const bar = this.bars
     this.bars = null
     if (bar && this.input.value !== bar.text) this.write(bar.sheet, bar.cell, this.input.value)
+    queueMicrotask(V.resume)
   },
+
+  busy() { return !!(this.editing || this.bars) },
 
   // MARK: Places, marks and find
 

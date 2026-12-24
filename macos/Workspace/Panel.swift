@@ -95,8 +95,8 @@ struct HelixPanelFocus: NSViewRepresentable {
             guard let tab = workspace.selected else { return false }
             let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
             let key = event.charactersIgnoringModifiers?.lowercased()
-            // Text fields keep their own undo.
-            if key == "z", flags == .command || flags == [.command, .shift], !(window.firstResponder is NSText) {
+            // Text fields and the page's editors keep their own undo.
+            if key == "z", flags == .command || flags == [.command, .shift], !tab.keepsUndo(window.firstResponder) {
                 if tab.kind == .html { return false }
                 Task { if flags.contains(.shift) { await tab.redo() } else { await tab.undo() } }
                 return true

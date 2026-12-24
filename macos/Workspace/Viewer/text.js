@@ -23,6 +23,7 @@ V.views.text = {
 
   keep() { return { top: V.stage.scrollTop, left: V.stage.scrollLeft, source: this.source } },
   close() { this.commit() },
+  keeps(model, options) { return model.text === this.saved && options.editable === V.options.editable },
 
   mode(source) {
     if (source === this.source) return
@@ -115,15 +116,30 @@ V.views.text = {
     while (start < lines.length && start < old.length && lines[start] === old[start]) start++
     while (end < lines.length - start && end < old.length - start && lines[lines.length - 1 - end] === old[old.length - 1 - end]) end++
     const gone = [start + 1, old.length - end], fresh = lines.slice(start, lines.length - end)
+    // The service drops one trailing newline from new text, so ours gets a spare.
+    const block = part => { const text = part.join('\n'); return text.endsWith('\n') ? text + '\n' : text }
     let change
-    if (gone[1] < gone[0]) {
-      change = start ? { at: `line=${start}`, insert: 'after', text: fresh.join('\n') } : { at: 'line=1', insert: 'before', text: fresh.join('\n') }
+    if (!this.saved) change = { at: 'line=1', text: block(lines) }
+    else if (!end) change = this.tail(Math.min(start, old.length - 1, lines.length - 1))
+    else if (gone[1] < gone[0]) {
+      change = start ? { at: `line=${start}`, insert: 'after', text: block(fresh) } : { at: 'line=1', insert: 'before', text: block(fresh) }
     } else {
       const at = `line=${gone[0]}` + (gone[1] > gone[0] ? `-${gone[1]}` : '')
-      change = fresh.length ? { at, text: fresh.join('\n') } : { at, delete: true }
+      change = fresh.length ? { at, text: block(fresh) } : { at, delete: true }
     }
     this.saved = this.text
     V.post({ type: 'edit', changes: [change] })
+  },
+
+  /// The end of the file, which line numbers can't say exactly: a final newline
+  /// starts no line. Replaces the shortest ending found only once.
+  tail(line) {
+    const saved = this.saved
+    let at = saved.split('\n', line).reduce((sum, part) => sum + part.length + 1, 0), tries = 0
+    while (at && (at >= saved.length || saved.indexOf(saved.slice(at)) !== at)) {
+      at = ++tries > 40 || at < 2 ? 0 : saved.lastIndexOf('\n', at - 2) + 1
+    }
+    return { find: saved.slice(at), replace: this.text.slice(at) }
   },
 
   key(event) {
