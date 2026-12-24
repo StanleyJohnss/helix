@@ -4,6 +4,7 @@ use super::*;
 
 const DAY: i64 = 86_400;
 const RETENTION: i64 = 30 * DAY;
+const RECEIPTS: i64 = 10_000;
 
 pub fn collect(app: &App, at: i64) -> Result<()> {
     forks::recover(app)?;
@@ -34,6 +35,13 @@ pub fn collect(app: &App, at: i64) -> Result<()> {
             eprintln!("Some workspace data could not be retired. Helix will retry cleanup.");
         }
     }
+    // A client repeats a command within moments, never thousands later.
+    app.db.lock().execute(
+        "DELETE FROM receipts WHERE rowid<=(SELECT max(rowid) FROM receipts)-?",
+        [RECEIPTS],
+    )?;
+    // Saved evidence leaves an empty ticket that otherwise waits for a restart.
+    helix_memory::collect(&app.db.lock(), &app.root)?;
     app.db.lock().execute(
         "INSERT INTO workspace_maintenance(singleton,day) VALUES(1,?)
          ON CONFLICT(singleton) DO UPDATE SET day=max(day,excluded.day)",

@@ -46,6 +46,21 @@ The [WebKit fixture](../macos/Browser/README.md#checks) ran three batches of 300
 
 The extra SQLite indexes cost disk space and first-open work. A connection keeps a temporary size counter and one change cursor per touched run. The interface keeps one current row projection and indexes runs in insertion order. While following the tail it can release older pages. Reading older pages or keeping interactive documents open can retain more memory.
 
+## Repeated work and service kills
+
+`python3 -B scripts/soak.py --series pool|new|deleted --cycles N` repeats fixture tasks in one service. The tasks use commands, background jobs, a persistent MCP server, Code Mode, workspace forks, follow-ups, cancellation and Rewind. It prints footprint, descriptors, threads and child processes, then the growth per cycle of every table and folder over the second half. `deleted` removes each chat, so growth left there needs an explanation. `--faults` kills the service with SIGKILL at random moments while three tasks run, restarts it and checks that every accepted task ends, that no command ran twice and that the database is intact. `--binaries DIR` uses copied service binaries.
+
+Results on 24 December 2026, debug build, arm64 macOS, seed 7:
+
+| Series | Cycles | Footprint, cycle 50 → 600 | Descriptors | Threads |
+| --- | ---: | ---: | ---: | ---: |
+| `pool` | 600 | 11.4 → 11.9 MiB | 17 | 7–8 |
+| `deleted` | 600 | 10.0 → 10.7 MiB | 17 | 7 |
+
+After 200 kills all 600 accepted tasks had ended and no command had run twice.
+
+With every chat deleted, one receipt per client command, one scratch folder, one workspace snapshot and one 4 KiB workspace file stay per task. Scratch folders and snapshots follow their 30-day retention. The daily cleanup keeps the newest 10,000 receipts and removes the empty tickets left by saved evidence. These runs lasted about three minutes each. They do not replace a multi-day soak with the app open.
+
 ## Measured on 20 December 2026
 
 Three runs on arm64 macOS 27.0.1 with 12 logical cores used the optimized test bundle with shared workspaces, question and completion indicators and the updated sidebar. No update was pending. All nine trials recorded normal memory pressure (1), zero active builds, zero live models and zero surviving observed processes. The table reports the median of each measurement across the three trials at each concurrency level.

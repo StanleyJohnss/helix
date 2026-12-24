@@ -74,16 +74,17 @@ impl Workspace<'_> {
                 .collect::<BTreeMap<_, _>>()
         };
         let (base, wanted) = (chosen(&base), chosen(&target));
-        // Keep both ends until the owner undoes or deletes the chat.
+        // The caller records the safety snapshot before anything changes.
+        before_write(&safety_id)?;
+        // Keep both ends until the owner undoes or deletes the chat. Pins of
+        // rewinds are 2, so releasing them never touches a pin set by hand.
         self.app.transaction(|db| {
             db.execute(
-                "UPDATE workspace_snapshots SET pinned=1 WHERE id IN (?1,?2)",
+                "UPDATE workspace_snapshots SET pinned=2 WHERE id IN (?1,?2) AND NOT pinned",
                 params![safety_id, to],
             )?;
             Ok(())
         })?;
-        // The caller records the safety snapshot before anything changes.
-        before_write(&safety_id)?;
         let changes = self
             .transfer_detached(self.main(), &base, &current, &wanted, &goal)
             .with_context(|| format!("Restore interrupted. Safety snapshot {safety_id}"))?;

@@ -445,6 +445,14 @@ async fn collection_respects_live_work_pins_and_referenced_bases() -> Result<()>
     let a = Path::new(required(&first, "path")?);
     let b = Path::new(required(&second, "path")?);
     let at = now() + 32 * 86_400;
+    app.db.lock().execute_batch(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10005)
+         INSERT INTO receipts SELECT 'old'||x,'','{}' FROM n;",
+    )?;
+    let nonce = find(&app.db.lock(), "SELECT nonce FROM memory_store", [])?.unwrap();
+    let tickets = app.root.join(format!(".staging-{nonce}"));
+    fs::create_dir_all(&tickets)?;
+    fs::write(tickets.join(uuid::Uuid::new_v4().to_string()), "")?;
     let cleanup = |time| {
         let service = app.clone();
         tokio::task::spawn_blocking(move || collect(&service, time))
@@ -454,6 +462,10 @@ async fn collection_respects_live_work_pins_and_referenced_bases() -> Result<()>
         .execute("UPDATE runs SET status='paused' WHERE id=?", [&r.id])?;
     cleanup(at).await??;
     assert!(a.is_dir() && b.is_dir());
+    let kept = "SELECT count(*)||min(id='old10005') FROM receipts WHERE id='old10005'
+        OR rowid<=(SELECT max(rowid) FROM receipts)-10000";
+    assert_eq!(find(&app.db.lock(), kept, [])?.as_deref(), Some("11"));
+    assert_eq!(fs::read_dir(&tickets)?.count(), 0);
     app.transaction(|db| finish(db, &r.id, "completed", None))?;
     cleanup(at + 86_400).await??;
     assert!(a.is_dir() && !b.exists());

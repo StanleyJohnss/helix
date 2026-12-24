@@ -72,6 +72,32 @@ pub fn prune(app: &Service) -> Result<()> {
                 std::fs::remove_file(app.root.join("rewinds").join(format!("{}.json", record.id)));
         }
     }
+    release(app, &db)
+}
+
+/// Snapshots that no rewind can restore any more follow the normal retention.
+/// An unreadable record keeps every pin.
+fn release(app: &Service, db: &Connection) -> Result<()> {
+    let mut needed = vec![];
+    match std::fs::read_dir(app.root.join("rewinds")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        entries => {
+            for entry in entries? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    let record: Record = serde_json::from_slice(&std::fs::read(path)?)?;
+                    if !record.undone {
+                        needed.extend([record.safety, record.target].into_iter().flatten());
+                    }
+                }
+            }
+        }
+    }
+    db.execute(
+        "UPDATE workspace_snapshots SET pinned=0
+         WHERE pinned=2 AND id NOT IN (SELECT value FROM json_each(?))",
+        [json!(needed).to_string()],
+    )?;
     Ok(())
 }
 
@@ -415,6 +441,9 @@ fn complete(app: &Service, record: &mut Record) {
     record.undone = true;
     if let Err(error) = save(app, record) {
         eprintln!("Unable to update a rewind record: {error:#}");
+    }
+    if let Err(error) = release(app, &app.db.lock()) {
+        eprintln!("Unable to release rewind snapshots: {error:#}");
     }
 }
 
