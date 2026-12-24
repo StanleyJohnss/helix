@@ -473,7 +473,7 @@ fn merge_file(
     Ok(Some(Content { mode, bytes }))
 }
 
-fn merge_lines(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn merge_lines(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
     if [base, ours, theirs]
         .iter()
         .any(|data| data.contains(&0) || std::str::from_utf8(data).is_err())
@@ -483,10 +483,16 @@ fn merge_lines(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
     if let Ok(merged) = diffy::merge_bytes(base, ours, theirs) {
         return Some(merged);
     }
-    // Diff3 groups adjacent line replacements into one hunk. With an
-    // unchanged line count we can still resolve independent line edits.
-    let lines = |bytes: &[u8]| bytes.iter().filter(|b| **b == b'\n').count();
-    if lines(base) != lines(ours) || lines(base) != lines(theirs) {
+    // Diff3 groups adjacent line replacements into one hunk. When both sides
+    // only replaced lines in place, independent line edits still line up. An
+    // equal line count is not enough, since a moved block keeps it too.
+    let mut options = diffy::DiffOptions::new();
+    options.set_context_len(0);
+    let in_place = |side: &[u8]| {
+        let patch = options.create_patch_bytes(base, side);
+        patch.hunks().iter().all(|h| h.old_range() == h.new_range())
+    };
+    if !in_place(ours) || !in_place(theirs) {
         return None;
     }
     let split = |b: &u8| *b == b'\n';

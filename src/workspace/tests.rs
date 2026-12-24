@@ -757,3 +757,20 @@ fn workspace_upgrade_preserves_both_schema_sevens_and_existing_preferences() -> 
     }
     Ok(())
 }
+
+#[test]
+fn a_text_merge_keeps_adjacent_edits_but_never_guesses_where_moved_lines_went() {
+    let merge = |base: &str, ours: &str, theirs: &str| {
+        merge::merge_lines(base.as_bytes(), ours.as_bytes(), theirs.as_bytes())
+            .map(|bytes| String::from_utf8(bytes).unwrap())
+    };
+    let merged = merge("a\nb\nc\n", "A\nb\nc\n", "a\nB\nc\n");
+    assert_eq!(merged.as_deref(), Some("A\nB\nc\n"));
+
+    let block = |name: &str, debug: bool| format!("{name}:\n  host: {name}\n  debug: {debug}\n");
+    let base = block("dev", true) + &block("prod", true);
+    let swapped = block("prod", true) + &block("dev", true);
+    let edited = block("dev", true) + &block("prod", false);
+    assert_eq!(merge(&base, &swapped, &edited), None);
+    assert_eq!(merge(&base, &edited, &swapped), None);
+}
