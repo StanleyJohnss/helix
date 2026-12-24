@@ -1207,3 +1207,35 @@ fn many_undos_that_need_trying_out_take_one_copy() {
     // One copy for each would take minutes.
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
+
+#[test]
+fn an_undo_does_not_leave_a_field_without_its_result() {
+    let mark = |kind: &str| format!("<w:r><w:fldChar w:fldCharType=\"{kind}\"/></w:r>");
+    let field = [
+        mark("begin"),
+        "<w:r><w:instrText> PAGE </w:instrText></w:r>".into(),
+        mark("separate"),
+        run("7"),
+        mark("end"),
+    ]
+    .concat();
+    let before = line(&format!("{}{field}{}", run("Page "), run(" of nine")));
+    let after = set(&before, "p=1", "Page  of nine");
+    assert_eq!(honest(&before, &after), 0);
+}
+
+#[test]
+fn changing_a_links_word_with_the_next_one_keeps_both_places() {
+    let link = |text: &str| format!("<w:hyperlink w:anchor=\"a\">{}</w:hyperlink>", run(text));
+    let before = line(&format!("{}{}{}", run("See "), link("site"), run(" now")));
+    let out = set(&before, "p=1", "See page later");
+    assert_eq!(own(&out), "See page later");
+    let xml = part(&out, "word/document.xml");
+    let inside = xml.split_once("<w:hyperlink").unwrap().1;
+    let inside = inside.split_once("</w:hyperlink>").unwrap().0;
+    assert!(
+        inside.contains(">page<") && !inside.contains("later"),
+        "{xml}"
+    );
+    assert_eq!(honest(&before, &out), 1);
+}

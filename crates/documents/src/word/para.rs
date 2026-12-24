@@ -34,7 +34,7 @@ pub struct Atom<'a> {
 
 #[derive(Clone)]
 pub struct Bound {
-    key: String,
+    pub key: String,
     span: Range<usize>,
 }
 
@@ -452,6 +452,42 @@ pub fn beside(
     (point..point, added)
 }
 
+/// Splits changes at the edges of links and fields where the old and the new
+/// words match up one to one, so each word stays inside or outside.
+fn at_edges(para: &Para, edits: &[(Range<usize>, String)]) -> Vec<(Range<usize>, String)> {
+    let key = |a: &Atom| a.bound.as_ref().map(|b| b.key.clone());
+    let filled: Vec<&Atom> = para.atoms.iter().filter(|a| !a.range.is_empty()).collect();
+    let edges: Vec<usize> = filled
+        .windows(2)
+        .filter(|w| key(w[0]) != key(w[1]))
+        .map(|w| w[1].range.start)
+        .collect();
+    let mut out = Vec::new();
+    for (range, new) in edits {
+        let old = para.text.get(range.clone()).unwrap_or_default();
+        let (a, b) = (tokens(old), tokens(new));
+        let crosses = edges.iter().any(|&e| range.start < e && e < range.end);
+        if !crosses || a.len() != b.len() {
+            out.push((range.clone(), new.clone()));
+            continue;
+        }
+        let (mut from, mut at) = (range.start, range.start);
+        let mut text = String::new();
+        for (a, b) in a.iter().zip(&b) {
+            at += a.len();
+            text.push_str(b);
+            if at == range.end || edges.contains(&at) {
+                if para.text[from..at] != text {
+                    out.push((from..at, std::mem::take(&mut text)));
+                }
+                text.clear();
+                from = at;
+            }
+        }
+    }
+    out
+}
+
 /// Applies replacements, given as ranges of `para.text`, to the XML.
 pub fn rewrite(
     xml: &Xml,
@@ -459,7 +495,7 @@ pub fn rewrite(
     edits: &[(Range<usize>, String)],
     dialect: Dialect,
 ) -> Result<Vec<Splice>> {
-    let mut edits = edits.to_vec();
+    let mut edits = at_edges(para, edits);
     edits.sort_by_key(|(r, _)| (r.start, r.end));
     ensure!(
         edits.windows(2).all(|w| w[0].0.end <= w[1].0.start),

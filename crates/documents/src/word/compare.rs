@@ -26,6 +26,8 @@ struct Side {
     objects: String,
     /// Where the links lead, and the text each covers.
     links: Vec<(String, String)>,
+    /// The text inside each link or field.
+    bounds: Vec<String>,
 }
 
 /// Where a page break or text box sits. XML 1.0 text can't hold it.
@@ -56,7 +58,7 @@ impl Side {
     fn unsure(&self, new: &Side) -> bool {
         let loose =
             |s: &Side| s.text.contains('\n') || s.stretches.iter().any(|t| t.contains(UNMARKED));
-        loose(self) || loose(new) || self.links != new.links
+        loose(self) || loose(new) || self.links != new.links || self.bounds != new.bounds
     }
 }
 
@@ -171,6 +173,7 @@ impl<'a, 'd> Targets<'a, 'd> {
             lengths: Vec::new(),
             objects: String::new(),
             links: Vec::new(),
+            bounds: Vec::new(),
         };
         for (i, paragraph) in paragraphs(node).into_iter().enumerate() {
             if i > 0 {
@@ -183,7 +186,18 @@ impl<'a, 'd> Targets<'a, 'd> {
             side.text.push_str(&para.text);
             side.lengths.push(para.text.len());
             let mut link = None;
+            let mut bound = None;
             for atom in &para.atoms {
+                let key = atom.bound.as_ref().map(|b| &b.key);
+                if key.is_some() && key != bound {
+                    side.bounds.push(String::new());
+                }
+                bound = key;
+                if key.is_some()
+                    && let Some(covered) = side.bounds.last_mut()
+                {
+                    covered.push_str(&para.text[atom.range.clone()]);
+                }
                 if let Some(node) = atom.link
                     && link != Some(node.span.start)
                 {
@@ -598,6 +612,7 @@ fn try_out(after: &[u8], trials: &[Trial], out: &mut [Difference]) {
                     back.stretches == t.old.stretches
                         && back.lengths == t.old.lengths
                         && back.links == t.old.links
+                        && back.bounds == t.old.bounds
                 })
             })
             .collect())
