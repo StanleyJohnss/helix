@@ -278,7 +278,7 @@ struct HelixWindow: View {
                 }
             } else {
                 switch session.page {
-                case .questions: Text("Questions").fontWeight(.semibold).helixTitle(14)
+                case .now: Text("Now").fontWeight(.semibold).helixTitle(14)
                 default: EmptyView()
                 }
             }
@@ -358,7 +358,7 @@ struct HelixWindow: View {
                     .accessibilityHidden(session.settingsOpen)
             }
             if session.settingsOpen {
-                HelixSettings(model: session.settings, provider: session.provider)
+                HelixSettings(model: session.settings, provider: session.provider, projects: session.projects)
                     .background(HelixEscapeKey(enabled: !quickOpen.presented) { session.closeSettings() })
             }
         }
@@ -389,8 +389,8 @@ struct HelixWindow: View {
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            case .questions:
-                HelixInbox(session: session)
+            case .now:
+                HelixNow(session: session)
             case .scheduled:
                 ScheduledTasksView(
                     state: session.scheduleState, transport: session.transport, snapshot: session.snapshot,
@@ -542,6 +542,10 @@ private struct HelixDragRegion: NSViewRepresentable {
                 Spacer(minLength: 0)
                 if !session.settingsOpen {
                     HelixIconButton("magnifyingglass", "Search (⌘F)", selected: searching) { search(!searching) }
+                    HelixIconButton("waveform.path.ecg", "Now (⌘3)", selected: session.page == .now) {
+                        session.show(.now)
+                    }
+                    .disabled(!session.connected)
                     HelixIconButton("clock", "Schedules (⌘2)", selected: session.page == .scheduled) {
                         session.show(.scheduled)
                     }

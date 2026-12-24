@@ -43,45 +43,6 @@ extension View {
     }
 }
 
-@MainActor struct HelixInbox: View {
-    @ObservedObject var session: HelixSession
-
-    var body: some View {
-        if session.questions.isEmpty {
-            ContentUnavailableView("No pending questions", systemImage: "checkmark.bubble")
-        } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 9) {
-                    ForEach(session.questions, id: \.recordID) { item in
-                        Button {
-                            session.showQuestion(item)
-                        } label: {
-                            HStack(alignment: .center, spacing: 14) {
-                                Image(systemName: "questionmark.bubble")
-                                    .font(.title3)
-                                    .foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    let title = session.threads.first { $0.recordID == item.string("thread") }?.string("title")
-                                    Text(title ?? "Open chat").foregroundStyle(.secondary).font(.callout)
-                                    Text(verbatim: item.rows("items").first?.string("title") ?? "Question")
-                                        .fontWeight(.medium).lineLimit(3)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                            }
-                            .padding(16)
-                            .background(Color.helixTint, in: HelixShape(12))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(22).frame(maxWidth: 792)
-            }
-        }
-    }
-}
-
 @MainActor struct HelixQuestion: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
