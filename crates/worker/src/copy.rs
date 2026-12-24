@@ -161,22 +161,29 @@ fn unlock_folder(path: &Path) {
 }
 
 fn unlock(fd: &OwnedFd) {
-    // SAFETY: valid descriptor and output buffer; a failure shows up in the
-    // operation that needed the change.
+    let locked = libc::UF_IMMUTABLE | libc::UF_APPEND;
+    if let Ok(st) = stat_of(fd)
+        && st.st_flags & locked != 0
+    {
+        // SAFETY: valid descriptor; a failure shows up in the operation that
+        // needed the change.
+        unsafe { libc::fchflags(fd.as_raw_fd(), st.st_flags & !locked) };
+    }
+}
+
+fn stat_of(fd: &OwnedFd) -> Result<libc::stat> {
+    // SAFETY: valid descriptor and output buffer.
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
-        let locked = libc::UF_IMMUTABLE | libc::UF_APPEND;
-        if libc::fstat(fd.as_raw_fd(), &mut st) == 0 && st.st_flags & locked != 0 {
-            libc::fchflags(fd.as_raw_fd(), st.st_flags & !locked);
+        if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
+            return Err(last_error("Cannot read file details"));
         }
+        Ok(st)
     }
 }
 
 /// Some tools keep read-only folders, which must be unlocked first.
 fn remove_tree(path: &Path) -> Result<()> {
-    if std::fs::remove_dir_all(path).is_ok() {
-        return Ok(());
-    }
     let entry = cstr(path.as_os_str())?;
     // SAFETY: valid path; a link is not followed.
     unsafe {
@@ -192,8 +199,10 @@ fn remove_tree(path: &Path) -> Result<()> {
 }
 
 /// Delete everything in a folder, including what tools made read-only or
-/// locked. Links are deleted, never followed.
+/// locked. Links are deleted, never followed. A volume mounted inside is not
+/// part of the folder, so it stops the deletion and keeps its files.
 pub fn empty(root: &OwnedFd) -> Result<()> {
+    let device = stat_of(root)?.st_dev;
     make_writable(root);
     // Nested folders move up first, so any depth needs only a few descriptors.
     loop {
@@ -202,11 +211,11 @@ pub fn empty(root: &OwnedFd) -> Result<()> {
             return Ok(());
         }
         for name in entries {
-            let Some(dir) = delete_file_or_open(root, &name)? else {
+            let Some(dir) = delete_file_or_open(root, &name, device)? else {
                 continue;
             };
             for child in names(&dir)? {
-                if delete_file_or_open(&dir, &child)?.is_some() {
+                if delete_file_or_open(&dir, &child, device)?.is_some() {
                     move_up(&dir, &child, root)?;
                 }
             }
@@ -222,8 +231,14 @@ fn make_writable(dir: &OwnedFd) {
 }
 
 /// Returns a folder ready to be emptied or moved. Anything else is deleted.
-fn delete_file_or_open(dir: &OwnedFd, name: &OsStr) -> Result<Option<OwnedFd>> {
-    if stat_at(dir, name)?.is_some_and(|m| m.kind == Kind::Dir) {
+fn delete_file_or_open(dir: &OwnedFd, name: &OsStr, device: i32) -> Result<Option<OwnedFd>> {
+    if let Some(meta) = stat_at(dir, name)?
+        && meta.kind == Kind::Dir
+    {
+        ensure!(
+            meta.device == device,
+            "Another volume is mounted in this folder. Eject it first."
+        );
         let sub = open_subdir(dir, name).or_else(|_| {
             let entry = cstr(name)?;
             let link = libc::AT_SYMLINK_NOFOLLOW;
@@ -235,8 +250,14 @@ fn delete_file_or_open(dir: &OwnedFd, name: &OsStr) -> Result<Option<OwnedFd>> {
         return Ok(Some(sub));
     }
     if unlink_at(dir, name, 0).is_err() {
-        unlock(&open_at(dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?);
-        unlink_at(dir, name, 0)?;
+        let file = open_at(dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+        let flags = stat_of(&file)?.st_flags;
+        unlock(&file);
+        let deleted = unlink_at(dir, name, 0);
+        // The lock belongs to the file, which may have another name elsewhere.
+        // SAFETY: valid descriptor.
+        unsafe { libc::fchflags(file.as_raw_fd(), flags) };
+        deleted?;
     }
     Ok(None)
 }
@@ -472,6 +493,7 @@ pub(crate) struct Meta {
     size: u64,
     mtime: (i64, i64),
     mode: u32,
+    device: i32,
 }
 
 impl Meta {
@@ -521,6 +543,7 @@ fn stat_at(dir: &OwnedFd, name: &OsStr) -> Result<Option<Meta>> {
         size: st.st_size as u64,
         mtime: (st.st_mtime, st.st_mtime_nsec),
         mode: u32::from(st.st_mode) & 0o7777,
+        device: st.st_dev,
     }))
 }
 

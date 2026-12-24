@@ -279,9 +279,12 @@ fn private_git(
         admin = match admin.canonicalize() {
             Ok(path) => path,
             // A nested worktree keeps naming the old place after its
-            // repository moved. It has no Git data to separate.
+            // repository moved. It has no Git data to separate, but the copy
+            // must not reach the owner's data if that place returns.
             Err(e) if e.kind() == io::ErrorKind::NotFound && destination != root => {
-                return Ok(());
+                fs::remove_file(&git)?;
+                fs::write(&git, "")?;
+                return repoint(&git, b"gitdir: ", &root.join(".git/helix-missing"));
             }
             Err(e) => {
                 return Err(e).context("Cannot resolve the project's Git directory");
@@ -528,16 +531,57 @@ mod tests {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o555))?;
         }
         fs::write(fork.join("locked"), "locked")?;
-        let status = Command::new("/usr/bin/chflags")
-            .arg("uchg")
-            .arg(fork.join("locked"))
-            .status()?;
-        ensure!(status.success(), "chflags failed");
+        // A locked file may have another name that the owner keeps.
+        let shared = root.join("shared");
+        fs::write(&shared, "owner")?;
+        fs::hard_link(&shared, fork.join("shared"))?;
+        let flags = |flag: &str, path: &Path| -> Result<()> {
+            let mut command = Command::new("/usr/bin/chflags");
+            ensure!(
+                command.arg(flag).arg(path).status()?.success(),
+                "chflags failed"
+            );
+            Ok(())
+        };
+        flags("uchg", &fork.join("locked"))?;
+        flags("uchg", &shared)?;
         remove(&fork, &id)?;
         assert!(!fork.exists());
         assert_eq!(fs::read_to_string(outside)?, "owner");
+        assert!(fs::write(&shared, "changed").is_err());
+        flags("nouchg", &shared)?;
         assert_eq!(fs::metadata(main)?.permissions().mode() & 0o700, 0o700);
         Ok(())
+    }
+
+    #[test]
+    fn a_volume_mounted_in_a_fork_keeps_its_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let (main, fork, image) = (root.join("main"), root.join("fork"), root.join("v.dmg"));
+        initialize(&main)?;
+        let id = clone(&main, &fork)?;
+        let mount = fork.join("mount");
+        fs::create_dir(&mount)?;
+        let hdiutil = |args: &[&str], path: &Path| -> Result<()> {
+            let output = Command::new("/usr/bin/hdiutil")
+                .args(args)
+                .arg(path)
+                .output()?;
+            ensure!(output.status.success(), "hdiutil failed");
+            Ok(())
+        };
+        hdiutil(&["create", "-size", "4m", "-fs", "HFS+"], &image)?;
+        let point = mount.to_str().context("Test path")?;
+        hdiutil(&["attach", "-nobrowse", "-mountpoint", point], &image)?;
+        let kept = (|| {
+            fs::write(mount.join("photo"), "owner")?;
+            let refused = remove(&fork, &id).is_err();
+            Ok::<_, anyhow::Error>((refused, fs::read_to_string(mount.join("photo"))?))
+        })();
+        hdiutil(&["detach", "-force"], &mount)?;
+        assert_eq!(kept?, (true, "owner".to_owned()));
+        remove(&fork, &id)
     }
 
     #[test]
@@ -551,6 +595,14 @@ mod tests {
         fs::rename(&old, &main)?;
         let id = clone(&main, &fork)?;
         assert_eq!(fs::read_to_string(fork.join("nested/source"))?, "nested");
+        // The old place may come back. The fork must not write to it.
+        let pointer = fs::read_to_string(fork.join("nested/.git"))?;
+        assert!(pointer.starts_with(&format!("gitdir: {}/", fork.display())));
+        let second = root.join("second");
+        let copy = clone(&fork, &second)?;
+        let pointer = fs::read_to_string(second.join("nested/.git"))?;
+        assert!(pointer.starts_with(&format!("gitdir: {}/", second.display())));
+        remove(&second, &copy)?;
         assert_eq!(
             git(&fork, &["rev-parse", "HEAD"])?,
             git(&main, &["rev-parse", "HEAD"])?
