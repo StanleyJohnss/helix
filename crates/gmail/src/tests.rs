@@ -302,6 +302,101 @@ async fn web_draft_without_from_uses_the_connected_sender() {
     assert_eq!(message.body_text(0).unwrap().trim(), "Ready");
 }
 
+async fn read(payload: Value) -> Value {
+    let message = json!({"id":"m","threadId":"t","payload":payload});
+    let args = json!({"action":"message","id":"m"});
+    let (result, _) = exercise(Access::Readonly, args, vec![(200, message)]).await;
+    result.unwrap()
+}
+
+#[tokio::test]
+async fn a_message_keeps_every_text_that_is_not_an_alternative() {
+    let part = |mime: &str, text: &str| json!({"mimeType":mime,"body":{"data":URL_SAFE_NO_PAD.encode(text)}});
+    let html = part("text/html", "<p>Meet at noon</p>");
+    let either = |plain: &str| {
+        json!({"mimeType":"multipart/alternative","parts":[
+            part("text/plain", plain),
+            {"mimeType":"multipart/related","parts":[html]},
+        ]})
+    };
+    let footer = part("text/plain", "List footer");
+    let list = |first: Value| json!({"mimeType":"multipart/mixed","parts":[first,footer]});
+
+    let body = read(list(html.clone())).await["body"].clone();
+    let body = body.as_str().unwrap();
+    assert!(body.find("Meet at noon") < body.find("List footer"));
+    assert!(body.contains("Meet at noon"));
+
+    let blank = read(either(" \r\n")).await;
+    assert!(blank["body"].as_str().unwrap().contains("Meet at noon"));
+
+    let both = read(list(either("Plain version"))).await;
+    assert_eq!(both["body"], "Plain version\nList footer");
+}
+
+#[tokio::test]
+async fn an_attachment_is_found_after_gmail_renames_it() {
+    let message = |name: &str| {
+        json!({"id":"m","threadId":"t","payload":{"mimeType":"multipart/mixed","parts":[
+            {"partId":"1","filename":"a.txt","mimeType":"text/plain","body":{"size":5,"attachmentId":name}},
+        ]}})
+    };
+    let args = json!({"action":"message","id":"m"});
+    let (listed, _) = exercise(Access::Readonly, args, vec![(200, message("first"))]).await;
+    let handle = listed.unwrap()["attachments"][0]["attachment_id"].clone();
+    // A chat saved by an earlier version holds the name from Gmail.
+    for requested in [handle, json!("second")] {
+        let (file, calls) = exercise(
+            Access::Readonly,
+            json!({"action":"attachment","id":"m","attachment_id":requested}),
+            vec![
+                (200, message("second")),
+                (200, json!({"data":URL_SAFE_NO_PAD.encode("hello")})),
+            ],
+        )
+        .await;
+        assert_eq!(file.unwrap()["text"], "hello");
+        assert!(calls[1].0.contains("/attachments/second"));
+    }
+}
+
+#[tokio::test]
+async fn broken_identifiers_in_the_original_do_not_block_a_reply() {
+    for (identifier, parent) in [("ok@example.invalid", true), ("12345", false)] {
+        let raw = format!(
+            "Message-ID: <{identifier}>\r\nReferences: <20240101.abc> <first@example.invalid>\r\n\
+             From: {TARGET}\r\nTo: {ACCOUNT}\r\nSubject: Old\r\n\
+             Content-Type: multipart/alternative; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\n \r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n<p>Meet at noon</p>\r\n--b--\r\n"
+        );
+        let source = json!({"id":"m","threadId":"tid","raw":URL_SAFE_NO_PAD.encode(raw)});
+        for action in ["reply", "forward"] {
+            let (result, calls) = exercise(
+                Access::Compose,
+                json!({"action":action,"id":"m","to":[TARGET],"body":"Approved"}),
+                vec![
+                    (200, source.clone()),
+                    (200, json!({"id":"delivered","threadId":"tid"})),
+                ],
+            )
+            .await;
+            assert_eq!(result.unwrap()["state"], "sent");
+            let message = parsed(&calls[1].1);
+            if action == "forward" {
+                assert!(message.body_text(0).unwrap().contains("Meet at noon"));
+                continue;
+            }
+            assert_eq!(calls[1].1["threadId"], "tid");
+            let references: Vec<_> = message.references().unwrap().iter().collect();
+            let mut expected = vec!["first@example.invalid"];
+            expected.extend(parent.then_some(identifier));
+            assert_eq!(references, expected);
+            assert_eq!(message.in_reply_to().is_some(), parent);
+        }
+    }
+}
+
 #[tokio::test]
 async fn replies_keep_the_chain_and_forwards_include_the_original_files() {
     let original = MessageBuilder::new()
