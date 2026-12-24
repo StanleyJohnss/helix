@@ -239,6 +239,20 @@ async fn code_mode_stops_screen_sequence_when_focus_is_refused() -> Result<()> {
 }
 
 #[tokio::test]
+async fn code_mode_prints_text_cut_inside_a_character() -> Result<()> {
+    let f = Fixture::new()?;
+    let script = "print('x\u{1f600}y'.slice(0, 2)); print('after')";
+    let result = f.call("log", json!({"op":"code","script":script})).await?;
+    assert_eq!(result["ok"], true, "{result}");
+    let output = result["preview"].as_str().unwrap();
+    assert!(
+        output.starts_with('x') && output.ends_with("\nafter\n"),
+        "{result}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn code_mode_stops_after_failed_check() -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.root.join("example"), "v1\n")?;

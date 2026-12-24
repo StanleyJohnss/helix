@@ -237,6 +237,20 @@ struct BrowserChecks {
         let unavailable = controls?.first { $0["label"] as? String == "Unavailable" }
         try require(unavailable?["disabled"] as? Bool == true && unavailable?["id"] == nil,
                     "A control in a disabled fieldset appeared usable")
+        // The label limit falls inside the emoji. JSON cannot carry half of it.
+        _ = try await tab.web.evaluateJavaScript("""
+            const long = document.createElement('button');
+            long.id = 'long';
+            long.textContent = 'x'.repeat(179) + '\\u{1F600}';
+            document.body.append(long);
+            null;
+            """)
+        let emoji = try await action("read")
+        try require(JSONSerialization.isValidJSONObject(emoji), "A label cut inside an emoji cannot be sent")
+        _ = try await handle(String(repeating: "x", count: 179))
+        _ = try await tab.web.evaluateJavaScript("document.querySelector('#long').remove(); null;")
+        let half = try await action("js", extra: ["script": "return ['\\u{1F600}'.slice(0, 1)];"])
+        try require(half["result"] as? [String] == ["\u{FFFD}"], "A script result with half an emoji was lost")
         _ = try await tab.web.evaluateJavaScript("""
             const card = document.createElement('div');
             card.style.cssText = 'position:relative;width:200px;height:50px';

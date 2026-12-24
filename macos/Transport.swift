@@ -241,7 +241,16 @@ final class Transport {
             let result = await HelixBrowserBroker.shared.execute(request)
             guard !Task.isCancelled else { return }
             defer { self.pending[id] = nil }
-            _ = try? await self.exchange("broker.reply", ["id": id, "result": result])
+            do {
+                _ = try await self.exchange("broker.reply", ["id": id, "result": result])
+            } catch LinkError.invalid, LinkError.size {
+                // Nothing was sent. Without an answer the service would wait
+                // two minutes and hold back every other browser and Mac action.
+                _ = try? await self.exchange("broker.reply", ["id": id, "result": [
+                    "ok": false, "outcome_unknown": true,
+                    "error": "Helix could not return the result of this action. Check the page or app before retrying."
+                ]])
+            }
         }
         pending[id] = (owner, task)
     }

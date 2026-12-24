@@ -389,7 +389,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                 \(body)
             })(args, controller.signal);
             const value = await Promise.race([operation, cancelled]);
-            return JSON.stringify({ok: true, value: value ?? null});
+            return JSON.stringify({ok: true, value: value ?? null},
+                (_, item) => typeof item === "string" ? item.replace(/\\p{Surrogate}/gu, "\\uFFFD") : item);
         } catch (error) {
             return JSON.stringify({ok: false, error: String(error)});
         } finally {
