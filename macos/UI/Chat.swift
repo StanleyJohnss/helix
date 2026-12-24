@@ -673,7 +673,7 @@ struct HelixRow: Identifiable {
                 session.showActivity(agent)
             }
         case .group(let group):
-            HelixLogButton(icon: group.icon, title: prefix(child, item) + group.title, open: group.open,
+            HelixLogButton(kind: group.kind, title: prefix(child, item) + group.title, open: group.open,
                            failed: group.failed, active: group.running && !group.open,
                            time: group.failed ? "\(group.failures) failed" : "") {
                 toggle(row)
@@ -784,7 +784,8 @@ private struct HelixAgentRow: View {
         let detail = agent.running ? agent.progress?.detail ?? "" : agent.state
         Button(action: action) {
             HStack(spacing: 9) {
-                HelixActionIcon(icon: "person.2", active: agent.running).foregroundStyle(agent.hue.color)
+                HelixStepIcon(kind: .subagent, state: agent.running ? .running : .idle, color: agent.hue.color)
+                    .frame(width: 18, height: 18)
                 Text(verbatim: agent.title).foregroundStyle(hover ? Color.helixConversation : .helixOutput)
                     .lineLimit(1).layoutPriority(1)
                 if !detail.isEmpty {
@@ -1004,7 +1005,7 @@ struct HelixReasoningSummary: View {
         let line = text.split(maxSplits: 1, whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
         let heading = HelixMarkdown.parse(line, streaming: streaming).first?.text ?? line
         VStack(alignment: .leading, spacing: 7) {
-            HelixLogButton(icon: "sparkles", title: expanded || heading.isEmpty ? "Reasoning summary" : heading,
+            HelixLogButton(kind: .reasoning, title: expanded || heading.isEmpty ? "Reasoning summary" : heading,
                            open: expanded, failed: data.flag("interrupted"), active: streaming) {
                 onInspect()
                 expanded.toggle()

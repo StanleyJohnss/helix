@@ -118,7 +118,7 @@ pub fn title(name: &str, a: &Value) -> &'static str {
             "fetch" => "Downloading dependencies",
             _ => "Workspace",
         },
-        "gmail" => "Gmail",
+        "gmail" => gmail_title(s(&a["action"])),
         "research" => "Searching the web",
         media::READ => "Reading a video segment",
         media::METADATA => "Checking video details",
@@ -128,18 +128,59 @@ pub fn title(name: &str, a: &Value) -> &'static str {
         "memory" => "Working with saved context",
         "agent" => "Starting an agent",
         "ask" => "Asking a question",
-        "screen" => {
-            if a["surface"] == "mac" {
-                "Mac app"
-            } else {
-                "Browser"
-            }
-        }
+        "screen" => screen_title(s(&a["surface"]), s(&a["action"])),
         "artifact" => "Creating an interactive view",
         "extensions" => "Loading an extension",
         "jobs" => "Checking background work",
         "wait" => "Waiting for an event",
         _ => "Loading tool details",
+    }
+}
+
+/// Each browser and Mac action reads differently in the timeline.
+fn screen_title(surface: &str, action: &str) -> &'static str {
+    match (surface, action) {
+        ("mac", "click") => "Click in a Mac app",
+        ("mac", "type") => "Type in a Mac app",
+        ("mac", "key") => "Press a key in a Mac app",
+        ("mac", "scroll") => "Scroll a Mac app",
+        ("mac", "read" | "inspect") => "Read a Mac app",
+        ("mac", "snapshot") => "Screenshot a Mac app",
+        ("mac", "focus" | "activate") => "Switch Mac app",
+        ("mac", _) => "Mac app",
+        ("personal", "click") => "Click in shared Chrome",
+        ("personal", "type") => "Type in shared Chrome",
+        ("personal", "read") => "Read shared Chrome",
+        ("personal", "snapshot") => "Screenshot shared Chrome",
+        ("personal", "status" | "disconnect") => "Shared Chrome",
+        (_, "open") => "Open a page",
+        (_, "click") => "Click in a page",
+        (_, "type") => "Type in a page",
+        (_, "key") => "Press a key",
+        (_, "scroll") => "Scroll a page",
+        (_, "read" | "inspect") => "Read a page",
+        (_, "snapshot") => "Screenshot a page",
+        (_, "js") => "Run a page script",
+        (_, "upload") => "Upload to a page",
+        (_, "close") => "Close a tab",
+        (_, "tabs" | "select") => "Browser tabs",
+        ("personal", _) => "Shared Chrome",
+        _ => "Browser",
+    }
+}
+
+fn gmail_title(action: &str) -> &'static str {
+    match action {
+        "search" | "drafts" => "Search Gmail",
+        "message" | "thread" | "attachment" => "Read Gmail",
+        "send" | "draft_send" => "Send an email",
+        "reply" => "Reply to an email",
+        "forward" => "Forward an email",
+        "draft" | "draft_create" | "draft_update" => "Draft an email",
+        "modify" | "archive" | "trash" | "label" | "labels" | "label_create" | "label_color" => {
+            "Organize Gmail"
+        }
+        _ => "Gmail",
     }
 }
 

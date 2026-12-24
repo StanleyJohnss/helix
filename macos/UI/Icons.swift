@@ -64,7 +64,7 @@ enum HelixIcon: String, CaseIterable {
         })
     var shapes: (line: Path, fill: Path, faint: Path) { Self.shapes[self]! }
 
-    private static func path(_ data: String) -> Path {
+    static func path(_ data: String) -> Path {
         var path = Path()
         for part in data.split(separator: " ") {
             let v = part.dropFirst().split(separator: ",").compactMap { Double($0) }
@@ -73,6 +73,9 @@ enum HelixIcon: String, CaseIterable {
             case "L": path.addLine(to: CGPoint(x: v[0], y: v[1]))
             case "C": path.addCurve(to: CGPoint(x: v[4], y: v[5]), control1: CGPoint(x: v[0], y: v[1]),
                                     control2: CGPoint(x: v[2], y: v[3]))
+            case "O": path.addEllipse(in: CGRect(x: v[0] - v[2], y: v[1] - v[2], width: 2 * v[2], height: 2 * v[2]))
+            case "R": path.addRoundedRect(in: CGRect(x: v[0], y: v[1], width: v[2], height: v[3]),
+                                          cornerSize: CGSize(width: v[4], height: v[4]))
             default: path.closeSubpath()
             }
         }

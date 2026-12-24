@@ -62,40 +62,6 @@ enum HelixFormat {
             options: .regularExpression
         )
     }
-
-    static func icon(_ event: HelixObject) -> String {
-        let tool = event.object("data").string("tool", event.string("kind")).lowercased()
-        if tool.contains("search") || tool == "source" { return "magnifyingglass" }
-        if tool.contains("browser") || tool == "personal" { return "globe" }
-        if tool.contains("mail") { return "envelope" }
-        if tool.contains("agent") { return "person.2" }
-        if tool.contains("image") { return "photo" }
-        if tool == "workspace" {
-            let title = event.string("text").lowercased()
-            if title.contains("image") { return "photo" }
-            if title.contains("file") || title.contains("patch") { return "doc.text" }
-            return "terminal"
-        }
-        if tool == "screen" { return event.string("text").contains("Mac") ? "macwindow" : "globe" }
-        if tool.contains("file") || tool.contains("patch") { return "doc.text" }
-        if tool.contains("wait") || tool == "status" { return "clock" }
-        if tool.contains("memory") { return "books.vertical" }
-        switch tool {
-        case "help": return "doc.text"
-        case "config": return "gearshape"
-        case "video_read_call": return "video"
-        case "video_metadata_call": return "film"
-        case "schedule": return "calendar"
-        case "jobs": return "list.bullet"
-        case "extensions": return "puzzlepiece.extension"
-        case "commentary": return "text.bubble"
-        case "error": return "exclamationmark.triangle"
-        case "result": return "checkmark.circle"
-        case "ask": return "questionmark.bubble"
-        case "artifact": return "chart.xyaxis.line"
-        default: return "terminal"
-        }
-    }
 }
 
 /// The one filled button on a surface. Ink keeps color free for who is working.

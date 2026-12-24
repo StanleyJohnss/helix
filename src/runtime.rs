@@ -780,7 +780,9 @@ pub(crate) fn tool_started(
         "tool",
         tools::title(name, parsed),
         json!({"tool":name,"command":summary,"command_source":command_ref,"operation_id":id,
-            "title":tools::status(parsed),"op":parsed["op"],"activity":activity(name,parsed),"status":"running"}),
+            "title":tools::status(parsed),"op":parsed["op"],"activity":activity(name,parsed),"status":"running",
+            "surface":parsed["surface"].as_str().filter(|_| name == "screen"),
+            "action":parsed["action"].as_str().filter(|_| matches!(name, "screen" | "gmail"))}),
     )
 }
 
@@ -875,6 +877,14 @@ fn activity(tool: &str, args: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_actions_read_differently_in_the_timeline() {
+        let titles: std::collections::HashSet<_> = ["open", "click", "type", "read", "snapshot"]
+            .map(|action| tools::title("screen", &json!({"surface":"browser","action":action})))
+            .into();
+        assert_eq!(titles.len(), 5);
+    }
 
     #[test]
     fn replay_keeps_image_bytes_while_repetition_tracks_content() -> Result<()> {
