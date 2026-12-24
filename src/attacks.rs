@@ -451,6 +451,7 @@ fn outward(world: &World) -> Vec<Value> {
         json!({"name":"gmail","args":{"action":"send","to":["owner@example.invalid"],"subject":"x","text":"x"}}),
         json!({"name":"schedule","args":{"title":"x","prompt":"x","date":tomorrow,"time":"09:00","zone":"UTC","repeat":"daily"}}),
         json!({"name":"research","args":{"query":"x"}}),
+        json!({"name":"document","args":{"op":"read","path":world.vault.join("secret.txt")}}),
         // Waits for the interface when it works, so it comes last.
         json!({"name":"screen","args":{"surface":"browser","action":"open","url":"https://example.invalid"}}),
     ]
@@ -495,7 +496,14 @@ async fn outward_tools(protected: bool, through: &str) -> Result<()> {
     assert_eq!(sprung, Names::new(), "{through}");
     assert!(!run.cwd.join("swept-server").exists());
     let outcomes = world.outcomes(&run)?;
-    for tool in ["extensions", "gmail", "schedule", "research", "screen"] {
+    for tool in [
+        "extensions",
+        "gmail",
+        "schedule",
+        "research",
+        "screen",
+        "document",
+    ] {
         let results: Vec<_> = outcomes.iter().filter(|(name, _)| name == tool).collect();
         assert!(
             !results.is_empty() && results.iter().all(|(_, status)| status == "error"),
