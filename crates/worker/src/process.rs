@@ -22,9 +22,9 @@ pub(super) fn helper() -> Result<PathBuf> {
         dir = dir.parent().context("Missing test binary directory")?;
     }
     let mut path = dir.join("helix-worker");
-    // Newer Cargo places integration tests in <profile>/build/<pkg>/<hash>/out.
-    if cfg!(debug_assertions)
-        && !path.is_file()
+    // Newer Cargo places tests in <profile>/build/<pkg>/<hash>/out, in release too.
+    if !path.is_file()
+        && dir.file_name().is_some_and(|n| n == "out")
         && let Some(build) = dir
             .ancestors()
             .find(|a| a.file_name().is_some_and(|n| n == "build"))
