@@ -780,4 +780,8 @@ fn a_text_merge_keeps_adjacent_edits_but_never_guesses_where_moved_lines_went() 
     let edited = "dev:\n  t\n  x\nprod:\n  f\n  x\n";
     assert_eq!(merge(base, swapped, edited), None);
     assert_eq!(merge(base, edited, swapped), None);
+
+    let base = "t\nx\ndev\nt\nx\nprod";
+    let swapped = "t\nx\nprod\nt\nx\ndev";
+    assert_eq!(merge(base, swapped, "t\nx\ndev\nt\nf\nprod"), None);
 }

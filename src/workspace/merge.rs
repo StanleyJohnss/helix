@@ -491,10 +491,12 @@ pub(super) fn merge_lines(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec
     let in_place = |side: &[u8]| {
         let patch = options.create_patch_bytes(base, side);
         let (mut removed, mut added) = (HashSet::new(), HashSet::new());
+        // The last line of a file may have no line break.
+        let name = |text: &'_ [u8]| text.strip_suffix(b"\n").unwrap_or(text).to_vec();
         for line in patch.hunks().iter().flat_map(|hunk| hunk.lines()) {
             match line {
-                diffy::Line::Delete(text) => removed.insert(*text),
-                diffy::Line::Insert(text) => added.insert(*text),
+                diffy::Line::Delete(text) => removed.insert(name(text)),
+                diffy::Line::Insert(text) => added.insert(name(text)),
                 diffy::Line::Context(_) => false,
             };
         }
