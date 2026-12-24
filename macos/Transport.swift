@@ -250,6 +250,8 @@ final class Transport {
                     "ok": false, "outcome_unknown": true,
                     "error": "Helix could not return the result of this action. Check the page or app before retrying."
                 ]])
+            } catch {
+                // The service is gone, and so is the action that waited.
             }
         }
         pending[id] = (owner, task)
