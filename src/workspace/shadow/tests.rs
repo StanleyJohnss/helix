@@ -4,6 +4,42 @@ use std::{
     time::SystemTime,
 };
 
+fn files(root: &Path, count: usize) -> Result<()> {
+    for i in 0..count {
+        let dir = root.join(format!("d{}", i % 7));
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(format!("f{i}.txt")), format!("file {i}\n"))?;
+    }
+    Ok(())
+}
+
+fn loose(shadow: &Shadow) -> Result<usize> {
+    let counts = line(shadow.git().args(["count-objects", "-v"]))?;
+    let count = counts.lines().find_map(|l| l.strip_prefix("count: "));
+    Ok(count.context("Missing object count")?.parse()?)
+}
+
+#[test]
+fn a_large_first_scan_writes_one_pack() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let project = root.join("project");
+    files(&project, 300)?;
+    symlink("missing", project.join("link"))?;
+    let shadow = Shadow::open(&root.join("shadow.git"))?;
+    let tree = shadow.capture(&project)?.tree;
+    // The trees and the link target remain separate objects.
+    assert!(loose(&shadow)? < 20);
+    let entries = shadow.entries(&tree)?;
+    assert_eq!(entries.len(), 301);
+    let mut reader = shadow.reader()?;
+    for i in [0, 299] {
+        let entry = &entries[&PathBuf::from(format!("d{}/f{i}.txt", i % 7))];
+        assert_eq!(reader.blob(&entry.oid)?, format!("file {i}\n").as_bytes());
+    }
+    Ok(())
+}
+
 #[test]
 fn raw_dirty_files_and_split_index_are_preserved() -> Result<()> {
     let temp = tempfile::tempdir()?;

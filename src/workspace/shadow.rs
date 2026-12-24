@@ -209,6 +209,17 @@ impl Shadow {
     }
 
     pub(super) fn gc(&self) -> Result<()> {
+        // An interrupted pack leaves its report here, and Git never removes it.
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .as_bytes()
+                .starts_with(b"fast_import_crash_")
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
         run(self.git().args(["gc", "--quiet", "--prune=now"]))?;
         Ok(())
     }
