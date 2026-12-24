@@ -22,6 +22,9 @@ struct Prepared {
 struct Cache {
     checked: Option<Instant>,
     fingerprint: Option<String>,
+    /// A manifest whose archive was unpacked and refused. Trying the same
+    /// bytes again only costs disk writes, until the owner asks for it.
+    refused: Option<String>,
     staged: Option<Prepared>,
 }
 
@@ -76,6 +79,7 @@ impl Updater {
             cache: tokio::sync::Mutex::new(Cache {
                 checked: None,
                 fingerprint: None,
+                refused: None,
                 staged: None,
             }),
             status: Arc::new(Mutex::new(status)),
@@ -169,14 +173,17 @@ impl Updater {
         };
         let fingerprint = manifest::hash(&manifest[..])?;
         if !force
-            && cache.fingerprint.as_ref() == Some(&fingerprint)
+            && [&cache.fingerprint, &cache.refused]
+                .iter()
+                .any(|known| known.as_ref() == Some(&fingerprint))
             && matches!(self.service, Channel::Local(_))
         {
             return Ok(());
         }
         *self.status.lock() = self.state("checking");
         let signed = Manifest::verify(&manifest, &self.info)?;
-        cache.fingerprint = Some(fingerprint);
+        cache.fingerprint = Some(fingerprint.clone());
+        cache.refused = None;
         let release = &signed.release;
         if release.build <= self.info.build {
             cache.staged = None;
@@ -260,19 +267,21 @@ impl Updater {
                 }
             }
             let (app, info, status) = (self.app.clone(), self.info.clone(), self.status.clone());
-            cache.staged = Some(
-                tokio::task::spawn_blocking(move || -> Result<Prepared> {
-                    let next = bundle::unpack(file, dir.path(), &signed.release)?;
-                    status.lock()["progress"] = json!(0.85);
-                    bundle::verify(&app, &info, &next, &signed.release)?;
-                    manifest::bounded_write(&dir.path().join("latest.json"), &manifest)?;
-                    Ok(Prepared {
-                        dir,
-                        manifest: signed,
-                    })
+            let prepared = tokio::task::spawn_blocking(move || -> Result<Prepared> {
+                let next = bundle::unpack(file, dir.path(), &signed.release)?;
+                status.lock()["progress"] = json!(0.85);
+                bundle::verify(&app, &info, &next, &signed.release)?;
+                manifest::bounded_write(&dir.path().join("latest.json"), &manifest)?;
+                Ok(Prepared {
+                    dir,
+                    manifest: signed,
                 })
-                .await??,
-            );
+            })
+            .await?;
+            if prepared.is_err() {
+                cache.refused = Some(fingerprint);
+            }
+            cache.staged = Some(prepared?);
         }
         state["progress"] = json!(1.0);
         state["elapsed_ms"] = json!(started.elapsed().as_millis());
@@ -304,5 +313,74 @@ impl Updater {
         state["state"] = json!("restarting");
         *self.status.lock() = state.clone();
         Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{Release, filename, hash, public_key};
+
+    #[tokio::test]
+    async fn a_refused_archive_is_prepared_once_until_the_owner_retries() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let (private, feed) = (root.join("signing"), root.join("Updates"));
+        std::fs::create_dir(&feed)?;
+        let info = Info::sample(public_key(&private)?, 1);
+        let archive = feed.join(filename(2));
+        let publish = |bytes: &[u8]| -> Result<()> {
+            std::fs::write(&archive, bytes)?;
+            let release = Release {
+                schema: 1,
+                id: info.id.clone(),
+                arch: std::env::consts::ARCH.into(),
+                build: 2,
+                version: "2".into(),
+                minimum: "14.4".into(),
+                file: filename(2),
+                size: bytes.len() as u64,
+                archive_sha256: hash(bytes)?,
+                bundle_sha256: "1".repeat(64),
+            };
+            let signed = Manifest::sign(&private, &info, release)?;
+            Ok(std::fs::write(
+                feed.join("latest.json"),
+                serde_json::to_vec(&signed)?,
+            )?)
+        };
+        publish(b"not an archive")?;
+        let updater = Updater {
+            app: root.join("Helix.app"),
+            info: info.clone(),
+            root: root.clone(),
+            service: Channel::Local(feed.clone()),
+            cache: tokio::sync::Mutex::new(Cache {
+                checked: None,
+                fingerprint: None,
+                refused: None,
+                staged: None,
+            }),
+            status: Arc::new(Mutex::new(json!({"state":"idle"}))),
+        };
+        // Skip the pause between checks.
+        let poll = async || {
+            updater.cache.lock().await.checked = None;
+            updater.poll().await
+        };
+        assert!(poll().await.is_err());
+        let error = updater.status();
+        assert_eq!(error["state"], "error");
+        // Without its archive, a second attempt would end in another error.
+        std::fs::remove_file(&archive)?;
+        assert_eq!(poll().await?, error);
+        assert!(updater.refresh().await.is_err());
+        assert_ne!(updater.status(), error);
+        // An incomplete feed is read again, and so is a new manifest.
+        assert!(poll().await.is_err());
+        publish(b"another archive")?;
+        assert!(poll().await.is_err());
+        assert_eq!(poll().await?["state"], "error");
+        Ok(())
     }
 }
