@@ -4,12 +4,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
 export MACOSX_DEPLOYMENT_TARGET=14.4
-export HELIX_SIGN_IDENTITY="${HELIX_SIGN_IDENTITY:--}"
 arch=$(uname -m)
 target=${CARGO_TARGET_DIR:-"$root/target"}
 profile=debug
 update=false
 fixture=false
+migrate=false
 cargo_args=(--locked -p helix -p helix-worker -p helix-desktop -p helix-updater --bins)
 for arg in "$@"; do
     case "$arg" in
@@ -24,14 +24,27 @@ for arg in "$@"; do
         --update)
             update=true
             ;;
+        --migrate-signing)
+            migrate=true
+            ;;
         *)
-            echo 'Usage: scripts/build.sh [--release] [--fixture] [--update]' >&2
+            echo 'Usage: scripts/build.sh [--release] [--fixture] [--update] | --migrate-signing' >&2
             exit 2
             ;;
     esac
 done
 build_target="$target"
-if $fixture; then
+if $migrate; then
+    if $fixture || $update || [[ ! -f "$root/.helix-local/update/installation.json" ]]; then
+        echo 'Use --migrate-signing alone in the checkout that installed Helix.' >&2
+        exit 2
+    fi
+    export HELIX_SIGN_IDENTITY="${HELIX_SIGN_IDENTITY:-Apple Development}"
+    if [[ "$profile" == debug ]]; then
+        profile=release
+        cargo_args+=(--release)
+    fi
+elif $fixture; then
     # A fixture must never become a trusted client of the real wake helper.
     export HELIX_SIGN_IDENTITY=-
     build_target="$target/fixture"
@@ -50,4 +63,7 @@ if ! [[ -x "$tools/bin/rg" && -e "$tools/ripgrep-15.2.0.txt" ]]; then
 fi
 cargo build "${cargo_args[@]}" --target-dir "$build_target"
 
+if $migrate; then
+    exec /usr/bin/python3 -I -B desktop/migrate_signing.py "$build_target/$profile" "$tools"
+fi
 exec /usr/bin/python3 -I -B desktop/package.py "$build_target/$profile" "$tools" "$fixture" "$update"

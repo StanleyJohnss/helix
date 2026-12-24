@@ -54,7 +54,29 @@ On the development Mac (arm64, macOS 27.0.1), three warm `scripts/build.sh --fix
 
 ## Signing and background work
 
-Local builds use ad hoc signatures with the hardened runtime. After a rebuild macOS may ask to confirm access to the service's Keychain entries. To sign the entire bundle with your team, set `HELIX_SIGN_IDENTITY` to your installed Developer ID Application identity and rebuild. Signing does not notarize, distribute or install anything. It does not enable launch at login or schedule a system wake. See the [system helper notes](../macos/System/README.md) before enabling either. A personal ad hoc build can install its own wake helper from Background settings with administrator approval. A fixture build has no local installer.
+For a personal Mac, use an **Apple Development** certificate to keep a stable code identity across rebuilds. In Xcode, open **Settings → Apple Accounts**, sign in, select **Personal Team → Manage Certificates…** and create an Apple Development certificate. Check that `security find-identity -v -p codesigning` lists a valid identity. If the intermediate certificate is missing, see [Apple’s WWDR guide](https://developer.apple.com/help/account/certificates/wwdr-intermediate-certificates/).
+
+For a **new checkout**, choose the identity on the first build. If you keep launching the checkout copy, set the same identity on every build. After installation, this checkout selects the installed certificate automatically.
+
+```sh
+HELIX_SIGN_IDENTITY="Apple Development" scripts/build.sh --release
+scripts/install.sh --check
+scripts/install.sh
+```
+
+For an **existing ad hoc installation** in `~/Applications`, use the original checkout. Finish active work and close the interface and service. The **Stop Helix Service** menu item also disables automatic startup and wake. Check those preferences after relaunch if you used it. Run the following once while Helix is stopped.
+
+```sh
+scripts/build.sh --migrate-signing
+```
+
+The migration rebuilds the app locally, checks the existing Ed25519 channel and atomically exchanges the app bundles. It keeps the old copy in `~/Applications/.helix-update-feed.noindex/Helix-adhoc.app.noindex`. It leaves the data directory, existing wake helper and login registration in place. If an interruption occurs after the swap, rerun the command to finish the installation records. Keep a private backup of your data before downgrading.
+
+On the first launch with a different signature, macOS may ask you to authorize the service’s Keychain items and [Mac control](../macos/Browser/README.md#mac-controls) again. In Helix choose **Settings → Browser & Mac → Verify Access**. Check **Settings → Background** for login and wake status. A certificate cannot grant privacy permissions.
+
+Use `scripts/build.sh` for subsequent updates. If the certificate expires, renew it in Xcode. To select among multiple valid identities, set `HELIX_SIGN_IDENTITY` to the specific certificate name or fingerprint. The updater requires the same team and signing type. A change to the certificate name can prompt macOS to request access again. A missing identity stops the build without falling back to ad hoc signing.
+
+Without an explicit identity, a fresh checkout uses ad hoc signing with the hardened runtime. This can trigger new privacy and Keychain prompts on every rebuild. Apple Development is for personal local builds. Use a Developer ID Application identity for direct distribution. Signing does not notarize or publish a build. See the [background helper guide](../macos/System/README.md) for login and wake support. Fixtures always use ad hoc signing and cannot install a wake helper.
 
 Verify an installed bundle without starting the interface or service with
 
@@ -75,7 +97,7 @@ To uninstall, disable the services as above. For a user installation, run `scrip
 
 ## Isolated checks
 
-After a release build, `/usr/bin/python3 -B scripts/test_install.py` packages the release binaries with a fresh signing key and a temporary home. It checks rejected moves, the app signature, key mismatches, update discovery by the service and undo. It never launches the interface or installs an update.
+After a release build, `/usr/bin/python3 -B scripts/test_install.py` packages the release binaries with a fresh signing key and a temporary home. It checks rejected moves, the app signature, key mismatches, update discovery by the service and undo. It never launches the interface or installs an update. Add `--development` to exercise the signing migration, interrupted receipt recovery and automatic staging with a real Apple Development certificate and disposable app data.
 
 `scripts/build.sh --fixture` writes a separate ad hoc app under `dist/.fixture.noindex/Helix Fixture.app`. The first build renames the previous inactive test bundle in that directory so the filename distinguishes it from the installed app in System Settings. **Helix Fixture** has bundle ID `org.helix.desktop.fixture`, runs without a Dock icon and stays in a hidden directory excluded from Spotlight. Use the command below for an interactive test session. The build leaves existing copies in other locations untouched.
 

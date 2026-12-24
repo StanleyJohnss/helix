@@ -10,14 +10,15 @@ enum WakeAuthorization {
         guard let bundle = Bundle(url: app),
               bundle.object(forInfoDictionaryKey: "HelixLocalWake") as? Bool == true,
               bundle.object(forInfoDictionaryKey: "HelixFixture") == nil,
-              let hash = LocalWake.verifiedCode(daemon, role: HelixIdentity.daemon),
-              LocalWake.verifiedCode(app, role: HelixIdentity.app) != nil,
+              let helper = LocalWake.verifiedCode(daemon, role: HelixIdentity.daemon),
+              let appSignature = LocalWake.verifiedCode(app, role: HelixIdentity.app),
+              appSignature.developmentTeam == helper.developmentTeam,
               let binary = try? Data(contentsOf: daemon)
         else { return nil }
 
         // Send a copy of exactly this signed image. The privileged side never
         // opens a user-writable path, even if the app moves during approval.
-        let cdhash = hash.map { String(format: "%02x", $0) }.joined()
+        let cdhash = helper.hash.map { String(format: "%02x", $0) }.joined()
         return """
         set -eu
         umask 077

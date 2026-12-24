@@ -198,6 +198,14 @@ private enum PowerTests {
         precondition(!FileManager.default.fileExists(atPath: job.plist.path))
         deny = false
         try registration.install(image: image)
+        // Switching to Apple Development leaves the existing ad hoc daemon in place.
+        // The new installer must still recognize it for cancellation and removal.
+        if CommandLine.arguments.count == 3 {
+            let legacy = URL(fileURLWithPath: CommandLine.arguments[2])
+            precondition(LocalWake.verifiedCode(image, role: HelixIdentity.daemon)?.developmentTeam != nil)
+            try FileManager.default.removeItem(at: job.daemon)
+            try FileManager.default.copyItem(at: legacy, to: job.daemon)
+        }
         let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: job.plist), format: nil)
         let args = (plist as? NSDictionary)?["ProgramArguments"] as? [String]
         precondition(loaded && args == [job.daemon.path, "serve", String(job.owner)])
