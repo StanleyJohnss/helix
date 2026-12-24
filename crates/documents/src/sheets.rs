@@ -17,6 +17,7 @@ mod funcs;
 mod model;
 mod recalc;
 mod splice;
+mod structure;
 mod styles;
 mod xml;
 mod zip;
@@ -79,10 +80,25 @@ pub fn search(path: &Path, bytes: &[u8], query: &str, limit: usize) -> Result<Ve
 }
 
 pub fn edit(path: &Path, bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
-    if delimited(path, bytes) {
-        csv::edit(path, bytes, changes)
-    } else {
-        edit::edit(bytes, changes)
+    let mut moves = Vec::new();
+    let mut rest = Vec::new();
+    for change in changes {
+        match structure::structural(change)? {
+            Some(found) => moves.push(found),
+            None => rest.push(change.clone()),
+        }
+    }
+    // Cell changes are addressed as before the edit, so they go first.
+    let csv = delimited(path, bytes);
+    let written = match csv {
+        true if !rest.is_empty() => csv::edit(path, bytes, &rest)?,
+        false if !rest.is_empty() || moves.is_empty() => edit::edit(bytes, &rest)?,
+        _ => bytes.to_vec(),
+    };
+    match csv {
+        _ if moves.is_empty() => Ok(written),
+        true => csv::restructure(path, &written, &moves),
+        false => structure::apply(&written, &moves),
     }
 }
 

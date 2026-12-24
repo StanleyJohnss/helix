@@ -22,7 +22,7 @@ enum Write {
 
 const MARK: &str = "\u{feff}";
 
-fn utf8(bytes: Vec<u8>) -> Result<(String, bool)> {
+pub fn utf8(bytes: Vec<u8>) -> Result<(String, bool)> {
     let text = String::from_utf8(bytes).context("Helix can only edit UTF-8 workbooks.")?;
     Ok(match text.strip_prefix(MARK) {
         Some(rest) => (rest.to_owned(), true),
@@ -30,7 +30,7 @@ fn utf8(bytes: Vec<u8>) -> Result<(String, bool)> {
     })
 }
 
-fn done(text: String, mark: bool) -> Vec<u8> {
+pub fn done(text: String, mark: bool) -> Vec<u8> {
     if mark {
         format!("{MARK}{text}").into_bytes()
     } else {
@@ -584,7 +584,7 @@ fn calc_chain(
 }
 
 /// Asks Excel to recalculate everything when it opens the file.
-fn full_calc(text: &str) -> Result<String> {
+pub fn full_calc(text: &str) -> Result<String> {
     let elements = splice::elements(text)?;
     let root = elements.first().context("The workbook is empty.")?;
     let top = || elements.iter().filter(|e| e.depth == 1);
@@ -610,13 +610,38 @@ fn full_calc(text: &str) -> Result<String> {
     Ok(splice::apply(text, vec![edit]))
 }
 
-pub fn edit(bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
+fn load(bytes: &[u8]) -> Result<(Book, Source<'_>)> {
     let (mut book, mut source) = book::open(bytes)?;
     for i in 0..book.sheets.len() {
         book::scan(&mut book, &mut source, i, &Keep::All)?;
     }
+    Ok((book, source))
+}
+
+pub fn edit(bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
+    let (book, source) = load(bytes)?;
     let targets = changes::targets(&book, list)?;
-    if targets.is_empty() {
+    write(bytes, book, source, targets, &HashSet::new())
+}
+
+/// Writes `targets` and calculates again what they and `affected` reach.
+pub fn settle(
+    bytes: &[u8],
+    targets: BTreeMap<Key, Input>,
+    affected: &HashSet<Key>,
+) -> Result<Vec<u8>> {
+    let (book, source) = load(bytes)?;
+    write(bytes, book, source, targets, affected)
+}
+
+fn write(
+    bytes: &[u8],
+    mut book: Book,
+    mut source: Source,
+    targets: BTreeMap<Key, Input>,
+    affected: &HashSet<Key>,
+) -> Result<Vec<u8>> {
+    if targets.is_empty() && affected.is_empty() {
         return Ok(bytes.to_vec());
     }
     check(&book, &targets)?;
@@ -634,7 +659,7 @@ pub fn edit(bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
         })
         .collect();
     let own = apply(&mut book, &targets)?;
-    let changed: HashSet<Key> = targets.keys().copied().collect();
+    let changed: HashSet<Key> = targets.keys().chain(affected).copied().collect();
     let touched = recalc::run(&mut book, &changed);
 
     let mut writes: Vec<BTreeMap<u32, BTreeMap<u32, Write>>> =

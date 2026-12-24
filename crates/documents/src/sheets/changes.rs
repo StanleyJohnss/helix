@@ -157,7 +157,7 @@ pub fn targets(book: &Book, changes: &[Change]) -> Result<BTreeMap<Key, Input>> 
     for change in changes {
         ensure!(
             change.insert.is_none(),
-            "Inserting rows or columns is not supported in spreadsheets."
+            "Rows and columns can only be inserted in workbooks."
         );
         if let Some(find) = &change.find {
             replace(book, change, find, &mut out)?;

@@ -39,6 +39,12 @@ impl<'a> Package<'a> {
         self.names.contains_key(&name.to_ascii_lowercase())
     }
 
+    /// Lower-case names of the XML parts that contain `piece`.
+    pub fn parts(&self, piece: &str) -> Vec<String> {
+        let wanted = |n: &&String| n.contains(piece) && n.ends_with(".xml");
+        self.names.keys().filter(wanted).cloned().collect()
+    }
+
     /// Streams a part. The declared size is not trusted, so reading is capped.
     pub fn stream(&mut self, name: &str) -> Result<BufReader<Box<dyn Read + '_>>> {
         let Some(&index) = self.names.get(&name.to_ascii_lowercase()) else {

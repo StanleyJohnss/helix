@@ -138,7 +138,7 @@ impl TableRef {
     }
 
     /// The way a file holds it, with the table named and no `@`.
-    fn render(&self, table: &str) -> String {
+    pub fn render(&self, table: &str) -> String {
         let mut items = Vec::new();
         if self.headers && self.data && self.totals {
             items.push("[#All]".to_owned());
@@ -448,7 +448,7 @@ pub fn tokens(source: &str) -> Result<Vec<(Token, Range<usize>)>, Syntax> {
     Ok(out)
 }
 
-fn render(corner: Corner) -> String {
+pub fn render(corner: Corner) -> String {
     let mut out = String::new();
     if let Some((col, absolute)) = corner.col {
         if absolute {

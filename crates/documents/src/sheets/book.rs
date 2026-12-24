@@ -637,6 +637,11 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
     let date1904 = book.date1904;
     let sheet = &mut book.sheets[index];
     sheet.cells.clear();
+    // A sheet can be scanned twice, once for its window and once in full.
+    sheet.merges.clear();
+    sheet.arrays.clear();
+    sheet.col_styles.clear();
+    sheet.tables.clear();
     let mut reader = Reader::from_reader(source.package.stream(&part)?);
     let (mut buffer, mut row, mut col, mut kept_bytes) = (Vec::new(), 0u32, 0u32, 0usize);
     let mut raw = Raw::default();
