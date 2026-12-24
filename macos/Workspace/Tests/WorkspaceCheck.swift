@@ -587,7 +587,7 @@ private struct Failure: LocalizedError {
         image.addRepresentation(bitmap)
         var pages: [(NSImage, NSRect)] = []
         func visit(_ node: NSView) async throws {
-            if let web = node as? WKWebView, !web.isHiddenOrHasHiddenAncestor, web.bounds.width > 1 {
+            if let web = node as? WKWebView, web.url != nil, !web.isHiddenOrHasHiddenAncestor, web.bounds.width > 1 {
                 var frame = view.convert(web.bounds, from: web)
                 if view.isFlipped { frame.origin.y = view.bounds.height - frame.maxY }
                 pages.append((try await web.takeSnapshot(configuration: nil), frame))
