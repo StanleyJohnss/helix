@@ -180,7 +180,8 @@ fn sheet_xml(book: &Book, sheet: &Sheet, widths: &[Option<f64>], selected: bool)
                 .filter(|w| w.is_finite() && *w > 0.0);
             let width = match asked {
                 Some(points) => (points / 0.75 / 7.0).clamp(1.0, 255.0),
-                None => (*longest + 2).clamp(9, 60) as f64,
+                // Letters are often wider than the digits this unit is based on.
+                None => (*longest as f64 * 1.15 + 3.0).clamp(10.0, 60.0),
             };
             out.push_str(&format!(
                 "<col min=\"{0}\" max=\"{0}\" width=\"{width:.2}\" customWidth=\"1\"/>",
