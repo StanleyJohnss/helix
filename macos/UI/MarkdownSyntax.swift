@@ -69,6 +69,25 @@ enum MarkdownSyntax {
             (.keyword, #"(?i:\b(?:select|as|from|where|and|or|order|by|group|join|on|inner|left|right|limit|insert|into|values|update|set|create|table|delete|not|null)\b)"#),
             (.name, call)
         ])
+        add("html xml svg vue svelte plist", [
+            (.comment, #"(?s:<!--.*?(?:-->|\z))"#), (.keyword, #"</?[a-zA-Z!?][\w:.-]*|/?>"#), (.name, #"\b[\w:@.-]+(?==["'])"#), (.string, quote)
+        ])
+        add("css scss less", [
+            (.comment, block), (.string, quote), (.keyword, #"@[\w-]+|![\w-]+"#), (.name, #"[\w-]+(?=\s*:[^:])|--[\w-]+"#),
+            (.literal, #"#[0-9a-fA-F]{3,8}\b|\b[0-9.]+(?:%|[a-z]+)?\b"#)
+        ])
+        add("rb ruby", [
+            (.comment, "#.*"), (.string, quote), (.literal, value + #"|:\w+"#),
+            (.keyword, "\\b(?:\(common)|def|end|do|module|require|include|unless|begin|rescue|ensure|elsif|then|self|nil|puts|attr_\\w+)\\b"), (.name, call)
+        ])
+        add("php scala dart lua r perl zig elixir haskell proto graphql", [
+            (.comment, #"//.*|#.*|--.*|"# + block), (.string, quote), (.literal, value + #"|\$\w+"#),
+            (.keyword, "\\b(?:\(common)|\(keywords)|def|end|then|local|echo|object|trait|val|message|query|mutation|input)\\b"), (.name, call)
+        ])
+        add("dockerfile docker makefile make ini conf env properties", [
+            (.comment, "#.*"), (.string, quote), (.keyword, #"^(?:FROM|RUN|CMD|COPY|ADD|ENV|ARG|WORKDIR|EXPOSE|ENTRYPOINT|USER|VOLUME|LABEL)\b|^\[.*\]"#),
+            (.literal, #"\$[({]?\w+[)}]?"#), (.name, #"^[\w.%/-]+(?=\s*[:=])"#)
+        ])
         add("diff patch", [(.name, #"^@@.*"#), (.string, #"^\+.*"#), (.removed, #"^-.*"#)])
         return result
     }()

@@ -86,11 +86,13 @@ private struct MarkdownAnswer: View, Equatable {
         var groups: [SectionGroup] = []
         for (index, block) in blocks.enumerated() {
             let previous = index > 0 ? blocks[index - 1] : nil
-            let section = MarkdownSection(block: block, previous: previous, type: type, commentary: commentary,
+            // A diagram appears once its source is complete.
+            let drawn = !streaming || index < blocks.count - 1
+            let section = MarkdownSection(block: block, previous: previous, type: type, commentary: commentary, drawn: drawn,
                                           reveals: animate ? reveals[index] ?? [] : [])
             let hosted: Bool
             switch block.kind {
-            case .code, .table: hosted = false
+            case .code, .table, .formula: hosted = false
             default: hosted = index >= 24
             }
             if hosted, let last = groups.indices.last, groups[last].hosted, groups[last].sections.count < 48 {
@@ -146,16 +148,18 @@ private struct MarkdownSection: View, Equatable {
     let block: MarkdownBlock
     let type: HelixTypography
     let commentary: Bool
+    let drawn: Bool
     let reveals: [MarkdownReveal]
     let gap: CGFloat
     let continuedQuotes: Int
 
-    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, commentary: Bool,
+    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, commentary: Bool, drawn: Bool,
          reveals: [MarkdownReveal]) {
         self.block = block
         self.reveals = reveals
         self.type = type
         self.commentary = commentary
+        self.drawn = drawn
         guard let previous else { gap = 0; continuedQuotes = 0; return }
         let quotes = zip(block.nesting.quoteIDs.reversed(), previous.nesting.quoteIDs.reversed())
         continuedQuotes = quotes.prefix(while: { $0 == $1 }).count
@@ -177,7 +181,11 @@ private struct MarkdownSection: View, Equatable {
                     .frame(minWidth: type.size * (0.35 + 0.66 * CGFloat(nesting.markerDigits)), alignment: .trailing)
                     .fixedSize()
             }
-            content.frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: type.leading) {
+                if nesting.titled, let callout = nesting.callout { MarkdownCallout.Title(callout: callout) }
+                if !nesting.titled || !block.content.characters.isEmpty { content }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.leading, CGFloat(min(max(nesting.listDepth - 1, 0), 4)) * (type.size + 7))
         .padding(.leading, CGFloat(quotes) * 14)
@@ -186,7 +194,8 @@ private struct MarkdownSection: View, Equatable {
             if quotes > 0 {
                 HStack(spacing: 11) {
                     ForEach(0..<quotes, id: \.self) { depth in
-                        Rectangle().fill(Color.helixControl.opacity(0.55)).frame(width: 3)
+                        let callout = depth == quotes - 1 ? nesting.callout : nil
+                        Rectangle().fill(callout?.color ?? .helixControl.opacity(0.55)).frame(width: 3)
                             .padding(.top, depth < continuedQuotes ? 0 : gap)
                     }
                 }
@@ -213,7 +222,7 @@ private struct MarkdownSection: View, Equatable {
     @ViewBuilder private var content: some View {
         switch block.kind {
         case .paragraph:
-            let color: Color = commentary || block.nesting.quoteIDs.isEmpty ? ink : .helixOutput
+            let color: Color = commentary || block.nesting.quoteIDs.isEmpty || block.nesting.callout != nil ? ink : .helixOutput
             MarkdownInk(content: type.styled(block.content, at: type.size), ink: color, reveals: reveals)
                 .font(type.body).lineSpacing(type.leading)
                 .foregroundStyle(color)
@@ -231,7 +240,13 @@ private struct MarkdownSection: View, Equatable {
             Rectangle().fill(Color.helixPanelLine).frame(height: 1).padding(.vertical, 3)
                 .accessibilityHidden(true)
         case .code(let language):
-            HelixCodeBlock(language: language, source: block.text, reveals: reveals)
+            if drawn, let diagram = MarkdownFigure.diagram(language, block.text) {
+                MarkdownFigure(diagram: diagram, source: block.text, commentary: commentary)
+            } else {
+                HelixCodeBlock(language: language, source: block.text, reveals: reveals)
+            }
+        case .formula(let source):
+            MarkdownFormula(source: source, commentary: commentary)
         }
     }
 }
