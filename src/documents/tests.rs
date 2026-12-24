@@ -210,7 +210,7 @@ async fn a_version_recorded_before_a_crash_is_dropped_when_the_file_never_change
 
 #[tokio::test]
 async fn comments_are_drafts_until_a_message_carries_them() -> Result<()> {
-    let (_tmp, app, r) = setup().await?;
+    let (tmp, app, r) = setup().await?;
     let path = file(&r.cwd, "report.txt", "Revenue grew.\n");
     let add =
         |text: &str| json!({"path":path,"op":"add","at":"line=1","quote":"Revenue","text":text});
@@ -235,6 +235,8 @@ async fn comments_are_drafts_until_a_message_carries_them() -> Result<()> {
     )
     .await?;
 
+    // One comment is left out of the message.
+    call(&app, "document.comment", add("Not yet")).await?;
     let sent = call(
         &app,
         "chat.start",
@@ -243,11 +245,24 @@ async fn comments_are_drafts_until_a_message_carries_them() -> Result<()> {
             {"path":path,"title":"report.txt","at":"line=1","comment":"And this","id":b}]}),
     )
     .await?;
-    assert!(sent["run"].is_string());
+    {
+        let db = app.db.lock();
+        let run = Run::get(&db, s(&sent["run"]))?;
+        let input = inference::request(&run, &db, &app)?["input"].to_string();
+        assert!(input.contains("Verify it") && !input.contains("Not yet"));
+    }
+    drop(app);
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let r = app.transaction(|db| {
+        db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
+        Run::get(db, &r.id)
+    })?;
     let comments = call(&app, "document.comments", json!({"path":path})).await?;
     assert_eq!(comments["comments"][0]["state"], "sent");
     assert_eq!(comments["comments"][0]["text"], "Verify it");
     assert_eq!(comments["comments"][1]["state"], "resolved");
+    assert_eq!(comments["comments"][2]["state"], "draft");
+    assert_eq!(comments["comments"][2]["text"], "Not yet");
 
     let listed = ask(&app, &r, json!({"op":"comments","path":"report.txt"})).await?;
     assert!(s(&listed["comments"][0]["link"]).ends_with("report.txt#line=1"));
