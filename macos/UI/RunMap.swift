@@ -107,8 +107,21 @@ import SwiftUI
         }
     }
 
+    private static let scales: [Double] = [20, 30, 45, 60, 90, 120, 180, 300, 450, 600, 900, 1200, 1800, 2700, 3600,
+                                           5400, 7200, 10800, 14400, 21600, 32400, 43200, 64800, 86400]
+
+    /// A live run keeps one scale until it runs out of room, so finished work
+    /// stays in place and only the head advances. Stretching the map to the
+    /// edge every second would make all of it drift.
+    static func span(_ elapsed: Double, live: Bool) -> Double {
+        guard live else { return max(1, elapsed) }
+        if let scale = scales.first(where: { $0 >= elapsed }) { return scale }
+        return (elapsed / 43200).rounded(.up) * 43200
+    }
+
     private func axis(_ context: GraphicsContext, _ size: CGSize, now: Double) {
-        let span = max(model.end == nil ? 20 : 1, now - model.start)
+        let live = model.end == nil, elapsed = max(0, now - model.start)
+        let span = Self.span(elapsed, live: live)
         let step = [60.0, 120, 300, 600, 1800, 3600, 7200, 21600, 86400].first { span / $0 <= 5 } ?? 604800
         var ticks: [(at: Double, label: String)] = [
             (0, Date(timeIntervalSince1970: model.start).formatted(date: .omitted, time: .shortened))
@@ -117,16 +130,20 @@ import SwiftUI
         for at in stride(from: step, to: span, by: step) where at / span > 0.2 && at / span < 0.82 {
             ticks.append((at, at < 3600 ? "\(Int(at / 60))m" : (at / 3600).formatted() + "h"))
         }
-        // A new run starts on a fixed scale and does not reach the right edge yet.
-        let filled = now - model.start >= span
-        if filled { ticks.append((span, model.end == nil ? "now" : HelixFormat.elapsed(Int64(span)))) }
+        // The head carries its own mark. Its label appears once it clears the start time.
+        if live { ticks.removeAll { $0.at > 0 && abs($0.at - elapsed) / span < 0.13 } }
+        let ending = !live || elapsed / span > 0.24
+        if ending { ticks.append((live ? elapsed : span, live ? "now" : HelixFormat.elapsed(Int64(span)))) }
         for (index, tick) in ticks.enumerated() {
             let x = HelixBraidView.left + tick.at / span * (size.width - HelixBraidView.left - HelixBraidView.right)
-            context.fill(Path(CGRect(x: x, y: 2, width: 1, height: size.height - 20)), with: .color(.helixLine))
-            let last = filled && index == ticks.count - 1
+            let last = ending && index == ticks.count - 1
+            if !last || !live {
+                context.fill(Path(CGRect(x: x, y: 2, width: 1, height: size.height - 20)), with: .color(.helixLine))
+            }
+            let edge = last && x > size.width - 24
             context.draw(Text(tick.label).font(.system(size: 10.5).monospacedDigit()).foregroundColor(.helixMuted),
-                         at: CGPoint(x: last ? size.width - 1 : x, y: size.height - 8),
-                         anchor: last ? .trailing : index == 0 ? .leading : .center)
+                         at: CGPoint(x: edge ? size.width - 1 : x, y: size.height - 8),
+                         anchor: edge ? .trailing : index == 0 ? .leading : .center)
         }
     }
 }
@@ -147,7 +164,7 @@ private struct HelixBraid: NSViewRepresentable {
         // Behind a detail page the map stands still after one last update.
         guard enabled || view.enabled else { return }
         view.enabled = enabled
-        view.configure(model: model, now: now, moving: moving)
+        view.configure(model: model, now: now, moving: moving, animated: !reduceMotion)
         view.focus(hot.wrappedValue, animated: !reduceMotion)
     }
 }
@@ -180,8 +197,14 @@ private final class HelixBraidView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    func configure(model: HelixRunMap.Model, now: Double, moving: Bool) {
+    func configure(model: HelixRunMap.Model, now: Double, moving: Bool, animated: Bool) {
         guard model != self.model || now != self.now || moving != self.moving else { return }
+        if animated, let last = self.model, last.start == model.start,
+           HelixRunMap.span(self.now - last.start, live: last.end == nil) != HelixRunMap.span(now - model.start, live: model.end == nil) {
+            let fade = CATransition()
+            fade.duration = 0.35
+            layer?.add(fade, forKey: "scale")
+        }
         self.model = model
         self.now = now
         self.moving = moving
@@ -259,7 +282,7 @@ private final class HelixBraidView: NSView {
     }
 
     private func draw(_ model: HelixRunMap.Model) {
-        let span = max(model.end == nil ? 20 : 1, now - model.start)
+        let span = HelixRunMap.span(now - model.start, live: model.end == nil)
         let width = bounds.width - Self.left - Self.right
         func x(_ time: Double) -> CGFloat { Self.left + CGFloat(min(1, max(0, (time - model.start) / span))) * width }
         func smooth(_ value: CGFloat) -> CGFloat { let t = min(1, max(0, value)); return t * t * (3 - 2 * t) }
@@ -319,7 +342,7 @@ private final class HelixBraidView: NSView {
         func path(_ side: CGFloat, _ phase: CGFloat) -> CGPath {
             let path = CGMutablePath()
             for (index, point) in points.enumerated() {
-                let swing = point.k * sin((point.x - to) / length * 2 * .pi - phase)
+                let swing = point.k * sin((point.x - from) / length * 2 * .pi - phase)
                 let next = CGPoint(x: point.x, y: point.y + side * swing)
                 if index == 0 { path.move(to: next) } else { path.addLine(to: next) }
             }
@@ -362,7 +385,8 @@ private final class HelixBraidView: NSView {
                 }
             } else if live {
                 let turn = CAKeyframeAnimation(keyPath: "path")
-                turn.values = (0...8).map { path(side, CGFloat($0) * .pi / 4) }
+                // Core Animation blends the paths in straight lines. Fewer steps would make the braid pulse.
+                turn.values = (0...16).map { path(side, CGFloat($0) * .pi / 8) }
                 loop(turn, on: strand, duration: Self.turn)
             }
         }
