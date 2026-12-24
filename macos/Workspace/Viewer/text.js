@@ -42,9 +42,12 @@ V.views.text = {
     this.modes?.querySelectorAll('button').forEach((node, i) => node.setAttribute('aria-checked', (i === 1) === this.source))
     this.body.replaceChildren()
     this.field = null
+    const cut = () => this.model.truncated && el('p', { class: 'empty', 'data-skip': true }, 'Only the beginning of this large file is shown.')
+    if (cut()) this.body.append(cut())
     if (!this.source) {
       this.rendered = V.markdown(this.text)
       this.body.append(this.rendered)
+      if (cut()) this.body.append(cut())
       return
     }
     const editable = V.options.editable && !this.model.truncated && this.text.length < 1.5e6
@@ -65,7 +68,7 @@ V.views.text = {
       this.inner.append(this.field)
     }
     this.body.append(this.inner)
-    if (this.model.truncated) this.body.append(el('p', { class: 'empty', 'data-skip': true }, 'Only the beginning of this large file is shown.'))
+    if (cut()) this.body.append(cut())
   },
 
   paint(from, lines) {

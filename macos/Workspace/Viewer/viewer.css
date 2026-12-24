@@ -120,6 +120,7 @@ html:not(.dark) .paper { background: #fff; color: #17191d }
 .cell.error { color: var(--bad) } .cell.old { color: var(--amber) } .cell.hit { box-shadow: inset 0 0 0 100px color-mix(in srgb, var(--amber) 34%, transparent) }
 .float { position: absolute; background: var(--surface); box-shadow: 0 0 0 1px var(--line), 0 4px 18px -12px rgb(0 0 0 / .4); border-radius: 3px; overflow: hidden }
 .float .chart { width: 100%; height: 100% }
+.float.picked, .paper img.picked { outline: 2px solid var(--mint) }
 .picked-cells { position: absolute; border: 2px solid var(--mint); background: color-mix(in srgb, var(--mint) 9%, transparent); pointer-events: none }
 .picked-cells.here { box-shadow: none; border-radius: 0 }
 .first-cell { position: absolute; border: 1px solid var(--mint); pointer-events: none }
