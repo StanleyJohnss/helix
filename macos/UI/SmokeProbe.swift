@@ -96,6 +96,8 @@ import SwiftUI
             CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
         }
 
+        // A driven window has no poller of its own.
+        session.start()
         let cpu = Self.cpu(), start = CACurrentMediaTime()
         let first = still ? picture() : nil
         var turn = 0
