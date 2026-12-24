@@ -4,6 +4,7 @@ use crate::{
     net::{
         NetworkError, SHORT, backoff, body_bytes, decode, diagnostic, identifier, network_error,
     },
+    oauth::OAuthError,
     state::{Account, Availability, Capabilities, Credentials, LIMIT, Model, NO_ASTRA, SpeedTier},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -752,6 +753,9 @@ pub fn interruption(error: &anyhow::Error) -> Option<Interruption> {
             Interruption::BeforeWork
         });
     }
+    if let Some(error) = error.downcast_ref::<OAuthError>() {
+        return error.temporary().then_some(Interruption::BeforeWork);
+    }
     let error = error.downcast_ref::<Failure>()?;
     let busy = error.temporary()
         || !error.quota()
@@ -950,7 +954,12 @@ impl AdmissionRetries {
                 .credentials_after(account, Some(previous))
                 .await
                 .map(Some)
-                .map_err(|cause| anyhow!("{error} {cause}"));
+                .map_err(|cause| {
+                    // Keep the cause, so that a renewal which failed for a
+                    // passing reason still counts as an interruption.
+                    let message = format!("{error} {cause}");
+                    cause.context(message)
+                });
         }
         if !error.temporary() || self.transient >= 2 {
             return Ok(None);
