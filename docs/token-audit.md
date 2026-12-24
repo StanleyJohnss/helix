@@ -19,7 +19,7 @@ scripts/build.sh --fixture --release
 /usr/bin/python3 -B scripts/tool_profile.py
 ```
 
-With `HELIX_PAYLOAD_DUMP` set, the fixture service writes each request body after the provider's own preparation, in the form that would go to the network. Release builds do not contain this code. `payload_audit.py` starts a separate service and home for each of 23 scenarios, splits every last request by component, compares consecutive requests, looks for text of 160 or more characters that occurs twice, and checks run totals against the request ledger. `--save DIR` keeps the bodies. Name scenarios to run only those.
+With `HELIX_PAYLOAD_DUMP` set, the fixture service writes each request body after the provider's own preparation, in the form that would go to the network. Release builds do not contain this code. `payload_audit.py` starts a separate service and home for each of 23 scenarios, splits every last request by component, compares consecutive requests, looks for text of 160 or more characters or JSON data that occurs twice, and checks run totals against the request ledger. It also counts requests that change the model, effort or another setting. The exit code covers the ledger only. `--save DIR` keeps the bodies. Name scenarios to run only those.
 
 The wire sorts JSON keys, so `input` comes first there. The comparison uses prompt order instead: tools, instructions, input. That order is an assumption about the provider.
 
@@ -30,10 +30,10 @@ The wire sorts JSON keys, so `input` comes first there. The comparison uses prom
 | 1 | Content is duplicated between history, memory, attachments and tool results | **Confirmed for MCP, fixed** | MCP servers repeat structured content as text. A 200-row reply took 23,392 bytes of tool results and now takes 7,323. Other repeats follow an explicit request: the same file attached again (about 5 KB in the test) or the same image opened again by the model (307,726 bytes) |
 | 2 | Unchanged files or media are sent again after a switch, restart or follow-up | **Rejected** | An image stays one item at the same position across a follow-up and a restart. The document and text cases add no copy by themselves. Each request does carry the whole history, because the plan route has no `previous_response_id` |
 | 3 | The cache prefix breaks | **Rejected for ordinary turns** | 100% of the previous request is kept between turns, after restart, retry, steer, pause, cancellation and between sibling agents. Exceptions are listed below |
-| 4 | Usage is counted twice or part of an answer is lost | **Usage rejected. Lost text confirmed, fixed** | Ledger and totals agree in all 23 scenarios. An agent's answer over 8 KiB reached its parent cut, with no way to read the rest |
+| 4 | Usage is counted twice or part of an answer is lost | **Not found for usage. Lost text confirmed, fixed** | Ledger and totals agree in all 23 scenarios, including a dropped stream, pause and restart. The fixture replaces the network client, so the counting of real attempts rests on the existing provider tests: a refused request with three attempts counts three, and an interrupted one stays incomplete. An agent's answer over 8 KiB reached its parent cut, with no way to read the rest |
 | 5 | Rebuilding context is expensive, or small commands cause extra requests | **Rejected for requests, confirmed for project scans** | 12 commands took 13 requests. A Code Mode script with five commands took one call. The workspace scan before a command grows with the project, see [Tools](#tools) |
 | 6 | Agent usage is summed at several levels | **Rejected** | A parent with 20 children of 200 input tokens each reports only its own requests |
-| 7 | The interface or database distorts usage | **Rejected** | Cached never exceeds input. Two requests with missing fields gave `missing: 2`, known fields were added, and no cost estimate was shown |
+| 7 | The interface or database distorts usage | **Rejected for storage and display** | Cached never exceeds input. For two scripted requests with missing fields, known fields were added, both were marked as missing, and no cost estimate was shown |
 
 ### Where the prefix changes
 
@@ -50,8 +50,8 @@ About 8.3 KB: instructions 2,143 bytes, tool definitions 5,788, envelope 307, an
 
 ## Fixed here
 
-- **MCP results sent twice.** The model receives structured content once. A text part is replaced by `[Same as structuredContent]` only if it parses to exactly the same JSON. The timeline and Code Mode scripts still receive the whole result.
-- **Long agent answers cut.** The result still includes the first 8 KiB. Beyond that the complete answer is archived with the agent's files and the result has a `source_id`, which the parent can pass to `memory read`.
+- **MCP results sent twice.** The model receives structured content once. A text part is replaced by `[Same as structuredContent]` only if it is the same JSON and parsing loses nothing. Text with numbers beyond double precision or repeated keys stays. Code Mode scripts receive the whole result. The timeline is unchanged and keeps up to 16 KiB.
+- **Long agent answers cut.** The result still includes the first 8 KiB. Beyond that the complete answer is archived with the agent's files and the result has a `source_id`, which the parent can pass to `memory read`. This also covers agents that fail or are stopped after answering.
 - **Browser check.** `check.py --access` did not compile, because it left out the file that defines `HelixDocumentAddress`.
 
 ## Tools

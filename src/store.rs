@@ -560,15 +560,17 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
 
 /// Bytes of an agent's answer that its result includes.
 pub const SUMMARY: usize = 8192;
-/// The source key of a longer answer.
-pub const ANSWER: &str = "answer";
 
-pub fn last_answer(db: &Connection, run: &str) -> Result<Option<String>> {
-    find(
-        db,
-        "SELECT text FROM events WHERE run=? AND kind='assistant' ORDER BY id DESC LIMIT 1",
-        [run],
-    )
+/// The last answer and the key of its archived copy, if it is a long one.
+pub fn last_answer(db: &Connection, run: &str) -> Result<Option<(String, String)>> {
+    Ok(db
+        .query_row(
+            "SELECT text,'answer:' || coalesce(source,id) FROM events
+             WHERE run=? AND kind='assistant' ORDER BY id DESC LIMIT 1",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
 }
 
 pub fn child_result(db: &Connection, run: &str, mut result: Value) -> Result<()> {
@@ -578,18 +580,20 @@ pub fn child_result(db: &Connection, run: &str, mut result: Value) -> Result<()>
         [run],
     )?;
     if let Some(parent) = row[0].as_str() {
-        let summary = last_answer(db, run)?;
+        let answer = last_answer(db, run)?;
         result["child"] = json!(run);
         result["status"] = row[1].clone();
         result["error"] = row[2].clone();
-        if summary.as_ref().is_some_and(|text| text.len() > SUMMARY) {
+        if let Some((text, key)) = &answer
+            && text.len() > SUMMARY
+        {
             result["source_id"] = json!(find(
                 db,
                 "SELECT id FROM memory_blocks WHERE run=? AND event_key=? AND kind='file'",
-                params![run, ANSWER],
+                params![run, key],
             )?);
         }
-        result["summary"] = json!(summary.map(|t| clip(&t, SUMMARY)));
+        result["summary"] = json!(answer.map(|(text, _)| clip(&text, SUMMARY)));
         event(db, parent, "job", "Agent finished", result.clone())?;
         notify(db, parent, &format!("child:{run}"), "child", &result)?;
     }

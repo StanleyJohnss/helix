@@ -456,6 +456,7 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 "No usable output from ChatGPT"
             );
             inference::record(db, &r, &turn, &response, false)?;
+            keep_long_answer(db, &r, &app.root)?;
             db.execute(
                 "INSERT INTO turns VALUES(?,?,?,?)",
                 params![turn, id, r.revision, response["output"].to_string()],
@@ -657,22 +658,21 @@ async fn execute_turn(
         } else if !answered(output) && request_answer(db, r, &app.root)? {
             return Ok(true);
         } else {
-            keep_long_answer(db, r, &app.root)?;
             finish(db, &r.id, "completed", None)?;
         }
         Ok(false)
     })
 }
 
-/// An agent's result carries the start of its answer. Archive a longer one as
-/// a file, which its parent can read.
+/// An agent's result carries the start of its last answer. Archive a longer one
+/// as a file, which its parent can read however the agent ends.
 fn keep_long_answer(db: &Connection, r: &Run, root: &Path) -> Result<()> {
     if r.parent.is_some()
-        && let Some(answer) = store::last_answer(db, &r.id)?
+        && let Some((answer, key)) = store::last_answer(db, &r.id)?
         && answer.len() > store::SUMMARY
     {
         r.history(db, root)
-            .archive_bytes(store::ANSWER, answer.as_bytes(), "answer", false)?;
+            .archive_bytes(&key, answer.as_bytes(), "answer", false)?;
     }
     Ok(())
 }
@@ -683,8 +683,39 @@ struct TurnResults {
     wait_note: Option<String>,
 }
 
+/// Whether parsing this JSON text loses nothing but whitespace, key order and
+/// escapes. Numbers beyond f64 and repeated keys do not survive it.
+fn lossless(text: &str, value: &Value) -> bool {
+    fn keys(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => map.len() + map.values().map(keys).sum::<usize>(),
+            Value::Array(list) => list.iter().map(keys).sum(),
+            _ => 0,
+        }
+    }
+    let (mut quoted, mut escaped, mut colons) = (false, false, 0);
+    let mut plain = String::with_capacity(text.len());
+    for c in text.chars() {
+        if quoted {
+            quoted = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+        } else {
+            quoted = c == '"';
+            colons += usize::from(c == ':');
+            plain.push(c);
+        }
+    }
+    colons == keys(value)
+        && plain
+            .split(|c: char| !matches!(c, '0'..='9' | '+' | '-' | '.' | 'e' | 'E'))
+            .filter(|word| word.contains(|c: char| c.is_ascii_digit()))
+            .all(|number| {
+                serde_json::from_str::<Value>(number).is_ok_and(|n| n.to_string() == number)
+            })
+}
+
 /// MCP servers repeat structured content as text for older clients. Replay
-/// needs it once. Scripts and the timeline keep the complete result.
+/// needs it once. The timeline and scripts use the result before this.
 fn single_copy(result: &mut Value) {
     if result["structuredContent"].is_null() {
         return;
@@ -692,7 +723,7 @@ fn single_copy(result: &mut Value) {
     let mut text = result["text"].take();
     for part in text.as_array_mut().into_iter().flatten() {
         if serde_json::from_str::<Value>(s(part))
-            .is_ok_and(|copy| copy == result["structuredContent"])
+            .is_ok_and(|copy| copy == result["structuredContent"] && lossless(s(part), &copy))
         {
             *part = json!("[Same as structuredContent]");
         }
@@ -981,6 +1012,33 @@ mod tests {
             sent["text"],
             json!(["Two notes.", "[Same as structuredContent]"])
         );
+        // Parsing would lose part of these, so the text stays.
+        for text in [
+            r#"{"wei":18446744073709551617}"#,
+            r#"{"x":0.10000000000000000555}"#,
+            r#"{"x":9007199254740993.0}"#,
+            r#"{"a":1,"a":2}"#,
+        ] {
+            let data: Value = serde_json::from_str(text)?;
+            let result = json!({"structuredContent":data,"text":[text]});
+            assert_eq!(replay("extensions", &result)?, result, "{text}");
+        }
+        for text in [
+            r#"{"b":[-1, 2.5, true, null], "a":"x: \"1e99\" \\"}"#,
+            r#"{"name":"\u00e9"}"#,
+            "[]",
+        ] {
+            let data: Value = serde_json::from_str(text)?;
+            let sent = replay(
+                "extensions",
+                &json!({"structuredContent":data,"text":[text]}),
+            )?;
+            assert_eq!(
+                sent["text"],
+                json!(["[Same as structuredContent]"]),
+                "{text}"
+            );
+        }
         // Text that says anything else stays, and so do other tools' results.
         let mut other = result.clone();
         other["text"][1] = json!("{\"rows\":[]}");

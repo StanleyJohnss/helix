@@ -104,6 +104,11 @@ def rendered(body):
     return rows + [(f"input[{i}]", compact(item)) for i, item in enumerate(body["input"])]
 
 
+def settings(body):
+    """Everything outside the prompt: model, effort, tier and so on."""
+    return {k: v for k, v in body.items() if k not in ("tools", "instructions", "input")}
+
+
 def first_difference(a, b):
     if a == b:
         return None
@@ -151,11 +156,40 @@ def leaves(value, path=""):
         yield path, value
 
 
+def objects(value, path=""):
+    """Every large JSON object or list, including those inside strings, as
+    compact JSON. Two formats of the same data give the same text."""
+    if isinstance(value, str) and len(value) >= BLOCK and value.lstrip()[:1] in ("{", "["):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return
+        path += "(json)"
+    if isinstance(value, dict):
+        children = [(f"{path}.{key}", child) for key, child in value.items()]
+    elif isinstance(value, list):
+        children = [(f"{path}[{i}]", child) for i, child in enumerate(value)]
+    else:
+        return
+    if path.endswith("(json)") or path.endswith(".structuredContent"):
+        yield path, compact(value)
+    for where, child in children:
+        yield from objects(child, where)
+
+
 def repeated(body):
     """Text of at least 160 characters that occurs more than once in the input.
 
-    Tool results are JSON inside a string, so escapes are undone first."""
+    Tool results are JSON inside a string, so escapes are undone first. JSON
+    data is also compared as data, which finds a reformatted copy inside one
+    result. Other repeats within a single text are its own content."""
     seen, found, total = {}, {}, 0
+    whole = {}
+    for path, text in objects(body["input"], "input"):
+        if len(text) >= BLOCK and text in whole:
+            total += len(text)
+            found[(whole[text], path)] = len(text)
+        whole.setdefault(text, path)
     for path, text in leaves(body["input"], "input"):
         if text.startswith("data:") or path.endswith("image_url"):
             digest = hashlib.sha256(text.encode()).hexdigest()
@@ -632,7 +666,9 @@ def audit(name, details, save):
                 continue
             kept = [p["common"] / p["previous"] for p in pairs]
             report["prefix"][key] = dict(pairs=len(pairs), kept_min=round(min(kept), 4),
-                                         broken=sum(p["at"] is not None for p in pairs))
+                                         broken=sum(p["at"] is not None for p in pairs),
+                                         settings_changed=sum(settings(a["body"]) != settings(b["body"])
+                                                              for a, b in zip(group, group[1:])))
             if details:
                 for index, pair in enumerate(pairs):
                     if pair["at"]:
