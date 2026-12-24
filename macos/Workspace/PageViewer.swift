@@ -94,7 +94,7 @@ final class HelixMediaScheme: NSObject, WKURLSchemeHandler {
 }
 
 private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
-    weak var owner: HelixPage?
+    weak var owner: HelixPageViewer?
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         MainActor.assumeIsolated {
             if let body = message.body as? [String: Any] { owner?.receive(body) }
@@ -120,7 +120,7 @@ struct HelixPageContainer: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { NSView() }
 
     func updateNSView(_ host: NSView, context: Context) {
-        let page = tab.page as? HelixPage ?? HelixPage(tab)
+        let page = tab.page as? HelixPageViewer ?? HelixPageViewer(tab)
         page.workspace = workspace
         page.openLink = openLink
         page.comment = comment
@@ -139,7 +139,7 @@ struct HelixPageContainer: NSViewRepresentable {
 
 /// One web view per tab. It outlives the SwiftUI views so the page keeps its
 /// scroll, sheet, selection and half typed edit while another tab is shown.
-@MainActor final class HelixPage: NSObject, WKNavigationDelegate, HelixDocumentViewer {
+@MainActor final class HelixPageViewer: NSObject, WKNavigationDelegate, HelixDocumentViewer {
     var workspace: HelixWorkspace?
     var openLink: (URL) -> Void = { _ in }
     var comment: (HelixSelection) -> Void = { _ in }
