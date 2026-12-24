@@ -2,7 +2,7 @@ use super::para::{Dialect, Kind, Para, Step, diff, plan, rewrite, run, whole};
 use super::write::Writer;
 use super::{Doc, cell_at, cell_blocks, markdown, paragraphs, place};
 use crate::address::Place;
-use crate::package::{Node, Splice, Xml, escape, splice};
+use crate::package::{Node, Splice, Xml, diff_deadline, escape, splice};
 use crate::{Change, Location};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
@@ -58,7 +58,9 @@ fn retext(
             .map(|(o, _)| at.min(o.end).saturating_sub(o.start))
             .sum::<usize>()
     };
-    let changes = similar::TextDiff::from_chars(shown.as_str(), text.as_str());
+    let changes = similar::TextDiff::configure()
+        .deadline(diff_deadline())
+        .diff_chars(shown.as_str(), text.as_str());
     let offsets = |s: &str| {
         s.char_indices()
             .map(|c| c.0)

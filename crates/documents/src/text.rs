@@ -448,7 +448,12 @@ pub fn compare(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
         text
     };
     let mut out = Vec::new();
-    for op in similar::capture_diff_slices(Algorithm::Patience, &a, &b) {
+    for op in similar::capture_diff_slices_deadline(
+        Algorithm::Patience,
+        &a,
+        &b,
+        Some(crate::package::diff_deadline()),
+    ) {
         let (x, y) = (op.old_range(), op.new_range());
         let (from, to) = (y.start + 1, y.end.max(y.start + 1));
         match op {

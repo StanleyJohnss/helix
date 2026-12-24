@@ -1,8 +1,8 @@
 //! Edits and differences of slides and their notes.
 use super::create::{Links, add_slide, paragraphs};
 use super::{
-    Deck, Item, all_paragraphs, identity, joined, notes_shape, place, shapes, table, table_text,
-    text_paragraphs, tree,
+    Deck, Item, all_paragraphs, identity, joined, notes_shape, numbered, place, shapes, table,
+    table_text, text_paragraphs, tree,
 };
 use crate::address::Place;
 use crate::package::{Node, Splice, Xml, escape, splice};
@@ -77,9 +77,10 @@ fn targets(part: &Part) -> Result<Vec<&Node>> {
 }
 
 fn shape<'a>(part: &'a Part, id: u32) -> Result<Item<'a>> {
-    shapes(tree(&part.xml)?)
+    numbered(tree(&part.xml)?)
         .into_iter()
-        .find(|i| identity(i.node).0 == id)
+        .find(|i| i.0 == id)
+        .map(|i| i.1)
         .with_context(|| format!("Slide {} has no shape {id}.", part.slide))
 }
 
@@ -279,7 +280,7 @@ pub fn apply(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
             if let Some(timing) = part.xml.root.child("p:timing") {
                 timing.collect("p:spTgt", &mut targets);
             }
-            let shape_id = id.to_string();
+            let shape_id = identity(item.node).0.to_string();
             ensure!(
                 targets.iter().all(|t| t.attr("spid") != Some(&shape_id)),
                 "That shape is animated. Delete it in PowerPoint so the animation stays valid."
@@ -357,7 +358,9 @@ fn reorder(
         let node = entry(*slide)?;
         let like = deck.slides[slide - 1].part.clone();
         let rid = add_slide(&mut deck.pkg, &deck.part, &like, text)?;
-        next_id += 1;
+        next_id = next_id
+            .checked_add(1)
+            .context("The presentation has no free slide IDs.")?;
         let xml = format!("<p:sldId id=\"{next_id}\" r:id=\"{rid}\"/>");
         let at = if *after {
             node.span.end
@@ -435,6 +438,8 @@ fn reorder(
 
 struct Shape {
     id: u32,
+    /// The ID in the file, which may repeat.
+    written: u32,
     text: String,
     table: bool,
 }
@@ -446,10 +451,11 @@ struct Content {
 
 fn content(deck: &Deck, part: &str) -> Result<Content> {
     let xml = deck.pkg.xml(part)?;
-    let shapes = shapes(tree(&xml)?)
+    let shapes = numbered(tree(&xml)?)
         .into_iter()
-        .map(|i| Shape {
-            id: identity(i.node).0,
+        .map(|(id, i)| Shape {
+            id,
+            written: identity(i.node).0,
             text: table(i.node).map_or_else(|| joined(&text_paragraphs(i.node)), table_text),
             table: table(i.node).is_some(),
         })
@@ -507,6 +513,12 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
             continue;
         };
         let was = content(&old, &previous.part)?;
+        // Numbers of repeated IDs shift when one of them comes or goes.
+        let stable = |written: u32| {
+            let count = |c: &Content| c.shapes.iter().filter(|s| s.written == written).count();
+            let (a, b) = (count(&was), count(&now));
+            a == b || a.max(b) == 1
+        };
         for shape in &now.shapes {
             let location = at(n, Some(shape.id));
             match was.shapes.iter().find(|s| s.id == shape.id) {
@@ -516,10 +528,10 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
                     before: None,
                     after: Some(shape.text.clone()),
                     label: format!("Slide {n}"),
-                    revert: Some(remove(location)),
+                    revert: stable(shape.written).then(|| remove(location)),
                 }),
                 Some(s) if s.text != shape.text => out.push(Difference {
-                    revert: (!shape.table).then(|| Change {
+                    revert: (!shape.table && stable(shape.written)).then(|| Change {
                         at: Some(location.clone()),
                         text: Some(s.text.clone()),
                         ..Change::default()

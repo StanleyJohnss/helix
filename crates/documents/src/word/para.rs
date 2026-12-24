@@ -1,7 +1,7 @@
 //! The editable text of one Word or DrawingML paragraph. Only the character
 //! data of text elements changes, so run formatting, images, note references
 //! and markers around the changed words stay where they are.
-use crate::package::{Node, Splice, Xml, escape};
+use crate::package::{Node, Splice, Xml, diff_deadline, escape};
 use anyhow::{Result, ensure};
 use similar::{Algorithm, DiffOp};
 use std::ops::Range;
@@ -222,7 +222,8 @@ pub fn diff(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
     };
     let (ai, bi) = (offsets(&a), offsets(&b));
     let mut out: Vec<(Range<usize>, Range<usize>)> = Vec::new();
-    for op in similar::capture_diff_slices(Algorithm::Myers, &a, &b) {
+    for op in similar::capture_diff_slices_deadline(Algorithm::Myers, &a, &b, Some(diff_deadline()))
+    {
         if matches!(op, DiffOp::Equal { .. }) {
             continue;
         }
@@ -563,7 +564,9 @@ pub fn plan(old: &[String], new: &str) -> Vec<Step> {
     }
     let old: Vec<&str> = old.iter().map(String::as_str).collect();
     let mut out = Vec::new();
-    for op in similar::capture_diff_slices(Algorithm::Myers, &old, &lines) {
+    for op in
+        similar::capture_diff_slices_deadline(Algorithm::Myers, &old, &lines, Some(diff_deadline()))
+    {
         if matches!(op, DiffOp::Equal { .. }) {
             continue;
         }
