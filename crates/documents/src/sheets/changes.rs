@@ -157,7 +157,7 @@ pub fn targets(book: &Book, changes: &[Change]) -> Result<BTreeMap<Key, Input>> 
     for change in changes {
         ensure!(
             change.insert.is_none(),
-            "Inserting rows or columns is not supported in spreadsheets."
+            "Rows and columns can only be inserted in workbooks."
         );
         if let Some(find) = &change.find {
             replace(book, change, find, &mut out)?;
@@ -256,10 +256,14 @@ pub fn as_text(input: &Input) -> String {
 }
 
 /// Checks a formula Excel would have to open and spells it as files do.
-pub fn stored_formula(text: &str) -> Result<Formula> {
+pub fn stored_formula(text: &str, table: Option<&str>) -> Result<Formula> {
     ensure!(
         text.len() <= formula::LENGTH && formula::parse(text).is_ok(),
         "The formula ={text} is not valid."
     );
-    Ok(Formula::Own(formula::for_file(text).into()))
+    ensure!(
+        table.is_some() || !formula::unqualified(text),
+        "The formula ={text} names a table column, but the cell is not in a table."
+    );
+    Ok(Formula::Own(formula::for_file(text, table).into()))
 }

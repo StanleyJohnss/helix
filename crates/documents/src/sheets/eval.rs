@@ -3,7 +3,7 @@
 use super::{
     book::{Book, COLS, Formula, ROWS, Rect, Val},
     format,
-    formula::{self, Node, Reference},
+    formula::{self, Node, Reference, TableRef},
     funcs,
 };
 use std::{
@@ -81,6 +81,8 @@ pub struct Context {
 pub struct Reads {
     pub areas: Vec<(usize, Rect)>,
     pub all: bool,
+    /// Also reads cells that are only known while calculating.
+    pub dynamic: bool,
 }
 
 pub struct Engine<'a> {
@@ -366,6 +368,94 @@ impl<'a> Engine<'a> {
         formula::parse(&found.formula).ok()
     }
 
+    /// The cells a structured reference stands for at this place.
+    fn table(&self, reference: &TableRef, cx: Context) -> Option<V> {
+        let table = match &reference.table {
+            Some(name) => self.book.table(name)?,
+            None => self.book.table_at(cx.sheet, cx.row, cx.col)?,
+        };
+        let area = table.area;
+        let (first, last) = match &reference.columns {
+            Some((a, b)) => {
+                let column = |name: &str| {
+                    let name = name.to_lowercase();
+                    let found = table.columns.iter().position(|c| c.to_lowercase() == name);
+                    found.map(|i| area.c1 + i as u32)
+                };
+                let (a, b) = (column(a)?, column(b)?);
+                (a.min(b), a.max(b))
+            }
+            None => (area.c1, area.c2),
+        };
+        let data = (
+            area.r1 + table.header,
+            (area.r2 + 1).saturating_sub(table.totals + 1),
+        );
+        let rows = if reference.this_row {
+            if cx.sheet != table.sheet || !(data.0..=data.1).contains(&cx.row) {
+                return Some(V::err("#VALUE!"));
+            }
+            (cx.row, cx.row)
+        } else {
+            let (headers, totals) = (reference.headers, reference.totals);
+            let body = reference.data || !(headers || totals);
+            // Headers together with totals but not the data is not one block.
+            if headers && totals && !body {
+                return None;
+            }
+            if (headers && !body && table.header == 0) || (totals && !body && table.totals == 0) {
+                return Some(V::err("#REF!"));
+            }
+            let from = match (headers, body) {
+                (true, _) => area.r1,
+                (_, true) => data.0,
+                _ => data.1 + 1,
+            };
+            let to = match (totals, body) {
+                (true, _) => area.r2,
+                (_, true) => data.1,
+                _ => data.0 - 1,
+            };
+            (from, to)
+        };
+        if rows.1 < rows.0 {
+            return Some(V::err("#REF!"));
+        }
+        Some(V::Area(
+            table.sheet,
+            Rect::new((rows.0, first), (rows.1, last)),
+        ))
+    }
+
+    /// What `INDIRECT` finds in a piece of text.
+    pub fn indirect(&mut self, text: &str, cx: Context) -> Eval<V> {
+        let cx = Context {
+            offset: (0, 0),
+            depth: cx.depth + 1,
+            ..cx
+        };
+        if cx.depth > NAME_DEPTH {
+            return Err(Stop::Unsupported);
+        }
+        match formula::parse(text) {
+            Ok(node @ (Node::Ref(_) | Node::Name(..) | Node::Table(_))) => {
+                let known = match &node {
+                    Node::Name(sheet, name) => {
+                        self.name(sheet.as_deref(), name, cx).is_some()
+                            || self.book.table(name).is_some()
+                    }
+                    _ => true,
+                };
+                match known.then(|| self.eval(&node, cx)).transpose()? {
+                    Some(area @ V::Area(..)) => Ok(area),
+                    _ => Ok(V::err("#REF!")),
+                }
+            }
+            Ok(Node::Unsupported) => Err(Stop::Unsupported),
+            _ => Ok(V::err("#REF!")),
+        }
+    }
+
     pub fn reads(&self, node: &Node, cx: Context, out: &mut Reads) {
         match node {
             Node::Ref(r) => out.areas.extend(self.area(r, cx)),
@@ -378,10 +468,18 @@ impl<'a> Engine<'a> {
                     };
                     self.reads(&found, cx, out);
                 }
-                _ => out.all = true,
+                _ => match self.book.table(name) {
+                    Some(_) => self.reads(&whole_table(name), cx, out),
+                    None => out.all = true,
+                },
+            },
+            Node::Table(r) => match self.table(r, cx) {
+                Some(V::Area(sheet, area)) => out.areas.push((sheet, area)),
+                Some(_) => {}
+                None => out.all = true,
             },
             Node::Call(name, args) => {
-                out.all |= matches!(name.as_str(), "INDIRECT" | "OFFSET");
+                out.dynamic |= matches!(name.as_str(), "INDIRECT" | "OFFSET");
                 // These can reach past the ranges written in them.
                 if matches!(name.as_str(), "SUMIF" | "AVERAGEIF")
                     && let [Node::Ref(range), _, Node::Ref(sum)] = args.as_slice()
@@ -477,10 +575,11 @@ impl<'a> Engine<'a> {
                             ..cx
                         },
                     )?,
-                    // It may be a table or something else not known here.
+                    None if self.book.table(name).is_some() => self.eval(&whole_table(name), cx)?,
                     _ => return Err(Stop::Unsupported),
                 }
             }
+            Node::Table(r) => self.table(r, cx).ok_or(Stop::Unsupported)?,
             Node::Call(name, args) => funcs::call(self, name, args, cx)?,
             Node::Plus(a) => self.eval(a, cx)?,
             Node::Neg(a) => {
@@ -523,6 +622,14 @@ impl<'a> Engine<'a> {
             }
         })
     }
+}
+
+/// A table's name on its own stands for its data.
+fn whole_table(name: &str) -> Node {
+    Node::Table(Box::new(TableRef {
+        table: Some(name.to_owned()),
+        ..TableRef::default()
+    }))
 }
 
 fn binary(op: &str, a: &Val, b: &Val) -> Val {

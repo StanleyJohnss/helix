@@ -575,7 +575,18 @@ fn functions_match_excel() {
         ("'Other sheet'!A1+'Other sheet'!B1", "210"),
         ("Z70", "0"),
         ("CUBEVALUE(1)", "STALE"),
-        ("INDIRECT(\"A1\")", "STALE"),
+        ("CUBEVALUE(B1:B4)", "STALE"),
+        ("CUBEVALUE(1/0)", "STALE"),
+        ("EDATE(1/0,1)", "#DIV/0!"),
+        ("ROWS(B1:C4)*10+COLUMNS(B1:C4)", "42"),
+        ("ROW(B7)&COLUMN(B7)&(ROW()>4)", "72TRUE"),
+        ("SUM(OFFSET(B1,0,0,2,1))", "30"),
+        ("OFFSET(B4,-1,0)", "30"),
+        ("OFFSET(B1,-1,0)", "#REF!"),
+        ("SUM(INDIRECT(\"B\"&2&\":B3\"))", "50"),
+        ("INDIRECT(\"'Other sheet'!A1\")", "100"),
+        ("INDIRECT(\"R1C1\",FALSE)", "STALE"),
+        ("SUBTOTAL(9,B1:B4)+SUBTOTAL(101,B1:B4)", "125"),
     ];
     let got = computed(&cases.map(|c| c.0));
     let wrong: Vec<_> = cases
@@ -712,5 +723,35 @@ fn damaged_input_is_an_error_not_a_crash() {
         let list: Vec<(&str, String)> =
             parts.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         try_all(&pack(&list));
+    }
+}
+
+#[test]
+fn legacy_encodings_open_through_the_public_interface() {
+    let source = "Имя;Сумма\r\nАнна;5\r\n";
+    let utf16: Vec<u8> = std::iter::once(0xfeff)
+        .chain(source.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let cp1251 = encoding_rs::WINDOWS_1251.encode(source).0.into_owned();
+    let path = Path::new("/tmp/Траты.csv");
+    for bytes in [utf16, cp1251] {
+        assert_eq!(kind(path, &bytes), Kind::Csv);
+        let model = open(path, &bytes).unwrap().model;
+        assert_eq!(model["sheets"][0]["cells"]["A2"]["text"], "Анна");
+        let out = edit(
+            path,
+            &bytes,
+            &changes(json!([{"at": "cells=A2", "value": "Яна"}])),
+        )
+        .unwrap();
+        assert_eq!(
+            cell(&open(path, &out).unwrap().model, 0, "A2")["text"],
+            "Яна"
+        );
+        assert_eq!(
+            out.len(),
+            bytes.len() - if bytes[0] == 0xff { 2 } else { 1 }
+        );
     }
 }

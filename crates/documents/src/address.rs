@@ -253,11 +253,33 @@ fn rectangle(value: &str) -> Result<Rect> {
     Ok(Rect { x, y, w, h })
 }
 
+/// One end of a run of whole rows or columns.
+fn edge(value: &str, last: bool) -> Option<(usize, usize)> {
+    let value = value.strip_prefix('$').unwrap_or(value);
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        let row = cell(&format!("A{value}"))?.0;
+        Some((row, if last { 16_384 } else { 1 }))
+    } else if value.bytes().all(|b| b.is_ascii_alphabetic()) {
+        let col = cell(&format!("{value}1"))?.1;
+        Some((if last { 1_048_576 } else { 1 }, col))
+    } else {
+        None
+    }
+}
+
 fn cells(value: &str) -> Result<Place> {
     let (sheet, area) = value.rsplit_once('!').unwrap_or(("", value));
     let sheet = sheet.trim_matches('\'').replace("''", "'");
     let (a, b) = area.split_once(':').unwrap_or((area, area));
-    let (a, b) = (cell(a).context(EXPECTED)?, cell(b).context(EXPECTED)?);
+    // `5:7` is whole rows and `C:D` whole columns.
+    let whole = |a: &str, b: &str| {
+        area.contains(':')
+            .then(|| Some((edge(a, false)?, edge(b, true)?)))?
+    };
+    let (a, b) = match whole(a, b) {
+        Some(found) => found,
+        None => (cell(a).context(EXPECTED)?, cell(b).context(EXPECTED)?),
+    };
     Ok(Place::Cells(
         sheet,
         (a.0.min(b.0), a.1.min(b.1)),
