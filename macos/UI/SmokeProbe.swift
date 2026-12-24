@@ -141,6 +141,7 @@ import SwiftUI
             "frame_ms": Self.summary(frames), "busy_ms": Self.summary(stalls),
             "hitch_ms_per_s": frames.reduce(0) { $0 + max(0, $1 - refresh * 1.5) } / elapsed,
             "busy_over_16": stalls.filter { $0 > 16.7 }.count, "busy_over_50": stalls.filter { $0 > 50 }.count,
+            "stalls_ms": stalls.filter { $0 > 16.7 }.map { ($0 * 10).rounded() / 10 },
             "height_drops": drops, "backward_shifts": shifts.filter { $0 < 0 }, "shift_count": shifts.count,
             "gap_ms_over_24": gaps.filter { $0 > 24 }.count, "gap_max": gaps.max() ?? 0,
             "height": heights.last ?? 0, "visible": window.occlusionState.contains(.visible),
