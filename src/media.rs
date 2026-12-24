@@ -177,7 +177,7 @@ async fn refused_media_keeps_the_chat_usable_and_the_other_modality_intact() -> 
     let video = r.cwd.join("v.mp4");
     std::fs::write(&audio, b"RIFF....WAVE")?;
     std::fs::write(&video, b"....ftypisom")?;
-    // Documents before the media must not hide it from the replacement.
+    // Neither documents nor a selection may hide the media from the replacement.
     let (scan, report) = (r.cwd.join("scan.pdf"), r.cwd.join("report.docx"));
     std::fs::write(&scan, b"%PDF-1.4")?;
     let words = json!("many words ".repeat(400));
@@ -193,7 +193,7 @@ async fn refused_media_keeps_the_chat_usable_and_the_other_modality_intact() -> 
             "media",
             "Keep this message.",
             &files,
-            &[],
+            &[json!({"path":"/tmp/notes.md","quote":"A selected line."})],
         )?;
         let request = inference::request(&r, db, &app)?;
         let input = request["input"].as_array().unwrap();
