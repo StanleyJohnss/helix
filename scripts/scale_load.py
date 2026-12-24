@@ -27,15 +27,15 @@ def chat(i):
 
 
 def rusage(pid):
-    # sys/resource.h rusage_info_v4: a 16-byte UUID, then 64-bit counters.
-    raw = (c.c_uint64 * 40)()
-    if LIBPROC.proc_pid_rusage(pid, 4, c.byref(raw)):
+    # sys/resource.h rusage_info_v6: a 16-byte UUID, then 64-bit counters.
+    raw = (c.c_uint64 * 64)()
+    if LIBPROC.proc_pid_rusage(pid, 6, c.byref(raw)):
         raise RuntimeError("The service is not running")
     base = (c.c_uint32 * 2)()
     LIBC.mach_timebase_info(c.byref(base))
     v = raw[2:]
     return dict(cpu=(v[0] + v[1]) * base[0] / base[1] / 1e9, wakeups=v[2] + v[3],
-                footprint=v[7], read=v[16], written=v[17], peak=v[28])
+                footprint=v[7], read=v[16], written=v[17], peak=v[28], energy=v[40] / 1e6)
 
 
 def exchange(home, cmd, **args):
