@@ -60,6 +60,15 @@ impl<'a> Element<'a> {
         xml::attr(&self.tag_start(), name)
     }
 
+    /// The relationship id, whatever its prefix is.
+    pub fn rel(&self) -> Option<String> {
+        let attrs = xml::attrs(&self.tag_start());
+        attrs
+            .into_iter()
+            .find(|a| a.0.ends_with(":id"))
+            .map(|a| a.1)
+    }
+
     /// An editable copy of the start tag.
     pub fn edit(&self) -> Tag {
         Tag {

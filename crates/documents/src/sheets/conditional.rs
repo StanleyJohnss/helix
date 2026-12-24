@@ -266,10 +266,15 @@ pub fn reads(book: &Book, sheet: usize, rules: &[Rule]) -> Option<Vec<(usize, Re
                 cols.max(r.c2 - rule.anchor.1),
             )
         });
-        out.extend(found.areas.into_iter().map(|(s, a)| {
-            let end = ((a.r2 + rows).min(ROWS), (a.c2 + cols).min(COLS));
-            (s, Rect::new((a.r1, a.c1), end))
-        }));
+        for (s, a) in found.areas {
+            let (r2, c2) = (a.r2 + rows, a.c2 + cols);
+            out.push((s, Rect::new((a.r1, a.c1), (r2.min(ROWS), c2.min(COLS)))));
+            // What runs off the end comes back at the start.
+            if r2 > ROWS {
+                let end = (r2 - ROWS, c2.min(COLS));
+                out.push((s, Rect::new((1, a.c1), end)));
+            }
+        }
     }
     Some(out)
 }
@@ -312,6 +317,7 @@ fn evaluate(
     let cx = Context {
         row: at.0,
         col: at.1,
+        wrap: true,
         ..engine.context((sheet, at.0, at.1), offset)
     };
     let value: V = engine.eval(node, cx).ok()?;
