@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Exercise local installation with fresh signing keys, a temporary home and release binaries."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import plistlib
+import runpy
 import shutil
 import subprocess
 import tempfile
 import time
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
@@ -22,6 +25,27 @@ def wait_until(check):
             return
         time.sleep(0.1)
     raise RuntimeError("Timed out waiting for the isolated service")
+
+
+def check_renewal():
+    """A valid development identity on another team must never replace a missing key."""
+    resolve = runpy.run_path(str(ROOT / "desktop/package.py"))["renewal_identity"]
+    renewed = hashlib.sha1(b"new").hexdigest().upper()
+    certificates = b"-----BEGIN CERTIFICATE-----\nbmV3\n-----END CERTIFICATE-----"
+
+    def select(team):
+        outputs = [certificates, b"subject=\n    OU=" + team]
+        with patch.object(subprocess, "check_output", side_effect=outputs):
+            return resolve({renewed}, "LOCAL12345")
+
+    assert select(b"LOCAL12345") == renewed
+    try:
+        select(b"OTHER12345")
+    except ValueError as error:
+        assert "Apple Development" in str(error)
+    else:
+        raise AssertionError("Selected a replacement key from another team")
+    print("Verified Apple Development renewal and refusal to switch teams or fall back to ad hoc.")
 
 
 def scenario(scratch):
@@ -204,5 +228,6 @@ def scenario(scratch):
 
 
 if __name__ == "__main__":
+    check_renewal()
     with tempfile.TemporaryDirectory(dir="/private/tmp", prefix=".hi-", suffix=".noindex") as temp:
         scenario(Path(temp))

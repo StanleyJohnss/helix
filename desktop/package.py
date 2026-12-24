@@ -19,7 +19,6 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-IDENTITY = os.environ.get("HELIX_SIGN_IDENTITY", "-")
 ROLES = {"helix-service": "service", "helix-update": "update", "helix-worker": "worker", "rg": "rg"}
 USER_FEED = ".helix-update-feed.noindex"
 INSTALL_RECORD = "installation.json"
@@ -231,7 +230,72 @@ def feed_url():
     return address
 
 
-def compile_helpers(item):
+def certificate_id(path):
+    # codesign accepts the leaf certificate's SHA-1 fingerprint as a keychain selector.
+    with tempfile.TemporaryDirectory() as scratch:
+        subprocess.check_output(["codesign", "--display", "--extract-certificates=" + scratch + "/cert", path],
+                                stderr=subprocess.STDOUT)
+        return hashlib.sha1((Path(scratch) / "cert0").read_bytes()).hexdigest().upper()
+
+
+def development_identity(app, team):
+    """Prefer the installed certificate. A renewal must belong to the same team."""
+    listing = subprocess.check_output(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"],
+                                      text=True)
+    valid = set(re.findall(r'^\s*\d+\) ([0-9A-F]{40}) "Apple Development:', listing, re.MULTILINE))
+    current = certificate_id(app)
+    if current in valid:
+        return current
+    return renewal_identity(valid, team)
+
+
+def renewal_identity(valid, team):
+    # The ID in a development certificate's display name identifies the person,
+    # not the team. Check the actual organizational unit before using another key.
+    matches = set()
+    if valid:
+        certificates = subprocess.check_output(["/usr/bin/security", "find-certificate", "-a", "-p",
+                                                "-c", "Apple Development:"])
+        for contents in re.findall(b"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", certificates, re.S):
+            der = base64.b64decode(contents)
+            identity = hashlib.sha1(der).hexdigest().upper()
+            if identity in valid:
+                subject = subprocess.check_output(["/usr/bin/openssl", "x509", "-inform", "DER", "-noout",
+                                                   "-subject", "-nameopt", "sep_multiline"], input=der)
+                if any(line.strip() == b"OU=" + team.encode() for line in subject.splitlines()):
+                    matches.add(identity)
+    if len(matches) != 1:
+        raise ValueError("Select one valid Apple Development identity for the installed team "
+                         "using HELIX_SIGN_IDENTITY. Renew it in Xcode if needed.")
+    return matches.pop()
+
+
+def signing_identity(build, app, installed_team, fixture):
+    if fixture:
+        return "-", False
+    requested = os.environ.get("HELIX_SIGN_IDENTITY")
+    development = installed_team.startswith("development:")
+    if development and not requested:
+        return development_identity(app, installed_team.split(":")[1]), True
+    if not requested or requested == "-":
+        if development:
+            raise ValueError("The installed Apple Development build cannot receive ad hoc updates.")
+        return "-", True
+
+    # Let codesign resolve explicit names and hashes. Use the resolved certificate
+    # for every helper and cache key, even after renewal under the same name.
+    with tempfile.TemporaryDirectory(dir=build) as scratch:
+        probe = Path(scratch) / "probe"
+        shutil.copyfile(build / "helix-update", probe)
+        sign(probe, requested)
+        requirement = ("anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.1] exists "
+                       "and certificate leaf[field.1.2.840.113635.100.6.1.12] exists")
+        local = subprocess.run(["codesign", "--verify", "-R", "=" + requirement, probe],
+                               stderr=subprocess.PIPE).returncode == 0
+        return certificate_id(probe), local
+
+
+def compile_helpers(item, identity):
     """Cache each signed helper group with its exact resources and compiler inputs."""
     name, (cache, args) = item
     if not cache.exists():
@@ -239,12 +303,13 @@ def compile_helpers(item):
         with tempfile.TemporaryDirectory(prefix=".build.", suffix=".noindex", dir=cache.parent) as scratch:
             app = Path(scratch) / "Helix.app"
             (app / "Contents/MacOS").mkdir(parents=True)
-            run(ROOT / "macos" / name / "build.sh", app, *args)
+            subprocess.run([ROOT / "macos" / name / "build.sh", app, *args], check=True,
+                           env=dict(os.environ, HELIX_SIGN_IDENTITY=identity))
             (app / "Contents").rename(cache)
     return cache
 
 
-def helpers(build, local_wake):
+def helpers(build, local_wake, identity):
     sdk = subprocess.check_output(["xcrun", "--show-sdk-path"]).decode().strip()
     swift = subprocess.check_output(["xcrun", "swiftc", "--version"], stderr=subprocess.STDOUT).decode().strip()
     result = {}
@@ -257,22 +322,22 @@ def helpers(build, local_wake):
         source = ROOT / "macos" / name
         files = [source / "build.sh"] + sorted(p for g in patterns for p in source.glob(g) if p.is_file())
         args = ["--local-wake"] if name == "System" and local_wake else []
-        tag = fingerprint(files, IDENTITY, sdk, swift, os.environ["MACOSX_DEPLOYMENT_TARGET"], args)
+        tag = fingerprint(files, identity, sdk, swift, os.environ["MACOSX_DEPLOYMENT_TARGET"], args)
         result[name] = (build.parent / "helix-helpers" / name / tag, args)
     return result
 
 
-def sign(path, role=None):
-    args = ["codesign", "--force", "--sign", IDENTITY, "--options", "runtime"]
+def sign(path, identity, role=None):
+    args = ["codesign", "--force", "--sign", identity, "--options", "runtime"]
     if role:
         args.extend(["--identifier", "org.helix.desktop." + role])
     run(*args, path)
 
 
-def build_bundle(app, info, binaries, resources, components):
+def build_bundle(app, info, binaries, resources, components, identity):
     contents = app / "Contents"
     with ThreadPoolExecutor(max_workers=2) as pool:
-        for part in pool.map(compile_helpers, components.items()):
+        for part in pool.map(lambda group: compile_helpers(group, identity), components.items()):
             shutil.copytree(part, contents, dirs_exist_ok=True, copy_function=shutil.copy)
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     for path in resources:
@@ -285,8 +350,8 @@ def build_bundle(app, info, binaries, resources, components):
         shutil.copyfile(path, dest)
         dest.chmod(0o755)
         if path.name in ROLES:
-            sign(dest, ROLES[path.name])
-    sign(app)
+            sign(dest, identity, ROLES[path.name])
+    sign(app, identity)
     run("codesign", "--verify", "--deep", "--strict", app)
     run(contents / "MacOS/Helix", "--check-interface")
     subprocess.check_output([contents / "MacOS/rg", "--version"])
@@ -345,6 +410,9 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
         receipt = verified_record(updater, keys, app)
         record_matches(private / INSTALL_RECORD, receipt)
         check_user_feed(feed, receipt)
+    signer, local_wake = signing_identity(build, app, receipt["team"] if installed_copy else "", fixture)
+    if local_wake and signer != "-" and info.get("HelixUpdateFeed"):
+        raise ValueError("Apple Development builds require a local update channel.")
     old = {}
     if app.is_symlink() or feed.is_symlink():
         raise ValueError("The app and its local update folder cannot be symbolic links.")
@@ -364,13 +432,12 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
                      for f in ("InterVariable.ttf", "InterVariable-Italic.ttf", "Inter-OFL.txt"))
     resources.extend([ROOT / "LICENSE", tools / "ripgrep-15.2.0.txt"])
     binaries = [build / n for n in ("Helix", "helix-service", "helix-update", "helix-worker")] + [tools / "bin/rg"]
-    local_wake = not fixture and IDENTITY == "-"
     if local_wake:
         info["HelixLocalWake"] = True
-    components = helpers(build, local_wake)
+    components = helpers(build, local_wake, signer)
     viewer = sorted(path for path in VIEWER.rglob("*") if path.is_file()) if VIEWER.is_dir() else []
     digest = fingerprint([Path(__file__), ROOT / "scripts/build.sh"] + resources + viewer + binaries,
-                         info, IDENTITY, [cache.name for cache, _ in components.values()])
+                         info, signer, [cache.name for cache, _ in components.values()])
     installed = int(old.get("HelixBuild", 0))
     pending = pending_inputs(private, feed, installed)
     if not requested and not pending and old.get("HelixInputs") == digest:
@@ -392,7 +459,7 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
     scratch_parent = build if installed_copy else out
     with tempfile.TemporaryDirectory(prefix=".build.", suffix=".noindex", dir=scratch_parent) as scratch:
         candidate = Path(scratch) / "Helix.app.noindex"
-        build_bundle(candidate, info, binaries, resources, components)
+        build_bundle(candidate, info, binaries, resources, components, signer)
         if app.is_symlink() or identity != (app.stat().st_ino if app.exists() else None):
             raise ValueError("Helix changed while building. Run the build again.")
         if update or (app.exists() and active(app)):
