@@ -217,16 +217,24 @@ impl Doc {
         Ok(bytes)
     }
 
+    /// Store contents, unless they are stored and whole.
+    fn keep(&self, wanted: &str, bytes: &[u8]) -> Result<()> {
+        let blob = self.blob(wanted);
+        let whole = fs::metadata(&blob).is_ok_and(|m| m.len() == bytes.len() as u64)
+            && fs::read(&blob).is_ok_and(|kept| digest(kept) == wanted);
+        if !whole {
+            write_private(&blob, bytes)?;
+        }
+        Ok(())
+    }
+
     /// Append `bytes` unless they already are the current version.
     fn push(&mut self, bytes: &[u8], stamp: Stamp) -> Result<bool> {
         let digest = digest(bytes);
         if self.current().is_some_and(|v| v.digest == digest) {
             return Ok(false);
         }
-        let blob = self.blob(&digest);
-        if !fs::metadata(&blob).is_ok_and(|m| m.len() == bytes.len() as u64) {
-            write_private(&blob, bytes)?;
-        }
+        self.keep(&digest, bytes)?;
         self.state.next += 1;
         self.state.versions.push(Version {
             id: format!("v{}", self.state.next),
@@ -331,6 +339,11 @@ impl Doc {
         let previous = self.current().context("No version to replace")?.clone();
         let mode = fs::metadata(path)?.permissions().mode();
         ensure!(mode & 0o222 != 0, "This file is read-only.");
+        // The file may be the only good copy of what is about to go.
+        let present = fs::read(path)?;
+        ensure!(digest(&present) == previous.digest, SAVED_ELSEWHERE);
+        self.keep(&previous.digest, &present)?;
+        drop(present);
         let reviewed = self.state.reviewed.clone();
         let astra = stamp.author == "astra";
         if !self.push(bytes, stamp)? {
@@ -425,10 +438,13 @@ fn write_user(
     temp.as_file().sync_all()?;
     check()?;
     let Some(expected) = replaces else {
-        temp.persist_noclobber(path)
-            .context("A file with this name already exists.")?;
-        return Ok(());
+        return place_new(temp, path);
     };
+    if !swaps(parent) {
+        // The check above is all such a volume gets.
+        temp.persist(path)?;
+        return Ok(());
+    }
     // Exchange the two names in one step, then look at what came out. Another
     // program may have saved, moved or deleted the file since `check`.
     match swap(temp.path(), path) {
@@ -455,6 +471,62 @@ fn write_user(
         bail!("{SAVED_ELSEWHERE} A copy is at {}.", kept.display());
     }
     bail!(SAVED_ELSEWHERE)
+}
+
+/// Give a finished file its name if no other file has it.
+fn place_new(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    let taken = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            anyhow::Error::new(e).context("A file with this name already exists.")
+        }
+        _ => anyhow::Error::new(e).context("Helix can't create this file."),
+    };
+    let temp = match temp.persist_noclobber(path) {
+        Ok(_) => return Ok(()),
+        // exFAT can't rename without replacing. An empty file takes the name first.
+        Err(e) if e.error.raw_os_error() == Some(libc::ENOTSUP) => e.file,
+        Err(e) => return Err(taken(e.error)),
+    };
+    fs::File::create_new(path).map_err(taken)?;
+    if let Err(e) = temp.persist(path) {
+        if fs::metadata(path).is_ok_and(|m| m.len() == 0) {
+            let _ = fs::remove_file(path);
+        }
+        return Err(taken(e.error));
+    }
+    Ok(())
+}
+
+/// Whether the volume says it can exchange two names. FAT32 can't, yet an
+/// exchange there reports success and replaces the file.
+fn swaps(folder: &Path) -> bool {
+    #[repr(C, packed(4))]
+    struct Reply {
+        length: u32,
+        volume: libc::vol_capabilities_attr_t,
+    }
+    let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: both are plain numbers, for which zero is a value.
+    let (mut wanted, mut reply): (libc::attrlist, Reply) = unsafe { std::mem::zeroed() };
+    wanted.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    wanted.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_CAPABILITIES;
+    // SAFETY: the pointers live through the call and the size is the reply's.
+    let done = unsafe {
+        libc::getattrlist(
+            folder.as_ptr(),
+            (&raw mut wanted).cast(),
+            (&raw mut reply).cast(),
+            size_of::<Reply>(),
+            0,
+        )
+    };
+    let volume = reply.volume;
+    let set = |set: libc::vol_capabilities_set_t| {
+        set[libc::VOL_CAPABILITIES_INTERFACES] & libc::VOL_CAP_INT_RENAME_SWAP != 0
+    };
+    done == 0 && set(volume.valid) && set(volume.capabilities)
 }
 
 fn swap(a: &Path, b: &Path) -> std::io::Result<()> {

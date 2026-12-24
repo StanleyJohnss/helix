@@ -1275,3 +1275,117 @@ async fn discarding_a_fork_leaves_the_project_alone_and_a_stale_editor_cannot_re
     assert_eq!(fs::read_to_string(&outside)?, "outside\n");
     Ok(())
 }
+
+/// A small disk image with another file system, detached when dropped.
+struct Volume(tempfile::TempDir);
+
+impl Volume {
+    fn new(system: &str) -> Result<Self> {
+        let volume = Volume(tempfile::tempdir()?);
+        fs::create_dir(volume.path())?;
+        let image = volume.0.path().join("image.dmg");
+        let run = |args: &[&std::ffi::OsStr]| -> Result<()> {
+            let done = std::process::Command::new("/usr/bin/hdiutil")
+                .args(args)
+                .output()?;
+            ensure!(
+                done.status.success(),
+                "hdiutil: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+            Ok(())
+        };
+        run(&[
+            "create".as_ref(),
+            "-size".as_ref(),
+            "40m".as_ref(),
+            "-fs".as_ref(),
+            system.as_ref(),
+            "-volname".as_ref(),
+            "HELIXTEST".as_ref(),
+            image.as_ref(),
+        ])?;
+        run(&[
+            "attach".as_ref(),
+            "-nobrowse".as_ref(),
+            "-mountpoint".as_ref(),
+            volume.path().as_ref(),
+            image.as_ref(),
+        ])?;
+        Ok(volume)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.path().join("mount")
+    }
+}
+
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(self.path())
+            .status();
+    }
+}
+
+#[tokio::test]
+async fn volumes_that_cannot_exchange_names_still_save_and_create() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    // FAT32 reports success for an exchange but replaces the file instead.
+    // exFAT refuses it, and refuses to rename without replacing as well.
+    for system in ["MS-DOS FAT32", "ExFAT"] {
+        let volume = Volume::new(system)?;
+        let path = file(&volume.path(), "log.txt", "one\n");
+        call(&app, "document.open", json!({"path":path})).await?;
+        mine(&app, &path, "v1").await.context(system)?;
+        assert_eq!(fs::read_to_string(&path)?, "mine\n", "{system}");
+        let state = call(&app, "document.state", json!({"path":path})).await?;
+        assert_eq!(ids(&state["versions"]), ["v1", "v2"], "{system}");
+
+        let new = volume.path().join("new.txt");
+        let create = |text: &'static [u8]| {
+            store::with(&app, &store::path_id(&new), |doc| {
+                doc.create(&app.documents, &new, text, Stamp::default(), &|| Ok(()))
+            })
+        };
+        create(b"fresh").context(system)?;
+        let refused = create(b"again").unwrap_err().to_string();
+        assert!(refused.contains("already exists"), "{system}: {refused}");
+        assert_eq!(fs::read_to_string(&new)?, "fresh", "{system}");
+        let left = fs::read_dir(volume.path())?
+            .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
+            .filter(|n| n.contains("helix-"))
+            .count();
+        assert_eq!(left, 0, "{system}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edit_repairs_the_kept_copy_of_what_it_replaces() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let files = tempfile::tempdir()?;
+    for (name, damage) in [("missing.txt", None), ("damaged.txt", Some("xxx\n"))] {
+        let path = file(files.path(), name, "one\n");
+        call(&app, "document.open", json!({"path":path})).await?;
+        let blob = store::folder(&app.root, &store::path_id(&path))
+            .join("blobs")
+            .join(digest("one\n"));
+        match damage {
+            // As long as the right contents.
+            Some(text) => fs::write(&blob, text)?,
+            None => fs::remove_file(&blob)?,
+        }
+        mine(&app, &path, "v1").await?;
+        assert_eq!(fs::read_to_string(&path)?, "mine\n");
+        call(
+            &app,
+            "document.restore",
+            json!({"path":path,"version":"v1"}),
+        )
+        .await?;
+        assert_eq!(fs::read_to_string(&path)?, "one\n", "{name}");
+    }
+    Ok(())
+}
