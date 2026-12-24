@@ -1,6 +1,6 @@
 //! Git is an object store here. SQLite owns history and IDs. Only the private
 //! repository receives index updates, refs or new objects.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,6 +13,7 @@ use std::{
 };
 
 mod capture;
+pub(super) use capture::{Gaps, covers};
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +28,7 @@ pub(super) struct Capture {
     pub head: Option<String>,
     pub skipped_large_files: Vec<String>,
     pub ignored: Vec<String>,
+    gaps: Gaps,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

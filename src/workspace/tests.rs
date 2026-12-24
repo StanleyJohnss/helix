@@ -757,3 +757,135 @@ fn workspace_upgrade_preserves_both_schema_sevens_and_existing_preferences() -> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn unreadable_entries_never_stop_a_command_or_look_like_deletions() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, app, r) = setup().await?;
+    let root = r.cwd.clone();
+    let mode =
+        |name: &str, mode| fs::set_permissions(root.join(name), PermissionsExt::from_mode(mode));
+    let bash = |run: Run, command: &'static str| {
+        let app = app.clone();
+        async move { call(&app, &run, json!({"op":"bash","command":command})).await }
+    };
+    for dir in ["locked", "rules"] {
+        fs::create_dir(root.join(dir))?;
+        fs::write(root.join(dir).join("file"), "owner")?;
+    }
+    fs::write(root.join("rules/.gitignore"), "file\n")?;
+    fs::write(root.join("secret"), "owner")?;
+    fs::write(root.join("plain"), "owner")?;
+    for name in ["locked", "secret", "rules/.gitignore"] {
+        mode(name, 0o000)?;
+    }
+
+    // The first command of the run needs both a baseline and an observation.
+    let first = bash(r.clone(), "echo agent > plain").await?;
+    assert_eq!(first["exit_code"], 0, "{first}");
+    let note = s(&first["workspace_error"]);
+    for name in ["locked", "rules", "secret"] {
+        assert!(note.contains(name), "{first}");
+    }
+    let id = baseline_id(&app.db.lock(), &r.id)?.unwrap();
+    // A file whose ignore rules are unknown must not enter a snapshot.
+    let git = Shadow::open(&repository(&app, root.to_str().unwrap()))?;
+    let tree = one(
+        &app.db.lock(),
+        "SELECT json_quote(tree) FROM workspace_snapshots WHERE id=?",
+        [&id],
+    )?;
+    assert_eq!(
+        git.entries(s(&tree))?.into_keys().collect::<Vec<_>>(),
+        [PathBuf::from("plain")]
+    );
+    // A nested call in Code Mode ends one observation and starts another.
+    let nested = call(
+        &app,
+        &r,
+        json!({"op":"code","script":"bash('true'); tool('workspace', {op: 'snapshot', action: 'list'}); return 'nested ok'"}),
+    )
+    .await?;
+    assert!(nested.to_string().contains("nested ok"), "{nested}");
+    assert!(s(&nested["workspace_error"]).contains("locked"), "{nested}");
+    // Explicit versions still need every file.
+    let explicit = call(&app, &r, json!({"op":"snapshot","action":"create"})).await;
+    assert!(explicit.is_err_and(|e| e.to_string().contains("locked")));
+
+    // The command that repairs the folder runs too.
+    let second = bash(
+        r.clone(),
+        "chmod 700 locked && chmod 600 secret rules/.gitignore && echo agent > locked/new",
+    )
+    .await?;
+    assert_eq!(second["exit_code"], 0, "{second}");
+    let third = bash(r.clone(), "echo agent > last").await?;
+    assert_eq!(third["workspace_error"], Value::Null, "{third}");
+
+    // The preview and the restore leave what the baseline could not read.
+    let listed: Vec<_> = differences(&app, &r, id.clone())
+        .await?
+        .into_iter()
+        .map(|d| (d.path, d.change))
+        .collect();
+    assert_eq!(
+        listed,
+        [("last".into(), "deleted"), ("plain".into(), "modified")]
+    );
+    let back = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"restore","id":id}),
+    )
+    .await?;
+    assert_eq!(back["ok"], true, "{back}");
+    for name in ["locked/file", "secret", "rules/file", "plain"] {
+        assert_eq!(
+            fs::read_to_string(root.join(name))?.trim(),
+            "owner",
+            "{name}"
+        );
+    }
+    assert!(root.join("locked/new").exists() && !root.join("last").exists());
+
+    // A later run whose parent snapshot still has these files.
+    call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+    mode("locked", 0o000)?;
+    mode("secret", 0o000)?;
+    app.transaction(|db| store::finish(db, &r.id, "completed", None))?;
+    let thread = find(
+        &app.db.lock(),
+        "SELECT thread FROM runs WHERE id=?",
+        [&r.id],
+    )?;
+    let sent = commands::handle(
+        &app,
+        "send",
+        &json!({"thread":thread,"text":"Continue."}),
+        &uuid(),
+    )
+    .await?;
+    let next = app.transaction(|db| {
+        db.execute(
+            "UPDATE runs SET status='running' WHERE id=?",
+            [s(&sent["run"])],
+        )?;
+        Run::get(db, s(&sent["run"]))
+    })?;
+    let result = bash(next.clone(), "echo agent > plain").await;
+    mode("locked", 0o700)?;
+    mode("secret", 0o600)?;
+    assert_eq!(result?["exit_code"], 0);
+    let id = baseline_id(&app.db.lock(), &next.id)?.unwrap();
+    let back = call(
+        &app,
+        &next,
+        json!({"op":"snapshot","action":"restore","id":id}),
+    )
+    .await?;
+    assert_eq!(back["ok"], true, "{back}");
+    for name in ["locked/file", "locked/new", "secret"] {
+        assert!(root.join(name).exists(), "{name}");
+    }
+    Ok(())
+}

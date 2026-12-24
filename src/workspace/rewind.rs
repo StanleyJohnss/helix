@@ -26,7 +26,7 @@ impl Workspace<'_> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(|p| current.get(*p) != wanted.get(*p))
-            .filter(|p| wanted.contains_key(*p) || !omitted.contains(*p))
+            .filter(|p| wanted.contains_key(*p) || !p.ancestors().any(|dir| omitted.contains(dir)))
             .map(|p| Difference {
                 path: p.to_string_lossy().into_owned(),
                 change: match (current.contains_key(p), wanted.contains_key(p)) {

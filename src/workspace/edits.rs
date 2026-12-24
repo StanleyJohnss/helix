@@ -4,6 +4,7 @@
 //! history row or ref. A later save by the owner stays on the live side of
 //! the three-way merge. Code Mode suspends observation during service calls.
 use super::*;
+use shadow::{Gaps, covers};
 use std::{ffi::OsStr, os::unix::fs::MetadataExt};
 
 #[derive(PartialEq)]
@@ -17,16 +18,30 @@ struct Stamp {
 pub struct Observation {
     stamps: BTreeMap<PathBuf, Stamp>,
     recent: BTreeMap<PathBuf, Entry>,
+    /// Paths whose state before the command is unknown.
+    gaps: Gaps,
 }
 
 impl Observation {
-    fn read(ws: &Workspace<'_>) -> Result<BTreeMap<PathBuf, Stamp>> {
+    fn read(ws: &Workspace<'_>) -> Result<(BTreeMap<PathBuf, Stamp>, Gaps)> {
         let root = ws.main();
         let mut stamps = BTreeMap::new();
-        for path in ws.git.paths(root)? {
+        let (paths, mut gaps) = ws.git.paths(root)?;
+        for path in paths {
             let meta = match fs::symlink_metadata(root.join(&path)) {
                 Ok(meta) => meta,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    gaps.insert(path);
+                    continue;
+                }
                 Err(error) => return Err(error.into()),
             };
             if meta.is_file() || meta.is_symlink() {
@@ -41,7 +56,7 @@ impl Observation {
                 );
             }
         }
-        Ok(stamps)
+        Ok((stamps, gaps))
     }
 
     pub async fn start(app: &App, r: &Run, cancel: &CancellationToken) -> Result<Option<Self>> {
@@ -57,7 +72,7 @@ impl Observation {
                 [&ws.run.root_run],
                 |row| row.get(0),
             )?;
-            let stamps = Self::read(ws)?;
+            let (stamps, mut gaps) = Self::read(ws)?;
             let paths: Vec<_> = stamps
                 .iter()
                 .filter(|(_, v)| v.change.0 >= started)
@@ -66,23 +81,35 @@ impl Observation {
             let recent = if paths.is_empty() {
                 BTreeMap::new()
             } else {
-                ws.git.record(ws.main(), &paths)?
+                ws.git.record(ws.main(), &paths, &mut gaps)?
             };
-            Ok(Some(Self { stamps, recent }))
+            Ok(Some(Self {
+                stamps,
+                recent,
+                gaps,
+            }))
         })
         .await
     }
 
-    pub async fn finish(self, app: &App, r: &Run) -> Result<()> {
+    /// Returns a note if some paths could not be observed.
+    pub async fn finish(self, app: &App, r: &Run) -> Result<Option<String>> {
         serialized(app, r, &app.shutdown, move |ws| {
-            let current = Self::read(ws)?;
+            let (current, mut gaps) = Self::read(ws)?;
+            // Without a version from before the command, an edit cannot be
+            // told from the owner's. Such paths stay on the live side.
+            let known = |path: &Path, gaps: &Gaps| !covers(&self.gaps, path) && !covers(gaps, path);
             let changed: Vec<_> = current
                 .iter()
-                .filter(|(p, stamp)| self.stamps.get(*p) != Some(*stamp))
+                .filter(|(p, stamp)| self.stamps.get(*p) != Some(*stamp) && known(p, &gaps))
                 .map(|(p, _)| p.to_owned())
                 .collect();
             let mut delta = BTreeMap::new();
-            for old in self.stamps.keys().filter(|p| !current.contains_key(*p)) {
+            for old in self
+                .stamps
+                .keys()
+                .filter(|p| !current.contains_key(*p) && known(p, &gaps))
+            {
                 // A changed .gitignore can hide a file that still exists.
                 if !ws.main().join(old).try_exists()? {
                     delta.insert(old.clone(), None);
@@ -91,7 +118,7 @@ impl Observation {
             if !changed.is_empty() {
                 delta.extend(
                     ws.git
-                        .record(ws.main(), &changed)?
+                        .record(ws.main(), &changed, &mut gaps)?
                         .into_iter()
                         .map(|(p, e)| (p, Some(e))),
                 );
@@ -110,7 +137,22 @@ impl Observation {
             if !delta.is_empty() {
                 ws.app.transaction(|db| ws.record_edits(db, "", &delta))?;
             }
-            Ok(())
+            gaps.extend(self.gaps);
+            let names: Vec<_> = gaps
+                .iter()
+                .take(5)
+                .map(|p| match p.to_string_lossy() {
+                    name if name.is_empty() => ".".into(),
+                    name => name,
+                })
+                .collect();
+            Ok((!gaps.is_empty()).then(|| {
+                format!(
+                    "Undo does not cover {} unreadable paths: {}",
+                    gaps.len(),
+                    names.join(", ")
+                )
+            }))
         })
         .await
     }

@@ -14,6 +14,8 @@ pub(super) struct Job<'a> {
     slots: Option<Slots<'a>>,
     wait: Option<Value>,
     observation: Option<workspace::Observation>,
+    /// What the observations of this call could not cover.
+    unseen: Option<String>,
     cursor: i64,
 }
 
@@ -43,6 +45,7 @@ impl<'a> Job<'a> {
             slots: None,
             wait: None,
             observation: None,
+            unseen: None,
             cursor,
         };
         job.acquire(code, cancel).await?;
@@ -79,7 +82,8 @@ impl<'a> Job<'a> {
 
     async fn record_edits(&mut self) -> Result<()> {
         if let Some(before) = self.observation.take() {
-            before.finish(self.app, self.run).await?;
+            let unseen = before.finish(self.app, self.run).await?;
+            self.unseen = unseen.or(self.unseen.take());
         }
         Ok(())
     }
@@ -88,6 +92,8 @@ impl<'a> Job<'a> {
         self.slots = None;
         if let Err(e) = self.record_edits().await {
             data["workspace_error"] = json!(format!("Could not record command edits. {e}"));
+        } else if let Some(note) = self.unseen.take() {
+            data["workspace_error"] = json!(note);
         }
         if let Some(wait) = self.wait {
             for key in ["waiting_for", "until", "wait_note"] {

@@ -2,7 +2,7 @@ use super::*;
 use crate::workspace::BUILD_DIRS;
 use std::{
     collections::{HashMap, HashSet},
-    io::BufWriter,
+    io::{self, BufWriter},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
 };
 
@@ -13,33 +13,102 @@ const PACK: usize = 100;
 /// creating its object file.
 const SMALL: u64 = 64 * 1024;
 
-// Git can report unreadable directories and ignore files only on stderr,
-// returning a successful but partial listing. Never turn that into a deletion.
-fn complete(output: &Output, root: &Path) -> Result<()> {
-    let diagnostics = String::from_utf8_lossy(&output.stderr);
+/// Paths that Helix may not read. A folder stands for everything in it. The
+/// empty path stands for the whole project.
+pub(in crate::workspace) type Gaps = BTreeSet<PathBuf>;
+
+pub(in crate::workspace) fn covers(gaps: &Gaps, name: &Path) -> bool {
+    !gaps.is_empty() && name.ancestors().any(|part| gaps.contains(part))
+}
+
+fn missing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+fn denied(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// The folder that one of Git's warnings is about, if Helix may not read it
+/// or its ignore rules. Without the rules, ignored files would look like
+/// sources.
+fn unreadable(line: &[u8]) -> Option<&Path> {
+    let line = line
+        .strip_suffix(b"': Permission denied")
+        .or_else(|| line.strip_suffix(b"': Operation not permitted"))?;
+    if let Some(dir) = line.strip_prefix(b"warning: could not open directory '") {
+        return Some(Path::new(OsStr::from_bytes(dir)));
+    }
+    let rules = Path::new(OsStr::from_bytes(
+        line.strip_prefix(b"warning: unable to access '")?,
+    ));
+    (rules.file_name()? == ".gitignore").then(|| rules.parent())?
+}
+
+/// Warnings that do not make a listing incomplete.
+fn harmless(line: &[u8], root: &Path) -> bool {
     // A symlink named .gitignore is a source link, never an ignore rule
     // in Git. Distinguish Git's ELOOP warning from an incomplete walk.
-    ensure!(
-        diagnostics.lines().all(|line| line
-            .strip_prefix("warning: unable to access '")
-            .and_then(|s| s.strip_suffix("': Too many levels of symbolic links"))
-            .is_some_and(
-                |p| Path::new(p).file_name() == Some(OsStr::new(".gitignore"))
-                    && root.join(p).is_symlink()
-            )),
-        "Incomplete workspace scan: {}",
-        diagnostics.trim()
-    );
+    if let Some(name) = line
+        .strip_prefix(b"warning: unable to access '")
+        .and_then(|s| s.strip_suffix(b"': Too many levels of symbolic links"))
+    {
+        let name = Path::new(OsStr::from_bytes(name));
+        return name.file_name() == Some(OsStr::new(".gitignore")) && root.join(name).is_symlink();
+    }
+    // The folder was deleted during the walk.
+    line.strip_prefix(b"warning: could not open directory '")
+        .and_then(|s| s.strip_suffix(b"': No such file or directory"))
+        .is_some_and(|dir| {
+            root.join(OsStr::from_bytes(dir))
+                .symlink_metadata()
+                .is_err_and(|e| missing(&e))
+        })
+}
+
+// Git can report unreadable directories and ignore files only on stderr,
+// returning a successful but partial listing. Never turn that into a deletion.
+// Collect the folders in `gaps` or fail without it.
+fn complete(output: &Output, root: &Path, mut gaps: Option<&mut Vec<PathBuf>>) -> Result<()> {
+    for line in output.stderr.split(|b| *b == b'\n') {
+        if line.is_empty() || harmless(line, root) {
+            continue;
+        }
+        if let Some(gaps) = gaps.as_deref_mut()
+            && let Some(dir) = unreadable(line)
+            // Git replaces control characters in names.
+            && !root.join(dir).symlink_metadata().is_err_and(|e| missing(&e))
+        {
+            gaps.push(dir.to_owned());
+            continue;
+        }
+        bail!(
+            "Incomplete workspace scan: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
     Ok(())
 }
 
-fn list(cmd: &mut Command) -> Result<Vec<u8>> {
+fn list(cmd: &mut Command, gaps: Option<&mut Vec<PathBuf>>) -> Result<Vec<u8>> {
     let output = cmd.output()?;
     complete(
         &output,
         cmd.get_current_dir().context("Missing workspace path")?,
+        gaps,
     )?;
     checked(output)
+}
+
+/// Every file of a project that can be a source, and what is left out.
+#[derive(Default)]
+struct Scan {
+    files: Vec<PathBuf>,
+    ignored: Vec<String>,
+    gaps: Gaps,
 }
 
 fn append_path(input: &mut Vec<u8>, path: &Path) {
@@ -72,7 +141,7 @@ fn excluded(name: &Path, fold: bool) -> bool {
             .is_some_and(|dir| dir.iter().any(|part| build_dir(part, fold)))
 }
 
-fn binary(file: &Path) -> Result<bool> {
+fn binary(file: &Path) -> io::Result<bool> {
     // Git's initial byte sample also catches NULs in e.g. UTF-16. An incomplete
     // final UTF-8 character at the edge of the sample is still plain text.
     let mut bytes = [0; 8192];
@@ -116,16 +185,18 @@ impl Shadow {
         cmd
     }
 
-    pub(in crate::workspace) fn paths(&self, root: &Path) -> Result<Vec<PathBuf>> {
-        Ok(self.scan(root, false)?.0)
+    pub(in crate::workspace) fn paths(&self, root: &Path) -> Result<(Vec<PathBuf>, Gaps)> {
+        let scan = self.scan(root, false, true)?;
+        Ok((scan.files, scan.gaps))
     }
 
-    fn scan(&self, root: &Path, omissions: bool) -> Result<(Vec<PathBuf>, Vec<String>)> {
+    fn scan(&self, root: &Path, omissions: bool, partial: bool) -> Result<Scan> {
         let fold = ignore_case(root)?;
         let mut files = Vec::new();
         let mut hidden = Vec::new();
         let mut dirs = Vec::new();
         let mut nested = Vec::new();
+        let mut gaps = Gaps::new();
         let mut pending = vec![PathBuf::new()];
         while let Some(prefix) = pending.pop() {
             // With an empty private index every real file is an "other", so
@@ -142,7 +213,8 @@ impl Shadow {
             for dir in BUILD_DIRS {
                 cmd.arg("-x").arg(format!("{dir}/"));
             }
-            for file in records(&list(&mut cmd)?) {
+            let mut found = Vec::new();
+            for file in records(&list(&mut cmd, partial.then_some(&mut found))?) {
                 let relative = prefix.join(OsStr::from_bytes(file));
                 if file.ends_with(b"/") {
                     // ls-files treats embedded repositories as one directory.
@@ -159,7 +231,8 @@ impl Shadow {
             // A .gitignore can hide itself. Remember names, never bytes, so
             // a historical merge can distinguish omissions from deletions.
             if omissions {
-                for file in records(&list(cmd.args(["--ignored", "--directory"]))?) {
+                cmd.args(["--ignored", "--directory"]);
+                for file in records(&list(&mut cmd, partial.then_some(&mut found))?) {
                     let relative =
                         prefix.join(OsStr::from_bytes(file.strip_suffix(b"/").unwrap_or(file)));
                     if excluded(&relative, fold) {
@@ -177,6 +250,15 @@ impl Shadow {
                     }
                 }
             }
+            gaps.extend(
+                found
+                    .iter()
+                    .map(|dir| prefix.join(dir))
+                    .filter(|dir| !excluded(&dir.join("file"), fold)),
+            );
+        }
+        for names in [&mut files, &mut nested, &mut dirs] {
+            names.retain(|name| !covers(&gaps, name));
         }
         if !nested.is_empty() {
             let ignored = self.ignored(root, &nested)?;
@@ -197,7 +279,11 @@ impl Shadow {
         }
         hidden.sort_unstable();
         hidden.dedup();
-        Ok((files, hidden))
+        Ok(Scan {
+            files,
+            ignored: hidden,
+            gaps,
+        })
     }
 
     pub(in crate::workspace) fn ignored(
@@ -229,7 +315,7 @@ impl Shadow {
                     .args(["check-ignore", "--no-index", "-z", "--stdin"]),
                 &input,
             )?;
-            complete(&out, root)?;
+            complete(&out, root, None)?;
             // Exit 1 means no match.
             if out.status.code() != Some(1) {
                 ignored.extend(
@@ -293,19 +379,42 @@ impl Shadow {
         Ok(())
     }
 
-    fn stage(&self, root: &Path, paths: &[PathBuf], fresh: bool) -> Result<(Stage, Vec<String>)> {
+    /// Stage the files and return the skipped large ones. Files that vanish
+    /// meanwhile are left out. With `gaps`, so are files that Helix may not
+    /// read, and `gaps` receives their names.
+    fn stage(
+        &self,
+        root: &Path,
+        paths: &[PathBuf],
+        fresh: bool,
+        mut gaps: Option<&mut Gaps>,
+    ) -> Result<(Stage, Vec<String>)> {
         let stage = Stage::new(&self.dir)?;
-        let mut input = Vec::new();
+        let mut chosen = Vec::new();
         let mut small = Vec::new();
         let mut skipped = Vec::new();
         let mut repositories = HashMap::new();
         for name in paths {
             let file = root.join(name);
-            let info = fs::symlink_metadata(&file)?;
+            let info = fs::symlink_metadata(&file).and_then(|info| {
+                let large = info.is_file() && info.len() > LARGE && binary(&file)?;
+                Ok((info, large))
+            });
+            let (info, large) = match info {
+                Ok(info) => info,
+                Err(e) if missing(&e) => continue,
+                Err(e) => match gaps.as_deref_mut() {
+                    Some(gaps) if denied(&e) => {
+                        gaps.insert(name.clone());
+                        continue;
+                    }
+                    _ => return Err(anyhow::Error::from(e).context(file.display().to_string())),
+                },
+            };
             if !info.is_file() && !info.is_symlink() {
                 continue;
             }
-            if info.is_file() && info.len() > LARGE && binary(&file)? {
+            if large {
                 let prefix = name
                     .ancestors()
                     .skip(1)
@@ -315,7 +424,12 @@ impl Shadow {
                 let tracked = match repositories.entry(prefix) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(tracked(&root.join(prefix), &index)?)
+                        let tracked = tracked(&root.join(prefix), &index);
+                        entry.insert(if gaps.is_some() {
+                            tracked.unwrap_or_default()
+                        } else {
+                            tracked?
+                        })
                     }
                 };
                 if !tracked.contains(name.strip_prefix(prefix)?) {
@@ -326,7 +440,7 @@ impl Shadow {
             if fresh && info.is_file() && info.len() <= SMALL {
                 small.push(name.clone());
             }
-            append_path(&mut input, name);
+            chosen.push(name);
         }
         if fresh {
             self.discard_partial_packs()?;
@@ -336,16 +450,57 @@ impl Shadow {
         if small.len() >= PACK && self.pack(root, &small).is_err() {
             self.discard_partial_packs()?;
         }
-        checked(feed(
-            self.work(root, false)
-                .env("GIT_INDEX_FILE", stage.index())
-                .args(["update-index", "--add", "-z", "--stdin"]),
-            &input,
-        )?)?;
+        let update = |names: &[&PathBuf]| -> Result<Output> {
+            let mut input = Vec::new();
+            for name in names {
+                append_path(&mut input, name);
+            }
+            // --remove skips a file that has vanished since the check above.
+            feed(
+                self.work(root, false)
+                    .env("GIT_INDEX_FILE", stage.index())
+                    .args(["update-index", "--add", "--remove", "-z", "--stdin"]),
+                &input,
+            )
+        };
+        let mut output = update(&chosen)?;
+        if !output.status.success()
+            && let Some(gaps) = gaps
+        {
+            // Git stops at the first file it cannot open. Look for them only
+            // now, since opening every file would slow each scan.
+            let before = chosen.len();
+            chosen.retain(|name| {
+                let closed = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(root.join(name))
+                    .is_err_and(|e| denied(&e));
+                if closed {
+                    gaps.insert((*name).clone());
+                }
+                !closed
+            });
+            if chosen.len() < before {
+                output = update(&chosen)?;
+            }
+        }
+        checked(output)?;
         Ok((stage, skipped))
     }
 
+    /// Fails if any source cannot be read.
     pub(in crate::workspace) fn capture(&self, root: &Path) -> Result<Capture> {
+        self.image(root, false)
+    }
+
+    /// Lists unreadable paths as ignored, so that restoring this version
+    /// leaves them in place.
+    pub(in crate::workspace) fn capture_readable(&self, root: &Path) -> Result<Capture> {
+        self.image(root, true)
+    }
+
+    fn image(&self, root: &Path, partial: bool) -> Result<Capture> {
         let head = git(root)
             .args(["rev-parse", "--verify", "--quiet", "HEAD"])
             .output()?;
@@ -353,19 +508,28 @@ impl Shadow {
             .status
             .success()
             .then(|| String::from_utf8_lossy(&head.stdout).trim().to_owned());
-        let (paths, ignored) = self.scan(root, true)?;
+        let Scan {
+            files,
+            mut ignored,
+            mut gaps,
+        } = self.scan(root, true, partial)?;
         // Without saved snapshots, the repository has few of these objects.
         // One pack is enough even if no scan has succeeded yet.
         let fresh = !self.dir.join("refs/helix").exists()
             && !self.dir.join("packed-refs").exists()
             && !self.has_pack()?;
-        let (stage, skipped_large_files) = self.stage(root, &paths, fresh)?;
+        let (stage, skipped_large_files) =
+            self.stage(root, &files, fresh, partial.then_some(&mut gaps))?;
         let tree = line(
             self.git()
                 .env("GIT_INDEX_FILE", stage.index())
                 .arg("write-tree"),
         )?;
+        ignored.extend(gaps.iter().map(|p| p.to_string_lossy().into_owned()));
+        ignored.sort_unstable();
+        ignored.dedup();
         Ok(Capture {
+            gaps,
             root: root.to_owned(),
             tree,
             head,
@@ -395,18 +559,14 @@ impl Shadow {
                 "--",
             ]))?;
             for name in records(&deleted) {
+                if covers(&image.gaps, Path::new(OsStr::from_bytes(name))) {
+                    continue;
+                }
                 match image.root.join(OsStr::from_bytes(name)).symlink_metadata() {
                     Ok(meta) if !meta.is_file() && !meta.is_symlink() => {
                         omitted.push(String::from_utf8_lossy(name).into_owned());
                     }
-                    Err(e)
-                        if !matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        return Err(e.into());
-                    }
+                    Err(e) if !missing(&e) => return Err(e.into()),
                     _ => (),
                 }
             }
@@ -420,8 +580,9 @@ impl Shadow {
         &self,
         root: &Path,
         paths: &[PathBuf],
+        gaps: &mut Gaps,
     ) -> Result<BTreeMap<PathBuf, Entry>> {
-        let (stage, _) = self.stage(root, paths, false)?;
+        let (stage, _) = self.stage(root, paths, false, Some(gaps))?;
         entries(&run(self
             .git()
             .env("GIT_INDEX_FILE", stage.index())
@@ -461,6 +622,7 @@ fn tracked(root: &Path, private: &Path) -> Result<HashSet<PathBuf>> {
             .env("GIT_COMMON_DIR", resolve("--git-common-dir")?)
             .env("GIT_WORK_TREE", resolve("--show-toplevel")?)
             .args(["ls-files", "--cached", "-z", "--", "."]),
+        None,
     )?;
     Ok(records(&bytes).map(path).collect())
 }

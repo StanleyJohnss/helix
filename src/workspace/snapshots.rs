@@ -117,7 +117,8 @@ impl Workspace<'_> {
         if let Some(id) = fork {
             self.fork(id)?;
         }
-        let image = self.git.capture(&owner.cwd)?;
+        // The command that follows may be the one that repairs access.
+        let image = self.git.capture_readable(&owner.cwd)?;
         let parent = self.latest(fork)?;
         self.save(
             &image,

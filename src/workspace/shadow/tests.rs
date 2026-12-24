@@ -241,7 +241,7 @@ fn nested_ignores_literal_paths_and_retained_trees_survive_gc() -> Result<()> {
 
     fs::write(project.join(literal), "end\nnew\n")?;
     fs::remove_file(nested.join("keep.log"))?;
-    let recorded = shadow.record(&project, &[literal.into()])?;
+    let recorded = shadow.record(&project, &[literal.into()], &mut Gaps::new())?;
     let next = shadow.capture(&project)?;
     assert_eq!(
         recorded[Path::new(literal)],
@@ -343,5 +343,20 @@ fn unreadable_directories_never_look_like_deletions() -> Result<()> {
     let entries = shadow.entries(&capture.tree)?;
     assert_eq!(entries[Path::new(".gitignore")].mode, 0o120000);
     assert!(entries.contains_key(Path::new("src/original.rs")));
+    Ok(())
+}
+
+#[test]
+fn a_file_that_vanishes_during_a_scan_is_skipped() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::write(root.join("here"), "text")?;
+    let shadow = Shadow::open(&root.join("shadow.git"))?;
+    let entries = shadow.record(
+        &root,
+        &["here".into(), "gone".into(), "here/gone".into()],
+        &mut Gaps::new(),
+    )?;
+    assert_eq!(entries.keys().collect::<Vec<_>>(), [Path::new("here")]);
     Ok(())
 }
