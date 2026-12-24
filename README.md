@@ -55,3 +55,9 @@ Check the result against the file. Build **124** dropped from **1.80 s to 1.20 s
 Start with the [Mac user guide](macos/UI/README.md) or the [documentation index](docs/README.md). The [verification log](docs/progress.md) distinguishes live ChatGPT checks from simulations. Gmail delivery and waking a sleeping Mac still need live verification.
 
 Found a bug? [Open an issue](https://github.com/StanleyJohnss/helix/issues/new/choose) with a small example. For sensitive reports, follow the [security policy](SECURITY.md).
+
+## License
+
+Helix source code is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
+
+Third-party components retain their own licenses. The app includes the [Inter font license](assets/macos/Fonts/Inter-OFL.txt) and the ripgrep license alongside the GPL in `Contents/Resources`.

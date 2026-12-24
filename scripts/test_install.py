@@ -31,7 +31,7 @@ def scenario(scratch):
     support = home / "Library/Application Support"
     support.mkdir(parents=True)
     for pattern in (
-        "desktop/package.py", "scripts/install.sh", "scripts/build.sh", "macos/Info.plist",
+        "LICENSE", "desktop/package.py", "scripts/install.sh", "scripts/build.sh", "macos/Info.plist",
         "macos/System/build.sh", "macos/System/Wake*.swift", "macos/System/org.helix.*.plist",
         "macos/Video/build.sh", "macos/Video/*.swift",
         "macos/Documents/build.sh", "macos/Documents/*.swift",
