@@ -1339,6 +1339,25 @@ async fn gmail_preflight_refusal_and_reversible_changes_do_not_poison_delivery()
     }
     let retry = tools::execute(&app, &r, &uuid(), "gmail", draft, &token).await?;
     assert_eq!(retry["ok"], true);
+    // An agent of this task already sent the same message.
+    let agent = uuid();
+    app.db.lock().execute_batch(&format!(
+        "CREATE TEMP TABLE copy AS SELECT * FROM runs WHERE id='{0}';
+         UPDATE copy SET id='{agent}',parent='{0}';
+         INSERT INTO runs SELECT * FROM copy;
+         DROP TABLE copy;",
+        r.id
+    ))?;
+    let sent = uuid();
+    app.db.lock().execute(
+        "INSERT INTO effects VALUES(?,?,1,'test@example.invalid',?,'confirmed',NULL)",
+        params![sent, agent, send.to_string()],
+    )?;
+    let repeated = tools::execute(&app, &r, &uuid(), "gmail", send.clone(), &token).await?;
+    assert_eq!(repeated["state"], "confirmed", "{repeated}");
+    app.db
+        .lock()
+        .execute("DELETE FROM effects WHERE id=?", [&sent])?;
     // A rejected request is safe to try. This fixture loses that new response.
     let lost = tools::execute(&app, &r, &uuid(), "gmail", send, &token).await;
     assert!(lost.unwrap_err().to_string().contains("Outcome unknown"));

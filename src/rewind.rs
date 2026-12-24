@@ -425,9 +425,15 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
         .find(|r| r.id == id && !r.undone)
         .context("This rewind can no longer be undone.")?;
     let _hold = Hold::new(app, vec![record.thread.clone(), record.branch.clone()])?;
-    let first = record.roots.first().context("Empty rewind")?;
-    let back = Run::get(&app.db.lock(), first).is_ok_and(|run| run.thread == record.thread);
-    if back {
+    // A later rewind can move some of the turns, so look at every one.
+    let chats = {
+        let db = app.db.lock();
+        (record.roots.iter())
+            .map(|id| find(&db, "SELECT thread FROM runs WHERE id=?", [id]))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let all_in = |chat: &str| chats.iter().all(|c| c.as_deref() == Some(chat));
+    if !chats.is_empty() && all_in(&record.thread) {
         // An earlier Undo finished, but the service stopped before noting it.
         complete(app, &mut record);
         return Ok(json!({"thread":record.thread,"conflicts":[],"kept":null}));
@@ -439,7 +445,7 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
         let run = Run::get(&db, record.roots.first().context("Empty rewind")?)
             .context("The rewound turns were deleted.")?;
         ensure!(
-            run.thread == record.branch,
+            all_in(&record.branch),
             "The rewound turns have moved. Undo is no longer possible."
         );
         ensure!(

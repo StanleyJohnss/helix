@@ -205,10 +205,10 @@ pub(super) async fn run(
         .await;
         break (session, result);
     };
-    let result = if cancel.is_cancelled() {
-        Err(anyhow!("MCP request cancelled"))
-    } else {
-        result
+    // An answer that arrived before the cancellation is still what happened.
+    let result = match result {
+        Err(_) if cancel.is_cancelled() => Err(anyhow!("MCP request cancelled")),
+        result => result,
     };
     if let Some(slot) = slot
         && session.wire.reusable()

@@ -990,7 +990,8 @@ fn delivery_key(account: &str, mut args: Value) -> String {
     helix_gmail::delivery_key(&args)
 }
 
-// Block duplicate deliveries across recovery, including display-name changes.
+// Block duplicate deliveries across recovery and between a task and its agents,
+// including display-name changes.
 // A label, draft or message can change again in another mail client. Its old
 // outcome stays in history without locking future edits to that mailbox.
 fn blocked_mail(db: &Connection, r: &Run, account: &str, args: &Value) -> Result<Option<Value>> {
@@ -999,10 +1000,11 @@ fn blocked_mail(db: &Connection, r: &Run, account: &str, args: &Value) -> Result
     let key = delivery.then(|| delivery_key(account, args.clone()));
     let mut statement = db.prepare_cached(
         "SELECT id,status,run,request FROM effects WHERE account=?1 COLLATE NOCASE
-           AND (status='executing' OR (?2 AND (status='unknown' OR (run=?3 AND status='confirmed'))))
-           AND json_extract(request,'$.action')=?4 ORDER BY rowid DESC"
+           AND (status='executing' OR (?2 AND (status='unknown' OR (status='confirmed'
+             AND run IN (SELECT id FROM runs WHERE root_run=?3)))))
+           AND json_extract(request,'$.action')=?4 ORDER BY rowid DESC",
     )?;
-    let mut rows = statement.query(params![account, delivery, r.id, action])?;
+    let mut rows = statement.query(params![account, delivery, r.root_run, action])?;
     while let Some(row) = rows.next()? {
         let previous: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
         let same = match &key {

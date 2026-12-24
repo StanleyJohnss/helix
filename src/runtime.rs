@@ -461,7 +461,11 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                             db,
                             id,
                             "status",
-                            "Connection to ChatGPT lost. Helix keeps trying.",
+                            if kind == helix_provider::Interruption::Midway {
+                                "ChatGPT stopped partway. Helix tries again."
+                            } else {
+                                "Connection to ChatGPT lost. Helix keeps trying."
+                            },
                             json!({"phase":"offline","error":detail}),
                         )
                     })?;
