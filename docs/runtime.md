@@ -8,7 +8,7 @@ Helix runs as the Mac owner. Astra can use the available tools by default. The o
 
 The service gives each chat outside a project its own working folder. Runs of the same schedule outside a project share `schedules/<id>/workspace`, including follow-ups in those chats. When a chat changes projects, the service moves memory for both the chat and its subagents. The same transaction ends shared access to previous materials. Files stay in place. Active runs and scheduled chats keep their original project.
 
-The [service](../src/main.rs) uses Tokio, a local Unix socket that checks the owner and process, SQLite in WAL mode and files in `~/Library/Application Support/org.helix.desktop`. The [protocol](ipc.md) lets the client retrieve changes to a streaming reply since a cursor. Schema version 6 stores the selected model, its context window, reasoning effort and request phase. The service stores the owner’s instructions separately from the archive and working notes. Migration to this version adds eligible chat history from the original working folder to project search.
+The [service](../src/main.rs) uses Tokio, a local Unix socket that checks the owner and process, SQLite in WAL mode and files in `~/Library/Application Support/org.helix.desktop`. The [protocol](ipc.md) lets the client retrieve changes to a streaming reply since a cursor. Since version 6 the schema stores the selected model, its context window, reasoning effort and request phase. The service stores the owner’s instructions separately from the archive and working notes. Migration to version 6 adds eligible chat history from the original working folder to project search.
 
 A subagent inherits its parent’s model, mode, connected accounts and tools. By default it works in the same folder. Only synchronous Bash and Code Mode commands get an editable memory snapshot in `$HELIX_CONTEXT_DIR`. A background command saves its output without writing to the lead agent’s notes. The [command environment](../crates/worker/README.md) and [access to original records](../crates/memory/README.md) have separate checks.
 
@@ -111,7 +111,7 @@ Deduplicate incoming events by a stable key. A SQLite transaction alone cannot g
 
 ## How Astra manages working memory
 
-Synchronous Bash and Code Mode commands can see `context.json` and `memory.md` in `$HELIX_CONTEXT_DIR`. In **View → Working Memory**, read `memory.md` or open an older version in **Version history** without changing the current notes. Helix stores message roles and original records in its per-user data store outside the repository.
+Synchronous Bash and Code Mode commands can see `context.json` and `memory.md` in `$HELIX_CONTEXT_DIR`. In **View → Working Memory**, read `memory.md` or open an older version under **Changes by Helix** without changing the current notes. Helix stores message roles and original records in its per-user data store outside the repository.
 
 `memory search` searches the current chat’s archive, conversation text and `research` results in the same project. By default it matches a literal string. Add `"regex":true` to use an `rg` regular expression. Each match includes source, chat and run IDs, a line number and the time of capture. Searchable text can include attachment excerpts and tool output. A subagent can read and search records from parent runs. Its working notes and context stay separate.
 

@@ -1,6 +1,6 @@
 # Helix.app
 
-Use a Mac with Rust, Cargo, Xcode and its command line tools. Packaging uses Xcode's `/usr/bin/python3` and the standard library. The build targets macOS 14.4 on the build host's architecture. The minimum target is a compiler setting. Test older macOS versions separately.
+Use a Mac with Rust 1.98 or later, Cargo, Xcode 26 or later and its command line tools. Packaging uses Xcode's `/usr/bin/python3` and the standard library. The build targets macOS 14.4 on the build host's architecture. The minimum target is a compiler setting. Test older macOS versions separately.
 
 Before opting into installation, build and launch the local app from the repository root with
 
@@ -93,7 +93,7 @@ codesign --verify --deep --strict --verbose=2 "$app"
 2. Keep the previous app outside `dist`. Make a private backup of all of `~/Library/Application Support/org.helix.desktop`, including the SQLite files, managed projects and original outputs. Back up your instruction files and skills in `~/.helix` and external project folders separately. You can skip temporary files in `~/.helix/scratch`.
 3. To roll back, stop the newer service and keep its complete data directory as a separate backup. If the older app cannot read the newer schema, restore the matching pre-update copy. Never overwrite the newer data with a partial database backup. Before resuming, check any pending external actions and missed schedule periods.
 
-To uninstall, disable the services as above. For a user installation, run `scripts/install.sh --undo` before removing the application bundle from `dist` so future builds no longer target the installed path. Keep the data directory for future use. Disconnect accounts in Settings first if you also want to remove the app's saved login credentials.
+To uninstall, disable the services as above. For a user installation, run `scripts/install.sh --undo` before removing the application bundle from `dist` so future builds no longer target the installed path. Keep the data directory for future use. Disconnect accounts in Settings first if you also want to remove the app's saved login credentials. Two more folders stay in place. `~/.helix` holds your instructions, skills and saved prompts. `~/Library/Application Support/org.helix.signing` holds the local update keys: `update` for the app and `update-fixture` for test builds.
 
 ## Isolated checks
 

@@ -15,7 +15,17 @@ Search [existing issues](https://github.com/StanleyJohnss/helix/issues) first. F
 1. Check [open issues](https://github.com/StanleyJohnss/helix/issues) and [pull requests](https://github.com/StanleyJohnss/helix/pulls) for related work. Start a branch from the latest `main` unless the task targets a specific PR or commit. [Verify the base](#verify-the-base) before editing.
 2. To keep your email private, copy your own `noreply` address from [GitHub email settings](https://github.com/settings/emails). Set it for this clone with `git config --local user.email "YOUR_NOREPLY_ADDRESS"` before committing.
 3. Keep each change focused. Update the relevant guide and run the checks that exercise the change. For a regression, reproduce the failure before applying the fix when practical.
-4. Review `git status` and `git diff`, stage files by name and inspect `git diff --cached`. Push the branch and open a pull request against `main`. Write code, comments, commits and pull requests in English.
+4. Review `git status` and `git diff`, stage files by name and inspect `git diff --cached`. Push the branch and open a pull request against `main`. Without write access, [push to a fork](#work-from-a-fork). Write code, comments, commits and pull requests in English.
+
+## Work from a fork
+
+Keep `origin` pointed at `StanleyJohnss/helix`, because the base check requires it, and add your fork as a second remote.
+
+```sh
+gh repo fork StanleyJohnss/helix --remote --remote-name fork
+git push -u fork BRANCH
+gh pr create --repo StanleyJohnss/helix --base main
+```
 
 ## Verify the base
 
@@ -37,6 +47,14 @@ git merge-tree --write-tree --name-only HEAD "$main"
 The preview uses the fetched commit even if another worktree updates `origin/main`. It leaves the index and working tree alone. Exit status 0 means Git can combine the commits automatically. Status 1 lists conflicts. Resolve them on the task or integration branch and rerun the affected checks. Share both commit IDs with the other sessions and keep the agreed base until everyone coordinates a move.
 
 ## Check your work
+
+Besides the [build requirements](README.md#build-from-source), the checks use
+
+- [GitHub CLI](https://cli.github.com), signed in, for `scripts/check-base.sh` and the pull request commands
+- rustup with the `rustfmt` and `clippy` components
+- ripgrep for the memory and service tests. Install it with `brew install ripgrep` or [use the copy that the build compiles](docs/progress.md#reproduce)
+- Node.js for the Chrome extension check
+- an unlocked desktop session for the checks that open windows
 
 - For Rust changes, start with `cargo fmt --all -- --check` and run the relevant tests from the [verification log](docs/progress.md#reproduce).
 - For the desktop app, use `scripts/build.sh --fixture --release` and the matching [isolated checks](desktop/README.md#isolated-checks). Use sample accounts and disposable data for tests that could change mail, files, credentials or schedules.
