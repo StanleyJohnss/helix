@@ -179,12 +179,13 @@ impl<'a> Writer<'a> {
             let max = |tag: &str, key: &str| {
                 xml.root
                     .all(tag)
-                    .filter_map(|n| n.attr(key)?.parse::<usize>().ok())
+                    .filter_map(|n| n.attr(key)?.parse::<u32>().ok())
+                    // Word stores these as signed 32-bit numbers.
+                    .filter(|n| *n < i32::MAX as u32 / 2)
                     .max()
             };
-            next_abstract =
-                max("w:abstractNum", "w:abstractNumId").map_or(0, |n| n.saturating_add(1));
-            next_num = max("w:num", "w:numId").map_or(1, |n| n.saturating_add(1));
+            next_abstract = max("w:abstractNum", "w:abstractNumId").map_or(0, |n| n as usize + 1);
+            next_num = max("w:num", "w:numId").map_or(1, |n| n as usize + 1);
         }
         let section = doc.body()?.child("w:sectPr");
         let value =

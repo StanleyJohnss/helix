@@ -6,6 +6,7 @@ use crate::word::para::{Dialect, Para};
 use crate::{Change, Difference, Excerpt, Location, Match, Opened};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 mod create;
 mod edit;
@@ -211,6 +212,29 @@ pub fn shapes(tree: &Node) -> Vec<Item<'_>> {
     out
 }
 
+/// Shapes with the ID that addresses them. A file may repeat an ID, and then
+/// the later shapes get the ID plus a multiple of `REPEAT`.
+pub fn numbered(tree: &Node) -> Vec<(u32, Item<'_>)> {
+    const REPEAT: u32 = 10_000_000;
+    let items = shapes(tree);
+    let mut used: BTreeSet<u32> = items.iter().map(|i| identity(i.node).0).collect();
+    let mut seen = BTreeSet::new();
+    items
+        .into_iter()
+        .map(|item| {
+            let id = identity(item.node).0;
+            if seen.insert(id) {
+                return (id, item);
+            }
+            let mut other = id;
+            while !used.insert(other) {
+                other = other.wrapping_add(REPEAT);
+            }
+            (other, item)
+        })
+        .collect()
+}
+
 pub fn tree(xml: &Xml) -> Result<&Node> {
     xml.root
         .path(&["p:cSld", "p:spTree"])
@@ -303,8 +327,8 @@ fn slide_text(deck: &Deck, slide: &SlideRef) -> Result<SlideText> {
         shapes: Vec::new(),
         notes: String::new(),
     };
-    for item in shapes(tree(&xml)?) {
-        let (id, _, placeholder) = identity(item.node);
+    for (id, item) in numbered(tree(&xml)?) {
+        let placeholder = identity(item.node).2;
         let mut text = joined(&text_paragraphs(item.node));
         if let Some(table) = table(item.node) {
             text = format!("table:\n{}", table_text(table));

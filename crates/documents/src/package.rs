@@ -8,13 +8,15 @@ use std::{
     collections::BTreeMap,
     io::{Cursor, Read, Write},
     ops::Range,
+    time::{Duration, Instant},
 };
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const ENTRIES: usize = 10_000;
 const UNPACKED: u64 = 768 * 1024 * 1024;
 const PART: u64 = 128 * 1024 * 1024;
-const NODES: usize = 3_000_000;
+/// Nodes, plus half the attributes, of all parts of a package together.
+const NODES: usize = 4_000_000;
 const DEPTH: usize = 192;
 
 /// Transitional and Strict URIs map to the prefixes the readers match on.
@@ -123,6 +125,11 @@ fn canonical(uri: &str) -> Option<&'static str> {
 
 impl Xml {
     pub fn parse(bytes: Vec<u8>) -> Result<Self> {
+        Self::parse_within(bytes, NODES).map(|parsed| parsed.0)
+    }
+
+    /// Also returns how much of the budget the tree takes.
+    fn parse_within(bytes: Vec<u8>, budget: usize) -> Result<(Self, usize)> {
         let src = String::from_utf8(bytes)
             .ok()
             .context("A part isn't UTF-8 XML.")?;
@@ -130,13 +137,15 @@ impl Xml {
         let mut stack: Vec<(Node, usize)> = vec![(Node::default(), 0)];
         let mut scopes: Vec<(String, String)> = Vec::new();
         let mut prefixes: Vec<(&'static str, String)> = Vec::new();
-        let mut count = 0;
+        let (mut nodes, mut attributes) = (0, 0);
         loop {
             let start = reader.buffer_position() as usize;
             let event = reader.read_event().context("A part has malformed XML.")?;
             let end = reader.buffer_position() as usize;
-            count += 1;
-            ensure!(count < NODES, "The document is too large to open.");
+            ensure!(
+                nodes + attributes / 2 < budget,
+                "The document is too large to open."
+            );
             let empty = matches!(event, Event::Empty(_));
             let text = match event {
                 Event::Start(tag) | Event::Empty(tag) => {
@@ -177,6 +186,8 @@ impl Xml {
                             None => name.to_owned(),
                         }
                     };
+                    nodes += 1;
+                    attributes += raw.len();
                     let node = Node {
                         tag: resolve(&String::from_utf8_lossy(tag.name().as_ref()), true),
                         attrs: raw
@@ -240,12 +251,15 @@ impl Xml {
                         last.text.push_str(&text);
                         last.span.end = end;
                     }
-                    _ => parent.kids.push(Node {
-                        text,
-                        span: start..end,
-                        inner: start..end,
-                        ..Node::default()
-                    }),
+                    _ => {
+                        nodes += 1;
+                        parent.kids.push(Node {
+                            text,
+                            span: start..end,
+                            inner: start..end,
+                            ..Node::default()
+                        })
+                    }
                 }
             }
         }
@@ -254,11 +268,15 @@ impl Xml {
             .pop()
             .and_then(|(top, _)| top.kids.into_iter().find(|k| !k.tag.is_empty()))
             .context("A part is empty.")?;
-        Ok(Self {
-            src,
-            root,
-            prefixes,
-        })
+        let cost = nodes + attributes / 2;
+        Ok((
+            Self {
+                src,
+                root,
+                prefixes,
+            },
+            cost,
+        ))
     }
 
     pub fn raw(&self, node: &Node) -> &str {
@@ -357,7 +375,10 @@ pub fn escape(text: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
-            '\t' | '\n' => out.push(c),
+            // Literal ones turn into spaces in a rewritten attribute.
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
             c if c < ' ' || matches!(c, '\u{fffe}' | '\u{ffff}') => {}
             c => out.push(c),
         }
@@ -379,6 +400,8 @@ pub struct Package<'a> {
     /// Parsed once. Reading needs `&mut`, and callers share the package.
     zip: RefCell<ZipArchive<Cursor<&'a [u8]>>>,
     names: Vec<String>,
+    /// The cost of each part parsed so far, charged once per part.
+    parsed: RefCell<BTreeMap<String, usize>>,
     /// New contents. `None` removes the part.
     changed: BTreeMap<String, Option<Vec<u8>>>,
 }
@@ -408,6 +431,7 @@ impl<'a> Package<'a> {
         Ok(Self {
             zip: RefCell::new(zip),
             names,
+            parsed: RefCell::new(BTreeMap::new()),
             changed: BTreeMap::new(),
         })
     }
@@ -447,7 +471,18 @@ impl<'a> Package<'a> {
     }
 
     pub fn xml(&self, name: &str) -> Result<Xml> {
-        Xml::parse(self.read(name)?).with_context(|| format!("Can't read {name}."))
+        let bytes = self.read(name)?;
+        let used: usize = self
+            .parsed
+            .borrow()
+            .iter()
+            .filter(|(other, _)| *other != name)
+            .map(|(_, cost)| cost)
+            .sum();
+        let (xml, cost) = Xml::parse_within(bytes, NODES.saturating_sub(used))
+            .with_context(|| format!("Can't read {name}."))?;
+        self.parsed.borrow_mut().insert(name.to_owned(), cost);
+        Ok(xml)
     }
 
     pub fn put(&mut self, name: &str, bytes: impl Into<Vec<u8>>) {
@@ -670,6 +705,11 @@ fn resolve(base: &str, target: &str) -> String {
     parts.join("/")
 }
 
+/// When a diff should settle for larger changed blocks.
+pub fn diff_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(1)
+}
+
 /// English Metric Units per point.
 pub const EMU: f64 = 12_700.0;
 
@@ -710,4 +750,16 @@ pub fn image_size(bytes: &[u8]) -> Result<(u32, u32, &'static str)> {
     };
     size.filter(|(w, h, _)| *w > 0 && *h > 0)
         .context("Only PNG, JPEG and GIF images can be embedded.")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn escaped_white_space_survives_attributes() {
+        let value = "a\nb\tc\rd";
+        let xml = format!("<e v=\"{}\"/>", super::escape(value));
+        assert!(!xml.contains(['\n', '\t', '\r']), "{xml}");
+        let parsed = super::Xml::parse(xml.into_bytes()).unwrap();
+        assert_eq!(parsed.root.attr("v"), Some(value));
+    }
 }

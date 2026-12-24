@@ -3,7 +3,7 @@ use super::markdown::escape;
 use super::model::Numbering;
 use super::para::{Dialect, Para};
 use super::{Doc, cell_at, paragraphs, rows};
-use crate::package::Node;
+use crate::package::{Node, diff_deadline};
 use crate::{Change, Difference, Location, address::Place};
 use anyhow::Result;
 use similar::{Algorithm, DiffOp, TextDiff};
@@ -176,11 +176,16 @@ fn pair(old: &[Entry], new: &[Entry]) -> Vec<(usize, usize)> {
             .map(|i| (i, i))
             .collect();
     }
+    // One deadline for all pairs, or many long blocks add up.
+    let deadline = diff_deadline();
     let score = |i: usize, j: usize| {
         if old[i].table != new[j].table {
             return 0.0;
         }
-        let ratio = TextDiff::from_words(&old[i].text, &new[j].text).ratio();
+        let ratio = TextDiff::configure()
+            .deadline(deadline)
+            .diff_words(&old[i].text, &new[j].text)
+            .ratio();
         if ratio > 0.3 { ratio } else { 0.0 }
     };
     let mut best = vec![vec![0.0f32; new.len() + 1]; old.len() + 1];
@@ -286,7 +291,12 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
             .collect::<Vec<_>>()
     };
     let mut out = Vec::new();
-    for op in similar::capture_diff_slices(Algorithm::Myers, &keys(&old), &keys(&new)) {
+    for op in similar::capture_diff_slices_deadline(
+        Algorithm::Myers,
+        &keys(&old),
+        &keys(&new),
+        Some(diff_deadline()),
+    ) {
         let (a, b) = (op.old_range(), op.new_range());
         if matches!(op, DiffOp::Equal { .. }) {
             for (i, n) in a.zip(b) {

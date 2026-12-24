@@ -1,7 +1,7 @@
 //! The viewer model. Placeholders take position and text style from the
 //! layout and the master.
 use super::{
-    Deck, Frame, Item, identity, joined, linked, notes_shape, own_frame, shapes, table,
+    Deck, Frame, Item, identity, joined, linked, notes_shape, numbered, own_frame, shapes, table,
     text_paragraphs, tree,
 };
 use crate::Opened;
@@ -824,8 +824,11 @@ pub fn open(deck: &Deck) -> Result<Opened> {
                 }
             }
         }
-        for item in shapes(tree(&xml)?) {
-            shapes_out.extend(page.shape(&item, &rels, &slide.part, false, &mut out));
+        for (id, item) in numbered(tree(&xml)?) {
+            if let Some(mut shape) = page.shape(&item, &rels, &slide.part, false, &mut out) {
+                shape["id"] = id.into();
+                shapes_out.push(shape);
+            }
         }
         let title = shapes(tree(&xml)?)
             .iter()
