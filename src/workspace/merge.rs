@@ -123,16 +123,23 @@ impl Workspace<'_> {
             // Only files that the target lacks can be deleted.
             let held = self.git.added(&target.tree, &version.tree)?;
             let held = held.iter().map(|name| folded(name, fold)).collect();
+            let lacks = if fold {
+                let names = self.git.added(&version.tree, &target.tree)?;
+                names.iter().map(|name| folded(name, fold)).collect()
+            } else {
+                HashSet::new()
+            };
             gaps.insert(
                 version.tree,
                 Missed {
                     at: gap.at,
                     moved,
                     held,
+                    lacks,
                 },
             );
         }
-        // A new spelling of a name that the target holds is no other file.
+        // With another spelling, a name of the target can be asked for.
         let target = if fold && !gaps.is_empty() {
             let names = self.git.entries(&target.tree)?;
             names.keys().map(|name| folded(name, fold)).collect()
@@ -505,6 +512,9 @@ struct Missed {
     moved: bool,
     /// The files that it saw and the target lacks.
     held: HashSet<PathBuf>,
+    /// The files that the target holds and it did not see. Empty if the
+    /// folder tells names apart by case.
+    lacks: HashSet<PathBuf>,
 }
 
 /// Files that may have come out of a path that a baseline could not read.
@@ -531,11 +541,12 @@ impl Rescue {
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |time| time.as_millis() as i64);
         let name = folded(name, self.fold);
-        !self.target.contains(&name)
-            && self
-                .gaps
-                .iter()
-                .any(|gap| (gap.moved || created < gap.at) && !gap.held.contains(&name))
+        // A new spelling of a file that the baseline saw is no other file.
+        let shared = self.target.contains(&name);
+        self.gaps.iter().any(|gap| {
+            let seen = gap.held.contains(&name) || (shared && !gap.lacks.contains(&name));
+            (gap.moved || created < gap.at) && !seen
+        })
     }
 }
 

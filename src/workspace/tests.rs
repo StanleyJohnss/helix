@@ -1215,3 +1215,45 @@ async fn custom_metadata_of_another_shape_never_blocks_a_project() -> Result<()>
     bash(&app, &next, "true").await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_folder_that_another_writer_brings_back_does_not_end_the_protection() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = &r.cwd;
+    fs::create_dir(root.join("locked"))?;
+    fs::write(root.join("locked/file"), "owner")?;
+    mode(&root.join("locked"), 0)?;
+    bash(
+        &app,
+        &r,
+        "chmod 700 locked && cp -R locked open && rm -rf locked",
+    )
+    .await?;
+    // A fork apply, the owner or a background job, with no command between.
+    fs::create_dir(root.join("locked"))?;
+    back(&app, &r).await?;
+    assert_eq!(fs::read_to_string(root.join("open/file"))?, "owner");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_selected_restore_keeps_a_file_after_a_change_of_case() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = &r.cwd;
+    fs::create_dir(root.join("locked"))?;
+    fs::write(root.join("locked/file"), "first")?;
+    let complete = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+    fs::write(root.join("locked/file"), "owner")?;
+    mode(&root.join("locked"), 0)?;
+    let next = follow(&app, &r).await?;
+    bash(&app, &next, "chmod 700 locked").await?;
+    bash(&app, &next, "mv locked Locked").await?;
+    let args = json!({"op":"snapshot","action":"restore","id":complete["id"],"files":["Locked"]});
+    let result = call(&app, &next, args).await?;
+    assert_eq!(
+        fs::read_to_string(root.join("Locked/file"))?,
+        "owner",
+        "{result}"
+    );
+    Ok(())
+}

@@ -60,6 +60,20 @@ impl Observation {
         Ok((stamps, gaps))
     }
 
+    /// The unreadable paths of this run's baseline. Notes if one is missing
+    /// now, because anyone can create it again before the next look.
+    fn gap(ws: &Workspace<'_>) -> Result<Option<snapshots::Gap>> {
+        let id = baseline_id(&ws.app.db.lock(), &ws.run.id)?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let gap = ws.snapshot(&id)?.gap;
+        if let Some(gap) = &gap {
+            ws.moved(ws.main(), &id, gap, true)?;
+        }
+        Ok(gap)
+    }
+
     pub async fn start(app: &App, r: &Run, cancel: &CancellationToken) -> Result<Option<Self>> {
         if r.fork.is_some() {
             return Ok(None);
@@ -76,13 +90,7 @@ impl Observation {
             let began = std::time::SystemTime::now();
             let (stamps, mut gaps) = Self::read(ws)?;
             // The baseline opened every file. Name those that are still closed.
-            let id = baseline_id(&ws.app.db.lock(), &ws.run.id)?;
-            let version = id.map(|id| ws.snapshot(&id)).transpose()?;
-            if let Some(snapshots::Snapshot {
-                id, gap: Some(gap), ..
-            }) = version
-            {
-                ws.moved(ws.main(), &id, &gap, true)?;
+            if let Some(gap) = Self::gap(ws)? {
                 gaps.extend(gap.paths.into_iter().filter(|path| {
                     stamps.contains_key(path)
                         && readable(&ws.main().join(path))
@@ -112,6 +120,8 @@ impl Observation {
     /// Returns a note if some paths could not be observed.
     pub async fn finish(self, app: &App, r: &Run) -> Result<Option<String>> {
         serialized(app, r, &app.shutdown, move |ws| {
+            // First, because the rest can fail.
+            Self::gap(ws)?;
             let (current, mut gaps) = Self::read(ws)?;
             // Without a version from before the command, an edit cannot be
             // told from the owner's. Such paths stay on the live side.
