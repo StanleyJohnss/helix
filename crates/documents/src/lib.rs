@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
 pub mod address;
+mod package;
 mod sheets;
 mod slides;
 mod text;
