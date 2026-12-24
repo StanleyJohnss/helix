@@ -98,6 +98,12 @@ impl Call {
         if let Some(at) = &at {
             out["at"] = json!(at.to_string());
         }
+        let documents = &self.app.documents;
+        if documents.saw(&self.run.thread, &path, &digest(&bytes)) {
+            out["changed"] = json!(
+                "This file changed since you last read it. Locations you noted before may have moved."
+            );
+        }
         match kind {
             Kind::Pdf => self.read_pdf(&path, &bytes, at.as_ref(), &mut out)?,
             Kind::Image => bail!("This is an image. Use document op:'image' to see it."),
@@ -260,6 +266,10 @@ impl Call {
                                 break;
                             };
                             let result = super::read(path).and_then(|bytes| {
+                                let documents = &self.app.documents;
+                                if documents.seen(&self.run.thread, path).is_none() {
+                                    documents.saw(&self.run.thread, path, &digest(&bytes));
+                                }
                                 // Folder searches pass over pictures and binaries.
                                 let kind = helix_documents::kind(path, &bytes);
                                 if !single && matches!(kind, Kind::Image | Kind::Other) {
@@ -334,10 +344,31 @@ impl Call {
         let path = self.path(args)?;
         let changes = changes(args)?;
         let note = bounded(args, "note", 500)?;
-        let reply = edit(&self.app, &path, None, &changes, self.stamp(note), &|| {
-            self.current()
-        })?;
+        // Words are found where they are now. A location counts from what was read.
+        let seen = self.app.documents.seen(&self.run.thread, &path);
+        let placed = changes.iter().any(|c| c.at.is_some() && c.find.is_none());
+        let known = seen.is_none() || seen == super::read(&path).ok().map(|b| digest(&b));
+        let reply = edit(
+            &self.app,
+            &path,
+            None,
+            seen.as_deref().filter(|_| placed),
+            &changes,
+            self.stamp(note),
+            &|| self.current(),
+        )?;
+        // An unread change from outside stays unread.
+        if known {
+            self.saw(&path);
+        }
         Ok(self.written(&path, &reply, changes.iter().find_map(|c| c.at.clone())))
+    }
+
+    fn saw(&self, path: &Path) {
+        if let Ok(bytes) = super::read(path) {
+            let documents = &self.app.documents;
+            documents.saw(&self.run.thread, path, &digest(&bytes));
+        }
     }
 
     /// What changed, with links, after an edit or restore.
@@ -410,6 +441,7 @@ impl Call {
             )?;
             Ok(doc.current().map(|v| v.id.clone()))
         })?;
+        self.saw(&path);
         Ok(json!({"path":path,"version":version,"link":link(&path, None)}))
     }
 
@@ -538,6 +570,7 @@ impl Call {
                     self.stamp(None),
                     &|| self.current(),
                 )?;
+                self.saw(&path);
                 Ok(self.written(&path, &reply, None))
             }
             _ => bail!("Unknown document operation. See help for document."),

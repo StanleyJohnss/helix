@@ -744,3 +744,65 @@ async fn astra_edits_text_files_and_the_user_can_review_and_undo() -> Result<()>
     assert_eq!(ids(&versions["versions"]), ["v1", "v2", "v3", "v4"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_failed_write_keeps_old_versions_and_an_outside_save_wins() -> Result<()> {
+    if !engine() {
+        return Ok(());
+    }
+    let (_tmp, app, _) = setup().await?;
+    let files = tempfile::tempdir()?;
+    let path = file(files.path(), "log.txt", "one\n");
+    call(&app, "document.open", json!({"path":path})).await?;
+    fs::write(&path, "two\n")?;
+    call(&app, "document.state", json!({"path":path})).await?;
+    app.documents.max_versions.store(2, Ordering::Relaxed);
+    let changes = [Change {
+        find: Some("two".into()),
+        replace: Some("three".into()),
+        ..Change::default()
+    }];
+    let stamp = || Stamp {
+        author: "astra",
+        note: None,
+        run: None,
+        thread: None,
+    };
+    let save = |check: &dyn Fn() -> Result<()>| {
+        edit(&app, &path, None, None, &changes, stamp(), check).map(|_| ())
+    };
+    assert!(save(&|| bail!("Cancelled")).is_err());
+    let state = call(&app, "document.state", json!({"path":path})).await?;
+    assert_eq!(ids(&state["versions"]), ["v1", "v2"]);
+    // Another app saves while the new file is being prepared.
+    let outside = save(&|| Ok(fs::write(&path, "two, by hand\n")?));
+    assert!(outside.unwrap_err().to_string().contains("saved elsewhere"));
+    assert_eq!(fs::read_to_string(&path)?, "two, by hand\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn astra_reads_again_before_editing_a_place_that_may_have_moved() -> Result<()> {
+    if !engine() {
+        return Ok(());
+    }
+    let (_tmp, app, r) = setup().await?;
+    let path = file(&r.cwd, "plan.md", "alpha\nbeta\n");
+    ask(&app, &r, json!({"op":"read","path":path})).await?;
+    fs::write(&path, "new\nalpha\nbeta\n")?;
+    let line = json!({"op":"edit","path":path,"changes":[{"at":"line=2","text":"BETA"}]});
+    let refused = ask(&app, &r, line.clone()).await.unwrap_err();
+    assert!(refused.to_string().contains("Read it again"), "{refused}");
+    // Words are looked up, so they need no fresh reading.
+    let words = json!({"op":"edit","path":path,"changes":[{"find":"new","replace":"first"}]});
+    ask(&app, &r, words).await?;
+    assert!(ask(&app, &r, line).await.is_err());
+    ask(&app, &r, json!({"op":"read","path":path})).await?;
+    let line = json!({"op":"edit","path":path,"changes":[{"at":"line=3","text":"BETA"}]});
+    ask(&app, &r, line).await?;
+    assert_eq!(fs::read_to_string(&path)?, "first\nalpha\nBETA\n");
+    fs::write(&path, "again\n")?;
+    let read = ask(&app, &r, json!({"op":"read","path":path})).await?;
+    assert!(s(&read["changed"]).contains("changed"), "{read}");
+    Ok(())
+}

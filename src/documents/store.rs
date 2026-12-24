@@ -68,6 +68,8 @@ pub struct Documents {
     pub max_versions: std::sync::atomic::AtomicUsize,
     pub max_bytes: std::sync::atomic::AtomicU64,
     pub helper: Mutex<Option<PathBuf>>,
+    /// What each chat last read of a file: (thread, path) to digest.
+    read: Mutex<HashMap<(String, PathBuf), String>>,
 }
 
 impl Default for Documents {
@@ -77,11 +79,28 @@ impl Default for Documents {
             max_versions: MAX_VERSIONS.into(),
             max_bytes: MAX_BYTES.into(),
             helper: Mutex::default(),
+            read: Mutex::default(),
         }
     }
 }
 
 impl Documents {
+    /// Remember what a chat has seen. True when it saw something else before.
+    pub fn saw(&self, thread: &str, path: &Path, digest: &str) -> bool {
+        let mut read = self.read.lock();
+        // A forgotten file only skips the check for its next edit.
+        if read.len() >= 4096 {
+            read.clear();
+        }
+        read.insert((thread.to_owned(), path.to_owned()), digest.to_owned())
+            .is_some_and(|before| before != digest)
+    }
+
+    pub fn seen(&self, thread: &str, path: &Path) -> Option<String> {
+        let key = (thread.to_owned(), path.to_owned());
+        self.read.lock().get(&key).cloned()
+    }
+
     fn lock(&self, id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.locks.lock();
         if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
@@ -300,18 +319,16 @@ impl Doc {
         } else if reviewed.as_deref().is_none_or(|r| r == previous.id) {
             self.state.reviewed = id;
         }
-        let dropped = self.prune(documents);
         self.state.writing = true;
         self.save()?;
-        let written = check()
-            .and_then(|()| {
-                ensure!(
-                    digest(fs::read(path)?) == previous.digest,
-                    "document changed: it was saved elsewhere just now. Read it again."
-                );
-                Ok(())
-            })
-            .and_then(|()| write_user(path, bytes, Some(path)));
+        let written = write_user(path, bytes, Some(path), &|| {
+            check()?;
+            ensure!(
+                digest(fs::read(path)?) == previous.digest,
+                "document changed: it was saved elsewhere just now. Read it again."
+            );
+            Ok(())
+        });
         self.state.writing = false;
         if let Err(error) = written {
             let failed = self.state.versions.pop().map(|v| v.digest);
@@ -324,6 +341,8 @@ impl Doc {
             self.discard(&failed);
             return Err(error);
         }
+        // Old versions go only once the new one is in place.
+        let dropped = self.prune(documents);
         self.save()?;
         self.discard(&dropped);
         Ok(())
@@ -339,16 +358,17 @@ impl Doc {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         self.push(bytes, stamp)?;
-        let dropped = self.prune(documents);
         self.state.seen = now();
         self.save()?;
-        if let Err(error) = check().and_then(|()| write_user(path, bytes, None)) {
+        if let Err(error) = write_user(path, bytes, None, check) {
             if self.current().is_some_and(|v| v.digest == digest(bytes)) {
                 self.state.versions.pop();
                 self.save()?;
             }
             return Err(error);
         }
+        let dropped = self.prune(documents);
+        self.save()?;
         self.discard(&dropped);
         Ok(())
     }
@@ -356,7 +376,13 @@ impl Doc {
 
 /// Write beside the target and rename over it. `original` lends its permissions,
 /// access list and extended attributes; without it the file must be new.
-fn write_user(path: &Path, bytes: &[u8], original: Option<&Path>) -> Result<()> {
+/// `check` runs right before the rename, after the slow part.
+fn write_user(
+    path: &Path,
+    bytes: &[u8],
+    original: Option<&Path>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     let parent = path.parent().context("Missing folder")?;
     let mut temp = tempfile::Builder::new()
         .prefix(".helix-")
@@ -370,6 +396,7 @@ fn write_user(path: &Path, bytes: &[u8], original: Option<&Path>) -> Result<()> 
         temp.as_file().set_permissions(mode)?;
     }
     temp.as_file().sync_all()?;
+    check()?;
     if original.is_some() {
         temp.persist(path)?;
     } else {

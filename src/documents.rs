@@ -258,6 +258,7 @@ fn edit(
     app: &Service,
     path: &Path,
     base: Option<&str>,
+    seen: Option<&str>,
     changes: &[Change],
     stamp: Stamp,
     check: &dyn Fn() -> Result<()>,
@@ -266,6 +267,10 @@ fn edit(
         ensure!(
             base.is_none_or(|base| doc.current().is_some_and(|v| v.id == base)),
             "document changed since it was opened. Reload it and try again."
+        );
+        ensure!(
+            seen.is_none_or(|seen| doc.current().is_some_and(|v| v.digest == seen)),
+            "document changed since you read it, so this location may point elsewhere. Read it again."
         );
         let next = helix_documents::edit(path, &bytes, changes)?;
         doc.replace(&app.documents, path, &next, stamp, check)?;
@@ -631,7 +636,7 @@ fn run(app: &Service, op: &str, args: &Value) -> Result<Value> {
                 ..Stamp::default()
             };
             let base = Some(required(args, "base")?);
-            edit(app, &path, base, &changes(args)?, stamp, &|| Ok(()))
+            edit(app, &path, base, None, &changes(args)?, stamp, &|| Ok(()))
         }
         "compare" => compare(app, args),
         "review" => {
