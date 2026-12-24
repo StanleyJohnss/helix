@@ -232,28 +232,11 @@ fn signed_by(app: &Path, info: &Info) -> Result<String> {
         .arg(app)
         .output()?;
     let details = String::from_utf8_lossy(&result.stderr);
-    let field = |name: &str| details.lines().find_map(|line| line.strip_prefix(name));
     ensure!(
-        result.status.success() && field("Identifier=") == Some(info.id.as_str()),
-        "Code signature identifier does not match."
+        result.status.success(),
+        "Cannot read the application signature."
     );
-    let team = field("TeamIdentifier=").context("Missing signing team.")?;
-    let requirement = if team == "not set" {
-        ensure!(
-            field("Signature=") == Some("adhoc"),
-            "Unrecognized local signature."
-        );
-        format!("identifier \"{}\"", info.id)
-    } else {
-        ensure!(
-            team.len() == 10 && team.bytes().all(|c| c.is_ascii_alphanumeric()),
-            "Invalid signing team."
-        );
-        format!(
-            "anchor apple generic and identifier \"{}\" and certificate leaf[subject.OU] = \"{}\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
-            info.id, team
-        )
-    };
+    let (signer, requirement) = signing_requirement(info, &details)?;
     // codesign treats a requirement without a leading equals sign as a file path.
     let valid = Command::new("/usr/bin/codesign")
         .args([
@@ -270,7 +253,49 @@ fn signed_by(app: &Path, info: &Info) -> Result<String> {
         valid.status.success(),
         "The application signature or signing identity could not be verified."
     );
-    Ok(team.to_owned())
+    Ok(signer)
+}
+
+fn signing_requirement(info: &Info, details: &str) -> Result<(String, String)> {
+    let field = |name: &str| details.lines().find_map(|line| line.strip_prefix(name));
+    ensure!(
+        field("Identifier=") == Some(info.id.as_str()),
+        "Code signature identifier does not match."
+    );
+    let team = field("TeamIdentifier=").context("Missing signing team.")?;
+    if team == "not set" {
+        ensure!(
+            field("Signature=") == Some("adhoc"),
+            "Unrecognized local signature."
+        );
+        return Ok((team.to_owned(), format!("identifier \"{}\"", info.id)));
+    }
+    ensure!(
+        team.len() == 10 && team.bytes().all(|c| c.is_ascii_alphanumeric()),
+        "Invalid signing team."
+    );
+    let base = format!(
+        "anchor apple generic and identifier \"{}\" and certificate leaf[subject.OU] = \"{}\"",
+        info.id, team
+    );
+    // The displayed authority selects a requirement. Only codesign can validate the chain.
+    // Keep the original Developer ID receipt format distinct from a personal build on the same team.
+    if field("Authority=").is_some_and(|name| name.starts_with("Apple Development:")) {
+        ensure!(
+            info.user_feed.as_deref() == Some(USER_FEED),
+            "Apple Development signing requires a local user channel."
+        );
+        let requirement = format!(
+            "{base} and certificate 1[field.1.2.840.113635.100.6.2.1] exists \
+             and certificate leaf[field.1.2.840.113635.100.6.1.12] exists \
+             and !(entitlement[\"com.apple.security.get-task-allow\"] exists)"
+        );
+        Ok((format!("development:{team}"), requirement))
+    } else {
+        let requirement =
+            format!("{base} and certificate leaf[field.1.2.840.113635.100.6.1.13] exists");
+        Ok((team.to_owned(), requirement))
+    }
 }
 
 fn architecture(app: &Path) -> Result<()> {
@@ -328,7 +353,7 @@ pub(crate) fn verify(live: &Path, info: &Info, next: &Path, release: &Release) -
     architecture(next)?;
     ensure!(
         signed_by(live, info)? == signed_by(next, &update)?,
-        "Unexpected developer signing team."
+        "Unexpected signing type or developer team."
     );
     Ok(())
 }
@@ -446,4 +471,38 @@ pub fn stage(private: &Path, app: &Path, feed: &Path) -> Result<()> {
         .persist_noclobber(feed.join(&signed.release.file))
         .map_err(|e| e.error)?;
     manifest::bounded_write(&latest, &data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personal_updates_keep_their_signing_type_and_team() {
+        let mut info = Info::sample(String::new(), 1);
+        info.fixture = false;
+        info.id = "org.helix.desktop".into();
+        info.user_feed = Some(USER_FEED.into());
+        let signer = |authority: &str, team: &str| {
+            let details = format!(
+                "Identifier={}\nAuthority={authority}: Test\nTeamIdentifier={team}\n",
+                info.id
+            );
+            signing_requirement(&info, &details).unwrap().0
+        };
+        let personal = signer("Apple Development", "A123456789");
+        assert_eq!(personal, "development:A123456789");
+        assert_ne!(personal, signer("Developer ID Application", "A123456789"));
+        assert_ne!(personal, signer("Apple Development", "B123456789"));
+    }
+
+    #[test]
+    fn development_signatures_cannot_authorize_remote_updates() {
+        let mut info = Info::sample(String::new(), 1);
+        info.fixture = false;
+        info.id = "org.helix.desktop".into();
+        info.feed = Some("https://example.org/latest.json".into());
+        let details = "Identifier=org.helix.desktop\nAuthority=Apple Development: Test\nTeamIdentifier=A123456789\n";
+        assert!(signing_requirement(&info, details).is_err());
+    }
 }
