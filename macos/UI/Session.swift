@@ -1135,7 +1135,7 @@ extension Transport: HelixDocumentService {}
         return rows.compactMap(HelixContext.init)
     }
 
-    private func connectWorkspace() {
+    func connectWorkspace() {
         let workspace = HelixBrowserBroker.shared.workspace
         guard workspace.service == nil else { return }
         workspace.service = transport

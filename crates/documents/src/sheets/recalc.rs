@@ -97,7 +97,11 @@ fn reached(book: &Book, changed: &HashSet<Key>) -> HashSet<Key> {
                 .is_some_and(|m| volatile(&m.text)),
             _ => false,
         };
-        if cell.stale || volatile || changed.contains(&key) || (found.all && !changed.is_empty()) {
+        if cell.stale
+            || volatile
+            || changed.contains(&key)
+            || ((found.all || found.dynamic) && !changed.is_empty())
+        {
             dirty.insert(key);
             queue.push(key);
         }

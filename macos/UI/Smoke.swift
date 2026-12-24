@@ -2,6 +2,7 @@
 import AppKit
 import QuartzCore
 import SwiftUI
+import WebKit
 
 /// Fixture builds can drive the same service and state transitions as the
 /// native controls. Only the application's own view is rasterized.
@@ -113,11 +114,14 @@ import SwiftUI
                             scroll.reflectScrolledClipView(scroll.contentView)
                             try await Task.sleep(for: .milliseconds(180))
                         }
-                        try capture(panel, file: output)
+                        try rasterize(panel, file: output)
                     } else {
-                        try capture(window, file: output)
+                        try await capture(window, file: output)
                     }
                     outcome = ["capture": name]
+                case "document":
+                    session.connectWorkspace()
+                    outcome = try await document(window, step)
                 case "style":
                     session.appearance.style = HelixStyle.named(step.string("id"))
                     try await Task.sleep(for: .milliseconds(250))
@@ -654,7 +658,69 @@ import SwiftUI
         return ["ok": true, "runs": session.runs.count]
     }
 
-    private static func capture(_ window: NSWindow, file: URL) throws {
+    /// Opens a file in the workspace panel, optionally edits it, and reports what the panel shows.
+    private static func document(_ window: NSWindow, _ step: HelixObject) async throws -> HelixObject {
+        let broker = HelixBrowserBroker.shared
+        broker.openDocument(HelixDocumentAddress(path: step.string("path"), location: step.string("at")))
+        guard let tab = broker.workspace.document(at: step.string("path")) else { throw Failure("The document has no tab.") }
+        func until(_ what: String, _ done: () async -> Bool) async throws {
+            for _ in 0..<160 {
+                if await done() { return }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            throw Failure("\(tab.name): \(what). \(tab.notice ?? "") \(tab.held?.description ?? "")")
+        }
+        try await until("did not load") { tab.load != .loading }
+        if case .unreadable(let reason) = tab.load { throw Failure("\(tab.name): \(reason)") }
+        var text = ""
+        if tab.model != nil {
+            try await until("the page stayed empty") {
+                guard let web = (window.contentView.map(views) ?? []).compactMap({ $0 as? WKWebView }).first(where: { $0.accessibilityLabel() == tab.name }) else { return false }
+                text = (try? await web.evaluateJavaScript("document.getElementById('stage')?.innerText || document.body.innerText")) as? String ?? ""
+                let expected = step.string("expect")
+                return expected.isEmpty ? !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : text.contains(expected)
+            }
+        }
+        if let changes = step["changes"] as? [[String: Any]] {
+            let before = tab.version
+            tab.edit(changes)
+            try await until("the edit was not saved") { tab.version != before }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        if let target = step["compare"] as? String { await tab.compare(from: target) }
+        return ["document": tab.name, "load": "\(tab.load)", "editable": tab.editable, "version": tab.version,
+                "versions": tab.versions.count, "text": String(text.prefix(4000)), "notice": tab.notice ?? "",
+                "review": tab.review?.differences.count ?? 0]
+    }
+
+    /// AppKit can't draw web content into a bitmap, so pages are drawn on top from their own snapshots.
+    private static func capture(_ window: NSWindow, file: URL) async throws {
+        guard let content = window.contentView else { throw Failure("Missing window content.") }
+        try rasterize(window, file: file)
+        let pages = views(content).compactMap { $0 as? WKWebView }.filter { !$0.isHiddenOrHasHiddenAncestor && $0.window != nil && $0.bounds.width > 1 }
+        guard !pages.isEmpty, let base = NSImage(contentsOf: file) else { return }
+        base.size = content.bounds.size
+        var drawn: [(NSImage, CGRect)] = []
+        for page in pages {
+            guard let image = try? await page.takeSnapshot(configuration: nil) else { continue }
+            var frame = page.convert(page.bounds, to: content)
+            if content.isFlipped { frame.origin.y = content.bounds.height - frame.maxY }
+            drawn.append((image, frame))
+        }
+        let scale = window.backingScaleFactor
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(content.bounds.width * scale), pixelsHigh: Int(content.bounds.height * scale),
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return }
+        bitmap.size = content.bounds.size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+        base.draw(in: content.bounds)
+        for (image, frame) in drawn { image.draw(in: frame) }
+        NSGraphicsContext.restoreGraphicsState()
+        try bitmap.representation(using: .png, properties: [:])?.write(to: file, options: .atomic)
+    }
+
+    private static func rasterize(_ window: NSWindow, file: URL) throws {
         guard let content = window.contentView else { throw Failure("Missing window content.") }
         content.layoutSubtreeIfNeeded()
         content.displayIfNeeded()

@@ -169,7 +169,14 @@ V.views.sheet = {
 
   draw() {
     if (!this.sheet || this.waiting) return
-    this.waiting = requestAnimationFrame(() => { this.waiting = null; this.paint() })
+    // WebKit sends no frames to a covered window, so a timer paints when they do not come.
+    const paint = () => {
+      cancelAnimationFrame(this.waiting.frame)
+      clearTimeout(this.waiting.timer)
+      this.waiting = null
+      this.paint()
+    }
+    this.waiting = { frame: requestAnimationFrame(paint), timer: setTimeout(paint, 100) }
   },
 
   paint() {

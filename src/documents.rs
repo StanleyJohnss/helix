@@ -133,9 +133,10 @@ fn locked<T>(
 fn info(doc: &Doc, path: &Path) -> Result<Value> {
     let meta = fs::metadata(path)?;
     let kind = doc.state.kind.unwrap_or(Kind::Other);
-    let reason = if !has_model(kind) {
-        Some("This format is view only.")
-    } else if meta.permissions().mode() & 0o222 == 0 {
+    let editable = has_model(kind) && meta.permissions().mode() & 0o222 != 0;
+    // PDF, images and other formats without a model are for reading, so only a
+    // locked file needs an explanation.
+    let reason = if has_model(kind) && !editable {
         Some("This file is read-only.")
     } else {
         None
@@ -143,7 +144,7 @@ fn info(doc: &Doc, path: &Path) -> Result<Value> {
     let mut info = json!({"id":store::path_id(path),"path":path,"name":name(path),"kind":kind,
         "size":meta.len(),
         "modified":meta.modified()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
-        "version":doc.current().map(|v| &v.id),"editable":reason.is_none()});
+        "version":doc.current().map(|v| &v.id),"editable":editable});
     if let Some(reviewed) = &doc.state.reviewed {
         info["reviewed"] = json!(reviewed);
     }

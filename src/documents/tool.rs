@@ -34,7 +34,7 @@ pub fn help() -> Value {
         "read":"{op:'read',path,at?}. Text with a location before each unit. Continue with at:next.",
         "search":"{op:'search',query, path | paths:[..] | folder, limit?}. Literal, ignores case. A folder is searched recursively without hidden folders.",
         "show":"{op:'show', path | url, at?, note?}. Opens it for the owner. shown:false means no window is open.",
-        "edit":"{op:'edit',path,changes:[..],note?}. All changes apply or none, addressed as before the edit. {at,text} replaces a paragraph, shape, table cell or lines; {at,insert:'after'|'before',text}; {at,delete:true}; {at:'cells=Sheet1!B2',value|formula} or values:[[..]] for a range; {find,replace,all?}.",
+        "edit":"{op:'edit',path,changes:[..],note?}. All changes apply or none, addressed as before the edit. {at,text} replaces a paragraph, shape, table cell or lines; {at,insert:'after'|'before',text}; {at,delete:true}; whole rows or columns, at:'cells=Sheet1!5:7' or 'cells=Sheet1!C:D', take delete and insert too; {at:'cells=Sheet1!B2',value|formula} or values:[[..]] for a range; {find,replace,all?}.",
         "create":"{op:'create',path,content}. The extension picks the format. Markdown for docx, md and text; {sheets:[{name,rows:[[..]],widths?}]} for xlsx, strings starting with = are formulas; {slides:[{title,body?,notes?,table?,image?}]} for pptx.",
         "image":"{op:'image',path,at?}. See a PDF page (at:'page=3', optionally &rect=x,y,w,h as fractions) or an image.",
         "comments":"{op:'comments', path | url}",

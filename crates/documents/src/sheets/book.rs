@@ -185,16 +185,38 @@ pub struct Name {
     pub formula: String,
 }
 
+pub struct Table {
+    /// The name formulas use.
+    pub name: String,
+    pub sheet: usize,
+    pub area: Rect,
+    pub header: u32,
+    pub totals: u32,
+    pub columns: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct Book {
     pub sheets: Vec<Sheet>,
     pub styles: Styles,
     pub date1904: bool,
+    pub tables: Vec<Table>,
     pub names: Vec<Name>,
     pub csv: bool,
 }
 
 impl Book {
+    pub fn table(&self, name: &str) -> Option<&Table> {
+        let name = name.to_lowercase();
+        self.tables.iter().find(|t| t.name.to_lowercase() == name)
+    }
+
+    pub fn table_at(&self, sheet: usize, row: u32, col: u32) -> Option<&Table> {
+        self.tables
+            .iter()
+            .find(|t| t.sheet == sheet && t.area.contains(row, col))
+    }
+
     pub fn sheet_index(&self, name: &str) -> Option<usize> {
         let lower = name.to_lowercase();
         self.sheets
@@ -244,6 +266,8 @@ pub enum Keep {
     /// Rows up to this one, while still reading the whole sheet for its shape.
     Head(u32),
     Rects(Vec<Rect>),
+    /// Both of these.
+    With(Box<Keep>, Vec<Rect>),
 }
 
 impl Keep {
@@ -253,6 +277,7 @@ impl Keep {
             Keep::Rows(a, b) => (*a..=*b).contains(&r),
             Keep::Head(n) => r <= *n,
             Keep::Rects(rects) => rects.iter().any(|x| x.contains(r, c)),
+            Keep::With(keep, rects) => keep.wants(r, c) || rects.iter().any(|x| x.contains(r, c)),
         }
     }
 }
@@ -350,6 +375,15 @@ pub fn open(bytes: &[u8]) -> Result<(Book, Source<'_>)> {
             })
             .collect();
     }
+    for index in 0..book.sheets.len() {
+        let links = rels(&mut package, &book.sheets[index].part)?;
+        for link in links.iter().filter(|r| r.1 == "table") {
+            if book.tables.len() < 10_000 && package.has(&link.2) {
+                let root = xml::parse(&package.read(&link.2)?)?;
+                book.tables.extend(table(&root, index));
+            }
+        }
+    }
     let strings = match linked("sharedStrings").filter(|p| package.has(p)) {
         Some(path) => shared_strings(package.stream(&path)?)?,
         None => Vec::new(),
@@ -364,6 +398,30 @@ pub fn open(bytes: &[u8]) -> Result<(Book, Source<'_>)> {
             calc_chain,
         },
     ))
+}
+
+fn table(root: &xml::Node, sheet: usize) -> Option<Table> {
+    let rows = |name: &str, or: u32| root.attr(name).map_or(Some(or), |v| v.parse().ok());
+    let area = Rect::parse(root.attr("ref")?)?;
+    let (header, totals) = (rows("headerRowCount", 1)?, rows("totalsRowCount", 0)?);
+    let columns: Vec<String> = root
+        .child("tableColumns")?
+        .all("tableColumn")
+        .map(|c| unescape_office(c.attr("name").unwrap_or_default().to_owned()))
+        .collect();
+    let fits = header.saturating_add(totals) <= area.r2 - area.r1 + 1
+        && columns.len() as u64 == u64::from(area.c2 - area.c1 + 1);
+    fits.then_some(Table {
+        name: root
+            .attr("displayName")
+            .or_else(|| root.attr("name"))?
+            .to_owned(),
+        sheet,
+        area,
+        header,
+        totals,
+        columns,
+    })
 }
 
 /// Undoes the `_xHHHH_` escapes Office uses for control characters.
@@ -582,6 +640,11 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
     let date1904 = book.date1904;
     let sheet = &mut book.sheets[index];
     sheet.cells.clear();
+    // A sheet can be scanned twice, once for its window and once in full.
+    sheet.merges.clear();
+    sheet.arrays.clear();
+    sheet.col_styles.clear();
+    sheet.tables.clear();
     let mut reader = Reader::from_reader(source.package.stream(&part)?);
     let (mut buffer, mut row, mut col, mut kept_bytes) = (Vec::new(), 0u32, 0u32, 0usize);
     let mut raw = Raw::default();

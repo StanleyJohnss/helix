@@ -685,6 +685,38 @@ fn chars(v: &Val) -> Vec<char> {
     to_text(v).chars().collect()
 }
 
+const SINGLE: [&str; 28] = [
+    "ABS",
+    "INT",
+    "SQRT",
+    "MOD",
+    "POWER",
+    "ROUND",
+    "ROUNDUP",
+    "ROUNDDOWN",
+    "TRUNC",
+    "NOT",
+    "LEN",
+    "LEFT",
+    "RIGHT",
+    "MID",
+    "TRIM",
+    "UPPER",
+    "LOWER",
+    "EXACT",
+    "REPT",
+    "SUBSTITUTE",
+    "FIND",
+    "SEARCH",
+    "VALUE",
+    "TEXT",
+    "DATE",
+    "YEAR",
+    "MONTH",
+    "DAY",
+];
+const DATES: [&str; 4] = ["EDATE", "EOMONTH", "DATEDIF", "PMT"];
+
 /// The functions that work on single values.
 fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
     let date1904 = e.book.date1904;
@@ -710,6 +742,10 @@ fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
             }));
         }
         _ => {}
+    }
+    // An error argument must not stand in for a function that is not here.
+    if !SINGLE.contains(&name) && !DATES.contains(&name) {
+        return Err(Stop::Unsupported);
     }
     if let Some(x) = v.iter().find(|v| matches!(v, Val::Err(_))) {
         return Ok(x.clone());
@@ -967,6 +1003,125 @@ fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
     })
 }
 
+/// One value where a list of them would need an array formula.
+fn one(e: &mut Engine, node: &Node, cx: Context) -> Eval<Val> {
+    let value = e.eval(node, cx)?;
+    match &value {
+        V::Array(a) if a.data.len() > 1 => Err(Stop::Unsupported),
+        V::Area(_, area) if cx.array && area.size() > 1 => Err(Stop::Unsupported),
+        _ => e.scalar(&value, cx),
+    }
+}
+
+fn offset(e: &mut Engine, args: &[Node], cx: Context) -> Eval<V> {
+    if !(3..=5).contains(&args.len()) {
+        return Err(Stop::Unsupported);
+    }
+    let (sheet, base) = match e.eval(&args[0], cx)? {
+        V::Area(sheet, base) => (sheet, base),
+        V::Val(Val::Err(x)) => return Ok(V::Val(Val::Err(x))),
+        _ => return Ok(V::err("#VALUE!")),
+    };
+    let own = [
+        i64::from(base.r2 - base.r1 + 1),
+        i64::from(base.c2 - base.c1 + 1),
+    ];
+    let mut n = [0, 0, own[0], own[1]];
+    for (slot, node) in n.iter_mut().zip(&args[1..]) {
+        if !matches!(node, Node::Missing) {
+            *slot = check!(to_number(&one(e, node, cx)?))
+                .clamp(-2e9, 2e9)
+                .trunc() as i64;
+        }
+    }
+    let span = |first: u32, by: i64, size: i64, max: u32| {
+        let start = i64::from(first) + by;
+        // A negative size reaches up or left from the start.
+        let (a, b) = match size.signum() {
+            1 => (start, start + size - 1),
+            -1 => (start + size + 1, start),
+            _ => return None,
+        };
+        (a >= 1 && b <= i64::from(max)).then_some((a as u32, b as u32))
+    };
+    let rows = span(base.r1, n[0], n[2], book::ROWS);
+    let cols = span(base.c1, n[1], n[3], book::COLS);
+    Ok(match (rows, cols) {
+        (Some(r), Some(c)) => V::Area(sheet, Rect::new((r.0, c.0), (r.1, c.1))),
+        _ => V::err("#REF!"),
+    })
+}
+
+/// Aggregates that leave out other subtotals and, from 101 up, hidden rows.
+fn subtotal(e: &mut Engine, args: &[Node], cx: Context) -> Eval<V> {
+    let [code, ranges @ ..] = args else {
+        return Err(Stop::Unsupported);
+    };
+    let code = check!(to_number(&one(e, code, cx)?)) as i64;
+    let (kind, visible) = (code % 100, code > 100);
+    if ranges.is_empty() || !(1..=11).contains(&kind) || !matches!(code - kind, 0 | 100) {
+        return Ok(V::err("#VALUE!"));
+    }
+    let book = e.book;
+    let (mut all, mut filled) = (Vec::new(), 0u64);
+    for node in ranges {
+        let V::Area(s, area) = e.eval(node, cx)? else {
+            return Ok(V::err("#VALUE!"));
+        };
+        let sheet = &book.sheets[s];
+        let hidden = |r: u32| sheet.heights.get(&r) == Some(&0.0);
+        // Below 100 Excel leaves out filtered rows but keeps hidden ones,
+        // and the two look alike here.
+        let hides = sheet.heights.range(area.r1..=area.r2).any(|h| *h.1 == 0.0);
+        if !visible && hides {
+            return Err(Stop::Unsupported);
+        }
+        for (r, c, value) in e.filled(s, area)? {
+            let nested = sheet.cells.get(&(r, c)).is_some_and(|cell| {
+                sheet
+                    .text_formula(r, c, cell)
+                    .is_some_and(|f| f.to_ascii_uppercase().contains("SUBTOTAL("))
+            });
+            if nested || hidden(r) {
+                continue;
+            }
+            filled += 1;
+            match value {
+                Val::Num(n) => all.push(n),
+                Val::Err(x) if kind != 3 && kind != 2 => return Ok(V::Val(Val::Err(x))),
+                _ => {}
+            }
+        }
+    }
+    let count = all.len() as f64;
+    let spread = |sample: bool| {
+        let by = count - f64::from(u8::from(sample));
+        if by <= 0.0 {
+            return error("#DIV/0!");
+        }
+        let average = all.iter().sum::<f64>() / count;
+        number(all.iter().map(|x| (x - average).powi(2)).sum::<f64>() / by)
+    };
+    let root = |v: Val| match v {
+        Val::Num(n) => number(n.sqrt()),
+        other => other,
+    };
+    Ok(V::Val(match kind {
+        1 => mean(&all),
+        2 => Val::Num(count),
+        3 => Val::Num(filled as f64),
+        4 => number(all.iter().copied().reduce(f64::max).unwrap_or(0.0)),
+        5 => number(all.iter().copied().reduce(f64::min).unwrap_or(0.0)),
+        6 if all.is_empty() => Val::Num(0.0),
+        6 => number(all.iter().product()),
+        7 => root(spread(true)),
+        8 => root(spread(false)),
+        9 => number(all.iter().fold(0.0, |a, b| a + b)),
+        10 => spread(true),
+        _ => spread(false),
+    }))
+}
+
 pub fn call(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
     let first = args.first();
     Ok(match name {
@@ -1089,6 +1244,57 @@ pub fn call(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
             V::num(sum)
         }
         "VLOOKUP" | "HLOOKUP" | "XLOOKUP" | "INDEX" | "MATCH" => lookup(e, name, args, cx)?,
+        "INDIRECT" => {
+            if !(1..=2).contains(&args.len()) {
+                return Err(Stop::Unsupported);
+            }
+            let text = one(e, &args[0], cx)?;
+            if let Some(style) = args.get(1) {
+                // R1C1 text is not read.
+                if !check!(to_bool(&one(e, style, cx)?)) {
+                    return Err(Stop::Unsupported);
+                }
+            }
+            match text {
+                Val::Err(x) => V::Val(Val::Err(x)),
+                text => e.indirect(&to_text(&text), cx)?,
+            }
+        }
+        "OFFSET" => offset(e, args, cx)?,
+        "ROWS" | "COLUMNS" => {
+            let [arg] = args else {
+                return Err(Stop::Unsupported);
+            };
+            let (rows, cols) = match e.eval(arg, cx)? {
+                V::Area(_, a) => (a.r2 - a.r1 + 1, a.c2 - a.c1 + 1),
+                V::Array(a) => (a.rows as u32, a.cols as u32),
+                V::Val(Val::Err(x)) => return Ok(V::Val(Val::Err(x))),
+                _ => (1, 1),
+            };
+            V::num(f64::from(if name == "ROWS" { rows } else { cols }))
+        }
+        "ROW" | "COLUMN" => {
+            let area = match args {
+                [] => Rect::one(cx.row, cx.col),
+                [arg] => match e.eval(arg, cx)? {
+                    V::Area(_, a) => a,
+                    V::Val(Val::Err(x)) => return Ok(V::Val(Val::Err(x))),
+                    _ => return Ok(V::err("#VALUE!")),
+                },
+                _ => return Err(Stop::Unsupported),
+            };
+            let (from, to) = if name == "ROW" {
+                (area.r1, area.r2)
+            } else {
+                (area.c1, area.c2)
+            };
+            // Each of several numbers needs an array formula.
+            if cx.array && from != to {
+                return Err(Stop::Unsupported);
+            }
+            V::num(f64::from(from))
+        }
+        "SUBTOTAL" => subtotal(e, args, cx)?,
         "CONCAT" | "CONCATENATE" | "TEXTJOIN" => {
             let mut out = Vec::new();
             let (mut delimiter, mut skip, mut rest) = (String::new(), false, args);

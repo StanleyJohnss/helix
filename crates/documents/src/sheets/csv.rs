@@ -3,6 +3,7 @@
 use super::{
     book::{Book, COLS, Cell, ROWS, Sheet, Val},
     changes,
+    structure::{self, Structural},
 };
 use crate::Change;
 use anyhow::{Result, bail, ensure};
@@ -260,6 +261,69 @@ pub fn field(value: &str, delimiter: u8, quote: bool) -> String {
     } else {
         value.to_owned()
     }
+}
+
+/// Inserts and deletes whole records or fields. Text that stays is not touched.
+pub fn restructure(path: &Path, bytes: &[u8], list: &[Structural]) -> Result<Vec<u8>> {
+    let book = load(path, bytes)?;
+    let plan = structure::plan(&book, list)?;
+    let Some(moves) = plan.get(&0) else {
+        return Ok(bytes.to_vec());
+    };
+    let Decoded {
+        text,
+        encoding,
+        bom,
+    } = decode(bytes);
+    if encode(&text, encoding, bom)? != bytes {
+        bail!("This file has bytes its encoding can't represent, so Helix won't rewrite it.");
+    }
+    let delimiter = delimiter(path, &text);
+    let records = parse(&text, delimiter, ROWS as usize)?;
+    let newline = match text.find(['\r', '\n']) {
+        Some(i) if text[i..].starts_with("\r\n") => "\r\n",
+        Some(i) if text[i..].starts_with('\r') => "\r",
+        _ => "\n",
+    };
+    let width = records.iter().map(|r| r.fields.len()).max().unwrap_or(0);
+    let separator = (delimiter as char).to_string();
+    let blank =
+        separator.repeat(moves.width(width.max(1) as u32).saturating_sub(1).min(COLS) as usize);
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for (i, record) in records.iter().enumerate() {
+        let next = records
+            .get(i + 1)
+            .and_then(|r| r.fields.first())
+            .map_or(text.len(), |f| f.span.start);
+        let row = i as u32 + 1;
+        for _ in 0..moves.inserted_rows(row) {
+            out.push_str(&blank);
+            out.push_str(newline);
+        }
+        if moves.row(row) {
+            match moves.fields(record.fields.len() as u32) {
+                None => out.push_str(&text[start..record.end]),
+                Some(fields) => {
+                    for (n, field) in fields.into_iter().enumerate() {
+                        if n > 0 {
+                            out.push_str(&separator);
+                        }
+                        if let Some(old) = field {
+                            out.push_str(&text[record.fields[old].span.clone()]);
+                        }
+                    }
+                }
+            }
+            out.push_str(&text[record.end..next]);
+        }
+        ensure!(
+            out.len() <= text.len() + 64 * 1024 * 1024,
+            "That insert would make the file too large."
+        );
+        start = next;
+    }
+    encode(&out, encoding, bom)
 }
 
 pub fn edit(path: &Path, bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
