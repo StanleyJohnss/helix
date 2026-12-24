@@ -41,6 +41,13 @@ enum HelixStepKind: String, CaseIterable {
         case "research": return .webSearch
         case "screen": return screen(surface: surface, action: action, title: title)
         case "browser", "personal": return .sharedChrome
+        case "document":
+            switch op {
+            case "search": return .searchFiles
+            case "edit", "restore": return .patch
+            case "image": return .image
+            default: return .document
+            }
         case "gmail": return .gmail
         case "memory": return .memory
         case "agent": return .subagent
