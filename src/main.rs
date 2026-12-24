@@ -92,6 +92,8 @@ struct Service {
     home: PathBuf,
     db: Mutex<Connection>,
     cursor: AtomicI64,
+    /// Signalled after each cursor step.
+    moved: Notify,
     instance: i64,
     updates: updates::Updates,
     shutdown: CancellationToken,
@@ -170,6 +172,7 @@ impl Service {
             home,
             db: Mutex::new(db),
             cursor: AtomicI64::new(instance),
+            moved: Notify::new(),
             instance,
             updates,
             shutdown,
@@ -226,6 +229,7 @@ impl Service {
     }
     fn changed(&self) {
         self.cursor.fetch_add(1, Ordering::Release);
+        self.moved.notify_waiters();
     }
     fn transaction<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let mut db = self.db.lock();
@@ -243,6 +247,10 @@ impl Service {
                 .execute([cursor])?;
             tx.prepare_cached("UPDATE run_edits SET cursor=? WHERE cursor=-1")?
                 .execute([cursor])?;
+            for kind in ["thread", "project"] {
+                tx.prepare_cached("UPDATE list_edits SET cursor=? WHERE kind=? AND cursor=-1")?
+                    .execute(params![cursor, kind])?;
+            }
         }
         tx.commit()?;
         if before != db.total_changes() {

@@ -30,15 +30,26 @@ struct Queue {
 pub struct Broker {
     queue: Mutex<Queue>,
     last_connection: Mutex<Option<std::time::Instant>>,
+    /// Interfaces holding a poll open right now.
+    polls: std::sync::atomic::AtomicUsize,
     ready: Notify,
     input: tokio::sync::Mutex<()>,
 }
 
+struct Poll<'a>(&'a Broker);
+impl Drop for Poll<'_> {
+    fn drop(&mut self) {
+        self.0.polls.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl Broker {
     pub fn available(&self) -> bool {
-        self.last_connection
-            .lock()
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
+        self.polls.load(Ordering::Acquire) > 0
+            || self
+                .last_connection
+                .lock()
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
     }
     pub fn arrived(&self, app: &App) -> Result<()> {
         *self.last_connection.lock() = Some(std::time::Instant::now());
@@ -62,16 +73,22 @@ impl Broker {
         }
         Ok(())
     }
-    pub async fn next(&self, app: &App) -> Value {
+    /// Hold the poll until there is work. The connection reports an interface
+    /// that quits meanwhile, so a longer hold than the default is safe.
+    pub async fn next(&self, app: &App, hold_ms: Option<u64>) -> Value {
+        let hold = Duration::from_millis(hold_ms.unwrap_or(2250).clamp(100, 15_000));
+        self.polls.fetch_add(1, Ordering::AcqRel);
+        let _poll = Poll(self);
         // Subscribe before checking the queue. notify_waiters wakes this poll
         // without leaving a permit for the next one when work is already queued.
         let ready = self.ready.notified();
-        if self.queue.lock().messages.is_empty()
-            && tokio::time::timeout(Duration::from_millis(2250), ready)
-                .await
-                .is_err()
-        {
-            return json!({});
+        if self.queue.lock().messages.is_empty() {
+            let idle = tokio::time::timeout(hold, ready).await.is_err();
+            // The interface needs a moment to connect again.
+            *self.last_connection.lock() = Some(std::time::Instant::now());
+            if idle {
+                return json!({});
+            }
         }
         // Match release()'s lock order. Waiting for the input lease or an
         // interface never creates a durable intent. Only dispatch does.

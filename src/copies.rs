@@ -282,6 +282,7 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
             } else if marker.exists() {
                 fs::remove_file(&marker)?;
             }
+            app.transaction(|db| history::touch(db, "project", &id))?;
             // The marker is already changed, so a task that starts now gets
             // the right folder. Without trust, stop tasks in the original.
             let mut cancel = vec![];

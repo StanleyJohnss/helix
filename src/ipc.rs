@@ -131,6 +131,17 @@ pub fn authorized(socket: &UnixStream, fixture: bool) -> bool {
     path.split(|b| *b == 0).next() == Some(exe.as_os_str().as_bytes())
 }
 
+async fn closed(socket: &UnixStream) {
+    let mut byte = [0u8; 1];
+    while socket.readable().await.is_ok() {
+        match socket.try_read(&mut byte) {
+            Ok(0) => return,
+            Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => return,
+            _ => {}
+        }
+    }
+}
+
 pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
     let mut bytes = Vec::with_capacity(1024);
     let mut reader = BufReader::new((&mut socket).take(16 * 1024 * 1024));
@@ -167,6 +178,13 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
         app.updates.healthy(&app, pid as u32).map(|_| json!({}))
     } else if cmd != "snapshot" && !app.updates.wait_for_window(&app.shutdown).await {
         bail!("Helix stopped during startup");
+    } else if matches!(cmd, "broker.next" | "snapshot.wait") {
+        // Nothing is lost by dropping a poll whose interface has quit.
+        tokio::select! {
+            biased;
+            result = commands::dispatch(&app, cmd, args, id) => result,
+            _ = closed(&socket) => return Ok(()),
+        }
     } else {
         commands::dispatch(&app, cmd, args, id).await
     };

@@ -1300,7 +1300,7 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
     // An action that arrived before the poll must not wake the next idle poll.
     tokio::select! {
         biased;
-        _ = app.broker.next(&app) => bail!("A stale wakeup ended the next broker poll"),
+        _ = app.broker.next(&app, None) => bail!("A stale wakeup ended the next broker poll"),
         _ = tokio::task::yield_now() => {}
     }
     assert_eq!(

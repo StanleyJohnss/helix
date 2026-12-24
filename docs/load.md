@@ -46,6 +46,10 @@ The [WebKit fixture](../macos/Browser/README.md#checks) ran three batches of 300
 
 The extra SQLite indexes cost disk space and first-open work. A connection keeps a temporary size counter and one change cursor per touched run. The interface keeps one current row projection and indexes runs in insertion order. While following the tail it can release older pages. Reading older pages or keeping interactive documents open can retain more memory.
 
+## Histories of any size
+
+`scripts/scale_load.py` seeds a closed, disposable database and measures the service over normal IPC: start, opening and switching chats, one change, an earlier page and an idle period. Set `--chats`, `--projects` and `--events`, or add `--single` to put the events in one chat. Pass two fixture bundles to `--bundle` with `--pairs 5` to compare builds in alternating order on fresh copies of the same data.
+
 ## Measured on 20 December 2026
 
 Three runs on arm64 macOS 27.0.1 with 12 logical cores used the optimized test bundle with shared workspaces, question and completion indicators and the updated sidebar. No update was pending. All nine trials recorded normal memory pressure (1), zero active builds, zero live models and zero surviving observed processes. The table reports the median of each measurement across the three trials at each concurrency level.

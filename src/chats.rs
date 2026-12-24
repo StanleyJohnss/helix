@@ -2,10 +2,24 @@
 //! workspace a future run may see, never the destination of a running task.
 use crate::*;
 
+/// Every chat, or the one named by `thread`.
 pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
-    rows(
+    select(db, "?1 IS NULL OR t.id=?1", [thread])
+}
+
+/// Chats that differ from the snapshot at `previous`. Placing them among the
+/// rest by `updated`, then `seq`, both descending, gives the order of `list`.
+pub fn changed(db: &Connection, previous: i64) -> Result<Vec<Value>> {
+    select(
         db,
-        "SELECT json_object('id',t.id,'project',t.project,'title',t.title,'updated',t.updated,
+        "t.id IN (SELECT id FROM list_edits WHERE kind='thread' AND cursor>?1)",
+        [previous],
+    )
+}
+
+fn select(db: &Connection, scope: &str, args: impl rusqlite::Params) -> Result<Vec<Value>> {
+    let sql = format!(
+        "SELECT json_object('id',t.id,'seq',t.rowid,'project',t.project,'title',t.title,'updated',t.updated,
           'empty',json(iif(EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id),'false','true')),
           'pinned_at',t.pinned_at,'pinned',json(iif(t.pinned_at IS NULL,'false','true')),
           'standalone',json(iif(t.project IS NULL,'true','false')),
@@ -31,9 +45,9 @@ pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
          FROM threads t LEFT JOIN runs last ON last.rowid=(
              SELECT r.rowid FROM runs r WHERE r.thread=t.id AND r.parent IS NULL
              ORDER BY r.rowid DESC LIMIT 1
-         ) WHERE (?1 IS NULL OR t.id=?1) ORDER BY t.updated DESC,t.rowid DESC",
-        [thread],
-    )
+         ) WHERE {scope} ORDER BY t.updated DESC,t.rowid DESC"
+    );
+    rows(db, &sql, args)
 }
 
 fn get(db: &Connection, thread: &str) -> Result<Value> {
