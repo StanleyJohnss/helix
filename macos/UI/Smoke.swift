@@ -352,6 +352,14 @@ import WebKit
                     outcome = try await editor(session, window, step)
                 case "measure":
                     outcome = try await measure(session, window, root, step)
+                case "front":
+                    // On screen without taking the keyboard, so animations and occlusion are real.
+                    window.setContentSize(.init(width: max(540, CGFloat(step.number("width"))), height: max(460, CGFloat(step.number("height")))))
+                    window.alphaValue = 1
+                    window.orderFrontRegardless()
+                    try await Task.sleep(for: .milliseconds(500))
+                case "probe":
+                    outcome = try await HelixSmokeProbe(session, window).run(step)
                 case "history":
                     outcome = try history(session, step)
                 case "earlier":
@@ -455,7 +463,7 @@ import WebKit
                 default:
                     throw Failure("Unknown fixture command.")
                 }
-                if command != "stop" && command != "measure" && command != "capture" {
+                if command != "stop" && !["measure", "capture", "probe"].contains(command) {
                     await settle(session)
                 }
                 report.append(outcome)
