@@ -590,6 +590,8 @@ async fn restore_works_on_external_volumes() -> Result<()> {
         fs::write(r.cwd.join("edited"), "second")?;
         fs::remove_file(r.cwd.join("deleted"))?;
         fs::write(r.cwd.join("added"), "extra")?;
+        // FAT keeps attributes in "._+page", which moves along with "+page".
+        fs::write(r.cwd.join("+page"), "extra")?;
         let latest = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
         for (id, edited, deleted, added) in [
             (&version["id"], "first", true, false),
@@ -606,6 +608,7 @@ async fn restore_works_on_external_volumes() -> Result<()> {
             assert_eq!(fs::read_to_string(r.cwd.join("edited"))?, edited, "{kind}");
             assert_eq!(r.cwd.join("deleted").exists(), deleted, "{kind}");
             assert_eq!(r.cwd.join("added").exists(), added, "{kind}");
+            assert_eq!(r.cwd.join("+page").exists(), added, "{kind}");
         }
         let left: Vec<_> = fs::read_dir(&r.cwd)?
             .map(|v| v.map(|v| v.file_name().to_string_lossy().into_owned()))

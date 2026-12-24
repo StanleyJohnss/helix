@@ -338,7 +338,12 @@ impl Workspace<'_> {
         }
         let mut moved = HashSet::new();
         let mut ordered: Vec<_> = delta.iter().collect();
-        ordered.sort_by_key(|p| !target.contains_key(*p));
+        // FAT keeps the attributes of "x" in "._x" and moves both together,
+        // so "._x" goes first.
+        ordered.sort_by_key(|p| {
+            let name = p.file_name().unwrap_or_default().as_bytes();
+            (!target.contains_key(*p), !name.starts_with(b"._"))
+        });
         for path in ordered {
             let name = path.clone();
             if moved.contains(&name) {
@@ -564,7 +569,10 @@ fn rename(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
 /// exFAT and HFS+ cannot exchange two files, and exFAT cannot refuse to
 /// replace one.
 fn unsupported(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL))
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL)
+    )
 }
 
 /// Move a file to a free name.
@@ -645,7 +653,13 @@ fn install(path: &Path, before: Option<&Content>, next: Option<&Content>) -> Res
                 return Ok(true);
             }
             // FAT reports success for an exchange but replaces the file.
-            Ok(()) if staged.symlink_metadata().is_err() => return Ok(true),
+            Ok(())
+                if staged
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(true);
+            }
             v => v,
         }
     } else {
