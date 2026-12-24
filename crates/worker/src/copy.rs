@@ -569,16 +569,32 @@ fn read_link_at(dir: &OwnedFd, name: &OsStr) -> Result<OsString> {
     Ok(OsString::from_vec(buf))
 }
 
+/// FAT and exFAT keep no executable bit: every file there looks executable.
+fn keeps_modes(dir: &OwnedFd) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the descriptor is open and fstatfs fills the struct when it
+    // returns 0. The name in it ends with a zero byte.
+    let kind = unsafe {
+        if libc::fstatfs(dir.as_raw_fd(), info.as_mut_ptr()) != 0 {
+            return true;
+        }
+        let info = info.assume_init();
+        CStr::from_ptr(info.f_fstypename.as_ptr()).to_owned()
+    };
+    !matches!(kind.to_bytes(), b"msdos" | b"exfat")
+}
+
 /// A folder tree opened once, read only through descriptors.
 pub(crate) struct Tree {
     root: OwnedFd,
+    modes: bool,
 }
 
 impl Tree {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        Ok(Self {
-            root: open_root(path)?,
-        })
+        let root = open_root(path)?;
+        let modes = keeps_modes(&root);
+        Ok(Self { root, modes })
     }
 
     fn meta(&self, rel: &Path) -> Result<Option<Meta>> {
@@ -733,7 +749,9 @@ struct Content {
 impl Content {
     fn at(&self, dir: &OwnedFd, name: &OsStr) -> bool {
         stat_at(dir, name).is_ok_and(|meta| {
-            meta.is_some_and(|m| m.is_file() && m.size == self.size && m.exec() == self.exec)
+            meta.is_some_and(|m| {
+                m.is_file() && m.size == self.size && (m.exec() == self.exec || !keeps_modes(dir))
+            })
         }) && hash_at(dir, name).is_ok_and(|hash| hash == self.hash)
     }
 }
@@ -754,7 +772,8 @@ fn same_file(a: &Tree, am: &Meta, b: &Tree, bm: &Meta, rel: &Path) -> Result<boo
             if am.same_stat(bm) {
                 return Ok(true);
             }
-            if am.size != bm.size || am.exec() != bm.exec() || am.size > MAX_CONTENT {
+            let modes = a.modes && b.modes;
+            if am.size != bm.size || (modes && am.exec() != bm.exec()) || am.size > MAX_CONTENT {
                 return Ok(false);
             }
             Ok(a.hash(rel)? == b.hash(rel)?)
@@ -1071,7 +1090,10 @@ fn spare_name() -> OsString {
 }
 
 fn unsupported(error: &anyhow::Error) -> bool {
-    matches!(errno(error), Some(libc::ENOTSUP | libc::EINVAL))
+    matches!(
+        errno(error),
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL)
+    )
 }
 
 /// New content and whether it is executable, or nothing for a deletion.
@@ -1132,7 +1154,9 @@ fn exchange(dir: &OwnedFd, name: &OsStr, old: Option<&Content>, next: Next) -> R
         return Ok(());
     };
     // FAT reports success for an exchange but replaces the file.
-    if new.is_some() && stat_at(dir, &tmp)?.is_none() {
+    let displaced =
+        stat_at(dir, &tmp).with_context(|| format!("Cannot check {}", tmp.display()))?;
+    if new.is_some() && displaced.is_none() {
         return Ok(());
     }
     if old.at(dir, &tmp) {
@@ -1395,21 +1419,24 @@ mod tests {
             fs::write(layout.original.join("edited"), "first").unwrap();
             fs::write(layout.original.join("deleted"), "old").unwrap();
             create(&layout).unwrap();
-            fs::write(layout.work.join("edited"), "second").unwrap();
-            fs::write(layout.work.join("added"), "new").unwrap();
             fs::remove_file(layout.work.join("deleted")).unwrap();
-            let files: Vec<_> = changes(&layout)
-                .unwrap()
-                .0
-                .iter()
-                .map(|c| (c.path.clone(), c.digest.clone()))
-                .collect();
-            let result = apply(&layout, &files).unwrap();
-            assert!(result.skipped.is_empty(), "{kind}: {result:?} {files:?}");
-            let read = |name: &str| fs::read_to_string(layout.original.join(name)).ok();
-            assert_eq!(read("edited").as_deref(), Some("second"), "{kind}");
-            assert_eq!(read("added").as_deref(), Some("new"), "{kind}");
-            assert_eq!(read("deleted"), None, "{kind}");
+            // FAT and exFAT keep no executable bit, which must not look like
+            // an edit by the owner when a file is applied again.
+            for text in ["second", "third"] {
+                for name in ["edited", "added"] {
+                    let path = layout.work.join(name);
+                    let _ = fs::remove_file(&path);
+                    fs::write(path, text).unwrap();
+                }
+                let files = reviewed(&changes(&layout).unwrap().0);
+                let result = apply(&layout, &files).unwrap();
+                assert!(result.skipped.is_empty(), "{kind}: {result:?}");
+                for name in ["edited", "added"] {
+                    let path = layout.original.join(name);
+                    assert_eq!(fs::read_to_string(path).unwrap(), text, "{kind}");
+                }
+            }
+            assert!(!layout.original.join("deleted").exists(), "{kind}");
         }
     }
 
