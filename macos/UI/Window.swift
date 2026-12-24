@@ -526,6 +526,14 @@ private struct HelixDragRegion: NSViewRepresentable {
     @ObservedObject private var archive = HelixArchive.shared
     @FocusState private var focused: Bool
 
+    private var showingArchive: Bool { archive.browsing && !searching && !layout.editing }
+
+    private func showArchive(_ open: Bool) {
+        search(false)
+        layout.editing = false
+        archive.browsing = open
+    }
+
     private func search(_ open: Bool) {
         searching = open
         if open { layout.editing = false }
@@ -542,20 +550,13 @@ private struct HelixDragRegion: NSViewRepresentable {
                 }
                 Spacer(minLength: 0)
                 if !session.settingsOpen {
-                    HelixIconButton("magnifyingglass", "Search (⌘F)", selected: searching) { search(!searching) }
-                    HelixIconButton("waveform.path.ecg", "Now (⌘3)", selected: session.page == .now) {
-                        session.show(.now)
-                    }
-                    .disabled(!session.connected)
+                    HelixIconButton("magnifyingglass", "Search (⌘K)", selected: searching) { search(!searching) }
                     HelixIconButton("clock", "Schedules (⌘2)", selected: session.page == .scheduled) {
                         session.show(.scheduled)
                     }
                     .disabled(!session.connected)
-                    HelixIconButton("archivebox", "Archived Chats", selected: archive.browsing && !searching && !layout.editing) {
-                        let open = !archive.browsing || searching || layout.editing
-                        search(false)
-                        layout.editing = false
-                        archive.browsing = open
+                    HelixIconButton("archivebox", "Archived Chats (⌘4)", selected: showingArchive) {
+                        showArchive(!showingArchive)
                     }
                 }
                 if compact || !session.settingsOpen {
@@ -590,13 +591,18 @@ private struct HelixDragRegion: NSViewRepresentable {
             .helixMotion(HelixMotion.quick, value: session.settingsOpen)
         }
         .padding(.horizontal, 8)
-        .task(id: session.searchRequest) {
-            guard let request = session.searchRequest else { return }
-            search(true)
-            await Task.yield()
-            guard session.searchRequest == request, !Task.isCancelled else { return }
-            focused = true
-            session.searchRequest = nil
+        .task(id: session.sidebarRequest) {
+            guard let request = session.sidebarRequest else { return }
+            switch request {
+            case .search:
+                search(true)
+                await Task.yield()
+                guard session.sidebarRequest == request, !Task.isCancelled else { return }
+                focused = true
+            case .archive: showArchive(true)
+            case .toggleArchive: showArchive(!showingArchive)
+            }
+            session.sidebarRequest = nil
         }
     }
 

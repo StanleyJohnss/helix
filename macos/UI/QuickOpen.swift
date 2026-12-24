@@ -96,12 +96,12 @@ private struct HelixQuickItem: Identifiable {
                 add("Archive Chat", "", .archive) { session.archive(thread) }
             }
         }
-        add("Archived Chats", "", .archive) { session.browseArchive() }
+        add("Archived Chats", "⌘4", .archive) { session.showSidebar(.archive) }
         add("Customize Sidebar", "", .tune) { session.customizeSidebar() }
         if !session.settingsOpen { add("Toggle Sidebar", "⌘B", .sidebar) { session.sidebar.toggle() } }
         add("Toggle Browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
         add("Open File…", "⌘O", .file) { HelixBrowserBroker.shared.chooseFile() }
-        add("Find Chats", "⌘F", .search) { session.findChat() }
+        add("Find Chats", "⌘K", .search) { session.showSidebar(.search) }
         return items
     }
 

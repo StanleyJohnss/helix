@@ -392,9 +392,15 @@ enum HelixRestartError: LocalizedError {
             edit.addItem(withTitle: title, action: action, keyEquivalent: key)
         }
         edit.addItem(.separator())
-        edit.addItem(withTitle: "Find Chats", action: #selector(findChats), keyEquivalent: "f").target = self
+        edit.addItem(withTitle: "Find Chats", action: #selector(findChats), keyEquivalent: "k").target = self
+        let find = edit.addItem(withTitle: "Find Chats", action: #selector(findChats), keyEquivalent: "f")
+        find.target = self
+        find.isHidden = true
+        find.allowsKeyEquivalentWhenHidden = true
         let view = submenu("View")
-        view.addItem(withTitle: "Quick Open…", action: #selector(quickOpen), keyEquivalent: "k").target = self
+        let quick = view.addItem(withTitle: "Quick Open…", action: #selector(quickOpen), keyEquivalent: "K")
+        quick.target = self
+        quick.keyEquivalentModifierMask = [.command, .shift]
         let activity = view.addItem(withTitle: "Toggle Activity", action: #selector(toggleActivity), keyEquivalent: "i")
         activity.target = self
         activity.keyEquivalentModifierMask = [.option, .command]
@@ -406,8 +412,9 @@ enum HelixRestartError: LocalizedError {
         alternate.allowsKeyEquivalentWhenHidden = true
         view.addItem(withTitle: "Customize Sidebar…", action: #selector(customizeSidebar), keyEquivalent: "").target = self
         view.addItem(withTitle: "Chat", action: #selector(showChat), keyEquivalent: "1").target = self
-        view.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "2")
+        view.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "2").target = self
         view.addItem(withTitle: "Now", action: #selector(showNow), keyEquivalent: "3")
+        view.addItem(withTitle: "Archived Chats", action: #selector(archivedChats), keyEquivalent: "4").target = self
         view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Usage Details…", action: #selector(showUsage), keyEquivalent: "u")
@@ -590,8 +597,9 @@ enum HelixRestartError: LocalizedError {
 
     @objc private func showChat() { session.showChat() }
     @objc private func customizeSidebar() { session.customizeSidebar() }
-    @objc private func findChats() { session.findChat() }
-    @objc private func quickOpen() { showMain(); HelixQuickOpenState.shared.toggle() }
+    @objc private func findChats() { session.showSidebar(.search) }
+    @objc private func archivedChats() { session.showSidebar(.toggleArchive) }
+    @objc private func quickOpen() { session.openWindow(); HelixQuickOpenState.shared.toggle() }
     @objc private func toggleActivity() {
         guard session.current else { return }
         showMain()

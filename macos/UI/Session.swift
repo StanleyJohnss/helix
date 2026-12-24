@@ -267,7 +267,8 @@ extension Transport: HelixDocumentService {}
     @Published var rewindTarget: HelixRewindTarget?
     @Published var rewindReport: HelixRewindReport?
     @Published var sidebar = true
-    @Published var searchRequest: UUID?
+    enum SidebarRequest { case search, archive, toggleArchive }
+    @Published var sidebarRequest: SidebarRequest?
     @Published var controlsInset: CGFloat = 0
     private let pastes = HelixPastedFiles()
     let appearance = HelixAppearance()
@@ -814,11 +815,17 @@ extension Transport: HelixDocumentService {}
         }
     }
 
-    func findChat() {
+    func showSidebar(_ request: SidebarRequest) {
+        // Quick Open restores focus before the sidebar can take it.
+        if HelixQuickOpenState.shared.presented {
+            HelixQuickOpenState.shared.close { self.showSidebar(request) }
+            return
+        }
+        let showingChats = sidebar && !settingsOpen
         closeSettings()
         openWindow()
         sidebar = true
-        searchRequest = UUID()
+        sidebarRequest = request == .toggleArchive && !showingChats ? .archive : request
     }
 
     func customizeSidebar() {
@@ -826,14 +833,6 @@ extension Transport: HelixDocumentService {}
         openWindow()
         sidebar = true
         HelixLayout.shared.editing = true
-    }
-
-    func browseArchive() {
-        closeSettings()
-        openWindow()
-        sidebar = true
-        HelixLayout.shared.editing = false
-        HelixArchive.shared.browsing = true
     }
 
     func show(_ target: HelixPage, row: String? = nil) {
