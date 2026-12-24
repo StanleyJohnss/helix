@@ -6,9 +6,153 @@ use std::{ops::Range, rc::Rc};
 pub const LENGTH: usize = 8192;
 const NESTING: usize = 64;
 /// Functions that files spell with an `_xlfn.` prefix.
-const NEWER: [&str; 16] = [
-    "XLOOKUP", "XMATCH", "IFS", "IFNA", "CONCAT", "TEXTJOIN", "MAXIFS", "MINIFS", "SWITCH",
-    "STDEV.S", "STDEV.P", "RANK.EQ", "RANK.AVG", "UNIQUE", "LET", "SEQUENCE",
+const NEWER: &[&str] = &[
+    "ACOT",
+    "ACOTH",
+    "AGGREGATE",
+    "ARABIC",
+    "ARRAYTOTEXT",
+    "BASE",
+    "BETA.DIST",
+    "BETA.INV",
+    "BINOM.DIST",
+    "BINOM.DIST.RANGE",
+    "BINOM.INV",
+    "BITAND",
+    "BITLSHIFT",
+    "BITOR",
+    "BITRSHIFT",
+    "BITXOR",
+    "BYCOL",
+    "BYROW",
+    "CEILING.MATH",
+    "CEILING.PRECISE",
+    "CHISQ.DIST",
+    "CHISQ.DIST.RT",
+    "CHISQ.INV",
+    "CHISQ.INV.RT",
+    "CHISQ.TEST",
+    "CHOOSECOLS",
+    "CHOOSEROWS",
+    "COMBINA",
+    "CONCAT",
+    "CONFIDENCE.NORM",
+    "CONFIDENCE.T",
+    "COT",
+    "COTH",
+    "COVARIANCE.P",
+    "COVARIANCE.S",
+    "CSC",
+    "CSCH",
+    "DAYS",
+    "DECIMAL",
+    "DROP",
+    "ENCODEURL",
+    "ERF.PRECISE",
+    "ERFC.PRECISE",
+    "EXPAND",
+    "EXPON.DIST",
+    "F.DIST",
+    "F.DIST.RT",
+    "F.INV",
+    "F.INV.RT",
+    "F.TEST",
+    "FILTER",
+    "FILTERXML",
+    "FLOOR.MATH",
+    "FLOOR.PRECISE",
+    "FORECAST.ETS",
+    "FORECAST.ETS.CONFINT",
+    "FORECAST.ETS.SEASONALITY",
+    "FORECAST.ETS.STAT",
+    "FORECAST.LINEAR",
+    "FORMULATEXT",
+    "GAMMA",
+    "GAMMA.DIST",
+    "GAMMA.INV",
+    "GAMMALN.PRECISE",
+    "GAUSS",
+    "HSTACK",
+    "HYPGEOM.DIST",
+    "IFNA",
+    "IFS",
+    "IMCOSH",
+    "IMCOT",
+    "IMCSC",
+    "IMCSCH",
+    "IMSEC",
+    "IMSECH",
+    "IMSINH",
+    "IMTAN",
+    "ISFORMULA",
+    "ISOWEEKNUM",
+    "LAMBDA",
+    "LET",
+    "LOGNORM.DIST",
+    "LOGNORM.INV",
+    "MAXIFS",
+    "MINIFS",
+    "MODE.MULT",
+    "MODE.SNGL",
+    "MUNIT",
+    "NEGBINOM.DIST",
+    "NORM.DIST",
+    "NORM.INV",
+    "NORM.S.DIST",
+    "NORM.S.INV",
+    "NUMBERVALUE",
+    "PDURATION",
+    "PERCENTILE.EXC",
+    "PERCENTILE.INC",
+    "PERCENTRANK.EXC",
+    "PERCENTRANK.INC",
+    "PERMUTATIONA",
+    "PHI",
+    "POISSON.DIST",
+    "QUARTILE.EXC",
+    "QUARTILE.INC",
+    "RANDARRAY",
+    "RANK.AVG",
+    "RANK.EQ",
+    "RRI",
+    "SEC",
+    "SECH",
+    "SEQUENCE",
+    "SHEET",
+    "SHEETS",
+    "SKEW.P",
+    "SORT",
+    "SORTBY",
+    "STDEV.P",
+    "STDEV.S",
+    "SWITCH",
+    "T.DIST",
+    "T.DIST.2T",
+    "T.DIST.RT",
+    "T.INV",
+    "T.INV.2T",
+    "T.TEST",
+    "TAKE",
+    "TEXTAFTER",
+    "TEXTBEFORE",
+    "TEXTJOIN",
+    "TEXTSPLIT",
+    "TOCOL",
+    "TOROW",
+    "UNICHAR",
+    "UNICODE",
+    "UNIQUE",
+    "VAR.P",
+    "VAR.S",
+    "VSTACK",
+    "WEBSERVICE",
+    "WEIBULL.DIST",
+    "WRAPCOLS",
+    "WRAPROWS",
+    "XLOOKUP",
+    "XMATCH",
+    "XOR",
+    "Z.TEST",
 ];
 
 /// One corner: (index, is absolute). A missing axis means a whole row or column.
@@ -488,9 +632,19 @@ pub fn shift(source: &str, rows: i64, cols: i64) -> String {
     let mut out = String::with_capacity(source.len());
     for (token, span) in all {
         let text = &source[span];
-        let Token::Ref(r) = token else {
-            out.push_str(text);
-            continue;
+        let r = match token {
+            Token::Ref(r) => r,
+            // Another book or several sheets: the cells still move.
+            Token::Foreign if text.len() > 1 && text.contains('!') => {
+                let at = text.rfind('!').map_or(0, |i| i + 1);
+                out.push_str(&text[..at]);
+                out.push_str(&shift(&text[at..], rows, cols));
+                continue;
+            }
+            _ => {
+                out.push_str(text);
+                continue;
+            }
         };
         let prefix = text.rfind('!').map_or("", |i| &text[..=i]);
         let a = moved(r.a, rows, cols);
@@ -532,6 +686,10 @@ pub fn for_file(source: &str, table: Option<&str>) -> String {
             && NEWER.contains(&name.to_ascii_uppercase().as_str())
         {
             out.push_str("_xlfn.");
+            // These two have a second prefix.
+            if ["FILTER", "SORT"].contains(&name.to_ascii_uppercase().as_str()) {
+                out.push_str("_xlws.");
+            }
         }
         if let Token::Table(r) = &token
             && let Some(name) = r.table.as_deref().or(table)

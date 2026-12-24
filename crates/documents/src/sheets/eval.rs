@@ -275,6 +275,34 @@ impl<'a> Engine<'a> {
         if missing { Err(Stop::Need) } else { Ok(out) }
     }
 
+    /// Grids of values used element by element. Each keeps its written shape,
+    /// or for long ranges is cut where the longest one stops holding anything,
+    /// so that ranges of one size stay the same size.
+    pub fn aligned(&mut self, values: &[V]) -> Eval<Vec<Rc<Array>>> {
+        const WHOLE: u64 = 100_000;
+        let mut used = (1, 1);
+        for value in values {
+            if let V::Area(sheet, area) = value {
+                let (rows, cols) = self.extent(*sheet, *area);
+                used = (used.0.max(rows), used.1.max(cols));
+            }
+        }
+        values
+            .iter()
+            .map(|value| match value {
+                V::Area(sheet, area) => {
+                    let mut rows = (area.r2 - area.r1 + 1) as usize;
+                    let mut cols = (area.c2 - area.c1 + 1) as usize;
+                    if area.size() > WHOLE {
+                        (rows, cols) = (rows.min(used.0), cols.min(used.1));
+                    }
+                    self.spread(*sheet, *area, rows, cols)
+                }
+                other => self.grid(other),
+            })
+            .collect()
+    }
+
     /// An area or array as a grid, clipped to the used range.
     pub fn grid(&mut self, value: &V) -> Eval<Rc<Array>> {
         Ok(match value {
@@ -540,10 +568,7 @@ impl<'a> Engine<'a> {
             let value = op(self, &values)?;
             return self.keep(value).map(V::Val);
         }
-        let grids = args
-            .iter()
-            .map(|a| self.grid(a))
-            .collect::<Eval<Vec<_>>>()?;
+        let grids = self.aligned(args)?;
         let rows = grids.iter().map(|g| g.rows).max().unwrap_or(1);
         let cols = grids.iter().map(|g| g.cols).max().unwrap_or(1);
         if rows.saturating_mul(cols) > ARRAY {
@@ -620,8 +645,9 @@ impl<'a> Engine<'a> {
                 let mut left = self.eval(first, cx)?;
                 for (op, right) in rest {
                     let right = self.eval(right, cx)?;
-                    left =
-                        self.lift(&[left, right], cx, &mut |_, v| Ok(binary(op, &v[0], &v[1])))?;
+                    left = self.lift(&[left, right], cx, &mut |e, v| {
+                        Ok(binary(op, &v[0], &v[1], e.book.date1904))
+                    })?;
                 }
                 left
             }
@@ -653,7 +679,7 @@ fn whole_table(name: &str) -> Node {
     }))
 }
 
-fn binary(op: &str, a: &Val, b: &Val) -> Val {
+fn binary(op: &str, a: &Val, b: &Val, date1904: bool) -> Val {
     if let Val::Err(_) = a {
         return a.clone();
     }
@@ -679,7 +705,12 @@ fn binary(op: &str, a: &Val, b: &Val) -> Val {
             _ => order.is_ge(),
         });
     }
-    let (a, b) = match (funcs::to_number(a), funcs::to_number(b)) {
+    // A date written as text counts from the workbook's own first day.
+    let operand = |v: &Val| match v {
+        Val::Str(s) => funcs::parse_number(s, date1904).ok_or_else(|| "#VALUE!".into()),
+        other => funcs::to_number(other),
+    };
+    let (a, b) = match (operand(a), operand(b)) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return Val::Err(e),
     };

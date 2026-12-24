@@ -31,6 +31,13 @@ fn input(value: &Value) -> Result<Input> {
     Ok(match value {
         Value::Null => Input::Clear,
         Value::Bool(b) => Input::Bool(*b),
+        // A cell keeps 15 digits, so a longer whole number is an identifier.
+        Value::Number(n)
+            if n.as_i64()
+                .map_or(n.is_u64(), |n| n.unsigned_abs() > 999_999_999_999_999) =>
+        {
+            Input::Literal(n.to_string())
+        }
         Value::Number(n) => Input::Number(n.as_f64().context("That number is too large.")?),
         Value::String(s) => typed(s),
         _ => bail!("A cell takes a string, number, boolean or null."),

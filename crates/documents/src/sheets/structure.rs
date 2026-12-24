@@ -135,7 +135,7 @@ pub struct Moves {
 }
 
 impl Moves {
-    fn cell(&self, row: u32, col: u32) -> Option<(u32, u32)> {
+    pub fn cell(&self, row: u32, col: u32) -> Option<(u32, u32)> {
         Some((self.rows.point(row, ROWS)?, self.cols.point(col, COLS)?))
     }
 

@@ -158,7 +158,7 @@ struct Criterion {
 }
 
 impl Criterion {
-    fn new(v: &Val) -> Self {
+    fn new(v: &Val, date1904: bool) -> Self {
         let Val::Str(s) = v else {
             let value = if *v == Val::Empty {
                 Val::Num(0.0)
@@ -173,7 +173,7 @@ impl Criterion {
             .unwrap_or(("=", s));
         let value = if rest.is_empty() {
             Val::Empty
-        } else if let Some(n) = parse_number(rest, false) {
+        } else if let Some(n) = parse_number(rest, date1904) {
             Val::Num(n)
         } else if rest.eq_ignore_ascii_case("true") || rest.eq_ignore_ascii_case("false") {
             Val::Bool(rest.eq_ignore_ascii_case("true"))
@@ -288,7 +288,10 @@ fn select(e: &mut Engine, pairs: &[Node], cx: Context) -> Eval<Check<Selected>> 
     let mut ranges = Vec::new();
     for pair in pairs.chunks(2) {
         let range = e.eval(&pair[0], cx)?;
-        let criterion = Criterion::new(&scalar(e, &pair[1], cx)?);
+        if let V::Val(Val::Err(x)) = range {
+            return Ok(Err(x));
+        }
+        let criterion = Criterion::new(&scalar(e, &pair[1], cx)?, e.book.date1904);
         ranges.push((range, criterion));
     }
     let size = |v: &V| match v {
@@ -392,6 +395,9 @@ fn conditional(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V
             (e.eval(first, cx)?, selected)
         }
     };
+    if let V::Val(Val::Err(x)) = target {
+        return Ok(V::Val(Val::Err(x)));
+    }
     let all = check!(picked(e, &target, &selected)?);
     Ok(V::Val(match name {
         "SUMIF" | "SUMIFS" => number(all.iter().sum()),
@@ -565,6 +571,9 @@ fn lookup(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
         return Ok(V::Val(key));
     }
     let table = e.eval(&args[1], cx)?;
+    if let V::Val(Val::Err(x)) = table {
+        return Ok(V::Val(Val::Err(x)));
+    }
     let missing = || Ok(V::err("#N/A"));
     match name {
         "MATCH" => {
@@ -685,6 +694,14 @@ fn chars(v: &Val) -> Vec<char> {
     to_text(v).chars().collect()
 }
 
+/// `TEXT` of a number. A date outside the calendar is an error.
+fn shown(x: f64, code: &str, date1904: bool) -> Check<String> {
+    if format::is_date(code) && format::date(x, date1904).is_none() {
+        return Err("#VALUE!".into());
+    }
+    Ok(format::number(x, code, date1904))
+}
+
 const SINGLE: [&str; 28] = [
     "ABS",
     "INT",
@@ -785,7 +802,20 @@ fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
             if b == 0.0 {
                 return Ok(error("#DIV/0!"));
             }
-            number(format::round(a - b * (a / b).floor(), 12))
+            // Binary noise must not decide the quotient, as in 0.3 / 0.1.
+            let quotient = a / b;
+            let near = quotient.round();
+            let whole = if (quotient - near).abs() <= near.abs() * 1e-15 {
+                near
+            } else {
+                quotient.floor()
+            };
+            let rest = a - b * whole;
+            number(if rest.abs() <= a.abs() * 1e-15 {
+                0.0
+            } else {
+                rest
+            })
         }
         "POWER" => {
             args(2, 2)?;
@@ -799,8 +829,8 @@ fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
                 format::round(x, places)
             } else {
                 let scale = 10f64.powi(places);
-                // Cancel binary noise before cutting.
-                let scaled = format::round(x * scale, 9);
+                // Cancel binary noise before cutting, keeping 15 digits.
+                let scaled: f64 = format!("{:.14e}", x * scale).parse().unwrap_or(x * scale);
                 let cut = if name == "ROUNDUP" {
                     scaled.abs().ceil()
                 } else {
@@ -937,10 +967,10 @@ fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
             string(match &v[0] {
                 Val::Bool(_) => to_text(&v[0]),
                 Val::Str(s) => match parse_number(s, date1904) {
-                    Some(x) => format::number(x, &code, date1904),
+                    Some(x) => get!(shown(x, &code, date1904)),
                     None => format::text(s, &code),
                 },
-                other => format::number(get!(to_number(other)), &code, date1904),
+                other => get!(shown(get!(to_number(other)), &code, date1904)),
             })
         }
         "DATE" => {
@@ -1218,11 +1248,14 @@ pub fn call(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
         | "MINIFS" => conditional(e, name, args, cx)?,
         "SUMPRODUCT" => {
             let inner = Context { array: true, ..cx };
-            let mut grids = Vec::new();
+            let mut values = Vec::new();
             for arg in args {
-                let value = e.eval(arg, inner)?;
-                grids.push(e.grid(&value)?);
+                match e.eval(arg, inner)? {
+                    V::Val(Val::Err(x)) => return Ok(V::Val(Val::Err(x))),
+                    value => values.push(value),
+                }
             }
+            let grids = e.aligned(&values)?;
             let Some(shape) = grids.first().map(|g| (g.rows, g.cols)) else {
                 return Err(Stop::Unsupported);
             };

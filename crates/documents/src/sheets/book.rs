@@ -798,7 +798,7 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
                 }
                 let height = if hidden { Some(0.0) } else { height };
                 if let Some(height) = height.filter(|h| h.is_finite())
-                    && sheet.heights.len() < 20_000
+                    && (height == 0.0 || sheet.heights.len() < 20_000)
                 {
                     sheet.heights.insert(row, height);
                 }
