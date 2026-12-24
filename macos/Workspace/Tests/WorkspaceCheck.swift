@@ -49,6 +49,8 @@ private struct Failure: LocalizedError {
                 try await viewer(folder)
                 try await web()
                 try await paged(folder)
+                try entries(folder)
+                try await interface(folder)
                 if CommandLine.arguments.count > 1 { try await render(folder, into: CommandLine.arguments[1]) }
                 print("Workspace checks passed")
                 exit(0)
@@ -724,6 +726,133 @@ private struct Failure: LocalizedError {
         photo.stop()
     }
 
+    /// Address bar entries, sent attachments and the picture of an image area.
+    static func entries(_ folder: URL) throws {
+        let named = folder.appendingPathComponent("My report #2.pdf")
+        try Data("x".utf8).write(to: named)
+        func typed(_ text: String, _ path: String, _ place: String = "", line: Int = #line) throws {
+            let found = HelixDocumentAddress(typed: text)
+            try require(found == HelixDocumentAddress(path: path, location: place), "\(text): \(String(describing: found))", line: line)
+            try require(HelixBrowserSafety.destination(for: text) == nil, "\(text) left the Mac", line: line)
+        }
+        try typed("/tmp/a b/c.pdf#page=3", "/tmp/a b/c.pdf", "page=3")
+        try typed("  '/tmp/a b/c.txt' ", "/tmp/a b/c.txt")
+        try typed("\"/tmp/missing file\"", "/tmp/missing file")
+        try typed("~/notes.md", NSHomeDirectory() + "/notes.md")
+        try typed("file:///tmp/a%20b.txt", "/tmp/a b.txt")
+        try typed("file:///tmp/a b.pdf#page=2", "/tmp/a b.pdf", "page=2")
+        try typed("file://localhost/tmp/a", "/tmp/a")
+        try typed(named.path, named.path)
+        try typed(named.path + "#page=3", named.path, "page=3")
+        try typed(named.path.replacingOccurrences(of: " ", with: "\\ "), named.path)
+        for other in ["example.com/a", "what is /etc", "//host/x", "file://server/share", "/", "C++"] {
+            try require(HelixDocumentAddress(typed: other) == nil, "\(other) read as a file")
+        }
+        try require(HelixBrowserSafety.destination(for: "C++")?.host == "www.google.com"
+                    && HelixBrowserSafety.webURL("file:///etc/hosts") == nil, "search and page rules")
+
+        let sent = HelixSentFile.list(["a.docx", "b.pdf", "/old/queued.txt"], paths: ["/x/a.docx"])
+        try require(sent == [HelixSentFile(name: "a.docx", path: "/x/a.docx"), HelixSentFile(name: "b.pdf", path: nil),
+                             HelixSentFile(name: "queued.txt", path: "/old/queued.txt")], "sent files \(sent)")
+
+        let picture = folder.appendingPathComponent("wide.png")
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 30, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        try bitmap.representation(using: .png, properties: [:])!.write(to: picture)
+        let part = HelixPageViewer.crop(picture, to: CGRect(x: 0.25, y: 0.5, width: 0.5, height: 0.5))
+            .flatMap { NSBitmapImageRep(data: $0) }
+        try require(part?.pixelsWide == 20 && part?.pixelsHigh == 15, "crop \(String(describing: part))")
+    }
+
+    static func interface(_ folder: URL) async throws {
+        let broken = folder.appendingPathComponent("broken.pdf")
+        try Data("%PDF-1.7 cut off".utf8).write(to: broken)
+        var workspace = HelixWorkspace()
+        var tab = workspace.open(HelixDocumentAddress(path: broken.path))
+        var window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
+        try await wait("a corrupt PDF left an empty pane") {
+            if case .unreadable(let reason) = tab.load { return reason.contains("damaged") }
+            return false
+        }
+        window.close()
+        tab.stop()
+
+        // Live HTML counts what is visible.
+        let live = folder.appendingPathComponent("live.html")
+        try Data("""
+            <p>Apple and apple.</p><p hidden>apple</p><ul><li>APPLE</li><li>app<b>le</b></li></ul>
+            <script>const apple = 1</script>
+            """.utf8).write(to: live)
+        tab = workspace.open(HelixDocumentAddress(path: live.path))
+        await tab.settled()
+        window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
+        try await wait("live page") {
+            guard let web = find(WKWebView.self, in: window.contentView!) else { return false }
+            return (try? await run(web, "return document.readyState + document.querySelectorAll('li').length")) as? String == "complete2"
+        }
+        tab.find("apple", step: 1)
+        try await wait("live find \(tab.found)") { tab.found == "1 of 4" }
+        tab.find("apple", step: 1)
+        try await wait("live find next \(tab.found)") { tab.found == "2 of 4" }
+        window.close()
+        tab.stop()
+
+        // A cut off file says so at both ends, and find speaks only for what is shown.
+        var (text, _, shown, web) = try await page(folder, "big.log",
+            ["kind": "text", "language": "plaintext", "text": "one\ntwo", "truncated": true])
+        try require(try await run(web, """
+            return document.querySelector('.text-body').firstChild.textContent.startsWith('Only the beginning')
+                && document.querySelectorAll('.text-body .empty').length === 2
+            """) as? Bool == true, "truncation notice")
+        text.find("three", step: 1)
+        try await wait("partial find \(text.found)") { text.found == "No matches in the shown part" }
+        shown.close()
+        text.stop()
+
+        // A far jump fills the formula bar even while it has the keyboard; a chart and a picture can be picked.
+        let cells = ["A1": ["v": "first", "t": "s", "text": "first"], "A300": ["v": "far", "t": "s", "text": "far"]]
+        (tab, _, window, web) = try await page(folder, "c.xlsx",
+            ["kind": "xlsx", "styles": [[String: Any]](), "sheets": [["name": "Data", "rows": 300, "cols": 4, "cells": cells,
+                "charts": [["type": "column", "title": "Sales", "at": "B2:D9", "x": 60, "y": 20, "w": 200, "h": 120,
+                            "labels": ["North"], "series": [["name": "Units", "values": [7]]]]]]]])
+        try await run(web, """
+            V.view.paint();
+            const chart = document.querySelector('.float');
+            chart.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, button: 0}));
+            """)
+        try await wait("chart selection \(String(describing: tab.selection))") {
+            tab.selection?.at == "cells=Data!B2:D9" && tab.selection?.text.contains("North\t7") == true
+        }
+        try await run(web, "document.querySelector('.formula input').focus()")
+        tab.go(to: "cells=Data!A300")
+        try await wait("formula bar after a jump") {
+            (try? await run(web, "return document.querySelector('.formula input').value")) as? String == "far"
+        }
+        window.close()
+        tab.stop()
+
+        (tab, _, window, web) = try await page(folder, "c.docx",
+            ["kind": "docx", "page": [String: Any](), "blocks": [
+                ["i": 1, "type": "h", "level": 1, "runs": [["t": "See "], ["img": ["src": "x.png", "alt": "Logo", "w": 40, "h": 40]]]]]])
+        try await run(web, "document.querySelector('.paper img').dispatchEvent(new MouseEvent('click', {bubbles: true}))")
+        try await wait("picture selection") { tab.selection?.at == "p=1" && tab.selection?.text == "Picture: Logo" }
+        window.close()
+        tab.stop()
+
+        // An artifact tab is reused, never written down, and needs no file.
+        let store = folder.appendingPathComponent("artifacts")
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        workspace = HelixWorkspace()
+        workspace.restore(from: store)
+        var built = 0
+        for _ in 0..<2 { workspace.show(artifact: "a-1", title: "Plan") { built += 1; return { AnyView(EmptyView()) } } }
+        workspace.flush()
+        let again = HelixWorkspace()
+        again.restore(from: store)
+        try require(built == 1 && workspace.documents.count == 1 && workspace.selected?.name == "Plan"
+                    && again.documents.isEmpty && workspace.recents.isEmpty, "artifact tab")
+    }
+
     static func paged(_ folder: URL) async throws {
         let file = folder.appendingPathComponent("paged.pdf")
         pdf(file)
@@ -827,6 +956,62 @@ private struct Failure: LocalizedError {
         try data.write(to: url)
     }
 
+    /// Bars, a damaged PDF and a cut off file at the default and narrowest widths.
+    fileprivate static func states(_ folder: URL, _ output: URL, _ service: Service) async throws {
+        let memo = folder.appendingPathComponent("Long report.docx"), log = folder.appendingPathComponent("server.log")
+        let broken = folder.appendingPathComponent("Damaged.pdf")
+        for file in [memo, log] { try Data("x".utf8).write(to: file) }
+        try Data("%PDF-1.7 cut off".utf8).write(to: broken)
+        let previous = service.reply
+        defer { service.reply = previous }
+        service.reply = { cmd, args in
+            let path = args["path"] as? String ?? ""
+            if cmd == "document.edit" { throw Failure(errorDescription: "document changed") }
+            if cmd == "document.compare" {
+                return ["differences": [["at": "p=1", "label": "Paragraph 1", "revert": ["at": "p=1", "text": "Before"]]]]
+            }
+            var reply: [String: Any] = ["document": ["id": "d", "version": "2", "reviewed": "1", "editable": true],
+                                        "comments": [[String: Any]](), "versions": [version("1", "user"), version("2", "astra")]]
+            if path.hasSuffix("docx") {
+                reply["model"] = ["kind": "docx", "page": [String: Any](), "approximate": ["Text boxes are not placed."],
+                                  "blocks": [["i": 1, "type": "p", "runs": [["t": "Revenue grew by twelve percent."]]]]]
+            }
+            if path.hasSuffix("log") {
+                reply["model"] = ["kind": "text", "language": "plaintext", "text": "first line\nsecond line", "truncated": true]
+                reply["versions"] = [version("1", "user")]
+            }
+            return reply
+        }
+        for width in [560.0, 380.0, 336.0] {
+            for dark in [false, true] {
+                for (scene, file) in [("review", memo), ("cut", log), ("damaged", broken)] {
+                    let workspace = HelixWorkspace()
+                    workspace.service = service
+                    let tab = workspace.open(HelixDocumentAddress(path: file.path))
+                    await tab.settled()
+                    let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in })
+                        .background(Color.helixSidebar).environment(\.colorScheme, dark ? .dark : .light),
+                        width: width, height: 560)
+                    window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                    if scene == "review" {
+                        tab.edit([["at": "p=1", "text": "typed"]])
+                        await tab.settled()
+                    }
+                    if scene == "cut" {
+                        try await wait("cut page") { !tab.position.isEmpty }
+                        tab.finding = true
+                        tab.find("absent", step: 1)
+                    }
+                    try await Task.sleep(for: .milliseconds(1200))
+                    try await snapshot(window.contentView!, to: output.appendingPathComponent(
+                        "state-\(scene)-\(Int(width))-\(dark ? "dark" : "light").png"))
+                    window.close()
+                    tab.stop()
+                }
+            }
+        }
+    }
+
     static func render(_ folder: URL, into path: String) async throws {
         let output = URL(fileURLWithPath: path)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
@@ -872,6 +1057,7 @@ private struct Failure: LocalizedError {
                          quote: "Revenue grew by twelve percent while costs stayed flat"),
             HelixContext(url: "https://example.com/pricing", title: "Pricing", at: "text=Per seat")
         ]
+        try await states(folder, output, service)
         for width in [1280.0, 540.0] {
             for dark in [false, true] {
                 for scene in ["pdf", "sheet", "word", "start"] {
