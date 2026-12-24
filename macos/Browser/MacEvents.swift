@@ -55,9 +55,40 @@ import Carbon.HIToolbox
         return (name, CGKeyCode(code), try flags(request))
     }
 
+    /// The key that produces a character in a keyboard layout. Key codes name
+    /// positions on a US keyboard: code 0 is A there and Q on a French one.
+    static func code(for character: String, in layout: Data, command: Bool) -> CGKeyCode? {
+        layout.withUnsafeBytes { bytes in
+            guard let keys = bytes.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
+            // Some layouts switch to other letters while Command is down.
+            let modifiers = command ? UInt32(cmdKey >> 8) : 0
+            return (0..<CGKeyCode(128)).first { code in
+                var dead: UInt32 = 0, length = 0
+                var text = [UniChar](repeating: 0, count: 4)
+                let status = UCKeyTranslate(keys, code, UInt16(kUCKeyActionDown), modifiers, UInt32(LMGetKbdType()),
+                                            OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, text.count, &length, &text)
+                return status == noErr && String(utf16CodeUnits: text, count: length) == character
+            }
+        }
+    }
+
+    /// The current layout, then the Latin one that macOS uses for shortcuts in
+    /// layouts without Latin letters.
+    private static func code(for character: String, command: Bool) -> CGKeyCode? {
+        for source in [TISCopyCurrentKeyboardLayoutInputSource(), TISCopyCurrentASCIICapableKeyboardLayoutInputSource()] {
+            guard let source = source?.takeRetainedValue(),
+                  let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { continue }
+            let layout = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+            if let code = code(for: character, in: layout, command: command) { return code }
+        }
+        return nil
+    }
+
     func press(_ request: [String: Any]) throws {
         let key = try Self.key(request)
-        try keyboard(code: key.code, flags: key.flags, text: [])
+        let typed = key.name.count == 1 && key.name != " "
+            ? Self.code(for: key.name, command: key.flags.contains(.maskCommand)) : nil
+        try keyboard(code: typed ?? key.code, flags: key.flags, text: [])
     }
 
     func insert(_ text: String) throws {
