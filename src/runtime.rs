@@ -657,16 +657,47 @@ async fn execute_turn(
         } else if !answered(output) && request_answer(db, r, &app.root)? {
             return Ok(true);
         } else {
+            keep_long_answer(db, r, &app.root)?;
             finish(db, &r.id, "completed", None)?;
         }
         Ok(false)
     })
 }
 
+/// An agent's result carries the start of its answer. Archive a longer one as
+/// a file, which its parent can read.
+fn keep_long_answer(db: &Connection, r: &Run, root: &Path) -> Result<()> {
+    if r.parent.is_some()
+        && let Some(answer) = store::last_answer(db, &r.id)?
+        && answer.len() > store::SUMMARY
+    {
+        r.history(db, root)
+            .archive_bytes(store::ANSWER, answer.as_bytes(), "answer", false)?;
+    }
+    Ok(())
+}
+
 struct TurnResults {
     results: Vec<Value>,
     observed: Vec<Observation>,
     wait_note: Option<String>,
+}
+
+/// MCP servers repeat structured content as text for older clients. Replay
+/// needs it once. Scripts and the timeline keep the complete result.
+fn single_copy(result: &mut Value) {
+    if result["structuredContent"].is_null() {
+        return;
+    }
+    let mut text = result["text"].take();
+    for part in text.as_array_mut().into_iter().flatten() {
+        if serde_json::from_str::<Value>(s(part))
+            .is_ok_and(|copy| copy == result["structuredContent"])
+        {
+            *part = json!("[Same as structuredContent]");
+        }
+    }
+    result["text"] = text;
 }
 
 fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
@@ -695,6 +726,9 @@ fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
             wait_note = result["wait_note"].as_str().map(str::to_owned);
         }
 
+        if name == "extensions" {
+            single_copy(&mut result);
+        }
         // Move large strings into their final slots. json! serializes its
         // arguments by reference, which would copy the image at each level.
         let mut item = json!({"type":"function_call_output","call_id":row.get_ref(0)?.as_str()?});
@@ -921,6 +955,37 @@ mod tests {
         assert_eq!(meta, json!({"source_id":"one","mime_type":"image/png"}));
         assert_eq!(first.observed, capture("two", "AQ==")?.observed);
         assert_ne!(first.observed, capture("three", "Ag==")?.observed);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_sends_structured_mcp_content_once() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args);")?;
+        let data = json!({"rows":[{"step":"settleQueue","ms":8462}]});
+        // Servers repeat structured content as text for older clients.
+        let result = json!({"ok":true,"structuredContent":data,
+            "text":["Two notes.", serde_json::to_string_pretty(&data)?]});
+        let replay = |name: &str, result: &Value| -> Result<Value> {
+            db.execute("DELETE FROM calls", [])?;
+            db.execute(
+                "INSERT INTO calls VALUES('t','call',?,?,'{}')",
+                params![result.to_string(), name],
+            )?;
+            let turn = turn_results(&db, "t")?;
+            Ok(serde_json::from_str(s(&turn.results[0]["output"]))?)
+        };
+        let sent = replay("extensions", &result)?;
+        assert_eq!(sent["structuredContent"], data);
+        assert_eq!(
+            sent["text"],
+            json!(["Two notes.", "[Same as structuredContent]"])
+        );
+        // Text that says anything else stays, and so do other tools' results.
+        let mut other = result.clone();
+        other["text"][1] = json!("{\"rows\":[]}");
+        assert_eq!(replay("extensions", &other)?, other);
+        assert_eq!(replay("workspace", &result)?, result);
         Ok(())
     }
 

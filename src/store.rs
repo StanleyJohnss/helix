@@ -558,6 +558,19 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
     Ok(())
 }
 
+/// Bytes of an agent's answer that its result includes.
+pub const SUMMARY: usize = 8192;
+/// The source key of a longer answer.
+pub const ANSWER: &str = "answer";
+
+pub fn last_answer(db: &Connection, run: &str) -> Result<Option<String>> {
+    find(
+        db,
+        "SELECT text FROM events WHERE run=? AND kind='assistant' ORDER BY id DESC LIMIT 1",
+        [run],
+    )
+}
+
 pub fn child_result(db: &Connection, run: &str, mut result: Value) -> Result<()> {
     let row = one(
         db,
@@ -565,15 +578,18 @@ pub fn child_result(db: &Connection, run: &str, mut result: Value) -> Result<()>
         [run],
     )?;
     if let Some(parent) = row[0].as_str() {
-        let summary = find(
-            db,
-            "SELECT text FROM events WHERE run=? AND kind='assistant' ORDER BY id DESC LIMIT 1",
-            [run],
-        )?;
+        let summary = last_answer(db, run)?;
         result["child"] = json!(run);
         result["status"] = row[1].clone();
         result["error"] = row[2].clone();
-        result["summary"] = json!(summary.map(|t| clip(&t, 8192)));
+        if summary.as_ref().is_some_and(|text| text.len() > SUMMARY) {
+            result["source_id"] = json!(find(
+                db,
+                "SELECT id FROM memory_blocks WHERE run=? AND event_key=? AND kind='file'",
+                params![run, ANSWER],
+            )?);
+        }
+        result["summary"] = json!(summary.map(|t| clip(&t, SUMMARY)));
         event(db, parent, "job", "Agent finished", result.clone())?;
         notify(db, parent, &format!("child:{run}"), "child", &result)?;
     }
