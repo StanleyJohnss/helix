@@ -315,6 +315,37 @@ struct Ctx<'a> {
     names: HashSet<String>,
 }
 
+/// Where the first cell of a rule's ranges goes. Its relative references are
+/// offsets that every cell of the ranges shares.
+#[derive(Clone, Copy)]
+struct Rebase {
+    old: (u32, u32),
+    new: (u32, u32),
+    /// The far corner of the ranges before the edit.
+    last: (u32, u32),
+}
+
+fn wrap(value: i64, max: u32) -> u32 {
+    (value - 1).rem_euclid(i64::from(max)) as u32 + 1
+}
+
+/// The offset to a relative part, taken from the furthest cell of the range
+/// whose own position and target both survive.
+fn relative(
+    value: u32,
+    (old, new, last): (u32, u32, u32),
+    own: Option<&Axis>,
+    target: Option<&Axis>,
+    max: u32,
+) -> Option<u32> {
+    let at = |axis: Option<&Axis>, i: u32| axis.map_or(Some(i), |a| a.point(i, max));
+    (old..=last.max(old)).rev().take(2_000_000).find_map(|k| {
+        let seen = wrap(i64::from(value) + i64::from(k - old), max);
+        let (k, seen) = (at(own, k)?, at(target, seen)?);
+        Some(wrap(i64::from(new) + i64::from(seen) - i64::from(k), max))
+    })
+}
+
 struct Adjusted {
     text: String,
     /// The result may differ, so it has to be calculated again.
@@ -322,6 +353,71 @@ struct Adjusted {
 }
 
 impl Ctx<'_> {
+    fn rule_reference(&self, r: &Reference, home: usize, rule: Rebase, source: &str) -> String {
+        let target = match &r.sheet {
+            Some(name) => self.book.sheet_index(name),
+            None => Some(home),
+        };
+        let own = self.plan.get(&home);
+        let other = target.and_then(|t| self.plan.get(&t));
+        if own.is_none() && other.is_none() {
+            return source.to_owned();
+        }
+        let corner = |c: formula::Corner, high: bool| {
+            let axis = |part: Option<(u32, bool)>,
+                        anchors: (u32, u32, u32),
+                        own: Option<&Axis>,
+                        other: Option<&Axis>,
+                        max: u32| {
+                let Some((value, absolute)) = part else {
+                    return Some(None);
+                };
+                let moved = if !absolute {
+                    relative(value, anchors, own, other, max)?
+                } else if let Some(axis) = other {
+                    match axis.point(value, max) {
+                        Some(moved) => moved,
+                        // An end of a range closes up over what was deleted.
+                        None if r.b.is_some() => axis
+                            .point(axis.survivor(value), max)?
+                            .saturating_sub(u32::from(high))
+                            .max(1),
+                        None => return None,
+                    }
+                } else {
+                    value
+                };
+                Some(Some((moved, absolute)))
+            };
+            Some(formula::Corner {
+                row: axis(
+                    c.row,
+                    (rule.old.0, rule.new.0, rule.last.0),
+                    own.map(|m| &m.rows),
+                    other.map(|m| &m.rows),
+                    ROWS,
+                )?,
+                col: axis(
+                    c.col,
+                    (rule.old.1, rule.new.1, rule.last.1),
+                    own.map(|m| &m.cols),
+                    other.map(|m| &m.cols),
+                    COLS,
+                )?,
+            })
+        };
+        let prefix = source.rfind('!').map_or("", |i| &source[..=i]);
+        let first = corner(r.a, false);
+        let second = r.b.map(|b| corner(b, true));
+        match (first, second) {
+            (Some(a), None) => format!("{prefix}{}", formula::render(a)),
+            (Some(a), Some(Some(b))) => {
+                format!("{prefix}{}:{}", formula::render(a), formula::render(b))
+            }
+            _ => format!("{prefix}#REF!"),
+        }
+    }
+
     fn reference(&self, r: &Reference, home: Option<usize>, source: &str) -> (String, bool) {
         let target = match &r.sheet {
             Some(name) => self.book.sheet_index(name),
@@ -415,6 +511,16 @@ impl Ctx<'_> {
 
     /// Moves every reference in a formula written on sheet `home`.
     fn formula(&self, text: &str, home: Option<usize>, at: Option<Key>) -> Result<Adjusted> {
+        self.rewritten(text, home, at, None)
+    }
+
+    fn rewritten(
+        &self,
+        text: &str,
+        home: Option<usize>,
+        at: Option<Key>,
+        rule: Option<Rebase>,
+    ) -> Result<Adjusted> {
         let tokens = formula::tokens(text)
             .ok()
             .with_context(|| format!("The formula ={text} can't be read, so it can't be moved."))?;
@@ -425,7 +531,10 @@ impl Ctx<'_> {
         for (token, span) in tokens {
             let source = &text[span];
             let (new, affected) = match &token {
-                Token::Ref(r) => self.reference(r, home, source),
+                Token::Ref(r) => match (rule, home) {
+                    (Some(rule), Some(home)) => (self.rule_reference(r, home, rule, source), false),
+                    _ => self.reference(r, home, source),
+                },
                 Token::Table(r) => self.table(r, at, source),
                 Token::Name(_, name) => {
                     let name = name.to_lowercase();
@@ -561,6 +670,19 @@ impl<'t> Part<'t> {
         Ok(quick_xml::escape::unescape(raw)?.into_owned())
     }
 
+    /// Moves the references held in attributes of an element.
+    fn relink(&mut self, ctx: &Ctx, i: usize, names: &[&str], home: Option<usize>) -> Result<()> {
+        let mut attrs = Vec::new();
+        for &name in names {
+            if let Some(old) = self.elements[i].attr(name) {
+                let new = ctx.formula(&old, home, None)?.text;
+                attrs.push((name, Some(new)));
+            }
+        }
+        self.set(i, &attrs);
+        Ok(())
+    }
+
     fn set_content(&mut self, i: usize, value: &str) {
         let e = self.elements[i];
         let range = e.body..e.close;
@@ -577,6 +699,21 @@ impl<'t> Part<'t> {
             tag.set(k, v.clone());
         }
         self.edits.push((e.start..e.body, tag.write(e.empty())));
+    }
+
+    /// An element with the changes already made inside it, which are taken
+    /// off the list.
+    fn taken(&mut self, i: usize) -> String {
+        let e = self.elements[i];
+        let (inside, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.edits)
+            .into_iter()
+            .partition(|(r, _)| r.start >= e.start && r.end <= e.end);
+        self.edits = rest;
+        let inside = inside
+            .into_iter()
+            .map(|(r, new)| (r.start - e.start..r.end - e.start, new))
+            .collect();
+        splice::apply(&self.text[e.span()], inside)
     }
 
     fn remove(&mut self, i: usize) {
@@ -834,38 +971,32 @@ fn rule(part: &mut Part, ctx: &Ctx, index: usize, block: usize, list: Option<usi
     let anchor = old
         .iter()
         .fold((ROWS, COLS), |a, r| (a.0.min(r.r1), a.1.min(r.c1)));
-    // How far the first cell is from the first cell that survives, and after.
-    let (mut before, mut after) = ((0i64, 0i64), (0i64, 0i64));
+    let last = old
+        .iter()
+        .fold((1, 1), |a, r| (a.0.max(r.r2), a.1.max(r.c2)));
+    let mut top = anchor;
     if let Some(m) = moves {
         let new = m.list(&value)?;
         if new.is_empty() && !old.is_empty() {
             part.remove(block);
             return Ok(());
         }
-        let first = (m.rows.survivor(anchor.0), m.cols.survivor(anchor.1));
-        let image = m.cell(first.0, first.1).unwrap_or(anchor);
-        let top = new
+        top = new
             .iter()
             .fold((ROWS, COLS), |a, r| (a.0.min(r.r1), a.1.min(r.c1)));
-        let gap = |a: u32, b: u32| i64::from(a) - i64::from(b);
-        before = (gap(first.0, anchor.0), gap(first.1, anchor.1));
-        after = (gap(top.0, image.0), gap(top.1, image.1));
         match list {
             Some(i) if new != old => part.set_content(i, &names(&new)),
             None if new != old => part.set(block, &[("sqref", Some(names(&new)))]),
             _ => {}
         }
     }
+    let rebase = Rebase {
+        old: anchor,
+        new: top,
+        last,
+    };
     let adjust = |text: &str| -> Result<String> {
-        let mut text = text.to_owned();
-        if before != (0, 0) {
-            text = formula::shift(&text, before.0, before.1);
-        }
-        text = ctx.formula(&text, Some(index), None)?.text;
-        if after != (0, 0) {
-            text = formula::shift(&text, after.0, after.1);
-        }
-        Ok(text)
+        Ok(ctx.rewritten(text, Some(index), None, Some(rebase))?.text)
     };
     for i in part.inside(block).collect::<Vec<_>>() {
         match part.local(i) {
@@ -901,6 +1032,8 @@ fn worksheet(
     let moves = ctx.plan.get(&index);
     let sheet = &ctx.book.sheets[index].name;
     let mut skip = 0;
+    // A view that lost a split keeps one selection, in the pane that is left.
+    let mut panes: Option<(usize, usize, Option<&str>)> = None;
     for i in 1..part.elements.len() {
         let e = part.elements[i];
         if e.start < skip {
@@ -947,7 +1080,9 @@ fn worksheet(
             }
             ("hyperlink", _) => {
                 let mut attrs = Vec::new();
-                if let Some(location) = e.attr("location")
+                // With a relationship it is a fragment of that address.
+                if e.rel().is_none()
+                    && let Some(location) = e.attr("location")
                     && let Ok(new) = ctx.formula(&location, Some(index), None)
                 {
                     attrs.push(("location", Some(new.text)));
@@ -961,6 +1096,9 @@ fn worksheet(
                     }
                 }
                 part.set(i, &attrs);
+            }
+            ("controlPr", _) => {
+                part.relink(ctx, i, &["linkedCell", "listFillRange"], Some(index))?;
             }
             (_, None) => {}
             ("oleObjects" | "controls" | "scenarios" | "dataConsolidate", _) => {
@@ -1022,6 +1160,11 @@ fn worksheet(
                 }
             }
             ("selection", Some(m)) => {
+                let view = panes.filter(|p| p.0 == part.parents[i]);
+                if view.is_some_and(|p| p.1 != i) {
+                    part.remove(i);
+                    continue;
+                }
                 let new = e
                     .attr("sqref")
                     .map(|v| m.list(&v))
@@ -1032,14 +1175,15 @@ fn worksheet(
                     let (r, c) = m.cell(a.0, a.1).unwrap_or(a);
                     book::cell_name(r, c)
                 });
-                match (new, active) {
-                    (Some(new), active) => {
-                        part.set(i, &[("sqref", Some(names(&new))), ("activeCell", active)])
-                    }
-                    (None, active) => {
-                        part.set(i, &[("sqref", active.clone()), ("activeCell", active)])
-                    }
+                let sqref = match &new {
+                    Some(new) => Some(names(new)),
+                    None => active.clone(),
+                };
+                let mut attrs = vec![("sqref", sqref), ("activeCell", active)];
+                if let Some((.., pane)) = view {
+                    attrs.push(("pane", pane.map(str::to_owned)));
                 }
+                part.set(i, &attrs);
             }
             ("pane", Some(m)) => {
                 if !e.attr("state").is_some_and(|s| s.starts_with("frozen")) {
@@ -1052,6 +1196,24 @@ fn worksheet(
                 };
                 let x = split("xSplit", &m.cols, COLS);
                 let y = split("ySplit", &m.rows, ROWS);
+                let had = |name: &str| e.attr(name).is_some_and(|v| v != "0");
+                let left = match (x, y) {
+                    (Some(_), None) => Some("topRight"),
+                    (None, Some(_)) => Some("bottomLeft"),
+                    _ => None,
+                };
+                let lost = (had("xSplit") && x.is_none()) || (had("ySplit") && y.is_none());
+                if lost {
+                    let view = part.parents[i];
+                    let active = e.attr("activePane");
+                    let selections = || part.inside(view).filter(|&j| part.local(j) == "selection");
+                    let kept = selections()
+                        .find(|&j| part.elements[j].attr("pane") == active)
+                        .or_else(|| selections().last());
+                    if let Some(kept) = kept {
+                        panes = Some((view, kept, left));
+                    }
+                }
                 if x.is_none() && y.is_none() {
                     part.remove(i);
                     continue;
@@ -1063,6 +1225,12 @@ fn worksheet(
                         ("xSplit", x.map(|x| x.to_string())),
                         ("ySplit", y.map(|y| y.to_string())),
                         ("topLeftCell", Some(corner)),
+                        (
+                            "activePane",
+                            left.filter(|_| lost)
+                                .map(str::to_owned)
+                                .or_else(|| e.attr("activePane")),
+                        ),
                     ],
                 );
             }
@@ -1165,7 +1333,7 @@ fn table_part(text: &str, ctx: &Ctx, name: &str, sheet: usize) -> Result<Option<
             .columns
             .iter()
             .map(|(name, was)| match was.and_then(|i| columns.get(i)) {
-                Some(&i) => text[part.elements[i].span()].to_owned(),
+                Some(&i) => part.taken(i),
                 None => {
                     id += 1;
                     format!("<{prefix}tableColumn id=\"{id}\" name=\"{name}\"/>")
@@ -1184,10 +1352,18 @@ fn table_part(text: &str, ctx: &Ctx, name: &str, sheet: usize) -> Result<Option<
     Ok(part.finish())
 }
 
-/// Moves what floats over the sheet. Anchors count from zero.
-fn drawing(text: &str, moves: &Moves) -> Result<Option<String>> {
+/// Moves what floats over the sheet, if the sheet moves, and the cells its
+/// shapes show. Anchors count from zero.
+fn drawing(
+    text: &str,
+    ctx: &Ctx,
+    home: Option<usize>,
+    moves: Option<&Moves>,
+) -> Result<Option<String>> {
     let mut part = Part::new(text)?;
     for i in 1..part.elements.len() {
+        part.relink(ctx, i, &["textlink"], home)?;
+        let Some(moves) = moves else { continue };
         if !matches!(part.local(i), "twoCellAnchor" | "oneCellAnchor")
             || part.elements[i].attr("editAs").as_deref() == Some("absolute")
         {
@@ -1265,6 +1441,36 @@ fn notes(text: &str, moves: &Moves, name: &str) -> Result<(Option<String>, bool)
         }
     }
     Ok((part.finish(), all > 0 && all == gone))
+}
+
+/// The cells a form control is tied to.
+fn control(text: &str, ctx: &Ctx, home: usize) -> Result<Option<String>> {
+    let mut part = Part::new(text)?;
+    for i in 0..part.elements.len() {
+        let names = ["fmlaLink", "fmlaRange", "fmlaTxbx", "fmlaGroup"];
+        part.relink(ctx, i, &names, Some(home))?;
+    }
+    Ok(part.finish())
+}
+
+/// The same, as the drawn form of a control repeats them.
+fn vml_links(text: &str, ctx: &Ctx, home: usize) -> Result<Option<String>> {
+    let mut out = text.to_owned();
+    for tag in ["FmlaLink", "FmlaRange", "FmlaTxbx", "FmlaGroup"] {
+        let (open, close) = (format!("<x:{tag}>"), format!("</x:{tag}>"));
+        let mut from = 0;
+        while let Some(found) = out[from..].find(&open) {
+            let start = from + found + open.len();
+            let Some(length) = out[start..].find(&close) else {
+                break;
+            };
+            let old = quick_xml::escape::unescape(&out[start..start + length])?;
+            let new = xml::escape(&ctx.formula(&old, Some(home), None)?.text);
+            out.replace_range(start..start + length, &new);
+            from = start + new.len();
+        }
+    }
+    Ok((out != text).then_some(out))
 }
 
 /// Comment boxes. VML is often not well formed, so it is read as text.
@@ -1443,18 +1649,37 @@ pub fn apply(bytes: &[u8], list: &[Structural]) -> Result<Vec<u8>> {
     let mut affected = HashSet::new();
     let mut headers = BTreeMap::new();
     for (index, sheet) in book.sheets.iter().enumerate() {
+        let path = sheet.part.clone();
+        let links = book::rels(&mut source.package, &path)?;
+        let linked = |kind: &'static str| links.iter().filter(move |l| l.1 == kind);
+        let moves = ctx.plan.get(&index);
+        for link in linked("drawing") {
+            rewrite(&mut source, &mut out, &link.2, |text| {
+                drawing(text, &ctx, Some(index), moves)
+            })?;
+        }
         if sheet.part.contains("chartsheets/") {
             continue;
         }
-        let path = sheet.part.clone();
-        let links = book::rels(&mut source.package, &path)?;
         rewrite(&mut source, &mut out, &path, |text| {
             worksheet(text, &ctx, index, &mut affected)
         })?;
-        let Some(moves) = ctx.plan.get(&index) else {
+        for link in linked("ctrlProp") {
+            rewrite(&mut source, &mut out, &link.2, |text| {
+                control(text, &ctx, index)
+            })?;
+        }
+        // Comment boxes move first, then whatever controls point at.
+        for link in linked("vmlDrawing") {
+            rewrite(&mut source, &mut out, &link.2, |text| {
+                let moved = moves.and_then(|m| vml(text, m));
+                let linked = vml_links(moved.as_deref().unwrap_or(text), &ctx, index)?;
+                Ok(linked.or(moved))
+            })?;
+        }
+        let Some(moves) = moves else {
             continue;
         };
-        let linked = |kind: &'static str| links.iter().filter(move |l| l.1 == kind);
         for link in linked("table") {
             let text = source.package.read(&link.2)?;
             let root = xml::parse(&text)?;
@@ -1464,9 +1689,6 @@ pub fn apply(bytes: &[u8], list: &[Structural]) -> Result<Vec<u8>> {
             rewrite(&mut source, &mut out, &link.2, |text| {
                 table_part(text, &ctx, name, index)
             })?;
-        }
-        for link in linked("drawing") {
-            rewrite(&mut source, &mut out, &link.2, |text| drawing(text, moves))?;
         }
         for (kind, element) in [
             ("comments", "comment"),
@@ -1483,9 +1705,6 @@ pub fn apply(bytes: &[u8], list: &[Structural]) -> Result<Vec<u8>> {
                     drop_part(&mut source, &mut out, &path, &link.2)?;
                 }
             }
-        }
-        for link in linked("vmlDrawing") {
-            rewrite(&mut source, &mut out, &link.2, |text| Ok(vml(text, moves)))?;
         }
         for link in linked("pivotTable") {
             rewrite(&mut source, &mut out, &link.2, |text| {

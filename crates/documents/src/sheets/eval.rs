@@ -18,6 +18,8 @@ pub type Key = (usize, u32, u32);
 const WORK: u64 = 60_000_000;
 const ARRAY: usize = 1_000_000;
 pub const TEXT: usize = 32_767;
+/// Bytes of text one recalculation may produce.
+const TEXTS: usize = 128 * 1024 * 1024;
 const NAME_DEPTH: usize = 8;
 
 #[derive(Debug, PartialEq)]
@@ -73,6 +75,9 @@ pub struct Context {
     pub offset: (i64, i64),
     /// Ranges combine element by element, as inside SUMPRODUCT.
     pub array: bool,
+    /// Relative references leaving the sheet come back on the other side, as
+    /// they do in conditional formats.
+    pub wrap: bool,
     pub depth: usize,
 }
 
@@ -95,6 +100,7 @@ pub struct Engine<'a> {
     parsed: HashMap<(usize, u32), Option<Rc<Node>>>,
     own: HashMap<Rc<str>, Option<Rc<Node>>>,
     work: u64,
+    text: usize,
     pub now: chrono::NaiveDateTime,
 }
 
@@ -109,6 +115,7 @@ impl<'a> Engine<'a> {
             parsed: HashMap::new(),
             own: HashMap::new(),
             work: WORK,
+            text: TEXTS,
             now: chrono::Local::now().naive_local(),
         }
     }
@@ -174,6 +181,7 @@ impl<'a> Engine<'a> {
             col: key.2,
             offset,
             array: false,
+            wrap: false,
             depth: 0,
         }
     }
@@ -186,7 +194,7 @@ impl<'a> Engine<'a> {
         match self.scalar(&value, cx)? {
             // A formula never shows nothing.
             Val::Empty => Ok(Val::Num(0.0)),
-            value => Ok(value),
+            value => self.keep(value),
         }
     }
 
@@ -197,6 +205,14 @@ impl<'a> Engine<'a> {
         }
         self.work -= amount;
         Ok(())
+    }
+
+    /// Counts a produced value against the text budget.
+    fn keep(&mut self, value: Val) -> Eval<Val> {
+        if let Val::Str(s) = &value {
+            self.text = self.text.checked_sub(s.len()).ok_or(Stop::Unsupported)?;
+        }
+        Ok(value)
     }
 
     /// The current value of one cell.
@@ -336,6 +352,9 @@ impl<'a> Engine<'a> {
             let axis = |value: Option<(u32, bool)>, by: i64, max: u32| match value {
                 None => Some(if last { max } else { 1 }),
                 Some((i, true)) => Some(i),
+                Some((i, false)) if cx.wrap => {
+                    Some((i64::from(i) + by - 1).rem_euclid(i64::from(max)) as u32 + 1)
+                }
                 Some((i, false)) => u32::try_from(i64::from(i) + by)
                     .ok()
                     .filter(|i| (1..=max).contains(i)),
@@ -518,7 +537,8 @@ impl<'a> Engine<'a> {
                 .iter()
                 .map(|a| self.scalar(a, cx))
                 .collect::<Eval<Vec<_>>>()?;
-            return op(self, &values).map(V::Val);
+            let value = op(self, &values)?;
+            return self.keep(value).map(V::Val);
         }
         let grids = args
             .iter()
@@ -545,7 +565,8 @@ impl<'a> Engine<'a> {
                         Val::Err("#N/A".into())
                     };
                 }
-                data.push(op(self, &values)?);
+                let value = op(self, &values)?;
+                data.push(self.keep(value)?);
             }
         }
         Ok(V::Array(Rc::new(Array { rows, cols, data })))
