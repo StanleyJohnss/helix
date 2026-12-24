@@ -71,6 +71,35 @@ pub fn decode(bytes: &[u8]) -> Option<String> {
     detect(bytes).map(|d| d.0)
 }
 
+/// Whether a delimited file is text. The sheet reader guesses encodings that
+/// `detect` won't, so this accepts its guesses: UTF-16 without a mark, and a
+/// Windows code page however few letters there are.
+pub fn delimited(bytes: &[u8]) -> bool {
+    if detect(bytes).is_some() {
+        return true;
+    }
+    let control = |c: u32| c < 32 && !matches!(c, 9 | 10 | 12 | 13 | 27);
+    let marked = [&b"\xef\xbb\xbf"[..], b"\xff\xfe", b"\xfe\xff"];
+    if marked.iter().any(|mark| bytes.starts_with(mark)) {
+        return false;
+    }
+    if !bytes.contains(&0) {
+        return !bytes.iter().any(|b| control(u32::from(*b)));
+    }
+    // UTF-16 shows as zero bytes on one side of each pair.
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    let sample = &pairs[..pairs.len().min(2048)];
+    let zeros = |side: usize| sample.iter().filter(|p| p[side] == 0).count();
+    let read = match (zeros(0), zeros(1)) {
+        (0, high) if high > sample.len() / 4 => u16::from_le_bytes,
+        (high, 0) if high > sample.len() / 4 => u16::from_be_bytes,
+        _ => return false,
+    };
+    rest.is_empty()
+        && char::decode_utf16(pairs.iter().map(|p| read(*p)))
+            .all(|c| c.is_ok_and(|c| !control(u32::from(c))))
+}
+
 fn load(bytes: &[u8]) -> Result<(String, Coding)> {
     detect(bytes).context("This is a binary file.")
 }
