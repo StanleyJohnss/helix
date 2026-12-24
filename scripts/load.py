@@ -18,7 +18,7 @@ import time
 import uuid
 
 BUNDLE = Path(__file__).resolve().parents[1] / "dist/.fixture.noindex/Helix Fixture.app"
-BINARIES = BUNDLE / "Contents/MacOS"
+BINARIES = None  # a folder of copied binaries, instead of the ones in BUNDLE
 LIBPROC = c.CDLL("/usr/lib/libproc.dylib")
 LIBC = c.CDLL(None)
 MIB = 1024 * 1024
@@ -170,7 +170,7 @@ def workload(home, threads):
 def launch(home, name, **extra):
     env = dict(HELIX_HOME=str(home), HELIX_FIXTURE="1", HOME=str(home),
                PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="en_US.UTF-8", **extra)
-    args = [BINARIES / name]
+    args = [(BINARIES or BUNDLE / "Contents/MacOS") / name]
     if name == "Helix" and extra.get("HELIX_UI_CHECK_AX") == "1":
         # AppKit can prompt to reopen a crashed fixture's windows even with a
         # fresh HOME. The UI check restores its own per-test checkpoint.
