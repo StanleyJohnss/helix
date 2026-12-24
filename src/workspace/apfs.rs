@@ -556,13 +556,18 @@ mod tests {
 
     #[test]
     fn a_volume_mounted_in_a_fork_keeps_its_files() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
         let (main, fork, image) = (root.join("main"), root.join("fork"), root.join("v.dmg"));
         initialize(&main)?;
         let id = clone(&main, &fork)?;
-        let mount = fork.join("mount");
+        // A read-only folder makes the ordinary deletion stop.
+        let (mount, cache) = (fork.join("mount"), fork.join("cache"));
         fs::create_dir(&mount)?;
+        fs::create_dir(&cache)?;
+        fs::write(cache.join("source"), "package")?;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o555))?;
         let hdiutil = |args: &[&str], path: &Path| -> Result<()> {
             let output = Command::new("/usr/bin/hdiutil")
                 .args(args)
