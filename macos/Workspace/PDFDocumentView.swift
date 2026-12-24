@@ -351,18 +351,20 @@ struct HelixPDFContainer: NSViewRepresentable {
             return (matches.count, matches.isEmpty ? 0 : match + 1)
         }
 
+        /// PDFKit reports matches on the main thread.
+        @MainActor private final class Matches { var found: [PDFSelection] = [] }
+
         private static func search(_ document: PDFDocument, _ text: String) async -> [PDFSelection] {
-            var found: [PDFSelection] = []
+            let matches = Matches()
             let center = NotificationCenter.default
-            let matched = center.addObserver(forName: .PDFDocumentDidFindMatch, object: document, queue: nil) { note in
-                MainActor.assumeIsolated {
-                    if let selection = note.userInfo?["PDFDocumentFoundSelection"] as? PDFSelection { found.append(selection) }
-                }
+            let matched = center.addObserver(forName: .PDFDocumentDidFindMatch, object: document, queue: .main) { note in
+                let selection = note.userInfo?["PDFDocumentFoundSelection"] as? PDFSelection
+                MainActor.assumeIsolated { if let selection { matches.found.append(selection) } }
             }
             defer { center.removeObserver(matched) }
             document.beginFindString(text, withOptions: [.caseInsensitive])
             while document.isFinding { try? await Task.sleep(for: .milliseconds(20)) }
-            return found
+            return matches.found
         }
 
         func zoom(_ step: Int) {
