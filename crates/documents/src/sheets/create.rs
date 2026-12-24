@@ -66,7 +66,7 @@ fn cell(value: &Value) -> Result<Option<Cell>> {
             if let Some(literal) = s.strip_prefix('\'') {
                 Val::Str(literal.into())
             } else if let Some(f) = s.strip_prefix('=').filter(|f| !f.is_empty()) {
-                cell.formula = Some(changes::stored_formula(f)?);
+                cell.formula = Some(changes::stored_formula(f, None)?);
                 cell.stale = true;
                 Val::Empty
             } else if let Some(serial) = iso(s) {

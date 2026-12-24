@@ -35,6 +35,8 @@ pub enum Token {
     Name(Option<String>, String),
     /// A name right before `(`.
     Func(String),
+    /// A structured reference to part of a table.
+    Table(TableRef),
     Op(&'static str),
     Open,
     Close,
@@ -43,8 +45,152 @@ pub enum Token {
     OpenBrace,
     CloseBrace,
     Space,
-    /// Valid in Excel but not handled here, such as structured references.
+    /// Valid in Excel but not handled here, such as external references.
     Foreign,
+}
+
+/// `Table1[[#This Row],[Price]]` and its shorter spellings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableRef {
+    /// Left out inside the table itself.
+    pub table: Option<String>,
+    pub headers: bool,
+    pub data: bool,
+    pub totals: bool,
+    pub this_row: bool,
+    /// One column, or the ends of a run of them.
+    pub columns: Option<(String, String)>,
+}
+
+impl TableRef {
+    fn item(&mut self, item: &str) -> Option<()> {
+        match item.to_ascii_lowercase().as_str() {
+            "#headers" => self.headers = true,
+            "#data" => self.data = true,
+            "#totals" => self.totals = true,
+            "#this row" => self.this_row = true,
+            "#all" => (self.headers, self.data, self.totals) = (true, true, true),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// Reads what is between the outer brackets.
+    fn parse(table: Option<&str>, inner: &str) -> Option<Self> {
+        let mut out = TableRef {
+            table: table.map(str::to_owned),
+            ..TableRef::default()
+        };
+        let mut rest = inner.trim();
+        if let Some(tail) = rest.strip_prefix('@') {
+            out.this_row = true;
+            rest = tail.trim_start();
+        }
+        if !rest.starts_with('[') {
+            if rest.starts_with('#') {
+                out.item(rest)?;
+            } else if !rest.is_empty() {
+                let name = unescape_column(rest)?;
+                out.columns = Some((name.clone(), name));
+            }
+            return Some(out);
+        }
+        let mut range = false;
+        while !rest.is_empty() {
+            let body = rest.strip_prefix('[')?;
+            let mut chars = body.char_indices();
+            let end = loop {
+                match chars.next()? {
+                    (_, '\'') => {
+                        chars.next()?;
+                    }
+                    (i, ']') => break i,
+                    (_, '[') => return None,
+                    _ => {}
+                }
+            };
+            let part = &body[..end];
+            if part.starts_with('#') && !range {
+                out.item(part)?;
+            } else {
+                let name = unescape_column(part)?;
+                match &mut out.columns {
+                    None if !range => out.columns = Some((name.clone(), name)),
+                    Some((_, last)) if range => *last = name,
+                    _ => return None,
+                }
+            }
+            rest = body[end + 1..].trim_start();
+            range = false;
+            if let Some(tail) = rest.strip_prefix(':') {
+                out.columns.as_ref()?;
+                (range, rest) = (true, tail.trim_start());
+            } else if let Some(tail) = rest.strip_prefix(',') {
+                rest = tail.trim_start();
+            } else if !rest.is_empty() {
+                return None;
+            }
+            if range && rest.is_empty() {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    /// The way a file holds it, with the table named and no `@`.
+    fn render(&self, table: &str) -> String {
+        let mut items = Vec::new();
+        if self.headers && self.data && self.totals {
+            items.push("[#All]".to_owned());
+        } else {
+            for (on, item) in [
+                (self.this_row, "[#This Row]"),
+                (self.headers, "[#Headers]"),
+                (self.data, "[#Data]"),
+                (self.totals, "[#Totals]"),
+            ] {
+                if on {
+                    items.push(item.to_owned());
+                }
+            }
+        }
+        if let Some((first, last)) = &self.columns {
+            items.push(if first == last {
+                format!("[{}]", escape_column(first))
+            } else {
+                format!("[{}]:[{}]", escape_column(first), escape_column(last))
+            });
+        }
+        match items.as_slice() {
+            [] => format!("{table}[]"),
+            [one] if !one.contains("]:[") => format!("{table}{one}"),
+            _ => format!("{table}[{}]", items.join(",")),
+        }
+    }
+}
+
+fn unescape_column(value: &str) -> Option<String> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => out.push(chars.next()?),
+            '[' | ']' => return None,
+            c => out.push(c),
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub fn escape_column(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '[' | ']' | '#' | '\'') {
+            out.push('\'');
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[derive(Debug, PartialEq)]
@@ -148,7 +294,10 @@ pub fn tokens(source: &str) -> Result<Vec<(Token, Range<usize>)>, Syntax> {
             return Err(Syntax);
         }
         if char_at(end) == Some('[') {
-            return Ok((Token::Foreign, brackets(end)?));
+            let close = brackets(end)?;
+            let token = TableRef::parse(Some(text), &source[end + 1..close - 1])
+                .map_or(Token::Foreign, Token::Table);
+            return Ok((token, close));
         }
         if char_at(end) == Some('(') && sheet.is_none() {
             return Ok((Token::Func(text.to_owned()), end));
@@ -217,11 +366,16 @@ pub fn tokens(source: &str) -> Result<Vec<(Token, Range<usize>)>, Syntax> {
                 }
             }
             '[' => {
-                let mut end = run(brackets(at)?);
+                let close = brackets(at)?;
+                let end = run(close);
+                // `[1]Sheet!A1` is another workbook, `[Price]` a table column.
                 if char_at(end) == Some('!') {
-                    end = operand(end + 1, None)?.1;
+                    (Token::Foreign, operand(end + 1, None)?.1)
+                } else {
+                    let token = TableRef::parse(None, &source[at + 1..close - 1])
+                        .map_or(Token::Foreign, Token::Table);
+                    (token, close)
                 }
-                (Token::Foreign, end)
             }
             '#' => {
                 let known = super::book::ERRORS
@@ -358,8 +512,17 @@ pub fn shift(source: &str, rows: i64, cols: i64) -> String {
     out
 }
 
-/// Spells newer functions the way a file has to hold them.
-pub fn for_file(source: &str) -> String {
+/// Whether a reference leaves out its table, which only works inside one.
+pub fn unqualified(source: &str) -> bool {
+    tokens(source).is_ok_and(|all| {
+        all.iter()
+            .any(|t| matches!(&t.0, Token::Table(r) if r.table.is_none()))
+    })
+}
+
+/// Spells a formula the way a file has to hold it. `table` is the one around
+/// the cell, which `[@Price]` refers to.
+pub fn for_file(source: &str, table: Option<&str>) -> String {
     let Ok(all) = tokens(source) else {
         return source.to_owned();
     };
@@ -369,6 +532,13 @@ pub fn for_file(source: &str) -> String {
             && NEWER.contains(&name.to_ascii_uppercase().as_str())
         {
             out.push_str("_xlfn.");
+        }
+        if let Token::Table(r) = &token
+            && let Some(name) = r.table.as_deref().or(table)
+            && (r.table.is_none() || source[span.clone()].contains('@'))
+        {
+            out.push_str(&r.render(name));
+            continue;
         }
         out.push_str(&source[span]);
     }
@@ -394,6 +564,7 @@ pub enum Node {
     Missing,
     Ref(Reference),
     Name(Option<String>, String),
+    Table(Box<TableRef>),
     Call(String, Vec<Node>),
     Neg(Box<Node>),
     Plus(Box<Node>),
@@ -483,6 +654,7 @@ impl Parser {
             Token::Err(e) => Node::Err(e.into()),
             Token::Ref(r) => Node::Ref(r),
             Token::Name(sheet, name) => Node::Name(sheet, name),
+            Token::Table(r) => Node::Table(Box::new(r)),
             Token::Foreign => Node::Unsupported,
             Token::Open => {
                 let mut items = self.list(&Token::Close)?;
@@ -554,11 +726,16 @@ impl Parser {
 pub fn parse(source: &str) -> Result<Node, Syntax> {
     let all = tokens(source)?;
     // A space between two operands intersects them.
-    let ends = |t: &Token| matches!(t, Token::Ref(_) | Token::Name(..) | Token::Close);
+    let ends = |t: &Token| {
+        matches!(
+            t,
+            Token::Ref(_) | Token::Name(..) | Token::Table(_) | Token::Close
+        )
+    };
     let starts = |t: &Token| {
         matches!(
             t,
-            Token::Ref(_) | Token::Name(..) | Token::Open | Token::Func(_)
+            Token::Ref(_) | Token::Name(..) | Token::Table(_) | Token::Open | Token::Func(_)
         )
     };
     let intersects = all
@@ -630,7 +807,7 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad}");
         }
         for foreign in [
-            "T[a]",
+            "T[#Nope]",
             "[1]S!A1",
             "(A1,B2)",
             "A1:C3 B2:D4",
@@ -639,6 +816,34 @@ mod tests {
         ] {
             assert!(matches!(parse(foreign), Ok(Node::Unsupported)), "{foreign}");
         }
-        assert_eq!(for_file("XLOOKUP(1,A:A,B:B)"), "_xlfn.XLOOKUP(1,A:A,B:B)");
+        assert_eq!(
+            for_file("XLOOKUP(1,A:A,B:B)", None),
+            "_xlfn.XLOOKUP(1,A:A,B:B)"
+        );
+    }
+
+    #[test]
+    fn structured_references_are_read_and_written_in_full() {
+        for (typed, stored) in [
+            ("[@Price]*2", "T[[#This Row],[Price]]*2"),
+            ("T[@[Unit price]]", "T[[#This Row],[Unit price]]"),
+            ("SUM(T[@[A]:[B]])", "SUM(T[[#This Row],[A]:[B]])"),
+            ("SUM([Price])", "SUM(T[Price])"),
+            ("T[#Headers]", "T[#Headers]"),
+            ("T[[#Totals],[A'#]]", "T[[#Totals],[A'#]]"),
+            ("T[@]", "T[#This Row]"),
+        ] {
+            assert_eq!(for_file(typed, Some("T")), stored);
+            assert!(matches!(
+                parse(stored),
+                Ok(Node::Table(_) | Node::Chain(..) | Node::Call(..))
+            ));
+        }
+        let Ok(Node::Table(r)) = parse("T[[#Headers],[#Data],[a]:[c d]]") else {
+            panic!("not a table reference");
+        };
+        assert!(r.headers && r.data && !r.totals);
+        assert_eq!(r.columns, Some(("a".into(), "c d".into())));
+        assert!(unqualified("1+[@x]") && !unqualified("[1]Sheet1!A1"));
     }
 }

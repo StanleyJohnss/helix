@@ -3,7 +3,7 @@ use super::{
     book::{self, Book, Cell, Formula, Keep, Rect, Source, Val, cell_name, parse_cell},
     changes::{self, Input},
     eval::Key,
-    recalc, splice, xml,
+    formula, recalc, splice, xml,
 };
 use crate::Change;
 use anyhow::{Context, Result, bail, ensure};
@@ -91,7 +91,9 @@ fn contents(book: &Book, key: Key, value: &Input, style: u32) -> Result<Cell> {
         Input::Formula(f) => {
             let name = &book.sheets[key.0].name;
             let place = super::model::place(name, Rect::one(key.1, key.2));
-            cell.formula = Some(changes::stored_formula(f).with_context(|| format!("In {place}"))?);
+            let table = book.table_at(key.0, key.1, key.2).map(|t| t.name.as_str());
+            let formula = changes::stored_formula(f, table);
+            cell.formula = Some(formula.with_context(|| format!("In {place}"))?);
             cell.stale = true;
             Val::Empty
         }
@@ -144,6 +146,16 @@ fn apply(book: &mut Book, targets: &BTreeMap<Key, Input>) -> Result<HashSet<Key>
             .get(&(r, c))
             .map_or_else(|| book.sheets[s].inherited_style(r, c), |cell| cell.style);
         let cell = contents(book, key, value, style)?;
+        // A new header renames the column for formulas calculated below.
+        if let Val::Str(name) = &cell.val {
+            for table in book
+                .tables
+                .iter_mut()
+                .filter(|t| t.sheet == s && t.header > 0 && t.area.r1 == r && t.area.contains(r, c))
+            {
+                table.columns[(c - table.area.c1) as usize] = name.to_string();
+            }
+        }
         let sheet = &mut book.sheets[s];
         sheet.arrays.retain(|a| !(a.r1 == r && a.c1 == c));
         sheet.rows = sheet.rows.max(r);
@@ -479,7 +491,7 @@ fn rename_columns(
                     "The table already has a column named {name:?}."
                 );
                 let used = book.sheets.iter().any(|sheet| {
-                    let needle = format!("[{old}]").to_lowercase();
+                    let needle = format!("[{}]", formula::escape_column(&old)).to_lowercase();
                     let own = sheet.cells.values().filter_map(|c| match &c.formula {
                         Some(Formula::Own(f) | Formula::Array(f, _)) => Some(f),
                         _ => None,
