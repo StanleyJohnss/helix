@@ -355,30 +355,34 @@ final class HelixMacControl {
         return hit
     }
 
-    /// Whether one of the elements contains the other.
-    static func related<Element: Hashable>(_ first: Element, _ second: Element, parent: (Element) -> Element?) -> Bool {
-        func holds(_ outer: Element, _ inner: Element) -> Bool {
+    /// Whether neither element contains the other. False when the parents of
+    /// one of them do not lead to the window, since then nothing is known.
+    static func separate<Element: Hashable>(_ first: Element, _ second: Element, in window: Element,
+                                            parent: (Element) -> Element?) -> Bool {
+        func outside(_ outer: Element, _ inner: Element) -> Bool {
             var node = inner, visited = Set<Element>()
             while node != outer {
-                guard visited.insert(node).inserted, visited.count < 200, let next = parent(node) else { return false }
+                guard visited.insert(node).inserted, visited.count < 200 else { return false }
+                guard let next = parent(node) else { return visited.contains(window) }
                 node = next
             }
-            return true
+            return false
         }
-        return holds(first, second) || holds(second, first)
+        return outside(first, second) && outside(second, first)
     }
 
     /// Whether another control or a sheet is drawn over this point of the
     /// element. A scrolled field keeps its frame under a header, for example.
-    private func covered(_ element: AXUIElement, at point: CGPoint, in focus: Target) -> Bool {
+    private func covered(_ element: AXUIElement, at point: CGPoint, in focus: Target) throws -> Bool {
         let app = AXUIElementCreateApplication(focus.pid)
         _ = AXUIElementSetMessagingTimeout(app, 0.25)
         var hit: AXUIElement?
+        let status = AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit)
+        if status == .cannotComplete { throw HelixBrowserError("The app did not answer. Read the window again.") }
         // Some apps have no hit test. Their clicks still go to the center.
-        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success, let hit
-            else { return false }
+        guard status == .success, let hit else { return false }
         if let window = linked(attribute(hit, kAXWindowAttribute)), window != focus.window { return true }
-        return !Self.related(hit, element) { node in
+        return Self.separate(hit, element, in: focus.window) { node in
             _ = AXUIElementSetMessagingTimeout(node, 0.15)
             return linked(attribute(node, kAXParentAttribute))
         }
@@ -539,7 +543,7 @@ final class HelixMacControl {
                 let center = selected.inspectedPoint ?? CGPoint(x: box.midX, y: box.midY)
                 let bounds = try frame(of: focus.window)
                 guard bounds.contains(center) else { throw focusError }
-                if selected.inspectedPoint == nil, covered(element, at: center, in: focus) {
+                if selected.inspectedPoint == nil, try covered(element, at: center, in: focus) {
                     throw HelixBrowserError("The control is covered or out of view. Scroll to it and read the window again, or click by x and y.")
                 }
                 guard active(), try target(bundle) == focus else { throw focusError }
@@ -555,10 +559,12 @@ final class HelixMacControl {
         case "scroll":
             guard let amount = request["dy"] as? NSNumber, amount.doubleValue.isFinite else { throw focusError }
             let area = try frame(of: element)
+            // Several items are parts of the content. Their heights do not
+            // give the height of all of it.
             let contents = attribute(element, kAXContentsAttribute) as? [AXUIElement] ?? []
             if let scrollbar = linked(attribute(element, kAXVerticalScrollBarAttribute)),
                let value = attribute(scrollbar, kAXValueAttribute) as? NSNumber,
-               let height = contents.compactMap({ try? frame(of: $0).height }).max(),
+               contents.count == 1, let height = try? frame(of: contents[0]).height,
                let next = Self.scrolled(value.doubleValue, by: amount.doubleValue, content: height, visible: area.height) {
                 guard active(), try target(bundle) == focus else { throw focusError }
                 status = AXUIElementSetAttributeValue(scrollbar, kAXValueAttribute as CFString, NSNumber(value: next))
