@@ -96,6 +96,7 @@ impl Workspace<'_> {
         root: &Path,
         target: &Snapshot,
         base: Option<&Snapshot>,
+        remember: bool,
     ) -> Result<Rescue> {
         let fold = ignore_case(root)?;
         // A later baseline can have missed files that the target never held.
@@ -107,31 +108,42 @@ impl Workspace<'_> {
                AND rowid>=(SELECT min(rowid) FROM workspace_snapshots WHERE id IN (?2,?3))",
             params![self.project, target.id, base.map(|base| &base.id)],
         )?;
-        let mut gaps = Vec::new();
+        let mut gaps: BTreeMap<String, Missed> = BTreeMap::new();
         for id in &ids {
             let version = self.snapshot(s(id))?;
             let Some(gap) = version.gap else {
                 continue;
             };
-            gaps.push(Missed {
-                at: gap.at,
-                moved: gap.paths.iter().any(|path| {
-                    root.join(path).symlink_metadata().is_err_and(|e| {
-                        matches!(
-                            e.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                        )
-                    })
-                }),
-                held: self
-                    .git
-                    .entries(&version.tree)?
-                    .keys()
-                    .map(|name| folded(name, fold))
-                    .collect(),
-            });
+            let moved = self.moved(root, &version.id, &gap, remember)?;
+            if let Some(known) = gaps.get_mut(&version.tree) {
+                known.at = known.at.max(gap.at);
+                known.moved |= moved;
+                continue;
+            }
+            // Only files that the target lacks can be deleted.
+            let held = self.git.added(&target.tree, &version.tree)?;
+            let held = held.iter().map(|name| folded(name, fold)).collect();
+            gaps.insert(
+                version.tree,
+                Missed {
+                    at: gap.at,
+                    moved,
+                    held,
+                },
+            );
         }
-        Ok(Rescue { fold, gaps })
+        // A new spelling of a name that the target holds is no other file.
+        let target = if fold && !gaps.is_empty() {
+            let names = self.git.entries(&target.tree)?;
+            names.keys().map(|name| folded(name, fold)).collect()
+        } else {
+            HashSet::new()
+        };
+        Ok(Rescue {
+            fold,
+            target,
+            gaps: gaps.into_values().collect(),
+        })
     }
 
     pub(super) fn apply(&self, a: &Value) -> Result<Value> {
@@ -164,7 +176,7 @@ impl Workspace<'_> {
             head: &target.head,
             skipped: &target.skipped,
             ignored: &target.ignored,
-            rescue: self.rescue(self.main(), &target, Some(&base))?,
+            rescue: self.rescue(self.main(), &target, Some(&base), true)?,
         };
         let mut result = self.integrate(&base, incoming, Some(id), &files(a)?)?;
         result["id"] = json!(id);
@@ -276,7 +288,7 @@ impl Workspace<'_> {
             head: &target.head,
             skipped: &target.skipped,
             ignored: &target.ignored,
-            rescue: self.rescue(root, target, None)?,
+            rescue: self.rescue(root, target, None, false)?,
         };
         let changed = self.transfer(root, &current, &current, &target_files, &incoming, None)?;
         ensure!(
@@ -302,7 +314,7 @@ impl Workspace<'_> {
             head: &snapshot.head,
             skipped: &snapshot.skipped,
             ignored: &snapshot.ignored,
-            rescue: self.rescue(root, snapshot, None)?,
+            rescue: self.rescue(root, snapshot, None, true)?,
         };
         let changes = self.transfer(root, base, current, target, &incoming, None)?;
         Ok((
@@ -489,8 +501,9 @@ impl Workspace<'_> {
 struct Missed {
     /// When it was made, in milliseconds.
     at: i64,
-    /// One of its unreadable paths no longer exists.
+    /// One of its unreadable paths was missing since.
     moved: bool,
+    /// The files that it saw and the target lacks.
     held: HashSet<PathBuf>,
 }
 
@@ -499,6 +512,7 @@ struct Missed {
 #[derive(Default)]
 pub(super) struct Rescue {
     fold: bool,
+    target: HashSet<PathBuf>,
     gaps: Vec<Missed>,
 }
 
@@ -517,9 +531,11 @@ impl Rescue {
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |time| time.as_millis() as i64);
         let name = folded(name, self.fold);
-        self.gaps
-            .iter()
-            .any(|gap| (gap.moved || created < gap.at) && !gap.held.contains(&name))
+        !self.target.contains(&name)
+            && self
+                .gaps
+                .iter()
+                .any(|gap| (gap.moved || created < gap.at) && !gap.held.contains(&name))
     }
 }
 

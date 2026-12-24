@@ -248,6 +248,23 @@ impl Shadow {
         Ok(Reader { child, out })
     }
 
+    /// Files of `to` whose names `from` does not have.
+    pub(super) fn added(&self, from: &str, to: &str) -> Result<Vec<PathBuf>> {
+        let names = run(self.git().args([
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "--diff-filter=A",
+            "-z",
+            from,
+            to,
+            "--",
+        ]))?;
+        Ok(records(&names)
+            .map(|name| PathBuf::from(OsStr::from_bytes(name)))
+            .collect())
+    }
+
     pub(super) fn diff(
         &self,
         from: Option<&str>,

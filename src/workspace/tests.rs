@@ -1092,38 +1092,51 @@ async fn restore(app: &App, r: &Run, id: &Value) -> Result<Value> {
     Ok(result)
 }
 
+async fn rewind(app: &App, r: &Run, id: &Value) -> Result<Vec<String>> {
+    let id = s(id).to_owned();
+    let paths: Vec<_> = differences(app, r, id.clone())
+        .await?
+        .into_iter()
+        .map(|d| d.path)
+        .collect();
+    revert(app, r, None, id, paths.clone(), |_| Ok(())).await?;
+    Ok(paths)
+}
+
 #[tokio::test]
 async fn an_older_version_keeps_files_that_left_a_later_gap() -> Result<()> {
-    for rewind in [false, true] {
+    let create = json!({"op":"snapshot","action":"create"});
+    let leave = "chmod 700 locked && cp -R locked open && rm -rf locked";
+    for (rewinds, again) in [(false, false), (true, false), (false, true), (true, true)] {
         let (_tmp, app, r) = setup().await?;
         let root = &r.cwd;
         fs::create_dir(root.join("locked"))?;
+        fs::write(root.join("locked/file"), "early")?;
+        let early = call(&app, &r, create.clone()).await?;
         fs::write(root.join("locked/file"), "first")?;
-        let complete = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+        let complete = call(&app, &r, create.clone()).await?;
         fs::write(root.join("locked/file"), "owner")?;
         fs::write(root.join("locked/new"), "owner")?;
         mode(&root.join("locked"), 0)?;
         let next = follow(&app, &r).await?;
-        bash(
-            &app,
-            &next,
-            "chmod 700 locked && cp -R locked open && rm -rf locked",
-        )
-        .await?;
-        if rewind {
-            let id = s(&complete["id"]).to_owned();
-            let paths: Vec<_> = differences(&app, &next, id.clone())
-                .await?
-                .into_iter()
-                .map(|d| d.path)
-                .collect();
-            assert_eq!(paths, ["locked/file"]);
-            revert(&app, &next, None, id, paths, |_| Ok(())).await?;
-        } else {
-            restore(&app, &next, &complete["id"]).await?;
+        bash(&app, &next, leave).await?;
+        if again {
+            // The folder is back before the first restore.
+            bash(&app, &next, "mkdir locked && echo agent > locked/other").await?;
         }
-        for name in ["open/file", "open/new"] {
-            assert_eq!(fs::read_to_string(root.join(name))?, "owner", "{name}");
+        let partial = json!(baseline_id(&app.db.lock(), &next.id)?);
+        // Each step can create the folder again, which must not end the
+        // protection for the next one.
+        for id in [&complete["id"], &early["id"], &complete["id"], &partial] {
+            if rewinds {
+                let paths = rewind(&app, &next, id).await?;
+                assert!(!paths.iter().any(|p| p.starts_with("open")), "{paths:?}");
+            } else {
+                restore(&app, &next, id).await?;
+            }
+            for name in ["open/file", "open/new"] {
+                assert_eq!(fs::read_to_string(root.join(name))?, "owner", "{name}");
+            }
         }
     }
     Ok(())

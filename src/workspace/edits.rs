@@ -76,19 +76,18 @@ impl Observation {
             let began = std::time::SystemTime::now();
             let (stamps, mut gaps) = Self::read(ws)?;
             // The baseline opened every file. Name those that are still closed.
-            let closed = rows(
-                &ws.app.db.lock(),
-                "SELECT json_quote(value) FROM workspace_snapshots,
-                 json_each(metadata,'$.unreadable.paths') WHERE run=? AND kind='baseline'",
-                [&ws.run.id],
-            )?;
-            for path in closed.iter().map(|path| PathBuf::from(s(path))) {
-                if stamps.contains_key(&path)
-                    && readable(&ws.main().join(&path))
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-                {
-                    gaps.insert(path);
-                }
+            let id = baseline_id(&ws.app.db.lock(), &ws.run.id)?;
+            let version = id.map(|id| ws.snapshot(&id)).transpose()?;
+            if let Some(snapshots::Snapshot {
+                id, gap: Some(gap), ..
+            }) = version
+            {
+                ws.moved(ws.main(), &id, &gap, true)?;
+                gaps.extend(gap.paths.into_iter().filter(|path| {
+                    stamps.contains_key(path)
+                        && readable(&ws.main().join(path))
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                }));
             }
             let paths: Vec<_> = stamps
                 .iter()

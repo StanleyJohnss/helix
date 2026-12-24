@@ -15,6 +15,10 @@ pub(super) struct Gap {
     pub paths: Vec<PathBuf>,
     /// When the baseline was made, in milliseconds.
     pub at: i64,
+    /// One of the paths was missing at some time since. A restore or a
+    /// command can create it again without the files that left it.
+    #[serde(default)]
+    pub moved: bool,
 }
 
 pub(super) struct Version<'a> {
@@ -41,6 +45,30 @@ impl Workspace<'_> {
             // The model may have used this key for something else.
             gap: serde_json::from_value(row[4].clone()).ok(),
         })
+    }
+
+    /// Whether files may have left the unreadable paths of a baseline.
+    /// `remember` keeps the answer, only for the project folder itself.
+    pub(super) fn moved(&self, root: &Path, id: &str, gap: &Gap, remember: bool) -> Result<bool> {
+        if gap.moved {
+            return Ok(true);
+        }
+        let moved = gap.paths.iter().any(|path| {
+            root.join(path).symlink_metadata().is_err_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                )
+            })
+        });
+        if moved && remember {
+            self.app.db.lock().execute(
+                "UPDATE workspace_snapshots
+                 SET metadata=json_set(metadata,'$.unreadable.moved',json('true')) WHERE id=?",
+                [id],
+            )?;
+        }
+        Ok(moved)
     }
 
     pub(super) fn latest(&self, fork: Option<&str>) -> Result<Option<String>> {

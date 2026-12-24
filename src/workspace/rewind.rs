@@ -26,7 +26,7 @@ impl Workspace<'_> {
             .map(|p| folded(Path::new(p), fold))
             .collect();
         omitted.extend(target.skipped.iter().map(|p| folded(Path::new(p), fold)));
-        let rescue = self.rescue(self.main(), &target, None)?;
+        let rescue = self.rescue(self.main(), &target, None, false)?;
         Ok(current
             .keys()
             .chain(wanted.keys())
