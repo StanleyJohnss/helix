@@ -9,6 +9,9 @@ use std::{
 const LARGE: u64 = 5 * 1024 * 1024;
 /// Git itself keeps fewer new objects than this as separate files.
 const PACK: usize = 100;
+/// Packing reads a file twice. Above roughly 100 KB that costs more than
+/// creating its object file.
+const SMALL: u64 = 64 * 1024;
 
 // Git can report unreadable directories and ignore files only on stderr,
 // returning a successful but partial listing. Never turn that into a deletion.
@@ -237,13 +240,26 @@ impl Shadow {
         Ok(ignored)
     }
 
-    /// Creating a file per object takes most of the first scan of a large
-    /// project. Write one pack instead. Staging then finds these objects by
-    /// content, so a file that changes meanwhile is still read correctly.
-    fn pack(&self, root: &Path, files: &[PathBuf]) -> Result<()> {
+    fn has_pack(&self) -> Result<bool> {
+        for entry in fs::read_dir(self.dir.join("objects/pack"))? {
+            if entry?.path().extension().is_some_and(|e| e == "pack") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Creating a file per object takes most of the first scan of a project
+    /// with many small files. Write one pack instead. Staging then finds these
+    /// objects by content, so a file that changes meanwhile is still read
+    /// correctly.
+    pub(super) fn pack(&self, root: &Path, files: &[PathBuf]) -> Result<()> {
         let mut child = self
             .git()
-            .args(["fast-import", "--quiet"])
+            // The effort Git spends on separate object files. Its pack defaults
+            // are several times slower.
+            .args(["-c", "pack.compression=1"])
+            .args(["fast-import", "--quiet", "--depth=0"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -253,7 +269,7 @@ impl Shadow {
             for name in files {
                 let Ok(file) = fs::OpenOptions::new()
                     .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
                     .open(root.join(name))
                 else {
                     continue;
@@ -262,7 +278,7 @@ impl Shadow {
                     continue;
                 }
                 let mut bytes = Vec::new();
-                file.take(LARGE).read_to_end(&mut bytes)?;
+                file.take(SMALL).read_to_end(&mut bytes)?;
                 writeln!(input, "blob\ndata {}", bytes.len())?;
                 input.write_all(&bytes)?;
                 input.write_all(b"\n")?;
@@ -307,14 +323,18 @@ impl Shadow {
                     continue;
                 }
             }
-            if fresh && info.is_file() && info.len() <= LARGE {
+            if fresh && info.is_file() && info.len() <= SMALL {
                 small.push(name.clone());
             }
             append_path(&mut input, name);
         }
-        if small.len() >= PACK {
-            // Only a faster way to store the same objects.
-            let _ = self.pack(root, &small);
+        if fresh {
+            self.discard_partial_packs()?;
+        }
+        // Only a faster way to store the same objects. A failure must not keep
+        // the space that staging needs.
+        if small.len() >= PACK && self.pack(root, &small).is_err() {
+            self.discard_partial_packs()?;
         }
         checked(feed(
             self.work(root, false)
@@ -335,7 +355,10 @@ impl Shadow {
             .then(|| String::from_utf8_lossy(&head.stdout).trim().to_owned());
         let (paths, ignored) = self.scan(root, true)?;
         // Without saved snapshots, the repository has few of these objects.
-        let fresh = !self.dir.join("refs/helix").exists() && !self.dir.join("packed-refs").exists();
+        // One pack is enough even if no scan has succeeded yet.
+        let fresh = !self.dir.join("refs/helix").exists()
+            && !self.dir.join("packed-refs").exists()
+            && !self.has_pack()?;
         let (stage, skipped_large_files) = self.stage(root, &paths, fresh)?;
         let tree = line(
             self.git()
