@@ -198,6 +198,13 @@ private struct BrowserAddressBar: View {
     let broker: HelixBrowserBroker
 
     private func navigate() {
+        if let file = HelixDocumentAddress(typed: address) {
+            invalid = false
+            focused = false
+            address = tab.address
+            broker.openDocument(file)
+            return
+        }
         guard let url = HelixBrowserSafety.destination(for: address) else { invalid = true; return }
         broker.manual()
         invalid = false
@@ -249,8 +256,19 @@ private struct BrowserAddressBar: View {
                 .overlay(HelixShape(9).strokeBorder(focused ? Color.helixMint : Color.helixLine))
                 .padding(.leading, 5)
             }
-            if !tab.transfer.isEmpty {
-                Text(tab.transfer).font(.caption).foregroundStyle(.secondary).lineLimit(1).padding(.leading, 6)
+            if !tab.transfer.isEmpty || tab.pdf {
+                HStack(spacing: 8) {
+                    if !tab.transfer.isEmpty {
+                        Text(tab.transfer).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if let file = tab.saved {
+                        Button("Open") { broker.openDocument(HelixDocumentAddress(path: file.path)) }
+                    }
+                    if tab.pdf {
+                        Button("Open as Document") { broker.manual(); tab.openAsDocument() }
+                    }
+                }
+                .buttonStyle(.helixSoft).controlSize(.small).padding(.leading, 6)
             }
         }
         .padding(.horizontal, 10).padding(.bottom, 10)

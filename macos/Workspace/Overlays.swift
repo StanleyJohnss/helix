@@ -117,11 +117,16 @@ struct HelixCommentThread: View {
     let close: () -> Void
     let change: (_ op: String, _ text: String?) -> Void
     let send: () -> Void
+    /// Words typed into an edit that was not finished.
+    var kept: String? = nil
+    var keep: (String?) -> Void = { _ in }
     @State private var editing = false
 
     var body: some View {
-        if editing {
-            HelixCommentEditor(initial: comment.text, action: "Save", cancel: { editing = false }) { text in
+        if editing || kept != nil {
+            HelixCommentEditor(initial: kept ?? comment.text, action: "Save", keep: { keep($0) },
+                               cancel: { keep(nil); editing = false }) { text in
+                keep(nil)
                 change("edit", text)
                 editing = false
             }
@@ -237,21 +242,63 @@ struct HelixBar<Actions: View>: View {
             HStack(spacing: 6) {
                 label.lineLimit(1)
                 Spacer(minLength: 4)
-                actions
+                actions.fixedSize()
             }
+            // A narrow panel puts the actions below, on as many rows as they need.
             VStack(alignment: .leading, spacing: 4) {
-                label
-                HStack(spacing: 6) { actions }
+                label.fixedSize(horizontal: false, vertical: true)
+                HelixWrap(spacing: 6) { actions }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .font(.system(size: 13))
         .foregroundStyle(Color.helixConversation)
         .buttonStyle(.helixSoft)
+        .lineLimit(nil)
         .padding(.horizontal, 14).padding(.vertical, 6)
         .background(warning ? Color.helixAmber.opacity(0.09) : .clear)
         .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1) }
     }
 
     private var label: some View { Text(verbatim: text).textSelection(.enabled) }
+}
+
+/// Controls at their own size, left to right, moving down when a row is full.
+private struct HelixWrap: Layout {
+    let spacing: CGFloat
+
+    private func rows(_ subviews: Subviews, width: CGFloat) -> [(items: [(Int, CGSize)], height: CGFloat)] {
+        var rows: [(items: [(Int, CGSize)], height: CGFloat)] = []
+        var used: CGFloat = 0
+        for index in subviews.indices {
+            let size = subviews[index].sizeThatFits(.unspecified)
+            if rows.isEmpty || used + spacing + size.width > width {
+                rows.append(([(index, size)], size.height))
+                used = size.width
+            } else {
+                rows[rows.count - 1].items.append((index, size))
+                rows[rows.count - 1].height = max(rows[rows.count - 1].height, size.height)
+                used += spacing + size.width
+            }
+        }
+        return rows
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) -> CGSize {
+        let rows = rows(subviews, width: proposal.width ?? .infinity)
+        let width = rows.map { $0.items.reduce(-spacing) { $0 + spacing + $1.1.width } }.max() ?? 0
+        return CGSize(width: width, height: rows.reduce(-spacing) { $0 + spacing + $1.height }.rounded(.up))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) {
+        var y = bounds.minY
+        for row in rows(subviews, width: bounds.width) {
+            var x = bounds.minX
+            for (index, size) in row.items {
+                subviews[index].place(at: CGPoint(x: x, y: y + (row.height - size.height) / 2), proposal: .init(size))
+                x += size.width + spacing
+            }
+            y += row.height + spacing
+        }
+    }
 }

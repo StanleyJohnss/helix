@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import SwiftUI
 import WebKit
 
 /// Order of the one strip that web pages and documents share.
@@ -81,6 +82,8 @@ final class HelixCommentDraft {
     @Published private(set) var webComments: [String: [HelixComment]] = [:]
     /// Comments being written on web pages, by address.
     @Published var webDrafts: [String: HelixCommentDraft] = [:]
+    /// Half written changes to existing comments, by comment.
+    var commentEdits: [String: String] = [:]
     /// Places asked for while the user was busy, shown when the tab is next chosen.
     private var waiting: [String: String] = [:]
     @Published var notice: String?
@@ -116,6 +119,17 @@ final class HelixCommentDraft {
     func document(at path: String) -> HelixDocumentTab? {
         let key = Self.key(path)
         return documents.first { $0.path == path || Self.key($0.path) == key }
+    }
+
+    /// Adds or reuses the tab showing an artifact. It is not kept across restarts.
+    func show(artifact key: String, title: String, content: () -> () -> AnyView) {
+        let tab = documents.first { $0.path == "helix-artifact:" + key } ?? {
+            let tab = HelixDocumentTab(artifact: key, title: title, content: content())
+            documents.append(tab)
+            order.append(tab.id)
+            return tab
+        }()
+        select(tab)
     }
 
     private func make(_ path: String, location: String = "") -> HelixDocumentTab {
@@ -159,7 +173,7 @@ final class HelixCommentDraft {
         if selected !== tab {
             if let old = selected { Task { await old.commit() } }
             selected = tab
-            if let tab, tab.load == .ready { Task { await tab.refreshComments() } }
+            if let tab, tab.load == .ready, tab.kind != .artifact { Task { await tab.refreshComments() } }
         }
         if let tab {
             fresh.remove(tab.id)
@@ -211,7 +225,7 @@ final class HelixCommentDraft {
             order.insert(tab.id, at: min(index, order.count))
             keep(tab)
         }
-        note(tab.path)
+        if tab.kind != .artifact { note(tab.path) }
         documents.removeAll { $0 === tab }
         order = ids.filter { $0 != tab.id }
         fresh.remove(tab.id)
@@ -252,7 +266,7 @@ final class HelixCommentDraft {
     // MARK: Persistence
 
     func refreshComments() {
-        for tab in documents where tab.load == .ready { Task { await tab.refreshComments() } }
+        for tab in documents where tab.load == .ready && tab.kind != .artifact { Task { await tab.refreshComments() } }
     }
 
     var hasPages: Bool { documents.contains { $0.page != nil } }
@@ -291,11 +305,11 @@ final class HelixCommentDraft {
 
     func flush() {
         guard let file else { return }
-        let tabs = documents.map { tab in
+        let tabs = documents.filter { $0.kind != .artifact }.map { tab in
             HelixWorkspaceState.Tab(path: tab.path, index: order.firstIndex(of: tab.id) ?? 0, location: tab.location,
                                     unsaved: tab.unsaved)
         }
-        let state = HelixWorkspaceState(tabs: tabs, selected: selected?.path, recents: recents)
+        let state = HelixWorkspaceState(tabs: tabs, selected: selected?.kind == .artifact ? nil : selected?.path, recents: recents)
         guard let data = try? JSONEncoder().encode(state), (try? data.write(to: file, options: .atomic)) != nil else { return }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }

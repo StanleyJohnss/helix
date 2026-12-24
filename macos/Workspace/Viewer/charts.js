@@ -1,6 +1,13 @@
 'use strict'
 // Charts from Office files, redrawn as SVG from their cached values.
 
+/// The numbers behind a chart, for quoting it.
+V.chartText = chart => {
+  const series = chart.series ?? []
+  const rows = (chart.labels ?? []).map((label, i) => [label, ...series.map(item => item.values[i] ?? '')].join('\t'))
+  return [`Chart: ${chart.title ?? chart.type ?? ''}`, ['', ...series.map(item => item.name)].join('\t'), ...rows].join('\n').slice(0, 20000)
+}
+
 V.chart = (chart, { paper } = {}) => {
   const { el } = V
   const W = 480, H = 288

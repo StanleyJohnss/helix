@@ -88,6 +88,11 @@ struct HelixDocumentView: View {
     @State private var versions = false
 
     var body: some View {
+        if let embedded = tab.embedded { embedded().id(tab.id) }
+        else { document }
+    }
+
+    private var document: some View {
         VStack(spacing: 0) {
             toolbar
             if tab.finding { HelixFindBar(tab: tab) }
@@ -230,6 +235,7 @@ struct HelixDocumentView: View {
             HStack(spacing: 2) {
                 HelixIconButton("chevron.left", "Previous change", size: 24) { tab.showChange(review.index - 1) }
                 Text("\(review.index + 1) of \(count)").font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+                    .lineLimit(1).fixedSize()
                     .help(current["label"] as? String ?? "")
                 HelixIconButton("chevron.right", "Next change", size: 24) { tab.showChange(review.index + 1) }
             }
@@ -278,6 +284,7 @@ struct HelixDocumentView: View {
             if tab.source { HelixSourceView(tab: tab).id(tab.id) }
             else { HelixLiveHTML(tab: tab, openLink: openLink).id(tab.id) }
         case .other: HelixQuickLook(url: tab.url, revision: tab.revision).id(tab.id)
+        case .artifact: EmptyView()
         }
     }
 
@@ -313,7 +320,8 @@ struct HelixDocumentView: View {
             }, send: {
                 tab.openComment = nil
                 send([comment])
-            })
+            }, kept: workspace.commentEdits[comment.id], keep: { workspace.commentEdits[comment.id] = $0 })
+            .id(comment.id)
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(8)
             .id(comment.id)

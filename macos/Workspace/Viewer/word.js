@@ -19,6 +19,8 @@ V.views.word = {
     V.stage.append(this.page)
     this.items = new Map([...this.page.querySelectorAll('.body > [data-i]')].map(node => [Number(node.dataset.i), node]))
     this.resize()
+    this.picked = null
+    this.page.addEventListener('click', event => this.pick(event))
     this.page.addEventListener('dblclick', event => this.start(event))
     this.page.addEventListener('keydown', event => {
       if (event.key !== 'Enter' || event.metaKey || event.isComposing || !event.target.matches('.line')) return
@@ -76,6 +78,25 @@ V.views.word = {
     if (cell && cell.querySelectorAll('.line').length !== 1) return
     const at = `p=${top.dataset.i}` + (cell ? `&cell=${cell.dataset.cell}` : '')
     V.edit(line, { at, text: line.textContent })
+  },
+
+  /// A click takes a picture, the way it takes an object on a slide.
+  pick(event) {
+    if (V.editor || !getSelection().isCollapsed) return
+    this.picked?.classList.remove('picked')
+    this.picked = event.target.closest('.body img')
+    this.picked?.classList.add('picked')
+    this.cleared()
+  },
+
+  cleared() {
+    const image = this.picked
+    if (!image?.isConnected || V.editor) return V.select(null)
+    const top = image.closest('.body > [data-i]'), cell = image.closest('td')
+    V.select({
+      at: `p=${top.dataset.i}` + (cell ? `&cell=${cell.dataset.cell}` : ''),
+      text: image.alt ? `Picture: ${image.alt}` : 'Picture', rect: V.rect(image.getBoundingClientRect())
+    })
   },
 
   blocks() { return this.page.querySelectorAll('.line, .notes p') },

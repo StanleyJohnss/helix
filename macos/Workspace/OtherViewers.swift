@@ -118,9 +118,35 @@ struct HelixLiveHTML: NSViewRepresentable {
             guard !query.isEmpty, let web else { return (0, 0) }
             let configuration = WKFindConfiguration()
             configuration.backwards = step < 0
-            let found = (try? await web.find(query, configuration: configuration))?.matchFound == true
-            return (found ? 1 : 0, 0)
+            guard (try? await web.find(query, configuration: configuration))?.matchFound == true else { return (0, 0) }
+            // WebKit only says whether there is a match, so they are counted apart from the page's scripts.
+            let value = try? await web.callAsyncJavaScript(Self.tally, arguments: ["query": query], contentWorld: .defaultClient)
+            guard let numbers = value as? [Int], numbers.count == 2, numbers[0] > 0 else { return (-1, 0) }
+            return (numbers[0], numbers[1])
         }
+
+        /// How many matches the visible text holds, and which one is selected.
+        private static let tally = """
+            const parts = []
+            let text = '', block = null
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+            for (let node; (node = walker.nextNode());) {
+                const element = node.parentElement
+                if (element.closest('script, style, noscript, template') || !element.checkVisibility({ checkVisibilityCSS: true })) continue
+                let box = element
+                while (box.parentElement && getComputedStyle(box).display === 'inline') box = box.parentElement
+                if (block && box !== block) text += '\\u0000'
+                block = box
+                parts.push([node, text.length])
+                text += node.data
+            }
+            const words = query.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&').replace(/\\s+/g, '\\\\s+')
+            const found = [...text.matchAll(new RegExp(words, 'giu'))].map(match => match.index)
+            const selection = getSelection()
+            const range = selection.rangeCount ? selection.getRangeAt(0) : null
+            const part = range && parts.find(entry => entry[0] === range.startContainer)
+            return [found.length, part ? found.indexOf(part[1] + range.startOffset) + 1 : 0]
+            """
 
         func zoom(_ step: Int) {
             guard let web else { return }

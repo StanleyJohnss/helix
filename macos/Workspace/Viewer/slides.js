@@ -139,7 +139,7 @@ V.views.slides = {
     if (!place.slide) return []
     const slide = this.deck.querySelector(`[data-slide="${place.slide[0]}"]`)
     if (!slide) return []
-    const shape = place.shape && slide.querySelector(`[data-shape="${CSS.escape(place.shape)}"]`)
+    const shape = place.shape && slide.querySelector(`.shape:not(.inherited)[data-shape="${CSS.escape(place.shape)}"]`)
     return [shape || slide.querySelector('.canvas')]
   },
 

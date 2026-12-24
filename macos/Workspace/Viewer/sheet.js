@@ -14,6 +14,7 @@ V.views.sheet = {
     this.model = model
     this.waiters = []
     this.leaving = false
+    this.chart = null
     this.sheets = model.sheets.map(sheet => ({
       ...sheet, cells: { ...sheet.cells }, loaded: [sheet.window ?? [1, sheet.rows]], asked: new Set(),
       merged: this.merges(sheet.merges), custom: kept?.custom?.[sheet.name] ?? {},
@@ -40,7 +41,7 @@ V.views.sheet = {
     this.heads.setAttribute('role', 'row')
     this.grid.addEventListener('scroll', () => this.draw(), { passive: true })
     this.pane.addEventListener('pointerdown', event => this.press(event))
-    this.pane.addEventListener('dblclick', event => { if (!event.target.closest('.pin, .heads, .sides')) this.type() })
+    this.pane.addEventListener('dblclick', event => { if (!event.target.closest('.pin, .heads, .sides, .float')) this.type() })
     this.grid.addEventListener('keydown', event => this.key(event))
     this.tabs.append(...this.sheets.map((sheet, index) => sheet.hidden ? '' : el('button', {
       role: 'tab', 'data-index': index, onclick: () => { this.commit(); this.choose(index); this.grid.focus() }
@@ -80,6 +81,7 @@ V.views.sheet = {
   choose(index, quiet) {
     if (!this.sheets[index]) return
     this.store()
+    this.chart = null
     this.sheet = this.sheets[index]
     for (const tab of this.tabs.children) {
       const on = Number(tab.dataset.index) === index
@@ -445,6 +447,15 @@ V.views.sheet = {
     }
     this.commit()
     this.leaving = false
+    const float = event.target.closest('.float')
+    const chart = float && this.sheet.drawn?.find(([, node]) => node === float)
+    this.sheet.drawn?.forEach(([, node]) => node.classList.toggle('picked', node === float))
+    this.chart = chart || null
+    if (chart) {
+      event.preventDefault()
+      this.grid.focus({ preventScroll: true })
+      return this.emit()
+    }
     const grip = event.target.dataset?.grip
     if (grip) return this.widen(event, Number(grip))
     event.preventDefault()
@@ -533,7 +544,19 @@ V.views.sheet = {
     V.report(true)
   },
 
+  /// A chart is named by the cells it covers, with its numbers as the words.
+  chosen([chart, node]) {
+    if (!node.isConnected) return V.select(null)
+    const column = x => this.columnAt(x * this.unit), row = y => this.rowAt(y * this.unit)
+    const cells = String(chart.at ?? '').split('!').pop() || this.range({
+      c1: column(chart.x ?? 0), r1: row(chart.y ?? 0),
+      c2: column((chart.x ?? 0) + (chart.w ?? 360)), r2: row((chart.y ?? 0) + (chart.h ?? 216))
+    })
+    V.select({ at: `cells=${V.escape(this.sheet.name)}!${cells}`, text: V.chartText(chart), rect: V.rect(node.getBoundingClientRect()) })
+  },
+
   emit() {
+    if (this.chart) return this.chosen(this.chart)
     const sheet = this.sheet, { area } = sheet.state
     const rect = this.screen(area)
     if (this.editing || !rect.w || !rect.h) return V.select(null)
@@ -587,6 +610,8 @@ V.views.sheet = {
   },
 
   move(r, c, extend) {
+    this.chart = null
+    this.sheet.drawn?.forEach(([, node]) => node.classList.remove('picked'))
     const state = this.sheet.state
     const next = { r: V.clamp(r, 1, this.rows), c: V.clamp(c, 1, this.columns) }
     state.to = next
@@ -630,7 +655,12 @@ V.views.sheet = {
     const actions = {
       PageDown: () => this.move(at.r + page, at.c, event.shiftKey), PageUp: () => this.move(at.r - page, at.c, event.shiftKey),
       Home: () => this.move(command ? 1 : at.r, 1, event.shiftKey), End: () => this.move(this.sheet.rows, this.sheet.cols, event.shiftKey),
-      Tab: () => this.move(from.r, from.c + (event.shiftKey ? -1 : 1)), Escape: () => { this.leaving = true; V.select(null) }
+      Tab: () => this.move(from.r, from.c + (event.shiftKey ? -1 : 1)), Escape: () => {
+        this.leaving = true
+        this.chart = null
+        this.sheet.drawn?.forEach(([, node]) => node.classList.remove('picked'))
+        V.select(null)
+      }
     }
     // After Escape, Tab goes on to the next control.
     if (event.key === 'Tab' && this.leaving) return
@@ -844,6 +874,9 @@ V.views.sheet = {
     if (!place.area) return place.text ? this.find(place.text, 1).count > 0 : false
     const index = place.sheet ? this.sheets.findIndex(sheet => sheet.name.toLowerCase() === place.sheet.toLowerCase()) : this.sheets.indexOf(this.sheet)
     if (index < 0) return false
+    // The bar would keep the old cell's words: what was typed there is saved first.
+    if (document.activeElement === this.input) this.input.blur()
+    this.chart = null
     if (this.sheets[index] !== this.sheet) this.choose(index, true)
     const { r1, c1, r2, c2 } = place.area
     Object.assign(this.sheet.state, { from: { r: r1, c: c1 }, to: { r: r2, c: c2 } })
