@@ -276,7 +276,7 @@ const V = {
     const place = V.parse(at)
     if (V.view.show) return V.view.show(place)
     const nodes = V.view.locate(place)
-    let range = place.text ? V.quote(place.text, nodes) : null
+    let range = place.text ? V.quote(place.text, nodes, place) : null
     if (!nodes.length && !range) return false
     const target = range ? [range] : nodes
     V.view.reveal(target)
@@ -286,9 +286,24 @@ const V = {
 
   /// Words can wrap over runs and lines, so compare without whitespace.
   /// Words that moved away from their place are looked for around it.
-  quote(text, nodes) {
+  quote(text, nodes, place) {
     const wanted = text.replace(/\s+/g, '').toLowerCase()
     if (!wanted) return null
+    // Without its block, the place is before the next one or after the last.
+    let near = nodes[0], past = false
+    if (!near) {
+      const [selector, key, at] = place.p ? ['.body > [data-i]', 'i', place.p[0]]
+        : place.line ? ['[data-line]', 'line', place.line[0]] : place.slide ? ['[data-slide]', 'slide', place.slide[0]] : []
+      let all = selector ? [...V.stage.querySelectorAll(selector)] : []
+      // Rows of source text carry no number: a missing one is past the end.
+      if (place.line && V.view.source) all = [...V.view.blocks()].slice(-1)
+      near = all.find(node => parseInt(node.dataset[key]) >= at)
+      if (!near && all.length) [near, past] = [all.at(-1), true]
+    }
+    const follows = node => {
+      const position = near.compareDocumentPosition(node)
+      return position & Node.DOCUMENT_POSITION_FOLLOWING && !(past && position & Node.DOCUMENT_POSITION_CONTAINED_BY)
+    }
     const search = roots => {
       const map = [], parts = []
       let start = null
@@ -296,7 +311,7 @@ const V = {
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
         for (let node; (node = walker.nextNode());) {
           if (node.parentElement.closest('[data-skip]')) continue
-          if (start === null && nodes[0]?.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) start = parts.length
+          if (start === null && near && follows(node)) start = parts.length
           for (let i = 0; i < node.length; i++) {
             const c = node.data[i]
             if (/\s/.test(c)) continue
@@ -306,9 +321,10 @@ const V = {
           }
         }
       }
+      if (past) start ??= parts.length
       const all = parts.join(''), before = start ? all.lastIndexOf(wanted, start - 1) : -1
       let found = all.indexOf(wanted, start ?? 0)
-      if (found < 0 || (before >= 0 && start - before - wanted.length < found - start)) found = before
+      if (found < 0 || (before >= 0 && (past || start - before - wanted.length < found - start))) found = before
       if (found < 0) return null
       const range = document.createRange()
       range.setStart(...map[found])
@@ -490,8 +506,8 @@ const V = {
     })
     for (const comment of V.comments) {
       if (comment.state === 'resolved') continue
-      const nodes = V.view.locate(V.parse(comment.at))
-      const range = comment.quote ? V.quote(comment.quote, nodes) : null
+      const place = V.parse(comment.at), nodes = V.view.locate(place)
+      const range = comment.quote ? V.quote(comment.quote, nodes, place) : null
       if (range) quotes.push(range)
       const box = V.bounds(range ? [range] : nodes)
       if (!box) continue

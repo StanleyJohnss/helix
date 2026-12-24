@@ -1438,20 +1438,32 @@ private struct Failure: LocalizedError {
         let (moved, _, second, shifted) = try await page(folder, "moved.docx", ["kind": "docx", "page": [String: Any](), "blocks": same])
         defer { second.close(); moved.stop() }
         for (at, block) in [("p=5&text=Total due", "6"), ("p=7&text=Total due", "6"), ("p=2&text=Total due", "1"),
-                            ("p=6&text=Total due", "6"), ("p=1&text=Total due", "1"), ("text=Total due", "1")] {
+                            ("p=6&text=Total due", "6"), ("p=1&text=Total due", "1"), ("text=Total due", "1"), ("p=12&text=Total due", "6")] {
             let found = try await run(shifted, """
                 workspace.show('\(at)');
                 return [...CSS.highlights.get('place')][0].startContainer.parentElement.closest('[data-i]').dataset.i
                 """) as? String
             try require(found == block, "\(at) went to paragraph \(found ?? "none")")
         }
+        let (source, _, fourth, lines) = try await page(folder, "moved.log",
+            ["kind": "text", "language": "plaintext", "text": "Total due\na\nb\nTotal due\nc"])
+        defer { fourth.close(); source.stop() }
+        let row = try await run(lines, """
+            workspace.show('line=40&text=Total due');
+            const row = [...CSS.highlights.get('place')][0].startContainer.parentElement.closest('.row');
+            return [...row.parentElement.children].indexOf(row) + 1
+            """) as? Int
+        try require(row == 4, "words past the end of a text went to line \(row ?? 0)")
         let paper = folder.appendingPathComponent("moved.pdf")
         pdf(paper, titles: ["Total due", "a", "b", "c", "Total due"])
-        let printed = HelixWorkspace().open(HelixDocumentAddress(path: paper.path, location: "page=4&text=Total due"))
-        await printed.settled()
-        let third = host(HelixDocumentView(tab: printed, workspace: HelixWorkspace(), openLink: { _ in }))
-        defer { third.close(); printed.stop() }
-        try await wait("moved words in a PDF at \(printed.position)") { printed.position == "Page 5 of 5" }
+        // Page 9 is from a longer version of the file.
+        for page in [4, 9] {
+            let printed = HelixWorkspace().open(HelixDocumentAddress(path: paper.path, location: "page=\(page)&text=Total due"))
+            await printed.settled()
+            let third = host(HelixDocumentView(tab: printed, workspace: HelixWorkspace(), openLink: { _ in }))
+            defer { third.close(); printed.stop() }
+            try await wait("words moved from page \(page) in a PDF") { printed.position == "Page 5 of 5" }
+        }
 
         let sheet = try await run(web, "return ['cells=R&D!B2', 'cells=R%26D!B2'].map(at => V.parse(at).sheet + V.parse(at).area?.r1).join()") as? String
         try require(sheet == "R&D2,R&D2", "sheet name \(sheet ?? "")")
