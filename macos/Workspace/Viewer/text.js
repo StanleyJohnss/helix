@@ -340,7 +340,8 @@ V.markdown = source => {
 
   const inline = text => {
     const nodes = []
-    const pattern = /\\([\\`*_{}[\]()#+\-.!|~<>$])|(`+)([\s\S]*?[^`])\2(?!`)|!\[([^\]]*)\]\(([^()\s]*(?:\([^()]*\))?[^()\s]*)(?:\s+"[^"]*")?\)|\[((?:\\.|\[[^\]]*\]|[^[\]\\])*)\](?:\(<?([^()\s>]*(?:\([^()]*\))?[^()\s>]*)>?(?:\s+"[^"]*")?\)|\[([^\]]*)\])?|<(https?:\/\/[^\s>]+)>|(\*\*|__)(?=\S)([\s\S]*?\S)\10|(\*|_)(?=\S)([\s\S]*?\S)\12(?!\w)|~~(?=\S)([\s\S]*?\S)~~|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"»])|(<br\s*\/?>| {2,}\n|\\\n)/g
+    // Spans are bounded: an unclosed mark must not scan the rest of the file.
+    const pattern = /\\([\\`*_{}[\]()#+\-.!|~<>$])|(`{1,10})([\s\S]{0,1000}?[^`])\2(?!`)|!\[([^\]]{0,500})\]\(([^()\s]{0,2000}(?:\([^()]{0,500}\))?[^()\s]{0,2000})(?:\s{1,20}"[^"]{0,500}")?\)|\[((?:\\.|\[[^\]]{0,500}\]|[^[\]\\]){0,1000})\](?:\(<?([^()\s>]{0,2000}(?:\([^()]{0,500}\))?[^()\s>]{0,2000})>?(?:\s{1,20}"[^"]{0,500}")?\)|\[([^\]]{0,500})\])?|<(https?:\/\/[^\s<>]{1,2000})>|(\*\*|__)(?=\S)([\s\S]{0,1000}?\S)\10|(\*|_)(?=\S)([\s\S]{0,1000}?\S)\12(?!\w)|~~(?=\S)([\s\S]{0,1000}?\S)~~|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"»])|(<br\s{0,20}\/?>| {2,100}\n|\\\n)/g
     let from = 0
     for (let match; (match = pattern.exec(text));) {
       const [all, escaped, , code, alt, image, label, url, reference, auto, , strong, mark, emphasis, strike, bare, hard] = match
@@ -391,8 +392,16 @@ V.markdown = source => {
         })))
         continue
       }
-      const heading = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line)
-      if (heading) { out.push(el('h' + heading[1].length, at(i), inline(heading[2]))); i++; continue }
+      const heading = /^ {0,3}(#{1,6})\s+(.*)$/.exec(line)
+      if (heading) {
+        // A closing run of # is decoration. Trimmed by hand: a pattern would backtrack.
+        const words = heading[2].trimEnd()
+        let end = words.length
+        while (words[end - 1] === '#') end--
+        out.push(el('h' + heading[1].length, at(i), inline(words.slice(0, end).trimEnd())))
+        i++
+        continue
+      }
       if (/^ {0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push(el('hr', at(i))); i++; continue }
       if (/^ {0,3}\[[^\]^][^\]]*\]:\s/.test(line)) { i++; continue }
       if (/^ {0,3}>/.test(line) && depth < 12) {
@@ -419,7 +428,7 @@ V.markdown = source => {
       const item = list.exec(line)
       if (item && depth < 12) {
         const ordered = /\d/.test(item[2]), margin = item[1].length, entries = []
-        let loose = false
+        let loose = false, ahead = 0
         while (i < items.length) {
           const match = list.exec(items[i][1])
           if (!match || match[1].length > margin + 1 || match[1].length < margin || /\d/.test(match[2]) !== ordered) break
@@ -428,7 +437,9 @@ V.markdown = source => {
           for (i++; i < items.length; i++) {
             const text = items[i][1], space = /^\s*/.exec(text)[0].length
             if (!text.trim()) {
-              const after = items.slice(i + 1).find(other => other[1].trim())
+              // The next line with words, found once for a whole run of blank ones.
+              if (ahead <= i) for (ahead = i + 1; ahead < items.length && !items[ahead][1].trim();) ahead++
+              const after = items[ahead]
               if (!after || /^\s*/.exec(after[1])[0].length < Math.min(indent, margin + 2)) break
               loose = true
               inner.push([items[i][0], ''])

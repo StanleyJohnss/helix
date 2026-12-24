@@ -5,10 +5,15 @@
 V.views.sheet = {
   ownSelection: true,
   HEAD: 22,
+  /// The most rows fetched for one copy, and the most cells cleared by one key.
+  COPY_ROWS: 20000,
+  CLEAR_CELLS: 200000,
 
   open(model, options, kept) {
     const { el } = V
     this.model = model
+    this.waiters = []
+    this.leaving = false
     this.sheets = model.sheets.map(sheet => ({
       ...sheet, cells: { ...sheet.cells }, loaded: [sheet.window ?? [1, sheet.rows]], asked: new Set(),
       merged: this.merges(sheet.merges), custom: kept?.custom?.[sheet.name] ?? {},
@@ -17,7 +22,8 @@ V.views.sheet = {
     const stage = V.stage
     stage.append(
       this.bar = el('div', { class: 'formula' },
-        this.name = el('span', { class: 'name', 'aria-live': 'polite' }),
+        this.name = el('span', { class: 'name' }),
+        this.said = el('span', { class: 'sr', 'aria-live': 'polite' }),
         this.input = el('input', {
           'aria-label': 'Cell contents', spellcheck: 'false', readonly: !options.editable,
           onfocus: () => this.fromBar(), onkeydown: event => this.barKey(event), onblur: () => this.barBlur()
@@ -31,6 +37,7 @@ V.views.sheet = {
     this.heads = el('div', { class: 'heads' })
     this.sides = el('div', { class: 'sides' })
     this.pane.append(...this.panes, this.heads, this.sides, el('div', { class: 'knob' }))
+    this.heads.setAttribute('role', 'row')
     this.grid.addEventListener('scroll', () => this.draw(), { passive: true })
     this.pane.addEventListener('pointerdown', event => this.press(event))
     this.pane.addEventListener('dblclick', event => { if (!event.target.closest('.pin, .heads, .sides')) this.type() })
@@ -204,6 +211,7 @@ V.views.sheet = {
       Object.assign(pane.style, {
         left: `${side + px}px`, top: `${HEAD + py}px`, width: `${Math.max(0, right - side - px)}px`, height: `${Math.max(0, bottom - HEAD - py)}px`
       })
+      pane.setAttribute('role', 'rowgroup')
       pane.replaceChildren(...this.fill(r, c, dx + px, dy + py))
     }
     this.panes[1].classList.toggle('edge', fr > 0)
@@ -212,11 +220,11 @@ V.views.sheet = {
 
     const area = this.sheet.state.area
     const head = c => el('div', {
-      class: 'head' + (c >= area.c1 && c <= area.c2 ? ' on' : ''), 'data-c': c,
+      class: 'head' + (c >= area.c1 && c <= area.c2 ? ' on' : ''), 'data-c': c, role: 'columnheader', 'aria-colindex': c,
       style: { left: `${xs[c] - (c > fc ? left : 0)}px`, width: `${xs[c + 1] - xs[c]}px` }
     }, V.letters(c), el('i', { 'data-grip': c }))
     const label = r => el('div', {
-      class: 'side num' + (r >= area.r1 && r <= area.r2 ? ' on' : ''), 'data-r': r,
+      class: 'side num' + (r >= area.r1 && r <= area.r2 ? ' on' : ''), 'data-r': r, role: 'rowheader',
       style: { top: `${this.y(r) - (r > fr ? top : 0)}px`, height: `${this.y(r + 1) - this.y(r)}px` }
     }, String(r))
     const span = (a, b, make) => Array.from({ length: Math.max(0, b - a + 1) }, (_, i) => make(a + i))
@@ -227,6 +235,8 @@ V.views.sheet = {
     this.sides.style.width = `${side}px`
     this.sides.style.top = `${HEAD}px`
     this.pane.style.setProperty('--side', `${side}px`)
+    this.grid.setAttribute('aria-rowcount', this.sheet.rows)
+    this.grid.setAttribute('aria-colcount', this.sheet.cols)
     this.placeEditor()
     V.report()
     if (V.selected) this.emit()
@@ -237,13 +247,23 @@ V.views.sheet = {
     const right = xs[c2 + 1] - dx, bottom = this.y(r2 + 1) - dy
     for (let r = r1; r <= r2; r++) nodes.push(el('div', { class: 'rule', style: { top: `${this.y(r + 1) - dy - 1}px`, width: `${right}px` } }))
     for (let c = c1; c <= c2; c++) nodes.push(el('div', { class: 'rule up', style: { left: `${xs[c + 1] - dx - 1}px`, height: `${bottom}px` } }))
+    // A plain box around each row's cells: their own positions don't change.
+    const lines = new Map()
+    const line = r => {
+      if (!lines.has(r)) lines.set(r, el('div', { role: 'row', 'aria-rowindex': r }))
+      return lines.get(r)
+    }
     const place = (r, c, merge) => {
       const cell = this.cell(r, c)
       const node = this.draws(cell, r, c, merge)
       if (!node) return
       const box = this.box(merge ?? { r1: r, c1: c, r2: r, c2: c })
       Object.assign(node.style, { left: `${box.x - dx}px`, top: `${box.y - dy}px`, height: `${box.h}px`, width: `${node.dataset.wide ? Math.max(box.w, Number(node.dataset.wide)) : box.w}px` })
-      nodes.push(node)
+      const { area } = this.sheet.state
+      node.setAttribute('role', 'gridcell')
+      node.setAttribute('aria-colindex', c)
+      node.setAttribute('aria-selected', r >= area.r1 && r <= area.r2 && c >= area.c1 && c <= area.c2)
+      line(r).append(node)
     }
     // Long text from a column left of the view still flows into it.
     const from = Math.max(this.frozen.cols && c1 > this.frozen.cols ? this.frozen.cols + 1 : 1, c1 - 8)
@@ -253,6 +273,7 @@ V.views.sheet = {
     for (const merge of sheet.merged) {
       if (merge.r2 >= r1 && merge.r1 <= r2 && merge.c2 >= c1 && merge.c1 <= c2) place(merge.r1, merge.c1, merge)
     }
+    nodes.push(...[...lines].sort((a, b) => a[0] - b[0]).map(entry => entry[1]))
     if (r1 > this.frozen.rows && c1 > this.frozen.cols) {
       sheet.drawn ??= (sheet.charts ?? []).map(chart => [chart, el('div', { class: 'float' }, V.chart(chart))])
       for (const [chart, node] of sheet.drawn) {
@@ -363,10 +384,15 @@ V.views.sheet = {
   cells(name, payload) {
     const sheet = this.sheets.find(item => item.name === name)
     if (!sheet || !payload) return
+    if (payload.failed) {
+      sheet.asked.delete(payload.failed)
+      return this.arrived(sheet, payload.failed, false)
+    }
     Object.assign(sheet.cells, payload.cells)
     if (payload.window) {
       sheet.loaded.push(payload.window)
       sheet.asked.delete(payload.window[0])
+      this.arrived(sheet, payload.window[0], true)
     }
     if (this.found) {
       this.search()
@@ -375,6 +401,37 @@ V.views.sheet = {
     }
     // The selected cell may be among the rows that just arrived.
     if (sheet === this.sheet) this.selected(true)
+  },
+
+  /// The first row from `from` to `to` that has not arrived, or 0.
+  gap(sheet, from, to) {
+    for (let row = from; row <= to;) {
+      const window = sheet.loaded.find(([a, b]) => row >= a && row <= b)
+      if (!window) return row
+      row = window[1] + 1
+    }
+    return 0
+  },
+
+  /// Resolves once the rows are here, or with false when they can't be read.
+  async load(sheet, from, to) {
+    for (let row, last = 0; (row = this.gap(sheet, from, to)); last = row) {
+      if (row === last) return false
+      const read = await new Promise(done => {
+        this.waiters.push({ sheet, row, done })
+        V.post({ type: 'cells', sheet: sheet.name, from: row, to })
+      })
+      if (!read) return false
+    }
+    return this.sheets.includes(sheet)
+  },
+
+  arrived(sheet, row, read) {
+    this.waiters = this.waiters.filter(wait => {
+      if (wait.sheet !== sheet || wait.row !== row) return true
+      wait.done(read)
+      return false
+    })
   },
 
   // MARK: Selection
@@ -387,6 +444,7 @@ V.views.sheet = {
       V.post({ type: 'change', index })
     }
     this.commit()
+    this.leaving = false
     const grip = event.target.dataset?.grip
     if (grip) return this.widen(event, Number(grip))
     event.preventDefault()
@@ -463,6 +521,8 @@ V.views.sheet = {
   selected(quiet) {
     const { area, from } = this.sheet.state, cell = this.cell(from.r, from.c)
     this.name.textContent = this.range(area)
+    const one = area.r1 === area.r2 && area.c1 === area.c2 || this.merge(from.r, from.c)
+    this.said.textContent = this.range(area) + (one ? `, ${cell?.text ?? cell?.v ?? 'empty'}` : '')
     if (document.activeElement !== this.input) this.input.value = this.source(cell)
     this.stale.hidden = !cell?.stale
     this.sums(area)
@@ -474,21 +534,31 @@ V.views.sheet = {
   },
 
   emit() {
-    const { area } = this.sheet.state
+    const sheet = this.sheet, { area } = sheet.state
     const rect = this.screen(area)
     if (this.editing || !rect.w || !rect.h) return V.select(null)
+    // The words sent to Astra are whole, so their rows come first.
+    const last = Math.min(area.r2, sheet.rows, area.r1 + 1999)
+    if (this.gap(sheet, area.r1, last)) {
+      V.select(null)
+      this.load(sheet, area.r1, last).then(read => { if (read && this.sheet === sheet && sheet.state.area === area) this.emit() })
+      return
+    }
     V.select({ at: this.address(area), text: this.table(area, 20000), rect })
   },
 
   range: area => V.letters(area.c1) + area.r1 + (area.r1 === area.r2 && area.c1 === area.c2 ? '' : ':' + V.letters(area.c2) + area.r2),
   address(area) { return `cells=${V.escape(this.sheet.name)}!${this.range(area)}` },
 
-  table(area, limit) {
+  table(area, limit, sheet = this.sheet) {
     const lines = []
     let size = 0
-    for (let r = area.r1; r <= Math.min(area.r2, this.sheet.rows) && size < limit; r++) {
+    for (let r = area.r1; r <= Math.min(area.r2, sheet.rows) && size < limit; r++) {
       const row = []
-      for (let c = area.c1; c <= Math.min(area.c2, this.sheet.cols); c++) row.push(String(this.cell(r, c)?.text ?? this.cell(r, c)?.v ?? ''))
+      for (let c = area.c1; c <= Math.min(area.c2, sheet.cols); c++) {
+        const cell = sheet.cells[V.letters(c) + r]
+        row.push(String(cell?.text ?? cell?.v ?? ''))
+      }
       lines.push(row.join('\t'))
       size += lines.at(-1).length + 1
     }
@@ -560,8 +630,11 @@ V.views.sheet = {
     const actions = {
       PageDown: () => this.move(at.r + page, at.c, event.shiftKey), PageUp: () => this.move(at.r - page, at.c, event.shiftKey),
       Home: () => this.move(command ? 1 : at.r, 1, event.shiftKey), End: () => this.move(this.sheet.rows, this.sheet.cols, event.shiftKey),
-      Tab: () => this.move(from.r, from.c + (event.shiftKey ? -1 : 1)), Escape: () => V.select(null)
+      Tab: () => this.move(from.r, from.c + (event.shiftKey ? -1 : 1)), Escape: () => { this.leaving = true; V.select(null) }
     }
+    // After Escape, Tab goes on to the next control.
+    if (event.key === 'Tab' && this.leaving) return
+    if (event.key !== 'Shift') this.leaving = false
     if (actions[event.key] && !(event.key === 'Tab' && command)) { event.preventDefault(); return actions[event.key]() }
     if (command && event.key.toLowerCase() === 'a') {
       event.preventDefault()
@@ -689,24 +762,48 @@ V.views.sheet = {
     V.post({ type: 'edit', changes: [{ at: `cells=${V.escape(sheet.name)}!${name}`, ...change }] })
   },
 
+  /// Empties every cell of the area, whether or not its row has been read.
   clear(area) {
-    const r2 = Math.min(area.r2, this.sheet.rows), c2 = Math.min(area.c2, this.sheet.cols)
+    const sheet = this.sheet, r2 = Math.min(area.r2, sheet.rows), c2 = Math.min(area.c2, sheet.cols)
     if (r2 < area.r1 || c2 < area.c1) return
-    const names = []
-    for (let r = area.r1; r <= r2; r++) for (let c = area.c1; c <= c2; c++) if (this.cell(r, c)) names.push(V.letters(c) + r)
-    if (!names.length) return
-    if (names.length === 1) return this.write(this.sheet, V.corner(names[0]), '')
-    for (const name of names) delete this.sheet.cells[name]
+    const names = Object.keys(sheet.cells).filter(name => {
+      const at = V.corner(name)
+      return at.r >= area.r1 && at.r <= r2 && at.c >= area.c1 && at.c <= c2
+    })
+    if (!names.length && !this.gap(sheet, area.r1, r2)) return
+    if (r2 === area.r1 && c2 === area.c1) return this.write(sheet, { r: area.r1, c: area.c1 }, '')
+    const count = (r2 - area.r1 + 1) * (c2 - area.c1 + 1)
+    if (count > this.CLEAR_CELLS) {
+      return V.post({ type: 'notice', text: `That is ${count.toLocaleString()} cells. Clear at most ${this.CLEAR_CELLS.toLocaleString()} at a time.` })
+    }
+    for (const name of names) delete sheet.cells[name]
     this.draw()
     const values = Array.from({ length: r2 - area.r1 + 1 }, () => Array(c2 - area.c1 + 1).fill(null))
     V.post({ type: 'edit', changes: [{ at: this.address({ ...area, r2, c2 }), values }] })
+  },
+
+  /// Copies the whole selection, reading the rows that are not here yet.
+  take(event) {
+    const sheet = this.sheet, { area } = sheet.state
+    const end = Math.min(area.r2, sheet.rows), last = Math.min(end, area.r1 + this.COPY_ROWS - 1)
+    const text = () => {
+      const table = this.table({ ...area, r2: last }, 4e6, sheet)
+      if (last < end || table.length >= 4e6) {
+        V.post({ type: 'notice', text: `Copied only the first ${table.split('\n').length.toLocaleString()} rows. Select fewer rows to copy the rest.` })
+      }
+      return table
+    }
+    if (!this.gap(sheet, area.r1, last)) return event.clipboardData.setData('text/plain', text())
+    this.load(sheet, area.r1, last).then(read => V.post(read
+      ? { type: 'copy', text: text() }
+      : { type: 'notice', text: 'Nothing was copied: some rows couldn’t be read.' }))
   },
 
   clipboard(event) {
     if (this.editing || !this.grid.contains(document.activeElement)) return
     event.preventDefault()
     const { area } = this.sheet.state
-    if (event.type === 'copy') return event.clipboardData.setData('text/plain', this.table(area, 4e6))
+    if (event.type === 'copy') return this.take(event)
     if (!V.options.editable) return
     const text = event.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n').replace(/\n$/, '')
     if (!text) return

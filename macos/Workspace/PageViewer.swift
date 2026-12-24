@@ -209,10 +209,24 @@ struct HelixPageContainer: NSViewRepresentable {
         web = nil
     }
 
-    /// Applies a pending edit and returns once it has arrived.
+    /// Applies a pending edit and returns once it has arrived. A page that is
+    /// stuck must not hold up closing a tab or quitting.
     func commit() async {
-        guard ready else { return }
-        _ = try? await web?.callAsyncJavaScript("workspace.commit()", contentWorld: .page)
+        guard ready, let web else { return }
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            var waiting: CheckedContinuation<Void, Never>? = done
+            let finish = { @MainActor in
+                waiting?.resume()
+                waiting = nil
+            }
+            web.callAsyncJavaScript("workspace.commit()", arguments: [:], in: nil, in: .page) { _ in
+                MainActor.assumeIsolated { finish() }
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                finish()
+            }
+        }
     }
 
     private func call(_ source: String, _ arguments: [String: Any]) {
@@ -296,6 +310,8 @@ struct HelixPageContainer: NSViewRepresentable {
             let changes = message.rows("changes")
             if changes.isEmpty && message.flag("undo") { Task { await tab.undo() } }
             else { tab.edit(changes, from: message["version"] as? String) }
+        case "notice":
+            tab.notice = String(message.string("text").prefix(300))
         case "editing":
             tab.typing = message.flag("on")
         case "copy":
@@ -306,9 +322,8 @@ struct HelixPageContainer: NSViewRepresentable {
             let sheet = message.string("sheet")
             let from = Int(message.number("from")), to = Int(message.number("to"))
             Task {
-                if let payload = await tab.cells(sheet: sheet, from: from, to: to) {
-                    call("workspace.cells(sheet, payload)", ["sheet": sheet, "payload": payload])
-                }
+                let payload = await tab.cells(sheet: sheet, from: from, to: to) ?? ["failed": from]
+                call("workspace.cells(sheet, payload)", ["sheet": sheet, "payload": payload])
             }
         case "found":
             tab.setFound(count: Int(message.number("count")), index: Int(message.number("index")))

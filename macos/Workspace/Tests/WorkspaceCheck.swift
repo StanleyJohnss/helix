@@ -570,6 +570,92 @@ private struct Failure: LocalizedError {
         await tab.commit()
         try require(service.changes.first?["at"] as? String == "p=2"
                     && service.changes.first?["text"] as? String == "Rewritten paragraph.", "paragraph \(service.changes)")
+        try await wait("reload") { tab.version == "2" }
+        try await Task.sleep(for: .milliseconds(300))
+        try require(try await run(web, """
+            const line = document.querySelector('[data-i="2"] .line');
+            line.focus();
+            line.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+            const open = V.editor !== null && V.editor !== undefined && line.isContentEditable;
+            line.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+            return open
+            """) as? Bool == true, "Return did not open the paragraph")
+        window.close()
+        tab.stop()
+
+        // Slides: the same from the keyboard.
+        (tab, service, window, web) = try await page(folder, "a.pptx",
+            ["kind": "pptx", "w": 960, "h": 540, "slides": [["n": 1, "shapes": [["id": "2", "type": "text", "x": 40, "y": 40,
+                "w": 600, "h": 80, "paragraphs": [["runs": [["t": "Title"]]]]]]]]])
+        try require(try await run(web, """
+            const words = document.querySelector('.words');
+            words.focus();
+            words.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+            return !!V.editor && words.isContentEditable
+            """) as? Bool == true, "Return did not open the shape")
+        window.close()
+        tab.stop()
+
+        // Markdown that once took minutes, and a page that never answers.
+        (tab, service, window, web) = try await page(folder, "b.md", ["kind": "text", "markdown": true, "text": "x"])
+        let spent = try await run(web, """
+            const start = performance.now();
+            V.markdown('**a '.repeat(40000));
+            V.markdown('[a '.repeat(40000));
+            V.markdown('# ' + ' '.repeat(100000) + 'x');
+            V.markdown('- x\\n' + '\\n'.repeat(60000) + '  y');
+            return performance.now() - start
+            """) as? Double ?? .infinity
+        try require(spent < 8000, "Markdown took \(spent) ms")
+        try await run(web, "workspace.commit = () => new Promise(() => {})")
+        let asked = Date()
+        await tab.commit()
+        try require(Date().timeIntervalSince(asked) < 4, "a stuck page held up saving")
+        window.close()
+        tab.stop()
+
+        // A sheet longer than its first rows: copying, asking and clearing take all of the selection.
+        let first: [String: Any] = ["A1": ["v": "row 1", "t": "s", "text": "row 1"]]
+        (tab, service, window, web) = try await page(folder, "b.xlsx",
+            ["kind": "xlsx", "styles": [[String: Any]](), "sheets": [["name": "Data", "rows": 900, "cols": 1,
+                "window": [1, 400], "cells": first]]])
+        let previousReply = service.reply
+        service.reply = { cmd, args in
+            guard cmd == "document.cells", let from = args["from"] as? Int, let to = args["to"] as? Int else {
+                return try previousReply(cmd, args)
+            }
+            return ["window": [from, to], "cells": ["A\(to)": ["v": "row \(to)", "t": "s", "text": "row \(to)"]]]
+        }
+        try await run(web, """
+            const grid = document.querySelector('.grid');
+            grid.focus();
+            grid.dispatchEvent(new KeyboardEvent('keydown', {key: 'a', metaKey: true, bubbles: true}));
+            """)
+        try await wait("the whole selection was not read for Astra") { tab.selection?.text.contains("row 900") == true }
+        try require(try await run(web, """
+            V.view.paint();
+            const cell = document.querySelector('[role=grid] [role=row] [role=gridcell]');
+            return !!cell && document.querySelector('.sr').textContent === 'A1:A900'
+            """) as? Bool == true, "grid roles")
+        try require(try await run(web, """
+            const grid = document.querySelector('.grid');
+            const key = name => grid.dispatchEvent(new KeyboardEvent('keydown', {key: name, bubbles: true, cancelable: true}));
+            V.view.move(1, 1);
+            const said = document.querySelector('.sr').textContent;
+            const held = !key('Tab');
+            key('Escape');
+            return said === 'A1, row 1' && held && key('Tab')
+            """) as? Bool == true, "Tab after Escape, and the spoken value")
+        // Rows that were never read: cleared with the rest, even when only one is known.
+        try await run(web, """
+            V.view.sheet.loaded = [[1, 400]];
+            V.view.sheet.cells = { A1: V.view.sheet.cells.A1 };
+            V.view.clear({ r1: 1, c1: 1, r2: 900, c2: 1 });
+            """)
+        try await wait("clear") { !service.changes.isEmpty }
+        try require(service.changes[0]["at"] as? String == "cells=Data!A1%3AA900" || service.changes[0]["at"] as? String == "cells=Data!A1:A900",
+                    "cleared \(service.changes[0]["at"] ?? "")")
+        try require((service.changes[0]["values"] as? [[Any]])?.count == 900, "cleared rows")
         window.close()
         tab.stop()
 

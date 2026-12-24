@@ -21,6 +21,11 @@ V.views.slides = {
     if (!model.slides.length) this.deck.append(el('p', { class: 'empty' }, 'This presentation has no slides.'))
     this.resize()
     this.deck.addEventListener('dblclick', event => this.start(event))
+    this.deck.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.metaKey || event.isComposing || !event.target.matches('.words')) return
+      event.preventDefault()
+      this.start(event)
+    })
     this.deck.addEventListener('click', event => this.pick(event))
   },
 
@@ -52,7 +57,7 @@ V.views.slides = {
         el('td', { colspan: cell.colspan, rowspan: cell.rowspan, style: { backgroundColor: cell.fill } },
           (cell.blocks ?? cell.paragraphs ?? []).map(part => this.paragraph(part)))))))))
     } else if (shape.type === 'other' && !shape.fill && !shape.line) node.append(el('span', { class: 'unknown', 'data-skip': true }, shape.name || 'Object'))
-    if (shape.paragraphs?.length) node.append(el('div', { class: 'words' }, shape.paragraphs.map(part => this.paragraph(part))))
+    if (shape.paragraphs?.length) node.append(el('div', { class: 'words', tabindex: V.options.editable && !shape.inherited ? '0' : undefined }, shape.paragraphs.map(part => this.paragraph(part))))
     return node
   },
 
