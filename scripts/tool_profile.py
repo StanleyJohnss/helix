@@ -109,30 +109,40 @@ def output(chats):
 
 
 def cancellation(chats):
+    """Time until every process has ended, except one that left on purpose."""
     project, folder = chats.project("Cancel")
     seconds = marker()
-    # One descendant leaves the process group and drops its parent.
-    detach = f"/usr/bin/python3 -c 'import os,time\nif os.fork()==0:\n os.setsid()\n os.execv(\"/bin/sleep\",[\"sleep\",\"{seconds}\"])'"
+    # One descendant starts its own session and drops its parent.
+    detach = (f"/usr/bin/python3 -c 'import os\nif os.fork()==0:\n os.setsid()\n"
+              f" open(\"detached\",\"w\").write(str(os.getpid()))\n"
+              f" os.execv(\"/bin/sleep\",[\"sleep\",\"{seconds}\"])'")
     thread = chats.thread(project)
-    jobs = [bash(f"touch started; {detach} & sleep {seconds}", background=True)]
+    jobs = [bash(f"{detach}; touch started; sleep {seconds}", background=True)]
     jobs += [bash(f"sleep {seconds} # {i}", background=True) for i in range(40)]
     run = chats.send(thread, jobs + [tool("wait", **{"for": "job"})], ["Never."])
-    wait_for(lambda: (folder / "started").exists() and len(alive(seconds)) >= 3, "Commands did not start")
-    time.sleep(.5)
-    states = dict(chats.query("SELECT status,count(*) FROM jobs WHERE run=? GROUP BY status", run))
-    started = time.monotonic()
-    chats("cancel", run=run)
-    chats.until(thread, run, "cancelled")
 
-    def finished():
-        return not chats.query("SELECT 1 FROM jobs WHERE run=? AND status IN ('queued','running')", run)
-    wait_for(finished, "Jobs still marked as running", 10)
-    settled = round((time.monotonic() - started) * 1000)
-    time.sleep(.5)
-    left = alive(seconds)
-    for pid in left:
-        subprocess.run(["/bin/kill", pid])
-    return dict(before=states, settled_ms=settled, processes_left=len(left))
+    def state():
+        return dict(chats.query("SELECT status,count(*) FROM jobs WHERE run=? GROUP BY status", run))
+    try:
+        # 32 commands run at once, and the detached process makes 33.
+        wait_for(lambda: (folder / "started").exists() and state().get("running") == 32
+                 and len(alive(seconds)) > 32, "Commands did not start")
+        before, processes = state(), len(alive(seconds))
+        detached = {(folder / "detached").read_text()}
+        started = time.monotonic()
+        chats("cancel", run=run)
+        wait_for(lambda: not set(alive(seconds)) - detached, "A cancelled command is still running", 10)
+        ended = round((time.monotonic() - started) * 1000)
+        chats.until(thread, run, "cancelled")
+        # A queued command must not start later.
+        time.sleep(.5)
+        if late := set(alive(seconds)) - detached:
+            raise RuntimeError(f"{len(late)} processes started after cancellation")
+        return dict(before=before, processes=processes, processes_ended_ms=ended,
+                    detached_left=len(alive(seconds)))
+    finally:
+        for pid in alive(seconds):
+            subprocess.run(["/bin/kill", pid])
 
 
 def code_mode(chats):

@@ -683,54 +683,42 @@ struct TurnResults {
     wait_note: Option<String>,
 }
 
-/// Whether parsing this JSON text loses nothing but whitespace, key order and
-/// escapes. Numbers beyond f64 and repeated keys do not survive it.
-fn lossless(text: &str, value: &Value) -> bool {
-    fn keys(value: &Value) -> usize {
-        match value {
-            Value::Object(map) => map.len() + map.values().map(keys).sum::<usize>(),
-            Value::Array(list) => list.iter().map(keys).sum(),
-            _ => 0,
-        }
-    }
-    let (mut quoted, mut escaped, mut colons) = (false, false, 0);
-    let mut plain = String::with_capacity(text.len());
-    for c in text.chars() {
-        if quoted {
-            quoted = escaped || c != '"';
-            escaped = !escaped && c == '\\';
-        } else {
+/// Drop the whitespace between JSON tokens. Everything else stays as sent.
+fn minified(json: &str) -> String {
+    let (mut quoted, mut escaped) = (false, false);
+    json.chars()
+        .filter(|&c| {
+            if quoted {
+                quoted = escaped || c != '"';
+                escaped = !escaped && c == '\\';
+                return true;
+            }
             quoted = c == '"';
-            colons += usize::from(c == ':');
-            plain.push(c);
-        }
-    }
-    colons == keys(value)
-        && plain
-            .split(|c: char| !matches!(c, '0'..='9' | '+' | '-' | '.' | 'e' | 'E'))
-            .filter(|word| word.contains(|c: char| c.is_ascii_digit()))
-            .all(|number| {
-                serde_json::from_str::<Value>(number)
-                    .and_then(|n| serde_json::to_string(&n))
-                    .is_ok_and(|text| text == number)
-            })
+            !c.is_ascii_whitespace()
+        })
+        .collect()
 }
 
 /// MCP servers repeat structured content as text for older clients. Replay
-/// needs it once. The timeline and scripts use the result before this.
+/// needs one copy. Keep the text: parsing has already sorted the keys of the
+/// other one and rounded its numbers. The timeline and scripts use the result
+/// before this.
 fn single_copy(result: &mut Value) {
-    if result["structuredContent"].is_null() {
+    const SAME: &str = "[Same as text]";
+    let data = &result["structuredContent"];
+    if data.is_null() || data.to_string().len() <= SAME.len() + 2 {
         return;
     }
-    let mut text = result["text"].take();
-    for part in text.as_array_mut().into_iter().flatten() {
-        if serde_json::from_str::<Value>(s(part))
-            .is_ok_and(|copy| copy == result["structuredContent"] && lossless(s(part), &copy))
-        {
-            *part = json!("[Same as structuredContent]");
-        }
-    }
-    result["text"] = text;
+    let Some((index, text)) = result["text"].as_array().and_then(|parts| {
+        parts.iter().enumerate().find_map(|(index, part)| {
+            let copy: Value = serde_json::from_str(part.as_str()?).ok()?;
+            (copy == *data).then(|| (index, minified(s(part))))
+        })
+    }) else {
+        return;
+    };
+    result["text"][index] = text.into();
+    result["structuredContent"] = SAME.into();
 }
 
 fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
@@ -1009,38 +997,34 @@ mod tests {
             Ok(serde_json::from_str(s(&turn.results[0]["output"]))?)
         };
         let sent = replay("extensions", &result)?;
-        assert_eq!(sent["structuredContent"], data);
-        assert_eq!(
-            sent["text"],
-            json!(["Two notes.", "[Same as structuredContent]"])
-        );
-        // Parsing would lose part of these, so the text stays.
-        for text in [
-            r#"{"wei":18446744073709551617}"#,
-            r#"{"x":0.10000000000000000555}"#,
-            r#"{"x":9007199254740993.0}"#,
-            r#"{"a":1,"a":2}"#,
-        ] {
-            let data: Value = serde_json::from_str(text)?;
-            let result = json!({"structuredContent":data,"text":[text]});
-            assert_eq!(replay("extensions", &result)?, result, "{text}");
-        }
-        for text in [
-            r#"{"b":[-1, 2.5, true, null], "a":"x: \"1e99\" \\"}"#,
-            r#"{"name":"\u00e9"}"#,
-            "[]",
+        assert_eq!(sent["structuredContent"], "[Same as text]");
+        assert_eq!(sent["text"], json!(["Two notes.", data.to_string()]));
+        // Only layout goes. Parsing would lose the order, digits or keys here.
+        for (text, kept) in [
+            (
+                "{\"Paris\": 0.91,\n \"Berlin\": 0.72, \"Amsterdam\": 0.40}",
+                r#"{"Paris":0.91,"Berlin":0.72,"Amsterdam":0.40}"#,
+            ),
+            (
+                r#"[{"wei": 18446744073709551617}, {"a": 1, "a": 2}]"#,
+                r#"[{"wei":18446744073709551617},{"a":1,"a":2}]"#,
+            ),
+            (
+                r#"{"text": "a:  \"b  c\" \\", "name": "\u00e9  x"}"#,
+                r#"{"text":"a:  \"b  c\" \\","name":"\u00e9  x"}"#,
+            ),
         ] {
             let data: Value = serde_json::from_str(text)?;
             let sent = replay(
                 "extensions",
                 &json!({"structuredContent":data,"text":[text]}),
             )?;
-            assert_eq!(
-                sent["text"],
-                json!(["[Same as structuredContent]"]),
-                "{text}"
-            );
+            assert_eq!(sent["structuredContent"], "[Same as text]", "{text}");
+            assert_eq!(sent["text"], json!([kept]));
         }
+        // A marker would be longer than this copy.
+        let small = json!({"structuredContent":{"b":1},"text":["{\"b\": 1}"]});
+        assert_eq!(replay("extensions", &small)?, small);
         // Text that says anything else stays, and so do other tools' results.
         let mut other = result.clone();
         other["text"][1] = json!("{\"rows\":[]}");

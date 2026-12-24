@@ -27,7 +27,7 @@ The wire sorts JSON keys, so `input` comes first there. The comparison uses prom
 
 | # | Hypothesis | Verdict | Evidence |
 | --- | --- | --- | --- |
-| 1 | Content is duplicated between history, memory, attachments and tool results | **Confirmed for MCP, fixed** | MCP servers repeat structured content as text. A 200-row reply took 23,392 bytes of tool results and now takes 7,323. Other repeats follow an explicit request: the same file attached again (about 5 KB in the test) or the same image opened again by the model (307,726 bytes) |
+| 1 | Content is duplicated between history, memory, attachments and tool results | **Confirmed for MCP, fixed** | MCP servers repeat structured content as text. A 200-row reply took 23,392 bytes of tool results and now takes 9,718. Other repeats follow an explicit request: the same file attached again (about 5 KB in the test) or the same image opened again by the model (307,726 bytes) |
 | 2 | Unchanged files or media are sent again after a switch, restart or follow-up | **Rejected** | An image stays one item at the same position across a follow-up and a restart. The document and text cases add no copy by themselves. Each request does carry the whole history, because the plan route has no `previous_response_id` |
 | 3 | The cache prefix breaks | **Rejected for ordinary turns** | 100% of the previous request is kept between turns, after restart, retry, steer, pause, cancellation and between sibling agents. Exceptions are listed below |
 | 4 | Usage is counted twice or part of an answer is lost | **Not found for usage. Lost text confirmed, fixed** | Ledger and totals agree in all 23 scenarios, including a dropped stream, pause and restart. The fixture replaces the network client, so the counting of real attempts rests on the existing provider tests: a refused request with three attempts counts three, and an interrupted one stays incomplete. An agent's answer over 8 KiB reached its parent cut, with no way to read the rest |
@@ -50,14 +50,14 @@ About 8.3 KB: instructions 2,143 bytes, tool definitions 5,788, envelope 307, an
 
 ## Fixed here
 
-- **MCP results sent twice.** The model receives structured content once. A text part is replaced by `[Same as structuredContent]` only if it is the same JSON and parsing loses nothing. Text with numbers beyond double precision or repeated keys stays. Code Mode scripts receive the whole result. The timeline is unchanged and keeps up to 16 KiB.
+- **MCP results sent twice.** When a text part is the same JSON as the structured content, the model receives the text without its layout whitespace, and `[Same as text]` in place of the structured copy. The text keeps the server's key order, exact numbers and repeated keys, which parsing loses. Both copies still go out when the text matches only a part of the structured content, for example data wrapped as `{"result": […]}`, when the two print a number differently, such as `1` and `1.0`, or when the marker would save nothing. Code Mode scripts receive the whole result. The timeline is unchanged and keeps up to 16 KiB.
 - **Long agent answers cut.** The result still includes the first 8 KiB. Beyond that the complete answer is archived with the agent's files and the result has a `source_id`, which the parent can pass to `memory read`. This also covers agents that fail or are stopped after answering.
 - **Browser check.** `check.py --access` did not compile, because it left out the file that defines `HelixDocumentAddress`.
 - **Long load check.** `long_load.py` asks for 20 agents and timed out, because the default limit is four. It now raises the limit in its temporary home.
 
 ## Tools
 
-One run on a Mac that was also building other branches. Treat these as orders of magnitude.
+One run each unless stated, on a Mac that was also building other branches. Treat these as orders of magnitude.
 
 | Check | Result |
 | --- | --- |
@@ -66,7 +66,7 @@ One run on a Mac that was also building other branches. Treat these as orders of
 | Time outside the tool until the next request | about 5 ms |
 | 64 MiB of output, one stream or two | complete archive in 0.7–1.0 s |
 | 200 MB of output | stopped at the 128 MiB cap in 2.9 s |
-| Cancel 32 running and 9 queued commands | settled in 195 ms |
+| Cancel 32 running and 9 queued commands | all 32 processes ended in 23–170 ms, median 98, in five runs. No queued command started |
 | Code Mode with a failed command and a failed tool | both errors caught, the next step ran. Cancelling a nested command took 20 ms |
 | MCP over stdio | first call 0.3–0.4 s, then about 1 ms. 2 MB reply 11 ms. One start per run |
 | MCP server that starts in 2 s | commands in another chat were not delayed |
@@ -78,7 +78,7 @@ One run on a Mac that was also building other branches. Treat these as orders of
 
 The scan of large projects is the one cost worth reducing. It is independent of this audit and has its own change.
 
-A process that starts its own session with `setsid` outlives cancellation, as the [worker guide](../crates/worker/README.md) states. The check reports it and stops it.
+A process that starts its own session with `setsid` outlives cancellation, as the [worker guide](../crates/worker/README.md) states. The check expects exactly that one process, fails on any other and then stops it.
 
 ## Not verified
 
