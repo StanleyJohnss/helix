@@ -1,12 +1,17 @@
 //! Formula tokens and syntax tree. Text is only ever rewritten token by token,
 //! so anything this module does not understand survives a shift unchanged.
 use super::book::{COLS, ROWS};
-use std::{ops::Range, rc::Rc};
+use std::{collections::HashSet, ops::Range, rc::Rc};
 
 pub const LENGTH: usize = 8192;
 const NESTING: usize = 64;
 /// Functions that files spell with an `_xlfn.` prefix.
 const NEWER: &[&str] = &[
+    "MAP",
+    "REDUCE",
+    "SCAN",
+    "MAKEARRAY",
+    "ISOMITTED",
     "ACOT",
     "ACOTH",
     "AGGREGATE",
@@ -680,8 +685,12 @@ pub fn for_file(source: &str, table: Option<&str>) -> String {
     let Ok(all) = tokens(source) else {
         return source.to_owned();
     };
+    let parameters = parameters(&all);
     let mut out = String::with_capacity(source.len());
-    for (token, span) in all {
+    for (i, (token, span)) in all.into_iter().enumerate() {
+        if parameters.contains(&i) {
+            out.push_str("_xlpm.");
+        }
         if let Token::Func(name) = &token
             && NEWER.contains(&name.to_ascii_uppercase().as_str())
         {
@@ -703,8 +712,67 @@ pub fn for_file(source: &str, table: Option<&str>) -> String {
     out
 }
 
+/// The tokens naming a parameter of `LET` or `LAMBDA`, which files mark. A
+/// name counts everywhere inside the call that introduces it.
+fn parameters(all: &[(Token, Range<usize>)]) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    for (at, (token, _)) in all.iter().enumerate() {
+        let Token::Func(function) = token else {
+            continue;
+        };
+        let function = function_name(function);
+        if function != "LET" && function != "LAMBDA" {
+            continue;
+        }
+        // Each argument as the tokens that are not spaces.
+        let mut args: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut depth = 0;
+        let mut end = at + 1;
+        for (i, (token, _)) in all.iter().enumerate().skip(at + 1) {
+            end = i;
+            match token {
+                Token::Open | Token::OpenBrace => depth += 1,
+                Token::Close | Token::CloseBrace => depth -= 1,
+                _ => {}
+            }
+            // The call's own parenthesis brings the depth to one.
+            match token {
+                Token::Comma if depth == 1 => args.push(Vec::new()),
+                Token::Space => {}
+                Token::Open if depth == 1 => {}
+                Token::Close if depth == 0 => break,
+                _ => args.last_mut().into_iter().for_each(|a| a.push(i)),
+            }
+        }
+        args.pop();
+        let step = if function == "LET" { 2 } else { 1 };
+        let names: HashSet<String> = args
+            .iter()
+            .step_by(step)
+            .filter_map(|arg| match arg.as_slice() {
+                [i] => match &all[*i].0 {
+                    Token::Name(None, name) => Some(name.to_lowercase()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        for (i, (token, _)) in all.iter().enumerate().take(end).skip(at + 1) {
+            if let Token::Name(None, name) | Token::Func(name) = token
+                && !name.starts_with("_xlpm.")
+                && names.contains(&name.to_lowercase())
+            {
+                out.insert(i);
+            }
+        }
+    }
+    out
+}
+
 pub fn for_people(source: &str) -> String {
-    source.replace("_xlfn.", "").replace("_xlws.", "")
+    ["_xlfn.", "_xlws.", "_xlpm."]
+        .iter()
+        .fold(source.to_owned(), |text, mark| text.replace(mark, ""))
 }
 
 pub fn function_name(name: &str) -> String {

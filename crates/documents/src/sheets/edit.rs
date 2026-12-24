@@ -87,6 +87,7 @@ fn contents(book: &Book, key: Key, value: &Input, style: u32) -> Result<Cell> {
         Input::Literal(s) => Val::Str(s.as_str().into()),
         Input::Typed(s) => changes::coerce(s, xf.date, xf.percent, book.date1904),
         Input::Number(n) => Val::Num(*n),
+        Input::Whole(s) => Val::Num(s.parse().context("That number is too large.")?),
         Input::Bool(b) => Val::Bool(*b),
         Input::Formula(f) => {
             let name = &book.sheets[key.0].name;

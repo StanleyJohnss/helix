@@ -23,6 +23,8 @@ pub enum Input {
     Typed(String),
     Number(f64),
     Bool(bool),
+    /// A long whole number that a cell holds exactly, with its digits.
+    Whole(String),
     /// Without the leading `=`.
     Formula(String),
 }
@@ -31,17 +33,25 @@ fn input(value: &Value) -> Result<Input> {
     Ok(match value {
         Value::Null => Input::Clear,
         Value::Bool(b) => Input::Bool(*b),
-        // A cell keeps 15 digits, so a longer whole number is an identifier.
-        Value::Number(n)
-            if n.as_i64()
-                .map_or(n.is_u64(), |n| n.unsigned_abs() > 999_999_999_999_999) =>
-        {
-            Input::Literal(n.to_string())
+        // A cell keeps 15 digits. A longer whole number that would lose some
+        // is an identifier.
+        Value::Number(n) if (n.is_i64() || n.is_u64()) && digits(&n.to_string()) > 15 => {
+            let text = n.to_string();
+            let cut = text.trim_start_matches('-').bytes().skip(15);
+            if { cut }.all(|d| d == b'0') {
+                Input::Whole(text)
+            } else {
+                Input::Literal(text)
+            }
         }
         Value::Number(n) => Input::Number(n.as_f64().context("That number is too large.")?),
         Value::String(s) => typed(s),
         _ => bail!("A cell takes a string, number, boolean or null."),
     })
+}
+
+fn digits(number: &str) -> usize {
+    number.trim_start_matches('-').len()
 }
 
 fn typed(s: &str) -> Input {
@@ -255,7 +265,7 @@ pub fn targets(book: &Book, changes: &[Change]) -> Result<BTreeMap<Key, Input>> 
 pub fn as_text(input: &Input) -> String {
     match input {
         Input::Clear => String::new(),
-        Input::Literal(s) | Input::Typed(s) => s.clone(),
+        Input::Literal(s) | Input::Typed(s) | Input::Whole(s) => s.clone(),
         Input::Number(n) => plain_number(*n),
         Input::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
         Input::Formula(f) => format!("={f}"),

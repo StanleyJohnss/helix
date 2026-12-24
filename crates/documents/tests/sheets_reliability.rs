@@ -293,3 +293,146 @@ fn a_whole_number_past_fifteen_digits_is_written_as_given() {
         json!("12345678901234567890")
     );
 }
+
+#[test]
+fn ranges_of_one_length_stay_one_length_whatever_their_width() {
+    check(
+        json!([["x", "x", 4], ["x", "y", 2], ["y", "x", 2]]),
+        &[
+            ("=SUMPRODUCT((D!A1:B60000=\"x\")*(D!C1:C60000))", json!(12)),
+            ("=SUMPRODUCT((D!A1:B60000=\"\")*1)", json!(119_994)),
+            ("=SUMPRODUCT((D!A:A=\"\")*1)", json!(1_048_573)),
+            ("=SUMPRODUCT(--(D!A:A<>\"\"),D!C:C)", json!(8)),
+            (
+                "=SUMPRODUCT((D!A1:A60000=\"x\")*(D!C1:C60000)*(D!D1:D60000=\"\"))",
+                json!(6),
+            ),
+            ("=SUMPRODUCT((D!A1:A5=D!A1:A3)*1)", json!("#N/A")),
+        ],
+    );
+}
+
+#[test]
+fn many_formulas_over_long_empty_ranges_all_get_values() {
+    let formula = "=SUMPRODUCT((D!$A$1:$A$50000=\"x\")*(D!$B$1:$B$50000))";
+    let path = Path::new("a.xlsx");
+    let bytes = made(
+        "a.xlsx",
+        json!({"sheets":[{"name":"D","rows":[["x",1],["y",2],["x",3]]},{"name":"F","rows":vec![[formula]; 1000]}]}),
+    );
+    // A window holds part of the sheet.
+    for top in (1..=1000).step_by(100) {
+        let window = cells(path, &bytes, "F", top, top + 99).unwrap();
+        for row in top..top + 100 {
+            let cell = &window["cells"][format!("A{row}")];
+            assert_eq!(cell["v"], json!(4), "A{row} {cell}");
+            assert_ne!(cell["stale"], json!(true), "A{row}");
+        }
+    }
+}
+
+#[test]
+fn a_long_number_reverts_to_a_number_unless_digits_would_be_lost() {
+    let path = Path::new("a.xlsx");
+    let before = made(
+        "a.xlsx",
+        json!({"sheets":[{"rows":[[1234567890123450_u64, 1000000000000000_u64, "=SUM(A1:B1)"]]}]}),
+    );
+    let after = edit(
+        path,
+        &before,
+        &[change(json!({"at":"cells=Sheet1!A1:B1","values":[[5, 6]]}))],
+    )
+    .unwrap();
+    let reverts: Vec<Change> = compare(path, &before, &after)
+        .unwrap()
+        .into_iter()
+        .filter_map(|d| d.revert)
+        .collect();
+    let back = edit(path, &after, &reverts).unwrap();
+    let model = open(path, &back).unwrap().model;
+    let cells = &model["sheets"][0]["cells"];
+    assert_eq!(cells["A1"]["t"], json!("n"));
+    assert_eq!(cells["B1"]["t"], json!("n"));
+    assert_eq!(cells["C1"]["v"], json!(2_234_567_890_123_450_u64));
+    // A delimited file takes the digits as given.
+    let out = edit(
+        Path::new("a.csv"),
+        b"a,b\n",
+        &[change(
+            json!({"at":"cells=A1","value":1234567890123450_u64}),
+        )],
+    )
+    .unwrap();
+    assert_eq!(out, b"1234567890123450,b\n");
+}
+
+#[test]
+fn deleting_from_a_delimited_file_quotes_what_would_resplit_it() {
+    let path = Path::new("a.csv");
+    let drop = |source: &str, at: &str| {
+        let list = [change(json!({"at":at,"delete":true}))];
+        String::from_utf8(edit(path, source.as_bytes(), &list).unwrap()).unwrap()
+    };
+    let prices = "Name;Price\nA;1,5\nB;2,5\n";
+    assert_eq!(drop(prices, "cells=1:1"), "A;\"1,5\"\nB;\"2,5\"\n");
+    assert_eq!(drop(prices, "cells=A:A"), "Price\n\"1,5\"\n\"2,5\"\n");
+    assert_eq!(
+        drop("id,tags\n1,a|b|c\n2,d|e|f\n", "cells=1:1"),
+        "1,\"a|b|c\"\n2,\"d|e|f\"\n"
+    );
+    assert_eq!(
+        drop("id,when\n1,a;b\n2,c;d\n", "cells=A:A"),
+        "when\n\"a;b\"\n\"c;d\"\n"
+    );
+    // What already reads as meant keeps its bytes.
+    let out = edit(
+        path,
+        b"Name;Price\nA;1,5\nB;2,5\n",
+        &[change(json!({"at":"cells=A1:B1","values":[[null, null]]}))],
+    )
+    .unwrap();
+    assert_eq!(out, b";\nA;1,5\nB;2,5\n");
+    // A cleared header that tips the guess gets the same quoting.
+    let out = edit(
+        path,
+        b"a;b\n1,2,3;x\n4,5,6;y\n",
+        &[change(json!({"at":"cells=A1:B1","values":[["a", null]]}))],
+    )
+    .unwrap();
+    assert_eq!(
+        open(path, &out).unwrap().model["sheets"][0]["cells"]["A2"]["text"],
+        json!("1,2,3")
+    );
+}
+
+#[test]
+fn remainders_of_very_large_whole_numbers_are_exact() {
+    check(
+        json!([[1]]),
+        &[
+            ("=MOD(999999999999999,2)", json!(1)),
+            ("=MOD(1000000000000001,10)", json!(1)),
+            ("=MOD(-999999999999999,2)", json!(1)),
+            ("=MOD(999999999999999,-2)", json!(-1)),
+        ],
+    );
+}
+
+#[test]
+fn lambda_helpers_and_their_parameters_are_spelled_as_excel_stores_them() {
+    let path = Path::new("a.xlsx");
+    let book = made("a.xlsx", json!({"sheets":[{"rows":[[1]]}]}));
+    let typed = "=LET(x,A1,f,LAMBDA(y,y+x),f(x))+SUM(MAP(A1:A2,LAMBDA(v,v*2)))+REDUCE(0,A1,LAMBDA(a,b,a+b))";
+    let out = edit(
+        path,
+        &book,
+        &[change(json!({"at":"cells=Sheet1!B1","formula":typed}))],
+    )
+    .unwrap();
+    let sheet = part(&out, "xl/worksheets/sheet1.xml");
+    let stored = "_xlfn.LET(_xlpm.x,A1,_xlpm.f,_xlfn.LAMBDA(_xlpm.y,_xlpm.y+_xlpm.x),_xlpm.f(_xlpm.x))+SUM(_xlfn.MAP(A1:A2,_xlfn.LAMBDA(_xlpm.v,_xlpm.v*2)))+_xlfn.REDUCE(0,A1,_xlfn.LAMBDA(_xlpm.a,_xlpm.b,_xlpm.a+_xlpm.b))";
+    assert!(sheet.contains(stored), "{sheet}");
+    let model = open(path, &out).unwrap().model;
+    assert_eq!(model["sheets"][0]["cells"]["B1"]["f"], json!(typed));
+}

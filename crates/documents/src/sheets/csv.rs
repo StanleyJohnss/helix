@@ -352,7 +352,7 @@ pub fn restructure(path: &Path, bytes: &[u8], list: &[Structural]) -> Result<Vec
         .into_iter()
         .filter_map(|((r, c), value)| Some((moves.cell(r, c)?, value)))
         .collect();
-    verified(path, encode(&out, encoding, bom)?, meant)
+    verified(path, &out, delimiter, encoding, bom, meant)
 }
 
 /// The values of a delimited file by place.
@@ -363,14 +363,47 @@ fn values(book: &Book) -> BTreeMap<(u32, u32), Rc<str>> {
         .collect()
 }
 
-/// Reads a written file back. A new delimiter or encoding guess would show
-/// other values than the ones meant, so such a write is refused.
-fn verified(path: &Path, out: Vec<u8>, meant: BTreeMap<(u32, u32), Rc<str>>) -> Result<Vec<u8>> {
-    let readable = out.is_empty() || crate::kind(path, &out) == Kind::Csv;
+/// Reads the new text back. A new delimiter or encoding guess would show
+/// other values than the ones meant: then the fields that could cause it are
+/// quoted, and the write is refused if that does not settle it.
+fn verified(
+    path: &Path,
+    text: &str,
+    delimiter: u8,
+    encoding: &'static Encoding,
+    bom: &[u8],
+    meant: BTreeMap<(u32, u32), Rc<str>>,
+) -> Result<Vec<u8>> {
+    let reads = |out: &[u8]| -> Result<bool> {
+        let readable = out.is_empty() || crate::kind(path, out) == Kind::Csv;
+        Ok(readable && values(&load(path, out)?) == meant)
+    };
+    let out = encode(text, encoding, bom)?;
+    if reads(&out)? {
+        return Ok(out);
+    }
+    let out = encode(&quoted(text, delimiter)?, encoding, bom)?;
     ensure!(
-        readable && values(&load(path, &out)?) == meant,
+        reads(&out)?,
         "That would change how the rest of the file is read, so Helix didn't write it."
     );
+    Ok(out)
+}
+
+/// The text with every field quoted that holds a possible delimiter.
+fn quoted(text: &str, delimiter: u8) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for record in parse(text, delimiter, ROWS as usize)? {
+        for old in record.fields {
+            if !old.quoted && old.value.contains([',', ';', '\t', '|']) {
+                out.push_str(&text[copied..old.span.start]);
+                out.push_str(&field(&old.value, delimiter, true, true));
+                copied = old.span.end;
+            }
+        }
+    }
+    out.push_str(&text[copied..]);
     Ok(out)
 }
 
@@ -475,7 +508,7 @@ pub fn edit(path: &Path, bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
             }
         }
     }
-    verified(path, encode(&out, encoding, bom)?, meant)
+    verified(path, &out, delimiter, encoding, bom, meant)
 }
 
 #[cfg(test)]
