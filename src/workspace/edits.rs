@@ -73,6 +73,21 @@ impl Observation {
                 |row| row.get(0),
             )?;
             let (stamps, mut gaps) = Self::read(ws)?;
+            // The baseline opened every file. Name those that are still closed.
+            let closed = rows(
+                &ws.app.db.lock(),
+                "SELECT json_quote(value) FROM workspace_snapshots,
+                 json_each(metadata,'$.unreadable.paths') WHERE run=? AND kind='baseline'",
+                [&ws.run.id],
+            )?;
+            for path in closed.iter().map(|path| PathBuf::from(s(path))) {
+                if stamps.contains_key(&path)
+                    && File::open(ws.main().join(&path))
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                {
+                    gaps.insert(path);
+                }
+            }
             let paths: Vec<_> = stamps
                 .iter()
                 .filter(|(_, v)| v.change.0 >= started)
@@ -105,16 +120,30 @@ impl Observation {
                 .map(|(p, _)| p.to_owned())
                 .collect();
             let mut delta = BTreeMap::new();
+            let mut hidden = Gaps::new();
             for old in self
                 .stamps
                 .keys()
                 .filter(|p| !current.contains_key(*p) && known(p, &gaps))
             {
                 // A changed .gitignore can hide a file that still exists.
-                if !ws.main().join(old).try_exists()? {
-                    delta.insert(old.clone(), None);
+                match ws.main().join(old).symlink_metadata() {
+                    Ok(_) => (),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        delta.insert(old.clone(), None);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        hidden.insert(old.clone());
+                    }
+                    Err(e) => return Err(e.into()),
                 }
             }
+            gaps.extend(hidden);
             if !changed.is_empty() {
                 delta.extend(
                     ws.git

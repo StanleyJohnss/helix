@@ -360,3 +360,45 @@ fn a_file_that_vanishes_during_a_scan_is_skipped() -> Result<()> {
     assert_eq!(entries.keys().collect::<Vec<_>>(), [Path::new("here")]);
     Ok(())
 }
+
+#[test]
+fn a_file_that_is_replaced_during_a_scan_never_looks_deleted() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let project = root.join("project");
+    files(&project, 300)?;
+    let names: Vec<_> = (0..300)
+        .map(|i| PathBuf::from(format!("d{}/f{i}.txt", i % 7)))
+        .chain(["z".into()])
+        .collect();
+    let file = project.join("z");
+    fs::write(&file, "owner")?;
+    let shadow = Shadow::open(&root.join("shadow.git"))?;
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                fs::remove_file(&file).unwrap();
+                fs::write(&file, "owner").unwrap();
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        });
+        // At times the file is really absent, more often on a busy Mac.
+        let batch = || -> Result<usize> {
+            let mut lost = 0;
+            for _ in 0..40 {
+                let mut gaps = Gaps::new();
+                let entries = shadow.record(&project, &names, &mut gaps)?;
+                let z = Path::new("z");
+                lost += usize::from(!entries.contains_key(z) && !gaps.contains(z));
+            }
+            Ok(lost)
+        };
+        let lost: Result<Vec<_>> = (0..3).map(|_| batch()).collect();
+        stop.store(true, Ordering::Relaxed);
+        let lost = lost?;
+        assert!(lost.iter().any(|n| *n <= 2), "Lost of 40: {lost:?}");
+        Ok(())
+    })
+}

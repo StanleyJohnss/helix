@@ -6,6 +6,9 @@ pub(super) struct Snapshot {
     pub head: Option<String>,
     pub skipped: Vec<String>,
     pub ignored: Vec<String>,
+    /// When this version was made, in milliseconds, if it leaves out paths
+    /// that Helix could not read.
+    pub gap: Option<i64>,
 }
 
 pub(super) struct Version<'a> {
@@ -20,7 +23,7 @@ impl Workspace<'_> {
     pub(super) fn snapshot(&self, id: &str) -> Result<Snapshot> {
         let row = one(
             &self.app.db.lock(),
-            "SELECT json_array(tree,head,json(skipped),json(ignored)) FROM workspace_snapshots WHERE id=? AND project=?",
+            "SELECT json_array(tree,head,json(skipped),json(ignored),json_extract(metadata,'$.unreadable.at')) FROM workspace_snapshots WHERE id=? AND project=?",
             params![id, self.project],
         ).context("Unknown snapshot in this project")?;
         Ok(Snapshot {
@@ -29,6 +32,7 @@ impl Workspace<'_> {
             head: row[1].as_str().map(str::to_owned),
             skipped: serde_json::from_value(row[2].clone())?,
             ignored: serde_json::from_value(row[3].clone())?,
+            gap: row[4].as_i64(),
         })
     }
 
@@ -120,6 +124,14 @@ impl Workspace<'_> {
         // The command that follows may be the one that repairs access.
         let image = self.git.capture_readable(&owner.cwd)?;
         let parent = self.latest(fork)?;
+        let gaps = image.gaps.iter().flatten().map(|p| p.to_string_lossy());
+        let gaps: Vec<_> = gaps.collect();
+        let metadata = if gaps.is_empty() {
+            Value::Null
+        } else {
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            json!({"unreadable":{"paths":gaps,"at":at.as_millis() as i64}})
+        };
         self.save(
             &image,
             Version {
@@ -127,7 +139,7 @@ impl Workspace<'_> {
                 fork,
                 parent: parent.as_deref(),
                 label: None,
-                metadata: &Value::Null,
+                metadata: &metadata,
             },
         )?;
         Ok(())

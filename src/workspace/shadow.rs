@@ -28,7 +28,9 @@ pub(super) struct Capture {
     pub head: Option<String>,
     pub skipped_large_files: Vec<String>,
     pub ignored: Vec<String>,
-    gaps: Gaps,
+    /// What this version leaves out because Helix may not read it. None if
+    /// that was an error.
+    pub gaps: Option<Gaps>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -31,6 +31,8 @@ struct Input<'a> {
     head: &'a Option<String>,
     skipped: &'a [String],
     ignored: &'a [String],
+    /// The latest `Snapshot::gap` on either side of the merge.
+    gap: Option<i64>,
 }
 
 #[derive(Default)]
@@ -99,6 +101,7 @@ impl Workspace<'_> {
             head: &base.head,
             skipped: &image.skipped_large_files,
             ignored: &ignored,
+            gap: base.gap,
         };
         let mut result = self.integrate(&base, incoming, None, &files(a)?)?;
         result["fork"] = json!(id);
@@ -116,6 +119,7 @@ impl Workspace<'_> {
             head: &target.head,
             skipped: &target.skipped,
             ignored: &target.ignored,
+            gap: target.gap.max(base.gap),
         };
         let mut result = self.integrate(&base, incoming, Some(id), &files(a)?)?;
         result["id"] = json!(id);
@@ -227,6 +231,7 @@ impl Workspace<'_> {
             head: &target.head,
             skipped: &target.skipped,
             ignored: &target.ignored,
+            gap: target.gap,
         };
         let changed = self.transfer(root, &current, &current, &target_files, &incoming, None)?;
         ensure!(
@@ -252,6 +257,7 @@ impl Workspace<'_> {
             head: &snapshot.head,
             skipped: &snapshot.skipped,
             ignored: &snapshot.ignored,
+            gap: snapshot.gap,
         };
         let changes = self.transfer(root, base, current, target, &incoming, None)?;
         Ok((
@@ -293,6 +299,7 @@ impl Workspace<'_> {
             .filter(|p| !current.contains_key(*p) && target.contains_key(*p))
             .cloned()
             .collect();
+        let contents = target.values().map(|entry| entry.oid.as_str()).collect();
         let local = self.git.ignored(root, &additions)?;
         self.current()?;
         // Install additions before deletions. Two logical paths may name
@@ -353,7 +360,12 @@ impl Workspace<'_> {
             if old == new {
                 continue;
             }
-            if new.is_none() && name.ancestors().any(|p| excluded.contains(p)) {
+            if new.is_none()
+                && (name.ancestors().any(|p| excluded.contains(p))
+                    || old.is_some_and(|old| {
+                        rescued(&root.join(&name), old, incoming.gap, &contents)
+                    }))
+            {
                 changes.excluded.push(name);
                 continue;
             }
@@ -426,6 +438,28 @@ impl Workspace<'_> {
         }
         Ok(changes)
     }
+}
+
+/// Whether a file may have been moved out of a path that a snapshot could not
+/// read. It is older than the snapshot, and the target does not hold it, so
+/// deleting it could lose the owner's only copy.
+pub(super) fn rescued(
+    path: &Path,
+    entry: &Entry,
+    gap: Option<i64>,
+    contents: &HashSet<&str>,
+) -> bool {
+    let Some(gap) = gap else {
+        return false;
+    };
+    !contents.contains(entry.oid.as_str())
+        && path.symlink_metadata().is_ok_and(|meta| {
+            // A move keeps the time of creation.
+            meta.created().map_or(true, |time| {
+                time.duration_since(std::time::UNIX_EPOCH)
+                    .is_ok_and(|time| (time.as_millis() as i64) < gap)
+            })
+        })
 }
 
 #[derive(PartialEq)]
