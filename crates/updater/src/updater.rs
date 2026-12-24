@@ -24,7 +24,7 @@ struct Cache {
     fingerprint: Option<String>,
     /// A manifest whose archive was unpacked and refused. Trying the same
     /// bytes again only costs disk writes, until the owner asks for it.
-    refused: Option<String>,
+    refused: Option<(String, String)>,
     staged: Option<Prepared>,
 }
 
@@ -172,13 +172,15 @@ impl Updater {
             }
         };
         let fingerprint = manifest::hash(&manifest[..])?;
-        if !force
-            && [&cache.fingerprint, &cache.refused]
-                .iter()
-                .any(|known| known.as_ref() == Some(&fingerprint))
-            && matches!(self.service, Channel::Local(_))
-        {
-            return Ok(());
+        if !force && matches!(self.service, Channel::Local(_)) {
+            if cache.fingerprint.as_ref() == Some(&fingerprint) {
+                return Ok(());
+            }
+            if let Some((_, error)) = cache.refused.as_ref().filter(|r| r.0 == fingerprint) {
+                // The status may have changed while the feed was away.
+                self.failure(&anyhow::anyhow!(error.clone()));
+                return Ok(());
+            }
         }
         *self.status.lock() = self.state("checking");
         let signed = Manifest::verify(&manifest, &self.info)?;
@@ -278,8 +280,8 @@ impl Updater {
                 })
             })
             .await?;
-            if prepared.is_err() {
-                cache.refused = Some(fingerprint);
+            if let Err(error) = &prepared {
+                cache.refused = Some((fingerprint, error.to_string()));
             }
             cache.staged = Some(prepared?);
         }
@@ -373,6 +375,12 @@ mod tests {
         assert_eq!(error["state"], "error");
         // Without its archive, a second attempt would end in another error.
         std::fs::remove_file(&archive)?;
+        assert_eq!(poll().await?, error);
+        // The feed folder may be away for a while.
+        let (latest, away) = (feed.join("latest.json"), feed.join("away"));
+        std::fs::rename(&latest, &away)?;
+        assert_eq!(poll().await?["state"], "current");
+        std::fs::rename(&away, &latest)?;
         assert_eq!(poll().await?, error);
         assert!(updater.refresh().await.is_err());
         assert_ne!(updater.status(), error);
