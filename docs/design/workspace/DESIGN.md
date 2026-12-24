@@ -1,0 +1,124 @@
+# Workspace
+
+The right pane of Helix is a shared desk. The user and Astra open the same web pages and files there, point at the same places, comment, edit and review each other's changes. The chat stays the way to talk about them.
+
+## Principles
+
+- The file on disk is the document. There is no import, private copy or proprietary format. An edit rewrites only what changed and keeps the rest of an Office package byte for byte.
+- Every place has an address. Reading, search, citations, comments, selections and changes all use it.
+- Nothing is lost. Each state of a file that Helix has seen is a version. Undoing is also a version.
+- Astra never needs the panel. Reading, search and editing run in the service, so background work continues with the interface closed. Only `show` touches the panel, and it never takes focus from a user who is typing or reading something else.
+- Say what a format can't do. A page that is only approximated (complex Word layout, some PowerPoint effects) is labeled and opens in the original app with one click.
+
+## Addresses
+
+`helix-doc:///absolute/path#location`, percent-encoded. In tool calls the location is a plain string.
+
+| Format | Location |
+| --- | --- |
+| PDF, scan | `page=3`, `page=3&rect=0.1,0.2,0.5,0.1` (fractions of the page, origin top left) |
+| Word | `p=12`, `p=12-15`. Counts body blocks from 1. A table is one block. `p=12&cell=2,3` is row 2, column 3 |
+| Excel, CSV | `cells=Sheet1!B2`, `cells=Sheet1!B2:D5` |
+| PowerPoint | `slide=3`, `slide=3&shape=5` (the shape ID in the file) |
+| Text, code, Markdown, HTML source | `line=10`, `line=10-20` |
+| Image | `rect=0.1,0.2,0.5,0.1` |
+| Web page, live HTML | `text=…` |
+
+Any location may add `&text=…`, the quoted words to highlight inside it. If a file changed, the quote is used to find the place again.
+
+## Models
+
+`crates/documents` turns bytes into a JSON model for the viewer and into plain text with locations for Astra. Sizes are points, colors `#rrggbb`, indices in locations are 1-based. Absent fields mean the default. Image `src` is the name of a file in the document's `media` folder.
+
+```text
+run   = {t, b?, i?, u?, s?, code?, color?, hl?, size?, font?, link?, sup?, sub?, img?:{src,w,h,alt?}}
+docx  = {kind:"docx", page:{w,h,top,right,bottom,left}, blocks:[block], header?:[block], footer?:[block], notes?:[{n,runs}], approximate?:[text]}
+block = {i, type:"p"|"h"|"li"|"table"|"break", level?, marker?, align?, indent?, before?, after?, fill?, runs?,
+         widths?:[pt], rows?:[[{blocks:[block], colspan?, rowspan?, fill?}]]}
+pptx  = {kind:"pptx", w, h, slides:[{n, hidden?, title?, fill?, src?, notes?, shapes:[shape]}], approximate?:[text]}
+shape = {id, name, type:"text"|"image"|"table"|"chart"|"other", x,y,w,h, rot?, geom?, fill?, line?:{color,w}, src?, valign?:"t"|"ctr"|"b",
+         paragraphs?:[{align?, level?, marker?, runs}], rows?, inherited?, chart?}
+xlsx  = {kind:"xlsx"|"csv", styles:[{b?,i?,u?,color?,fill?,align?,valign?,wrap?,border?,size?}], sheets:[sheet]}
+sheet = {name, hidden?, rows, cols, widths?:{"3":pt}, heights?, merges?:["A1:B2"], freeze?:{rows,cols}, charts?:[chart],
+         window:[firstRow,lastRow], cells:{"B2":{v, t:"n"|"s"|"b"|"d"|"e", text, f?, s?, stale?}}}
+chart = {type:"bar"|"column"|"line"|"area"|"pie"|"scatter", title?, at?, x?,y?,w?,h?, labels:[text], series:[{name,values:[n|null]}]}
+text  = {kind:"text", language, markdown?:true, html?:true, text, lines, truncated?}
+```
+
+`open` returns the first 400 rows of each sheet. `document.cells` returns further windows.
+
+## Changes
+
+A list of changes applies together or not at all. All locations refer to the file before the edit.
+
+```text
+{at, text}            Replace the text of a paragraph, shape, table cell or line range. Formatting shared by the whole paragraph stays.
+{at, insert:"after"|"before", text}   New paragraphs or lines. In Word and PowerPoint the text may use Markdown for headings, lists, bold and italic.
+{at, delete:true}
+{at:"cells=…", value}  A string, number, boolean or null. With a range, `values` is a two-dimensional array.
+{at:"cells=…", formula}
+{find, replace, all?}  Exact text. Without `all`, more than one match is an error.
+```
+
+After a cell edit, dependent formulas are recalculated for the functions Helix knows. A cell it can't recalculate keeps `stale:true` and the workbook asks Excel to recalculate on open. Helix never shows an outdated number as current.
+
+`compare` returns `[{at, change:"changed"|"added"|"removed", before?, after?, label, revert?:change}]`. `revert` is present when that one difference can be undone alone.
+
+## Service
+
+State lives in `documents/<id>/` of the data directory, where `id` is a digest of the canonical path. `state.json` holds the path, versions and comments. `blobs/<sha256>` holds contents once. There is no database migration.
+
+`version = {id, at, author:"user"|"astra"|"outside", note?, run?, thread?, digest, bytes}`. Opening records the current contents. An edit first records an outside change it finds. Up to 100 versions and 512 MiB per file are kept. The last version the user has reviewed is never dropped.
+
+`comment = {id, at_place, quote?, text, author:"user"|"astra", at, state:"draft"|"sent"|"resolved", replies:[{author,text,at}], thread?}`
+
+| Command | Input and reply |
+| --- | --- |
+| `document.open` | `{path, version?}` → `{document, model?, comments, versions}`. PDF, images and unknown formats have no model. `document = {id,path,name,kind,size,modified,version,reviewed?,editable,reason?}` |
+| `document.state` | `{path}` → the same without `model`. Records an outside change. |
+| `document.cells` | `{path, sheet, from, to}` → `{cells, window}` |
+| `document.edit` | `{path, base, changes, thread?}` → `{document, versions}`. A `base` that is not the current version fails with `document changed`. |
+| `document.compare` | `{path, from, to?}` → `{differences, from, to}` |
+| `document.review` | `{path, version}` marks changes as kept. |
+| `document.restore` | `{path, version}` writes an earlier version as a new one. |
+| `document.comment` | `{path or url, title?, op:"add"|"edit"|"delete"|"resolve"|"reopen"|"sent", id?, ids?, at?, quote?, text?, thread?}` → `{comments}` |
+| `document.comments` | `{path or url}` → `{comments}` |
+| `document.search` | `{path, query, limit?}` → `{matches:[{at,text}]}` |
+| `document.recent` | `{}` → `{documents:[{path,name,kind,at}]}` |
+
+`send`, `chat.start`, `steer` and `followup.queue` accept `context:[{path or url, title, at, quote?, comment?, id?}]`, up to 32 items and 128 KiB. A message with context may have empty text. It is stored with the message event as `data.context` and given to the model as quoted material with links, apart from the user's own words.
+
+## Tool
+
+`document` is one tool with a short description. Details are in `help`.
+
+`read {path, at?}`, `search {path|paths|folder, query}`, `show {path|url, at?, note?}`, `edit {path, changes, note?}`, `create {path, content}`, `image {path, at?}` (see the page itself), `comments {path}`, `reply {path, id, text, resolve?}`, `versions {path}`, `restore {path, version}`. Results carry `link` values that Astra puts in its answer beside a claim. Scanned pages are recognized with Apple Vision and marked `ocr`.
+
+`create` takes Markdown for Word and Markdown or text files, `{sheets:[{name, rows:[[…]], widths?}]}` for Excel, where a string that starts with `=` is a formula, and `{slides:[{title, body?, notes?, table?, image?}]}` for PowerPoint. `body` is Markdown.
+
+`show` sends `{surface:"workspace", action:"show", path or url, at, note, thread}` to the interface. It does not take the input lease that browser and Mac control use, and it succeeds with `shown:false` when no interface is connected.
+
+## Panel
+
+Web tabs and documents share one tab strip. `+` opens a new web tab, a file or a recent document. Files can also be dropped on the panel, or opened with ⌘O, from an attachment, a file path in an answer, the Changes tab or a link.
+
+A document has one quiet toolbar: position ("Page 3 of 12", "Budget · B2:D5"), find, zoom, comments, versions and a menu. Selecting anything shows a small bar beside the selection: **Ask Astra**, **Comment**, **Copy**. **Ask Astra** puts a chip with the place in the message field and focuses it. **Comment** opens an inline note. Draft comments collect in a tray: "3 comments · Send to Astra".
+
+When Astra has changed an open file since the user last reviewed it, a bar says "Astra changed 4 places" with previous and next, **Review**, **Undo** and **Keep**. Changed places are marked in the document. **Undo** restores the version from before Astra's work.
+
+If the user is busy in the panel, `show` adds the tab with a mint dot instead of switching to it.
+
+## Viewer
+
+Word, Excel, PowerPoint, text, code, Markdown and images are drawn by one local page in `macos/Workspace/Viewer` without network access. PDF uses PDFKit. Live HTML files run in their own page with access to their folder. Other formats use Quick Look.
+
+```text
+Swift → page   workspace.load(model, options)  options = {theme, editable, comments, at?, media}
+               workspace.show(at)  workspace.theme(theme)  workspace.comments(list)  workspace.changes(differences)
+               workspace.find(query, step) → {count, index}  workspace.zoom(scale)  workspace.cells(sheet, payload)
+page → Swift   {type:"ready"} {type:"selection", at, text, rect:{x,y,w,h}} (at is null when cleared)
+               {type:"edit", changes} {type:"comment", id, rect} {type:"cells", sheet, from, to}
+               {type:"position", at, label} {type:"link", url} {type:"change", index}
+```
+
+Messages arrive at the handler `workspace`. Media loads from `helix-media://document/<name>`.
