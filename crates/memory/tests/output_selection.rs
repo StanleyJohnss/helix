@@ -192,3 +192,47 @@ fn automatic_lookup_never_follows_a_job_pointer_into_another_chat() -> Result<()
     assert!(hits[0]["text"].as_str().unwrap().contains("retry_delay=17"));
     Ok(())
 }
+
+#[test]
+fn a_chat_split_by_a_rewind_can_still_edit_its_memory() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Connection::open(dir.path().join("service.sqlite"))?;
+    init(&db)?;
+    let open = |thread, run| Memory::new(&db, dir.path(), "project", thread, run);
+    let turn = |memory: &Memory, key: &str| -> Result<String> {
+        let id = format!("call-{key}");
+        let call = json!({"type":"function_call","name":"workspace","call_id":id,"arguments":"{}"});
+        let output = json!({"type":"function_call_output","call_id":id,"output":"x".repeat(500)});
+        memory.exchange(key, &[call], &[output])
+    };
+    let first = turn(&open("chat", "a"), "one")?;
+    let later = open("chat", "b");
+    let second = turn(&later, "two")?;
+    later.command(json!({"op":"edit","hide":[first]}))?;
+    later.command(json!({"op":"edit","hide":[second]}))?;
+
+    // Rewind moves the later turn and its revisions, but not what they hide.
+    for table in ["memory_blocks", "memory_revisions"] {
+        db.execute(
+            &format!("UPDATE {table} SET thread='before' WHERE run='b'"),
+            [],
+        )?;
+    }
+    let branch = open("before", "b");
+    branch.command(json!({"op":"edit","note":"Go on"}))?;
+    branch.command(json!({"op":"edit","show":[second]}))?;
+    branch.command(json!({"op":"undo"}))?;
+    branch.command(json!({"op":"restore","revision":1}))?;
+    assert!(
+        branch
+            .command(json!({"op":"edit","hide":["other"]}))
+            .is_err()
+    );
+
+    // Undoing the rewind brings the turn back to a chat that still hides both.
+    branch.command(json!({"op":"edit","hide":[second]}))?;
+    let state = branch.command(json!({"op":"history","revision":7}))?["state"].clone();
+    let hidden = state["hidden"].as_array().unwrap();
+    assert!(hidden.contains(&json!(first)) && hidden.contains(&json!(second)));
+    Ok(())
+}

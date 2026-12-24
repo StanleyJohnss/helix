@@ -312,9 +312,13 @@ impl Memory<'_> {
         state: State,
     ) -> Result<Value> {
         ensure!(state.note.len() <= NOTE_BYTES, "Notes must fit in 64 KiB.");
+        // After a rewind, saved revisions may hide outputs that stayed in the
+        // other chat. Keep those IDs, so that undoing the rewind hides them again.
         let eligible = self.hideable()?;
         ensure!(
-            state.hidden.iter().all(|id| eligible.contains_key(id)),
+            restored_from.is_some()
+                || (state.hidden.difference(&base.state.hidden))
+                    .all(|id| eligible.contains_key(id)),
             "Only exchanges, tool results, job output and upload bodies in this thread can be hidden."
         );
         self.material(&state, true)?;
