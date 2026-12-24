@@ -82,7 +82,7 @@ private struct MarkdownAnswer: View, Equatable {
     // Only extend the last run so streaming preserves IDs and selections.
     private func groups(_ blocks: [MarkdownBlock]) -> [SectionGroup] {
         let animate = visible && !reduceMotion && !voiceOver
-        let reveals = flow.update(blocks, streaming: streaming)
+        let reveals = MarkdownReveal.drawn ? flow.update(blocks, streaming: streaming) : [:]
         var groups: [SectionGroup] = []
         for (index, block) in blocks.enumerated() {
             let previous = index > 0 ? blocks[index - 1] : nil
