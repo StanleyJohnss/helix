@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum HelixPage: Equatable {
-    case home, scheduled, now, chat(String)
+    case home, scheduled, chat(String)
 }
 
 enum HelixMemoryPage: Equatable {
@@ -267,7 +267,8 @@ extension Transport: HelixDocumentService {}
     @Published var rewindTarget: HelixRewindTarget?
     @Published var rewindReport: HelixRewindReport?
     @Published var sidebar = true
-    @Published var searchRequest: UUID?
+    enum SidebarRequest { case search, archive, toggleArchive }
+    @Published var sidebarRequest: SidebarRequest?
     @Published var controlsInset: CGFloat = 0
     private let pastes = HelixPastedFiles()
     let appearance = HelixAppearance()
@@ -814,11 +815,17 @@ extension Transport: HelixDocumentService {}
         }
     }
 
-    func findChat() {
+    func showSidebar(_ request: SidebarRequest) {
+        // Quick Open restores focus before the sidebar can take it.
+        if HelixQuickOpenState.shared.presented {
+            HelixQuickOpenState.shared.close { self.showSidebar(request) }
+            return
+        }
+        let showingChats = sidebar && !settingsOpen
         closeSettings()
         openWindow()
         sidebar = true
-        searchRequest = UUID()
+        sidebarRequest = request == .toggleArchive && !showingChats ? .archive : request
     }
 
     func customizeSidebar() {
@@ -826,14 +833,6 @@ extension Transport: HelixDocumentService {}
         openWindow()
         sidebar = true
         HelixLayout.shared.editing = true
-    }
-
-    func browseArchive() {
-        closeSettings()
-        openWindow()
-        sidebar = true
-        HelixLayout.shared.editing = false
-        HelixArchive.shared.browsing = true
     }
 
     func show(_ target: HelixPage, row: String? = nil) {
@@ -882,6 +881,15 @@ extension Transport: HelixDocumentService {}
                 self.show(.chat(thread), row: "run-" + id)
             }
         }
+    }
+
+    func showNextPendingChat() {
+        // Follow the sidebar order even when the Needs You section is hidden.
+        let pending = threads.lazy.map(\.recordID).filter(pendingThreadIDs.contains)
+        guard let first = pending.first else { return }
+        let next = pending.drop(while: { [threadID] in $0 != threadID }).dropFirst().first ?? first
+        if let question = preferredQuestion(in: next) { showQuestion(question) }
+        else { show(.chat(next)) }
     }
 
     func showQuestion(_ question: HelixObject) {
@@ -1415,7 +1423,7 @@ extension HelixSession {
         }
         let pending = Set(questions.map(\.recordID))
         let state = HelixRestartState(
-            page: page == .scheduled ? "scheduled" : page == .now ? "now" : "chat",
+            page: page == .scheduled ? "scheduled" : "chat",
             thread: threadID ?? lastThread, sidebar: sidebar, activityVisible: activityPanel != nil || inspector?.tab(in: projectID) != nil, drafts: saved,
             answers: answerDrafts.filter { pending.contains($0.key) }
         )
@@ -1452,7 +1460,6 @@ extension HelixSession {
             answerDrafts = state.answers.filter { pending.contains($0.key) }
             if let id = state.thread, valid.contains(id) { lastThread = id }
             if state.page == "scheduled" { page = .scheduled }
-            if state.page == "now" || state.page == "questions" { page = .now }
             sidebar = state.sidebar
             if state.activityVisible == true {
                 activityPanel = .activityList

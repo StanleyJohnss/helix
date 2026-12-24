@@ -6,7 +6,7 @@ Helix uses AppKit and SwiftUI for the interface. The Rust service remains indepe
 
 **Verified locally** on arm64 macOS 27.0.1 with Xcode and the Metal tools. The [standalone probe](../scripts/gpui/) opened a real GPUI 0.3.0 window. A second process used the same two controls in an AppKit window. Each ran for about two seconds with a local HTML fixture, a temporary WebKit data store and synthetic input. No account, service registration or Accessibility permission was required.
 
-- Both windows loaded the page and kept keyboard focus in the editor. Programmatic selection, marked text and replacement produced `Привет 🌀`.
+- Both windows loaded the page and kept keyboard focus in the editor. Programmatic selection, marked text and replacement preserved the Cyrillic test word and the 🌀 emoji.
 - Four local chunks updated the GPUI view. A variable-height `ListState` with 100,000 entries jumped to row 50,000. The four sample intervals produced 18, 8, 13 and 7 row-render callbacks.
 - The GPUI AccessKit tree included the heading. The editor returned its own accessibility label and role. Walking `accessibilityChildren` from the window showed the heading and window controls, but omitted both native views. Direct AppKit hosting exposed `AXTextArea composer` and `AXGroup page` by object identity. This difference repeated on a second run.
 

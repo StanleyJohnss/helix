@@ -2,6 +2,10 @@
 
 Start with the [source build](README.md#build-from-source) on a Mac. Each developer uses their own ChatGPT sign-in and local update key, stored in `~/Library/Application Support/org.helix.signing/`. Keep that key, `.helix-local/`, account data and raw logs out of Git, issues and pull requests.
 
+## Report a problem
+
+Search [existing issues](https://github.com/StanleyJohnss/helix/issues) first. For a new report, [choose a template](https://github.com/StanleyJohnss/helix/issues/new/choose) and use sample data. Follow the [security policy](SECURITY.md) for sensitive reports.
+
 ## Make a change
 
 1. Check [open issues](https://github.com/StanleyJohnss/helix/issues) and [pull requests](https://github.com/StanleyJohnss/helix/pulls) for related work. Start a branch from the latest `main` unless the task targets a specific PR or commit. [Verify the base](#verify-the-base) before editing.
@@ -38,6 +42,6 @@ A normal build from an installed checkout can stage an update for that Mac. Keep
 
 ## Before the first public release
 
-- **Source.** If the owner decides to make the repository public, review every branch and its history for private data. Decide on licensing for the code and original artwork. Keep the [Inter font license](assets/macos/Fonts/Inter-OFL.txt) with the fonts.
+- **Source.** If the owner decides to make the repository public, review all branches, commit author and committer addresses, pull requests and issue attachments for private data. Decide on licensing for the code and original artwork. Keep the [Inter font license](assets/macos/Fonts/Inter-OFL.txt) with the fonts.
 - **Mac app.** Build from a clean clone. Verify [signing](desktop/README.md#signing-and-background-work), notarization, installation, [updates and rollback](crates/updater/README.md#isolated-verification) on the intended distribution channel. Record the hardware and account checks in the [verification log](docs/progress.md).
-- **GitHub.** Update the README with the verified download and supported macOS versions. If the repository is public, use [this 1280 × 640 image](docs/images/social-preview.png) for the [GitHub social preview](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview).
+- **GitHub.** Update the README with the verified download and supported macOS versions. When the repository is public, enable private vulnerability reporting, check the [reporting instructions](SECURITY.md) and use [this 1280 × 640 image](docs/images/social-preview.png) for the [GitHub social preview](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview).

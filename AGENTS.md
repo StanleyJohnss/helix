@@ -10,7 +10,7 @@ Do all Helix work exclusively through Git in [StanleyJohnss/helix](https://githu
 
 ## Start here
 
-- Start with the [README](README.md), [contributing guide](CONTRIBUTING.md) and [document map](README.ru.md#материалы). [Launch brief](docs/launch.md) is a prompt for an implementation session, not a standing instruction to start one.
+- Start with the [README](README.md), [contributing guide](CONTRIBUTING.md) and [document map](docs/README.md). [Launch brief](docs/launch.md) is a prompt for an implementation session, not a standing instruction to start one.
 - Keep the runtime and backend in Rust. Target macOS first. Product UI, code, comments, commits and PR text are in English. Reply to the user in their language.
 - Keep the UI and the per-user service independent. The service owns runs, recovery, schedules and side effects. Only the dedicated wake helper may request narrowly scoped elevated privileges.
 - Keep reasoning strategy and working-memory choices with the active model. Preserve the user's actual instructions, approvals, source records and cancellation independently of model-edited notes.

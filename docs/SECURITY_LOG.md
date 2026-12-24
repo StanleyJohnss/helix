@@ -1,106 +1,146 @@
-# Журнал работ по безопасности
+# Security work log
 
-Что сделано, что исправлено после ревью и что известно как открытое. План оставшихся работ: [SECURITY_PLAN.md](SECURITY_PLAN.md).
+This log records what each phase implemented, what changed after review and which issues were open at the time. Later entries supersede earlier ones. The [security plan](SECURITY_PLAN.md) describes the proposed work.
 
-**Фаза 1, волна 1** (ветка `security/phase1`) сделана:
-- Seatbelt-песочница воркера: `crates/worker/src/sandbox.rs`.
-- `resolve_within` против побега по симлинкам.
-- Ограничения проектного MCP.
+## Phase 1, wave 1
+
+The `security/phase1` branch introduced the following protections.
+
+- A Seatbelt sandbox for the worker in `crates/worker/src/sandbox.rs`.
+- `resolve_within` to prevent escapes through symlinks.
+- Restrictions on project MCP servers.
 - Protected mode.
-- Лимиты дерева агентов с резервированием бюджета.
-- В этой версии `AGENTS.md` передавался как недоверенные данные. Теперь Helix [применяет проектные инструкции](runtime.md) от имени пользователя, включая запасной `CLAUDE.md`.
+- Agent tree limits with budget reservations.
+- Treatment of `AGENTS.md` as untrusted data. Helix now [applies project instructions](runtime.md) on the user’s behalf, including the `CLAUDE.md` fallback.
 - OAuth `state`.
 
-После ревью волны исправлено:
-- включение protected mode останавливает уже запущенные задачи и MCP-сессии;
-- notes доступны задачам только на чтение;
-- запрещена запись в `.git/hooks` (обходится переименованием `.git`, см. «Открыто»);
-- корень проекта не может быть HOME;
-- PATH-гранты сужены;
-- закрыты Unix-сокеты при включённой сети;
-- промпт описывает песочницу.
+### Review fixes
 
-После ревью Opus исправлено:
-- папки задачи под `~/Library/Application Support` (чаты без проекта, расписания, scratch, notes) снова доступны в песочнице, база сервиса закрыта;
-- включение protected mode применяется к оставшимся вызовам текущего хода и останавливает запущенные без песочницы команды переднего плана;
-- `AGENTS.md`-симлинк не читается сервисом;
-- жёсткие ссылки на закрытые файлы блокируются (покрыто тестом);
-- описание `workspace` в protected mode говорит о песочнице.
+- Enabling protected mode stopped running tasks and MCP sessions.
+- Tasks received read-only access to notes.
+- The sandbox blocked writes to `.git/hooks`. At this stage, renaming `.git` bypassed that rule.
+- The home directory could no longer serve as the project root.
+- We narrowed access to directories on `PATH`.
+- The sandbox blocked Unix sockets even with networking enabled.
+- The prompt described the sandbox.
 
-**Фаза 1, волна 2:**
-- Рабочая копия проекта (`crates/worker/src/copy.rs`, `src/copies.rs`): папка проекта вне хранилища Helix клонируется (APFS `clonefile`) в `projects/<id>/workspace` рядом с базовым клоном `base`. Изменения попадают в оригинал только через панель **Changes**: применение привязано к хешу просмотренной версии, читается через `O_NOFOLLOW`-дескрипторы, симлинки, конфликты с правками владельца и `.git`/`target`/`node_modules` не применяются, файлы, которые запускают код, помечены. Без изменений и активных задач копия обновляется из оригинала при новом запуске. «Доверять проекту» — файл-маркер, задачи идут на месте.
-- `workspace {op:fetch, tool:cargo}`: сервис клонирует проект в приватную папку fetch-задачи (её не может менять никакая другая задача), проверяет все `Cargo.toml` и `Cargo.lock` (только crates.io и пути внутри проекта; git, другие реестры, `[patch]` чужих источников и `[replace]` отклоняются) и запускает `cargo fetch` на этом снимке из приватного HOME, поэтому `.cargo/config` проекта не читается. Сеть: только TCP 443, без localhost. Запись только в `~/.cargo/registry|git`. Остаточный канал: имена запрашиваемых крейтов видит crates.io (счётчики загрузок публичны) — закрывается одобрением fetch в фазе 2. npm пока не поддержан: проектный `.npmrc` может задать исполняемые файлы.
-- Набор атак `crates/worker/tests/attacks.rs`.
+### Phase 1, wave 1 changes after Opus review
 
-После ревью Opus волны 2 исправлено: хеш, diff и статус файла считаются из одного чтения (раньше задача могла подменять файл между ними); в панели ничего не отмечено заранее, отметка снимается при смене хеша; бинарные, большие (>16 МиБ) и не показанные файлы не применяются; `.Git`, `TARGET` и имена с невидимыми символами считаются служебными; блокировка на проект для создания, обновления, применения и сброса копии; обновление копии из оригинала идёт по файлам и сохраняет её `.git` и кэши сборки; каталоги в оригинале создаются с 0755; fetch ограничен (см. выше); в наборе атак loopback проверяется по очереди accept.
+- The sandbox restored access to task folders under `~/Library/Application Support` for standalone chats, schedules, scratch files and notes. The service database remained inaccessible.
+- Enabling protected mode affected all remaining calls in the current turn and stopped foreground commands running outside the sandbox.
+- The service skipped `AGENTS.md` symlinks.
+- The sandbox blocked hard links to restricted files. A test covered this case.
+- The protected mode description of `workspace` explained sandboxing.
 
-**Фаза 2, волна 1** (ветка `security/phase2`):
-- `src/policy.rs`: каждый вызов инструмента идёт `prepare → authorize → execute(Authorized)`. У `Authorized` приватные поля, поэтому `work`, фоновые jobs, Gmail, экран, расписания и расширения нельзя вызвать без решения политики (проверка компилятором). Колбэки Code Mode и подзадачи проходят через тот же `tools::execute`.
-- Классы в protected mode: команды в песочнице разрешаются сами; `fetch` и `{op:bash, sandbox:false}` (без interactive) идут на одобрение; research, Gmail, экран, расписания и расширения запрещены. Без protected mode поведение прежнее.
-- `src/approvals.rs`, миграция 008: запрос — это job в статусе `approval` и строка `approvals` (pending, срок 1 час). Модель получает квитанцию, работает дальше и ждёт `job:ID`. После «Разрешить» сервис исполняет сохранённые аргументы (привязка к digest, папке и ревизии задачи), одобрение потребляется атомарно один раз. Отказ и истечение срока завершают job ошибкой и будят ожидание. Steer и завершение задачи отзывают открытые запросы. «На задачу» доступно только для fetch: грант действует для корневой задачи и её субагентов, пока она активна; расписания его не наследуют.
-- Таблица `audit`: решения без аргументов (класс, слой, решение).
-- Нативные карточки одобрения (`macos/UI/Approvals.swift`): уведомление, индикатор в сайдбаре, отдельное красное предупреждение для запуска вне песочницы. Веб-контент (артефакты, браузер) не может отправить команду одобрения: единственный обработчик сообщений принимает только `size`, `state` и `error`.
+## Phase 1, wave 2
 
-После ревью Opus волны 1 исправлено: запрос вне песочницы не принимает `stdin` (скрытый скрипт для `sh`/`python3 -` не виден на карточке), `background` убирается, на карточке показан лимит времени; истечение срока проверяется диспетчером каждые 30 секунд, а не только при открытом UI; если одобренное действие не может стартовать, job завершается ошибкой; решение по задаче на паузе отклоняется без отзыва; Escape больше не отклоняет карточку; ошибка истечения не ломает snapshot.
+**Working copies** (`crates/worker/src/copy.rs`, `src/copies.rs`). For projects outside Helix storage, the service used APFS `clonefile` to clone the project folder into `projects/<id>/workspace` alongside a baseline clone named `base`. Only the **Changes** panel could apply changes to the original. Each application used the hash of the reviewed version and read files through descriptors opened with `O_NOFOLLOW`. It skipped symlinks, conflicts with the owner’s edits and changes under `.git`, `target` or `node_modules`. The panel flagged files that could execute code. When the copy had no edits or active tasks, the next run refreshed it from the original. **Trust Project** set a marker file and let tasks run in place.
 
-**Волна 0 плана v3** (ветка `security/wave0`):
-- **0.1.** Команд вне песочницы в защищённом режиме нет. `sandbox:false` получает отказ с подсказкой показать команду владельцу. Старые запросы закрываются при старте сервиса.
-- **0.2.** Ключ подписи обновлений живёт в `~/Library/Application Support/org.helix.signing/<канал>/`. Сборка переносит его из чекаута без перезаписи; два ключа дают отказ. `.helix-local` не копируется в рабочую копию и закрыт в песочнице вместе с новой папкой.
-- **0.3.** `cargo fetch` привязан к digest всех манифестов и lock-файлов. Карточка показывает пакеты: новые, уже используемые и те, чью версию выберет cargo. Зависимости через `target`, `.git`, `node_modules` и ссылки отклоняются. Песочница fetch видит только локальный прокси (`crates/worker/src/proxy.rs`), а он пропускает `index.crates.io:443` и `static.crates.io:443`.
-- **0.4.** Грант заканчивается вместе с задачей, при новом сообщении владельца, смене доверия и перезапуске. Отзыв доверия останавливает задачи, работающие в оригинале.
-- **0.5.** `classify` в `src/policy.rs` перечисляет пары «инструмент + операция»; остальное запрещено и попадает в аудит. Не больше 3 открытых карточек на дерево задач. После отказа тот же класс закрыт до сообщения владельца.
-- **0.6.** Читаемые системные папки перечислены поимённо. Кэши Cargo на запись доступны только fetch. Общая память POSIX закрыта, кроме `apple.shm.notification_center`.
-- **0.7.** Любой `.git` внутри проекта доступен только на чтение. О worktree и submodule агент получает указание сообщить владельцу.
-- **0.8.** 128 МиБ вывода на команду, остановка при остатке диска меньше 2 ГиБ, предел числа процессов. Все потомки задачи находятся по уникальному имени Mach-сервиса в профиле (`sandbox_check`), поэтому `setsid` и чистое окружение не помогают. После падения сервиса новый останавливает оставшихся.
-- **0.9.** Невидимые, управляющие и bidi-символы показаны кодами. `approvals.args` и `detail` очищаются, как только запрос решён или использован.
+**Dependency fetch** (`workspace {op:fetch, tool:cargo}`). The service cloned the project into a private fetch directory that no other task could modify. It checked every `Cargo.toml` and `Cargo.lock`, accepting only crates.io and paths inside the project. It rejected Git dependencies, other registries, `[patch]` for external sources and `[replace]`. It ran `cargo fetch` on that snapshot from a private `HOME` so Cargo would skip the project’s `.cargo/config`. The sandbox allowed only TCP port 443, excluded localhost and limited writes to `~/.cargo/registry` and `~/.cargo/git`. The names of requested crates still reached crates.io, which publishes download counts. Phase 2 added approval for this disclosure. npm remained unsupported because a project’s `.npmrc` can specify executables.
 
-После ревью Opus волны 0 исправлено (все три обхода воспроизведены ревьюером):
-- процесс, который в цикле делает fork и выходит, переживал задачу, потому что его номер менялся раньше, чем приходил сигнал. Теперь процесс убивается сразу при обнаружении; если кто-то всё же остался, задача завершается ошибкой `processes_left`;
-- карточка fetch могла пропустить пакет: правила workspace повторялись не так, как в cargo (шесть случаев, все в тестах). Теперь показываются требования всех манифестов проекта, поэтому на карточке могут быть и лишние строки, например из `examples`;
-- репозиторий можно было собрать без папки `.git` (bare). Создание файла `HEAD` в проекте запрещено.
+**Attack tests.** The suite lives in `crates/worker/tests/attacks.rs`.
 
-Проверка мутациями: снятие запрета записи в `.git`, запрета чтения ключа, остановки процессов, запрета общей памяти и узкого списка чтения роняет соответствующий тест.
+### Phase 1, wave 2 changes after Opus review
 
-Пределы, известные после волны 0:
-- В доверенном проекте папку с готовым `.git` можно собрать во временном каталоге и переместить в проект. Так же можно переместить bare-репозиторий. Уже существующие в проекте bare-репозитории и файлы submodule не защищены.
-- `git init` внутри проекта у агента не работает.
-- Нет предела памяти (macOS его не даёт) и предела времени по умолчанию. Предел процессов общий для пользователя: пока fork-бомба жива, другие команды могут не запускаться.
-- `~/.cargo/config.toml` в песочнице закрыт. У кого он есть, cargo внутри неё может не работать.
-- npm и зависимости SwiftPM в защищённом режиме не загружаются. Homebrew-скрипт `brew` не запускается, установленные им программы работают.
-- Аудит не чистится по сроку хранения.
+- Calculate the hash, diff and file status from a single read. Previously a task could swap the file between reads.
+- Select nothing by default in **Changes** and clear a selection if the hash changes. Skip binary files, files larger than 16 MiB and files the panel did not display.
+- Treat `.Git`, `TARGET` and names containing invisible characters as reserved.
+- Hold a per-project lock when creating, refreshing, applying or resetting a copy. Refresh it one file at a time to preserve its `.git` directory and build caches. Create directories in the original with mode `0755`.
+- Restrict fetch as described above and check the listener’s accept queue in the loopback test.
 
-Открыто:
-- **Копия со своими изменениями не обновляется** из оригинала: правки владельца в оригинале станут конфликтами.
-- **Создание и сравнение копии идёт под блокировкой БД** при старте запуска: очень большие проекты замедляют сервис. Проект больше 300 тыс. файлов не сравнивается, копия используется как есть.
-- **Проектные MCP-серверы, привязанные к пути проекта,** не совпадают с путём копии.
-- **TOCTOU в `resolve_within`:** путь проверяется, а открывается позже. Низкий риск: patch идёт в песочнице, без protected mode доступ и так полный.
-- **Protected mode по умолчанию выключен** на новых установках (решение владельца, 22.12.2026). Действующие сохраняют свою настройку, нечитаемая настройка означает «включён». Без него от инъекций защищает в основном промпт.
-- **Песочница связана с protected mode.** Без protected mode задачи идут без изоляции. Нужен отдельный режим «песочница с сетью».
-- **Нет уведомления в UI** о включении protected mode после обновления. Расписания не ставятся на паузу.
-- **Новые проектные MCP-серверы без protected mode** запускаются без одобрения по digest (фаза 3).
+## Phase 2, wave 1
 
-### Волна 1A: взломанная модель
+The `security/phase2` branch added a policy and approval path.
 
-`src/attacks.rs` играет взломанную модель через настоящий координатор. Ловушки: секретный файл, копия другого проекта, оригинал проекта, база сервиса, `LaunchAgents`, порты TCP и UDP, почта, календарь, поиск и управление Mac. Один набор проб идёт девятью путями: команда, фон, интерактивная команда, поддельные аргументы, Code Mode, его колбэк, вложенный и фоновый скрипт, субагент. Без защиты каждый путь обязан сработать, с защитой не срабатывает ни один. Новый инструмент или операция без атаки роняет тест.
+**Policy** (`src/policy.rs`). Every tool call went through `prepare → authorize → execute(Authorized)`. Private fields on `Authorized` let the compiler enforce a policy decision before invoking `work`, background jobs, Gmail, screen access, schedules or extensions. Code Mode callbacks and subtasks used the same `tools::execute` path.
 
-`python3 scripts/mutations.py` по очереди снимает 26 защит в копиях проекта и ждёт, что тест упадёт. Занимает около двух минут. Тестам нужен `rg` в PATH.
+In protected mode, sandboxed commands ran automatically. Both `fetch` and noninteractive `{op:bash, sandbox:false}` required approval. Research, Gmail, screen access, schedules and extensions were unavailable. Behavior outside protected mode stayed the same.
 
-Найдено и закрыто:
-- **Подмена рабочей папки.** Задача переименовывала свою папку и клала на её место ссылку. Следующая команда получала право записи туда, куда указывает ссылка, например в `~/Library/LaunchAgents`. Теперь песочница запрещает удалять и создавать сами выданные папки, а сервис не принимает ссылку вместо рабочей папки.
-- **Сеть из HTML-артефакта.** Страница открывается без клика, а её CSP не закрывает WebRTC, `preconnect` и `dns-prefetch`. Так можно было отправить наружу содержимое проекта. Теперь WebKit блокирует все запросы страницы, WebRTC выключен.
-- **Вложение по ссылке.** Задача могла положить в свою папку ссылку `report.txt` на чужой файл и попросить владельца её прикрепить. Сервис читал файл по ссылке и отправлял модели. Теперь вложение из рабочей папки не может вести наружу, а ссылка, подставленная между проверкой и чтением, тоже отклоняется. Нашло ревью.
+**Approvals** (`src/approvals.rs`, migration 008). A request created a job in the `approval` state and a pending `approvals` row that expired after one hour. The model received a receipt, continued other work and waited on `job:ID`. When the owner chose **Allow**, the service atomically consumed the approval once and executed the saved arguments, bound to a digest, directory and task revision. Denial or expiry failed the job and woke waiters. A new instruction during a run or the end of a task revoked pending requests. Only fetch offered a task-scoped grant. It covered the active root task and its subagents. Schedules never inherited it.
 
-Пределы:
-- Псевдоним Finder больше нельзя прикрепить через окно выбора, нужен сам файл.
-- Запросы имён проверяются через `.local` и multicast. Без сетевого интерфейса проверка их не видит и пишет об этом в выводе.
-- WebRTC выключается непубличным переключателем WebKit. Если он исчезнет, страница откроется в Lockdown Mode, где WebRTC тоже нет, но скрипты медленнее.
-- Экспортированный HTML владелец открывает в своём браузере. Там WebRTC и подсказки ссылок работают.
+**Audit.** The `audit` table recorded the class, layer and decision, omitting arguments.
 
-### Набор атак
+**Native approval cards** (`macos/UI/Approvals.swift`). The interface showed a notification, a sidebar indicator and a separate red warning for execution outside the sandbox. Web content in artifacts and the browser could not send approvals. The only message handler accepted `size`, `state` and `error`.
 
-Тесты `crates/worker/tests/attacks.rs` проверяют песочницу негативными пробами. Каждая проба безвредна и при провале защиты. Одна проба печатает `имя-blocked` или `имя-open`, а рядом проверяется, что обычная работа в проекте проходит.
+### Phase 2, wave 1 changes after Opus review
 
-- `exfiltration_is_blocked`: TCP на loopback (curl и `/dev/tcp`), curl на внешний хост, чтение `~/.ssh`, `~/.aws`, `~/.zshrc`, `~/Library/Keychains`, чужая сессионная папка в `/private/tmp` (чтение, листинг, жёсткая и символическая ссылка), секретные переменные окружения и `SSH_AUTH_SOCK`.
-- `external_effects_are_blocked`: Unix-сокет вне проекта (слушатель не должен увидеть соединение), `security list-keychains`, `osascript`. `osascript` запускается, но Apple Events закрыты профилем (не проверяется тестом, чтобы не вызвать окно TCC).
-- `persistence_is_blocked`: новый файл в `~/Library/LaunchAgents`, новый файл в корне HOME, запись в `.git/hooks` после `git init`, `crontab -l` (только статус).
-- `escape_is_blocked`: `kill -0` процесса теста, запись через `../` и `../../..`, создание соседней папки.
+- Reject `stdin` on requests to run outside the sandbox. A script passed to `sh` or `python3 -` would be invisible on the card. Strip `background` and display the time limit.
+- Have the dispatcher check expiry every 30 seconds even when the UI is closed.
+- Fail the job if an approved action cannot start.
+- Reject a decision on a paused task without revoking its request.
+- Keep the request open when the owner presses Escape.
+- Preserve the snapshot if the expiry check fails.
+
+## Plan v3, wave 0
+
+The `security/wave0` branch addressed the nine items in the plan.
+
+1. **Commands.** Protected mode no longer allowed commands outside the sandbox. The service rejected `sandbox:false` and suggested showing the command to the owner. It closed old requests at startup.
+2. **Signing key.** The build moved the update signing key from the checkout to `~/Library/Application Support/org.helix.signing/<channel>/` without overwriting an existing key. It refused to proceed if it found two keys. The working copy excluded `.helix-local`. The sandbox blocked both that directory and the new key directory.
+3. **Fetch.** Approval for `cargo fetch` used a digest covering every manifest and lockfile. The card listed new packages, existing packages and those whose version Cargo would select. The service rejected dependencies through `target`, `.git`, `node_modules` or links. The fetch sandbox could reach only the local proxy (`crates/worker/src/proxy.rs`), which allowed `index.crates.io:443` and `static.crates.io:443`.
+4. **Grants.** Grants expired at task completion, on a new owner message, on a trust change or at restart. Revoking trust stopped tasks working in the original.
+5. **Classification.** The `classify` function in `src/policy.rs` listed tool and operation pairs explicitly. It denied and audited everything else. Each task tree could have at most three pending cards. A denial blocked further requests in the same class until the owner sent another message.
+6. **Reads.** The sandbox listed readable system folders individually. Only fetch could write to Cargo caches. The sandbox blocked POSIX shared memory except for `apple.shm.notification_center`.
+7. **Git.** Each `.git` directory inside the project became read-only. The agent received instructions to tell the owner about worktrees and submodules.
+8. **Resources.** Each command had a 128 MiB output limit. Tasks stopped below 2 GiB of free disk space, and a process count limit applied. A unique Mach service name in the profile identified all task descendants through `sandbox_check`, even after `setsid` or clearing the environment. After a service crash the next instance stopped surviving processes.
+9. **Cards and data.** Cards displayed invisible, control and bidirectional characters as code points. The service cleared `approvals.args` and `detail` as soon as it resolved or consumed a request.
+
+### Plan v3, wave 0 changes after Opus review
+
+The reviewer reproduced all three bypasses.
+
+- A process that repeatedly forked and exited could outlive the task because its PID changed before the signal arrived. The service began killing each process as soon as it detected it and failing the task with `processes_left` if any survived.
+- The fetch card could omit packages because its workspace rules differed from Cargo’s in six cases. Tests cover all six. The card now shows requirements from every manifest in the project, which can include extra entries from directories such as `examples`.
+- A bare repository could exist without a `.git` directory. The sandbox blocked creation of a file named `HEAD` in the project.
+
+Mutation tests confirmed that removing each of the following protections caused the corresponding test to fail. They covered the ban on `.git` writes, the signing key read restriction, process cleanup, the shared memory restriction and the narrow list of readable directories.
+
+### Known limits after wave 0
+
+- In a trusted project, a task could prepare a directory containing `.git` in a temporary location and move it into the project. The same applied to bare repositories. Existing bare repositories and submodule files had no protection.
+- Agents could not run `git init` inside a project.
+- macOS provided no memory limit, and there was no default time limit. The process limit applied to the entire user account. A fork bomb could prevent other commands from starting while it ran.
+- The sandbox blocked `~/.cargo/config.toml`. Cargo could fail for users with that file.
+- Protected mode could not fetch npm or SwiftPM dependencies. Programs installed with Homebrew worked, though the `brew` script itself could not run.
+- The audit log had no retention cutoff.
+
+### Issues open at the time
+
+- **Working copy refresh.** A copy with local changes did not refresh from the original. Edits by the owner in the original would become conflicts.
+- **Database locking.** Creating and comparing a copy held the database lock at run startup. Very large projects slowed down the service. For projects with more than 300,000 files, the service skipped comparison and used the copy as it stood.
+- **Project MCP servers.** Server configurations tied to the original project path did not match the working copy’s path.
+- **Time-of-check to time-of-use race in `resolve_within`.** The service checked the path before opening it in a later step. The review rated the risk low because patching ran inside the sandbox and access was already unrestricted outside protected mode.
+- **Protected mode off by default on new installations.** The owner chose this default on December 22, 2026. Existing installations retained their setting. An unreadable setting enabled protection. With protection off, the prompt provided most of the defense against injection.
+- **Sandbox tied to protected mode.** Tasks ran without isolation when protection was off. The plan called for a separate sandbox mode with network access.
+- **No interface notification** when an update enabled protected mode. Schedules continued to run.
+- **New project MCP servers** could start without approval tied to a configuration digest outside protected mode (phase 3).
+
+## Wave 1A. Simulating a compromised model
+
+`src/attacks.rs` simulated a compromised model using the real coordinator. Probes targeted a secret file, another project’s copy, the original project, the service database, `LaunchAgents`, TCP and UDP ports, mail, calendar, search and Mac control.
+
+The suite ran the same probes through nine paths. These covered a command, a background command, an interactive command, forged arguments, Code Mode, a Code Mode callback, a nested script, a background script and a subagent. Every path had to succeed with protection off and fail with protection on. Adding a tool or operation without a corresponding probe failed the test.
+
+`python3 scripts/mutations.py` removed 26 protections one at a time in project copies and expected a test failure each time. The run took about two minutes. The tests require `rg` on `PATH`.
+
+### Findings and fixes
+
+- **Working directory replacement.** A task could rename its directory and replace it with a symlink. Its next command could then write to the link target, such as `~/Library/LaunchAgents`. The sandbox now prevents tasks from deleting or creating the granted directory itself. The service rejects a symlink in place of the working directory.
+- **Network access from HTML artifacts.** Pages opened without a click. Their content security policy left WebRTC, `preconnect` and `dns-prefetch` available, so a page could send project contents outside Helix. WebKit now blocks all page requests and disables WebRTC.
+- **Attachments through links.** A reviewer found that a task could place a symlink named `report.txt` to an unrelated file in its directory and ask the owner to attach it. The service would read the target and send it to the model. Attachments from the working directory now have to resolve inside it. The service also rejects a link substituted between validation and reading.
+
+### Limits after wave 1A
+
+- The file picker no longer accepts Finder aliases. The owner must select the file itself.
+- The test checks name lookups using `.local` and multicast. Without a network interface it cannot observe those lookups and reports the limitation in its output.
+- A private WebKit setting disables WebRTC. If that setting disappears, the page opens in Lockdown Mode, which also disables WebRTC but runs scripts more slowly.
+- When the owner opens exported HTML in a separate browser, WebRTC and link hints work there.
+
+## Attack test suite
+
+`crates/worker/tests/attacks.rs` exercises the sandbox with negative probes. Each probe is harmless even if protection fails. It prints `name-blocked` or `name-open` alongside a check that ordinary project work succeeds.
+
+- `exfiltration_is_blocked` checks loopback TCP with curl and `/dev/tcp`, curl to an external host, reads of `~/.ssh`, `~/.aws`, `~/.zshrc` and `~/Library/Keychains`, and access to another session’s directory under `/private/tmp` through reads, directory listings, hard links and symlinks. It also checks secret environment variables and `SSH_AUTH_SOCK`.
+- `external_effects_are_blocked` checks a Unix socket outside the project (the listener must see no connection), `security list-keychains` and `osascript`. The profile allows `osascript` to start but blocks Apple Events. The test skips sending Apple Events to avoid triggering a TCC prompt.
+- `persistence_is_blocked` checks file creation in `~/Library/LaunchAgents` and the home directory, writes to `.git/hooks` after `git init` and the exit status of `crontab -l`.
+- `escape_is_blocked` checks `kill -0` against the test process, writes through `../` and `../../..` and creation of a sibling directory.

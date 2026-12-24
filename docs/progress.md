@@ -4,6 +4,12 @@
 
 The initial checkpoint was [`6085e890f`](https://github.com/StanleyJohnss/helix/commit/6085e890f6741cf113912069df3f8f967558e61b). The first integrated path was project creation, a test response, a real command, then a UI restart with the same service and saved result. The [Rust service](../src/main.rs) owns the inbox, SQLite, recovery, questions, calendar and execution. [Workspace crates](../crates/) implement providers, storage, tools, extensions and the updater. The [desktop launcher](../desktop/) links the [native macOS client](../macos/UI/README.md). The [GPUI trial](gpui.md) explains the accessibility finding and the additional Swift build step.
 
+## Navigation and scheduling update, 24 December 2026
+
+On Apple silicon, the [navigation and scheduling changes](https://github.com/StanleyJohnss/helix/commit/76c33f11aa9795960c648280597e112223962e74) passed formatting, 426 Rust tests, the planner check and 14 scripted UI scenarios. The UI ran against a clean release fixture with a simulated provider. The planner check exercised schedule identity and Persistent eligibility.
+
+On the same Mac, the installed app updated from the old Now page through **Update & Restart**. The replacement app and service launched, the bundle passed signature and interface checks, and SQLite returned `ok` from `PRAGMA quick_check`. This used the local signing channel. Public distribution and notarization remain unverified.
+
 ## Personal Mac access model
 
 The owner’s Mac supplies the working environment and network. Bash, Code Mode, MCP and subagents share the project. Tools are available by default across edits and restarts. Downloads are ordinary background commands. Search terms come from Astra. Web navigation and macOS input use the browser’s and OS’s own permissions. Working text passes through unchanged. Helix keeps OAuth secrets in its own Keychain entries and out of logs at the source. The records below distinguish historical checks from the verification of this change.
@@ -69,7 +75,13 @@ The two remaining requests used the new descriptions. Astra chose `{"for":"timer
 
 ## Reproduce
 
-The workspace check passed 178 Rust tests, formatting and Clippy with warnings treated as errors. Scripted runs used optimized test bundles.
+The initial workspace check passed 178 Rust tests, formatting and Clippy with warnings treated as errors. Scripted runs used optimized test bundles.
+
+If a test reports that rustup cannot choose a Cargo version in a temporary home, run the test suite with the installed toolchain first on the command’s path. This leaves your shell settings unchanged.
+
+```sh
+PATH="$(dirname "$(rustup which cargo)"):$PATH" cargo test --release --locked --workspace --all-features -j 4
+```
 
 Run from the repository root. The fixture commands create private temporary profiles. Only the normal app is for personal use.
 

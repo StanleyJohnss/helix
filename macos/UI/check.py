@@ -228,7 +228,7 @@ def scenario(home):
         {"cmd": "show", "page": "question"},
         {"cmd": "inspect"},
         {"cmd": "show", "title": "Draft"},
-        {"cmd": "show", "title": "Report"},
+        {"cmd": "shortcut", "key": "3"},
         {"cmd": "capture", "name": "narrow", "width": 540, "height": 580, "dark": True},
         {"cmd": "inspect"},
         {"cmd": "pressQuestion", "control": "collapse"},
@@ -448,7 +448,6 @@ def chat_shortcuts_and_paste(home):
     tasks = [
         {"cmd": "show", "thread": thread}, {"cmd": "controls"}, {"cmd": "sidebarShortcut"}, shortcut("f"),
         {"cmd": "show", "page": "scheduled"}, shortcut("1"), view,
-        {"cmd": "show", "page": "questions"}, shortcut("1"), view,
         {"cmd": "toggleBrowser"}, shortcut("w"),
     ]
     for action in [{"cmd": "wake"}, shortcut("."), {"cmd": "pasteImage"}]:
@@ -457,7 +456,7 @@ def chat_shortcuts_and_paste(home):
             tasks.append({"cmd": "compose", "text": ""})
         tasks.append({"cmd": "wait", "status": "cancelled" if action["cmd"] == "shortcut" else "completed"})
     states = [row for row in interface(home, tasks) if "editor" in row]
-    assert len(states) == 2 and all(row["thread"] == thread for row in states)
+    assert len(states) == 1 and states[0]["thread"] == thread
     assert not list((home / "draft-images").glob("*/*.png"))
     with sqlite3.connect(home / "history.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM memory_blocks WHERE label='Pasted image.png' AND binary=1").fetchone()[0] == 1

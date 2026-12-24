@@ -392,9 +392,15 @@ enum HelixRestartError: LocalizedError {
             edit.addItem(withTitle: title, action: action, keyEquivalent: key)
         }
         edit.addItem(.separator())
-        edit.addItem(withTitle: "Find Chats", action: #selector(findChats), keyEquivalent: "f").target = self
+        edit.addItem(withTitle: "Find Chats", action: #selector(findChats), keyEquivalent: "k").target = self
+        let find = edit.addItem(withTitle: "Find Chats", action: #selector(findChats), keyEquivalent: "f")
+        find.target = self
+        find.isHidden = true
+        find.allowsKeyEquivalentWhenHidden = true
         let view = submenu("View")
-        view.addItem(withTitle: "Quick Open…", action: #selector(quickOpen), keyEquivalent: "k").target = self
+        let quick = view.addItem(withTitle: "Quick Open…", action: #selector(quickOpen), keyEquivalent: "K")
+        quick.target = self
+        quick.keyEquivalentModifierMask = [.command, .shift]
         let activity = view.addItem(withTitle: "Toggle Activity", action: #selector(toggleActivity), keyEquivalent: "i")
         activity.target = self
         activity.keyEquivalentModifierMask = [.option, .command]
@@ -406,8 +412,9 @@ enum HelixRestartError: LocalizedError {
         alternate.allowsKeyEquivalentWhenHidden = true
         view.addItem(withTitle: "Customize Sidebar…", action: #selector(customizeSidebar), keyEquivalent: "").target = self
         view.addItem(withTitle: "Chat", action: #selector(showChat), keyEquivalent: "1").target = self
-        view.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "2")
-        view.addItem(withTitle: "Now", action: #selector(showNow), keyEquivalent: "3")
+        view.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "2").target = self
+        view.addItem(withTitle: "Next Chat Needing Attention", action: #selector(nextPendingChat), keyEquivalent: "3").target = self
+        view.addItem(withTitle: "Archived Chats", action: #selector(archivedChats), keyEquivalent: "4").target = self
         view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Usage Details…", action: #selector(showUsage), keyEquivalent: "u")
@@ -543,7 +550,7 @@ enum HelixRestartError: LocalizedError {
     }
     @objc private func newProject() { showMain(); if session.connected { session.dialog = .newProject } }
     @objc private func scheduled() { session.show(.scheduled) }
-    @objc private func showNow() { session.show(.now) }
+    @objc private func nextPendingChat() { session.showNextPendingChat() }
     @objc private func browser() { HelixBrowserBroker.shared.toggle() }
     @objc private func showUsage() {
         guard session.current else { return }
@@ -568,6 +575,7 @@ enum HelixRestartError: LocalizedError {
         case #selector(toggleSidebar): return !session.settingsOpen || main.contentLayoutRect.width < HelixWindow.compactWidth
         case #selector(showMemory), #selector(toggleActivity): return session.current
         case #selector(showChanges): return session.current && session.project != nil
+        case #selector(nextPendingChat): return session.connected && !session.pendingThreadIDs.isEmpty
         case #selector(stopTask): return session.connected && session.active != nil
         case #selector(takeControl): return HelixBrowserBroker.shared.hasControl
         case #selector(toggleDailyCard):
@@ -590,8 +598,9 @@ enum HelixRestartError: LocalizedError {
 
     @objc private func showChat() { session.showChat() }
     @objc private func customizeSidebar() { session.customizeSidebar() }
-    @objc private func findChats() { session.findChat() }
-    @objc private func quickOpen() { showMain(); HelixQuickOpenState.shared.toggle() }
+    @objc private func findChats() { session.showSidebar(.search) }
+    @objc private func archivedChats() { session.showSidebar(.toggleArchive) }
+    @objc private func quickOpen() { session.openWindow(); HelixQuickOpenState.shared.toggle() }
     @objc private func toggleActivity() {
         guard session.current else { return }
         showMain()

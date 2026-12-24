@@ -265,7 +265,7 @@ import WebKit
                     window.sendEvent(event)
                 case "shortcut":
                     let key = step.string("key")
-                    let codes: [String: UInt16] = ["f": 3, "k": 40, ",": 43, "1": 18, "w": 13, ".": 47]
+                    let codes: [String: UInt16] = ["f": 3, "k": 40, ",": 43, "1": 18, "3": 20, "w": 13, ".": 47]
                     if key == "w" {
                         guard let web = HelixBrowserBroker.shared.current?.web, web.window === window,
                               window.makeFirstResponder(web) else { throw Failure("Missing browser focus.") }
@@ -373,7 +373,6 @@ import WebKit
                     }
                 case "show":
                     switch step.string("page") {
-                    case "now", "questions": session.show(.now)
                     case "scheduled": session.show(.scheduled)
                     case "settings": session.openSettings(step.string("pane"))
                     case "usage": session.showUsage()
