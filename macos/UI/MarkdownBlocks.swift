@@ -76,6 +76,8 @@ struct MarkdownBlock: Equatable {
         var marker: String?
         var orderedListID: Int?
         var markerDigits = 1
+        var callout: MarkdownCallout?
+        var titled = false
     }
 
     enum Kind: Equatable {
@@ -84,6 +86,7 @@ struct MarkdownBlock: Equatable {
         case code(String)
         case divider
         case table(Table)
+        case formula(String)
     }
 
     let kind: Kind
@@ -94,8 +97,9 @@ struct MarkdownBlock: Equatable {
 }
 
 extension HelixMarkdown {
-    static func parse(_ source: String, sources: [MarkdownSource] = [], streaming: Bool = false,
+    static func parse(_ original: String, sources: [MarkdownSource] = [], streaming: Bool = false,
                       checkpoint: ((_ utf8Offset: Int, _ blockCount: Int) -> Void)? = nil) -> [MarkdownBlock] {
+        let (source, formulas) = MarkdownMath.extract(original, streaming: streaming)
         let tasks = source.contains("[ ] ") || source.contains("[x] ") || source.contains("[X] ")
         let options = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: false, interpretedSyntax: .full,
@@ -103,10 +107,11 @@ extension HelixMarkdown {
             appliesSourcePositionAttributes: !sources.isEmpty || tasks || checkpoint != nil
         )
         guard let parsed = try? AttributedString(markdown: source, options: options) else {
-            return [MarkdownBlock(kind: .paragraph, content: AttributedString(source), nesting: .init())]
+            return [MarkdownBlock(kind: .paragraph, content: AttributedString(original), nesting: .init())]
         }
         var references = MarkdownReferences(source: source, sources: sources, parsed: parsed)
         var result: [MarkdownBlock] = []
+        var formula = 0
         var listed = Set<Int>()
         var markerDigits: [Int: Int] = [:]
         var table: (id: Int, nesting: MarkdownBlock.Nesting, data: MarkdownBlock.Table)?
@@ -159,9 +164,16 @@ extension HelixMarkdown {
                let position = parsed[range].runs.first?.markdownSourcePosition,
                let raw = Range<String.Index>(position, in: source),
                source[raw].first?.isLetter == true, source[..<raw.lowerBound].hasSuffix("\n\n") {
-                checkpoint(source.utf8.distance(from: source.startIndex, to: raw.lowerBound), result.count)
+                // A formula and its placeholder have the same number of scalars.
+                let before = source[..<raw.lowerBound]
+                let text = formulas.isEmpty ? String(before) : String(String.UnicodeScalarView(
+                    original.unicodeScalars.prefix(before.unicodeScalars.count)))
+                checkpoint(text.utf8.count, result.count)
             }
             var inline = references.consume(range, in: parsed)
+            if !formulas.isEmpty, let display = MarkdownMath.insert(formulas, next: &formula, in: &inline), case .paragraph = kind {
+                kind = .formula(display)
+            }
             if streaming, range.upperBound == parsed.endIndex, case .paragraph = kind {
                 hidePendingDestination(source, in: &inline)
             }
@@ -190,6 +202,7 @@ extension HelixMarkdown {
             result.append(MarkdownBlock(kind: kind, content: inline, nesting: nesting))
         }
         finishTable()
+        MarkdownCallout.mark(&result)
         for i in result.indices {
             if let id = result[i].nesting.orderedListID, let digits = markerDigits[id] {
                 result[i].nesting.markerDigits = digits
@@ -286,6 +299,7 @@ private struct MarkdownReferences {
         // Keep image alt text. Opening anything is an explicit HTTP(S) click.
         inline.imageURL = nil
         var result = AttributedString()
+        var tags = MarkdownTag.Open()
         var start = inline.startIndex
         for run in inline.runs {
             if let url = run.link, HelixFormat.webURL(url.absoluteString) == nil {
@@ -298,15 +312,21 @@ private struct MarkdownReferences {
             // line breaks after resolving citations against the original text.
             // No HTML is rendered, including tags inside code examples.
             guard let intent = run.inlinePresentationIntent else { continue }
+            if intent.contains(.inlineHTML), let tag = MarkdownTag(String(inline[run.range].characters)) {
+                result.append(tags.apply(to: AttributedString(inline[start..<run.range.lowerBound])))
+                tags.toggle(tag)
+                start = run.range.upperBound
+                continue
+            }
             if intent.contains(.softBreak) || (intent.contains(.inlineHTML) &&
                 ["<br>", "<br/>", "<br />"].contains(String(inline[run.range].characters).lowercased())) {
-                result.append(AttributedString(inline[start..<run.range.lowerBound]))
+                result.append(tags.apply(to: AttributedString(inline[start..<run.range.lowerBound])))
                 result.append(AttributedString("\n"))
                 start = run.range.upperBound
             }
         }
         if start == inline.startIndex { return inline }
-        result.append(AttributedString(inline[start..<inline.endIndex]))
+        result.append(tags.apply(to: AttributedString(inline[start..<inline.endIndex])))
         return result
     }
 }

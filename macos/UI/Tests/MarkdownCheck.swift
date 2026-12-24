@@ -36,6 +36,56 @@ import SwiftUI
     ```
     """#
 
+    static let rich = #"""
+    > [!WARNING]
+    > Save a copy first. The file is **replaced**.
+
+    Energy is \(E = mc^2\), the mean is $\bar{x} = \frac{1}{n}\sum_{i=1}^n x_i$ and lunch costs $5 or $6. H<sub>2</sub>O, press <kbd>⌘K</kbd>.
+
+    $$
+    x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a} \qquad \sum_{k=0}^{n} \binom{n}{k} = 2^n
+    $$
+
+    \[ f(x) = \begin{cases} x^2 & x \geq 0 \\ -x & \text{otherwise} \end{cases} \quad A = \begin{pmatrix} 1 & 0 \\ 0 & \lambda_1 \end{pmatrix} \]
+
+    ```mermaid
+    flowchart LR
+        A[Open file] --> B{Changed?}
+        B -->|yes| C[(Save version)]
+        B -->|no| D([Show])
+        C --> D
+        D -.-> A
+    ```
+
+    ```mermaid
+    sequenceDiagram
+        participant U as User
+        participant H as Helix
+        U->>H: Ask about a cell
+        loop Until done
+            H->>H: Read the sheet
+            H-->>U: Progress
+        end
+        Note over U,H: The panel shows the place
+    ```
+
+    ```mermaid
+    xychart-beta
+        title "Revenue"
+        x-axis [Q1, Q2, Q3, Q4]
+        y-axis "EUR"
+        bar "2025" [12, 18, 9, 21]
+        line "2026" [14, 16, 19, 24]
+    ```
+
+    ```mermaid
+    pie title Time spent
+        "Reading" : 45
+        "Editing" : 30
+        "Review" : 25
+    ```
+    """#
+
     static let citations: [HelixObject] = {
         let end = reply[..<reply.range(of: "**12 %**")!.upperBound].unicodeScalars.count
         return [["url": "https://example.invalid/weekly", "title": "Weekly report",
@@ -74,6 +124,9 @@ import SwiftUI
             let folder = URL(filePath: path)
             try await capture(reply, width: 650, dark: true, destination: folder.appending(path: "dark.png"))
             try await capture(reply, width: 334, dark: false, destination: folder.appending(path: "narrow.png"))
+            try await capture(rich, width: 650, dark: true, destination: folder.appending(path: "rich-dark.png"))
+            try await capture(rich, width: 650, dark: false, destination: folder.appending(path: "rich-light.png"))
+            try await capture(rich, width: 334, dark: false, destination: folder.appending(path: "rich-narrow.png"))
         }
         verifyBlocks()
         verifyDarkTableWeight()
@@ -85,6 +138,10 @@ import SwiftUI
         verifyPartialLink()
         verifyStreamReplacement()
         verifyReplyFlow()
+        verifyFormulas()
+        verifyMatrix()
+        verifyDiagrams()
+        verifyCallouts()
         print("PASS · Native Markdown, restricted links, Unicode citations and streaming fences")
     }
 
@@ -215,6 +272,62 @@ import SwiftUI
               let end = last[1]?.last, end.opacity(at: deadline) == 1 else {
             fail("Bursty updates replayed visible text or left the final paragraph behind.")
         }
+    }
+
+    static func verifyFormulas() {
+        let parts = HelixMarkdown.parse("Costs $5 and $6, area \\(\\pi r^2\\), `$x^2$`.\n\n$$\na_1 \\cdot b\n$$\n\n```\n$$ raw $$\n```\nEnd $x$.")
+        guard parts.count == 4, parts[0].text == "Costs $5 and $6, area πr², $x^2$.",
+              case .formula(let source) = parts[1].kind, source.contains("a_1"), parts[2].text == "$$ raw $$", parts[3].text == "End x." else {
+            fail("A formula changed money or code, or was not recognized: \(parts.map(\.text))")
+        }
+        let text = "Формула \\(\\alpha\\) готова."
+        let link: HelixObject = ["url": "https://example.invalid", "start_index": 0, "end_index": text.unicodeScalars.count - 1]
+        let cited = HelixMarkdown.parse(text, sources: [link].enumerated().compactMap(MarkdownSource.init)).first
+        guard cited?.text == "Формула α готова\u{202f}[1]." else { fail("A formula moved a citation: \(cited?.text ?? "")") }
+        for bad in ["\\frac{", "x^", "\\left( \\begin{matrix} 1 &", "{{{{", "\\\\", "\\sqrt[", "\\end{x}", "a & b \\\\ c", "\\right"] {
+            _ = MarkdownMath.parse(bad).inline()
+        }
+        // Streaming with formulas must reach the same answer.
+        let long = rich + "\n\n" + String(repeating: "Абзац текста с формулой $a_1$ внутри. ", count: 90) + "\n\nПоследний абзац $x_2$.\n\nКонец."
+        let stream = MarkdownStream()
+        for count in stride(from: 40, to: long.count, by: 97) { _ = stream.blocks(String(long.prefix(count)), sources: [], streaming: true) }
+        guard stream.blocks(long, sources: [], streaming: true).map(\.text) == HelixMarkdown.parse(long, streaming: true).map(\.text) else {
+            fail("Streaming a reply with formulas lost or repeated text.")
+        }
+    }
+
+    static func verifyMatrix() {
+        guard case .fence("{", .matrix(let rows, _), "") = MarkdownMath.parse("\\begin{cases} x^2 & x \\geq 0 \\\\ -x & 1 \\end{cases}"), rows.map(\.count) == [2, 2] else {
+            fail("Rows and columns of a formula were lost.")
+        }
+    }
+
+    static func verifyDiagrams() {
+        guard case .flow(let flow) = MarkdownDiagram.parse("graph TD; A[\"Start (now)\"]-->|yes| B(Next) & C{Ask}; B-- text -->D; C-.->A; D==>D"),
+              flow.nodes.map(\.label) == ["Start (now)", "Next", "Ask", "D"], flow.edges.count == 5,
+              flow.edges[0].label == "yes", flow.edges[2].label == "text", flow.edges[3].dashed, flow.edges[4].thick else {
+            fail("A flowchart was read incorrectly: \(String(describing: MarkdownDiagram.parse("graph TD; A[\"Start (now)\"]-->|yes| B(Next) & C{Ask}; B-- text -->D; C-.->A; D==>D")))")
+        }
+        for sideways in [true, false] {
+            let layout = FlowLayout(flow, sideways: sideways, measure: { _ in CGSize(width: 80, height: 30) }, label: { _ in CGSize(width: 40, height: 14) })
+            for (i, frame) in layout.frames.enumerated() {
+                guard frame.minX >= -0.5, frame.minY >= -0.5, frame.maxX <= layout.size.width + 0.5, frame.maxY <= layout.size.height + 0.5,
+                      layout.frames.dropFirst(i + 1).allSatisfy({ !$0.intersects(frame) }) else { fail("Diagram nodes overlap or leave the drawing.") }
+            }
+        }
+        guard case .sequence(let sequence) = MarkdownDiagram.parse("sequenceDiagram\nA->>+B: Hi\nB-->>-A: Bye\nalt ok\nA->>A: Think\nelse bad\nA-xB: No\nend"),
+              sequence.actors == ["A", "B"], sequence.steps.count == 7,
+              case .flow(let states) = MarkdownDiagram.parse("stateDiagram-v2\n[*] --> Idle\nIdle --> Busy: start\nBusy --> [*]"), states.nodes.count == 4,
+              MarkdownDiagram.parse("gantt\ntitle x") == nil, MarkdownDiagram.parse("graph TD\nA[broken") == nil,
+              MarkdownDiagram.parse("") == nil, MarkdownDiagram.parse("pie\n\"A\": -1") == nil else { fail("A sequence, state or unsupported diagram was read incorrectly.") }
+    }
+
+    static func verifyCallouts() {
+        let parts = HelixMarkdown.parse("> [!TIP]\n> One\n>\n> Two\n\n> Plain [!TIP]\n\n> [!NOPE]\n> x")
+        guard parts.count == 4, parts[0].nesting.titled, parts[0].text == "One", parts[1].nesting.callout == .tip, !parts[1].nesting.titled,
+              parts[2].nesting.callout == nil, parts[3].text.hasPrefix("[!NOPE]") else { fail("A callout was read incorrectly: \(parts.map(\.text))") }
+        let tags = HelixMarkdown.parse("H<sub>2</sub>O <!-- hidden --> <b>bold</b> <video>").first
+        guard tags?.text == "H2O  bold <video>" else { fail("Inline tags were read incorrectly: \(tags?.text ?? "")") }
     }
 
     static func verifyStreamReplacement() {
