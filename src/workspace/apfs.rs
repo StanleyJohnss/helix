@@ -276,9 +276,17 @@ fn private_git(
             }
             admin = source.join(target);
         }
-        admin = admin
-            .canonicalize()
-            .context("Cannot resolve the project's Git directory")?;
+        admin = match admin.canonicalize() {
+            Ok(path) => path,
+            // A nested worktree keeps naming the old place after its
+            // repository moved. It has no Git data to separate.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && destination != root => {
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(e).context("Cannot resolve the project's Git directory");
+            }
+        };
         super::check_root(&admin)?;
         ensure!(
             admin.join("HEAD").is_file() && !destination.starts_with(&admin),
@@ -500,6 +508,56 @@ mod tests {
         assert_eq!(fs::read(&original)?, index);
         assert_eq!(fs::read(main.join("config"))?, config);
         assert_eq!(git(&linked, &["rev-parse", "HEAD"])?, old);
+        remove(&fork, &id)
+    }
+
+    #[test]
+    fn a_fork_with_read_only_folders_and_locked_files_is_removed() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let (main, fork, outside) = (root.join("main"), root.join("fork"), root.join("keep"));
+        initialize(&main)?;
+        fs::write(&outside, "owner")?;
+        let id = clone(&main, &fork)?;
+        let cache = fork.join("cache/module");
+        fs::create_dir_all(&cache)?;
+        fs::write(cache.join("source"), "package")?;
+        symlink(&outside, cache.join("link"))?;
+        for dir in [&cache, &fork.join("cache")] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555))?;
+        }
+        fs::write(fork.join("locked"), "locked")?;
+        let status = Command::new("/usr/bin/chflags")
+            .arg("uchg")
+            .arg(fork.join("locked"))
+            .status()?;
+        ensure!(status.success(), "chflags failed");
+        remove(&fork, &id)?;
+        assert!(!fork.exists());
+        assert_eq!(fs::read_to_string(outside)?, "owner");
+        assert_eq!(fs::metadata(main)?.permissions().mode() & 0o700, 0o700);
+        Ok(())
+    }
+
+    #[test]
+    fn a_nested_worktree_of_a_moved_repository_does_not_stop_a_fork() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let (old, main, fork) = (root.join("old"), root.join("main"), root.join("fork"));
+        initialize(&old)?;
+        git(&old, &["worktree", "add", "-b", "nested", "nested"])?;
+        fs::write(old.join("nested/source"), "nested")?;
+        fs::rename(&old, &main)?;
+        let id = clone(&main, &fork)?;
+        assert_eq!(fs::read_to_string(fork.join("nested/source"))?, "nested");
+        assert_eq!(
+            git(&fork, &["rev-parse", "HEAD"])?,
+            git(&main, &["rev-parse", "HEAD"])?
+        );
+        // The project's own Git directory must still resolve.
+        assert!(clone(&main.join("nested"), &root.join("other")).is_err());
+        assert!(!root.join("other").exists());
         remove(&fork, &id)
     }
 

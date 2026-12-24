@@ -187,24 +187,30 @@ fn remove_tree(path: &Path) -> Result<()> {
             libc::AT_SYMLINK_NOFOLLOW,
         )
     };
-    let root = open_root(path)?;
-    make_writable(&root);
+    empty(&open_root(path)?)?;
+    Ok(std::fs::remove_dir(path)?)
+}
+
+/// Delete everything in a folder, including what tools made read-only or
+/// locked. Links are deleted, never followed.
+pub fn empty(root: &OwnedFd) -> Result<()> {
+    make_writable(root);
     // Nested folders move up first, so any depth needs only a few descriptors.
     loop {
-        let entries = names(&root)?;
+        let entries = names(root)?;
         if entries.is_empty() {
-            return Ok(std::fs::remove_dir(path)?);
+            return Ok(());
         }
         for name in entries {
-            let Some(dir) = delete_file_or_open(&root, &name)? else {
+            let Some(dir) = delete_file_or_open(root, &name)? else {
                 continue;
             };
             for child in names(&dir)? {
                 if delete_file_or_open(&dir, &child)?.is_some() {
-                    move_up(&dir, &child, &root)?;
+                    move_up(&dir, &child, root)?;
                 }
             }
-            unlink_at(&root, &name, libc::AT_REMOVEDIR)?;
+            unlink_at(root, &name, libc::AT_REMOVEDIR)?;
         }
     }
 }
