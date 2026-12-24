@@ -15,7 +15,8 @@ Review {{pr}} with attention to {{focus}}.
 
 - The name is the file name: 1 to 64 characters, letters, digits, `-` and `_`,
   starting with a letter or digit.
-- The header is optional and only `description` is read.
+- The header is optional. Only `description` is read; saving keeps the other
+  lines.
 - Arguments are the distinct `{{name}}` placeholders in the body, in order of
   first use. There is no separate list to keep in step with the text.
 - A file is at most 64 KiB.

@@ -70,6 +70,9 @@ enum HelixDialog: Identifiable {
     @Published var focus = 0
     /// A saved prompt that Quick Open sent to the composer.
     @Published var prompt: HelixPrompt?
+    /// Kept here so the fields survive leaving the chat.
+    @Published var step: HelixPromptStep?
+    @Published var stepValues: [String: String] = [:]
     @Published var questionID: String?
     @Published var questionFocus: UUID?
     var expanded: [String: Bool] = [:]

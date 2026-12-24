@@ -1,91 +1,29 @@
 import AppKit
 import SwiftUI
 
-struct HelixPrompt: Identifiable, Equatable {
-    let name: String
-    let description: String
-    let body: String
-    let arguments: [String]
-    let project: String?
-    let version: String
-    var id: String { (project ?? "") + "/" + name }
-
-    init(_ value: HelixObject) {
-        name = value.string("name")
-        description = value.string("description")
-        body = value.string("body")
-        arguments = value.strings("arguments")
-        project = value["project"] as? String
-        version = value.string("version")
-    }
-}
-
-/// Saved prompts and skills, read from the service when they are about to show.
-@MainActor final class HelixPrompts: ObservableObject {
-    /// The prompt Quick Open asked Settings to open.
-    static var requested: String?
-    @Published private(set) var prompts: [HelixPrompt] = []
-    @Published private(set) var skills: [HelixObject] = []
-    @Published var error: String?
-    private var generation = 0
-
-    func load(_ transport: Transport, project: String?, all: Bool = false) async {
-        generation += 1
-        let request = generation
-        var args: HelixObject = [:]
-        if let project, !project.isEmpty { args["project"] = project }
-        if all { args["all"] = true }
-        do {
-            guard let reply = try await transport.send("prompt.list", args) as? HelixObject,
-                  request == generation else { return }
-            prompts = reply.rows("prompts").map(HelixPrompt.init)
-            skills = reply.rows("skills")
-            error = reply.strings("issues").first
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    /// A project prompt stands in for a user prompt of the same name.
-    var effective: [HelixPrompt] {
-        let local = Set(prompts.filter { $0.project != nil }.map(\.name))
-        return prompts.filter { $0.project != nil || !local.contains($0.name) }
-    }
-
-    func save(_ transport: Transport, name: String, description: String, body: String, project: String?,
-              previous: HelixPrompt? = nil) async throws {
-        var args: HelixObject = ["name": name, "body": body, "description": description]
-        if let project, !project.isEmpty { args["project"] = project }
-        if let previous {
-            args["previous"] = previous.name
-            args["version"] = previous.version
-        }
-        _ = try await transport.send("prompt.save", args)
-    }
-
-    func delete(_ transport: Transport, _ prompt: HelixPrompt) async throws {
-        var args: HelixObject = ["name": prompt.name, "version": prompt.version]
-        if let project = prompt.project { args["project"] = project }
-        _ = try await transport.send("prompt.delete", args)
-    }
-}
-
 /// A step the composer asks for before text reaches the draft.
 enum HelixPromptStep: Equatable {
-    case fill(HelixPrompt, at: Int)
+    /// `text` is the draft at the time, to tell whether `at` still holds.
+    case fill(HelixPrompt, at: Int, text: String)
     case save(body: String)
+
+    var id: String {
+        if case .fill(let prompt, _, _) = self { return "fill-" + prompt.id }
+        return "save"
+    }
 }
 
 /// Connects the slash state machine to the native text view.
 @MainActor final class HelixSlashController: ObservableObject {
     @Published private(set) var state = HelixSlashState()
-    @Published var step: HelixPromptStep?
+    /// The list is out of sight while a step asks for values.
+    var blocked: () -> Bool = { false }
     weak var editor: NSTextView?
     var source: () -> [HelixSlashEntry] = { [] }
     var choose: (HelixSlashEntry, HelixSlashQuery) -> Void = { _, _ in }
 
     var matches: [HelixSlashEntry] {
-        guard let query = state.query else { return [] }
+        guard let query = state.query, !blocked() else { return [] }
         return HelixSlashEntry.matches(source(), query: query.query)
     }
 
@@ -122,11 +60,8 @@ enum HelixPromptStep: Equatable {
         editor.insertText(string, replacementRange: range)
     }
 
-    /// Puts `string` at `location`, or at the end when the text has changed.
-    func insert(_ string: String, at location: Int) {
-        guard let editor else { return }
-        replace(NSRange(location: min(location, editor.string.utf16.count), length: 0), with: string)
-    }
+    /// False when the editor is not on screen to take the text.
+    var mounted: Bool { editor?.window != nil && editor?.isEditable == true }
 
     func focusEditor() {
         if let editor { editor.window?.makeFirstResponder(editor) }
@@ -213,11 +148,11 @@ struct HelixSlashPanel: View {
 /// One field per argument of a prompt, or the name of a new one.
 struct HelixPromptStepView: View {
     @ObservedObject var slash: HelixSlashController
+    @ObservedObject var draft: HelixDraft
     let step: HelixPromptStep
     let transport: Transport
     let project: HelixObject?
     @StateObject private var prompts = HelixPrompts()
-    @State private var values: [String: String] = [:]
     @State private var name = ""
     @State private var summary = ""
     @State private var local = false
@@ -234,12 +169,12 @@ struct HelixPromptStepView: View {
                 HelixIconButton("xmark", "Cancel", size: 23) { cancel() }
             }
             switch step {
-            case .fill(let prompt, _):
+            case .fill(let prompt, _, _):
                 ScrollView {
                     VStack(spacing: 6) {
                         ForEach(prompt.arguments, id: \.self) { argument in
-                            field(argument, argument, Binding(get: { values[argument] ?? "" },
-                                                              set: { values[argument] = $0 }))
+                            field(argument, argument, Binding(get: { draft.stepValues[argument] ?? "" },
+                                                              set: { draft.stepValues[argument] = $0 }))
                                 .onSubmit { advance(prompt, from: argument) }
                         }
                     }
@@ -271,16 +206,17 @@ struct HelixPromptStepView: View {
         .background(Color.helixComposer, in: HelixShape(14, .continuous))
         .overlay(HelixShape(14, .continuous).strokeBorder(Color.helixComposerLine, lineWidth: 1))
         .foregroundStyle(Color.helixConversation)
+        .disabled(draft.sending)
         .onExitCommand { cancel() }
         .task {
             await Task.yield()
-            if case .fill(let prompt, _) = step { focused = prompt.arguments.first }
+            if case .fill(let prompt, _, _) = step { focused = prompt.arguments.first }
             else { focused = "name" }
         }
     }
 
     private var title: String {
-        if case .fill(let prompt, _) = step { return "/" + prompt.name }
+        if case .fill(let prompt, _, _) = step { return "/" + prompt.name }
         return "Save draft as prompt"
     }
 
@@ -302,15 +238,16 @@ struct HelixPromptStepView: View {
     }
 
     private func insert(_ prompt: HelixPrompt) {
-        guard case .fill(_, let location) = step else { return }
+        guard case .fill(_, let location, let text) = step, !draft.sending else { return }
         // An empty field leaves its placeholder visible in the draft.
-        let filled = HelixPromptText.fill(prompt.body, values.filter { !$0.value.isEmpty })
-        slash.step = nil
-        DispatchQueue.main.async { slash.insert(filled, at: location) }
+        let filled = HelixPromptText.fill(prompt.body, draft.stepValues.filter { !$0.value.isEmpty })
+        draft.place(filled, at: draft.text == text ? location : nil, through: slash)
+        cancel()
     }
 
     private func cancel() {
-        slash.step = nil
+        draft.step = nil
+        draft.stepValues = [:]
         slash.focusEditor()
     }
 
@@ -327,6 +264,21 @@ struct HelixPromptStepView: View {
             } catch {
                 failure = error.localizedDescription
             }
+        }
+    }
+}
+
+extension HelixDraft {
+    /// Puts prompt text at `location`, or after what is already written.
+    @MainActor func place(_ string: String, at location: Int?, through slash: HelixSlashController) {
+        let length = text.utf16.count
+        var insert = string
+        if location == nil, !text.isEmpty, !text.hasSuffix("\n") { insert = "\n" + string }
+        let target = min(location ?? length, length)
+        if slash.mounted {
+            slash.replace(NSRange(location: target, length: 0), with: insert)
+        } else {
+            text = (text as NSString).replacingCharacters(in: NSRange(location: target, length: 0), with: insert)
         }
     }
 }

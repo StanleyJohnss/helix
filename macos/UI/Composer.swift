@@ -139,7 +139,7 @@ struct HelixComposer: View {
     // Never displace a message being composed, including uncommitted IME
     // input. The user can explicitly open the question whenever ready.
     private func collapsed(_ id: String) -> Binding<Bool> {
-        Binding(get: { draft.foldedRequests.contains(id) || writingMessage }, set: { fold in
+        Binding(get: { draft.foldedRequests.contains(id) || writingMessage || draft.step != nil }, set: { fold in
             if fold {
                 draft.foldedRequests.insert(id)
             } else {
@@ -151,7 +151,8 @@ struct HelixComposer: View {
 
     var body: some View {
         let question = session.selectedQuestion
-        let _ = (slash.source = { slashEntries }, slash.choose = { run($0, $1) })
+        let _ = (slash.source = { slashEntries }, slash.choose = { run($0, $1) },
+                 slash.blocked = { [weak draft] in draft?.step != nil })
         let answering = question.map { !collapsed($0.recordID).wrappedValue } ?? false
         let tight = availableHeight < 460
         let extra = (session.otherAccount ? 30.0 : 0) + (session.followups.isEmpty ? 0 : queueHeight + 8)
@@ -172,9 +173,10 @@ struct HelixComposer: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             if !answering {
-                if let step = slash.step {
-                    HelixPromptStepView(slash: slash, step: step, transport: session.transport, project: session.project)
-                        .id(step == .save(body: "") ? "save" : "fill")
+                if let step = draft.step {
+                    HelixPromptStepView(slash: slash, draft: draft, step: step, transport: session.transport,
+                                        project: session.project)
+                        .id(step.id)
                 } else if focused {
                     HelixSlashPanel(slash: slash, maxHeight: max(96, min(320, availableHeight * 0.42)))
                 }
@@ -198,17 +200,23 @@ struct HelixComposer: View {
         .onChange(of: draft.prompt, initial: true) { _, prompt in
             guard let prompt else { return }
             draft.prompt = nil
-            // The editor may still be on its way into the window.
+            // An expanded question stands where the editor goes.
+            if let id = session.selectedQuestion?.recordID { draft.foldedRequests.insert(id) }
             Task {
                 await Task.yield()
-                use(prompt, at: draft.text.utf16.count)
+                use(prompt, at: nil)
             }
+        }
+        .onDisappear {
+            // Both closures hold this view, which holds the controller.
+            slash.source = { [] }
+            slash.choose = { _, _ in }
         }
         .frame(maxWidth: 744)
         .padding(.horizontal, 20).padding(.bottom, 13).padding(.top, 6)
         .onChange(of: session.pendingQuestions.map(\.recordID), initial: true) { _, ids in
             var folded = draft.foldedRequests.intersection(ids)
-            if writingMessage, let id = session.selectedQuestion?.recordID { folded.insert(id) }
+            if writingMessage || draft.step != nil, let id = session.selectedQuestion?.recordID { folded.insert(id) }
             if folded != draft.foldedRequests { draft.foldedRequests = folded }
         }
         .onChange(of: draft.focus) {
@@ -332,9 +340,13 @@ struct HelixComposer: View {
         return entries
     }
 
-    private func use(_ prompt: HelixPrompt, at location: Int) {
-        if prompt.arguments.isEmpty { slash.insert(prompt.body, at: location) }
-        else { slash.step = .fill(prompt, at: location) }
+    private func use(_ prompt: HelixPrompt, at location: Int?) {
+        if prompt.arguments.isEmpty {
+            draft.place(prompt.body, at: location, through: slash)
+        } else {
+            draft.stepValues = [:]
+            draft.step = .fill(prompt, at: location ?? draft.text.utf16.count, text: draft.text)
+        }
     }
 
     private func run(_ entry: HelixSlashEntry, _ query: HelixSlashQuery) {
@@ -357,7 +369,7 @@ struct HelixComposer: View {
         case "now": session.show(.now)
         case "save":
             let body = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !body.isEmpty { slash.step = .save(body: body) }
+            if !body.isEmpty { draft.step = .save(body: body) }
         case "compact":
             guard let compact = usage.compact else { return }
             Task {
@@ -661,8 +673,10 @@ private struct HelixMessageEditor: NSViewRepresentable {
             text.font = type.editor
         }
         if text.string != draft.text, !text.hasMarkedText() {
+            coordinator.updating = true
             text.string = draft.text
             text.setSelectedRange(NSRange(location: text.string.utf16.count, length: 0))
+            coordinator.updating = false
             text.undoManager?.removeAllActions(withTarget: text)
             let slash = slash
             DispatchQueue.main.async { slash.update(text) }
@@ -678,6 +692,7 @@ private struct HelixMessageEditor: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: HelixMessageEditor
         var focus = -1
+        var updating = false
 
         init(_ parent: HelixMessageEditor) { self.parent = parent }
         func textDidBeginEditing(_ notification: Notification) {
@@ -692,7 +707,7 @@ private struct HelixMessageEditor: NSViewRepresentable {
         }
         func textViewDidChangeSelection(_ notification: Notification) {
             // Text set from the draft reports itself after the view update.
-            guard let text = notification.object as? NSTextView, text.string == parent.draft.text else { return }
+            guard !updating, let text = notification.object as? NSTextView, text.string == parent.draft.text else { return }
             parent.slash.update(text)
         }
         func measure(_ text: NSTextView) {

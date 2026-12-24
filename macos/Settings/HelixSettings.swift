@@ -78,6 +78,7 @@ final class HelixSettingsModel: ObservableObject {
     let service: SettingsService
     let appearance: HelixAppearance
     let instructions: InstructionsSession
+    let prompts: PromptsSession
     let claude: ServiceSwitch
     let protection: ServiceSwitch
     let tip: ServiceSwitch
@@ -95,6 +96,7 @@ final class HelixSettingsModel: ObservableObject {
         self.onStop = onStop
         service = SettingsService(serviceStopped, onStart: onStart)
         instructions = InstructionsSession(transport)
+        prompts = PromptsSession()
         claude = ServiceSwitch("claude", transport)
         protection = ServiceSwitch("protected", transport)
         tip = ServiceSwitch("tip", transport) {
@@ -197,7 +199,8 @@ struct HelixSettings: View {
         case .prompts where service.stopped:
             service.startRow("Start it to view and edit your prompts.")
         case .prompts:
-            PromptsPanel(transport: model.transport, projects: projects)
+            PromptsPanel(transport: model.transport, projects: projects, session: model.prompts,
+                         store: model.prompts.store)
         case .safety where service.stopped:
             service.startRow("Start it to view and change protected mode.")
         case .safety:

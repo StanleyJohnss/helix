@@ -1,24 +1,37 @@
 import SwiftUI
 
+/// Leaving Settings must not drop an unsaved prompt.
+@MainActor final class PromptsSession: ObservableObject {
+    let store = HelixPrompts()
+    /// The prompt Quick Open asked for.
+    @Published var requested: String?
+    @Published var filter = ""
+    @Published var editing: HelixPrompt?
+    @Published var creating = false
+    @Published var name = ""
+    @Published var summary = ""
+    @Published var text = ""
+    @Published var project = ""
+    @Published var confirming = false
+    @Published var saving = false
+    @Published var failure = ""
+
+    var changed: Bool {
+        (creating || editing != nil) && (name != editing?.name ?? "" || summary != editing?.description ?? ""
+            || text != editing?.body ?? "")
+    }
+}
+
 /// Search, edit, rename and delete saved prompts. The files stay with the service.
 @MainActor
 struct PromptsPanel: View {
     let transport: Transport
     let projects: [HelixObject]
-    @StateObject private var store = HelixPrompts()
-    @State private var filter = ""
-    @State private var editing: HelixPrompt?
-    @State private var creating = false
-    @State private var name = ""
-    @State private var summary = ""
-    @State private var text = ""
-    @State private var project = ""
-    @State private var confirming = false
-    @State private var saving = false
-    @State private var failure = ""
+    @ObservedObject var session: PromptsSession
+    @ObservedObject var store: HelixPrompts
 
     private var shown: [HelixPrompt] {
-        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = session.filter.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return store.prompts }
         return store.prompts.filter {
             $0.name.localizedCaseInsensitiveContains(query) || $0.description.localizedCaseInsensitiveContains(query)
@@ -28,18 +41,19 @@ struct PromptsPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if creating || editing != nil {
+            if session.creating || session.editing != nil {
                 editor
             } else {
                 list
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .task {
+        // Also runs when Quick Open asks while the pane is already open.
+        .task(id: session.requested) {
             await load()
-            if let id = HelixPrompts.requested {
-                HelixPrompts.requested = nil
-                if let prompt = store.prompts.first(where: { $0.id == id }) { open(prompt) }
+            if let id = session.requested, let prompt = store.prompts.first(where: { $0.id == id }) {
+                session.requested = nil
+                open(prompt)
             }
         }
     }
@@ -47,7 +61,7 @@ struct PromptsPanel: View {
     private var list: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                TextField("Search prompts", text: $filter).textFieldStyle(.roundedBorder)
+                TextField("Search prompts", text: $session.filter).textFieldStyle(.roundedBorder)
                 Button("New Prompt") { open(nil) }
             }
             if let error = store.error { SettingsWarning(message: error) }
@@ -82,16 +96,16 @@ struct PromptsPanel: View {
 
     private var editor: some View {
         VStack(alignment: .leading, spacing: 10) {
-            TextField("Name", text: $name).textFieldStyle(.roundedBorder).accessibilityLabel("Prompt name")
-            TextField("Description (optional)", text: $summary).textFieldStyle(.roundedBorder)
+            TextField("Name", text: $session.name).textFieldStyle(.roundedBorder).accessibilityLabel("Prompt name")
+            TextField("Description (optional)", text: $session.summary).textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Prompt description")
-            Picker("Available in", selection: $project) {
+            Picker("Available in", selection: $session.project) {
                 Text("All projects").tag("")
                 ForEach(projects, id: \.recordID) { Text(verbatim: $0.string("name")).tag($0.recordID) }
             }
             // The file lives in its project. Moving it is a new prompt.
-            .disabled(!creating)
-            TextEditor(text: $text)
+            .disabled(!session.creating)
+            TextEditor(text: $session.text)
                 .font(.system(size: 13.5)).lineSpacing(3)
                 .autocorrectionDisabled()
                 .scrollContentBackground(.hidden)
@@ -100,21 +114,21 @@ struct PromptsPanel: View {
                 .background(Color.helixPanel, in: HelixShape(12))
                 .accessibilityLabel("Prompt text")
             Text("Write {{name}} where a value is asked for.").font(.callout).foregroundStyle(.secondary)
-            if !failure.isEmpty { SettingsWarning(message: failure) }
+            if !session.failure.isEmpty { SettingsWarning(message: session.failure) }
             HStack(spacing: 10) {
-                Button("Back") { close() }
+                Button(session.changed ? "Discard Changes" : "Back") { close() }
                 Spacer()
-                if editing != nil {
-                    Button(confirming ? "Delete the File" : "Delete") {
-                        if confirming { remove() } else { confirming = true }
+                if session.editing != nil {
+                    Button(session.confirming ? "Delete the File" : "Delete") {
+                        if session.confirming { remove() } else { session.confirming = true }
                     }
                     .foregroundStyle(Color.helixBad)
                 }
                 Button("Save") { save() }
                     .buttonStyle(.helixPrimary)
                     .keyboardShortcut("s", modifiers: .command)
-                    .disabled(saving || !HelixPromptText.validName(name)
-                              || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(session.saving || !HelixPromptText.validName(session.name)
+                              || session.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
     }
@@ -126,46 +140,46 @@ struct PromptsPanel: View {
     private func load() async { await store.load(transport, project: nil, all: true) }
 
     private func open(_ prompt: HelixPrompt?) {
-        editing = prompt
-        creating = prompt == nil
-        name = prompt?.name ?? ""
-        summary = prompt?.description ?? ""
-        text = prompt?.body ?? ""
-        project = prompt?.project ?? ""
-        confirming = false
-        failure = ""
+        session.editing = prompt
+        session.creating = prompt == nil
+        session.name = prompt?.name ?? ""
+        session.summary = prompt?.description ?? ""
+        session.text = prompt?.body ?? ""
+        session.project = prompt?.project ?? ""
+        session.confirming = false
+        session.failure = ""
     }
 
     private func close() {
-        editing = nil
-        creating = false
+        session.editing = nil
+        session.creating = false
     }
 
     private func save() {
-        guard !saving else { return }
-        saving = true
+        guard !session.saving else { return }
+        session.saving = true
         Task {
-            defer { saving = false }
+            defer { session.saving = false }
             do {
-                try await store.save(transport, name: name, description: summary, body: text,
-                                     project: project, previous: editing)
+                try await store.save(transport, name: session.name, description: session.summary, body: session.text,
+                                     project: session.project, previous: session.editing)
                 await load()
                 close()
             } catch {
-                failure = error.localizedDescription
+                session.failure = error.localizedDescription
             }
         }
     }
 
     private func remove() {
-        guard let editing else { return }
+        guard let editing = session.editing else { return }
         Task {
             do {
                 try await store.delete(transport, editing)
                 await load()
                 close()
             } catch {
-                failure = error.localizedDescription
+                session.failure = error.localizedDescription
             }
         }
     }

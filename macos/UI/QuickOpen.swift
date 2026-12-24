@@ -140,7 +140,7 @@ private struct HelixQuickItem: Identifiable {
 
     private func edit(_ items: [HelixQuickItem], _ selected: Int) -> KeyPress.Result {
         guard items.indices.contains(selected), items[selected].id.hasPrefix("prompt-") else { return .ignored }
-        HelixPrompts.requested = String(items[selected].id.dropFirst("prompt-".count))
+        session.settings.prompts.requested = String(items[selected].id.dropFirst("prompt-".count))
         state.close { session.openSettings("prompts") }
         return .handled
     }

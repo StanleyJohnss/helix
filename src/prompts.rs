@@ -76,24 +76,47 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 /// Split the optional header from the body. An unclosed header is body text.
-fn parse(text: &str) -> (String, &str) {
+fn split(text: &str) -> (Option<&str>, &str) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.split_inclusive('\n');
     let Some(first) = lines.next().filter(|line| line.trim_end() == "---") else {
-        return (String::new(), text);
+        return (None, text);
     };
     let mut end = first.len();
-    let mut description = String::new();
     for line in lines {
-        end += line.len();
         if line.trim_end() == "---" {
-            return (description, &text[end..]);
+            return (Some(&text[first.len()..end]), &text[end + line.len()..]);
         }
-        if let Some(value) = line.strip_prefix("description:") {
-            description = unquote(value.trim());
-        }
+        end += line.len();
     }
-    (String::new(), text)
+    (None, text)
+}
+
+/// The lines of the header that hold `description`, and its value.
+fn described(lines: &[&str]) -> Option<(std::ops::Range<usize>, String)> {
+    let start = lines.iter().position(|l| l.starts_with("description:"))?;
+    let value = lines[start]["description:".len()..].trim();
+    let mut end = start + 1;
+    while lines
+        .get(end)
+        .is_some_and(|l| l.starts_with([' ', '\t']) && !l.trim().is_empty())
+    {
+        end += 1;
+    }
+    let value = if value.starts_with(['>', '|']) || value.is_empty() {
+        let block: Vec<_> = lines[start + 1..end].iter().map(|l| l.trim()).collect();
+        block.join(" ")
+    } else {
+        unquote(value)
+    };
+    Some((start..end, value))
+}
+
+fn parse(text: &str) -> (String, &str) {
+    let (header, body) = split(text);
+    let lines: Vec<_> = header.unwrap_or_default().lines().collect();
+    let description = described(&lines).map(|d| d.1).unwrap_or_default();
+    (description, body)
 }
 
 fn unquote(value: &str) -> String {
@@ -109,11 +132,27 @@ fn unquote(value: &str) -> String {
         .unwrap_or_else(|| value.to_owned())
 }
 
-fn render(description: &str, body: &str) -> String {
-    if description.starts_with(['"', '\'']) {
-        format!("---\ndescription: {}\n---\n{body}", json!(description))
-    } else if !description.is_empty() {
-        format!("---\ndescription: {description}\n---\n{body}")
+/// Writes the description and keeps every other header line of the old file.
+fn render(old: &str, description: &str, body: &str) -> String {
+    let header = split(old).0.unwrap_or_default();
+    let mut lines: Vec<String> = header.lines().map(str::to_owned).collect();
+    let found = described(&header.lines().collect::<Vec<_>>());
+    let line = (!description.is_empty()).then(|| {
+        if description.starts_with(['"', '\'', '>', '|']) {
+            format!("description: {}", json!(description))
+        } else {
+            format!("description: {description}")
+        }
+    });
+    match found {
+        Some((_, value)) if value == description => {}
+        Some((range, _)) => {
+            lines.splice(range, line);
+        }
+        None => lines.extend(line),
+    }
+    if !lines.is_empty() {
+        format!("---\n{}\n---\n{body}", lines.join("\n"))
     } else if body.lines().next().is_some_and(|l| l.trim_end() == "---") {
         // Keep a leading rule in the body from reading as a header.
         format!("---\n---\n{body}")
@@ -250,9 +289,6 @@ fn save(app: &App, a: &Value) -> Result<Value> {
         !description.contains(char::is_control),
         "Use a single line for the description."
     );
-    let text = render(description, body);
-    ensure!(text.len() <= LIMIT, "A prompt is at most 64 KiB.");
-    let result = prompt(name, project, text.as_bytes())?;
     let version = a["version"].as_str();
     let dir = directory(app, project)?;
 
@@ -265,6 +301,11 @@ fn save(app: &App, a: &Value) -> Result<Value> {
         || matches!((fs::metadata(&source), fs::metadata(&target)),
             (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino());
     let current = read(&target)?;
+    // A repeated rename finds the header only in its own result.
+    let header = old.as_deref().or(current.as_deref()).unwrap_or_default();
+    let text = render(&String::from_utf8_lossy(header), description, body);
+    ensure!(text.len() <= LIMIT, "A prompt is at most 64 KiB.");
+    let result = prompt(name, project, text.as_bytes())?;
     if current.as_deref() == Some(text.as_bytes()) && (source_name == name || old.is_none()) {
         return Ok(result);
     }
@@ -334,6 +375,21 @@ mod tests {
         assert_eq!(
             arguments("{{pr}} {{ spaced }} {{a b}} {{}} {{{focus}}} {{pr}} {{x"),
             ["pr", "spaced", "focus"]
+        );
+    }
+
+    #[test]
+    fn saving_keeps_other_header_lines() {
+        let old = "---\ntags: a\ndescription: >\n  Long\n  text\nargument-hint: x\n---\nOld";
+        assert_eq!(parse(old).0, "Long text");
+        assert_eq!(render(old, "Long text", "New"), old.replace("Old", "New"));
+        assert_eq!(
+            render(old, "Short", "New"),
+            "---\ntags: a\ndescription: Short\nargument-hint: x\n---\nNew"
+        );
+        assert_eq!(
+            render(old, "", "New"),
+            "---\ntags: a\nargument-hint: x\n---\nNew"
         );
     }
 

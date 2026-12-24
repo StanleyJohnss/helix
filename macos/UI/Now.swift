@@ -34,6 +34,8 @@ import SwiftUI
             failure = nil
             guard !reply.flag("unchanged") else { return }
             data = reply
+            // What was on screen is not new next time, even after a quit.
+            visit()
             cursor = reply.number("cursor")
         } catch {
             failure = error.localizedDescription
