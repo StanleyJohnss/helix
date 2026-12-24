@@ -806,3 +806,44 @@ async fn astra_reads_again_before_editing_a_place_that_may_have_moved() -> Resul
     assert!(s(&read["changed"]).contains("changed"), "{read}");
     Ok(())
 }
+
+#[tokio::test]
+async fn attached_documents_send_their_start_and_stay_where_they_are() -> Result<()> {
+    if !engine() {
+        return Ok(());
+    }
+    let (_tmp, app, _) = setup().await?;
+    let files = tempfile::tempdir()?;
+    let folder = files.path().canonicalize()?;
+    let report = folder.join("report.docx");
+    let none = |_: &str| -> Result<Vec<u8>> { bail!("No images") };
+    let content = json!(format!(
+        "# Budget\n\nTotal is 42.\n\n{}",
+        "word ".repeat(9000)
+    ));
+    fs::write(&report, helix_documents::create(&report, &content, &none)?)?;
+    let scan = file(&folder, "scan.pdf", "%PDF-1.4\nnot parsed here");
+    let args = json!({"thread":uuid(),"text":"Check","files":[report, scan]});
+    let created = call(&app, "chat.start", args).await?;
+    let db = app.db.lock();
+    let r = Run::get(&db, required(&created, "run")?)?;
+    let input = r.history(&db, &app.root).input()?;
+    let texts: Vec<_> = input[0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| s(&p["text"]))
+        .collect();
+    assert_eq!(texts.len(), 3);
+    assert!(texts[1].contains("Word document at") && texts[1].contains(report.to_str().unwrap()));
+    assert!(texts[1].contains("Total is 42.") && texts[1].len() < 20 * 1024);
+    assert!(texts[2].contains("a PDF at") && !texts[2].contains("not parsed here"));
+    let sent = rows(
+        &db,
+        "SELECT data FROM events WHERE run=? AND kind='user'",
+        [&r.id],
+    )?;
+    assert_eq!(sent[0]["files"], json!(["report.docx", "scan.pdf"]));
+    assert_eq!(sent[0]["paths"], json!([report, scan]));
+    Ok(())
+}

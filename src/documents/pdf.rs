@@ -89,7 +89,12 @@ pub fn run(
     let errors = stderr.join().unwrap_or_default();
     if !status.success() {
         let message = String::from_utf8_lossy(&errors);
-        let message = message.lines().next().unwrap_or_default().trim();
+        // System libraries may log above the helper's own words.
+        let message = message
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty());
+        let message = message.unwrap_or_default();
         bail!(
             "{}",
             if message.is_empty() {

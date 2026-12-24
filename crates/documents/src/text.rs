@@ -276,7 +276,12 @@ pub fn read(bytes: &[u8], at: Option<&Location>, limit: usize) -> Result<Excerpt
         let unit = format!("[line={}] {}\n", i + 1, &text[line.start..line.end]);
         if out.len() + unit.len() > limit {
             if out.is_empty() {
-                out.push_str(&unit[..floor(&unit, limit)]);
+                let shown = floor(&unit, limit);
+                out.push_str(&unit[..shown]);
+                out.push_str(&format!(
+                    "\n[… {} more bytes of this line are not shown. Search the file for them.]\n",
+                    unit.len() - shown - 1
+                ));
                 next = (i + 1 < to).then(|| format!("line={}", i + 2));
             } else {
                 next = Some(format!("line={}", i + 1));

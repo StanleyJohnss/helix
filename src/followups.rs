@@ -145,7 +145,7 @@ fn undelivered(db: &Connection, run: &str, message: &Value, status: &str) -> Res
     } else {
         "Follow-up not included. The task ended."
     };
-    let mut data = json!({"followup_id":id,"status":status,"text":text,"files":files});
+    let mut data = json!({"followup_id":id,"status":status,"text":text,"files":files,"paths":message["files"]});
     with_context(&mut data, selected(message));
     event_once(
         db,
@@ -190,8 +190,7 @@ pub fn include(app: &Service, db: &Connection, r: &Run, row: &Value) -> Result<(
     let source_id = uploads::include(app, db, r, &source, text, selected(message))?;
     settle(db, &r.id, id, "included")?;
     let files = filenames(message);
-    let mut data =
-        json!({"followup_id":id,"status":"included","source_id":source_id,"files":files});
+    let mut data = json!({"followup_id":id,"status":"included","source_id":source_id,"files":files,"paths":message["files"]});
     with_context(&mut data, selected(message));
     event_once(db, &r.id, "user", text, data, Some(&source))
 }

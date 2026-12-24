@@ -249,6 +249,8 @@ impl Call {
                 .collect::<Result<_>>()?;
             (files, 0, false)
         } else {
+            let path = resolve(&self.app, Some(&self.run.cwd), required(args, "path")?)?;
+            ensure!(!path.is_dir(), "This is a folder. Pass it as folder.");
             (vec![self.path(args)?], 0, false)
         };
         let next = AtomicUsize::new(0);

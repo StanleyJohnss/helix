@@ -707,7 +707,8 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     }
     let source = uploads::record(&r, db, &app.root, "initial", text, &files, &selected)?;
     // Run::get reads the speed back from this message for the whole task.
-    let mut data = json!({"source_id":source,"files":files.iter().map(uploads::Upload::name).collect::<Vec<_>>(),
+    let (names, paths) = uploads::listed(&files);
+    let mut data = json!({"source_id":source,"files":names,"paths":paths,
         "speed":a["speed"]});
     if !selected.is_empty() {
         data["context"] = json!(selected);
@@ -807,7 +808,8 @@ fn control(
             for child in rows(db, "SELECT json_quote(id) FROM runs WHERE parent=?", [run])? {
                 cancel_tree(db, s(&child), cancel)?;
             }
-            let mut data = json!({"correction":true,"files":files.iter().map(uploads::Upload::name).collect::<Vec<_>>()});
+            let (names, paths) = uploads::listed(&files);
+            let mut data = json!({"correction":true,"files":names,"paths":paths});
             let mut message = json!({"text":text});
             if !selected.is_empty() {
                 data["context"] = json!(selected);

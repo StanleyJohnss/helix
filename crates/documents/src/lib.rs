@@ -106,7 +106,11 @@ pub fn kind(path: &Path, bytes: &[u8]) -> Kind {
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if bytes.starts_with(b"%PDF-") {
+    // Some programs write a few bytes before the PDF header.
+    let head = &bytes[..bytes.len().min(1024)];
+    if bytes.starts_with(b"%PDF-")
+        || (extension == "pdf" && head.windows(5).any(|part| part == b"%PDF-"))
+    {
         return Kind::Pdf;
     }
     if bytes.starts_with(b"PK\x03\x04") {
@@ -130,7 +134,11 @@ pub fn kind(path: &Path, bytes: &[u8]) -> Kind {
     if image {
         return Kind::Image;
     }
-    if text::decode(bytes).is_none() {
+    // Text written into a broken or empty Office file would only damage it.
+    let packed = [
+        "docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "pptx", "pptm", "potx", "pdf",
+    ];
+    if packed.contains(&extension.as_str()) || text::decode(bytes).is_none() {
         return Kind::Other;
     }
     match extension.as_str() {
