@@ -462,8 +462,9 @@ private struct HelixFigure: LabeledContentStyle {
         let label = data.string("tool") == "help" ? documentationTitle(data, status: status)
             : running ? data.string("title", title) : title
         VStack(alignment: .leading, spacing: 9) {
-            HelixLogButton(icon: HelixFormat.icon(event), title: label,
+            HelixLogButton(kind: HelixStepKind.of(event), title: label,
                            open: expanded, failed: status == "failed", active: running,
+                           succeeded: status == "success",
                            time: status == "cancelled" ? "stopped" : "", toggle: toggle)
             if expanded {
                 VStack(alignment: .leading, spacing: 10) {

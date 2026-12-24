@@ -89,18 +89,17 @@ struct HelixOperation: Identifiable {
         return ms < 10_000 ? String(format: "%.1fs", Double(ms) / 1000) : HelixFormat.elapsed(ms / 1000)
     }
 
-    var icon: String {
-        if usesToolRow { return HelixFormat.icon(event) }
-        switch activity {
-        case "web": return "magnifyingglass"
-        case "find_in_page": return "text.magnifyingglass"
-        case "open_page": return "globe"
-        case "read": return "book"
-        case "search": return "doc.text.magnifyingglass"
-        case "edit": return "pencil"
-        case "image": return "photo"
-        case "wait": return "clock"
-        default: return data.string("op") == "code" ? "chevron.left.forwardslash.chevron.right" : "terminal"
+    var kind: HelixStepKind {
+        if usesToolRow { return HelixStepKind.of(event) }
+        return HelixStepKind.of(tool: data.string("tool", "workspace"), op: data.string("op"), activity: activity)
+    }
+
+    var stepState: HelixStepState {
+        switch status {
+        case "running": .running
+        case "success": .success
+        case "failed": .failed
+        default: .idle
         }
     }
 
@@ -147,7 +146,7 @@ struct HelixOperation: Identifiable {
 
 struct HelixOperationGroup {
     let id: String
-    let icon: String
+    let kind: HelixStepKind
     let title: String
     let failures: Int
     var failed: Bool { failures > 0 }
@@ -157,7 +156,7 @@ struct HelixOperationGroup {
     init(first: HelixOperation, operations: [HelixOperation], choices: [String: Bool]) {
         id = "group-" + first.id
         let current = operations.last { $0.status == "running" }
-        icon = current?.icon ?? first.icon
+        kind = current?.kind ?? first.kind
         failures = operations.lazy.filter { $0.status == "failed" }.count
         let liveCount = operations.lazy.filter { $0.status == "running" }.count
         running = liveCount > 0
@@ -198,37 +197,16 @@ struct HelixOperationGroup {
     }
 }
 
-/// Keep the same symbol when a receipt arrives. Only live, visible actions pulse.
-struct HelixActionIcon: View {
-    let icon: String
-    let active: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let symbol = Image(systemName: icon).font(.system(size: 12.5))
-        Group {
-            if active && !reduceMotion {
-                HelixVisibleMotion { visible in
-                    symbol.symbolEffect(.pulse, isActive: visible)
-                }
-            } else {
-                symbol
-            }
-        }
-        .frame(width: 18, height: 18)
-        .accessibilityHidden(true)
-    }
-}
-
 /// The disclosure button is separate from selectable command text so that
 /// a drag to copy output never folds the history.
 struct HelixLogButton: View {
     @Environment(\.helixType) private var type
-    let icon: String
+    let kind: HelixStepKind
     let title: String
     let open: Bool
     let failed: Bool
     var active = false
+    var succeeded = false
     var command = false
     var detail = ""
     var time = ""
@@ -240,7 +218,9 @@ struct HelixLogButton: View {
     var body: some View {
         Button(action: toggle) {
             HStack(spacing: 0) {
-                HelixActionIcon(icon: icon, active: active)
+                HelixStepIcon(kind: kind, state: active ? .running : failed ? .failed : succeeded ? .success : .idle,
+                              color: hover || focused ? .helixConversation : active ? .helixOutput : .helixMuted)
+                    .frame(width: 18, height: 18)
                 Text(verbatim: title)
                     .font(command ? type.code(type.monoSize) : type.regular(type.monoSize)).monospacedDigit()
                     .lineLimit(1)
@@ -292,8 +272,9 @@ struct HelixLogButton: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: operation.isWeb ? 1 : open ? 12 : 6) {
-            HelixLogButton(icon: operation.icon, title: operation.label, open: open,
+            HelixLogButton(kind: operation.kind, title: operation.label, open: open,
                            failed: operation.status == "failed", active: operation.status == "running",
+                           succeeded: operation.status == "success",
                            command: operation.showsCommand, detail: open ? "" : operation.lastLine,
                            time: operation.time, started: operation.event.number("at"), toggle: toggle)
             if !open, operation.status == "failed", !operation.failure.isEmpty {

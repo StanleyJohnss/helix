@@ -238,8 +238,30 @@ enum HelixRestartError: LocalizedError {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    /// An edit still being typed in a document is saved before quitting.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let workspace = HelixBrowserBroker.shared.workspace
+        guard workspace.hasPages else { return .terminateNow }
+        var done = false
+        let finish = { @MainActor in
+            guard !done else { return }
+            done = true
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        Task { @MainActor in
+            await workspace.commit()
+            finish()
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            finish()
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         HelixBrowserBroker.shared.suspendInput()
+        HelixBrowserBroker.shared.workspace.flush()
         if let item { NSStatusBar.system.removeStatusItem(item) }
     }
 
@@ -353,6 +375,7 @@ enum HelixRestartError: LocalizedError {
         file.addItem(withTitle: "New Chat", action: #selector(newChat), keyEquivalent: "n")
         file.addItem(withTitle: "New Project…", action: #selector(newProject), keyEquivalent: "n")
             .keyEquivalentModifierMask = [.command, .shift]
+        file.addItem(withTitle: "Open File…", action: #selector(openFile), keyEquivalent: "o").target = self
         file.addItem(.separator())
         file.addItem(withTitle: "Close", action: #selector(closeWindowOrTab), keyEquivalent: "w").target = self
         let edit = submenu("Edit")
@@ -384,7 +407,7 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Customize Sidebar…", action: #selector(customizeSidebar), keyEquivalent: "").target = self
         view.addItem(withTitle: "Chat", action: #selector(showChat), keyEquivalent: "1").target = self
         view.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "2")
-        view.addItem(withTitle: "Questions", action: #selector(showQuestions), keyEquivalent: "3")
+        view.addItem(withTitle: "Now", action: #selector(showNow), keyEquivalent: "3")
         view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Usage Details…", action: #selector(showUsage), keyEquivalent: "u")
@@ -520,7 +543,7 @@ enum HelixRestartError: LocalizedError {
     }
     @objc private func newProject() { showMain(); if session.connected { session.dialog = .newProject } }
     @objc private func scheduled() { session.show(.scheduled) }
-    @objc private func showQuestions() { session.show(.questions) }
+    @objc private func showNow() { session.show(.now) }
     @objc private func browser() { HelixBrowserBroker.shared.toggle() }
     @objc private func showUsage() {
         guard session.current else { return }
@@ -552,6 +575,11 @@ enum HelixRestartError: LocalizedError {
             return true
         default: return true
         }
+    }
+
+    @objc private func openFile() {
+        showMain()
+        HelixBrowserBroker.shared.chooseFile()
     }
 
     @objc private func closeWindowOrTab() {

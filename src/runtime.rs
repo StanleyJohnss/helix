@@ -148,7 +148,16 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
                 history.user(&key, &format!("Answer to Ask: {}", row["data"]))?;
             }
             "steer" => {
-                uploads::include(app, db, r, s(&row["source"]), s(&row["data"]["text"]))?;
+                let data = &row["data"];
+                let selected = data["context"].as_array().map(Vec::as_slice);
+                uploads::include(
+                    app,
+                    db,
+                    r,
+                    s(&row["source"]),
+                    s(&data["text"]),
+                    selected.unwrap_or_default(),
+                )?;
             }
             _ => {
                 history.signal(&key, &row)?;
@@ -780,7 +789,9 @@ pub(crate) fn tool_started(
         "tool",
         tools::title(name, parsed),
         json!({"tool":name,"command":summary,"command_source":command_ref,"operation_id":id,
-            "title":tools::status(parsed),"op":parsed["op"],"activity":activity(name,parsed),"status":"running"}),
+            "title":tools::status(parsed),"op":parsed["op"],"activity":activity(name,parsed),"status":"running",
+            "surface":parsed["surface"].as_str().filter(|_| name == "screen"),
+            "action":parsed["action"].as_str().filter(|_| matches!(name, "screen" | "gmail"))}),
     )
 }
 
@@ -798,9 +809,8 @@ pub(crate) fn tool_finished(
     // and the displayed text when transient call payloads are cleared.
     let topic = (name == "help").then(|| match s(&parsed["name"]) {
         topic @ ("workspace" | "memory" | "gmail" | "schedule" | "artifact" | "screen"
-        | "extensions" | "config" | "agent" | "wait" | "jobs" | "ask" | "research") => {
-            topic.to_owned()
-        }
+        | "extensions" | "config" | "agent" | "wait" | "jobs" | "ask" | "research"
+        | "document") => topic.to_owned(),
         _ => "tools".to_owned(),
     });
     let preview = if (topic.is_some() || name == "extensions") && !failed {
@@ -835,6 +845,14 @@ pub(crate) fn tool_finished(
     });
     if let Some(topic) = topic {
         receipt["topic"] = json!(topic);
+    }
+    // The interface offers to open the file at this place.
+    if name == "document" {
+        for key in ["path", "at", "url"] {
+            if data[key].is_string() {
+                receipt[key] = data[key].clone();
+            }
+        }
     }
     event(db, &r.id, "result", label, receipt)
 }
@@ -875,6 +893,14 @@ fn activity(tool: &str, args: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_actions_read_differently_in_the_timeline() {
+        let titles: std::collections::HashSet<_> = ["open", "click", "type", "read", "snapshot"]
+            .map(|action| tools::title("screen", &json!({"surface":"browser","action":action})))
+            .into();
+        assert_eq!(titles.len(), 5);
+    }
 
     #[test]
     fn replay_keeps_image_bytes_while_repetition_tracks_content() -> Result<()> {

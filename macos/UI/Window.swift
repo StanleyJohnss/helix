@@ -12,6 +12,7 @@ struct HelixWindow: View {
     @ObservedObject var session: HelixSession
     let visibility: HelixWindowVisibility
     @ObservedObject private var browser = HelixBrowserBroker.shared
+    @ObservedObject private var workspace = HelixBrowserBroker.shared.workspace
     @ObservedObject private var quickOpen = HelixQuickOpenState.shared
     @ObservedObject private var layout = HelixLayout.shared
     @State private var preferredBrowserWidth: CGFloat?
@@ -208,6 +209,10 @@ struct HelixWindow: View {
         .id(HelixStyle.current.id)
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
+            if let address = HelixDocumentAddress(url: url) {
+                browser.openDocument(address)
+                return .handled
+            }
             guard let checked = HelixFormat.webURL(url.absoluteString) else { return .discarded }
             return .systemAction(checked)
         })
@@ -273,7 +278,7 @@ struct HelixWindow: View {
                 }
             } else {
                 switch session.page {
-                case .questions: Text("Questions").fontWeight(.semibold).helixTitle(14)
+                case .now: Text("Now").fontWeight(.semibold).helixTitle(14)
                 default: EmptyView()
                 }
             }
@@ -294,7 +299,14 @@ struct HelixWindow: View {
                     .disabled(!session.connected)
             }
             if !browser.isPresented && !session.settingsOpen {
-                HelixIconButton("globe", "Show Browser (⇧⌘B)") { browser.showBrowser() }
+                HelixIconButton("globe", workspace.fresh.isEmpty ? "Show Browser (⇧⌘B)" : "Show Browser, new item (⇧⌘B)") {
+                    browser.showBrowser()
+                }
+                .overlay(alignment: .topTrailing) {
+                    if !workspace.fresh.isEmpty {
+                        Circle().fill(Color.helixMint).frame(width: 6, height: 6).padding(3).accessibilityHidden(true)
+                    }
+                }
             }
             if session.current && !session.settingsOpen {
                 HelixActivityButton(session: session)
@@ -346,7 +358,7 @@ struct HelixWindow: View {
                     .accessibilityHidden(session.settingsOpen)
             }
             if session.settingsOpen {
-                HelixSettings(model: session.settings, provider: session.provider)
+                HelixSettings(model: session.settings, provider: session.provider, projects: session.projects)
                     .background(HelixEscapeKey(enabled: !quickOpen.presented) { session.closeSettings() })
             }
         }
@@ -377,8 +389,8 @@ struct HelixWindow: View {
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            case .questions:
-                HelixInbox(session: session)
+            case .now:
+                HelixNow(session: session)
             case .scheduled:
                 ScheduledTasksView(
                     state: session.scheduleState, transport: session.transport, snapshot: session.snapshot,
@@ -404,6 +416,7 @@ struct HelixEscapeKey: NSViewRepresentable {
             guard event.type == .keyDown, event.keyCode == 53, let action, let window, front,
                   window.attachedSheet == nil, !(window.firstResponder is NSTextView),
                   !HelixBrowserBroker.shared.hasBrowserFocus(in: window),
+                  !HelixBrowserBroker.shared.workspace.hasFocus(in: window),
                   // Escape closes an open popover first.
                   window.childWindows?.contains(where: { $0.isVisible && $0.className.contains("Popover") }) != true
             else { return false }
@@ -529,6 +542,10 @@ private struct HelixDragRegion: NSViewRepresentable {
                 Spacer(minLength: 0)
                 if !session.settingsOpen {
                     HelixIconButton("magnifyingglass", "Search (⌘F)", selected: searching) { search(!searching) }
+                    HelixIconButton("waveform.path.ecg", "Now (⌘3)", selected: session.page == .now) {
+                        session.show(.now)
+                    }
+                    .disabled(!session.connected)
                     HelixIconButton("clock", "Schedules (⌘2)", selected: session.page == .scheduled) {
                         session.show(.scheduled)
                     }

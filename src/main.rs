@@ -28,6 +28,7 @@ mod chats;
 mod commands;
 mod config;
 mod copies;
+mod documents;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;
 mod folders;
@@ -37,9 +38,11 @@ mod history;
 mod inference;
 mod ipc;
 mod media;
+mod overview;
 mod policy;
 #[path = "../macos/System/power.rs"]
 mod power;
+mod prompts;
 mod research;
 mod rewind;
 #[cfg(test)]
@@ -112,6 +115,7 @@ struct Service {
     /// Foreground workspace calls running without the sandbox, by call id.
     unconfined: Mutex<HashMap<String, CancellationToken>>,
     tips: tips::Tips,
+    documents: documents::Documents,
     schedule: Notify,
     dispatch: Notify,
     job_events: waits::Listeners,
@@ -186,6 +190,7 @@ impl Service {
             jobs: Mutex::default(),
             unconfined: Mutex::default(),
             tips: tips::Tips::default(),
+            documents: documents::Documents::default(),
             schedule: Notify::new(),
             dispatch: Notify::new(),
             job_events: waits::Listeners::default(),

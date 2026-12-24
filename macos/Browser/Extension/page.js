@@ -205,7 +205,9 @@ function helixPage(request) {
             if (!selection.rangeCount || !el.contains(selection.anchorNode) || !el.contains(selection.focusNode))
                 return fail("Could not select the text in this editor.");
             document.execCommand(text ? "insertText" : "delete", false, text);
-            return {ok: true, matches: el.isConnected && el.innerText === text};
+            // WebKit ends the text with a line break of its own when the last line is a block.
+            const typed = el.innerText;
+            return {ok: true, matches: el.isConnected && (typed === text || typed === text + "\n")};
         }
         if (el.matches("select") && !Array.from(el.options).some(option => !option.disabled && option.value === text))
             return fail("This option is unavailable.");

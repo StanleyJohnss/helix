@@ -4,6 +4,11 @@ use tokio::sync::oneshot;
 
 enum Pending {
     Cancel(String),
+    /// Changes nothing on the Mac, so it takes no input lease or intent.
+    Show {
+        id: String,
+        request: Value,
+    },
     Action {
         id: String,
         request: Value,
@@ -75,6 +80,7 @@ impl Broker {
         match q.messages.pop_front() {
             None => json!({}),
             Some(Pending::Cancel(owner)) => json!({"cancel":owner}),
+            Some(Pending::Show { id, request }) => json!({"id":id,"request":request}),
             Some(Pending::Action {
                 id,
                 request,
@@ -130,6 +136,42 @@ impl Broker {
             q.messages.push_front(Pending::Cancel(owner.to_owned()));
             self.ready.notify_waiters();
         }
+    }
+    /// Ask a connected interface to present something. `None` when there is
+    /// no interface or it does not answer in time.
+    pub async fn notify(
+        &self,
+        request: Value,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Option<Value> {
+        if !self.available() {
+            return None;
+        }
+        let id = uuid();
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut queue = self.queue.lock();
+            queue.messages.push_back(Pending::Show {
+                id: id.clone(),
+                request,
+            });
+            queue.replies.insert(id.clone(), tx);
+            self.ready.notify_waiters();
+        }
+        let reply = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            reply = tokio::time::timeout(timeout, rx) => reply.ok().and_then(Result::ok),
+        };
+        if reply.is_none() {
+            let mut queue = self.queue.lock();
+            queue.replies.remove(&id);
+            queue
+                .messages
+                .retain(|m| !matches!(m, Pending::Show { id: queued, .. } if *queued == id));
+        }
+        reply
     }
     pub async fn execute(
         &self,

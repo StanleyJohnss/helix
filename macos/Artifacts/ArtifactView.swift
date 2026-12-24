@@ -7,15 +7,48 @@ struct ArtifactView: View {
     let onFollowUp: (String) -> Void
     @StateObject private var model: ArtifactController
     @State private var expanded = false
+    /// Offers to open the object beside the chat, given the artifact as it is now.
+    private var onDock: (([String: Any]) -> Void)?
+    private var docked = false
 
     init(artifact: [String: Any], onState: @escaping ([String: Any]) -> Void,
-         onFollowUp: @escaping (String) -> Void) {
+         onFollowUp: @escaping (String) -> Void, onDock: (([String: Any]) -> Void)? = nil) {
         self.artifact = artifact
         self.onFollowUp = onFollowUp
+        self.onDock = onDock
         _model = StateObject(wrappedValue: ArtifactController(artifact, save: onState))
     }
 
+    private init(artifact: [String: Any], model: ArtifactController, onFollowUp: @escaping (String) -> Void) {
+        self.artifact = artifact
+        self.onFollowUp = onFollowUp
+        docked = true
+        _model = StateObject(wrappedValue: model)
+    }
+
+    /// The large view for a side panel. One page serves it for as long as the
+    /// returned builder is kept, with the same isolation as in the chat.
+    static func panel(artifact: [String: Any], onState: @escaping ([String: Any]) -> Void,
+                      onFollowUp: @escaping (String) -> Void) -> () -> AnyView {
+        let model = ArtifactController(artifact, save: onState)
+        return { AnyView(ArtifactView(artifact: artifact, model: model, onFollowUp: onFollowUp)) }
+    }
+
     var body: some View {
+        if docked {
+            Group {
+                if let doc = model.document { panel(doc, large: true) }
+                else { fallback }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .onAppear { model.browser?.showExpanded(true) }
+            .onDisappear { model.pause() }
+        } else {
+            inline
+        }
+    }
+
+    private var inline: some View {
         Group {
             if let doc = model.document {
                 panel(doc, large: false)
@@ -56,6 +89,14 @@ struct ArtifactView: View {
                         Button("Reload preview", systemImage: "arrow.clockwise") { model.reloadPage() }
                     }
                     Button("Reset", systemImage: "arrow.counterclockwise") { model.reset() }
+                    if let onDock {
+                        Button("Open in side panel", systemImage: "sidebar.right") {
+                            var current = artifact
+                            current["state"] = doc.dictionary(model.state)
+                            expanded = false
+                            onDock(current)
+                        }
+                    }
                     Divider()
                     ForEach(doc.formats, id: \.self) { format in
                         Button("Export \(format.label)…") { model.export(format) }
@@ -65,7 +106,9 @@ struct ArtifactView: View {
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("Options and export").help("Options and export")
-                if large {
+                if docked {
+                    EmptyView()
+                } else if large {
                     Button("Done") { expanded = false }.keyboardShortcut(.cancelAction)
                 } else {
                     Button { expanded = true } label: {

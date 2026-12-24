@@ -51,6 +51,8 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         "tip.set" => return tips::command(app, "set", a).await,
         "tip.today" => return tips::command(app, "today", a).await,
         "history.before" => return history::before(&app.db.lock(), a),
+        "overview" => return overview::overview(app, a),
+        "prompt.list" | "prompt.save" | "prompt.delete" => return prompts::command(app, cmd, a),
         "memory.history" => return sources::memory_history(app, a),
         "activity.transcript" => return activity::transcript(&app.db.lock(), a),
         "job.control" => {
@@ -74,6 +76,9 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             );
         }
         _ => {}
+    }
+    if let Some(op) = cmd.strip_prefix("document.") {
+        return documents::command(app, op, args).await;
     }
     if let Some((kind, op)) = cmd.split_once('.')
         && matches!(kind, "provider" | "gmail")
@@ -196,7 +201,8 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             let receipt = match cmd {
                 "instructions.set" => json!({}),
                 "schedule.create" | "schedule.update" | "schedule.pause" | "schedule.resume" |
-                "schedule.cancel" | "project.create" | "thread.create" | "thread.assign" | "thread.pin" => json!({"id":result["id"]}),
+                "schedule.cancel" | "project.create" | "thread.create" | "thread.assign" | "thread.pin" |
+                "followup.retract" => json!({"id":result["id"]}),
                 _ => result.clone(),
             };
             db.execute("INSERT INTO receipts VALUES(?,?,?)", params![id, key, receipt.to_string()])?;
@@ -205,6 +211,16 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     })?;
     for run in cancel {
         app.cancel_tasks(&run);
+    }
+    match cmd {
+        "send" | "chat.start" | "steer" | "followup.queue" => {
+            documents::context::mark(app, documents::context::parse(a)?, true).await;
+        }
+        "followup.retract" => {
+            let items = documents::context::parse(&value)?;
+            documents::context::mark(app, items, false).await;
+        }
+        _ => {}
     }
     if cmd == "protected.set" && a["enabled"] == true {
         // Jobs and MCP servers started before the switch run unconfined.
@@ -580,6 +596,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         "This chat is being rewound. Try again in a moment."
     );
     let text = uploads::text(a)?;
+    let selected = documents::context::parse(a)?;
     let prior = rows(
         db,
         "SELECT json_array(account,status,gmail,model) FROM runs WHERE thread=? AND parent IS NULL ORDER BY rowid",
@@ -667,11 +684,13 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     )?;
     let files = uploads::capture(&app.root, &path, a)?;
     let title = if prior.is_empty() && matches!(scope[2].as_str(), Some("New Chat" | "New chat")) {
+        let subject = selected.first().map(documents::context::title);
         clip(
             text.trim()
                 .lines()
                 .next()
                 .or_else(|| files.first().map(uploads::Upload::name))
+                .or(subject.as_deref())
                 .unwrap_or("New Chat"),
             85,
         )
@@ -683,7 +702,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         params![title, at, thread],
     )?;
     let r = Run::get(db, &id)?;
-    if text.trim() == "/compact" && files.is_empty() {
+    if text.trim() == "/compact" && files.is_empty() && selected.is_empty() {
         let result = r.context(db, &app.root)?.command(json!({"op":"compact"}))?;
         event(db, &id, "user", text, json!({}))?;
         event(
@@ -696,16 +715,16 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         finish(db, &id, "completed", None)?;
         return Ok(json!({"run":id,"thread":thread}));
     }
-    let source = uploads::record(&r, db, &app.root, "initial", text, &files)?;
-    event(
-        db,
-        &id,
-        "user",
-        text,
-        // Run::get reads the speed back from this message for the whole task.
-        json!({"source_id":source,"files":files.iter().map(uploads::Upload::name).collect::<Vec<_>>(),
-            "speed":a["speed"]}),
-    )?;
+    let source = uploads::record(&r, db, &app.root, "initial", text, &files, &selected)?;
+    uploads::seen(app, &r.thread, &files);
+    // Run::get reads the speed back from this message for the whole task.
+    let (names, paths) = uploads::listed(&files);
+    let mut data = json!({"source_id":source,"files":names,"paths":paths,
+        "speed":a["speed"]});
+    if !selected.is_empty() {
+        data["context"] = json!(selected);
+    }
+    event(db, &id, "user", text, data)?;
     if !scheduled
         && !text.trim().is_empty()
         && prior.is_empty()
@@ -794,19 +813,21 @@ fn control(
                 "The task changed. Review it before interrupting."
             );
             let text = uploads::text(a)?;
+            let selected = documents::context::parse(a)?;
             let files = uploads::capture(&app.root, &r.cwd, a)?;
             invalidate(db, run)?;
             for child in rows(db, "SELECT json_quote(id) FROM runs WHERE parent=?", [run])? {
                 cancel_tree(db, s(&child), cancel)?;
             }
-            event(
-                db,
-                run,
-                "user",
-                text,
-                json!({"correction":true,"files":files.iter().map(uploads::Upload::name).collect::<Vec<_>>()}),
-            )?;
-            notify(db, run, source, "steer", &json!({"text":text}))?;
+            let (names, paths) = uploads::listed(&files);
+            let mut data = json!({"correction":true,"files":names,"paths":paths});
+            let mut message = json!({"text":text});
+            if !selected.is_empty() {
+                data["context"] = json!(selected);
+                message["context"] = json!(selected);
+            }
+            event(db, run, "user", text, data)?;
+            notify(db, run, source, "steer", &message)?;
             uploads::stage(db, run, source, &files)?;
             cancel.push(run.to_owned());
             db.execute(
@@ -947,11 +968,11 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     // Move large arrays into the reply. json! on an existing Value tree
     // serializes every string and map into a second allocation.
     reply["projects"] = Value::Array(projects);
+    reply["rewind"] = thread.map_or(Value::Null, |id| rewind::latest(app, id));
     reply["threads"] = Value::Array(threads);
     reply["runs"] = Value::Array(runs);
     reply["events"] = Value::Array(page.events);
     reply["context_state"] = context;
-    reply["rewind"] = thread.map_or(Value::Null, |id| rewind::latest(app, id));
     reply["subagents"] = Value::Array(subagents);
     reply["background_commands"] = Value::Array(background_commands);
     reply["followups"] = Value::Array(followups);

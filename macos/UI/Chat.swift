@@ -617,12 +617,17 @@ struct HelixRow: Identifiable {
         row.toggle(session: session, draft: draft)
     }
 
+    private static func sent(_ item: HelixObject) -> [HelixSentFile] {
+        HelixSentFile.list(item.object("data").strings("files"), paths: item.object("data").strings("paths"))
+    }
+
     @ViewBuilder private func render(_ row: HelixRow) -> some View {
         let item = row.record
         let child = item.string("run") != row.owner
         switch row.kind {
         case .user:
-            HelixUserMessage(text: item.string("text"), files: item.object("data").strings("files"))
+            HelixUserMessage(text: item.string("text"), files: Self.sent(item),
+                             places: HelixSession.places(item))
                 .modifier(HelixRewindAction(session: session, row: row))
         case .header(let disclosure):
             if disclosure {
@@ -647,7 +652,8 @@ struct HelixRow: Identifiable {
             VStack(alignment: .leading, spacing: 6) {
                 HelixStepLine(icon: .goal, title: item.string("kind") == "answer" ? "Your answer" : "Your message joined this run",
                               ink: .helixConversation, at: item.number("at"))
-                HelixSaid(text: item.string("text"), files: item.object("data").strings("files"))
+                HelixSaid(text: item.string("text"), files: Self.sent(item),
+                          places: HelixSession.places(item))
             }
         case .asked:
             let answered = item.string("status") == "answered"
@@ -676,7 +682,7 @@ struct HelixRow: Identifiable {
                 session.showActivity(agent)
             }
         case .group(let group):
-            HelixLogButton(icon: group.icon, title: prefix(child, item) + group.title, open: group.open,
+            HelixLogButton(kind: group.kind, title: prefix(child, item) + group.title, open: group.open,
                            failed: group.failed, active: group.running && !group.open,
                            time: group.failed ? "\(group.failures) failed" : "") {
                 toggle(row)
@@ -709,9 +715,18 @@ struct HelixRow: Identifiable {
         case .question:
             HelixQuestion(session: session, question: item, child: child)
         case .artifact:
-            ArtifactView(artifact: item, onState: { session.saveArtifact(item, state: $0) }, onFollowUp: { text in
+            let follow: (String) -> Void = { [draft] text in
                 draft.text += draft.text.isEmpty ? text : "\n" + text
                 draft.focus += 1
+            }
+            ArtifactView(artifact: item, onState: { session.saveArtifact(item, state: $0) }, onFollowUp: follow,
+                         onDock: { [session] current in
+                HelixBrowserBroker.shared.openArtifact(
+                    key: "\(item.string("artifact_id"))-\(item.number("revision"))",
+                    title: (current["manifest"] as? HelixObject)?.string("title") ?? "Artifact") {
+                        ArtifactView.panel(artifact: current, onState: { session.saveArtifact(item, state: $0) },
+                                           onFollowUp: follow)
+                    }
             })
             .id(item.string("artifact_id") + "-\(item.number("revision"))")
         case .error:
@@ -751,17 +766,44 @@ struct HelixStepLine: View {
     }
 }
 
+/// The places and files of a sent message. Each opens in the panel.
+private struct HelixSentItems: View {
+    let places: [HelixContext]
+    let files: [HelixSentFile]
+
+    var body: some View {
+        ForEach(places) { place in
+            HelixContextChip(item: place) { HelixBrowserBroker.shared.openPlace(place) }
+        }
+        ForEach(files.indices, id: \.self) { index in
+            let file = files[index]
+            var folder: ObjCBool = false
+            let there = file.path.map { FileManager.default.fileExists(atPath: $0, isDirectory: &folder) } == true
+            Button {
+                guard let path = file.path else { return }
+                if folder.boolValue { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+                else { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) }
+            } label: {
+                Label(file.name, systemImage: folder.boolValue ? "folder" : "paperclip")
+                    .font(.callout.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            .buttonStyle(.plain)
+            .disabled(!there)
+            .help(file.path ?? file.name)
+        }
+    }
+}
+
 /// The user's own words inside a run.
 private struct HelixSaid: View {
     @Environment(\.helixType) private var type
     let text: String
-    var files: [String] = []
+    var files: [HelixSentFile] = []
+    var places: [HelixContext] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            ForEach(files.indices, id: \.self) { index in
-                Label(files[index], systemImage: "paperclip").font(.callout.monospaced()).foregroundStyle(.secondary)
-            }
+            HelixSentItems(places: places, files: files)
             if !text.isEmpty {
                 (Text("You").font(type.regular(11)).foregroundColor(.helixMuted) + Text(verbatim: "  " + text).font(type.regular(13)))
                     .lineSpacing(3)
@@ -787,7 +829,8 @@ private struct HelixAgentRow: View {
         let detail = agent.running ? agent.progress?.detail ?? "" : agent.state
         Button(action: action) {
             HStack(spacing: 9) {
-                HelixActionIcon(icon: "person.2", active: agent.running).foregroundStyle(agent.hue.color)
+                HelixStepIcon(kind: .subagent, state: agent.running ? .running : .idle, color: agent.hue.color)
+                    .frame(width: 18, height: 18)
                 Text(verbatim: agent.title).foregroundStyle(hover ? Color.helixConversation : .helixOutput)
                     .lineLimit(1).layoutPriority(1)
                 if !detail.isEmpty {
@@ -955,7 +998,8 @@ private struct HelixNewsRow: View {
 private struct HelixUserMessage: View {
     @Environment(\.helixType) private var type
     let text: String
-    let files: [String]
+    let files: [HelixSentFile]
+    let places: [HelixContext]
     @State private var hover = false
 
     var body: some View {
@@ -965,10 +1009,7 @@ private struct HelixUserMessage: View {
                     .padding(.bottom, 8)
             }
             VStack(alignment: .leading, spacing: 7) {
-                ForEach(files.indices, id: \.self) { index in
-                    Label(files[index], systemImage: "paperclip")
-                        .font(.callout.monospaced()).foregroundStyle(.secondary)
-                }
+                HelixSentItems(places: places, files: files)
                 if !text.isEmpty {
                     Text(verbatim: text)
                         .font(type.body)
@@ -1007,7 +1048,7 @@ struct HelixReasoningSummary: View {
         let line = text.split(maxSplits: 1, whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
         let heading = HelixMarkdown.parse(line, streaming: streaming).first?.text ?? line
         VStack(alignment: .leading, spacing: 7) {
-            HelixLogButton(icon: "sparkles", title: expanded || heading.isEmpty ? "Reasoning summary" : heading,
+            HelixLogButton(kind: .reasoning, title: expanded || heading.isEmpty ? "Reasoning summary" : heading,
                            open: expanded, failed: data.flag("interrupted"), active: streaming) {
                 onInspect()
                 expanded.toggle()

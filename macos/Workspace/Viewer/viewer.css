@@ -1,0 +1,209 @@
+/* Colors arrive from the Helix theme as variables. These are the defaults. */
+:root {
+  color-scheme: light;
+  --canvas: #fff; --sidebar: #f5f6f8; --surface: #fff; --ink: #17191d; --output: #4a4e57; --muted: #656a74; --faint: #a3a8b1;
+  --line: rgb(20 26 40 / .1); --hover: rgb(20 26 40 / .04); --selection: rgb(20 26 40 / .085); --tint: rgb(20 26 40 / .05);
+  --mint: #00846a; --azure: #1f6fd6; --rose: #bf3a82; --moss: #527d12; --amber: #b97800; --bad: #c23a32; --iris: #6552dc; --accentText: #006b56;
+  --syntaxString: #527d12; --syntaxLiteral: #b97800; --syntaxKeyword: #6552dc; --syntaxName: #1f6fd6;
+  --size: 14px; --pt: 1.3333px;
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+* { box-sizing: border-box }
+html, body { height: 100%; margin: 0; overflow: hidden }
+body { font: var(--size)/1.5 var(--font); color: var(--ink); background: var(--sidebar); -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: none }
+button, input, textarea { font: inherit; color: inherit }
+button { border: 0; background: none; padding: 0 }
+[hidden] { display: none !important }
+.num { font-variant-numeric: tabular-nums }
+::selection { background: color-mix(in srgb, var(--azure) 28%, transparent) }
+:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px }
+#stage { position: relative; height: 100%; overflow: auto; outline: none; overscroll-behavior: contain }
+.empty { margin: 40px auto; text-align: center; color: var(--muted) }
+a { color: var(--azure); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 2px; cursor: pointer }
+img { max-width: 100% }
+
+::highlight(place) { background-color: color-mix(in srgb, var(--mint) 32%, transparent) }
+::highlight(comment) { background-color: color-mix(in srgb, var(--amber) 22%, transparent) }
+::highlight(found) { background-color: color-mix(in srgb, var(--amber) 34%, transparent) }
+::highlight(current) { background-color: var(--amber); color: #17191d }
+@keyframes here { from { background-color: color-mix(in srgb, var(--mint) 36%, transparent) } to { background-color: color-mix(in srgb, var(--mint) 14%, transparent) } }
+.here { background-color: color-mix(in srgb, var(--mint) 14%, transparent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--mint) 14%, transparent); border-radius: 2px; animation: here .7s ease-out }
+.still .here { animation: none }
+
+/* Marks */
+#marks { position: absolute; top: 0; left: 0; width: 0; height: 0; z-index: 5 }
+.pin {
+  position: absolute; z-index: 6; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px 10px 10px 3px; font-size: 11px; line-height: 20px; font-weight: 600;
+  background: var(--amber); color: #17191d; box-shadow: 0 0 0 1.5px var(--canvas), 0 1px 4px rgb(0 0 0 / .2); cursor: pointer
+}
+.pin:empty::before { content: ""; position: absolute; left: 6px; right: 6px; top: 7px; height: 6px; border: solid currentColor; border-width: 1.4px 0 }
+.pin.sent { background: var(--mint); color: var(--canvas) }
+.change { position: absolute; width: 14px; cursor: pointer }
+.change::before { content: ""; position: absolute; inset: 0 auto 0 5px; width: 3px; border-radius: 2px; background: var(--mint) }
+.change.removed::before { background: var(--bad) }
+.change.changed::before { background: var(--azure) }
+.change:hover::before { width: 5px }
+
+/* Editing */
+.editing { outline: 2px solid var(--mint); outline-offset: 3px; border-radius: 2px; white-space: pre-wrap; cursor: text; min-width: 1em }
+
+/* Word */
+.paper {
+  position: relative; margin: 24px auto; min-height: calc(100% - 48px); background: var(--surface); color: var(--ink); box-shadow: 0 0 0 1px var(--line), 0 8px 28px -20px rgb(0 0 0 / .5);
+  font-size: calc(11 * var(--pt)); line-height: 1.38; overflow-wrap: anywhere
+}
+html:not(.dark) .paper { background: #fff; color: #17191d }
+.paper.flow { margin: 0; box-shadow: none; padding: 20px 34px 40px 22px; font-size: var(--size); --pt: 1.27px !important }
+.paper p, .paper h1, .paper h2, .paper h3, .paper h4, .paper h5, .paper h6 { margin: 0 0 .55em; font-size: 1em; font-weight: inherit; position: relative }
+.paper h1, .paper h2, .paper h3, .paper h4, .paper h5, .paper h6 { font-weight: 650; line-height: 1.25; margin: 1em 0 .4em }
+.paper h1 { font-size: 1.6em } .paper h2 { font-size: 1.3em } .paper h3 { font-size: 1.12em }
+.paper .body > :first-child { margin-top: 0 }
+.paper header, .paper footer { color: var(--muted); font-size: .86em }
+.paper header { margin-bottom: 2em } .paper footer { margin-top: 3em; padding-top: .8em; border-top: 1px solid var(--line) }
+.paper .notes { margin-top: 3em; padding-top: .8em; border-top: 1px solid var(--line); font-size: .86em; color: var(--output) }
+.paper .li { margin-bottom: .25em }
+.paper .marker { position: absolute; right: 100%; padding-right: .55em; white-space: nowrap; color: var(--output); user-select: none }
+.paper .table { margin: .6em 0 1em; overflow-x: auto }
+.paper table { border-collapse: collapse; width: 100%; table-layout: fixed }
+.paper td { border: 1px solid var(--line); border-color: color-mix(in srgb, var(--ink) 22%, transparent); padding: .3em .5em; vertical-align: top }
+.paper td > :last-child { margin-bottom: 0 }
+.paper img { vertical-align: bottom; height: auto }
+.paper .code { background: var(--tint); border-radius: 3px; padding: .05em .25em; font-size: .92em }
+.page-break { display: flex; align-items: center; gap: 10px; margin: 1.6em 0; color: var(--faint); font-size: 11px; user-select: none }
+.page-break::before, .page-break::after { content: ""; flex: 1; border-top: 1px dashed var(--line) }
+
+/* PowerPoint */
+.deck { margin: 0 auto; padding: 20px 0 40px; display: grid; gap: 22px }
+.slide { position: relative }
+.slide .number { display: flex; gap: 8px; font-size: 11px; color: var(--muted); margin-bottom: 5px; user-select: none }
+.slide .number span { color: var(--faint) }
+.slide .canvas { position: relative; overflow: hidden; color: #17191d; background-size: 100% 100%; box-shadow: 0 0 0 1px var(--line), 0 8px 28px -20px rgb(0 0 0 / .5); border-radius: 3px; line-height: 1.2; font-size: calc(18 * var(--pt)) }
+.slide.off .canvas { opacity: .45 }
+.shape { position: absolute; display: flex; flex-direction: column }
+.shape:not(.inherited):hover { outline: 1px solid color-mix(in srgb, var(--azure) 55%, transparent) }
+.shape.picked { outline: 2px solid var(--azure) }
+.shape.inherited { pointer-events: none }
+.shape .words { position: relative; width: 100%; padding: calc(3.6 * var(--pt)) calc(7.2 * var(--pt)); overflow-wrap: break-word }
+.shape p { margin: 0 0 .25em; position: relative; white-space: pre-wrap }
+.shape .marker { position: absolute; margin-left: -1.05em; user-select: none }
+.shape img, .shape .chart { width: 100%; height: 100%; object-fit: fill }
+.shape .crop { position: absolute; inset: 0; overflow: hidden }
+.shape .outline { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible }
+.shape table { width: 100%; height: 100%; border-collapse: collapse; table-layout: fixed; font-size: calc(14 * var(--pt)) }
+.shape td { border: 1px solid #c9ccd1; padding: calc(3 * var(--pt)) calc(6 * var(--pt)); vertical-align: top }
+.shape .unknown { margin: auto; padding: 4px 8px; font-size: 11px; color: #656a74; border: 1px dashed #b9bdc4; border-radius: 4px }
+.speaker { margin-top: 7px; font-size: 13px; color: var(--output) }
+.speaker summary { cursor: pointer; font-size: 12px; color: var(--muted) }
+.speaker p { margin: 5px 0 0; white-space: pre-wrap }
+.chart { display: block; font-family: var(--font) }
+
+/* Excel */
+#stage[data-kind=sheet] { display: flex; flex-direction: column; overflow: hidden; background: var(--canvas) }
+.formula { display: flex; align-items: center; height: 32px; flex: none; border-bottom: 1px solid var(--line); font-size: 12.5px }
+.formula .name { min-width: 74px; padding: 0 10px; color: var(--output); font-variant-numeric: tabular-nums; white-space: nowrap }
+.formula input { flex: 1; min-width: 0; height: 100%; border: 0; border-left: 1px solid var(--line); padding: 0 10px; background: none; outline: none; font-family: var(--mono); font-size: 12px }
+.formula input:focus { background: var(--tint) }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+.formula .stale { padding: 0 10px; color: var(--amber); font-size: 11.5px; white-space: nowrap }
+.grid { position: relative; flex: 1; min-height: 0; overflow: auto; outline: none; overscroll-behavior: contain }
+.grid .view { position: sticky; top: 0; left: 0; overflow: hidden; user-select: none; -webkit-user-select: none; cursor: cell; touch-action: none }
+.grid .sizer { position: absolute; top: 0; left: 0; pointer-events: none }
+.cells { position: absolute; overflow: hidden; background: var(--canvas) }
+.cells.top.edge { border-bottom: 1.5px solid var(--faint) } .cells.side.edge { border-right: 1.5px solid var(--faint) }
+.cells.corner.edge { border-right: 1.5px solid var(--faint); border-bottom: 1.5px solid var(--faint) }
+.rule { position: absolute; left: 0; height: 1px; background: var(--line) } .rule.up { top: 0; width: 1px }
+.cell { position: absolute; display: flex; align-items: flex-end; padding: 1px 5px 2px; overflow: hidden; white-space: pre; line-height: 1.25; background: var(--canvas); background-clip: padding-box; border: solid transparent; border-width: 0 1px 1px 0 }
+.cell span { flex: 1; min-width: 0; overflow: hidden }
+.cell.right { text-align: right; font-variant-numeric: tabular-nums } .cell.center { text-align: center }
+.cell.wrap { white-space: pre-wrap; overflow-wrap: break-word }
+.cell.error { color: var(--bad) } .cell.old { color: var(--amber) } .cell.hit { box-shadow: inset 0 0 0 100px color-mix(in srgb, var(--amber) 34%, transparent) }
+.float { position: absolute; background: var(--surface); box-shadow: 0 0 0 1px var(--line), 0 4px 18px -12px rgb(0 0 0 / .4); border-radius: 3px; overflow: hidden }
+.float .chart { width: 100%; height: 100% }
+.float.picked, .paper img.picked { outline: 2px solid var(--mint) }
+.picked-cells { position: absolute; border: 2px solid var(--mint); background: color-mix(in srgb, var(--mint) 9%, transparent); pointer-events: none }
+.picked-cells.here { box-shadow: none; border-radius: 0 }
+.first-cell { position: absolute; border: 1px solid var(--mint); pointer-events: none }
+.heads { position: absolute; top: 0; right: 0; height: 22px; overflow: hidden; background: var(--sidebar); border-bottom: 1px solid var(--line); cursor: default }
+.sides { position: absolute; left: 0; bottom: 0; overflow: hidden; background: var(--sidebar); border-right: 1px solid var(--line); cursor: default }
+.head, .sides .side { position: absolute; font-size: 11px; color: var(--muted); background: var(--sidebar); text-align: center }
+.head { top: 0; height: 21px; line-height: 21px; border-right: 1px solid var(--line) }
+.head i { position: absolute; right: -3px; top: 0; width: 7px; height: 100%; cursor: col-resize; z-index: 1 }
+.sides .side { left: 0; right: 0; display: grid; place-items: center; border-bottom: 1px solid var(--line) }
+.head.on, .sides .side.on { color: var(--accentText); background: color-mix(in srgb, var(--mint) 13%, var(--sidebar)); font-weight: 600 }
+.knob { position: absolute; top: 0; left: 0; width: var(--side); height: 22px; background: var(--sidebar); border: solid var(--line); border-width: 0 1px 1px 0 }
+.cell-editor { position: absolute; z-index: 8; resize: none; border: 2px solid var(--mint); border-radius: 0; padding: 0 5px; line-height: 20px; background: var(--surface); outline: none; overflow: hidden; white-space: pre; box-shadow: 0 6px 20px -8px rgb(0 0 0 / .35); user-select: text; -webkit-user-select: text; cursor: text }
+.cell-change { position: absolute; box-shadow: inset 0 0 0 1.5px var(--azure); background: color-mix(in srgb, var(--azure) 10%, transparent); cursor: cell }
+.cell-change.added { box-shadow: inset 0 0 0 1.5px var(--mint); background: color-mix(in srgb, var(--mint) 10%, transparent) }
+.cell-change.removed { box-shadow: inset 0 0 0 1.5px var(--bad); background: color-mix(in srgb, var(--bad) 10%, transparent) }
+.foot { display: flex; align-items: center; height: 30px; flex: none; border-top: 1px solid var(--line); background: var(--sidebar); font-size: 12px }
+.tabs { display: flex; flex: 1; min-width: 80px; overflow-x: auto; scrollbar-width: none; height: 100% }
+.tabs.single { visibility: hidden }
+.tabs button { position: relative; padding: 0 13px; white-space: nowrap; color: var(--muted); border-right: 1px solid var(--line) }
+.tabs button:hover { background: var(--hover) }
+.tabs button[aria-selected=true] { background: var(--canvas); color: var(--ink); font-weight: 600 }
+.tabs button.marked::after { content: ""; position: absolute; top: 6px; right: 5px; width: 5px; height: 5px; border-radius: 50%; background: var(--mint) }
+.status { padding: 0 12px; color: var(--muted); white-space: pre; overflow: hidden; text-overflow: ellipsis; max-width: 70% }
+
+/* Text and code */
+#stage[data-kind=text] { background: var(--canvas) }
+.modes { position: sticky; top: 8px; float: right; z-index: 7; margin: 8px 12px 0 0; display: flex; padding: 2px; border-radius: 8px; background: var(--sidebar); box-shadow: 0 0 0 1px var(--line); font-size: 12px }
+.modes button { padding: 2px 9px; border-radius: 6px; color: var(--muted); cursor: default }
+.modes button[aria-checked=true] { background: var(--surface); color: var(--ink); box-shadow: 0 0 0 1px var(--line) }
+.code { position: relative; min-width: max-content; padding: 12px 0 60px }
+.code:has(.wraps) { min-width: 0 }
+.code-sheet { --gutter: calc(var(--digits) * 1ch + 30px) }
+.code-sheet, .code textarea { font: calc(var(--size) - 1px)/1.6 var(--mono); tab-size: 4; font-variant-ligatures: none }
+.code-sheet .row { position: relative; min-height: 1.6em; padding: 0 24px 0 var(--gutter); white-space: pre; counter-increment: row; content-visibility: auto; contain-intrinsic-height: auto 1.6em }
+.code-sheet .row::before { content: counter(row); position: absolute; left: 0; width: calc(var(--gutter) - 16px); text-align: right; color: var(--faint); user-select: none }
+.code-sheet.wraps .row { white-space: pre-wrap; overflow-wrap: anywhere }
+.code textarea {
+  position: absolute; inset: 12px 0 0 0; width: 100%; height: calc(100% - 12px); margin: 0; border: 0; outline: none; resize: none; overflow: hidden; background: none;
+  padding: 0 24px 60px calc(var(--digits) * 1ch + 30px); color: transparent; caret-color: var(--ink); white-space: pre
+}
+.code:has(.wraps) textarea { white-space: pre-wrap; overflow-wrap: anywhere }
+.k-comment { color: var(--muted); font-style: italic } .k-string { color: var(--syntaxString) } .k-literal { color: var(--syntaxLiteral) }
+.k-keyword { color: var(--syntaxKeyword) } .k-name { color: var(--syntaxName) } .k-heading { font-weight: 650 }
+.k-plus { color: var(--moss) } .k-minus { color: var(--bad) }
+.contrast [class^=k-] { color: inherit }
+
+/* Markdown */
+.markdown { max-width: 760px; margin: 0 auto; padding: 26px 40px 64px; line-height: 1.62; overflow-wrap: anywhere }
+.markdown > :first-child { margin-top: 0 }
+.markdown p, .markdown ul, .markdown ol, .markdown blockquote, .markdown .fence, .markdown .table { margin: 0 0 .95em }
+.markdown p { white-space: pre-line }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4, .markdown h5, .markdown h6 { margin: 1.7em 0 .55em; line-height: 1.28; font-weight: 650; font-size: 1em; letter-spacing: -.005em }
+.markdown h1 { font-size: 1.7em } .markdown h2 { font-size: 1.32em } .markdown h3 { font-size: 1.12em }
+.markdown ul, .markdown ol { padding-left: 1.6em }
+.markdown li > p { margin: 0 } .markdown .loose > li > p { margin: 0 0 .5em } .markdown li > ul, .markdown li > ol { margin: .2em 0 } .markdown li + li { margin-top: .25em }
+.markdown li::marker { color: var(--muted) }
+.markdown .task { list-style: none }
+.check { float: left; width: 14px; height: 14px; margin: .32em 0 0 -1.5em; border: 1.4px solid var(--muted); border-radius: 4px }
+.check.done { background: var(--mint); border-color: var(--mint) }
+.check.done::after { content: ""; display: block; width: 6px; height: 3px; margin: 2.5px 0 0 2.2px; border: solid var(--canvas); border-width: 0 0 1.6px 1.6px; transform: rotate(-45deg) }
+.markdown blockquote { padding-left: 14px; border-left: 3px solid var(--faint); color: var(--output) }
+.markdown blockquote > :last-child { margin-bottom: 0 }
+.markdown .note { --hue: var(--azure); border-left-color: var(--hue); color: inherit }
+.note.tip { --hue: var(--mint) } .note.important { --hue: var(--iris) } .note.warning { --hue: var(--amber) } .note.caution { --hue: var(--bad) }
+.markdown .note-title { margin-bottom: .3em; font-weight: 650; color: var(--hue) }
+.markdown code { font: .9em var(--mono); background: var(--tint); border-radius: 4px; padding: .12em .35em }
+.fence { font: calc(var(--size) - 1.5px)/1.55 var(--mono); padding: 12px 14px; border-radius: 10px; background: var(--sidebar); box-shadow: 0 0 0 1px var(--line); overflow-x: auto; white-space: pre; overflow-wrap: normal }
+.front { color: var(--muted) }
+.markdown .table { overflow-x: auto }
+.markdown table { border-collapse: collapse; min-width: 50%; font-size: .94em }
+.markdown th, .markdown td { padding: .5em 1.1em .5em 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: normal }
+.markdown th { font-weight: 650; border-bottom-color: var(--faint) }
+.markdown hr { border: 0; border-top: 1px solid var(--line); margin: 2em 0 }
+.markdown .missing { color: var(--muted); font-style: italic }
+
+/* Images */
+#stage[data-kind=image] { display: grid; padding: 16px }
+.picture { position: relative; margin: auto; cursor: crosshair; background: repeating-conic-gradient(var(--tint) 0 25%, transparent 0 50%) 0 0/16px 16px; touch-action: none }
+.picture img { display: block; width: 100%; max-width: none }
+.area { position: absolute; border: 2px solid var(--mint); background: color-mix(in srgb, var(--mint) 12%, transparent); box-shadow: 0 0 0 1px rgb(255 255 255 / .7) }
+
+@media (max-width: 480px) {
+  .markdown { padding: 20px 22px 48px }
+  .slide .number { margin-left: 2px }
+  .status { max-width: 55% }
+}

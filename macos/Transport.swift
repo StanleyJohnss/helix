@@ -230,9 +230,11 @@ final class Transport {
             return
         }
         guard let id = message["id"] as? String, pending[id] == nil,
-              let request = message["request"] as? [String: Any],
-              let owner = request["owner"] as? String else { return }
-        owners.insert(owner)
+              let request = message["request"] as? [String: Any] else { return }
+        // Showing a place takes no control, so it is never released or cancelled with an owner.
+        let shows = request["surface"] as? String == "workspace"
+        guard let owner = shows ? "" : request["owner"] as? String else { return }
+        if !shows { owners.insert(owner) }
         // Keep polling for revocations during asynchronous navigation and file selection.
         let task = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
