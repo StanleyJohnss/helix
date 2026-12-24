@@ -58,6 +58,8 @@ enum HelixDialog: Identifiable {
 @MainActor final class HelixDraft: ObservableObject {
     @Published var text = ""
     @Published var files: [String] = []
+    /// Places the message points at.
+    @Published var context: [HelixContext] = []
     @Published var pendingPaste = 0
     @Published var foldedRequests = Set<String>()
     @Published var model = ""
@@ -80,6 +82,8 @@ enum HelixDialog: Identifiable {
         }
     }
 }
+
+extension Transport: HelixDocumentService {}
 
 /// The service remains authoritative for all run state. Only navigation,
 /// drafts and view preferences are local to the interface.
@@ -453,6 +457,7 @@ enum HelixDialog: Identifiable {
     }
 
     func start() {
+        connectWorkspace()
         cursor = nil
         updateHealthy = false
         stopped = false
@@ -1044,50 +1049,62 @@ enum HelixDialog: Identifiable {
         guard let id = threadID, let run = active, run.recordID == item.string("run") else { return }
         let args: HelixObject = ["id": item.recordID, "run": run.recordID, "revision": run.number("revision"),
                                 "account": run.string("account")]
-        request("followup.retract", args, key: item.recordID) { _ in
+        request("followup.retract", args, key: item.recordID) { reply in
             let draft = self.draft(id)
-            if !draft.text.isEmpty { draft.text += "\n" }
+            if !draft.text.isEmpty && !item.string("text").isEmpty { draft.text += "\n" }
             draft.text += item.string("text")
+            let returned = Self.places(reply as? HelixObject ?? [:])
+            for place in returned.isEmpty ? Self.places(item) : returned {
+                draft.context = HelixContext.adding(place, to: draft.context) ?? draft.context
+            }
+            // Comments named by the message are drafts again.
+            HelixBrowserBroker.shared.workspace.refreshComments()
             draft.attach(item.strings("files").map { URL(fileURLWithPath: $0) })
             draft.focus += 1
         }
     }
 
-    func submit(_ id: String, interrupting target: HelixObject? = nil) async throws {
+    /// `places` sends draft comments on their own and leaves the typed message alone.
+    @discardableResult
+    func submit(_ id: String, interrupting target: HelixObject? = nil, places: [HelixContext]? = nil) async throws -> Bool {
         let draft = draft(id)
-        let text = draft.text
-        let files = draft.files
+        let text = places == nil ? draft.text : ""
+        let files = places == nil ? draft.files : []
+        let context = places ?? draft.context
         guard !draft.sending, draft.pendingPaste == 0, !assigningProject,
-              !files.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              current, threadID == id, connected else { return }
+              !files.isEmpty || !context.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              current, threadID == id, connected else { return false }
         // The task can finish or change while its shortcut menu is open.
         if let target {
             guard let active, active.recordID == target.recordID,
                   active.number("revision") == target.number("revision"),
                   active.string("account") == target.string("account") else {
                 failure = "The task changed or ended. Your message is still in the editor."
-                return
+                return false
             }
         }
         draft.sending = true
         defer { draft.sending = false }
         if let active {
-            _ = try await transport.send(target == nil ? "followup.queue" : "steer", [
+            var args: HelixObject = [
                 "run": active.recordID, "text": text, "files": files, "revision": active.number("revision"),
                 "account": active.string("account")
-            ])
+            ]
+            if !context.isEmpty { args["context"] = context.map(\.wire) }
+            _ = try await transport.send(target == nil ? "followup.queue" : "steer", args)
         } else {
             guard canStart else {
                 if needsModelSelection { failure = "Choose an available model next to the message field." }
                 else { openSettings("chatgpt") }
-                return
+                return false
             }
-            guard let thread else { return }
+            guard let thread else { return false }
             let model = selectedModel.string("slug")
             var args: HelixObject = [
                 "thread": id, "project": thread["project"] ?? NSNull(), "text": text, "mode": draft.mode,
                 "model": model, "files": files
             ]
+            if !context.isEmpty { args["context"] = context.map(\.wire) }
             if draft.mode == "local" && !draft.effort.isEmpty { args["effort"] = draft.effort }
             dropSpeed(draft, for: selectedModel)
             if draft.mode == "local", !draft.speed.isEmpty { args["speed"] = draft.speed }
@@ -1100,11 +1117,100 @@ enum HelixDialog: Identifiable {
             draft.speedReset = false
             if initial, threadID == id { try? id.write(to: selectionFile, atomically: true, encoding: .utf8) }
         }
-        if draft.text == text { draft.text = "" }
-        if draft.files == files { draft.files.removeAll() }
-        draft.focus += 1
+        if places == nil {
+            if draft.text == text { draft.text = "" }
+            if draft.files == files { draft.files.removeAll() }
+            draft.context.removeAll(where: context.contains)
+            draft.focus += 1
+        }
         draft.pinned = true
         reload()
+        return true
+    }
+
+    // MARK: Workspace
+
+    static func places(_ item: HelixObject) -> [HelixContext] {
+        let rows = item["context"] as? [HelixObject] ?? item.object("data").rows("context")
+        return rows.compactMap(HelixContext.init)
+    }
+
+    func connectWorkspace() {
+        let workspace = HelixBrowserBroker.shared.workspace
+        guard workspace.service == nil else { return }
+        workspace.service = transport
+        workspace.thread = { [weak self] in self?.threadID }
+        workspace.composing = { [weak self] in
+            guard let self, let id = self.threadID, self.drafts[id]?.text.isEmpty == false,
+                  let window = NSApp.mainWindow, window.firstResponder is NSTextView else { return false }
+            return !workspace.hasFocus(in: window)
+        }
+        workspace.ask = { [weak self] place, image in Task { await self?.ask(place, image: image) } }
+        workspace.send = { [weak self] places in await self?.send(places) ?? false }
+        workspace.restore(from: Transport.root)
+    }
+
+    /// The draft that receives places from the panel: the open chat, or a new one.
+    private func placeDraft() -> HelixDraft? {
+        closeSettings()
+        if threadID == nil { showChat() }
+        if threadID == nil { newChat() }
+        guard let id = threadID else {
+            failure = "Start Helix Service to ask about this."
+            return nil
+        }
+        let draft = draft(id)
+        return draft.sending ? nil : draft
+    }
+
+    @discardableResult
+    private func add(_ place: HelixContext, to draft: HelixDraft) -> Bool {
+        guard let next = HelixContext.adding(place, to: draft.context) else {
+            failure = "A message can point at up to 32 places. Send or remove some first."
+            return false
+        }
+        draft.context = next
+        return true
+    }
+
+    /// Puts a place in the message field and focuses it.
+    func ask(_ place: HelixContext, image: Data?) async {
+        guard let draft = placeDraft() else { return }
+        var place = place
+        if let image {
+            draft.pendingPaste += 1
+            defer { draft.pendingPaste -= 1 }
+            do {
+                let url = try await pastes.save(image)
+                place.image = url.path
+                draft.attach([url])
+            } catch {
+                failure = "Couldn’t attach the picture of that area. " + error.localizedDescription
+            }
+        }
+        add(place, to: draft)
+        draft.focus += 1
+        if narrow { HelixBrowserBroker.shared.hideBrowser() }
+    }
+
+    /// Sends comments from the panel. Without a chat to send to, they wait in the editor.
+    func send(_ places: [HelixContext]) async -> Bool {
+        guard current, let id = threadID, connected else {
+            if let draft = placeDraft() { places.forEach { add($0, to: draft) } }
+            return false
+        }
+        do {
+            return try await submit(id, interrupting: nil, places: places)
+        } catch {
+            failure = error.localizedDescription
+            return false
+        }
+    }
+
+    func removeContext(_ place: HelixContext, from draft: HelixDraft) {
+        guard !draft.sending else { return }
+        draft.context.removeAll { $0.key == place.key }
+        if let image = place.image { removeAttachment(image, from: draft) }
     }
 
     /// Throws the service's message (expired, already decided) so the card can show it inline.
@@ -1296,7 +1402,8 @@ extension HelixSession {
                 text: draft.text, files: draft.files, mode: draft.mode,
                 row: draft.pinned ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
                 effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String,
-                model: draft.selectionLoaded ? draft.model : nil, speed: draft.speed
+                model: draft.selectionLoaded ? draft.model : nil, speed: draft.speed,
+                context: draft.context.isEmpty ? nil : draft.context
             )
         }
         let pending = Set(questions.map(\.recordID))
@@ -1324,6 +1431,7 @@ extension HelixSession {
                 let draft = draft(id)
                 draft.text = item.restoredText
                 draft.files = item.files
+                draft.context = item.context ?? []
                 draft.model = item.model ?? ""
                 draft.selectionLoaded = item.model != nil || item.unsent == true || !(item.effort ?? "").isEmpty
                 draft.effort = item.effort ?? (item.mode == "persistent" ? "persistent" : "")

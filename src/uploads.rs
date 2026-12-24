@@ -41,9 +41,9 @@ pub fn text(args: &Value) -> Result<&str> {
     let value = args["text"].as_str().unwrap_or_default();
     ensure!(
         !value.trim().is_empty()
-            || args["files"]
-                .as_array()
-                .is_some_and(|files| !files.is_empty()),
+            || ["files", "context"]
+                .iter()
+                .any(|key| { args[*key].as_array().is_some_and(|items| !items.is_empty()) }),
         "Enter a message or add an attachment."
     );
     ensure!(value.len() <= 256 * 1024, "Message exceeds 256 KiB");
@@ -106,9 +106,11 @@ pub fn capture(root: &Path, cwd: &Path, args: &Value) -> Result<Vec<Upload>> {
                 .context("Choose regular files totaling at most 512 MiB.")?;
             captured += bytes.len();
             let kind = mime(&bytes);
+            // Only the start of a document's text enters the request.
+            let document = document(&path, &bytes).is_some();
             if let Some(audio) = kind.filter(|m| m.starts_with("audio/")) {
                 media::check_audio(audio, bytes.len())?;
-            } else if !kind.is_some_and(|m| m.starts_with("video/")) {
+            } else if !document && !kind.is_some_and(|m| m.starts_with("video/")) {
                 total += bytes.len();
                 ensure!(
                     bytes.len() as u64 <= FILE_LIMIT && total <= TOTAL_LIMIT,
@@ -116,7 +118,7 @@ pub fn capture(root: &Path, cwd: &Path, args: &Value) -> Result<Vec<Upload>> {
                 );
                 ensure!(
                     kind.is_some() || std::str::from_utf8(&bytes).is_ok(),
-                    "Attach text, an image, WAV, MP3, M4A, Ogg, WebM audio, MP4, MOV, M4V or a folder."
+                    "Attach text, an image, PDF, Word, Excel, PowerPoint, WAV, MP3, M4A, Ogg, WebM audio, MP4, MOV, M4V or a folder."
                 );
             }
             Some(bytes)
@@ -124,6 +126,37 @@ pub fn capture(root: &Path, cwd: &Path, args: &Value) -> Result<Vec<Upload>> {
         saved.push(Upload { path, body });
     }
     Ok(saved)
+}
+
+/// Files that the document tool reads and changes where they are.
+fn document(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    use helix_documents::Kind;
+    Some(match helix_documents::kind(path, bytes) {
+        Kind::Pdf => "PDF",
+        Kind::Docx => "Word document",
+        Kind::Xlsx => "Excel workbook",
+        Kind::Pptx => "PowerPoint presentation",
+        _ => return None,
+    })
+}
+
+/// Names and places of attachments for the timeline.
+pub fn listed(files: &[Upload]) -> (Vec<&str>, Vec<&Path>) {
+    (
+        files.iter().map(Upload::name).collect(),
+        files.iter().map(|file| file.path.as_path()).collect(),
+    )
+}
+
+/// The model sees these contents, so its first edit counts places from them.
+pub fn seen(app: &Service, thread: &str, files: &[Upload]) {
+    for file in files {
+        if let Some(bytes) = &file.body
+            && document(&file.path, bytes).is_some()
+        {
+            app.documents.saw(thread, &file.path, &digest(bytes));
+        }
+    }
 }
 
 fn preview(content: &str, id: &str) -> String {
@@ -148,27 +181,49 @@ pub fn record(
     key: &str,
     text: &str,
     files: &[Upload],
+    selected: &[Value],
 ) -> Result<String> {
     let memory = r.history(db, root);
-    if files.is_empty() {
+    if files.is_empty() && selected.is_empty() {
         return memory.user(key, text);
     }
-    let mut parts = vec![
-        json!({"type":"input_text","text":if text.trim().is_empty() {"Attachments"} else {text}}),
-    ];
+    let mut parts = Vec::new();
+    if !text.trim().is_empty() {
+        parts.push(json!({"type":"input_text","text":text}));
+    } else if !files.is_empty() {
+        parts.push(json!({"type":"input_text","text":"Attachments"}));
+    }
+    if !selected.is_empty() {
+        parts.push(json!({"type":"input_text","text":documents::context::render(selected)}));
+    }
     // Keep upload labels next to their bodies. Replay uses the source ID to
     // compact and restore an individual body without losing user instructions.
     for (index, item) in files.iter().enumerate() {
         let Some(bytes) = &item.body else { continue };
         let name = item.name();
         let media = mime(bytes);
+        let document = document(&item.path, bytes);
         let source = memory.archive_bytes(
             &format!("upload:{key}:{index}"),
             bytes,
             name,
-            media.is_some(),
+            media.is_some() || document.is_some(),
         )?;
-        if let Some(mime) = media {
+        if let Some(kind) = document {
+            let mut text = format!(
+                "Attachment {name}: a {kind} at {} (copy as sent: source {source}). Read, search or edit it with the document tool.",
+                item.path.display()
+            );
+            if let Ok(excerpt) = helix_documents::read(&item.path, bytes, None, PREVIEW) {
+                text.push_str(if excerpt.next.is_some() {
+                    " It starts with:\n"
+                } else {
+                    " Its text:\n"
+                });
+                text.push_str(&excerpt.text);
+            }
+            parts.push(json!({"type":"input_text","text":text}));
+        } else if let Some(mime) = media {
             let kind = media::label(mime);
             parts.push(
                 json!({"type":"input_text","text":format!("{kind} {name}, source {source}")}),
@@ -211,6 +266,7 @@ pub fn include(
     r: &Run,
     source: &str,
     text: &str,
+    selected: &[Value],
 ) -> Result<String> {
     let mut statement = db.prepare_cached(
         "SELECT path,body FROM pending_uploads WHERE run=? AND source=? ORDER BY position",
@@ -223,7 +279,9 @@ pub fn include(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let id = record(r, db, &app.root, &format!("signal:{source}"), text, &files)?;
+    let key = format!("signal:{source}");
+    let id = record(r, db, &app.root, &key, text, &files, selected)?;
+    seen(app, &r.thread, &files);
     discard(db, &r.id, source)?;
     Ok(id)
 }

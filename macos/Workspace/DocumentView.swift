@@ -1,0 +1,355 @@
+import AppKit
+import SwiftUI
+
+struct HelixVersionList: View {
+    let versions: [HelixVersion]
+    let compare: (HelixVersion) -> Void
+    let restore: (HelixVersion) -> Void
+
+    static func time(_ stamp: Int64) -> String {
+        Date(timeIntervalSince1970: TimeInterval(stamp)).formatted(date: .abbreviated, time: .shortened)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Versions").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.helixMuted)
+                .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)
+                .accessibilityAddTraits(.isHeader)
+            if versions.isEmpty {
+                Text("No earlier versions yet.").foregroundStyle(Color.helixMuted).padding(12)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(versions.reversed()) { version in
+                            row(version, current: version == versions.last)
+                        }
+                    }
+                }
+                .frame(height: min(300, CGFloat(versions.count) * 52))
+            }
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(Color.helixConversation)
+        .frame(width: 300)
+    }
+
+    private func row(_ version: HelixVersion, current: Bool) -> some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: Self.time(version.at) + " · " + version.authorName).lineLimit(1)
+                Text(verbatim: version.note.isEmpty ? current ? "Current" : "" : version.note)
+                    .font(.system(size: 11)).foregroundStyle(Color.helixMuted).lineLimit(1).help(version.note)
+            }
+            Spacer(minLength: 4)
+            if !current {
+                Button("Compare") { compare(version) }
+                Button("Restore") { restore(version) }
+            }
+        }
+        .buttonStyle(.helixSoft)
+        .padding(.horizontal, 12).frame(height: 52)
+    }
+}
+
+private struct HelixFindBar: View {
+    @ObservedObject var tab: HelixDocumentTab
+    @State private var query = ""
+    @FocusState private var focused: Bool
+
+    private func close() {
+        tab.find("", step: 1)
+        tab.finding = false
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            TextField("Find in document", text: $query)
+                .textFieldStyle(.plain).focused($focused)
+                .onSubmit { tab.find(query, step: NSApp.currentEvent?.modifierFlags.contains(.shift) == true ? -1 : 1) }
+                .onChange(of: query) { tab.find(query, step: 1) }
+                .onExitCommand(perform: close)
+            Text(tab.found).font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+            HelixIconButton("chevron.up", "Previous match", size: 24) { tab.find(query, step: -1) }
+            HelixIconButton("chevron.down", "Next match", size: 24) { tab.find(query, step: 1) }
+            HelixIconButton("xmark", "Close find", size: 24, action: close)
+        }
+        .font(.system(size: 13))
+        .padding(.leading, 14).padding(.trailing, 8).frame(height: 36)
+        .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1) }
+        .task { await Task.yield(); focused = true }
+    }
+}
+
+/// One document: a quiet toolbar, the viewer and what floats over it.
+struct HelixDocumentView: View {
+    @ObservedObject var tab: HelixDocumentTab
+    let workspace: HelixWorkspace
+    let openLink: (URL) -> Void
+    @State private var versions = false
+
+    var body: some View {
+        if let embedded = tab.embedded { embedded().id(tab.id) }
+        else { document }
+    }
+
+    private var document: some View {
+        VStack(spacing: 0) {
+            toolbar
+            if tab.finding { HelixFindBar(tab: tab) }
+            bars
+            ZStack(alignment: .topLeading) {
+                content
+                overlays
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            if !tab.drafts.isEmpty {
+                HelixCommentTray(drafts: tab.drafts, open: open, remove: { comment in
+                    Task { await tab.comment("delete", ["id": comment.id]) }
+                }, send: { send(tab.drafts) })
+            }
+        }
+        .task(id: tab.id) { tab.start() }
+    }
+
+    private var readable: Bool { tab.load == .ready }
+
+    private var toolbar: some View {
+        HStack(spacing: 2) {
+            Text(verbatim: tab.position.isEmpty ? tab.name : tab.position)
+                .font(.system(size: 12.5)).foregroundStyle(Color.helixMuted).lineLimit(1).truncationMode(.middle)
+                .help(tab.path)
+                .accessibilityLabel(tab.position.isEmpty ? tab.name : tab.name + ", " + tab.position)
+            Spacer(minLength: 6)
+            Group {
+                if tab.kind == .pdf {
+                    HelixIconButton("sidebar.squares.left", "Page thumbnails", size: 26, selected: tab.thumbnails) {
+                        tab.thumbnails.toggle()
+                    }
+                }
+                if tab.kind == .html {
+                    HelixIconButton("chevron.left.forwardslash.chevron.right", "Source", size: 26, selected: tab.source) {
+                        tab.selection = nil
+                        tab.source.toggle()
+                    }
+                }
+                if tab.kind != .other {
+                    HelixIconButton("magnifyingglass", "Find (⌘F)", size: 26, selected: tab.finding) { tab.finding.toggle() }
+                    HelixIconButton("minus.magnifyingglass", "Zoom out", size: 26) { tab.viewer?.zoom(-1) }
+                    HelixIconButton("plus.magnifyingglass", "Zoom in", size: 26) { tab.viewer?.zoom(1) }
+                }
+                comments
+                HelixIconButton("clock.arrow.circlepath", "Versions", size: 26, selected: versions) { versions = true }
+                    .popover(isPresented: $versions, arrowEdge: .bottom) {
+                        HelixVersionList(versions: tab.versions, compare: { version in
+                            versions = false
+                            Task { await tab.compare(from: version.id) }
+                        }, restore: { version in
+                            versions = false
+                            Task { await tab.restore(version.id) }
+                        })
+                        .helixPopoverSurface()
+                    }
+            }
+            .disabled(!readable)
+            menu
+        }
+        .padding(.leading, 14).padding(.trailing, 8).frame(height: 36)
+        .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1) }
+    }
+
+    @ViewBuilder private var comments: some View {
+        let open = tab.comments.filter { !$0.resolved }
+        Menu {
+            if tab.comments.isEmpty { Text("Select something to comment on it.") }
+            ForEach(tab.comments) { comment in
+                Button((comment.resolved ? "✓ " : "") + String(comment.text.prefix(60))) { self.open(comment) }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "bubble.left")
+                if !open.isEmpty { Text("\(open.count)").font(.system(size: 11)) }
+            }
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .padding(.horizontal, 5)
+        .help("Comments")
+        .accessibilityLabel("Comments, \(open.count) open")
+    }
+
+    private var menu: some View {
+        Menu {
+            Button("Open in Default App") { NSWorkspace.shared.open(tab.url) }.disabled(tab.load == .missing)
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([tab.url]) }
+                .disabled(tab.load == .missing)
+            Divider()
+            Button("Copy Link") { HelixFormat.copy(HelixDocumentAddress(path: tab.path, location: tab.location).url.absoluteString) }
+            Button("Copy Path") { HelixFormat.copy(tab.path) }
+            Divider()
+            Button("Ask About This Document") {
+                workspace.ask(HelixContext(path: tab.path, title: tab.name, at: ""), nil)
+            }
+            Button("Actual Size") { tab.viewer?.zoom(0) }
+            Button("Undo Last Change") { Task { await tab.undo() } }.disabled(!tab.canUndo)
+            Button("Redo") { Task { await tab.redo() } }.disabled(!tab.canRedo)
+            Button("Reload") { Task { await tab.read() } }
+        } label: {
+            Image(systemName: "ellipsis").frame(width: 18, height: 18)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .padding(.horizontal, 5)
+        .help("Document actions")
+        .accessibilityLabel("Document actions")
+    }
+
+    @ViewBuilder private var bars: some View {
+        if readable, !tab.approximate.isEmpty {
+            HelixBar(text: "Approximate layout") {
+                Button("Open in Default App") { NSWorkspace.shared.open(tab.url) }
+            }
+            .help(tab.approximate.joined(separator: "\n"))
+        }
+        if tab.load == .ready, !tab.editable, let reason = tab.info["reason"] as? String, !reason.isEmpty {
+            HelixBar(text: reason) { EmptyView() }
+        }
+        if let review = tab.review { reviewBar(review) }
+        if let notice = tab.notice {
+            HelixBar(text: notice, warning: true) {
+                if tab.held != nil {
+                    Button("Copy Your Text") { HelixFormat.copy(tab.heldText) }
+                    Button("Discard") { tab.discardHeld() }
+                } else {
+                    Button("Dismiss") { tab.notice = nil }
+                }
+            }
+        }
+    }
+
+    private func reviewBar(_ review: HelixReview) -> some View {
+        let count = review.differences.count
+        let places = count == 1 ? "1 place" : "\(count) places"
+        let current = review.differences.indices.contains(review.index) ? review.differences[review.index] : [:]
+        let text = review.comparing ? "\(places) \(count == 1 ? "differs" : "differ") from that version"
+            : review.mixed ? "\(places) changed since Astra started, not all by Astra" : "Astra changed \(places)"
+        return HelixBar(text: text) {
+            HStack(spacing: 2) {
+                HelixIconButton("chevron.left", "Previous change", size: 24) { tab.showChange(review.index - 1) }
+                Text("\(review.index + 1) of \(count)").font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+                    .lineLimit(1).fixedSize()
+                    .help(current["label"] as? String ?? "")
+                HelixIconButton("chevron.right", "Next change", size: 24) { tab.showChange(review.index + 1) }
+            }
+            if let revert = current["revert"] as? [String: AnyHashable] {
+                Button("Undo This") { tab.edit([revert]) }
+            }
+            if review.comparing {
+                Button("Restore") { Task { await tab.restore(review.base) } }
+                Button("Done") { tab.dismissReview() }
+            } else {
+                Button("Review") { tab.showChange(review.index) }
+                Button(review.mixed ? "Undo All" : "Undo") { Task { await tab.restore(review.base) } }
+                    .help(review.mixed ? "Also undoes the changes made outside Astra" : "Undo Astra’s changes")
+                Button("Keep") { Task { await tab.keep() } }.buttonStyle(.helixPrimary).controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch tab.load {
+        case .loading:
+            ProgressView().controlSize(.small).accessibilityLabel("Opening " + tab.name)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .missing:
+            state("questionmark.folder", "File not found",
+                  "\(tab.name) was moved or deleted.") {
+                Button("Try Again") { Task { await tab.read() } }.buttonStyle(.helixSoft)
+            }
+        case .unreadable(let message):
+            state("exclamationmark.triangle", "Can’t open this file", message) {
+                Button("Try Again") { Task { await tab.read() } }.buttonStyle(.helixSoft)
+                Button("Open in Default App") { NSWorkspace.shared.open(tab.url) }.buttonStyle(.helixSoft)
+            }
+        case .ready:
+            viewer
+        }
+    }
+
+    @ViewBuilder private var viewer: some View {
+        switch tab.kind {
+        case .pdf: HelixPDFContainer(tab: tab).id(tab.id)
+        case .page, .image:
+            HelixPageContainer(tab: tab, workspace: workspace, openLink: openLink,
+                               comment: { tab.compose($0) }).id(tab.id)
+        case .html:
+            if tab.source { HelixSourceView(tab: tab).id(tab.id) }
+            else { HelixLiveHTML(tab: tab, openLink: openLink).id(tab.id) }
+        case .other: HelixQuickLook(url: tab.url, revision: tab.revision).id(tab.id)
+        case .artifact: EmptyView()
+        }
+    }
+
+    private func state(_ icon: String, _ title: String, _ text: String,
+                       @ViewBuilder actions: () -> some View) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon).font(.system(size: 26, weight: .light)).foregroundStyle(Color.helixMuted)
+                .accessibilityHidden(true)
+            Text(title).font(.system(size: 14, weight: .semibold))
+            Text(verbatim: text).foregroundStyle(Color.helixMuted).multilineTextAlignment(.center).textSelection(.enabled)
+            HStack(spacing: 6, content: actions).padding(.top, 4)
+        }
+        .font(.system(size: 13))
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder private var overlays: some View {
+        if let draft = tab.draft {
+            let selection = draft.selection, tab = tab
+            HelixAnchored(rect: selection.rect) {
+                HelixCommentEditor(initial: draft.text, keep: { draft.text = $0 }, cancel: { tab.endComment() }) { text in
+                    tab.endComment()
+                    Task { await tab.comment("add", ["at": selection.at, "quote": selection.text, "text": text]) }
+                }
+                .id(ObjectIdentifier(draft))
+            }
+        } else if let id = tab.openComment, let comment = tab.comments.first(where: { $0.id == id }) {
+            HelixCommentThread(comment: comment, close: { tab.openComment = nil }, change: { op, text in
+                var extra: [String: Any] = ["id": comment.id]
+                extra["text"] = text
+                Task { await tab.comment(op, extra) }
+            }, send: {
+                tab.openComment = nil
+                send([comment])
+            }, kept: workspace.commentEdits[comment.id], keep: { workspace.commentEdits[comment.id] = $0 })
+            .id(comment.id)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(8)
+            .id(comment.id)
+        } else if let selection = tab.selection, readable {
+            HelixAnchored(rect: selection.rect) {
+                HelixSelectionBar(ask: {
+                    workspace.ask(HelixContext(path: tab.path, title: tab.name, at: selection.at, quote: selection.text),
+                                  selection.image)
+                    tab.viewer?.clearSelection()
+                }, comment: {
+                    tab.compose(selection)
+                }, copy: selection.text.isEmpty ? nil : {
+                    HelixFormat.copy(selection.text)
+                })
+            }
+        }
+    }
+
+    private func open(_ comment: HelixComment) {
+        tab.endComment()
+        tab.openComment = comment.id
+        tab.go(to: comment.place)
+    }
+
+    private func send(_ comments: [HelixComment]) {
+        let items = comments.map(tab.context(for:))
+        Task {
+            if await workspace.send(items) { await tab.comment("sent", ["ids": comments.map(\.id)]) }
+        }
+    }
+}

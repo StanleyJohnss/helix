@@ -31,7 +31,8 @@ enum HelixBrowserSafety {
     /// Only a submitted address-bar entry can start a Google search.
     static func destination(for entry: String) -> URL? {
         let input = entry.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !input.isEmpty else { return nil }
+        // A local path is never a web address or a search.
+        guard !input.isEmpty, HelixDocumentAddress(typed: input) == nil else { return nil }
         if input.prefix(while: { !$0.isWhitespace }).contains("://") {
             return webURL(input)
         }

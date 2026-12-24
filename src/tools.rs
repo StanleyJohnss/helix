@@ -68,6 +68,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         return list;
     }
     list.extend([
+        tool("document", "Files: PDF, Office, text, images. op: read, search, show, edit, create, image, comments, reply, versions, restore. See help.", json!({"op":text,"path":text})),
         tool("research", "Separate web search without chat history. Include context in query.", json!({"query":text})),
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
@@ -119,6 +120,7 @@ pub fn title(name: &str, a: &Value) -> &'static str {
             _ => "Workspace",
         },
         "gmail" => gmail_title(s(&a["action"])),
+        "document" => documents::tool::title(a),
         "research" => "Searching the web",
         media::READ => "Reading a video segment",
         media::METADATA => "Checking video details",
@@ -325,6 +327,7 @@ pub async fn execute_with_preview(
                 help
             }
             "gmail" => helix_gmail::help(),
+            "document" => documents::tool::help(),
             "schedule" => {
                 json!({"fields":"{title,prompt,date:YYYY-MM-DD,time:HH:MM,zone:IANA,repeat:once|daily|weekdays|weekly,wake?:bool}. Uses the current account, model and effort. Each run starts in a new chat. Set wake only if the owner wants the Mac to wake up.",
                        "local_time":chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
@@ -490,6 +493,7 @@ pub async fn execute_with_preview(
             let _ = fs::remove_file(path);
             Ok(data)
         }
+        "document" => documents::tool::execute(app, r, id, auth.into_args(), cancel).await,
         "schedule" => schedule(app, r, id, auth),
         "gmail" => mail(app, r, id, auth, cancel).await,
         "screen" => screen(app, r, id, auth, cancel).await,

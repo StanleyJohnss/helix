@@ -18,6 +18,21 @@ struct MarkdownTableView: View {
                     .font(.caption).foregroundStyle(Color.helixOutput)
             }
         }
+        .contextMenu {
+            Button("Copy Table") { HelixFormat.copy(text(separator: "\t")) }
+            Button("Copy as CSV") { HelixFormat.copy(text(separator: ",")) }
+        }
+    }
+
+    /// Tabs paste into cells in Numbers and Excel.
+    private func text(separator: String) -> String {
+        table.rows.map { row in
+            table.columns.indices.map { column in
+                let value = row[column].map { String($0.characters) } ?? ""
+                if separator == "\t" { return value.replacingOccurrences(of: "\n", with: " ") }
+                return value.contains(where: { ",\"\n".contains($0) }) ? "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\"" : value
+            }.joined(separator: separator)
+        }.joined(separator: "\n")
     }
 
     private func rows(_ columns: TableColumns) -> some View {

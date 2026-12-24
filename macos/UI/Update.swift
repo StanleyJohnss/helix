@@ -18,6 +18,7 @@ struct HelixRestartState: Codable {
         /// Saved by versions that knew only Fast.
         var fast: Bool? = nil
         var speed: String? = nil
+        var context: [HelixContext]? = nil
         // An older interface saved search details outside the draft text.
         // Preserve the owner's unsent words in the editor during an upgrade.
         var topic: String? = nil

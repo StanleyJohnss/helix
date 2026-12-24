@@ -104,7 +104,9 @@ fn classify(protected: bool, name: &str, args: &Value) -> Class {
         ("workspace", Some("fetch")) => Class::Fetch,
         ("workspace", Some("snapshot" | "fork")) => Class::Internal,
         ("workspace", Some("bash" | "code" | "patch" | "image" | "wait_file")) => Class::Confined,
-        ("research" | "gmail" | "screen" | "schedule" | "extensions", _) => Class::Effect,
+        ("research" | "gmail" | "screen" | "schedule" | "extensions" | "document", _) => {
+            Class::Effect
+        }
         _ => Class::Unknown,
     }
 }

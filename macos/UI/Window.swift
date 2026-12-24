@@ -12,6 +12,7 @@ struct HelixWindow: View {
     @ObservedObject var session: HelixSession
     let visibility: HelixWindowVisibility
     @ObservedObject private var browser = HelixBrowserBroker.shared
+    @ObservedObject private var workspace = HelixBrowserBroker.shared.workspace
     @ObservedObject private var quickOpen = HelixQuickOpenState.shared
     @ObservedObject private var layout = HelixLayout.shared
     @State private var preferredBrowserWidth: CGFloat?
@@ -208,6 +209,10 @@ struct HelixWindow: View {
         .id(HelixStyle.current.id)
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
+            if let address = HelixDocumentAddress(url: url) {
+                browser.openDocument(address)
+                return .handled
+            }
             guard let checked = HelixFormat.webURL(url.absoluteString) else { return .discarded }
             return .systemAction(checked)
         })
@@ -294,7 +299,14 @@ struct HelixWindow: View {
                     .disabled(!session.connected)
             }
             if !browser.isPresented && !session.settingsOpen {
-                HelixIconButton("globe", "Show Browser (⇧⌘B)") { browser.showBrowser() }
+                HelixIconButton("globe", workspace.fresh.isEmpty ? "Show Browser (⇧⌘B)" : "Show Browser, new item (⇧⌘B)") {
+                    browser.showBrowser()
+                }
+                .overlay(alignment: .topTrailing) {
+                    if !workspace.fresh.isEmpty {
+                        Circle().fill(Color.helixMint).frame(width: 6, height: 6).padding(3).accessibilityHidden(true)
+                    }
+                }
             }
             if session.current && !session.settingsOpen {
                 HelixActivityButton(session: session)
@@ -404,6 +416,7 @@ struct HelixEscapeKey: NSViewRepresentable {
             guard event.type == .keyDown, event.keyCode == 53, let action, let window, front,
                   window.attachedSheet == nil, !(window.firstResponder is NSTextView),
                   !HelixBrowserBroker.shared.hasBrowserFocus(in: window),
+                  !HelixBrowserBroker.shared.workspace.hasFocus(in: window),
                   // Escape closes an open popover first.
                   window.childWindows?.contains(where: { $0.isVisible && $0.className.contains("Popover") }) != true
             else { return false }

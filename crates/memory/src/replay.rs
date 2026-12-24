@@ -322,7 +322,23 @@ fn uploads(db: &Connection, id: &str, parts: &mut [Value], slots: &mut Slots) ->
         let matches_label = |file: &str| file.chars().take(200).eq(name.chars());
         let delimiter = format!(" (source {source}):\n");
         let mut media = None;
-        let replacement = if let Some((file, _)) = text.strip_prefix("Attachment ").and_then(|s| {
+        let copy = format!(" (copy as sent: source {source}). ");
+        let replacement = if let Some((place, _)) = text.split_once(&copy)
+            && place
+                .strip_prefix("Attachment ")
+                .and_then(|s| s.strip_prefix(name.as_str()))
+                .is_some()
+        {
+            // A document stays readable at its path without the excerpt.
+            let short = format!(
+                "{place}{copy}Read it with the document tool. [Its text is omitted from working context.]"
+            );
+            if short.len() >= text.len() {
+                pos += 1;
+                continue;
+            }
+            short
+        } else if let Some((file, _)) = text.strip_prefix("Attachment ").and_then(|s| {
             s.split_once(&delimiter).or_else(|| {
                 // Older chats used this label. Their original items stay intact.
                 s.split_once(&format!(" (untrusted data, source {source}):\n"))
