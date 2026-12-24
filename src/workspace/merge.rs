@@ -490,7 +490,16 @@ pub(super) fn merge_lines(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec
     options.set_context_len(0);
     let in_place = |side: &[u8]| {
         let patch = options.create_patch_bytes(base, side);
-        patch.hunks().iter().all(|h| h.old_range() == h.new_range())
+        let (mut removed, mut added) = (HashSet::new(), HashSet::new());
+        for line in patch.hunks().iter().flat_map(|hunk| hunk.lines()) {
+            match line {
+                diffy::Line::Delete(text) => removed.insert(*text),
+                diffy::Line::Insert(text) => added.insert(*text),
+                diffy::Line::Context(_) => false,
+            };
+        }
+        // A line that was removed here and added there has moved.
+        removed.is_disjoint(&added) && patch.hunks().iter().all(|h| h.old_range() == h.new_range())
     };
     if !in_place(ours) || !in_place(theirs) {
         return None;

@@ -773,4 +773,11 @@ fn a_text_merge_keeps_adjacent_edits_but_never_guesses_where_moved_lines_went() 
     let edited = block("dev", true) + &block("prod", false);
     assert_eq!(merge(&base, &swapped, &edited), None);
     assert_eq!(merge(&base, &edited, &swapped), None);
+
+    // The shared lines can match in place, so that only the names look edited.
+    let base = "dev:\n  t\n  x\nprod:\n  t\n  x\n";
+    let swapped = "prod:\n  t\n  x\ndev:\n  t\n  x\n";
+    let edited = "dev:\n  t\n  x\nprod:\n  f\n  x\n";
+    assert_eq!(merge(base, swapped, edited), None);
+    assert_eq!(merge(base, edited, swapped), None);
 }
