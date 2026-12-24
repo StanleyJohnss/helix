@@ -788,6 +788,9 @@ async fn astra_reads_again_before_editing_a_place_that_may_have_moved() -> Resul
     }
     let (_tmp, app, r) = setup().await?;
     let path = file(&r.cwd, "plan.md", "alpha\nbeta\n");
+    let unread = json!({"op":"edit","path":path,"changes":[{"at":"line=1","text":"x"}]});
+    let unread = ask(&app, &r, unread).await.unwrap_err();
+    assert!(unread.to_string().contains("first"), "{unread}");
     ask(&app, &r, json!({"op":"read","path":path})).await?;
     fs::write(&path, "new\nalpha\nbeta\n")?;
     let line = json!({"op":"edit","path":path,"changes":[{"at":"line=2","text":"BETA"}]});
@@ -827,6 +830,8 @@ async fn attached_documents_send_their_start_and_stay_where_they_are() -> Result
     let created = call(&app, "chat.start", args).await?;
     let db = app.db.lock();
     let r = Run::get(&db, required(&created, "run")?)?;
+    let seen = app.documents.seen(&r.thread, &report);
+    assert_eq!(seen, Some(digest(fs::read(&report)?)));
     let input = r.history(&db, &app.root).input()?;
     let texts: Vec<_> = input[0]["content"]
         .as_array()

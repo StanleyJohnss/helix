@@ -706,6 +706,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         return Ok(json!({"run":id,"thread":thread}));
     }
     let source = uploads::record(&r, db, &app.root, "initial", text, &files, &selected)?;
+    uploads::seen(app, &r.thread, &files);
     // Run::get reads the speed back from this message for the whole task.
     let (names, paths) = uploads::listed(&files);
     let mut data = json!({"source_id":source,"files":names,"paths":paths,

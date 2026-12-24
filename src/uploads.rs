@@ -148,6 +148,17 @@ pub fn listed(files: &[Upload]) -> (Vec<&str>, Vec<&Path>) {
     )
 }
 
+/// The model sees these contents, so its first edit counts places from them.
+pub fn seen(app: &Service, thread: &str, files: &[Upload]) {
+    for file in files {
+        if let Some(bytes) = &file.body
+            && document(&file.path, bytes).is_some()
+        {
+            app.documents.saw(thread, &file.path, &digest(bytes));
+        }
+    }
+}
+
 fn preview(content: &str, id: &str) -> String {
     if content.len() <= PREVIEW {
         return content.to_owned();
@@ -270,6 +281,7 @@ pub fn include(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let key = format!("signal:{source}");
     let id = record(r, db, &app.root, &key, text, &files, selected)?;
+    seen(app, &r.thread, &files);
     discard(db, &r.id, source)?;
     Ok(id)
 }

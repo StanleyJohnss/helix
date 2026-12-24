@@ -407,6 +407,19 @@ impl Ctx<'_> {
             })
         };
         let prefix = source.rfind('!').map_or("", |i| &source[..=i]);
+        // Both ends of a fixed range can be deleted with nothing left between.
+        let gone = |a: Option<(u32, bool)>, b: Option<(u32, bool)>, by: Option<&Axis>, max| {
+            let (Some((a, true)), Some((b, true)), Some(by)) = (a, b, by) else {
+                return false;
+            };
+            by.span(a.min(b), a.max(b), max).is_none()
+        };
+        if let Some(b) = r.b
+            && (gone(r.a.row, b.row, other.map(|m| &m.rows), ROWS)
+                || gone(r.a.col, b.col, other.map(|m| &m.cols), COLS))
+        {
+            return format!("{prefix}#REF!");
+        }
         let first = corner(r.a, false);
         let second = r.b.map(|b| corner(b, true));
         match (first, second) {

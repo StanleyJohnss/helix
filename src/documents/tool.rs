@@ -349,6 +349,11 @@ impl Call {
         // Words are found where they are now. A location counts from what was read.
         let seen = self.app.documents.seen(&self.run.thread, &path);
         let placed = changes.iter().any(|c| c.at.is_some() && c.find.is_none());
+        // Also after a restart: places in older messages may be out of date.
+        ensure!(
+            !placed || seen.is_some(),
+            "Read this document first, so the locations you use are current."
+        );
         let known = seen.is_none() || seen == super::read(&path).ok().map(|b| digest(&b));
         let reply = edit(
             &self.app,

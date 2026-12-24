@@ -153,6 +153,20 @@ fn rules_keep_their_relative_offsets() {
             "B3&gt;$D$3+Other!A2",
         ),
         (
+            "B2:B4",
+            "COUNTIF($A$5:$A$10,B2)&gt;0",
+            json!({"at": "cells=Data!5:10", "delete": true}),
+            "B2:B4",
+            "COUNTIF(#REF!,B2)&gt;0",
+        ),
+        (
+            "B2:B4",
+            "COUNTIF($A$5:$A$10,B2)&gt;0",
+            json!({"at": "cells=Data!8:12", "delete": true}),
+            "B2:B4",
+            "COUNTIF($A$5:$A$7,B2)&gt;0",
+        ),
+        (
             "B2:D2",
             "B2&gt;A2",
             json!({"at": "cells=Data!B:B", "insert": "before"}),

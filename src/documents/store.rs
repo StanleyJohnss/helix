@@ -88,7 +88,7 @@ impl Documents {
     /// Remember what a chat has seen. True when it saw something else before.
     pub fn saw(&self, thread: &str, path: &Path, digest: &str) -> bool {
         let mut read = self.read.lock();
-        // A forgotten file only skips the check for its next edit.
+        // A forgotten file only has to be read again.
         if read.len() >= 4096 {
             read.clear();
         }
