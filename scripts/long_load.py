@@ -64,7 +64,9 @@ def measure(home, parallel):
                 previous = delta["cursor"]
 
         tasks = [tool("agent", task=f"Inspect {i}", budget=4) for i in range(20)]
-        prompt = "fixture:" + json.dumps([tasks + [tool("wait", **{"for": "child"})], ["Done"]])
+        # The default limit is lower than the 20 agents of this workload.
+        limit = [tool("config", op="set", max_subagents=20)]
+        prompt = "fixture:" + json.dumps([limit, tasks + [tool("wait", **{"for": "child"})], ["Done"]])
         threads = [thread]
         if parallel:
             for i in range(4):

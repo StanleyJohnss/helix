@@ -710,7 +710,9 @@ fn lossless(text: &str, value: &Value) -> bool {
             .split(|c: char| !matches!(c, '0'..='9' | '+' | '-' | '.' | 'e' | 'E'))
             .filter(|word| word.contains(|c: char| c.is_ascii_digit()))
             .all(|number| {
-                serde_json::from_str::<Value>(number).is_ok_and(|n| n.to_string() == number)
+                serde_json::from_str::<Value>(number)
+                    .and_then(|n| serde_json::to_string(&n))
+                    .is_ok_and(|text| text == number)
             })
 }
 

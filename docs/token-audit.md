@@ -53,6 +53,7 @@ About 8.3 KB: instructions 2,143 bytes, tool definitions 5,788, envelope 307, an
 - **MCP results sent twice.** The model receives structured content once. A text part is replaced by `[Same as structuredContent]` only if it is the same JSON and parsing loses nothing. Text with numbers beyond double precision or repeated keys stays. Code Mode scripts receive the whole result. The timeline is unchanged and keeps up to 16 KiB.
 - **Long agent answers cut.** The result still includes the first 8 KiB. Beyond that the complete answer is archived with the agent's files and the result has a `source_id`, which the parent can pass to `memory read`. This also covers agents that fail or are stopped after answering.
 - **Browser check.** `check.py --access` did not compile, because it left out the file that defines `HelixDocumentAddress`.
+- **Long load check.** `long_load.py` asks for 20 agents and timed out, because the default limit is four. It now raises the limit in its temporary home.
 
 ## Tools
 
