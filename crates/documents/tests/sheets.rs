@@ -714,3 +714,22 @@ fn damaged_input_is_an_error_not_a_crash() {
         try_all(&pack(&list));
     }
 }
+
+#[test]
+fn legacy_encodings_open_through_the_public_interface() {
+    let source = "Имя;Сумма\r\nАнна;5\r\n";
+    let utf16: Vec<u8> = std::iter::once(0xfeff)
+        .chain(source.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let cp1251 = encoding_rs::WINDOWS_1251.encode(source).0.into_owned();
+    let path = Path::new("/tmp/Траты.csv");
+    for bytes in [utf16, cp1251] {
+        assert_eq!(kind(path, &bytes), Kind::Csv);
+        let model = open(path, &bytes).unwrap().model;
+        assert_eq!(model["sheets"][0]["cells"]["A2"]["text"], "Анна");
+        let out = edit(path, &bytes, &changes(json!([{"at": "cells=A2", "value": "Яна"}]))).unwrap();
+        assert_eq!(cell(&open(path, &out).unwrap().model, 0, "A2")["text"], "Яна");
+        assert_eq!(out.len(), bytes.len() - if bytes[0] == 0xff { 2 } else { 1 });
+    }
+}
