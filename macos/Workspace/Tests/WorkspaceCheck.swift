@@ -1416,6 +1416,9 @@ private struct Failure: LocalizedError {
         let typed = ["1.50", "1,234", "12%", "TRUE", " x ", "1e5"]
         let kept = try await run(web, "return \(typed).map(text => V.view.value(text).value)") as? [Any]
         try require(kept as? [String] == typed, "delimited values \(kept ?? [])")
+        // The service takes one leading apostrophe off.
+        let quoted = try await run(web, "return V.view.value(`'05`).value") as? String
+        try require(quoted == "''05", "leading apostrophe \(quoted ?? "")")
         let source = try await run(web, "V.view.decimal = ','; return V.view.source({ v: 1.5, t: 'n', text: '1.5' })") as? String
         try require(source == "1.5", "delimited source \(source ?? "")")
     }

@@ -715,7 +715,8 @@ V.views.sheet = {
   /// What the user typed as a value, the way a spreadsheet reads it.
   value(text) {
     // A delimited file has no types: what was typed is what it holds.
-    if (this.model.kind === 'csv') return { value: text || null }
+    // A leading apostrophe is part of the file here. The service takes one off.
+    if (this.model.kind === 'csv') return { value: text.startsWith("'") ? "'" + text : text || null }
     const plain = text.trim()
     if (!plain) return { value: null }
     if (plain.startsWith('=') && plain.length > 1) return { formula: plain }
