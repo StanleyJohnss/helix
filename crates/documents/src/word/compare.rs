@@ -15,14 +15,21 @@ struct Side {
     /// The text `edit` sees, without object markers.
     text: String,
     /// The text between one object marker and the next, in every paragraph.
+    /// `UNMARKED` stands for an object without a marker.
     stretches: Vec<String>,
     markers: Vec<String>,
+    /// How long each paragraph is, which tells a new paragraph from a line
+    /// break.
+    lengths: Vec<usize>,
     /// What pictures, notes and equations hold, which no text change brings
     /// back.
     objects: String,
-    /// Where the links lead.
-    links: Vec<String>,
+    /// Where the links lead, and the text each covers.
+    links: Vec<(String, String)>,
 }
+
+/// Where a page break or text box sits. XML 1.0 text can't hold it.
+const UNMARKED: char = '\u{1}';
 
 impl Side {
     /// This text with the objects named as `other`, the version being edited,
@@ -35,13 +42,26 @@ impl Side {
                 out.push_str(other.markers.get(i).map_or("", String::as_str));
             }
         }
-        out
+        out.replace(UNMARKED, "")
     }
 
     fn restores(&self, new: &Side) -> bool {
-        self.stretches != new.stretches && self.objects == new.objects && self.links == new.links
+        let targets = |s: &Side| s.links.iter().map(|l| l.0.clone()).collect::<Vec<_>>();
+        self.stretches != new.stretches
+            && self.objects == new.objects
+            && targets(self) == targets(new)
+    }
+
+    /// Whether only making a text change can tell if it brings this back.
+    fn unsure(&self, new: &Side) -> bool {
+        let loose =
+            |s: &Side| s.text.contains('\n') || s.stretches.iter().any(|t| t.contains(UNMARKED));
+        loose(self) || loose(new) || self.links != new.links
     }
 }
+
+/// Row and column of a cell, or none for a paragraph.
+type CellAt = Option<(usize, usize)>;
 
 struct Cell {
     at: (usize, usize),
@@ -148,6 +168,7 @@ impl<'a, 'd> Targets<'a, 'd> {
             text: String::new(),
             stretches: vec![String::new()],
             markers: Vec::new(),
+            lengths: Vec::new(),
             objects: String::new(),
             links: Vec::new(),
         };
@@ -160,13 +181,19 @@ impl<'a, 'd> Targets<'a, 'd> {
             }
             let para = Para::read(paragraph, Dialect::Word);
             side.text.push_str(&para.text);
+            side.lengths.push(para.text.len());
             let mut link = None;
             for atom in &para.atoms {
                 if let Some(node) = atom.link
                     && link != Some(node.span.start)
                 {
                     link = Some(node.span.start);
-                    side.links.push(self.link(node));
+                    side.links.push((self.link(node), String::new()));
+                }
+                if atom.link.is_some()
+                    && let Some((_, covered)) = side.links.last_mut()
+                {
+                    covered.push_str(&para.text[atom.range.clone()]);
                 }
                 if atom.kind != Kind::Object {
                     if let Some(last) = side.stretches.last_mut() {
@@ -178,6 +205,8 @@ impl<'a, 'd> Targets<'a, 'd> {
                 if !marker.is_empty() {
                     side.markers.push(marker);
                     side.stretches.push(String::new());
+                } else if let Some(last) = side.stretches.last_mut() {
+                    last.push(UNMARKED);
                 }
                 let note = atom
                     .node
@@ -536,24 +565,91 @@ fn text_change(at: String, text: &str) -> Change {
     }
 }
 
-fn changed(old: &Entry, new: &Entry, n: usize, out: &mut Vec<Difference>) {
-    let difference = |at: String, label: String, old: &Side, new: &Side, restores: bool| {
-        let revert = restores.then(|| text_change(at.clone(), &old.typed(new)));
-        Difference {
+/// An undo to try out: its difference, the text it should bring back, and where.
+struct Trial<'e> {
+    difference: usize,
+    old: &'e Side,
+    block: usize,
+    cell: CellAt,
+}
+
+/// Drops each undo that would not put unmarked objects, links and paragraph
+/// breaks back where they were. All are made on one copy, since loading the
+/// document for each would be slow.
+fn try_out(after: &[u8], trials: &[Trial], out: &mut [Difference]) {
+    let kept = |trials: &[Trial], out: &[Difference]| -> Result<Vec<bool>> {
+        let changes: Vec<Change> = trials
+            .iter()
+            .filter_map(|t| out[t.difference].revert.clone())
+            .collect();
+        let copy = super::edit::apply(after, &changes)?;
+        let doc = Doc::load(&copy)?;
+        let mut targets = Targets::new(&doc)?;
+        let blocks = doc.blocks()?;
+        Ok(trials
+            .iter()
+            .map(|t| {
+                let node = blocks.get(t.block).copied().and_then(|b| match t.cell {
+                    Some((row, column)) => super::cell_at(b, row, column).ok(),
+                    None => Some(b),
+                });
+                node.is_some_and(|node| {
+                    let back = targets.side(node);
+                    back.stretches == t.old.stretches
+                        && back.lengths == t.old.lengths
+                        && back.links == t.old.links
+                })
+            })
+            .collect())
+    };
+    if trials.is_empty() {
+        return;
+    }
+    // If one of them is refused, a few can still be tried alone.
+    let kept = kept(trials, out).unwrap_or_else(|_| {
+        (0..trials.len())
+            .map(|i| i < 20 && matches!(kept(&trials[i..=i], out).as_deref(), Ok([true])))
+            .collect()
+    });
+    for (trial, kept) in trials.iter().zip(kept) {
+        if !kept {
+            out[trial.difference].revert = None;
+        }
+    }
+}
+
+fn changed<'e>(
+    old: &'e Entry,
+    new: &Entry,
+    n: usize,
+    trials: &mut Vec<Trial<'e>>,
+    out: &mut Vec<Difference>,
+) {
+    let mut push = |cell: CellAt, label: String, old: &'e Side, new: &Side, restores: bool| {
+        let at = at(n, cell);
+        if restores && old.unsure(new) {
+            trials.push(Trial {
+                difference: out.len(),
+                old,
+                block: n,
+                cell,
+            });
+        }
+        out.push(Difference {
+            revert: restores.then(|| text_change(at.clone(), &old.typed(new))),
             at,
             change: "changed",
             before: Some(old.text.clone()),
             after: Some(new.text.clone()),
             label,
-            revert,
-        }
+        });
     };
     if old.table && new.table {
         let same_shape = old.cells.len() == new.cells.len()
             && old.cells.iter().zip(&new.cells).all(|(a, b)| a.at == b.at);
         if !same_shape {
             let label = format!("Table {}", n + 1);
-            out.push(difference(at(n, None), label, &old.side, &new.side, false));
+            push(None, label, &old.side, &new.side, false);
             return;
         }
         for (before, after) in old.cells.iter().zip(&new.cells) {
@@ -562,20 +658,14 @@ fn changed(old: &Entry, new: &Entry, n: usize, out: &mut Vec<Difference>) {
                 let (row, column) = before.at;
                 let label = format!("Table {} · R{row}C{column}", n + 1);
                 let restores = after.simple && a.restores(b);
-                out.push(difference(at(n, Some(before.at)), label, a, b, restores));
+                push(Some(before.at), label, a, b, restores);
             }
         }
         return;
     }
     let label = format!("Paragraph {}", n + 1);
     let restores = !new.boxed && old.side.restores(&new.side);
-    out.push(difference(
-        at(n, None),
-        label,
-        &old.side,
-        &new.side,
-        restores,
-    ));
+    push(None, label, &old.side, &new.side, restores);
 }
 
 pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
@@ -588,11 +678,18 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
             .map(|e| {
                 let side = &e.side;
                 let text = side.stretches.join("\u{0}");
-                format!("{}:{}:{text}", u8::from(e.table), side.objects)
+                // Which cell holds what, since a table's text runs together.
+                let cells: String = e
+                    .cells
+                    .iter()
+                    .map(|c| format!("{:?}{:?}", c.at, c.side.stretches))
+                    .collect();
+                format!("{}:{}:{text}:{cells}", u8::from(e.table), side.objects)
             })
             .collect::<Vec<_>>()
     };
     let mut out = Vec::new();
+    let mut trials = Vec::new();
     for op in diff_ops(similar::Algorithm::Myers, &keys(&old), &keys(&new)) {
         let (a, b) = (op.old_range(), op.new_range());
         if matches!(op, DiffOp::Equal { .. }) {
@@ -613,7 +710,7 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
         let pairs = pair(&old[a.clone()], &new[b.clone()]);
         for &(i, j) in &pairs {
             let n = b.start + j;
-            changed(&old[a.start + i], &new[n], n, &mut out);
+            changed(&old[a.start + i], &new[n], n, &mut trials, &mut out);
         }
         for i in 0..a.len() {
             if pairs.iter().any(|p| p.0 == i) {
@@ -668,5 +765,6 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
             });
         }
     }
+    try_out(after, &trials, &mut out);
     Ok(out)
 }

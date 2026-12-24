@@ -498,7 +498,16 @@ pub fn rewrite(
         if new.is_empty() {
             continue;
         }
-        if let Some(&first) = replaced.first() {
+        if !replaced.is_empty() {
+            // Text that takes the place of more than a link or field goes
+            // outside of it.
+            let free: Vec<usize> = replaced
+                .iter()
+                .copied()
+                .filter(|&i| para.atoms[i].bound.is_none())
+                .collect();
+            let replaced = if free.is_empty() { replaced } else { free };
+            let first = replaced[0];
             // The new text takes what all replaced runs have in common.
             let sets: Vec<Vec<&str>> = replaced
                 .iter()

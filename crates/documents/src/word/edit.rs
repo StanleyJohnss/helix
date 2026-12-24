@@ -41,7 +41,9 @@ struct Named {
 
 impl Named {
     /// Whether `text[range]` can be the viewer's string for this object. Text
-    /// that holds the marker isn't the viewer's. A number stands for a note
+    /// that holds the marker isn't the viewer's. An equation is not part of a
+    /// word, unless the word is the one that stood next to it. A note's number
+    /// stands for a note
     /// only where it still has one of its neighbours, and never as part of a
     /// longer number that was typed.
     fn viewed_at(&self, text: &str, range: &Range<usize>) -> bool {
@@ -52,13 +54,17 @@ impl Named {
         {
             return false;
         }
-        if !word.bytes().all(|b| b.is_ascii_digit()) {
-            return true;
-        }
-        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
         let (head, tail) = (&text[..range.start], &text[range.end..]);
         let before = !self.before.is_empty() && head.ends_with(&self.before);
         let after = !self.after.is_empty() && tail.starts_with(&self.after);
+        if !self.marker.starts_with("[^") {
+            let part = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+            let joins_before =
+                part(word.chars().next()) && part(head.chars().next_back()) && !before;
+            let joins_after = part(word.chars().next_back()) && part(tail.chars().next()) && !after;
+            return !joins_before && !joins_after;
+        }
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
         // A number set off by a space wasn't a note that followed a word.
         let spaced = |s: &str| s.ends_with(char::is_whitespace);
         if !before && !after && spaced(head) && !self.before.is_empty() && !spaced(&self.before) {
@@ -147,12 +153,10 @@ fn align(para: &Para, objects: &[Named], text: &str) -> Vec<(usize, Range<usize>
     }
     let stretch = &para.text[done..];
     old.extend(apart(stretch).into_iter().map(|r| Item::Word(&stretch[r])));
-    // In the new text a number splits from what it is glued to only where it
-    // can stand for a note.
+    // In the new text a viewed string splits from what it is glued to only
+    // where it can stand for its object.
     let new = pieces(text, &whole, |string, range| {
-        markers.contains(&string)
-            || !string.bytes().all(|b| b.is_ascii_digit())
-            || objects.iter().any(|o| o.viewed_at(text, range))
+        markers.contains(&string) || objects.iter().any(|o| o.viewed_at(text, range))
     });
     let weight = |item: &Item, range: &Range<usize>| -> u64 {
         let word = &text[range.clone()];

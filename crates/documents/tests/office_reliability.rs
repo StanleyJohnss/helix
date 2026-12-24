@@ -965,6 +965,99 @@ fn a_new_slide_id_is_above_the_ids_sections_list() {
     );
 }
 
+#[test]
+fn an_equation_is_not_found_inside_a_word() {
+    for (letter, old, new) in [
+        ("x", "Let ", "Let the maximum be"),
+        ("a", "The rate ", "The value is fixed"),
+    ] {
+        let equation = MATH.replace("x=1", letter);
+        let rest = if letter == "x" { " be" } else { " is fixed" };
+        let body = format!("{}{equation}{}", run(old), run(rest));
+        let out = set(&line(&body), "p=1", new);
+        assert_eq!(own(&out), new, "{}", first(&out));
+    }
+}
+
+const BOLD_PAGE: &str = "<w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">Page </w:t></w:r>";
+
+#[test]
+fn replacing_text_across_a_field_or_link_writes_outside_it() {
+    for (tag, open) in [
+        ("w:fldSimple", "<w:fldSimple w:instr=\"PAGE\">"),
+        ("w:hyperlink", "<w:hyperlink w:anchor=\"a\">"),
+    ] {
+        let body = format!("{BOLD_PAGE}{open}{}</{tag}>", run("7"));
+        let out = set(&line(&body), "p=1", "None");
+        assert_eq!(own(&out), "None");
+        let xml = part(&out, "word/document.xml");
+        let inside = xml.split_once(&format!("<{tag}")).unwrap().1;
+        let inside = inside.split_once(&format!("</{tag}>")).unwrap().0;
+        assert!(!inside.contains("None"), "{xml}");
+    }
+
+    let path = Path::new("a.pptx");
+    let deck = create(
+        path,
+        &json!({"slides": [{"title": "T", "body": "b"}]}),
+        &no_images,
+    )
+    .unwrap();
+    let slide = part(&deck, "ppt/slides/slide1.xml").replace(
+        "<a:r><a:rPr lang=\"en-US\"></a:rPr><a:t>b</a:t></a:r>",
+        "<a:r><a:rPr b=\"1\"/><a:t>Page </a:t></a:r><a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}\" type=\"slidenum\"><a:t>7</a:t></a:fld>",
+    );
+    assert!(slide.contains("slidenum"), "{slide}");
+    let deck = with(&deck, &[("ppt/slides/slide1.xml", &slide)]);
+    let typed = json!({"at": "slide=1&shape=3", "text": "None"});
+    let out = edit(path, &deck, &[change(typed)]).unwrap();
+    let slide = part(&out, "ppt/slides/slide1.xml");
+    let field = slide.split_once("<a:fld").unwrap().1;
+    let field = field.split_once("</a:fld>").unwrap().0;
+    assert!(!field.contains("None") && slide.contains("None"), "{slide}");
+}
+
+#[test]
+fn an_undo_does_not_leave_a_link_without_its_text() {
+    let link = format!("<w:hyperlink w:anchor=\"a\">{}</w:hyperlink>", run("site"));
+    let before = line(&format!("{}{link}{}", run("See "), run(" now")));
+    let after = set(&before, "p=1", "See  now");
+    assert_eq!(honest(&before, &after), 0);
+    // Other words inside the link can be undone.
+    let after = set(&before, "p=1", "See page now");
+    assert_eq!(honest(&before, &after), 1);
+}
+
+#[test]
+fn compare_sees_text_that_moves_between_cells_or_across_a_page_break() {
+    let p = |t: &str| format!("<w:p>{}</w:p>", run(t));
+    let cell = |body: String| format!("<w:tc>{body}</w:tc>");
+    let table = |rows: &[String]| {
+        let rows: String = rows.iter().map(|r| format!("<w:tr>{r}</w:tr>")).collect();
+        word(&format!("<w:tbl>{rows}</w:tbl><w:p/>"))
+    };
+    let split = |a: String, b: String| table(&[cell(a) + &cell(b)]);
+    // One cell loses its second paragraph to the other. Undo joins text into a
+    // cell of one paragraph with a line break, so only the other cell offers it.
+    let before = split(p("a"), p("b") + &p("c"));
+    let after = split(p("a") + &p("b"), p("c"));
+    let differences = compare(docx(), &before, &after).unwrap();
+    let offered: Vec<bool> = differences.iter().map(|d| d.revert.is_some()).collect();
+    assert_eq!(offered, [true, false]);
+    let back = reverted(docx(), &before, &after);
+    assert_eq!(compare(docx(), &before, &back).unwrap().len(), 1);
+    let down = table(&[cell(p("a")), cell(p("b"))]);
+    assert_eq!(honest(&split(p("a"), p("b")), &down), 0);
+
+    let broken = |a: &str, b: &str| {
+        line(&format!(
+            "<w:r><w:t>{a}</w:t><w:br w:type=\"page\"/><w:t>{b}</w:t></w:r>"
+        ))
+    };
+    assert_eq!(honest(&broken("a", "b"), &broken("ab", "")), 0);
+    assert_eq!(honest(&broken("one ", "two"), &broken("one ", "six")), 1);
+}
+
 /// A paragraph of text with objects in it, some sharing a run with text.
 fn around(objects: &[usize], text: &[String], shared: &[bool]) -> Vec<u8> {
     let drawing = picture("p");
@@ -986,7 +1079,9 @@ fn around(objects: &[usize], text: &[String], shared: &[bool]) -> Vec<u8> {
                 open.clear();
             }
             None => {
-                body += &format!("<w:r>{open}</w:r>{MATH}");
+                let letters = ["x=1", "a", "x"][object - inner.len()];
+                let equation = MATH.replace("x=1", letters);
+                body += &format!("<w:r>{open}</w:r>{equation}");
                 open.clear();
             }
         }
@@ -1033,6 +1128,7 @@ const AROUND: &[&str] = &[
     "\u{f8ff} ",
     "profit",
     ".",
+    "maximum ",
 ];
 
 #[test]
@@ -1045,7 +1141,7 @@ fn seeded_text_around_objects_is_kept_in_all_three_forms() {
         let mut seed = Seed(start);
         let mut objects = Vec::new();
         for _ in 0..1 + seed.below(3) {
-            let object = seed.below(5);
+            let object = seed.below(7);
             if !objects.contains(&object) {
                 objects.push(object);
             }
@@ -1068,6 +1164,14 @@ fn seeded_text_around_objects_is_kept_in_all_three_forms() {
                     // longer number in the old viewer's text.
                     if form == "viewer" {
                         *stretch = stretch.replace("2020", "year").replace("10", "ten");
+                        // An equation is only found apart from new words.
+                        let beside = |n: usize| objects.get(n).is_some_and(|&o| o >= 4);
+                        if i > 0 && beside(i - 1) {
+                            stretch.insert(0, ' ');
+                        }
+                        if beside(i) {
+                            stretch.push(' ');
+                        }
                     }
                 }
             }
@@ -1086,4 +1190,20 @@ fn seeded_text_around_objects_is_kept_in_all_three_forms() {
             }
         }
     }
+}
+
+#[test]
+fn many_undos_that_need_trying_out_take_one_copy() {
+    let many = |word_: &str| {
+        let body: String = (0..3000)
+            .map(|i| {
+                format!("<w:p><w:r><w:t>{word_} {i}</w:t><w:br/><w:t>rest {i}</w:t></w:r></w:p>")
+            })
+            .collect();
+        word(&body)
+    };
+    let start = std::time::Instant::now();
+    assert_eq!(honest(&many("old"), &many("new")), 3000);
+    // One copy for each would take minutes.
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
