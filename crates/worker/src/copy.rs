@@ -1097,6 +1097,13 @@ fn exchange(dir: &OwnedFd, name: &OsStr, old: Option<&Content>, next: Next) -> R
         Some(_) => rename_at(dir, &tmp, name, flags),
         None => rename_at(dir, name, &tmp, flags),
     };
+    // Without an exchange only this check protects a late save.
+    if let (Some(old), Some(_)) = (old, &new)
+        && !old.at(dir, name)
+    {
+        let _ = unlink_at(dir, &tmp, 0);
+        bail!(CONFLICT);
+    }
     let discard_new = || {
         if new.as_ref().is_some_and(|new| new.at(dir, &tmp)) {
             let _ = unlink_at(dir, &tmp, 0);
@@ -1124,6 +1131,10 @@ fn exchange(dir: &OwnedFd, name: &OsStr, old: Option<&Content>, next: Next) -> R
     let Some(old) = old else {
         return Ok(());
     };
+    // FAT reports success for an exchange but replaces the file.
+    if new.is_some() && stat_at(dir, &tmp)?.is_none() {
+        return Ok(());
+    }
     if old.at(dir, &tmp) {
         return unlink_at(dir, &tmp, 0);
     }
@@ -1346,6 +1357,60 @@ mod tests {
             .iter()
             .map(|c| (c.path.clone(), c.digest.clone()))
             .collect()
+    }
+
+    /// Only APFS exchanges two files. FAT reports success and replaces one.
+    #[test]
+    fn apply_works_on_external_volumes() {
+        struct Volume(PathBuf);
+        impl Drop for Volume {
+            fn drop(&mut self) {
+                let _ = hdiutil(&["detach", "-quiet", "-force"], &self.0);
+            }
+        }
+        fn hdiutil(args: &[&str], path: &Path) -> bool {
+            std::process::Command::new("/usr/bin/hdiutil")
+                .args(args)
+                .arg(path)
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        for kind in ["MS-DOS", "ExFAT", "HFS+"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (image, disk) = (root.join("disk.dmg"), root.join("disk"));
+            fs::create_dir(&disk).unwrap();
+            let new = ["create", "-quiet", "-size", "20m", "-fs", kind];
+            assert!(hdiutil(&new, &image), "{kind}");
+            let mount = ["attach", "-quiet", "-nobrowse", "-mountpoint"];
+            let mount = [&mount[..], &[disk.to_str().unwrap()]].concat();
+            assert!(hdiutil(&mount, &image), "{kind}");
+            let _volume = Volume(disk.clone());
+            let layout = Layout {
+                original: disk.join("original"),
+                base: root.join("store/base"),
+                work: root.join("store/workspace"),
+            };
+            fs::create_dir(&layout.original).unwrap();
+            fs::write(layout.original.join("edited"), "first").unwrap();
+            fs::write(layout.original.join("deleted"), "old").unwrap();
+            create(&layout).unwrap();
+            fs::write(layout.work.join("edited"), "second").unwrap();
+            fs::write(layout.work.join("added"), "new").unwrap();
+            fs::remove_file(layout.work.join("deleted")).unwrap();
+            let files: Vec<_> = changes(&layout)
+                .unwrap()
+                .0
+                .iter()
+                .map(|c| (c.path.clone(), c.digest.clone()))
+                .collect();
+            let result = apply(&layout, &files).unwrap();
+            assert!(result.skipped.is_empty(), "{kind}: {result:?} {files:?}");
+            let read = |name: &str| fs::read_to_string(layout.original.join(name)).ok();
+            assert_eq!(read("edited").as_deref(), Some("second"), "{kind}");
+            assert_eq!(read("added").as_deref(), Some("new"), "{kind}");
+            assert_eq!(read("deleted"), None, "{kind}");
+        }
     }
 
     #[test]
