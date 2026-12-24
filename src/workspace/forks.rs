@@ -360,14 +360,15 @@ pub async fn publish(app: &App, id: &str) -> Result<()> {
         Err(e) => return Err(e),
     };
     details["fork"] = json!(run.fork);
-    app.transaction(|db| {
+    runtime::settle(app, |db| {
         if db.execute(
             "UPDATE runs SET fork_pending=0 WHERE id=? AND fork_pending",
             [id],
         )? == 1
         {
-            store::child_result(db, id, details)?;
+            store::child_result(db, id, details.clone())?;
         }
         Ok(())
     })
+    .await
 }

@@ -215,3 +215,25 @@ async fn rewind_is_refused_while_work_is_active() -> Result<()> {
     chat.stopped(&third.id).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn an_undo_that_was_not_saved_can_be_tried_again() -> Result<()> {
+    let (chat, _first, second) = two_turns().await?;
+    let event = chat.event_id(&second.id)?;
+    let args = json!({"thread":chat.thread,"event":event});
+    let done = chat.command("rewind.apply", args).await?;
+    let undo = json!({"id":done["id"]});
+    // The transaction fails after the turns have moved and before its commit.
+    chat.app.db.lock().execute_batch(
+        "CREATE TEMP TRIGGER refuse BEFORE UPDATE OF cursor ON run_edits WHEN OLD.cursor=-1 AND NEW.cursor>0 BEGIN SELECT RAISE(ABORT,'refused'); END",
+    )?;
+    assert!(chat.command("rewind.undo", undo.clone()).await.is_err());
+    chat.app
+        .db
+        .lock()
+        .execute_batch("DROP TRIGGER temp.refuse")?;
+    chat.command("rewind.undo", undo).await?;
+    let runs = "SELECT count(*) FROM runs WHERE thread=?";
+    assert_eq!(chat.count(runs, &chat.thread)?, 2);
+    Ok(())
+}

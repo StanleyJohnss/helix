@@ -62,8 +62,16 @@ fn assign(db: &Connection, home: &Path, legacy: &Path, run: &str, at: i64) -> Re
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some((token, identity)) = registration {
-        return registered(home, legacy, &token, &identity);
+    if let Some((token, identity)) = &registration {
+        // A command may delete the whole folder as its own cleanup.
+        let gone = [home, legacy].iter().all(|root| {
+            std::fs::symlink_metadata(root.join("scratch").join(token))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        });
+        if !gone {
+            return registered(home, legacy, token, identity);
+        }
+        db.execute("DELETE FROM scratch_spaces WHERE run=?", [run])?;
     }
     let token = uuid();
     let space = Scratch::create(home, &token).context("Cannot create scratch folder")?;
@@ -257,6 +265,28 @@ mod tests {
         assert!(space.path().starts_with(root.join("scratch")));
         fs::write(space.path().join("temp"), "cache")?;
         Ok(space.path().to_path_buf())
+    }
+
+    #[test]
+    fn a_deleted_folder_is_replaced_for_the_same_run() -> Result<()> {
+        let (_temp, root, db) = setup()?;
+        let home = root.join(".helix");
+        fs::create_dir(&home)?;
+        let db = db.lock();
+        let first = start(&db, &home, "run", None)?;
+        fs::remove_dir_all(&first)?;
+        let second = assign(&db, &home, &root, "run", CHECK)?;
+        assert!(second.path().is_dir() && second.path() != first);
+        assert_eq!(fs::read_dir(second.path())?.count(), 0);
+        assert_eq!(
+            assign(&db, &home, &root, "run", CHECK)?.identity(),
+            second.identity()
+        );
+        // Something else in its place is still refused.
+        fs::remove_dir_all(second.path())?;
+        fs::create_dir(second.path())?;
+        assert!(assign(&db, &home, &root, "run", CHECK).is_err());
+        Ok(())
     }
 
     #[test]

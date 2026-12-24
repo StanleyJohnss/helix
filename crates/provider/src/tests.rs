@@ -829,6 +829,27 @@ async fn no_replay_after_the_first_stream_event_even_without_text() -> Result<()
 }
 
 #[tokio::test]
+async fn throttling_inside_a_stream_is_an_interruption_and_a_plan_limit_is_not() -> Result<()> {
+    for (code, expected) in [
+        ("rate_limit_exceeded", Some(Interruption::Midway)),
+        ("insufficient_quota", None),
+    ] {
+        let (_root, server, provider, account) = fixture().await?;
+        server.models();
+        server.events(&[
+            json!({"type":"response.created","response":{"output":[]}}),
+            json!({"type":"response.failed","response":{"error":{"code":code}}}),
+        ]);
+        let error = run(&provider, &account, json!({"input":[]}))
+            .await
+            .unwrap_err();
+        assert_eq!(interruption(&error), expected, "{code}: {error}");
+        assert_eq!(provider.status()["usage"]["requests"], 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_http_failure_reporting_usage_is_charged_once_and_never_replayed() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
     server.models();

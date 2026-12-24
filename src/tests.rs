@@ -2422,6 +2422,83 @@ async fn play(script: Value) -> Result<(tempfile::TempDir, App, Run)> {
     Ok((tmp, app, run))
 }
 
+/// Let `work` reach its end while the database refuses writes, as on a full disk.
+async fn finish_without_writes(app: &App, go: PathBuf, settled: impl Fn() -> bool) -> Result<()> {
+    app.db.lock().pragma_update(None, "query_only", true)?;
+    std::fs::write(go, b"")?;
+    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+        while !settled() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    app.db.lock().pragma_update(None, "query_only", false)?;
+    Ok(())
+}
+
+const HELD: &str = "touch started; while [ ! -e go ]; do sleep 0.05; done; echo done";
+
+async fn exists(path: PathBuf) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("The command did not start")
+}
+
+#[tokio::test]
+async fn a_run_settles_once_the_database_accepts_writes_again() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let script = json!([[{"name":"workspace","args":{"op":"bash","command":HELD}}]]);
+    let args = json!({"thread":uuid(),"text":format!("fixture:{script}")});
+    let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
+    let run = Run::get(&app.db.lock(), required(&started, "run")?)?;
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    exists(run.cwd.join("started")).await?;
+    let service = app.clone();
+    finish_without_writes(&app, run.cwd.join("go"), move || {
+        service.active.lock().is_empty()
+    })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while Run::get(&app.db.lock(), &run.id).unwrap().status == "running" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("The run kept its slot without a driver")?;
+    assert_eq!(Run::get(&app.db.lock(), &run.id)?.status, "failed");
+    dispatch.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_background_result_is_stored_once_the_database_accepts_writes_again() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let receipt = workspace(
+        &app,
+        &r,
+        json!({"op":"bash","command":HELD,"background":true}),
+    )
+    .await?;
+    exists(r.cwd.join("started")).await?;
+    let service = app.clone();
+    finish_without_writes(&app, r.cwd.join("go"), move || {
+        service.jobs.lock().is_empty()
+    })
+    .await?;
+    // Its output could not be saved, but whoever waits for it is told.
+    let (status, result) = job_done(&app, &receipt).await;
+    assert_eq!(status, "failed", "{result}");
+    let told = "SELECT count(*) FROM inbox WHERE run=? AND kind='job'";
+    let told: i64 = app.db.lock().query_row(told, [&r.id], |row| row.get(0))?;
+    assert_eq!(told, 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_lost_connection_keeps_the_run_and_repeats_only_the_request() -> Result<()> {
     let step = json!({"name":"workspace","args":{"op":"bash","command":"echo once >> count.txt"}});

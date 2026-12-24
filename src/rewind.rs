@@ -409,6 +409,15 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
     )
 }
 
+/// Called once the turns are back. The database already holds the outcome, so a
+/// record that cannot be written only leaves an Undo that finds nothing to do.
+fn complete(app: &Service, record: &mut Record) {
+    record.undone = true;
+    if let Err(error) = save(app, record) {
+        eprintln!("Unable to update a rewind record: {error:#}");
+    }
+}
+
 async fn undo(app: &App, a: &Value) -> Result<Value> {
     let id = required(a, "id")?;
     let mut record = records(app)
@@ -416,6 +425,13 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
         .find(|r| r.id == id && !r.undone)
         .context("This rewind can no longer be undone.")?;
     let _hold = Hold::new(app, vec![record.thread.clone(), record.branch.clone()])?;
+    let first = record.roots.first().context("Empty rewind")?;
+    let back = Run::get(&app.db.lock(), first).is_ok_and(|run| run.thread == record.thread);
+    if back {
+        // An earlier Undo finished, but the service stopped before noting it.
+        complete(app, &mut record);
+        return Ok(json!({"thread":record.thread,"conflicts":[],"kept":null}));
+    }
     let run = {
         let db = app.db.lock();
         idle(app, &db, &record.thread)?;
@@ -485,9 +501,9 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
             [&record.branch],
         )?;
         moved(app);
-        record.undone = true;
-        save(app, &record)
+        Ok(())
     })?;
+    complete(app, &mut record);
     app.dispatch.notify_one();
     Ok(json!({"thread":record.thread,"conflicts":conflicts,"kept":kept}))
 }

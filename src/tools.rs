@@ -476,19 +476,30 @@ pub async fn execute_with_preview(
             }
             let mut data = result
                 .unwrap_or_else(|e| json!({"error":clip(&e.to_string(),2048),"operation_id":id}));
-            if path.metadata()?.len() > 0 {
+            let archived = async {
+                if path.metadata()?.len() == 0 {
+                    return Ok(None);
+                }
                 let slot = r.history(&app.db.lock(), &app.root).reserve_file()?;
                 let stderr = path.clone();
                 let copy = tokio::task::spawn_blocking(move || slot.copy(&stderr)).await??;
-                let source = app.transaction(|db| {
+                app.transaction(|db| {
                     copy.finish(
                         &Run::get(db, &r.id)?.history(db, &app.root),
                         id,
                         "MCP stderr",
                         false,
                     )
-                })?;
-                data["source_id"] = json!(source);
+                })
+                .map(Some)
+            };
+            // The call has ended. Losing its log must not hide its result.
+            match archived.await {
+                Ok(None) => {}
+                Ok(Some(source)) => data["source_id"] = json!(source),
+                Err::<_, anyhow::Error>(error) => {
+                    data["stderr_error"] = json!(clip(&error.to_string(), 2048));
+                }
             }
             let _ = fs::remove_file(path);
             Ok(data)
@@ -724,7 +735,8 @@ fn spawn_job(app: &App, selection: workspace::Selection, id: &str, auth: Authori
         data["job"] = json!(job);
         data["fork"] = json!(run.fork);
         data["duration_ms"] = json!(start.elapsed().as_millis());
-        let done = app.transaction(|db| {
+        let done = runtime::settle(&app, |db| {
+            let mut data = data.clone();
             let state = Run::get(db, &run.id)?;
             // A service stop interrupts a job, but its owner still needs that event on restart.
             let interrupted = app.shutdown.is_cancelled() && state.status != "cancelled";
@@ -774,12 +786,13 @@ fn spawn_job(app: &App, selection: workspace::Selection, id: &str, auth: Authori
                 && (!token.is_cancelled() || interrupted)
             {
                 if status == "completed" && !selected.is_empty() {
-                    sources::select_preview(&mut data, selected);
+                    sources::select_preview(&mut data, selected.clone());
                 }
                 notify(db, &run.id, &format!("job:{job}"), "job", &data)?;
             }
             Ok(())
-        });
+        })
+        .await;
         if done.is_err() {
             eprintln!("Unable to record a background result");
         }

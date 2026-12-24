@@ -295,7 +295,15 @@ async fn main() -> Result<()> {
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
             next = listener.accept() => {
-                let (stream, _) = next?;
+                let stream = match next {
+                    Ok((stream, _)) => stream,
+                    // Too many open files, for example. Running tasks go on.
+                    Err(error) => {
+                        eprintln!("Unable to accept a connection: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 if !ipc::authorized(&stream, app.fixture) {
                     continue;
                 }

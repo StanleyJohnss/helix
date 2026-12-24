@@ -26,6 +26,48 @@ pub async fn dispatch(app: App) {
 
 const MAX_RUNNING: usize = 8;
 
+/// Store the end of finished work. A full disk or another storage error can
+/// pass, and without this row nothing would pick the work up again before a
+/// restart. Other errors repeat every time, so they are returned.
+pub async fn settle<T>(
+    app: &Service,
+    mut change: impl FnMut(&Connection) -> Result<T>,
+) -> Result<T> {
+    let mut delay = Duration::from_millis(100);
+    loop {
+        match app.transaction(&mut change) {
+            Err(error) if storage_failure(&error) && !app.shutdown.is_cancelled() => {
+                eprintln!("Unable to save finished work, trying again: {error}");
+                tokio::select! {
+                    _ = app.shutdown.cancelled() => {},
+                    _ = tokio::time::sleep(delay) => {},
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn storage_failure(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::*;
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<rusqlite::Error>()?.sqlite_error_code())
+        .any(|code| {
+            matches!(
+                code,
+                DiskFull
+                    | SystemIoFailure
+                    | DatabaseBusy
+                    | DatabaseLocked
+                    | ReadOnly
+                    | CannotOpen
+                    | OutOfMemory
+            )
+        })
+}
+
 fn claim(app: &App) -> Result<()> {
     let ready = app.transaction(|db| {
         let mut selected = vec![];
@@ -94,7 +136,7 @@ fn claim(app: &App) -> Result<()> {
                 && !token.is_cancelled()
             {
                 let message = clip(&error.to_string(), 2048);
-                let _ = app.transaction(|db| {
+                let _ = settle(&app, |db| {
                     let run = Run::get(db, &id)?;
                     if run.status == "running" {
                         finish(db, &id, "failed", Some(&message))?;
@@ -107,7 +149,8 @@ fn claim(app: &App) -> Result<()> {
                         }
                     }
                     Ok(())
-                });
+                })
+                .await;
             }
             if find(&app.db.lock(), "SELECT status FROM runs WHERE id=?", [&id])
                 .ok()
