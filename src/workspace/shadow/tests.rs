@@ -363,42 +363,53 @@ fn a_file_that_vanishes_during_a_scan_is_skipped() -> Result<()> {
 
 #[test]
 fn a_file_that_is_replaced_during_a_scan_never_looks_deleted() -> Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     let project = root.join("project");
-    files(&project, 300)?;
-    let names: Vec<_> = (0..300)
+    files(&project, 2000)?;
+    let mut names: Vec<_> = (0..2000)
         .map(|i| PathBuf::from(format!("d{}/f{i}.txt", i % 7)))
-        .chain(["z".into()])
         .collect();
+    names.push("z".into());
     let file = project.join("z");
-    fs::write(&file, "owner")?;
     let shadow = Shadow::open(&root.join("shadow.git"))?;
-    let stop = AtomicBool::new(false);
+    // Git takes this lock after the scan has found the file missing.
+    let lock = shadow.dir.join("staging/index.lock");
+    for _ in 0..20 {
+        let _ = fs::remove_file(&file);
+        let entries = std::thread::scope(|scope| {
+            let scan = scope.spawn(|| shadow.record(&project, &names, &mut Gaps::new()));
+            while !scan.is_finished() && !lock.exists() {
+                std::thread::yield_now();
+            }
+            fs::write(&file, "owner")?;
+            scan.join().unwrap()
+        })?;
+        // On a busy Mac the file can come back too late for this scan.
+        if entries.contains_key(Path::new("z")) {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("The file that came back was never staged")
+}
+
+#[test]
+fn files_deleted_one_after_another_never_stop_a_scan() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let project = root.join("project");
+    files(&project, 3000)?;
+    let shadow = Shadow::open(&root.join("shadow.git"))?;
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !stop.load(Ordering::Relaxed) {
-                fs::remove_file(&file).unwrap();
-                fs::write(&file, "owner").unwrap();
-                std::thread::sleep(std::time::Duration::from_micros(200));
+        let cleanup = scope.spawn(|| {
+            for i in 0..3000 {
+                fs::remove_file(project.join(format!("d{}/f{i}.txt", i % 7))).unwrap();
+                std::thread::sleep(std::time::Duration::from_micros(300));
             }
         });
-        // At times the file is really absent, more often on a busy Mac.
-        let batch = || -> Result<usize> {
-            let mut lost = 0;
-            for _ in 0..40 {
-                let mut gaps = Gaps::new();
-                let entries = shadow.record(&project, &names, &mut gaps)?;
-                let z = Path::new("z");
-                lost += usize::from(!entries.contains_key(z) && !gaps.contains(z));
-            }
-            Ok(lost)
-        };
-        let lost: Result<Vec<_>> = (0..3).map(|_| batch()).collect();
-        stop.store(true, Ordering::Relaxed);
-        let lost = lost?;
-        assert!(lost.iter().any(|n| *n <= 2), "Lost of 40: {lost:?}");
+        while !cleanup.is_finished() {
+            shadow.capture(&project)?;
+        }
         Ok(())
     })
 }

@@ -911,31 +911,97 @@ async fn unreadable_entries_never_stop_a_command_or_look_like_deletions() -> Res
 
 #[tokio::test]
 async fn a_restore_keeps_owner_files_that_a_command_moved_out_of_a_gap() -> Result<()> {
-    for steps in [
-        &["chmod 700 locked && chmod 600 secret && mv locked open && mv secret public"][..],
+    let open = "chmod 700 locked && chmod 600 secret";
+    for (steps, kept) in [
+        (
+            vec![format!("{open} && mv locked open && mv secret public")],
+            "owner",
+        ),
         // The second command sees the files before it moves them.
-        &[
-            "chmod 700 locked && chmod 600 secret",
-            "mv locked open && mv secret public && echo agent > made",
-        ],
+        (
+            vec![open.into(), "mv locked open && mv secret public".into()],
+            "owner",
+        ),
+        // The files get new inodes.
+        (
+            vec![format!(
+                "{open} && cp -R locked open && rm -rf locked && sed s/owner/agent/ secret > public && rm secret"
+            )],
+            "agent",
+        ),
     ] {
         let (_tmp, app, r) = setup().await?;
         let root = &r.cwd;
         fs::create_dir(root.join("locked"))?;
         fs::write(root.join("locked/file"), "owner folder")?;
-        fs::write(root.join("secret"), "owner file")?;
+        // The same content exists in a file that stays.
+        fs::write(root.join("locked/empty"), "")?;
+        fs::write(root.join("empty"), "")?;
+        fs::write(root.join("secret"), "owner")?;
         mode(&root.join("locked"), 0)?;
         mode(&root.join("secret"), 0)?;
-        for step in steps {
+        for step in &steps {
             bash(&app, &r, step).await?;
         }
+        // A label must not remove the record of the gap.
+        let id = baseline_id(&app.db.lock(), &r.id)?.unwrap();
+        let label =
+            |value: Value| json!({"op":"snapshot","action":"metadata","id":id,"metadata":value});
+        call(&app, &r, label(json!({"unreadable":1,"note":"first"}))).await?;
+        assert!(call(&app, &r, label(json!("note"))).await.is_err());
         let (listed, restored) = back(&app, &r).await?;
-        assert!(listed.iter().all(|(path, _)| path == "made"), "{listed:?}");
-        assert_eq!(restored["excluded"], json!(["open/file", "public"]));
-        assert!(!root.join("made").exists());
+        assert_eq!(listed, []);
+        assert_eq!(restored["files"], json!([]), "{restored}");
+        assert!(root.join("open/empty").exists());
         assert_eq!(fs::read_to_string(root.join("open/file"))?, "owner folder");
-        assert_eq!(fs::read_to_string(root.join("public"))?, "owner file");
+        assert_eq!(fs::read_to_string(root.join("public"))?.trim(), kept);
     }
+
+    // The baseline is complete. The folder is locked only between commands.
+    let (_tmp, app, r) = setup().await?;
+    fs::create_dir(r.cwd.join("locked"))?;
+    fs::write(r.cwd.join("locked/file"), "owner")?;
+    bash(&app, &r, "chmod 000 locked").await?;
+    bash(&app, &r, "chmod 700 locked && mv locked open").await?;
+    back(&app, &r).await?;
+    assert_eq!(fs::read_to_string(r.cwd.join("open/file"))?, "owner");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gap_does_not_stop_the_deletion_of_files_that_a_snapshot_holds() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = &r.cwd;
+    fs::write(root.join("plain"), "owner")?;
+    let first = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+    fs::write(root.join("made"), "agent")?;
+    fs::write(root.join("secret"), "owner")?;
+    mode(&root.join("secret"), 0)?;
+    let next = follow(&app, &r).await?;
+    bash(&app, &next, "chmod 600 secret").await?;
+    let id = baseline_id(&app.db.lock(), &next.id)?.unwrap();
+    let fork = call(
+        &app,
+        &next,
+        json!({"op":"snapshot","action":"restore","mode":"fork","id":id}),
+    )
+    .await?;
+    fs::remove_file(Path::new(s(&fork["path"])).join("plain"))?;
+    let applied = call(
+        &app,
+        &next,
+        json!({"op":"fork","action":"apply","fork":fork["fork"],"files":["plain"]}),
+    )
+    .await?;
+    assert_eq!(applied["files"], json!(["plain"]), "{applied}");
+    let restored = call(
+        &app,
+        &next,
+        json!({"op":"snapshot","action":"restore","id":first["id"]}),
+    )
+    .await?;
+    assert!(!root.join("made").exists(), "{restored}");
+    assert_eq!(fs::read_to_string(root.join("secret"))?, "owner");
     Ok(())
 }
 

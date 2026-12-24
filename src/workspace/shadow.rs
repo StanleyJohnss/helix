@@ -13,7 +13,7 @@ use std::{
 };
 
 mod capture;
-pub(super) use capture::{Gaps, covers};
+pub(super) use capture::{Gaps, covers, readable};
 #[cfg(test)]
 mod tests;
 

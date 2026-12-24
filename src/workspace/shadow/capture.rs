@@ -35,6 +35,18 @@ fn denied(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::PermissionDenied
 }
 
+/// Open a file, or read a link, without following links or waiting for a pipe.
+pub(in crate::workspace) fn readable(file: &Path) -> io::Result<()> {
+    match fs::read_link(file) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(file)
+            .map(|_| ()),
+        link => link.map(|_| ()),
+    }
+}
+
 fn denial(text: &[u8]) -> bool {
     text.ends_with(b"': Permission denied") || text.ends_with(b"': Operation not permitted")
 }
@@ -419,6 +431,8 @@ impl Shadow {
         let mut repositories = HashMap::new();
         let mut pending: Vec<&PathBuf> = paths.iter().collect();
         let mut absent: Vec<&PathBuf> = Vec::new();
+        // Only a scan that met a missing file pays for comparing the result.
+        let mut compare = false;
         for round in 0.. {
             let mut chosen = Vec::new();
             let mut small = Vec::new();
@@ -488,7 +502,9 @@ impl Shadow {
             let output = feed(
                 self.work(root, false)
                     .env("GIT_INDEX_FILE", stage.index())
-                    .args(["update-index", "--add", "-z", "--stdin"]),
+                    .args(["update-index", "--add"])
+                    .args(compare.then_some("--remove"))
+                    .args(["-z", "--stdin"]),
                 &input,
             )?;
             let failed = !output.status.success();
@@ -499,15 +515,7 @@ impl Shadow {
                 let before = chosen.len();
                 chosen.retain(|name| {
                     let file = root.join(name);
-                    let opened = match fs::read_link(&file) {
-                        Err(e) if e.kind() == io::ErrorKind::InvalidInput => fs::OpenOptions::new()
-                            .read(true)
-                            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                            .open(&file)
-                            .map(|_| ()),
-                        link => link.map(|_| ()),
-                    };
-                    match opened {
+                    match readable(&file) {
                         Err(e) if missing(&e) => absent.push(name),
                         Err(e) if denied(&e) => match gaps.as_deref_mut() {
                             Some(gaps) => _ = gaps.insert((*name).clone()),
@@ -517,15 +525,25 @@ impl Shadow {
                     }
                     false
                 });
-                // A missing file may have come back before this check.
-                let raced = ["does not exist", "No such file"]
+                // A missing file may have come back before this check, or
+                // the file was being written.
+                let raced = ["does not exist", "No such file", "short read"]
                     .iter()
                     .any(|text| String::from_utf8_lossy(&output.stderr).contains(text));
                 if round == ROUNDS || (chosen.len() == before && !raced) {
                     checked(output)?;
                 }
+                compare = true;
                 pending = chosen;
             } else {
+                if compare {
+                    let staged = run(self
+                        .git()
+                        .env("GIT_INDEX_FILE", stage.index())
+                        .args(["ls-files", "-z"]))?;
+                    let staged: HashSet<_> = records(&staged).map(path).collect();
+                    absent.extend(chosen.into_iter().filter(|name| !staged.contains(*name)));
+                }
                 pending = Vec::new();
             }
             // Editors and Git replace a file by deleting and creating it. It must

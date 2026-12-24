@@ -20,7 +20,8 @@ impl Workspace<'_> {
         let wanted = self.git.entries(&target.tree)?;
         let mut omitted: BTreeSet<PathBuf> = target.ignored.iter().map(PathBuf::from).collect();
         omitted.extend(target.skipped.iter().map(PathBuf::from));
-        let contents = wanted.values().map(|entry| entry.oid.as_str()).collect();
+        let gaps = self.gaps(&[&target])?;
+        let recreated = merge::recreated(&current, &wanted);
         Ok(current
             .keys()
             .chain(wanted.keys())
@@ -30,7 +31,7 @@ impl Workspace<'_> {
             .filter(|p| wanted.contains_key(*p) || !p.ancestors().any(|dir| omitted.contains(dir)))
             .filter(|p| {
                 wanted.contains_key(*p)
-                    || !merge::rescued(&self.main().join(p), &current[*p], target.gap, &contents)
+                    || !merge::rescued(self.main(), p, &current[*p], &gaps, &recreated)
             })
             .map(|p| Difference {
                 path: p.to_string_lossy().into_owned(),

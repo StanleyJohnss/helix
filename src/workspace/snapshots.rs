@@ -6,9 +6,15 @@ pub(super) struct Snapshot {
     pub head: Option<String>,
     pub skipped: Vec<String>,
     pub ignored: Vec<String>,
-    /// When this version was made, in milliseconds, if it leaves out paths
-    /// that Helix could not read.
-    pub gap: Option<i64>,
+    /// Only a baseline can leave out paths that Helix could not read.
+    pub gap: Option<Gap>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Gap {
+    pub paths: Vec<PathBuf>,
+    /// When the baseline was made, in milliseconds.
+    pub at: i64,
 }
 
 pub(super) struct Version<'a> {
@@ -23,7 +29,7 @@ impl Workspace<'_> {
     pub(super) fn snapshot(&self, id: &str) -> Result<Snapshot> {
         let row = one(
             &self.app.db.lock(),
-            "SELECT json_array(tree,head,json(skipped),json(ignored),json_extract(metadata,'$.unreadable.at')) FROM workspace_snapshots WHERE id=? AND project=?",
+            "SELECT json_array(tree,head,json(skipped),json(ignored),json(iif(kind='baseline',coalesce(json_extract(metadata,'$.unreadable'),'null'),'null'))) FROM workspace_snapshots WHERE id=? AND project=?",
             params![id, self.project],
         ).context("Unknown snapshot in this project")?;
         Ok(Snapshot {
@@ -32,7 +38,7 @@ impl Workspace<'_> {
             head: row[1].as_str().map(str::to_owned),
             skipped: serde_json::from_value(row[2].clone())?,
             ignored: serde_json::from_value(row[3].clone())?,
-            gap: row[4].as_i64(),
+            gap: serde_json::from_value(row[4].clone())?,
         })
     }
 
@@ -230,6 +236,12 @@ impl Workspace<'_> {
                 params![id, self.project],
             )
             .context("Unknown snapshot in this project")?;
+            let baseline = find(
+                db,
+                "SELECT id FROM workspace_snapshots WHERE id=? AND kind='baseline'",
+                [id],
+            )?
+            .is_some();
             if a["action"] == "pin" {
                 let pinned = a["pinned"]
                     .as_bool()
@@ -241,10 +253,20 @@ impl Workspace<'_> {
                 return Ok(json!({"id":id,"pinned":pinned}));
             }
             let value = a.get("metadata").context("Missing metadata")?;
+            // Restores depend on this record.
+            let gap = metadata.get("unreadable").filter(|_| baseline).cloned();
+            ensure!(
+                gap.is_none() || value.is_object(),
+                "Use an object. This baseline records unreadable paths."
+            );
             if let (Some(old), Some(new)) = (metadata.as_object_mut(), value.as_object()) {
                 old.extend(new.clone());
             } else {
                 metadata = value.clone();
+            }
+            if baseline && let Some(fields) = metadata.as_object_mut() {
+                fields.remove("unreadable");
+                fields.extend(gap.map(|gap| ("unreadable".to_owned(), gap)));
             }
             db.execute(
                 "UPDATE workspace_snapshots SET metadata=? WHERE id=?",

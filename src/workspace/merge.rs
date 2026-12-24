@@ -3,7 +3,7 @@
 //! immediately before installation: an editor may have saved since safety.
 use super::*;
 use shadow::Reader;
-use snapshots::{Snapshot, Version};
+use snapshots::{Gap, Snapshot, Version};
 use std::{
     collections::HashSet,
     ffi::OsStr,
@@ -31,8 +31,7 @@ struct Input<'a> {
     head: &'a Option<String>,
     skipped: &'a [String],
     ignored: &'a [String],
-    /// The latest `Snapshot::gap` on either side of the merge.
-    gap: Option<i64>,
+    gaps: Vec<(&'a Gap, Tree)>,
 }
 
 #[derive(Default)]
@@ -90,6 +89,14 @@ impl Workspace<'_> {
         }))
     }
 
+    pub(super) fn gaps<'a>(&self, versions: &[&'a Snapshot]) -> Result<Vec<(&'a Gap, Tree)>> {
+        versions
+            .iter()
+            .filter_map(|version| Some((version.gap.as_ref()?, &version.tree)))
+            .map(|(gap, tree)| Ok((gap, self.git.entries(tree)?)))
+            .collect()
+    }
+
     pub(super) fn apply(&self, a: &Value) -> Result<Value> {
         let id = self.fork_id(a)?;
         let fork = self.fork(id)?;
@@ -101,7 +108,8 @@ impl Workspace<'_> {
             head: &base.head,
             skipped: &image.skipped_large_files,
             ignored: &ignored,
-            gap: base.gap,
+            // A deletion in the fork is of a file that its base holds.
+            gaps: vec![],
         };
         let mut result = self.integrate(&base, incoming, None, &files(a)?)?;
         result["fork"] = json!(id);
@@ -119,7 +127,7 @@ impl Workspace<'_> {
             head: &target.head,
             skipped: &target.skipped,
             ignored: &target.ignored,
-            gap: target.gap.max(base.gap),
+            gaps: self.gaps(&[&target, &base])?,
         };
         let mut result = self.integrate(&base, incoming, Some(id), &files(a)?)?;
         result["id"] = json!(id);
@@ -231,7 +239,7 @@ impl Workspace<'_> {
             head: &target.head,
             skipped: &target.skipped,
             ignored: &target.ignored,
-            gap: target.gap,
+            gaps: self.gaps(&[target])?,
         };
         let changed = self.transfer(root, &current, &current, &target_files, &incoming, None)?;
         ensure!(
@@ -257,7 +265,7 @@ impl Workspace<'_> {
             head: &snapshot.head,
             skipped: &snapshot.skipped,
             ignored: &snapshot.ignored,
-            gap: snapshot.gap,
+            gaps: self.gaps(&[snapshot])?,
         };
         let changes = self.transfer(root, base, current, target, &incoming, None)?;
         Ok((
@@ -299,7 +307,7 @@ impl Workspace<'_> {
             .filter(|p| !current.contains_key(*p) && target.contains_key(*p))
             .cloned()
             .collect();
-        let contents = target.values().map(|entry| entry.oid.as_str()).collect();
+        let recreated = recreated(current, target);
         let local = self.git.ignored(root, &additions)?;
         self.current()?;
         // Install additions before deletions. Two logical paths may name
@@ -362,9 +370,7 @@ impl Workspace<'_> {
             }
             if new.is_none()
                 && (name.ancestors().any(|p| excluded.contains(p))
-                    || old.is_some_and(|old| {
-                        rescued(&root.join(&name), old, incoming.gap, &contents)
-                    }))
+                    || old.is_some_and(|old| rescued(root, &name, old, &incoming.gaps, &recreated)))
             {
                 changes.excluded.push(name);
                 continue;
@@ -440,26 +446,47 @@ impl Workspace<'_> {
     }
 }
 
-/// Whether a file may have been moved out of a path that a snapshot could not
-/// read. It is older than the snapshot, and the target does not hold it, so
-/// deleting it could lose the owner's only copy.
+/// Contents that a transfer puts back under another name.
+pub(super) fn recreated<'a>(current: &Tree, target: &'a Tree) -> HashSet<&'a str> {
+    target
+        .iter()
+        .filter(|(name, _)| !current.contains_key(*name))
+        .map(|(_, entry)| entry.oid.as_str())
+        .collect()
+}
+
+/// Whether a file may have come out of a path that a snapshot could not read.
+/// Deleting it could then lose the owner's only copy.
 pub(super) fn rescued(
-    path: &Path,
+    root: &Path,
+    name: &Path,
     entry: &Entry,
-    gap: Option<i64>,
-    contents: &HashSet<&str>,
+    gaps: &[(&Gap, Tree)],
+    recreated: &HashSet<&str>,
 ) -> bool {
-    let Some(gap) = gap else {
-        return false;
-    };
-    !contents.contains(entry.oid.as_str())
-        && path.symlink_metadata().is_ok_and(|meta| {
-            // A move keeps the time of creation.
-            meta.created().map_or(true, |time| {
-                time.duration_since(std::time::UNIX_EPOCH)
-                    .is_ok_and(|time| (time.as_millis() as i64) < gap)
+    !recreated.contains(entry.oid.as_str())
+        && gaps
+            .iter()
+            .filter(|(_, tree)| !tree.contains_key(name))
+            .any(|(gap, _)| {
+                // A move keeps the time of creation. An edit or a copy may
+                // not, but then the unreadable path itself is often gone.
+                let older = root.join(name).symlink_metadata().is_ok_and(|meta| {
+                    meta.created().map_or(true, |time| {
+                        time.duration_since(std::time::UNIX_EPOCH)
+                            .is_ok_and(|time| (time.as_millis() as i64) < gap.at)
+                    })
+                });
+                older
+                    || gap.paths.iter().any(|path| {
+                        root.join(path).symlink_metadata().is_err_and(|e| {
+                            matches!(
+                                e.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            )
+                        })
+                    })
             })
-        })
 }
 
 #[derive(PartialEq)]

@@ -4,7 +4,7 @@
 //! history row or ref. A later save by the owner stays on the live side of
 //! the three-way merge. Code Mode suspends observation during service calls.
 use super::*;
-use shadow::{Gaps, covers};
+use shadow::{Gaps, covers, readable};
 use std::{ffi::OsStr, os::unix::fs::MetadataExt};
 
 #[derive(PartialEq)]
@@ -20,6 +20,7 @@ pub struct Observation {
     recent: BTreeMap<PathBuf, Entry>,
     /// Paths whose state before the command is unknown.
     gaps: Gaps,
+    started: std::time::SystemTime,
 }
 
 impl Observation {
@@ -72,6 +73,7 @@ impl Observation {
                 [&ws.run.root_run],
                 |row| row.get(0),
             )?;
+            let began = std::time::SystemTime::now();
             let (stamps, mut gaps) = Self::read(ws)?;
             // The baseline opened every file. Name those that are still closed.
             let closed = rows(
@@ -82,7 +84,7 @@ impl Observation {
             )?;
             for path in closed.iter().map(|path| PathBuf::from(s(path))) {
                 if stamps.contains_key(&path)
-                    && File::open(ws.main().join(&path))
+                    && readable(&ws.main().join(&path))
                         .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
                 {
                     gaps.insert(path);
@@ -102,6 +104,7 @@ impl Observation {
                 stamps,
                 recent,
                 gaps,
+                started: began,
             }))
         })
         .await
@@ -114,11 +117,20 @@ impl Observation {
             // Without a version from before the command, an edit cannot be
             // told from the owner's. Such paths stay on the live side.
             let known = |path: &Path, gaps: &Gaps| !covers(&self.gaps, path) && !covers(gaps, path);
-            let changed: Vec<_> = current
-                .iter()
-                .filter(|(p, stamp)| self.stamps.get(*p) != Some(*stamp) && known(p, &gaps))
-                .map(|(p, _)| p.to_owned())
-                .collect();
+            let changed: Vec<_> =
+                current
+                    .iter()
+                    .filter(|(p, stamp)| self.stamps.get(*p) != Some(*stamp) && known(p, &gaps))
+                    // The command may have moved an older file out of a gap.
+                    .filter(|(p, _)| {
+                        self.gaps.is_empty()
+                            || self.stamps.contains_key(*p)
+                            || ws.main().join(p).symlink_metadata().is_ok_and(|meta| {
+                                meta.created().is_ok_and(|time| time >= self.started)
+                            })
+                    })
+                    .map(|(p, _)| p.to_owned())
+                    .collect();
             let mut delta = BTreeMap::new();
             let mut hidden = Gaps::new();
             for old in self
