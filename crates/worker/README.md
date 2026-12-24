@@ -69,7 +69,7 @@ return ws({op: "snapshot", action: "create", fork: copy.fork,
 
 Before a project restore or apply, Helix saves a `safety_snapshot`. A three-way merge preserves independent owner edits and leaves conflicted files untouched. Inspect `files`, `conflicts`, `excluded`, `preserved`, `errors` and `head_changed`. Other files may already have changed. Restore the safety ID to undo. The merge base for a restore includes foreground command edits since the last project snapshot. Changes observed during one foreground command cannot be attributed to individual writers. Background edits stay on the live side until explicitly captured. Use forks for concurrent work and explicit snapshots for comparison points.
 
-Daily cleanup skips projects with open work. After 30 days of inactivity, unpinned snapshots and completed forks can expire. Pinning a fork snapshot or its base also keeps that fork out of automatic cleanup. See [service recovery](../../docs/runtime.md#снимки-и-форки).
+Daily cleanup skips projects with open work. After 30 days of inactivity, unpinned snapshots and completed forks can expire. Pinning a fork snapshot or its base also keeps that fork out of automatic cleanup. See [service recovery](../../docs/runtime.md#snapshots-and-forks).
 
 ## Helix tools in Code Mode
 

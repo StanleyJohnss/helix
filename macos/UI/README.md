@@ -59,7 +59,7 @@ Approvals, questions and the wake control appear above the message field.
 
 During a timed pause, **Sleeping** shows hours and minutes, then minutes and seconds below one hour. The last minute counts down in seconds. When Helix waits for a command or agent, it shows what it’s waiting for and any time limit. The steps stay open in the chat, along with Astra’s next step when supplied. Click the indicator for details, running work and **Wake**. **Wake & Send** resumes the same task with your message. Either action ends the wait early and leaves background commands running. If the original deadline still applies, Helix tells Astra to set a new wait. Stopping the task also stops ongoing work. In-chat timers do not wake sleeping hardware. Check [Scheduled Tasks](../Planner/README.md) to request a Mac wake.
 
-Ask Astra to [download a file in the background](../../docs/runtime.md#загрузки). A regular Bash command handles the transfer, including redirects, query parameters and the chosen destination. Follow it in **Activity** like any other background command. The service resumes the chat when the command ends.
+Ask Astra to [download a file in the background](../../docs/runtime.md#downloads). A regular Bash command handles the transfer, including redirects, query parameters and the chosen destination. Follow it in **Activity** like any other background command. The service resumes the chat when the command ends.
 
 ## Sidebar and activity
 
@@ -88,6 +88,14 @@ The first standalone task creates a local folder at `~/Library/Application Suppo
 ## Working copies and Changes
 
 By default, each external folder gets its own working copy, an APFS clone of the folder. Edits stay in the copy until you review them. Choose **Review Changes…** in the project’s shortcut menu, or **View → Review Changes** for the open chat’s project, to open the Changes panel beside the chat. Choose the folder to review at the top of the panel. It lists each changed file with its status, warns about files changed in the original since the copy was made and files that can run code (git hooks, build scripts, `.envrc`), and shows the selected file’s diff. Nothing is checked at first. Check the files you reviewed; **Apply Selected** copies them to the original folder, exactly as reviewed. A file that changes after you checked it loses its check, and one that changes after you loaded the list is skipped, so review it again. Binary, very large and linked files are listed but never applied: copy them yourself after checking. **Discard All…** replaces the copy with a fresh clone of the original and fails while a task runs in the project. **Trust Project…** makes tasks edit the original folders directly and run project code in them. This applies to all current and future folders in the project. **Stop Trusting Project** returns external folders to working copies.
+
+To drop edits to one file, choose **Discard…** on its row. This restores the version from when the working copy was made. You lose the edits in that copy. The original folder stays unchanged.
+
+### Rewind a chat
+
+In an unscheduled chat, hover over the message that started a turn and choose **Rewind…**. Review the preview before confirming. Helix moves the later conversation, including that message, to a separate chat marked **(before rewind)**.
+
+**Also restore project files** can affect edits you or others made since that message. Check the file list first. A rewind leaves sent mail, web actions, background processes, Git history and changes outside the project in place.
 
 ## Window and data controls
 

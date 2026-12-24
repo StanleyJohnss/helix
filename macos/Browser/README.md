@@ -26,7 +26,7 @@ Use `js` to run an async function in the page’s own JavaScript environment. It
 
 For cancellable work, pass the supplied `signal` to `fetch` and check `signal.aborted` before later changes. Taking control signals cancellation and stops waiting for the result. A script that ignores the signal may continue. Check the page before repeating an interrupted action.
 
-Browser file selection and saving use native pickers. If you confirm **Replace** in the save panel, Helix keeps the original file until the download finishes. Cancelling or failing the download leaves the original intact. For unattended downloads, use a [background command](../../docs/runtime.md#загрузки).
+Browser file selection and saving use native pickers. If you confirm **Replace** in the save panel, Helix keeps the original file until the download finishes. Cancelling or failing the download leaves the original intact. For unattended downloads, use a [background command](../../docs/runtime.md#downloads).
 
 ## Share one Chrome tab
 
