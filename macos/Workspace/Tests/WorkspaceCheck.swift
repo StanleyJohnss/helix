@@ -51,6 +51,7 @@ private struct Failure: LocalizedError {
                 try await paged(folder)
                 try entries(folder)
                 try await interface(folder)
+                try await saving(folder)
                 if CommandLine.arguments.count > 1 { try await render(folder, into: CommandLine.arguments[1]) }
                 print("Workspace checks passed")
                 exit(0)
@@ -851,6 +852,206 @@ private struct Failure: LocalizedError {
         again.restore(from: store)
         try require(built == 1 && workspace.documents.count == 1 && workspace.selected?.name == "Plan"
                     && again.documents.isEmpty && workspace.recents.isEmpty, "artifact tab")
+    }
+
+    /// A service that saves slowly, can fail once, and refuses an outdated base as the real one does.
+    final class Slow: HelixDocumentService {
+        var cells: [String: Any] = [:]
+        var text: String?
+        var version = 1, edit = 300, open = 300, saves = 0
+        /// Which save fails, counted from one.
+        var failing = 0
+        var written: [String] = []
+
+        func send(_ cmd: String, _ args: [String: Any]) async throws -> Any {
+            if cmd == "document.edit" {
+                try await Task.sleep(for: .milliseconds(edit))
+                saves += 1
+                if saves == failing { throw Failure(errorDescription: "The service is restarting.") }
+                guard args["base"] as? String == String(version) else { throw Failure(errorDescription: "document changed since it was opened.") }
+                for change in args["changes"] as? [[String: Any]] ?? [] { apply(change) }
+                version += 1
+                if let text { written.append(text) }
+                return ["document": ["id": "d", "version": String(version), "editable": true]]
+            }
+            var reply: [String: Any] = ["document": ["id": "d", "version": String(version), "editable": true]]
+            if cmd == "document.open" {
+                // The file is read at once; only the answer is slow.
+                reply["model"] = text.map { ["kind": "text", "language": "plaintext", "text": $0] as [String: Any] }
+                    ?? ["kind": "xlsx", "styles": [[String: Any]](), "sheets": [["name": "Data", "rows": 30, "cols": 2, "cells": cells]]]
+                try await Task.sleep(for: .milliseconds(open))
+            }
+            return reply
+        }
+
+        private func apply(_ change: [String: Any]) {
+            let at = change["at"] as? String ?? ""
+            guard var whole = text else {
+                let name = at.components(separatedBy: "!").last ?? ""
+                if let value = change["value"] { cells[name] = ["v": value, "t": "n", "text": "\(value)"] }
+                return
+            }
+            if let find = change["find"] as? String {
+                if let range = whole.range(of: find) { whole.replaceSubrange(range, with: change["replace"] as? String ?? "") }
+            } else {
+                var lines = whole.components(separatedBy: "\n")
+                let ends = at.dropFirst(5).split(separator: "-").compactMap { Int($0) }
+                let first = min(ends.first ?? 1, lines.count) - 1, last = min(ends.last ?? 1, lines.count) - 1
+                var block = change["text"] as? String ?? ""
+                if block.hasSuffix("\n") { block.removeLast() }
+                let new = block.components(separatedBy: "\n")
+                if change["delete"] != nil { lines.removeSubrange(first...last) }
+                else if change["insert"] as? String == "after" { lines.insert(contentsOf: new, at: last + 1) }
+                else if change["insert"] as? String == "before" { lines.insert(contentsOf: new, at: first) }
+                else { lines.replaceSubrange(first...last, with: new) }
+                whole = lines.joined(separator: "\n")
+            }
+            text = whole
+        }
+    }
+
+    private static func slow(_ folder: URL, _ name: String, _ service: Slow) async throws
+        -> (HelixDocumentTab, NSWindow, WKWebView) {
+        let file = folder.appendingPathComponent(name)
+        try Data("x".utf8).write(to: file)
+        let workspace = HelixWorkspace()
+        workspace.service = service
+        let tab = workspace.open(HelixDocumentAddress(path: file.path))
+        await tab.settled()
+        let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
+        try await wait("\(name) did not load") { !tab.position.isEmpty }
+        return (tab, window, find(WKWebView.self, in: window.contentView!)!)
+    }
+
+    private static func quiet(_ service: Slow, _ tab: HelixDocumentTab) async throws {
+        var saves = -1
+        while saves != service.saves || tab.unsaved != nil && tab.held == nil {
+            saves = service.saves
+            try await Task.sleep(for: .milliseconds(service.edit + service.open + 1500))
+            await tab.settled()
+        }
+    }
+
+    /// Cells typed one after another. Each is in the file or among the held words.
+    private static func typeCells(_ folder: URL, _ name: String, _ service: Slow, gaps: [Int]) async throws -> HelixDocumentTab {
+        let (tab, window, web) = try await slow(folder, name, service)
+        try await run(web, "document.querySelector('.grid').focus()")
+        let count = gaps.count / 2
+        for index in 0..<count {
+            for (half, key) in ["\(index + 1)", "Enter"].enumerated() {
+                // A made up key event types nothing, so longer numbers are put in the editor.
+                try await run(web, """
+                    const key = '\(key)';
+                    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
+                        {key: key === 'Enter' ? key : key[0], bubbles: true, cancelable: true}))
+                    if (key !== 'Enter') {
+                        const field = document.querySelector('.cell-editor')
+                        field.value = key; field.dispatchEvent(new Event('input'))
+                    }
+                    """)
+                try await Task.sleep(for: .milliseconds(gaps[index * 2 + half]))
+            }
+        }
+        try await quiet(service, tab)
+        window.close()
+        tab.stop()
+        let held = Set((tab.held ?? []).map { "\($0["at"] ?? "") \($0["value"] ?? "")" })
+        let lost = (1...count).filter { row in
+            ((service.cells["A\(row)"] as? [String: Any])?["v"] as? NSNumber)?.intValue != row
+                && !held.contains("cells=Data!A\(row) \(row)")
+        }
+        try require(lost.isEmpty, "\(name): rows \(lost) are neither saved nor held; \(tab.notice ?? "")")
+        return tab
+    }
+
+    static func saving(_ folder: URL) async throws {
+        // Fast entry is all saved.
+        var service = Slow()
+        var tab = try await typeCells(folder, "fast.xlsx", service, gaps: Array(repeating: 300, count: 24))
+        try require(tab.held == nil && service.cells.count == 12, "fast entry: \(service.cells.count) of 12, \(tab.held?.count ?? 0) held")
+
+        // Words typed while a save that fails is on its way are held, not saved to the wrong lines.
+        service = Slow()
+        service.text = "l1\nl2\nl3\nl4\nl5\nl6"
+        service.failing = 1
+        var (text, window, web) = try await slow(folder, "lines.txt", service)
+        func type(_ script: String) async throws {
+            try await run(web, "const field = document.querySelector('textarea'); field.focus(); " + script
+                          + "; field.dispatchEvent(new Event('input')); workspace.commit()")
+        }
+        try await type("field.value = 'l1\\nnew\\nnew2\\nl2\\nl3\\nl4\\nl5\\nl6'")
+        try await Task.sleep(for: .milliseconds(100))
+        try await run(web, """
+            const field = document.querySelector('textarea');
+            field.value = field.value.replace('l3', 'l3 typed'); field.dispatchEvent(new Event('input'))
+            """)
+        try await quiet(service, text)
+        try require(service.text == "l1\nl2\nl3\nl4\nl5\nl6" && text.heldText.contains("new2") && text.heldText.contains("l3 typed"),
+                    "after a failed save: \(service.text!.debugDescription), held \(text.heldText.debugDescription)")
+        // The page shows the file again, and saving goes on.
+        try await type("field.value = field.value.replace('l5', 'l5 later')")
+        try await quiet(service, text)
+        try require(service.text == "l1\nl2\nl3\nl4\nl5 later\nl6", "saving after a failure: \(service.text!.debugDescription)")
+
+        // A refused paste or clear can still be read back.
+        text.discardHeld()
+        service.version += 1
+        text.edit([["at": "cells=Data!A1:B2", "values": [["a", NSNull()], [2, "d"]]],
+                   ["at": "cells=Data!C1:C2", "values": [[NSNull()], [NSNull()]]],
+                   ["at": "line=3", "delete": true]], from: "1")
+        await text.settled()
+        try require(text.heldText == "a\t\n2\td\nCleared Data · C1:C2\nDeleted Line 3", "held words \(text.heldText.debugDescription)")
+        window.close()
+        text.stop()
+
+        // Other timings, with one save failing somewhere.
+        var seed: UInt64 = 20261224
+        func random(_ range: ClosedRange<Int>) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return range.lowerBound + Int((seed >> 33) % UInt64(range.count))
+        }
+        for trial in 0..<(Int(ProcessInfo.processInfo.environment["HELIX_SAVE_TRIALS"] ?? "") ?? 2) {
+            service = Slow()
+            service.edit = random(50...600)
+            service.open = random(50...600)
+            service.failing = random(1...6)
+            _ = try await typeCells(folder, "cells\(trial).xlsx", service, gaps: (0..<14).map { _ in random(50...400) })
+
+            service = Slow()
+            service.edit = random(50...600)
+            service.open = random(50...600)
+            service.failing = random(1...6)
+            service.text = "a\nb\nc\nd\ne"
+            (text, window, web) = try await slow(folder, "lines\(trial).txt", service)
+            var shown: Set<String> = [service.text!], typed: [String] = [], replaced: Set<String> = []
+            for step in 0..<7 {
+                let word = "word\(step)."
+                let result = try await run(web, """
+                    const field = document.querySelector('textarea'), lines = field.value.split('\\n')
+                    const at = \(random(0...50)) % lines.length, over = \(random(0...1))
+                    const gone = over ? lines[at] : ''
+                    lines.splice(at, over, '\(word)')
+                    field.focus(); field.value = lines.join('\\n'); field.dispatchEvent(new Event('input'))
+                    if (\(random(0...2))) workspace.commit()
+                    return [field.value, gone]
+                    """) as? [String] ?? []
+                try require(result.count == 2, "typing failed")
+                shown.insert(result[0])
+                replaced.insert(result[1])
+                typed.append(word)
+                try await Task.sleep(for: .milliseconds(random(50...400)))
+            }
+            try await run(web, "workspace.commit()")
+            try await quiet(service, text)
+            let note = "trial \(trial) edit \(service.edit) open \(service.open) failing \(service.failing)"
+            // Every write produces something the page showed.
+            let wrong = service.written.filter { !shown.contains($0) }
+            try require(wrong.isEmpty, "\(note): wrote \(wrong)")
+            let lost = typed.filter { !service.text!.contains($0) && !text.heldText.contains($0) && !replaced.contains($0) }
+            try require(lost.isEmpty, "\(note): lost \(lost), file \(service.text!.debugDescription), held \(text.heldText.debugDescription)")
+            window.close()
+            text.stop()
+        }
     }
 
     static func paged(_ folder: URL) async throws {

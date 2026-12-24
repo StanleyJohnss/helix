@@ -19,6 +19,7 @@ const V = {
     if (message.type === 'edit') {
       // The version on screen, which the change was made to.
       message.version = V.version
+      message.load = V.options.load
       // Saving it brings a newer load than any that is waiting.
       V.later = null
     }
@@ -146,7 +147,7 @@ const V = {
     const again = V.model && V.model.kind === model.kind && V.view
     if (again && !options.at) {
       // The user's own save coming back: the page already shows it.
-      if (V.view.keeps?.(model, options)) return V.adopt(model, options)
+      if (!options.reset && V.view.keeps?.(model, options)) return V.adopt(model, options)
       // An open editor is not pulled from under the keys.
       if (V.editor || V.view.busy?.()) { V.later = [model, options]; return }
     }

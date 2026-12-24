@@ -153,7 +153,11 @@ struct HelixReview: Equatable {
     private var own: [String: String] = [:]
     /// Edits that are on their way to the service.
     private var queued: [[[String: Any]]] = []
-    private var failures = 0
+    private(set) var failures = 0
+    /// Page loads handed out, and the last one that predates a failed save.
+    private var loads = 0, barred = 0
+    /// From a failed save until the file has been read again.
+    private var blocked = false
     /// Whether the viewer page has an open editor.
     var typing = false
     var service: HelixDocumentService?
@@ -226,7 +230,8 @@ struct HelixReview: Equatable {
         (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
     }
 
-    func read() async {
+    /// `own` marks the reading that follows the user's own save.
+    func read(own saved: Bool = false) async {
         var folder: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &folder) else { load = .missing; return }
         guard !folder.boolValue, FileManager.default.isReadableFile(atPath: path) else {
@@ -239,7 +244,11 @@ struct HelixReview: Equatable {
             do {
                 guard let reply = try await service.send("document.open", ["path": path]) as? [String: Any]
                 else { throw CocoaError(.coderReadCorrupt) }
+                // Words sent while this was read are missing from it. Their own saving reads again.
+                if saved && queued.count > 1 { return }
                 apply(reply)
+                // Every page loaded until now may show words that were never saved.
+                if blocked { (blocked, barred) = (false, loads) }
             } catch {
                 failure = error.localizedDescription
             }
@@ -279,7 +288,11 @@ struct HelixReview: Equatable {
             return
         }
         modified = date
-        guard (reply["document"] as? [String: Any])?.string("version") != version else { apply(reply); return }
+        guard (reply["document"] as? [String: Any])?.string("version") != version else {
+            apply(reply)
+            if blocked { await reload() }
+            return
+        }
         // What is being typed belongs to the old version, so it goes first and is held.
         await commit()
         let before = version
@@ -288,9 +301,9 @@ struct HelixReview: Equatable {
         await reload()
     }
 
-    private func reload() async {
+    private func reload(own: Bool = false) async {
         selection = nil
-        await read()
+        await read(own: own)
     }
 
     /// Applies what is being typed and waits until it is saved.
@@ -307,22 +320,33 @@ struct HelixReview: Equatable {
 
     // MARK: Editing
 
-    /// The page is about to be given this version afresh.
-    func shows(_ version: String) { own[version] = nil }
+    /// Numbers a load of the page, which sends the number back with its edits.
+    func nextLoad() -> Int {
+        loads += 1
+        return loads
+    }
 
     /// Whether ⌘Z belongs to the text being typed rather than to the file.
     func keepsUndo(_ responder: NSResponder?) -> Bool { responder is NSText || typing && responder is WKWebView }
 
     /// Edits run one after another. `version` is what the writer was looking at;
-    /// only the user's own saved edits move it forward.
-    func edit(_ changes: [[String: Any]], from version: String? = nil) {
+    /// only the user's own saved edits move it forward. After a failed save
+    /// nothing is sent from a page that has not been loaded again: its places
+    /// may count words that the file never got.
+    func edit(_ changes: [[String: Any]], from version: String? = nil, load: Int? = nil) {
         guard !changes.isEmpty else { return }
         let previous = edits, seen = version ?? shown, failed = failures
         queued.append(changes)
         edits = Task {
             await previous?.value
-            // Text typed after a refused edit builds on it, so it waits too.
-            if failed == failures { await apply(changes, from: seen) } else { hold(changes) }
+            // The reading after the failure may have failed as well.
+            if blocked { await reload() }
+            if blocked || failed != failures || load.map({ $0 <= barred }) == true {
+                hold(changes)
+                if notice == nil { notice = "Your edit wasn’t saved. Your text is kept." }
+            } else {
+                await apply(changes, from: seen)
+            }
             queued.removeFirst()
         }
     }
@@ -337,20 +361,19 @@ struct HelixReview: Equatable {
             else { throw CocoaError(.coderReadCorrupt) }
             apply(reply)
             for (start, latest) in own where latest == base { own[start] = version }
-            own[seen] = version
+            // A page may still show either of these, or have been loaded with the base.
+            (own[seen], own[base]) = (version, version)
             remember(base)
             // The page already shows what is still on its way.
-            if queued.count == 1 { await reload() }
+            if queued.count == 1 { await reload(own: true) }
         } catch {
             failures += 1
+            blocked = true
             hold(changes)
-            if error.localizedDescription.contains("document changed") {
-                await reload()
-                notice = "The file changed before your edit was saved. Your text is kept."
-            } else {
-                notice = "Your edit wasn’t saved. " + error.localizedDescription
-                revision += 1
-            }
+            let moved = error.localizedDescription.contains("document changed")
+            await reload()
+            notice = moved ? "The file changed before your edit was saved. Your text is kept."
+                : "Your edit wasn’t saved. " + error.localizedDescription
         }
     }
 
@@ -371,9 +394,19 @@ struct HelixReview: Equatable {
         notice = "Your edit wasn’t saved. Your text is kept."
     }
 
+    /// What was held, to put on the clipboard. Cells come as rows of tabs, and
+    /// a removal is described, so it is never empty.
     var heldText: String {
-        (held ?? []).compactMap { change in
-            (change["text"] ?? change["formula"] ?? change["replace"] ?? change["value"]).map { "\($0)" }
+        (held ?? []).map { change in
+            let place = HelixLocation(change["at"] as? String ?? "").label
+            if let rows = change["values"] as? [[Any]], !rows.joined().allSatisfy({ $0 is NSNull }) {
+                return rows.map { row in row.map { $0 is NSNull ? "" : "\($0)" }.joined(separator: "\t") }
+                    .joined(separator: "\n")
+            }
+            if let value = change["text"] ?? change["formula"] ?? change["replace"] ?? change["value"],
+               !(value is NSNull), !"\(value)".isEmpty { return "\(value)" }
+            if let find = change["find"] as? String { return "Removed “\(find)”" }
+            return (change["delete"] == nil ? "Cleared " : "Deleted ") + place
         }.joined(separator: "\n")
     }
 
