@@ -549,6 +549,75 @@ async fn replacement_conflicts_keep_the_original_file_and_unrelated_metadata() -
     Ok(())
 }
 
+// Only APFS exchanges two files. FAT reports success and replaces one.
+#[tokio::test]
+async fn restore_works_on_external_volumes() -> Result<()> {
+    struct Volume(std::path::PathBuf);
+    impl Drop for Volume {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-quiet", "-force"])
+                .arg(&self.0)
+                .status();
+        }
+    }
+    for kind in ["MS-DOS", "ExFAT", "HFS+"] {
+        let (tmp, app, r) = setup().await?;
+        let (image, mount) = (tmp.path().join("disk.dmg"), r.cwd.parent().unwrap());
+        for args in [
+            vec![
+                "create", "-quiet", "-size", "20m", "-fs", kind, "-volname", "HELIX",
+            ],
+            vec![
+                "attach",
+                "-quiet",
+                "-nobrowse",
+                "-mountpoint",
+                mount.to_str().unwrap(),
+            ],
+        ] {
+            let status = std::process::Command::new("/usr/bin/hdiutil")
+                .args(args)
+                .arg(&image)
+                .status()?;
+            ensure!(status.success(), "Could not prepare a {kind} volume");
+        }
+        let _volume = Volume(mount.to_path_buf());
+        fs::create_dir(&r.cwd)?;
+        fs::write(r.cwd.join("edited"), "first")?;
+        fs::write(r.cwd.join("deleted"), "keep")?;
+        let version = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+        fs::write(r.cwd.join("edited"), "second")?;
+        fs::remove_file(r.cwd.join("deleted"))?;
+        fs::write(r.cwd.join("added"), "extra")?;
+        let latest = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+        for (id, edited, deleted, added) in [
+            (&version["id"], "first", true, false),
+            (&latest["id"], "second", false, true),
+        ] {
+            let result = call(
+                &app,
+                &r,
+                json!({"op":"snapshot","action":"restore","id":id}),
+            )
+            .await?;
+            assert_eq!(result["errors"], json!([]), "{kind}: {result}");
+            assert_eq!(result["conflicts"], json!([]), "{kind}: {result}");
+            assert_eq!(fs::read_to_string(r.cwd.join("edited"))?, edited, "{kind}");
+            assert_eq!(r.cwd.join("deleted").exists(), deleted, "{kind}");
+            assert_eq!(r.cwd.join("added").exists(), added, "{kind}");
+        }
+        let left: Vec<_> = fs::read_dir(&r.cwd)?
+            .map(|v| v.map(|v| v.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        assert!(
+            !left.iter().any(|v| v.contains(".helix-")),
+            "{kind}: {left:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn interrupted_transfer_can_restore_its_safety_version_without_replaying_the_apply()
 -> Result<()> {
