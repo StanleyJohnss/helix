@@ -195,7 +195,54 @@ private struct Failure: LocalizedError {
         try require(tab.review?.comparing == true && !(tab.review?.places.isEmpty ?? true), "compare \(tab.notice ?? "")")
         window.close()
 
+        // Excel: rows beyond the first window arrive on demand, formulas recalculate.
+        (tab, window, web) = try await open(workspace, folder.appendingPathComponent("budget.xlsx"))
+        func type(_ text: String) async throws {
+            try await script(web, """
+                const grid = document.querySelector('.grid');
+                grid.focus();
+                grid.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+                document.querySelector('.cell-editor').value = '\(text)';
+                """)
+            await tab.commit()
+        }
+        func shown(_ text: String) async -> Bool {
+            (try? await script(web, """
+                V.view.paint();
+                return [...document.querySelectorAll('.cell')].some(n => n.textContent === '\(text)')
+                """)) as? Bool == true
+        }
+        try await wait("first rows") { await shown("item 1") }
+        tab.go(to: "cells=Data!A1400")
+        try await wait("a later window of rows") { await shown("item 1399") }
+        try await wait("formula bar") {
+            (try? await script(web, "return document.querySelector('.formula input').value")) as? String == "item 1399"
+        }
+        try await picture(web, window, renders, "sheet")
+        tab.go(to: "cells=Data!B2")
+        try await wait("back to the top") { tab.position.hasSuffix("B2") }
+        before = tab.version
+        try await type("1001")
+        try await wait("cell edit \(tab.notice ?? "")") { tab.version != before }
+        try require(tab.notice == nil && tab.versions.last?.author == "user", "cell author \(tab.versions)")
+        let total = try await transport.send("document.cells", ["path": tab.path, "sheet": "Data", "from": 1502, "to": 1502])
+        let shownTotal = String(describing: (total as? [String: Any])?["cells"] ?? "")
+        try require(shownTotal.contains("1126750"), "recalculated total \(shownTotal)")
+        tab.find("item 1234", step: 1)
+        try await wait("find in a long sheet \(tab.found)") { tab.found == "1 of 1" }
+        try require(tab.position.hasSuffix("A1235"), "find jumps there, not \(tab.position)")
+        window.close()
+
+        let people = folder.appendingPathComponent("people.csv")
+        (tab, window, web) = try await open(workspace, people)
+        try await wait("csv rows") { await shown("Boris") }
+        before = tab.version
+        try await type("Name")
+        try await wait("csv edit \(tab.notice ?? "")") { tab.version != before }
+        try require(try String(contentsOf: people, encoding: .utf8).hasPrefix("Name;city\nAnna;Oslo"), "csv on disk")
+        window.close()
+
         await workspace.refreshRecents()
-        try require(workspace.recents.count == 4, "recents \(workspace.recents)")
+        try require(workspace.recents.count == 6, "recents \(workspace.recents)")
     }
 }

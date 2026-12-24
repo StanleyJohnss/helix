@@ -368,8 +368,13 @@ V.views.sheet = {
       sheet.loaded.push(payload.window)
       sheet.asked.delete(payload.window[0])
     }
-    if (this.found) this.search()
-    if (sheet === this.sheet) this.draw()
+    if (this.found) {
+      this.search()
+      // The first match may arrive with a later window.
+      if (this.found.index < 0 && this.found.hits.length) V.post({ type: 'found', ...this.find(this.found.query, 1) })
+    }
+    // The selected cell may be among the rows that just arrived.
+    if (sheet === this.sheet) this.selected(true)
   },
 
   // MARK: Selection
