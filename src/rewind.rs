@@ -72,7 +72,11 @@ pub fn prune(app: &Service) -> Result<()> {
                 std::fs::remove_file(app.root.join("rewinds").join(format!("{}.json", record.id)));
         }
     }
-    release(app, &db)
+    // The chat is gone already. Its snapshots can wait for the next release.
+    if let Err(error) = release(app, &db) {
+        eprintln!("Unable to release rewind snapshots: {error:#}");
+    }
+    Ok(())
 }
 
 /// Snapshots that no rewind can restore any more follow the normal retention.
@@ -403,8 +407,8 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
     if let Some(snapshot) = snapshot.filter(|_| !record.paths.is_empty()) {
         let paths = record.paths.clone();
         let (service, mut saved, folder) = (app.clone(), record.clone(), found.run.clone());
-        let before = move |safety: &str| {
-            folder_idle(&service.db.lock(), &folder)?;
+        let before = move |db: &Connection, safety: &str| {
+            folder_idle(db, &folder)?;
             saved.safety = Some(safety.to_owned());
             save(&service, &saved)
         };
@@ -500,8 +504,8 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
             safety.clone(),
             record.paths.clone(),
             {
-                let (service, folder) = (app.clone(), run.id.clone());
-                move |_: &str| folder_idle(&service.db.lock(), &folder)
+                let folder = run.id.clone();
+                move |db: &Connection, _: &str| folder_idle(db, &folder)
             },
         )
         .await?;

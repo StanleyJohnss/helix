@@ -288,8 +288,14 @@ async fn snapshots_are_pinned_only_while_a_rewind_can_be_undone() -> Result<()> 
     )?;
     chat.command("rewind.apply", args).await?;
     assert_eq!((pins(1)?, pins(2)?), (1, 1));
+    // A damaged record keeps the pins and does not fail the deletion.
+    let damaged = chat.app.root.join("rewinds/damaged.json");
+    std::fs::write(&damaged, "{")?;
     chat.command("thread.delete", json!({"thread":chat.thread}))
         .await?;
+    assert_eq!((pins(1)?, pins(2)?), (1, 1));
+    std::fs::remove_file(damaged)?;
+    crate::rewind::prune(&chat.app)?;
     assert_eq!((pins(1)?, pins(2)?), (1, 0));
     Ok(())
 }

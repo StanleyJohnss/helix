@@ -75,7 +75,7 @@ def settled(home):
 
 
 def turns(n, name):
-    first = [tool("workspace", op="bash", command=f"echo call-{name} >> calls.log; seq 200")]
+    first = [tool("workspace", op="bash", command=f"echo call-{name} >> calls.log; echo {name} > note.md; seq 200")]
     if n % 10 == 0:
         first.append(tool("workspace", op="code", script=FORK))
     if n % 3 == 0:
@@ -85,14 +85,20 @@ def turns(n, name):
                     tool("wait", **{"for": "job"})], ["Done."]]
 
 
-def deleted(home, thread):
-    try:
-        call(home, "thread.delete", thread=thread)
-        return True
-    except RuntimeError as error:
-        if "Stop active work first" not in str(error):
-            raise
-        return False  # The ended task is still releasing its processes.
+def idle_call(home, command, **args):
+    """Repeat a command while the ended task still releases its processes."""
+    reply = []
+
+    def accepted():
+        try:
+            reply.append(call(home, command, **args))
+        except RuntimeError as error:
+            if "Stop active work" not in str(error):
+                raise
+        return reply
+
+    wait_for(accepted, "The chat stays busy")
+    return reply[0]
 
 
 def cycle(home, project, n, series, pool):
@@ -120,10 +126,11 @@ def cycle(home, project, n, series, pool):
     assert finished(home, run) == expected, (n, finished(home, run))
     if n % 20 == 1:
         event = rows(home, "SELECT min(id) FROM events WHERE run=? AND kind='user'", [run])[0][0]
-        done = call(home, "rewind.apply", thread=thread, event=event)
-        call(home, "rewind.undo", id=done["id"])
+        done = idle_call(home, "rewind.apply", thread=thread, event=event, files=True)
+        assert done["files"] == ["note.md"] and not done["errors"], done
+        idle_call(home, "rewind.undo", id=done["id"])
     if series == "deleted":
-        wait_for(lambda: deleted(home, thread), "The chat stays busy")
+        idle_call(home, "thread.delete", thread=thread)
 
 
 def prepare(home, mcp=True):
