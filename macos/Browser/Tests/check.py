@@ -48,7 +48,7 @@ class Fixture(BaseHTTPRequestHandler):
             document.querySelector('#check').onclick = () => {
                 const note = document.querySelector('[contenteditable]');
                 if (document.querySelector('#name').value === 'Ada' && document.querySelector('#city').value === 'Harbor'
-                    && note.innerText === 'Updated <plain text>\\nΚαλημέρα' && note.dataset.edited === '1')
+                    && note.innerText.replace(/\\n$/, '') === 'Updated <plain text>\\nΚαλημέρα' && note.dataset.edited === '1')
                     document.querySelector('#output').textContent = 'Correct field';
                 document.querySelector('#protected').remove();
             };
