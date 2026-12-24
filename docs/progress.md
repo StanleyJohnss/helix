@@ -119,7 +119,7 @@ scripts/build.sh --fixture --release --update
 /usr/bin/python3 -B scripts/update_smoke.py --draft
 /usr/bin/python3 -B scripts/update_smoke.py --draft --busy
 /usr/bin/python3 -B crates/updater/tests/rollback.py
-# Compile the regular release binaries, then package them with a temporary home.
+# Run this in a checkout that has not installed Helix. An installed one stages the build as an update.
 scripts/build.sh --release
 /usr/bin/python3 -B scripts/test_install.py
 ```
@@ -137,7 +137,7 @@ scripts/build.sh --release
 
 ## Operational choices
 
-Keep a private backup of the data directory and local update key before moving or deleting the checkout. Back up external projects separately. Ordinary quits discard unsent drafts. Updates and a Screen Recording restart use a one-time private checkpoint. Since schema v6, the database pins the selected model and context window, stores owner guidance and indexes eligible project history. The current version is v9. This makes text from prior project chats searchable even across ChatGPT registrations on this Mac. A chat moved between projects keeps previous records private. A manual downgrade after a successful migration requires a matching pre-update backup. Deleting history leaves workspace files on disk. [Manual rollback and removal](../desktop/README.md) explain recovery after a schema change.
+Keep a private backup of the data directory and local update key before moving or deleting the checkout. Back up external projects separately. Ordinary quits discard unsent drafts. Updates and a Screen Recording restart use a one-time private checkpoint. Since schema v6, the database pins the selected model and context window, stores owner guidance and indexes eligible project history. This makes text from prior project chats searchable even across ChatGPT registrations on this Mac. The current schema version is v9. A chat moved between projects keeps previous records private. A manual downgrade after a successful migration requires a matching pre-update backup. Deleting history leaves workspace files on disk. [Manual rollback and removal](../desktop/README.md) explain recovery after a schema change.
 
 Local continuation and available tools are the defaults. The main run has 2,048 decisions and a child inherits its parent’s budget unless given a different value. Additional children spend the same plan allowance. A new schedule defaults to once tomorrow at 09:00 in the local zone, without wake. Jiff follows the system zone database after a detected one-hour discrepancy in Vancouver. Astra chooses search queries for the task and follows the owner’s directions for Gmail. Workspace commands and configured project servers have the user’s file and network access. Their outputs may enter history and model requests. In an ordinary chat with no project, each new schedule gets its own folder. All its runs share files, and each starts a fresh conversation. Delete chat history and workspace files separately.
 

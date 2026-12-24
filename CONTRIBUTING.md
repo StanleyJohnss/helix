@@ -19,10 +19,10 @@ Search [existing issues](https://github.com/StanleyJohnss/helix/issues) first. F
 
 ## Work from a fork
 
-Keep `origin` pointed at `StanleyJohnss/helix`, because the base check requires it, and add your fork as a second remote.
+Keep `origin` pointed at `StanleyJohnss/helix`, because the base check requires it, and add your fork as a second remote. Run these inside the clone.
 
 ```sh
-gh repo fork StanleyJohnss/helix --remote --remote-name fork
+gh repo fork --remote --remote-name fork
 git push -u fork BRANCH
 gh pr create --repo StanleyJohnss/helix --base main
 ```
@@ -55,6 +55,8 @@ Besides the [build requirements](README.md#build-from-source), the checks use
 - ripgrep for the memory and service tests. Install it with `brew install ripgrep` or [use the copy that the build compiles](docs/progress.md#reproduce)
 - Node.js for the Chrome extension check
 - an unlocked desktop session for the checks that open windows
+
+Choose the checks that match your change.
 
 - For Rust changes, start with `cargo fmt --all -- --check` and run the relevant tests from the [verification log](docs/progress.md#reproduce).
 - For the desktop app, use `scripts/build.sh --fixture --release` and the matching [isolated checks](desktop/README.md#isolated-checks). Use sample accounts and disposable data for tests that could change mail, files, credentials or schedules.
