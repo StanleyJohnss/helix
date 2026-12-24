@@ -120,3 +120,16 @@ A restart saves unsent draft text, attachment paths, unanswered free-text choice
 Run `macos/UI/Tests/check-effort.sh` for the picker geometry regression, `macos/UI/Tests/check-sections.sh` for chat sections, `macos/UI/Tests/check-daily.sh` for the daily cards, `macos/UI/Tests/check-markdown.sh` for rendering, `macos/UI/Tests/check-source-icons.sh` for icon request privacy and `macos/UI/Tests/check-theme.sh` for theme contrast and persistence. Run `/usr/bin/python3 -B macos/UI/check.py` after the fixture build. It creates a private temporary service and tests first use without a project, private workspace creation, changes of project, marked text, draft isolation, a single Return submission, Command-B with the editor focused, question buttons and draft recovery after a skip, the menu bar template, a pending question beyond the initial activity page, artifact retention and unread results, scrolling through a long answer, stable viewport height during paging, inline tools, subagents and the update checkpoint. The accessibility checks start without restoring macOS windows from previous fixture runs. They still exercise Helix’s own state handoff without replacing the bundle. It does not verify VoiceOver or a hardware IME.
 
 The fixture-only smoke driver reads a JSON array from `$HELIX_HOME/smoke.json` when `HELIX_UI_SMOKE` points to that exact file. Results go to `smoke-results.json` in the same directory. It can capture only its own window content, inspect in-process accessibility labels and exercise its own text editor. No desktop screenshots, global keystrokes or system permission changes are needed. `quit` ends the interface, whereas `stop` asks the service to exit. The [load experiment](../../docs/load.md) uses this path.
+
+### Smoothness
+
+`macos/UI/Tests/smoothness.py` watches the fixture window while a scripted reply streams. It needs a release fixture and an unlocked screen, brings the window to the front without taking the keyboard, and drives no other app.
+
+```sh
+scripts/build.sh --fixture --release
+/usr/bin/python3 -B macos/UI/Tests/smoothness.py stream typing
+```
+
+The scenarios are `stream`, `reading`, `typing`, `agents`, `switching`, `returning` and `waiting`. Each prints one JSON line, `returning` prints one before and one after. `main_cpu_ms` is the processor time of the main thread. `busy_ms` lists how long each pass of the main run loop took, and `busy_over_16` counts the passes longer than one frame at 60 Hz. `key_ms` runs from the moment a key was due to its text on screen, `open_ms` from choosing a chat to its first drawing. `height_drops` and `backward_shifts` list jumps of the page, and `gap_max` is its largest distance from the end.
+
+To compare two versions, pass `--app` twice and `--runs 5` on a quiet Mac. The order alternates between runs.
