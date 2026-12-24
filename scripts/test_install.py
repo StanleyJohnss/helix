@@ -10,6 +10,7 @@ import plistlib
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from unittest.mock import patch
@@ -48,14 +49,14 @@ def check_renewal():
     print("Verified Apple Development renewal and refusal to switch teams or fall back to ad hoc.")
 
 
-def scenario(scratch):
+def scenario(scratch, development=False):
     checkout, home = scratch / "source", scratch / "home"
     build = checkout / "target/release"
     tools = checkout / "target/helix-tools" / (platform.machine() + "-14.4")
     support = home / "Library/Application Support"
     support.mkdir(parents=True)
     for pattern in (
-        "LICENSE", "desktop/package.py", "scripts/install.sh", "scripts/build.sh", "macos/Info.plist",
+        "LICENSE", "desktop/package.py", "desktop/migrate_signing.py", "scripts/install.sh", "scripts/build.sh", "macos/Info.plist",
         "macos/System/build.sh", "macos/System/Wake*.swift", "macos/System/org.helix.*.plist",
         "macos/Video/build.sh", "macos/Video/*.swift",
         "macos/Documents/build.sh", "macos/Documents/*.swift",
@@ -218,6 +219,44 @@ def scenario(scratch):
             service.terminate()
         assert service.wait(12) == 0
     wait_until(lambda: not socket.exists())
+    if development:
+        # Only codesign and security need the real login keychain. Keep all Helix
+        # paths in the disposable home, including the Ed25519 channel.
+        driver = """
+import runpy, sys
+from pathlib import Path
+from unittest.mock import patch
+home = Path(sys.argv[1])
+sys.argv = sys.argv[2:]
+with patch.object(Path, "home", return_value=home):
+    runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        python = ["/usr/bin/python3", "-I", "-B", "-c", driver, home]
+        migrate = [*python, "desktop/migrate_signing.py", build, tools]
+        auto = [*python, "desktop/package.py", build, tools, "false", "true"]
+        env["HOME"] = str(Path.home())
+        del env["CFFIXED_USER_HOME"]
+        old = receipt.read_bytes()
+        env["HELIX_SIGN_IDENTITY"] = "Apple Development"
+        run(*migrate)
+        backup = feed / "Helix-adhoc.app.noindex"
+        assert backup.stat().st_ino == inode and rules.read_text() == "Keep my instructions."
+        assert json.loads(receipt.read_bytes())["team"].startswith("development:")
+        assert plistlib.loads((live / "Contents/Info.plist").read_bytes())["HelixLocalWake"]
+        # Simulate interruption between the two receipt writes.
+        (feed / ".channel.json").write_bytes(old)
+        run(*migrate)
+        assert receipt.read_bytes() == (feed / ".channel.json").read_bytes()
+        env["HELIX_SIGN_IDENTITY"] = "-"
+        run(*auto, rejected=True)
+        del env["HELIX_SIGN_IDENTITY"]
+        run(*auto)
+        env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
+        assert json.loads((feed / "latest.json").read_bytes())["release"]["build"] > \
+            plistlib.loads((live / "Contents/Info.plist").read_bytes())["HelixBuild"]
+        assert key.read_bytes() == seed
+        inode = live.stat().st_ino
+        print("Verified migration, interrupted receipt recovery and automatic signed update staging.")
     run(install, "--undo")
     assert original.stat().st_ino == inode and not live.exists()
     assert not (private / "installation.json").exists() and (feed / "latest.json").is_file()
@@ -230,4 +269,4 @@ def scenario(scratch):
 if __name__ == "__main__":
     check_renewal()
     with tempfile.TemporaryDirectory(dir="/private/tmp", prefix=".hi-", suffix=".noindex") as temp:
-        scenario(Path(temp))
+        scenario(Path(temp), "--development" in sys.argv[1:])

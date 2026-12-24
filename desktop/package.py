@@ -375,9 +375,12 @@ def pending_inputs(private, feed, installed):
     return None
 
 
-def package(build, tools, out, private, keys, fixture, requested, installed_copy):
+def package(build, tools, out, private, keys, fixture, requested, installed_copy, *, migration=False):
     # System Settings can show the filename even when CFBundleDisplayName differs.
     app = out / ("Helix Fixture.app" if fixture else "Helix.app")
+    if migration:
+        # Only the live bundle should be registered by Launch Services.
+        app = out / "Helix.app.noindex"
     if fixture and not os.path.lexists(app):
         legacy = out / "Helix.app"
         if legacy.is_dir() and not legacy.is_symlink():

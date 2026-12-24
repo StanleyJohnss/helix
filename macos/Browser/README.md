@@ -46,7 +46,7 @@ After you open Screen Recording from Helix and return, Helix checks once with [S
 
 **Allowed** means the passive check succeeded. **Verified** means ScreenCaptureKit could see an eligible window, even if the passive result stayed negative. This evidence lasts only for the running interface. A changed passive result or an actual refusal supersedes it. **Access denied** means macOS declined the request. **Check failed** means the check returned a different error. If macOS asks for a restart, **Restart Helix** reopens the interface with the current drafts.
 
-If the switch is on but Helix still reports no access, macOS may have saved the permission for a different build. [Ad hoc signatures](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) change when the code changes, even at the same path.
+If the switch is on but Helix still reports no access, macOS may have saved the permission for a different build. [Ad hoc signatures](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) change when the code changes, even at the same path. For frequent local updates, [use Apple Development signing](../../desktop/README.md#signing-and-background-work). After switching signatures, check access once for the installed copy.
 
 1. Choose **Show in Finder** to locate the running copy. The installed app is normally `~/Applications/Helix.app`. The test app is **Helix Fixture**.
 2. Choose **Open Settings…** for the affected permission. On macOS 27.0.1, Accessibility opens **Device Control and Data Access** and Screen Recording opens **Screen & System Audio Recording**.

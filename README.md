@@ -40,6 +40,8 @@ Choose **Continue with ChatGPT** and sign in through your browser. Helix uses yo
 > [!IMPORTANT]
 > Only open projects you trust. Shell commands and configured MCP servers can use your Mac account’s files and network, including paths outside a working copy. Helix stores history locally and can send file contents and tool output to the model. Review [project instructions](macos/Settings/README.md) before starting a task.
 
+For frequent local builds, [set up Apple Development signing](desktop/README.md#signing-and-background-work) to keep a stable identity for Mac permissions and Keychain. The default ad hoc signature changes with the build.
+
 For an existing installation, use the original checkout to build updates. Back up the signing key and build counter before moving it. See [installation, updates and rollback](desktop/README.md).
 
 ## Try the example
