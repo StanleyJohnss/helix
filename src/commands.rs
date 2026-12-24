@@ -87,7 +87,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     let mut cancel = vec![];
     let mut retired = vec![];
     let files = if matches!(cmd, "send" | "chat.start" | "steer" | "followup.queue") {
-        uploads::prepare(a).await
+        uploads::prepare(app, a, matches!(cmd, "send" | "chat.start")).await
     } else {
         Ok(Vec::new())
     };
@@ -698,7 +698,7 @@ fn send(
         params![id, thread, id, path.to_str().context("Choose a UTF-8 path")?, account, gmail, mode, effort,
             required(&model,"slug")?, model["context_window"].as_i64(), at, instructions, scheduled],
     )?;
-    let files = uploads::capture(&app.root, &path, files)?;
+    let mut files = uploads::capture(&app.root, &path, files)?;
     let title = if prior.is_empty() && matches!(scope[2].as_str(), Some("New Chat" | "New chat")) {
         let subject = selected.first().map(documents::context::title);
         clip(
@@ -731,7 +731,7 @@ fn send(
         finish(db, &id, "completed", None)?;
         return Ok(json!({"run":id,"thread":thread}));
     }
-    let source = uploads::record(&r, db, &app.root, "initial", text, &files, &selected)?;
+    let source = uploads::record(&r, db, &app.root, "initial", text, &mut files, &selected)?;
     uploads::seen(app, &r.thread, &files);
     // Run::get reads the speed back from this message for the whole task.
     let (names, paths) = uploads::listed(&files);

@@ -2,7 +2,10 @@
 //! part of the model's history, even through memory search. Intake archives
 //! exactly those bytes. Folder selections are live references, not uploads.
 use crate::*;
-use helix_memory::media::{self, mime};
+use helix_memory::{
+    FileSlot, PreparedFile,
+    media::{self, mime},
+};
 
 const FILE_LIMIT: u64 = 12 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 16 * 1024 * 1024;
@@ -36,6 +39,8 @@ pub struct Upload {
     body: Option<Vec<u8>>,
     /// The start of a document's text, as the model gets it.
     excerpt: Option<String>,
+    /// The archive copy, if it was written before a run could own it.
+    archived: Option<PreparedFile>,
 }
 
 /// An attachment read from disk that no chat has accepted yet.
@@ -53,6 +58,11 @@ impl Upload {
             .and_then(|name| name.to_str())
             .unwrap_or("/")
     }
+
+    /// Never searched as text.
+    fn binary(&self, bytes: &[u8]) -> bool {
+        mime(bytes).is_some() || document(&self.path, bytes).is_some()
+    }
 }
 
 pub fn text(args: &Value) -> Result<&str> {
@@ -68,15 +78,38 @@ pub fn text(args: &Value) -> Result<&str> {
     Ok(value)
 }
 
-/// Read the attachments of a command. A large file or a slow volume takes a
-/// while, so call this before the database is locked. An error belongs to the
-/// command and is reported by [`capture`], after its receipt was checked.
-pub async fn prepare(args: &Value) -> Result<Vec<Loaded>> {
+/// Read the attachments of a command, and with `archive` also write their
+/// archive copies. A large file or a slow volume takes a while, so call this
+/// before the database is locked. An error belongs to the command and is
+/// reported by [`capture`], after its receipt was checked.
+pub async fn prepare(app: &App, args: &Value, archive: bool) -> Result<Vec<Loaded>> {
     let files = args["files"].clone();
-    if files.as_array().is_some_and(Vec::is_empty) {
-        return Ok(Vec::new());
+    if files.as_array().is_none_or(Vec::is_empty) {
+        return load(&files);
     }
-    tokio::task::spawn_blocking(move || load(&files)).await?
+    let mut files = tokio::task::spawn_blocking(move || load(&files)).await??;
+    if !archive {
+        return Ok(files);
+    }
+    let mut slots = {
+        let db = app.db.lock();
+        files
+            .iter()
+            .map(|item| {
+                let body = item.file.body.as_ref();
+                body.map(|_| FileSlot::unowned(&db, &app.root)).transpose()
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    tokio::task::spawn_blocking(move || {
+        for (Loaded { file, .. }, slot) in files.iter_mut().zip(&mut slots) {
+            if let Some((bytes, slot)) = file.body.as_ref().zip(slot.take()) {
+                file.archived = Some(slot.bytes(bytes, file.binary(bytes))?);
+            }
+        }
+        Ok(files)
+    })
+    .await?
 }
 
 pub fn load(files: &Value) -> Result<Vec<Loaded>> {
@@ -141,6 +174,7 @@ pub fn load(files: &Value) -> Result<Vec<Loaded>> {
                 path,
                 body,
                 excerpt: text,
+                archived: None,
             },
         });
     }
@@ -245,7 +279,7 @@ pub fn record(
     root: &Path,
     key: &str,
     text: &str,
-    files: &[Upload],
+    files: &mut [Upload],
     selected: &[Value],
 ) -> Result<String> {
     let memory = r.history(db, root);
@@ -263,17 +297,17 @@ pub fn record(
     }
     // Keep upload labels next to their bodies. Replay uses the source ID to
     // compact and restore an individual body without losing user instructions.
-    for (index, item) in files.iter().enumerate() {
+    for (index, item) in files.iter_mut().enumerate() {
+        let archived = item.archived.take();
         let Some(bytes) = &item.body else { continue };
         let name = item.name();
         let media = mime(bytes);
         let document = document(&item.path, bytes);
-        let source = memory.archive_bytes(
-            &format!("upload:{key}:{index}"),
-            bytes,
-            name,
-            media.is_some() || document.is_some(),
-        )?;
+        let place = format!("upload:{key}:{index}");
+        let source = match archived {
+            Some(copy) => copy.finish(&memory, &place, name, false)?,
+            None => memory.archive_bytes(&place, bytes, name, item.binary(bytes))?,
+        };
         if let Some(kind) = document {
             let mut text = format!(
                 "Attachment {name}: a {kind} at {} (copy as sent: source {source}). Read, search or edit it with the document tool.",
@@ -333,17 +367,18 @@ pub fn include(
     let mut statement = db.prepare_cached(
         "SELECT path,body,excerpt FROM pending_uploads WHERE run=? AND source=? ORDER BY position",
     )?;
-    let files = statement
+    let mut files = statement
         .query_map(params![r.id, source], |row| {
             Ok(Upload {
                 path: PathBuf::from(row.get::<_, String>(0)?),
                 body: row.get(1)?,
                 excerpt: row.get(2)?,
+                archived: None,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let key = format!("signal:{source}");
-    let id = record(r, db, &app.root, &key, text, &files, selected)?;
+    let id = record(r, db, &app.root, &key, text, &mut files, selected)?;
     seen(app, &r.thread, &files);
     discard(db, &r.id, source)?;
     Ok(id)
@@ -358,7 +393,7 @@ async fn attachments_are_read_and_parsed_before_the_database_is_locked() -> Resu
     let body = helix_documents::create(&path, &words, &|_| bail!("No images"))?;
     std::fs::write(&path, &body)?;
     let args = json!({"files":[path]});
-    let loaded = prepare(&args).await;
+    let loaded = prepare(&app, &args, false).await;
     // Nothing after this point goes back to the disk or parses the document.
     std::fs::remove_file(&path)?;
     app.transaction(|db| {
@@ -372,8 +407,34 @@ async fn attachments_are_read_and_parsed_before_the_database_is_locked() -> Resu
         assert!(!kept.is_empty() && request.contains("Its text:\\n[p=1] Saved numbers"));
         Ok(())
     })?;
+    // A new run takes over the copy written before it existed. A command that
+    // fails leaves nothing behind.
+    let evidence = || fs_count(&app.root.join("evidence"));
+    std::fs::write(&path, &body)?;
+    let before = evidence()?;
+    drop(prepare(&app, &args, true).await?);
+    assert_eq!(evidence()?, before);
+    let loaded = prepare(&app, &args, true).await;
+    app.transaction(|db| {
+        let mut files = capture(&app.root, &r.cwd, loaded)?;
+        record(&r, db, &app.root, "two", "Again", &mut files, &[])?;
+        let digest = one(
+            db,
+            "SELECT json_quote(digest) FROM memory_blocks WHERE event_key='upload:two:0'",
+            [],
+        )?;
+        assert_eq!(digest, super::digest(&body));
+        Ok(())
+    })?;
+    assert!(evidence()? > before);
+    std::fs::remove_file(&path)?;
     // The command reports a file that cannot be read.
-    let missing = capture(&app.root, &r.cwd, prepare(&args).await);
+    let missing = capture(&app.root, &r.cwd, prepare(&app, &args, true).await);
     assert!(missing.is_err_and(|e| e.to_string().contains("Could not open")));
     Ok(())
+}
+
+#[cfg(test)]
+fn fs_count(dir: &Path) -> Result<usize> {
+    Ok(std::fs::read_dir(dir)?.count())
 }
