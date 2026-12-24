@@ -176,7 +176,11 @@ struct HelixPDFContainer: NSViewRepresentable {
             revision = tab.revision
             let place = view.currentPage.flatMap { page in view.document.map { $0.index(for: page) } }
             let destination = view.currentDestination
-            guard let document = PDFDocument(url: tab.url) else { return }
+            guard let document = PDFDocument(url: tab.url), document.pageCount > 0 || document.isLocked else {
+                // Not during the view update that got here.
+                DispatchQueue.main.async { [tab] in tab.fail("This PDF is damaged or incomplete, so Helix can’t show it.") }
+                return
+            }
             view.document?.cancelFindString()
             view.document = document
             marked = []

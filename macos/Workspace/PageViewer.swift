@@ -280,6 +280,27 @@ struct HelixPageContainer: NSViewRepresentable {
         }
     }
 
+    private var cropped: (at: String, png: Data?)?
+
+    /// The picked part of an image, to travel with the question about it.
+    private func picture(of at: String) -> Data? {
+        guard tab.kind == .image, let area = HelixLocation(at).rect else { return nil }
+        if cropped?.at != at { cropped = (at, Self.crop(tab.url, to: area)) }
+        return cropped?.png
+    }
+
+    /// `area` is in fractions of the picture as it is shown, turned upright.
+    static func crop(_ file: URL, to area: CGRect) -> Data? {
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceCreateThumbnailWithTransform: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: 4096]
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let part = CGRect(x: area.minX * CGFloat(image.width), y: area.minY * CGFloat(image.height),
+                          width: area.width * CGFloat(image.width), height: area.height * CGFloat(image.height)).integral
+        return image.cropping(to: part).flatMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) }
+    }
+
     static func rect(_ value: Any?) -> CGRect? {
         guard let value = value as? [String: Any] else { return nil }
         func number(_ key: String) -> CGFloat { CGFloat((value[key] as? NSNumber)?.doubleValue ?? 0) }
@@ -296,13 +317,13 @@ struct HelixPageContainer: NSViewRepresentable {
             update(theme)
         case "selection":
             if let at = message["at"] as? String, let rect = Self.rect(message["rect"]) {
-                tab.selection = HelixSelection(at: at, text: message.string("text"), rect: rect)
+                tab.selection = HelixSelection(at: at, text: message.string("text"), rect: rect, image: picture(of: at))
             } else {
                 tab.selection = nil
             }
         case "menu":
             if let at = message["at"] as? String, let rect = Self.rect(message["rect"]) {
-                let selection = HelixSelection(at: at, text: message.string("text"), rect: rect)
+                let selection = HelixSelection(at: at, text: message.string("text"), rect: rect, image: picture(of: at))
                 tab.selection = selection
                 menu(selection)
             }
@@ -345,7 +366,7 @@ struct HelixPageContainer: NSViewRepresentable {
         let menu = NSMenu()
         let tab = self.tab, comment = self.comment
         menu.addItem(HelixMenuItem("Ask Astra") {
-            workspace.ask(HelixContext(path: tab.path, title: tab.name, at: selection.at, quote: selection.text), nil)
+            workspace.ask(HelixContext(path: tab.path, title: tab.name, at: selection.at, quote: selection.text), selection.image)
         })
         menu.addItem(HelixMenuItem("Comment") { comment(selection) })
         menu.addItem(HelixMenuItem("Copy") { HelixFormat.copy(selection.text) })

@@ -467,16 +467,21 @@ private struct HelixDraftAttachment: View {
     var body: some View {
         Group {
             if thumbnail != nil || (loading && Self.isImage(path)) {
-                Group {
-                    if let thumbnail {
-                        Image(thumbnail, scale: 1, label: Text(verbatim: name)).resizable().scaledToFit()
-                    } else {
-                        Image(systemName: "photo").foregroundStyle(Color.helixControl)
+                Button { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) } label: {
+                    Group {
+                        if let thumbnail {
+                            Image(thumbnail, scale: 1, label: Text(verbatim: name)).resizable().scaledToFit()
+                        } else {
+                            Image(systemName: "photo").foregroundStyle(Color.helixControl)
+                        }
                     }
+                    .frame(width: (height * 1.4).rounded(), height: height)
+                    .background(Color.helixTint)
+                    .clipShape(HelixShape(8))
+                    .contentShape(Rectangle())
                 }
-                .frame(width: (height * 1.4).rounded(), height: height)
-                .background(Color.helixTint)
-                .clipShape(HelixShape(8))
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open " + name)
                 .overlay(alignment: .topTrailing) {
                     Button(action: remove) {
                         Image(systemName: "xmark")

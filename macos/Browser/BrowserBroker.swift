@@ -147,6 +147,14 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         showBrowser()
     }
 
+    /// An artifact beside the chat. `content` is built only for a new tab.
+    func openArtifact(key: String, title: String, content: () -> () -> AnyView) {
+        guard !clearing else { return }
+        manual()
+        workspace.show(artifact: key, title: title, content: content)
+        showBrowser()
+    }
+
     func chooseFile() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
@@ -241,6 +249,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             guard let self, let tab else { return false }
             return self.isPresented && self.current === tab
         }
+        tab.openFile = { [weak self] file in self?.openDocument(HelixDocumentAddress(path: file.path)) }
         tab.newPage = { [weak self, weak tab] config in
             guard let self, let tab, self.visible(tab), !self.clearing else { return nil }
             let child = self.add(nil, owner: tab.owner == self.controlOwner ? tab.owner : nil, popup: config)

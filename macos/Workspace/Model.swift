@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import SwiftUI
 import WebKit
 
 /// The service's `document.*` commands. A check injects its own replies.
@@ -115,7 +116,10 @@ struct HelixReview: Equatable {
     let path: String
     let kind: HelixDocumentKind
     var url: URL { URL(fileURLWithPath: path) }
-    var name: String { url.lastPathComponent }
+    var name: String { title ?? url.lastPathComponent }
+    /// For a tab that is not a file: its title and what it shows.
+    private var title: String?
+    private(set) var embedded: (() -> AnyView)?
 
     @Published private(set) var load = Load.loading
     @Published private(set) var info: [String: Any] = [:]
@@ -169,6 +173,15 @@ struct HelixReview: Equatable {
         kind = HelixDocumentKind(path: path)
     }
 
+    /// A tab for something that lives in the chat rather than on disk.
+    init(artifact key: String, title: String, content: @escaping () -> AnyView) {
+        path = "helix-artifact:" + key
+        kind = .artifact
+        self.title = title
+        embedded = content
+        load = .ready
+    }
+
     var version: String { info.string("version") }
     var editable: Bool { info.flag("editable") }
     var approximate: [String] { model?.strings("approximate") ?? [] }
@@ -177,10 +190,13 @@ struct HelixReview: Equatable {
 
     /// Starts loading once. Views call this when the tab first appears.
     func start() {
-        guard opening == nil else { return }
+        guard kind != .artifact, opening == nil else { return }
         watcher = HelixFileWatcher(path: path) { [weak self] in Task { await self?.diskChanged() } }
         opening = Task { await read() }
     }
+
+    /// The viewer could not make sense of the file. A later change reads it again.
+    func fail(_ reason: String) { load = .unreadable(reason) }
 
     func stop() {
         page?.close()
@@ -512,8 +528,10 @@ struct HelixReview: Equatable {
     }
 
     /// `index` counts from 1. A long sheet reports again as rows arrive.
+    /// A negative count means there is a match but no telling how many.
     func setFound(count: Int, index: Int) {
-        found = count == 0 ? "No matches" : "\(index) of \(count)"
+        let text = count < 0 ? "Found" : count == 0 ? "No matches" : index == 0 ? "\(count) matches" : "\(index) of \(count)"
+        found = model?.flag("truncated") == true ? "\(text) in the shown part" : text
     }
 
     /// Cell windows the page asks for while scrolling.

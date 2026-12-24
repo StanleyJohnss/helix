@@ -96,7 +96,8 @@ struct HelixPanelFocus: NSViewRepresentable {
             if window.firstResponder is WKWebView, event.modifierFlags.intersection([.command, .control]).isEmpty {
                 workspace.keyed = Date()
             }
-            guard let tab = workspace.selected else { return false }
+            // An artifact's page keeps its own keys.
+            guard let tab = workspace.selected, tab.kind != .artifact else { return false }
             let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
             let key = event.charactersIgnoringModifiers?.lowercased()
             // Text fields and the page's editors keep their own undo.
@@ -253,7 +254,8 @@ struct HelixWebOverlay: View {
                     }, send: {
                         opened = nil
                         send([comment])
-                    })
+                    }, kept: workspace.commentEdits[comment.id], keep: { workspace.commentEdits[comment.id] = $0 })
+                    .id(comment.id)
                     .frame(maxWidth: .infinity, alignment: .trailing).padding(8).id(comment.id)
                 } else if let selection = marks.selection, enabled {
                     HelixAnchored(rect: selection.rect) {
@@ -280,6 +282,7 @@ struct HelixWebOverlay: View {
         .task(id: url) {
             opened = nil
             await workspace.loadComments(url: url)
+            opened = comments.first { workspace.commentEdits[$0.id] != nil }?.id
         }
         .onChange(of: comments, initial: true) { marks.show(comments) }
     }

@@ -1,5 +1,19 @@
 import SwiftUI
 
+/// A file that went with a message. Old messages kept only its name.
+struct HelixSentFile: Equatable {
+    let name: String
+    let path: String?
+
+    static func list(_ files: [String], paths: [String]) -> [HelixSentFile] {
+        files.indices.map { index in
+            let file = files[index]
+            let path = paths.indices.contains(index) ? paths[index] : file
+            return HelixSentFile(name: (file as NSString).lastPathComponent, path: path.hasPrefix("/") ? path : nil)
+        }
+    }
+}
+
 /// A place the user points at in a message: a chip in the composer and the
 /// transcript, sent to the service as `context`.
 struct HelixContext: Codable, Equatable, Identifiable {

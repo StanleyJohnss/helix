@@ -25,6 +25,38 @@ struct HelixDocumentAddress: Equatable {
         }
     }
 
+    /// What was submitted in the address bar, when it names a local file.
+    /// Never used for anything a page or a link supplies.
+    init?(typed entry: String) {
+        var raw = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.count > 1, let quote = raw.first, "\"'".contains(quote), raw.last == quote { raw = String(raw.dropFirst().dropLast()) }
+        if raw.lowercased().hasPrefix("file:") {
+            var rest = raw.dropFirst(5)
+            if rest.hasPrefix("//") {
+                rest = rest.dropFirst(2)
+                if rest.lowercased().hasPrefix("localhost/") { rest = rest.dropFirst(9) }
+            }
+            guard rest.hasPrefix("/") else { return nil }
+            let mark = rest.firstIndex(of: "#")
+            let path = String(rest[..<(mark ?? rest.endIndex)])
+            let place = mark.map { String(rest[rest.index(after: $0)...]) } ?? ""
+            self.init(path: path.removingPercentEncoding ?? path, location: place.removingPercentEncoding ?? place)
+            return
+        }
+        if raw.hasPrefix("~/") { raw = NSHomeDirectory() + raw.dropFirst() }
+        guard raw.hasPrefix("/"), !raw.hasPrefix("//"), raw.count > 1 else { return nil }
+        let exists = FileManager.default.fileExists(atPath:)
+        // A terminal writes a dragged path with escaped spaces.
+        if !exists(raw) { raw = raw.replacingOccurrences(of: "\\ ", with: " ") }
+        // `#` may be part of the name, so a file that is there wins over a place.
+        if exists(raw) { self.init(path: raw); return }
+        if let mark = raw.lastIndex(of: "#"), exists(String(raw[..<mark])) {
+            self.init(path: String(raw[..<mark]), location: String(raw[raw.index(after: mark)...]))
+            return
+        }
+        self.init(text: raw)
+    }
+
     /// A path as answers write it: `/a/b.swift:12`, `/a/b.pdf#page=3`.
     init?(text: String) {
         var raw = text
@@ -159,7 +191,7 @@ enum HelixPageMath {
 
 /// Which viewer draws a file.
 enum HelixDocumentKind: String {
-    case pdf, page, image, html, other
+    case pdf, page, image, html, other, artifact
 
     static let pageTypes: Set<String> = [
         "docx", "xlsx", "xlsm", "pptx", "csv", "tsv", "md", "markdown", "txt", "text", "log", "json", "jsonl",
