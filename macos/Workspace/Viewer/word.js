@@ -20,6 +20,11 @@ V.views.word = {
     this.items = new Map([...this.page.querySelectorAll('.body > [data-i]')].map(node => [Number(node.dataset.i), node]))
     this.resize()
     this.page.addEventListener('dblclick', event => this.start(event))
+    this.page.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.metaKey || event.isComposing || !event.target.matches('.line')) return
+      event.preventDefault()
+      this.start(event)
+    })
   },
 
   block(item, top) {
@@ -46,7 +51,7 @@ V.views.word = {
         backgroundColor: V.color(item.fill, 'fill')
       }
     }, item.type === 'li' && el('span', { class: 'marker', 'aria-hidden': 'true', 'data-skip': true }, item.marker ?? '•'),
-    el('span', { class: 'line' }, item.runs?.length ? V.runs(item.runs) : el('br')))
+    el('span', { class: 'line', tabindex: V.options.editable ? '0' : undefined }, item.runs?.length ? V.runs(item.runs) : el('br')))
   },
 
   resize() {

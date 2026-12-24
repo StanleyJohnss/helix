@@ -16,6 +16,12 @@ const V = {
   PT: 4 / 3,
 
   post(message) {
+    if (message.type === 'edit') {
+      // The version on screen, which the change was made to.
+      message.version = V.version
+      // Saving it brings a newer load than any that is waiting.
+      V.later = null
+    }
     const handler = window.webkit?.messageHandlers?.workspace
     if (handler) handler.postMessage(message)
     else window.dispatchEvent(new CustomEvent('workspace', { detail: message }))
@@ -138,12 +144,21 @@ const V = {
 
   load(model, options = {}) {
     const again = V.model && V.model.kind === model.kind && V.view
+    if (again && !options.at) {
+      // The user's own save coming back: the page already shows it.
+      if (V.view.keeps?.(model, options)) return V.adopt(model, options)
+      // An open editor is not pulled from under the keys.
+      if (V.editor || V.view.busy?.()) { V.later = [model, options]; return }
+    }
+    V.commit()
+    V.later = null
+    const focus = again ? V.focused() : null
     const kept = again && !options.at ? V.view.keep?.() ?? { top: V.stage.scrollTop, left: V.stage.scrollLeft } : null
-    const editing = V.editor
-    if (editing) editing.cancel()
+    V.editor?.cancel()
     V.view?.close?.()
     V.model = model
     V.options = options
+    V.version = options.version
     if (options.theme) V.theme = options.theme
     V.paint()
     V.clearFind()
@@ -162,7 +177,58 @@ const V = {
     V.mark()
     if (options.at) V.show(options.at)
     else if (kept && !V.view.keep) V.stage.scrollTo({ top: kept.top, left: kept.left, behavior: 'instant' })
+    focus?.()
     V.report(true)
+    V.editingChanged()
+  },
+
+  /// Takes a newer model of what is already on screen, without redrawing it.
+  adopt(model, options) {
+    V.later = null
+    V.model = model
+    V.options = options
+    V.version = options.version
+    V.comments = options.comments ?? V.comments
+    V.differences = []
+    V.mark()
+    V.report(true)
+  },
+
+  commit() {
+    V.editor?.commit()
+    V.view?.commit?.()
+  },
+
+  /// Runs a load that waited for an editor to close.
+  resume() {
+    if (!V.later || V.editor || V.view.busy?.()) return
+    const [model, options] = V.later
+    V.later = null
+    V.load(model, options)
+  },
+
+  /// Where the keyboard is, as a way to put it back after a redraw.
+  focused() {
+    const node = document.activeElement
+    if (!node || node === V.stage || !V.stage.contains(node)) return null
+    const path = []
+    for (let at = node; at !== V.stage; at = at.parentElement) path.unshift([...at.parentElement.children].indexOf(at))
+    const { tagName, selectionStart: from, selectionEnd: to } = node
+    return () => {
+      const next = path.reduce((at, i) => at?.children[i], V.stage)
+      if (next?.tagName !== tagName) return
+      next.focus({ preventScroll: true })
+      if (typeof from === 'number') next.setSelectionRange(Math.min(from, next.value.length), Math.min(to, next.value.length))
+    }
+  },
+
+  /// Tells the app whether ⌘Z has typing to take back.
+  editingChanged() {
+    const node = document.activeElement
+    const on = !!node && (node.isContentEditable || node.matches('textarea, input') && !node.readOnly)
+    if (on === !!V.typing) return
+    V.typing = on
+    V.post({ type: 'editing', on })
   },
 
   paint() {
@@ -181,8 +247,8 @@ const V = {
     const dark = V.theme.dark
     V.theme = theme
     V.paint()
-    // Office colors are resolved while drawing.
-    if (V.model && dark !== theme.dark) V.load(V.model, { ...V.options, at: undefined, theme, comments: V.comments })
+    // Office colors are resolved while drawing. Text takes them from the style sheet.
+    if (V.model && dark !== theme.dark && !V.view.keeps) V.load(V.model, { ...V.options, at: undefined, theme, comments: V.comments })
   },
 
   zoom(scale) {
@@ -457,10 +523,13 @@ const V = {
       V.editor = null
       node.removeEventListener('blur', commit)
       node.removeEventListener('keydown', key)
+      // Read while spaces are still kept as typed.
+      const value = node.innerText.replace(/\n$/, '')
       node.contentEditable = 'false'
       node.removeAttribute('contenteditable')
       node.classList.remove('editing')
-      const value = node.innerText.replace(/\u00a0/g, ' ').replace(/\n$/, '')
+      V.editingChanged()
+      queueMicrotask(V.resume)
       if (!apply || value === text) return node.replaceChildren(...before)
       done?.(value)
       V.post({ type: 'edit', changes: [{ at, text: value }] })
@@ -487,8 +556,11 @@ window.workspace = {
   find: (query, step) => V.find(query, step),
   zoom: scale => V.zoom(scale),
   cells: (sheet, payload) => V.view?.cells?.(sheet, payload),
-  commit: () => { V.editor?.commit(); V.view?.commit?.() }
+  commit: () => V.commit()
 }
+
+document.addEventListener('focusin', () => V.editingChanged())
+document.addEventListener('focusout', () => setTimeout(V.editingChanged))
 
 document.addEventListener('selectionchange', () => {
   clearTimeout(V.selecting)

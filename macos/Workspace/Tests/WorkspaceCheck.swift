@@ -213,6 +213,13 @@ private struct Failure: LocalizedError {
         tab.service = service
         await tab.settled()
         try require(tab.load == .ready && tab.version == "1" && tab.review == nil && !tab.canUndo, "open")
+        history.insert(version("0", "user"), at: 0)
+        let older = HelixDocumentTab(path: file.path)
+        older.service = service
+        await older.settled()
+        try require(!older.canUndo, "undo reaches back before this session")
+        older.stop()
+        history.removeFirst()
 
         tab.edit([["at": "line=1", "text": "two"]])
         tab.edit([["at": "line=1", "text": "three"]])
@@ -244,6 +251,23 @@ private struct Failure: LocalizedError {
         try require(tab.heldText == "typed words" && tab.notice?.contains("kept") == true, "stale base keeps text")
         tab.discardHeld()
         tab.page = nil
+
+        // Text typed after a refused edit builds on it: neither is saved over the newer file, and both are kept.
+        advance("astra")
+        let moved = current
+        tab.edit([["at": "line=1", "text": "first"]])
+        tab.edit([["at": "line=1", "text": "second"]])
+        await tab.settled()
+        try require(current == moved && tab.heldText == "first\nsecond", "queued after refusal \(tab.heldText)")
+        // A page still showing an old version says so, whatever was read since.
+        tab.edit([["at": "line=1", "text": "third"]], from: "1")
+        await tab.settled()
+        try require(current == moved && tab.heldText == "first\nsecond\nthird", "page version \(tab.heldText)")
+        tab.edit([["at": "line=1", "text": "fresh"]])
+        await tab.settled()
+        try require(current != moved && tab.heldText == "first\nsecond\nthird", "a later save dropped held text")
+        tab.discardHeld()
+
         try require(tab.review?.differences.count == 1 && tab.review?.places == ["line=1"], "review after Astra")
         await tab.keep()
         try require(tab.review == nil && reviewed == current, "keep")
@@ -267,6 +291,48 @@ private struct Failure: LocalizedError {
         try Data("back".utf8).write(to: file)
         try await wait("file did not return") { tab.load == .ready }
         tab.stop()
+
+        // Closing and quitting keep refused text.
+        let store = folder.appendingPathComponent("kept")
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        let workspace = HelixWorkspace()
+        workspace.service = service
+        workspace.restore(from: store)
+        let doc = workspace.open(HelixDocumentAddress(path: file.path))
+        await doc.settled()
+        advance("astra")
+        doc.edit([["at": "line=1", "text": "not lost"]])
+        workspace.close(doc, web: [])
+        try await wait("a tab refused while closing did not return") {
+            workspace.selected === doc && doc.heldText == "not lost"
+        }
+        workspace.close(doc, web: [])
+        try require(workspace.documents.count == 1, "closed over held text")
+        workspace.flush()
+        let relaunched = HelixWorkspace()
+        relaunched.restore(from: store)
+        try require(relaunched.documents.first?.heldText == "not lost"
+                    && relaunched.documents.first?.notice != nil, "held text after a restart")
+        doc.discardHeld()
+        workspace.close(doc, web: [])
+        try require(workspace.documents.isEmpty, "close after discard")
+        // A file asked for while the user is busy is marked, and moves only when chosen.
+        let busy = HelixWorkspace()
+        busy.service = service
+        let read = busy.open(HelixDocumentAddress(path: file.path))
+        await read.settled()
+        busy.open(HelixDocumentAddress(path: file.path, location: "line=9"), select: false)
+        try require(read.reveal == nil && busy.fresh.contains(read.id), "moved under the reader")
+        busy.select(read)
+        try require(read.reveal?.at == "line=9" && !busy.fresh.contains(read.id), "the asked place was lost")
+        // A half written comment stays with its tab.
+        read.compose(HelixSelection(at: "line=1", text: "one", rect: .zero))
+        read.draft?.text = "half"
+        busy.select(nil)
+        busy.select(read)
+        read.compose(HelixSelection(at: "line=2", text: "two", rect: .zero))
+        try require(read.draft?.text == "half" && read.draft?.selection.at == "line=2", "draft lost")
+        busy.close(read, web: [])
 
         let failing = Service()
         failing.reply = { _, _ in throw Failure(errorDescription: "Unknown command") }
@@ -405,22 +471,38 @@ private struct Failure: LocalizedError {
         // Code: edit one line, select it, find, and keep the network closed.
         let code = (1...300).map { "let value\($0) = \($0) // line" }.joined(separator: "\n")
         var (tab, service, window, web) = try await page(folder, "a.swift", ["kind": "text", "language": "swift", "text": code])
+        let typed = code.replacingOccurrences(of: "let value2 = 2 ", with: "let value2 = 22 ")
+        service.reply = { cmd, _ in
+            ["document": ["id": "d", "version": "2", "editable": true],
+             "model": ["kind": "text", "language": "swift", "text": typed]]
+        }
         try await run(web, """
-            const field = document.querySelector('textarea');
+            const field = window.field = document.querySelector('textarea');
             field.focus();
-            field.value = field.value.replace('let value2 = 2', 'let value2 = 22');
+            field.value = field.value.replace('let value2 = 2 ', 'let value2 = 22 ');
+            field.setSelectionRange(40, 40);
             field.dispatchEvent(new Event('input'));
-            workspace.commit();
             """)
+        try await wait("an open editor was not reported") { tab.typing }
+        try require(tab.keepsUndo(web) && !tab.keepsUndo(window), "⌘Z while typing")
+        try await run(web, "workspace.commit()")
         try await wait("code edit") { !service.changes.isEmpty }
         try require(service.changes[0]["at"] as? String == "line=2"
                     && (service.changes[0]["text"] as? String)?.hasPrefix("let value2 = 22") == true,
                     "code change \(service.changes[0])")
         try await wait("reload after edit") { tab.version == "2" }
         try await Task.sleep(for: .milliseconds(300))
+        try require(try await run(web, """
+            return document.activeElement === field && field.selectionStart === 40
+            """) as? Bool == true, "saving took the caret")
+        // A change from elsewhere redraws the text and leaves the keyboard where it was.
+        try require(try await run(web, """
+            workspace.load({ ...V.model, text: V.model.text + '\\n// more' }, V.options);
+            const next = document.querySelector('textarea');
+            return next !== window.field && document.activeElement === next && next.selectionStart === 40
+            """) as? Bool == true, "a redraw took the caret")
         try await run(web, """
             const field = document.querySelector('textarea');
-            field.focus();
             const start = field.value.indexOf('let value3');
             field.setSelectionRange(start, start + 10);
             document.dispatchEvent(new Event('selectionchange'));
@@ -472,7 +554,14 @@ private struct Failure: LocalizedError {
         (tab, service, window, web) = try await page(folder, "a.docx",
             ["kind": "docx", "page": [String: Any](), "blocks": [
                 ["i": 1, "type": "h", "level": 1, "runs": [["t": "Heading"]]],
-                ["i": 2, "type": "p", "runs": [["t": "First paragraph."]]]]])
+                ["i": 2, "type": "p", "runs": [["t": "First paragraph."]]],
+                ["i": 3, "type": "p", "runs": [["t": "10\u{a0}km"]]]]])
+        // Opening a paragraph and leaving it changes nothing, its fixed spaces included.
+        try await run(web, """
+            document.querySelector('[data-i="3"] .line').dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));
+            """)
+        await tab.commit()
+        try require(service.changes.isEmpty, "an untouched paragraph was rewritten \(service.changes)")
         try await run(web, """
             const line = document.querySelector('[data-i="2"] .line');
             line.dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));
@@ -481,6 +570,92 @@ private struct Failure: LocalizedError {
         await tab.commit()
         try require(service.changes.first?["at"] as? String == "p=2"
                     && service.changes.first?["text"] as? String == "Rewritten paragraph.", "paragraph \(service.changes)")
+        try await wait("reload") { tab.version == "2" }
+        try await Task.sleep(for: .milliseconds(300))
+        try require(try await run(web, """
+            const line = document.querySelector('[data-i="2"] .line');
+            line.focus();
+            line.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+            const open = V.editor !== null && V.editor !== undefined && line.isContentEditable;
+            line.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+            return open
+            """) as? Bool == true, "Return did not open the paragraph")
+        window.close()
+        tab.stop()
+
+        // Slides: the same from the keyboard.
+        (tab, service, window, web) = try await page(folder, "a.pptx",
+            ["kind": "pptx", "w": 960, "h": 540, "slides": [["n": 1, "shapes": [["id": "2", "type": "text", "x": 40, "y": 40,
+                "w": 600, "h": 80, "paragraphs": [["runs": [["t": "Title"]]]]]]]]])
+        try require(try await run(web, """
+            const words = document.querySelector('.words');
+            words.focus();
+            words.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+            return !!V.editor && words.isContentEditable
+            """) as? Bool == true, "Return did not open the shape")
+        window.close()
+        tab.stop()
+
+        // Markdown that once took minutes, and a page that never answers.
+        (tab, service, window, web) = try await page(folder, "b.md", ["kind": "text", "markdown": true, "text": "x"])
+        let spent = try await run(web, """
+            const start = performance.now();
+            V.markdown('**a '.repeat(40000));
+            V.markdown('[a '.repeat(40000));
+            V.markdown('# ' + ' '.repeat(100000) + 'x');
+            V.markdown('- x\\n' + '\\n'.repeat(60000) + '  y');
+            return performance.now() - start
+            """) as? Double ?? .infinity
+        try require(spent < 8000, "Markdown took \(spent) ms")
+        try await run(web, "workspace.commit = () => new Promise(() => {})")
+        let asked = Date()
+        await tab.commit()
+        try require(Date().timeIntervalSince(asked) < 4, "a stuck page held up saving")
+        window.close()
+        tab.stop()
+
+        // A sheet longer than its first rows: copying, asking and clearing take all of the selection.
+        let first: [String: Any] = ["A1": ["v": "row 1", "t": "s", "text": "row 1"]]
+        (tab, service, window, web) = try await page(folder, "b.xlsx",
+            ["kind": "xlsx", "styles": [[String: Any]](), "sheets": [["name": "Data", "rows": 900, "cols": 1,
+                "window": [1, 400], "cells": first]]])
+        let previousReply = service.reply
+        service.reply = { cmd, args in
+            guard cmd == "document.cells", let from = args["from"] as? Int, let to = args["to"] as? Int else {
+                return try previousReply(cmd, args)
+            }
+            return ["window": [from, to], "cells": ["A\(to)": ["v": "row \(to)", "t": "s", "text": "row \(to)"]]]
+        }
+        try await run(web, """
+            const grid = document.querySelector('.grid');
+            grid.focus();
+            grid.dispatchEvent(new KeyboardEvent('keydown', {key: 'a', metaKey: true, bubbles: true}));
+            """)
+        try await wait("the whole selection was not read for Astra") { tab.selection?.text.contains("row 900") == true }
+        try require(try await run(web, """
+            V.view.paint();
+            const cell = document.querySelector('[role=grid] [role=row] [role=gridcell]');
+            return !!cell && document.querySelector('.sr').textContent === 'A1:A900'
+            """) as? Bool == true, "grid roles")
+        try require(try await run(web, """
+            const grid = document.querySelector('.grid');
+            const key = name => grid.dispatchEvent(new KeyboardEvent('keydown', {key: name, bubbles: true, cancelable: true}));
+            V.view.move(1, 1);
+            const said = document.querySelector('.sr').textContent;
+            const held = !key('Tab');
+            key('Escape');
+            return said === 'A1, row 1' && held && key('Tab')
+            """) as? Bool == true, "Tab after Escape, and the spoken value")
+        // Rows that were never read: cleared with the rest, even when only one is known.
+        try await run(web, """
+            V.view.sheet.loaded = [[1, 400]];
+            V.view.sheet.cells = { A1: V.view.sheet.cells.A1 };
+            V.view.clear({ r1: 1, c1: 1, r2: 900, c2: 1 });
+            """)
+        try await wait("clear") { !service.changes.isEmpty }
+        try require(service.changes[0]["at"] as? String == "cells=Data!A1%3AA900" || service.changes[0]["at"] as? String == "cells=Data!A1:A900",
+                    "cleared \(service.changes[0]["at"] ?? "")")
+        try require((service.changes[0]["values"] as? [[Any]])?.count == 900, "cleared rows")
         window.close()
         tab.stop()
 
@@ -508,7 +683,20 @@ private struct Failure: LocalizedError {
         }
         board.clearContents()
         window.makeFirstResponder(web)
-        try await run(web, "document.querySelector('.grid').focus()")
+        try require(try await run(web, "return document.activeElement.className") as? String == "grid", "saving took the grid's focus")
+        // A newer load waits while a cell is being typed.
+        try require(try await run(web, """
+            const grid = document.querySelector('.grid');
+            grid.dispatchEvent(new KeyboardEvent('keydown', {key: '7', bubbles: true}));
+            const sheets = [{ ...V.model.sheets[0], cells: { ...V.model.sheets[0].cells, B2: { v: 'later', t: 's', text: 'later' } } }];
+            workspace.load({ ...V.model, sheets }, V.options);
+            const open = document.activeElement.className === 'cell-editor' && document.activeElement.value === '7';
+            document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+            await null;
+            V.view.paint();
+            return open && [...document.querySelectorAll('.cell')].some(n => n.textContent === 'later')
+                && document.activeElement.className === 'grid'
+            """) as? Bool == true, "a load interrupted an open cell")
         NSApp.sendAction(Selector(("copy:")), to: web, from: nil)
         try await wait("copy") { board.string(forType: .string)?.isEmpty == false }
         board.clearContents()

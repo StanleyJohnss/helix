@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import WebKit
 
 /// Order of the one strip that web pages and documents share.
 enum HelixTabStrip {
@@ -53,10 +54,18 @@ private struct HelixWorkspaceState: Codable {
         let path: String
         let index: Int
         let location: String
+        var unsaved: String?
     }
     var tabs: [Tab]
     var selected: String?
     var recents: [HelixRecentDocument]
+}
+
+/// A comment being written. Typing changes `text` without redrawing anything.
+final class HelixCommentDraft {
+    var selection: HelixSelection
+    var text = ""
+    init(_ selection: HelixSelection) { self.selection = selection }
 }
 
 /// Document tabs beside the web tabs, and what the two share.
@@ -70,6 +79,10 @@ private struct HelixWorkspaceState: Codable {
     @Published private(set) var recents: [HelixRecentDocument] = []
     /// Draft comments on web pages, by address.
     @Published private(set) var webComments: [String: [HelixComment]] = [:]
+    /// Comments being written on web pages, by address.
+    @Published var webDrafts: [String: HelixCommentDraft] = [:]
+    /// Places asked for while the user was busy, shown when the tab is next chosen.
+    private var waiting: [String: String] = [:]
     @Published var notice: String?
 
     var service: HelixDocumentService?
@@ -84,6 +97,8 @@ private struct HelixWorkspaceState: Codable {
     /// Last click, key or scroll in the panel.
     var touched: Date?
     var typing = false
+    /// Last key that went to a web page in the panel.
+    var keyed: Date?
     var clickedInside = false
     weak var anchor: NSView?
 
@@ -108,6 +123,8 @@ private struct HelixWorkspaceState: Codable {
         tab.service = service
         tab.mediaRoot = mediaRoot
         tab.thread = { [weak self] in self?.thread() }
+        // Refused text is written down at once.
+        watching.append(tab.$held.dropFirst().sink { [weak self] _ in Task { self?.save() } })
         // A mint dot marks a background tab Astra changed.
         watching.append(tab.$review.dropFirst().sink { [weak self, weak tab] review in
             guard let self, let tab, review?.comparing == false, self.selected !== tab else { return }
@@ -126,8 +143,14 @@ private struct HelixWorkspaceState: Codable {
             order.append(tab.id)
             return tab
         }()
-        if !address.location.isEmpty { tab.go(to: address.location) }
-        if select { self.select(tab) } else { fresh.insert(tab.id) }
+        if select {
+            waiting[tab.id] = nil
+            tab.go(to: address.location)
+            self.select(tab)
+        } else {
+            if !address.location.isEmpty { waiting[tab.id] = address.location }
+            fresh.insert(tab.id)
+        }
         note(path)
         return tab
     }
@@ -141,6 +164,7 @@ private struct HelixWorkspaceState: Codable {
         if let tab {
             fresh.remove(tab.id)
             tab.start()
+            if let at = waiting.removeValue(forKey: tab.id) { tab.go(to: at) }
         }
         save()
     }
@@ -164,24 +188,45 @@ private struct HelixWorkspaceState: Codable {
     }
 
     /// Returns the id that should be selected next when the closed tab was.
+    /// A tab holding refused text stays until the text is copied or discarded.
     @discardableResult
     func close(_ tab: HelixDocumentTab, web: [String]) -> String? {
+        if tab.held != nil {
+            keep(tab)
+            return nil
+        }
         let ids = strip(web)
         let next = HelixTabStrip.neighbor(ids, closing: tab.id)
+        let index = ids.firstIndex(of: tab.id) ?? ids.count
         Task {
             await tab.commit()
-            tab.stop()
+            guard tab.held != nil else { return tab.stop() }
+            // The last edit was refused after the tab left the strip.
+            if let other = document(at: tab.path) {
+                other.recover(tab.unsaved)
+                tab.stop()
+                return keep(other)
+            }
+            documents.append(tab)
+            order.insert(tab.id, at: min(index, order.count))
+            keep(tab)
         }
         note(tab.path)
         documents.removeAll { $0 === tab }
         order = ids.filter { $0 != tab.id }
         fresh.remove(tab.id)
+        waiting[tab.id] = nil
         if selected === tab {
             selected = documents.first { $0.id == next }
             selected?.start()
         }
         save()
         return next
+    }
+
+    private func keep(_ tab: HelixDocumentTab) {
+        if tab.notice == nil { tab.notice = "Copy or discard your text before closing." }
+        select(tab)
     }
 
     private func note(_ path: String) {
@@ -227,6 +272,7 @@ private struct HelixWorkspaceState: Codable {
         recents = state.recents
         for item in state.tabs.sorted(by: { $0.index < $1.index }) where document(at: item.path) == nil {
             let tab = make(item.path, location: item.location)
+            tab.recover(item.unsaved)
             documents.append(tab)
             order.insert(tab.id, at: min(item.index, order.count))
         }
@@ -246,7 +292,8 @@ private struct HelixWorkspaceState: Codable {
     func flush() {
         guard let file else { return }
         let tabs = documents.map { tab in
-            HelixWorkspaceState.Tab(path: tab.path, index: order.firstIndex(of: tab.id) ?? 0, location: tab.location)
+            HelixWorkspaceState.Tab(path: tab.path, index: order.firstIndex(of: tab.id) ?? 0, location: tab.location,
+                                    unsaved: tab.unsaved)
         }
         let state = HelixWorkspaceState(tabs: tabs, selected: selected?.path, recents: recents)
         guard let data = try? JSONEncoder().encode(state), (try? data.write(to: file, options: .atomic)) != nil else { return }
@@ -275,6 +322,15 @@ private struct HelixWorkspaceState: Codable {
         } catch {
             notice = "Couldn’t save the comment. " + error.localizedDescription
         }
+    }
+
+    func isTyping(in window: NSWindow) -> Bool {
+        guard hasFocus(in: window), let responder = window.firstResponder else { return false }
+        if responder is NSText { return true }
+        guard responder is WKWebView else { return false }
+        // Viewer pages report their editors. Other pages only show that keys arrive.
+        return selected?.keepsUndo(responder) == true
+            || keyed.map { Date().timeIntervalSince($0) < HelixShowRules.recent } == true
     }
 
     /// Whether the keyboard belongs to the panel.

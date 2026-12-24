@@ -76,6 +76,8 @@ private struct HelixBarLabel: View {
 struct HelixCommentEditor: View {
     var initial = ""
     var action = "Comment"
+    /// Hears every change, so a half written comment outlives the view.
+    var keep: (String) -> Void = { _ in }
     let cancel: () -> Void
     let save: (String) -> Void
     @State private var text = ""
@@ -101,6 +103,7 @@ struct HelixCommentEditor: View {
         .padding(10)
         .frame(width: 270)
         .modifier(HelixFloating(radius: 12))
+        .onChange(of: text) { keep(text) }
         .task {
             text = initial
             await Task.yield()

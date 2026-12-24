@@ -209,10 +209,24 @@ struct HelixPageContainer: NSViewRepresentable {
         web = nil
     }
 
-    /// Applies a pending edit and returns once it has arrived.
+    /// Applies a pending edit and returns once it has arrived. A page that is
+    /// stuck must not hold up closing a tab or quitting.
     func commit() async {
-        guard ready else { return }
-        _ = try? await web?.callAsyncJavaScript("workspace.commit()", contentWorld: .page)
+        guard ready, let web else { return }
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            var waiting: CheckedContinuation<Void, Never>? = done
+            let finish = { @MainActor in
+                waiting?.resume()
+                waiting = nil
+            }
+            web.callAsyncJavaScript("workspace.commit()", arguments: [:], in: nil, in: .page) { _ in
+                MainActor.assumeIsolated { finish() }
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                finish()
+            }
+        }
     }
 
     private func call(_ source: String, _ arguments: [String: Any]) {
@@ -226,7 +240,8 @@ struct HelixPageContainer: NSViewRepresentable {
         if revision != tab.revision {
             revision = tab.revision
             var options: [String: Any] = ["theme": theme, "editable": tab.editable,
-                                          "comments": tab.comments.map(\.wire)]
+                                          "comments": tab.comments.map(\.wire), "version": tab.shown]
+            tab.shows(tab.shown)
             if let reveal = tab.reveal, reveal.token != token {
                 options["at"] = reveal.at
             } else if !loaded && !tab.location.isEmpty {
@@ -234,9 +249,7 @@ struct HelixPageContainer: NSViewRepresentable {
                 options["at"] = tab.location
                 options["source"] = false
             }
-            // A reload applies what is being typed first, then the page keeps its own place.
-            call(loaded ? "workspace.commit(); workspace.load(model, options)" : "workspace.load(model, options)",
-                 ["model": model, "options": options])
+            call("workspace.load(model, options)", ["model": model, "options": options])
             loaded = true
             sent = theme as NSDictionary
             comments = tab.comments
@@ -279,6 +292,7 @@ struct HelixPageContainer: NSViewRepresentable {
             ready = true
             loaded = false
             revision = -1
+            tab.typing = false
             update(theme)
         case "selection":
             if let at = message["at"] as? String, let rect = Self.rect(message["rect"]) {
@@ -295,7 +309,11 @@ struct HelixPageContainer: NSViewRepresentable {
         case "edit":
             let changes = message.rows("changes")
             if changes.isEmpty && message.flag("undo") { Task { await tab.undo() } }
-            else { tab.edit(changes) }
+            else { tab.edit(changes, from: message["version"] as? String) }
+        case "notice":
+            tab.notice = String(message.string("text").prefix(300))
+        case "editing":
+            tab.typing = message.flag("on")
         case "copy":
             HelixFormat.copy(message.string("text"))
         case "comment":
@@ -304,9 +322,8 @@ struct HelixPageContainer: NSViewRepresentable {
             let sheet = message.string("sheet")
             let from = Int(message.number("from")), to = Int(message.number("to"))
             Task {
-                if let payload = await tab.cells(sheet: sheet, from: from, to: to) {
-                    call("workspace.cells(sheet, payload)", ["sheet": sheet, "payload": payload])
-                }
+                let payload = await tab.cells(sheet: sheet, from: from, to: to) ?? ["failed": from]
+                call("workspace.cells(sheet, payload)", ["sheet": sheet, "payload": payload])
             }
         case "found":
             tab.setFound(count: Int(message.number("count")), index: Int(message.number("index")))

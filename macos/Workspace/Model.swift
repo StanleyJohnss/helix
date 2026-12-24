@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import WebKit
 
 /// The service's `document.*` commands. A check injects its own replies.
 @MainActor protocol HelixDocumentService: AnyObject {
@@ -133,6 +134,7 @@ struct HelixReview: Equatable {
     /// Edits the service refused because the file had moved on.
     @Published private(set) var held: [[String: Any]]?
     @Published var openComment: String?
+    @Published private(set) var draft: HelixCommentDraft?
     @Published var finding = false
     @Published private(set) var found = ""
     @Published var source = false
@@ -141,8 +143,15 @@ struct HelixReview: Equatable {
     weak var viewer: HelixDocumentViewer?
     /// The viewer page, kept while the tab is open.
     var page: HelixDocumentViewer?
-    /// The version the viewer shows, which its edits are based on.
-    private var base = ""
+    /// The version of `model`, which the viewer page sends back with its edits.
+    private(set) var shown = ""
+    /// What the user's own edits made of a version the page may still show.
+    private var own: [String: String] = [:]
+    /// Edits that are on their way to the service.
+    private var queued: [[[String: Any]]] = []
+    private var failures = 0
+    /// Whether the viewer page has an open editor.
+    var typing = false
     var service: HelixDocumentService?
     var thread: () -> String? = { nil }
 
@@ -226,7 +235,6 @@ struct HelixReview: Equatable {
             load = .unreadable(failure ?? "Helix couldn’t read this file.")
             return
         }
-        base = version
         load = .ready
         revision += 1
         await updateReview()
@@ -237,15 +245,16 @@ struct HelixReview: Equatable {
         if let value = reply["model"] as? [String: Any] {
             model = value
             media = reply["media"] as? String
+            shown = version
         }
         if reply["comments"] != nil { comments = reply.rows("comments").map(HelixComment.init) }
         if reply["versions"] != nil { versions = reply.rows("versions").map(HelixVersion.init) }
-        // The first look seeds undo from the stored history.
-        if undoStack.isEmpty && redoStack.isEmpty && versions.count > 1 { undoStack = versions.dropLast().map(\.id) }
     }
 
     func diskChanged() async {
         await opening?.value
+        // The user's own save also changes the file.
+        await edits?.value
         guard FileManager.default.fileExists(atPath: path) else { load = .missing; return }
         if load != .ready { await read(); return }
         let date = modificationDate()
@@ -282,40 +291,68 @@ struct HelixReview: Equatable {
 
     // MARK: Editing
 
-    /// Edits run one after another, each on the version the last one produced.
-    func edit(_ changes: [[String: Any]]) {
+    /// The page is about to be given this version afresh.
+    func shows(_ version: String) { own[version] = nil }
+
+    /// Whether ⌘Z belongs to the text being typed rather than to the file.
+    func keepsUndo(_ responder: NSResponder?) -> Bool { responder is NSText || typing && responder is WKWebView }
+
+    /// Edits run one after another. `version` is what the writer was looking at;
+    /// only the user's own saved edits move it forward.
+    func edit(_ changes: [[String: Any]], from version: String? = nil) {
         guard !changes.isEmpty else { return }
-        let previous = edits
+        let previous = edits, seen = version ?? shown, failed = failures
+        queued.append(changes)
         edits = Task {
             await previous?.value
-            await apply(changes: changes)
+            // Text typed after a refused edit builds on it, so it waits too.
+            if failed == failures { await apply(changes, from: seen) } else { hold(changes) }
+            queued.removeFirst()
         }
     }
 
-    private func apply(changes: [[String: Any]]) async {
+    private func apply(_ changes: [[String: Any]], from seen: String) async {
         guard let service else { return }
-        let base = self.base
+        let base = own[seen] ?? seen
         var args: [String: Any] = ["path": path, "base": base, "changes": changes]
         args["thread"] = thread()
         do {
             guard let reply = try await service.send("document.edit", args) as? [String: Any]
             else { throw CocoaError(.coderReadCorrupt) }
             apply(reply)
-            self.base = version
+            for (start, latest) in own where latest == base { own[start] = version }
+            own[seen] = version
             remember(base)
-            held = nil
-            await reload()
+            // The page already shows what is still on its way.
+            if queued.count == 1 { await reload() }
         } catch {
+            failures += 1
+            hold(changes)
             if error.localizedDescription.contains("document changed") {
-                held = changes
                 await reload()
                 notice = "The file changed before your edit was saved. Your text is kept."
             } else {
-                held = changes
                 notice = "Your edit wasn’t saved. " + error.localizedDescription
                 revision += 1
             }
         }
+    }
+
+    private func hold(_ changes: [[String: Any]]) { held = (held ?? []) + changes }
+
+    /// Everything typed that the file doesn't have yet, kept across a restart.
+    var unsaved: String? {
+        let changes = (held ?? []) + queued.flatMap { $0 }
+        guard !changes.isEmpty, let data = try? JSONSerialization.data(withJSONObject: changes) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Takes back what a closed app had not saved.
+    func recover(_ unsaved: String?) {
+        guard let unsaved, let changes = try? JSONSerialization.jsonObject(with: Data(unsaved.utf8)) as? [[String: Any]],
+              !changes.isEmpty else { return }
+        hold(changes)
+        notice = "Your edit wasn’t saved. Your text is kept."
     }
 
     var heldText: String {
@@ -419,6 +456,15 @@ struct HelixReview: Equatable {
     }
 
     // MARK: Comments
+
+    /// Starts a comment on a place. Words already typed move with it.
+    func compose(_ selection: HelixSelection) {
+        let next = HelixCommentDraft(selection)
+        next.text = draft?.text ?? ""
+        draft = next
+    }
+
+    func endComment() { draft = nil }
 
     func comment(_ op: String, _ extra: [String: Any] = [:]) async {
         guard let service else { return }
