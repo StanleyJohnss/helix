@@ -257,7 +257,7 @@ private extension Dictionary where Key == String, Value == Any {
             HelixToolRow(session: session, event: event, title: text, expanded: expanded,
                          readOnly: true, toggle: toggle)
         } else {
-            Label(text, systemImage: HelixFormat.icon(event))
+            Label { Text(text) } icon: { HelixStepIcon(kind: HelixStepKind.of(event)) }
                 .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
         }
     }

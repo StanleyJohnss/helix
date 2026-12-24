@@ -49,7 +49,9 @@ struct HelixRunProgress {
                     case "search": return "Searching files"
                     default: return event.string("text", "Running a command")
                     }
-                case "screen": return event.string("text") == "Mac app" ? "Using a Mac app" : "Using the browser"
+                case "screen":
+                    let mac = data.string("surface") == "mac" || event.string("text") == "Mac app"
+                    return mac ? "Using a Mac app" : "Using the browser"
                 case "memory": return "Using saved context"
                 case "gmail": return "Using Gmail"
                 case "research": break

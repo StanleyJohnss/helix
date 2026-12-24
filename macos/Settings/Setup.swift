@@ -78,7 +78,7 @@ enum SetupDestination {
 
 @MainActor
 struct HelixSetupView: View {
-    static let size = NSSize(width: 510, height: 430)
+    static let size = NSSize(width: 510, height: 480)
     static let commandNotice = "Commands run as you, with access to your files and network."
     let transport: Transport
     @ObservedObject var plan: SettingsSession<PlanStatus>
@@ -136,20 +136,29 @@ struct HelixSetupForm: View {
     private enum Option { case mac, chrome, background, gmail }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if service.stopped {
-                service.startRow("Start it to manage accounts and schedules.")
-            } else {
-                account
-                if let error = plan.error { SettingsWarning(message: error) }
-                if let status = plan.status, status.canShowUsage, let id = status.account {
-                    HelixUsageConnection(account: id, name: status.accountName ?? "ChatGPT")
-                        .id(id)
-                        .disabled(plan.pending != nil)
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Account").font(.headline).accessibilityAddTraits(.isHeader)
+                VStack(alignment: .leading, spacing: 8) {
+                    if service.stopped {
+                        service.startRow("Start it to manage accounts and schedules.")
+                    } else {
+                        account
+                        if let error = plan.error { SettingsWarning(message: error) }
+                        if let status = plan.status, status.canShowUsage, let id = status.account {
+                            HelixUsageConnection(account: id, name: status.accountName ?? "ChatGPT")
+                                .id(id)
+                                .disabled(plan.pending != nil)
+                        }
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.helixTint, in: HelixShape(12))
             }
             VStack(alignment: .leading, spacing: 0) {
-                Text("Optional features").font(.headline).padding(.bottom, 8)
+                Text("Optional features").font(.headline).accessibilityAddTraits(.isHeader).padding(.bottom, 8)
                 VStack(spacing: 0) {
                     row(.mac, "Mac control", "cursorarrow", access.accessSummary) {
                         HelixMacControlsPanel(access: access, canRestart: !service.stopped, restart: restart)

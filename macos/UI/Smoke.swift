@@ -663,6 +663,13 @@ import WebKit
         }
         if step.flag("submit") {
             text.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+            // A busy Mac can take longer than a moment. The pause below still catches a second task.
+            let deadline = ContinuousClock.now + .seconds(10)
+            repeat {
+                try await Task.sleep(for: .milliseconds(300))
+                await session.refresh(force: true)
+            } while session.failure == nil && (!draft.text.isEmpty || session.runs.count <= before)
+                && ContinuousClock.now < deadline
             try await Task.sleep(for: .milliseconds(300))
             await session.refresh(force: true)
             guard draft.text.isEmpty, session.runs.count == before + 1 else {
