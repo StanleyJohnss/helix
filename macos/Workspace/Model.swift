@@ -208,6 +208,9 @@ struct HelixReview: Equatable {
     /// The viewer could not make sense of the file. A later change reads it again.
     func fail(_ reason: String) { load = .unreadable(reason) }
 
+    /// What the workspace follows here. It ends with the tab.
+    var watching: [AnyCancellable] = []
+
     func stop() {
         page?.close()
         page = nil

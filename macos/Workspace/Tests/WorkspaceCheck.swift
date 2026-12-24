@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import PDFKit
 import SwiftUI
 import WebKit
@@ -1083,7 +1084,8 @@ private struct Failure: LocalizedError {
             ("places", { try await places(folder) }), ("rows", { try await lateRows(folder) }),
             ("cells", { try await cellValues(folder) }), ("blocks", { try await copiedCells(folder) }),
             ("pdf", { try await changedPDF(folder) }), ("image", { try await changedImage(folder) }),
-            ("comments", { try await refusedComment(folder) }), ("closing", { try await closing(folder) })
+            ("comments", { try await refusedComment(folder) }), ("closing", { try await closing(folder) }),
+            ("released", { try await released(folder) })
         ]
         for (name, check) in cases {
             do { try await check() } catch { failures.append(name + ": " + error.localizedDescription) }
@@ -1129,6 +1131,43 @@ private struct Failure: LocalizedError {
         clean.restore(from: state)
         try require(clean.documents.map(\.path) == [twin.path], "a saved tab came back \(clean.documents.map(\.path))")
         other.stop()
+    }
+
+    /// A closed tab leaves no document, web page or subscription behind.
+    fileprivate static func released(_ folder: URL) async throws {
+        final class Held { weak var value: AnyObject?; init(_ value: AnyObject) { self.value = value } }
+        let workspace = HelixWorkspace(), service = Service()
+        service.reply = { _, _ in
+            ["document": ["id": "d", "version": "1", "editable": true], "model": ["kind": "text", "text": "x"]]
+        }
+        workspace.service = service
+        let window = host(EmptyView())
+        defer { window.close() }
+        var tabs: [Held] = [], pages: [Held] = [], subscriptions: [Held] = []
+        let count = Int(ProcessInfo.processInfo.environment["HELIX_TABS"] ?? "") ?? 6
+        for index in 0..<count {
+            let file = folder.appendingPathComponent("closed\(index)." + ["txt", "pdf", "html"][index % 3])
+            if index % 3 == 1 { pdf(file) } else { try Data("<p>x</p>".utf8).write(to: file) }
+            let tab = workspace.open(HelixDocumentAddress(path: file.path))
+            await tab.settled()
+            window.contentView = NSHostingView(rootView: HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
+            if index % 3 != 1 {
+                try await wait("no page for \(file.lastPathComponent)") { find(WKWebView.self, in: window.contentView!) != nil }
+                pages.append(Held(find(WKWebView.self, in: window.contentView!)!))
+            }
+            try await Task.sleep(for: .milliseconds(40))
+            tabs.append(Held(tab))
+            subscriptions += tab.watching.map(Held.init)
+            window.contentView = NSView()
+            workspace.close(tab, web: [])
+        }
+        func left() -> (tabs: Int, pages: Int, subscriptions: Int) {
+            func alive(_ list: [Held]) -> Int { list.filter { $0.value != nil }.count }
+            return (alive(tabs), alive(pages), alive(subscriptions))
+        }
+        for _ in 0..<80 where left().tabs + left().pages > 0 { try await Task.sleep(for: .milliseconds(50)) }
+        if count > 6 { print("after \(count) closed tabs:", left()) }
+        try require(subscriptions.count == 2 * count && left() == (0, 0, 0), "after \(count) closed tabs \(left())")
     }
 
     /// Lets a check decide when each reply arrives.

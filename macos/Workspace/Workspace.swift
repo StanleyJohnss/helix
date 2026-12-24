@@ -107,7 +107,6 @@ final class HelixCommentDraft {
 
     private var file: URL?
     private var saving: Task<Void, Never>?
-    private var watching: [AnyCancellable] = []
     /// Closed tabs whose last edit is still being saved.
     private var leaving: [HelixDocumentTab] = []
 
@@ -140,9 +139,9 @@ final class HelixCommentDraft {
         tab.mediaRoot = mediaRoot
         tab.thread = { [weak self] in self?.thread() }
         // Refused text is written down at once.
-        watching.append(tab.$held.dropFirst().sink { [weak self] _ in Task { self?.save() } })
+        tab.watching.append(tab.$held.dropFirst().sink { [weak self] _ in Task { self?.save() } })
         // A mint dot marks a background tab Astra changed.
-        watching.append(tab.$review.dropFirst().sink { [weak self, weak tab] review in
+        tab.watching.append(tab.$review.dropFirst().sink { [weak self, weak tab] review in
             guard let self, let tab, review?.comparing == false, self.selected !== tab else { return }
             self.fresh.insert(tab.id)
         })
