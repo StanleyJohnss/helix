@@ -459,11 +459,16 @@ struct HelixReview: Equatable {
         await commit()
         let before = version
         do {
-            var args: [String: Any] = ["path": path, "version": target]
+            var args: [String: Any] = ["path": path, "base": before, "version": target]
             args["thread"] = thread()
             _ = try await service.send("document.restore", args)
         } catch {
-            notice = "Couldn’t restore that version. " + error.localizedDescription
+            if error.localizedDescription.contains("document changed") {
+                await diskChanged()
+                notice = "The file changed just now, so nothing was restored. Try again."
+            } else {
+                notice = "Couldn’t restore that version. " + error.localizedDescription
+            }
             return false
         }
         review = nil

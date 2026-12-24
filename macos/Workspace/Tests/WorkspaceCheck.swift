@@ -208,7 +208,9 @@ private struct Failure: LocalizedError {
             case "document.edit":
                 if args["base"] as? String != current { throw Failure(errorDescription: "document changed") }
                 advance("user")
-            case "document.restore": advance("user")
+            case "document.restore":
+                if args["base"] as? String != current { throw Failure(errorDescription: "document changed since") }
+                advance("user")
             case "document.review": reviewed = args["version"] as! String
             case "document.compare": return ["differences": [["at": "line=1", "change": "changed", "label": "Line 1",
                                                               "revert": ["at": "line=1", "text": "one"]]]]
@@ -241,6 +243,14 @@ private struct Failure: LocalizedError {
         await tab.redo()
         try require(service.calls.last { $0.cmd == "document.restore" }?.args["version"] as? String == "3"
                     && tab.redoStack.isEmpty && tab.undoStack.count == 2, "redo")
+
+        // Undo never restores over something Astra wrote a moment ago.
+        advance("astra")
+        let written = current
+        await tab.undo()
+        try require(current == written && tab.version == written && tab.notice?.contains("nothing was restored") == true,
+                    "undo over a newer version \(tab.notice ?? "")")
+        tab.notice = nil
 
         // Astra writes while the user is typing: the edit keeps its old base and the words are kept.
         final class Typing: HelixDocumentViewer {

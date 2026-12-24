@@ -68,7 +68,7 @@ After a cell edit, dependent formulas are recalculated for the functions Helix k
 
 State lives in `documents/<id>/` of the data directory, where `id` is a digest of the canonical path. `state.json` holds the path, versions and comments. `blobs/<sha256>` holds contents once. There is no database migration.
 
-`version = {id, at, author:"user"|"astra"|"outside", note?, run?, thread?, digest, bytes}`. Opening records the current contents. An edit first records an outside change it finds. Up to 100 versions and 512 MiB per file are kept. The last version the user has reviewed is never dropped.
+`version = {id, at, author:"user"|"astra"|"outside", note?, run?, thread?, digest, bytes}`. Opening records the current contents. An edit first records an outside change it finds. Up to 100 versions and 512 MiB per file are kept. The last version the user has reviewed and the contents Helix has just replaced are never dropped, even over the limit.
 
 `comment = {id, at_place, quote?, text, author:"user"|"astra", at, state:"draft"|"sent"|"resolved", replies:[{author,text,at}], thread?}`
 
@@ -80,7 +80,7 @@ State lives in `documents/<id>/` of the data directory, where `id` is a digest o
 | `document.edit` | `{path, base, changes, thread?}` → `{document, versions}`. A `base` that is not the current version fails with `document changed`. |
 | `document.compare` | `{path, from, to?}` → `{differences, from, to}` |
 | `document.review` | `{path, version}` marks changes as kept. |
-| `document.restore` | `{path, version}` writes an earlier version as a new one. |
+| `document.restore` | `{path, version, base?}` writes an earlier version as a new one. A `base` that is not the current version fails with `document changed`. |
 | `document.comment` | `{path or url, title?, op:"add"|"edit"|"delete"|"resolve"|"reopen"|"sent", id?, ids?, at?, quote?, text?, thread?}` → `{comments}` |
 | `document.comments` | `{path or url}` → `{comments}` |
 | `document.search` | `{path, query, limit?}` → `{matches:[{at,text}]}` |
