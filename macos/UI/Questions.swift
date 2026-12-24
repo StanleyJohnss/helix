@@ -112,7 +112,7 @@ extension View {
             }
             .task(id: draft.questionFocus) {
                 // Incoming questions never interrupt typing. Explicit visits
-                // from Questions or a notification focus the selected request.
+                // from the sidebar, a shortcut or a notification focus the selected request.
                 guard let focus = draft.questionFocus, draft.questionID == question.recordID else { return }
                 await Task.yield()
                 guard draft.questionFocus == focus, !Task.isCancelled else { return }

@@ -75,7 +75,6 @@ private struct HelixQuickItem: Identifiable {
         }
         if session.connected {
             add("New Chat", "⌘N", .compose) { session.newChat() }
-            add("Now", "⌘3", .clock) { session.show(.now) }
             add("Manage Prompts", "", .edit) { session.openSettings("prompts") }
             add("Schedules", "⌘2", .clock) { session.show(.scheduled) }
         }

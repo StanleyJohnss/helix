@@ -329,7 +329,6 @@ struct HelixComposer: View {
             entries.append(command("save", "Save Draft as Prompt", "Keep this text to use again"))
         }
         entries.append(command("prompts", "Manage Prompts", "Edit, rename and delete saved prompts"))
-        entries.append(command("now", "Now", "Work in all chats"))
         entries.append(command("settings", "Settings", ""))
         entries += prompts.effective.map {
             HelixSlashEntry(kind: .prompt, name: $0.name, title: $0.name, detail: $0.description)
@@ -367,7 +366,6 @@ struct HelixComposer: View {
         case "model": showModel = true
         case "prompts": session.openSettings("prompts")
         case "settings": session.openSettings()
-        case "now": session.show(.now)
         case "save":
             let body = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !body.isEmpty { draft.step = .save(body: body) }

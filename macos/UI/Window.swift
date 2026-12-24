@@ -276,11 +276,6 @@ struct HelixWindow: View {
                     }
                     Text(thread.string("title", "New Chat")).fontWeight(.medium).lineLimit(1).helixTitle(14)
                 }
-            } else {
-                switch session.page {
-                case .now: Text("Now").fontWeight(.semibold).helixTitle(14)
-                default: EmptyView()
-                }
             }
             Spacer(minLength: 0)
             if browser.hasControl {
@@ -389,8 +384,6 @@ struct HelixWindow: View {
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            case .now:
-                HelixNow(session: session)
             case .scheduled:
                 ScheduledTasksView(
                     state: session.scheduleState, transport: session.transport, service: session.settings.service,

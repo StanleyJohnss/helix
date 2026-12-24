@@ -413,7 +413,7 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Customize Sidebar…", action: #selector(customizeSidebar), keyEquivalent: "").target = self
         view.addItem(withTitle: "Chat", action: #selector(showChat), keyEquivalent: "1").target = self
         view.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "2").target = self
-        view.addItem(withTitle: "Now", action: #selector(showNow), keyEquivalent: "3")
+        view.addItem(withTitle: "Next Chat Needing Attention", action: #selector(nextPendingChat), keyEquivalent: "3").target = self
         view.addItem(withTitle: "Archived Chats", action: #selector(archivedChats), keyEquivalent: "4").target = self
         view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
@@ -550,7 +550,7 @@ enum HelixRestartError: LocalizedError {
     }
     @objc private func newProject() { showMain(); if session.connected { session.dialog = .newProject } }
     @objc private func scheduled() { session.show(.scheduled) }
-    @objc private func showNow() { session.show(.now) }
+    @objc private func nextPendingChat() { session.showNextPendingChat() }
     @objc private func browser() { HelixBrowserBroker.shared.toggle() }
     @objc private func showUsage() {
         guard session.current else { return }
@@ -575,6 +575,7 @@ enum HelixRestartError: LocalizedError {
         case #selector(toggleSidebar): return !session.settingsOpen || main.contentLayoutRect.width < HelixWindow.compactWidth
         case #selector(showMemory), #selector(toggleActivity): return session.current
         case #selector(showChanges): return session.current && session.project != nil
+        case #selector(nextPendingChat): return session.connected && !session.pendingThreadIDs.isEmpty
         case #selector(stopTask): return session.connected && session.active != nil
         case #selector(takeControl): return HelixBrowserBroker.shared.hasControl
         case #selector(toggleDailyCard):

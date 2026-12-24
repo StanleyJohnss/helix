@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum HelixPage: Equatable {
-    case home, scheduled, now, chat(String)
+    case home, scheduled, chat(String)
 }
 
 enum HelixMemoryPage: Equatable {
@@ -883,6 +883,15 @@ extension Transport: HelixDocumentService {}
         }
     }
 
+    func showNextPendingChat() {
+        // Follow the sidebar order even when the Needs You section is hidden.
+        let pending = threads.lazy.map(\.recordID).filter(pendingThreadIDs.contains)
+        guard let first = pending.first else { return }
+        let next = pending.drop(while: { [threadID] in $0 != threadID }).dropFirst().first ?? first
+        if let question = preferredQuestion(in: next) { showQuestion(question) }
+        else { show(.chat(next)) }
+    }
+
     func showQuestion(_ question: HelixObject) {
         showQuestion(question.recordID, in: question.string("thread"))
     }
@@ -1414,7 +1423,7 @@ extension HelixSession {
         }
         let pending = Set(questions.map(\.recordID))
         let state = HelixRestartState(
-            page: page == .scheduled ? "scheduled" : page == .now ? "now" : "chat",
+            page: page == .scheduled ? "scheduled" : "chat",
             thread: threadID ?? lastThread, sidebar: sidebar, activityVisible: activityPanel != nil || inspector?.tab(in: projectID) != nil, drafts: saved,
             answers: answerDrafts.filter { pending.contains($0.key) }
         )
@@ -1451,7 +1460,6 @@ extension HelixSession {
             answerDrafts = state.answers.filter { pending.contains($0.key) }
             if let id = state.thread, valid.contains(id) { lastThread = id }
             if state.page == "scheduled" { page = .scheduled }
-            if state.page == "now" || state.page == "questions" { page = .now }
             sidebar = state.sidebar
             if state.activityVisible == true {
                 activityPanel = .activityList
