@@ -1431,6 +1431,28 @@ private struct Failure: LocalizedError {
                 """) as? String ?? ""
             try require(found.hasPrefix("R&D is"), "\(at) showed \(found.debugDescription)")
         }
+        // The same words stand twice, and lines above them pushed the wanted ones away.
+        let same = ["Total due", "a", "b", "c", "d", "Total due", "e"].enumerated().map { index, words -> [String: Any] in
+            ["i": index + 1, "type": index == 0 ? "h" : "p", "runs": [["t": words]]]
+        }
+        let (moved, _, second, shifted) = try await page(folder, "moved.docx", ["kind": "docx", "page": [String: Any](), "blocks": same])
+        defer { second.close(); moved.stop() }
+        for (at, block) in [("p=5&text=Total due", "6"), ("p=7&text=Total due", "6"), ("p=2&text=Total due", "1"),
+                            ("p=6&text=Total due", "6"), ("p=1&text=Total due", "1"), ("text=Total due", "1")] {
+            let found = try await run(shifted, """
+                workspace.show('\(at)');
+                return [...CSS.highlights.get('place')][0].startContainer.parentElement.closest('[data-i]').dataset.i
+                """) as? String
+            try require(found == block, "\(at) went to paragraph \(found ?? "none")")
+        }
+        let paper = folder.appendingPathComponent("moved.pdf")
+        pdf(paper, titles: ["Total due", "a", "b", "c", "Total due"])
+        let printed = HelixWorkspace().open(HelixDocumentAddress(path: paper.path, location: "page=4&text=Total due"))
+        await printed.settled()
+        let third = host(HelixDocumentView(tab: printed, workspace: HelixWorkspace(), openLink: { _ in }))
+        defer { third.close(); printed.stop() }
+        try await wait("moved words in a PDF at \(printed.position)") { printed.position == "Page 5 of 5" }
+
         let sheet = try await run(web, "return ['cells=R&D!B2', 'cells=R%26D!B2'].map(at => V.parse(at).sheet + V.parse(at).area?.r1).join()") as? String
         try require(sheet == "R&D2,R&D2", "sheet name \(sheet ?? "")")
     }
@@ -1675,14 +1697,14 @@ private struct Failure: LocalizedError {
 
     // MARK: Renders
 
-    static func pdf(_ url: URL) {
+    static func pdf(_ url: URL, titles: [String] = (1...3).map { "Quarterly report, page \($0)" }) {
         let data = NSMutableData()
         var box = CGRect(x: 0, y: 0, width: 612, height: 792)
         let context = CGContext(consumer: CGDataConsumer(data: data)!, mediaBox: &box, nil)!
-        for page in 1...3 {
+        for title in titles {
             context.beginPDFPage(nil)
             NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
-            ("Quarterly report, page \(page)" as NSString).draw(
+            (title as NSString).draw(
                 at: CGPoint(x: 72, y: 700), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 24)])
             for line in 0..<14 {
                 ("Revenue grew by twelve percent while costs stayed flat in the period." as NSString).draw(

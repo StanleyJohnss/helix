@@ -285,15 +285,18 @@ const V = {
   },
 
   /// Words can wrap over runs and lines, so compare without whitespace.
+  /// Words that moved away from their place are looked for around it.
   quote(text, nodes) {
     const wanted = text.replace(/\s+/g, '').toLowerCase()
     if (!wanted) return null
     const search = roots => {
       const map = [], parts = []
+      let start = null
       for (const root of roots) {
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
         for (let node; (node = walker.nextNode());) {
           if (node.parentElement.closest('[data-skip]')) continue
+          if (start === null && nodes[0]?.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) start = parts.length
           for (let i = 0; i < node.length; i++) {
             const c = node.data[i]
             if (/\s/.test(c)) continue
@@ -303,7 +306,9 @@ const V = {
           }
         }
       }
-      const found = parts.join('').indexOf(wanted)
+      const all = parts.join(''), before = start ? all.lastIndexOf(wanted, start - 1) : -1
+      let found = all.indexOf(wanted, start ?? 0)
+      if (found < 0 || (before >= 0 && start - before - wanted.length < found - start)) found = before
       if (found < 0) return null
       const range = document.createRange()
       range.setStart(...map[found])

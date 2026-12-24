@@ -207,12 +207,15 @@ struct HelixPDFContainer: NSViewRepresentable {
         }
 
         /// Looks on the named page first: a search of a whole long document stops the window.
+        /// Words that moved are taken from the page closest to it.
         private func text(_ quote: String, on page: PDFPage?) -> PDFSelection? {
             guard let document = view.document, !quote.isEmpty else { return nil }
             let key = "\(page.map(document.index(for:)) ?? -1) \(quote)"
             if let known = located[key] { return known }
+            let near = page.map(document.index(for:)) ?? 0
+            func away(_ found: PDFSelection) -> Int { found.pages.first.map { abs(document.index(for: $0) - near) } ?? .max }
             let found = page.flatMap { Self.quote(quote, on: $0) }
-                ?? document.findString(String(quote.prefix(200)), withOptions: [.caseInsensitive]).first
+                ?? document.findString(String(quote.prefix(200)), withOptions: [.caseInsensitive]).min { away($0) < away($1) }
             located[key] = .some(found)
             return found
         }
