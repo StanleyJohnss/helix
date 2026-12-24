@@ -70,7 +70,7 @@ struct HelixUsageControl: View {
     private let reset: Date?
     private let runs: [HelixObject]
     private let reading: ContextReading
-    private let compact: Compaction?
+    let compact: Compaction?
     private let showMemory: (() -> Void)?
     @Binding private var selected: Meter?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

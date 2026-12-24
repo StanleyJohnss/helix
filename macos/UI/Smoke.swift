@@ -369,7 +369,7 @@ import SwiftUI
                     }
                 case "show":
                     switch step.string("page") {
-                    case "questions": session.show(.questions)
+                    case "now", "questions": session.show(.now)
                     case "scheduled": session.show(.scheduled)
                     case "settings": session.openSettings(step.string("pane"))
                     case "usage": session.showUsage()
@@ -640,8 +640,22 @@ import SwiftUI
             guard !text.hasMarkedText(), text.string == message, draft.text == message else {
                 throw Failure("Marked input was not committed.")
             }
-            text.setSelectedRange(NSRange(location: 0, length: message.utf16.count))
-            guard text.selectedRange().length == message.utf16.count else { throw Failure("Text selection failed.") }
+            // A selection closes the slash list, so list checks keep the caret.
+            if !step.flag("keepCaret") {
+                text.setSelectedRange(NSRange(location: 0, length: message.utf16.count))
+                guard text.selectedRange().length == message.utf16.count else { throw Failure("Text selection failed.") }
+            }
+        }
+        let keys = ["up": #selector(NSResponder.moveUp(_:)), "down": #selector(NSResponder.moveDown(_:)),
+                    "return": #selector(NSResponder.insertNewline(_:)), "tab": #selector(NSResponder.insertTab(_:)),
+                    "escape": #selector(NSResponder.cancelOperation(_:))]
+        for key in step.strings("press") {
+            guard let selector = keys[key] else { throw Failure("Unknown editor key.") }
+            text.doCommand(by: selector)
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        if step["result"] != nil, text.string != step.string("result") {
+            throw Failure("The editor holds " + text.string)
         }
         if step.flag("submit") {
             text.doCommand(by: #selector(NSResponder.insertNewline(_:)))

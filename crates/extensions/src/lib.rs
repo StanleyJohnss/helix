@@ -36,6 +36,15 @@ pub fn catalog(root: &Path, cwd: &Path) -> Result<Value> {
     config::Directory::new(root, cwd)?.catalog(&root.join(".helix"))
 }
 
+/// Catalog skills with their load problems, for the interface.
+pub fn skills(root: &Path, cwd: Option<&Path>, home: &Path) -> Result<(Vec<Value>, Vec<String>)> {
+    match cwd {
+        Some(cwd) => config::Directory::new(root, cwd)?,
+        None => config::Directory::unbound(root, home)?,
+    }
+    .skills(home)
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {

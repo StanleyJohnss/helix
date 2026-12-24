@@ -3,13 +3,14 @@ import Combine
 import SwiftUI
 
 enum SettingsPane: String, CaseIterable {
-    case overview, appearance, instructions, browser, background, safety, chatgpt, gmail
+    case overview, appearance, instructions, prompts, browser, background, safety, chatgpt, gmail
 
     var title: String {
         switch self {
         case .overview: "Overview"
         case .appearance: "Appearance"
         case .instructions: "Instructions"
+        case .prompts: "Prompts"
         case .safety: "Protected Mode"
         case .chatgpt: "ChatGPT"
         case .gmail: "Gmail"
@@ -23,6 +24,7 @@ enum SettingsPane: String, CaseIterable {
         case .overview: "Your ChatGPT account, Mac permissions and optional services."
         case .appearance: "Window theme, Dock icon and chat text."
         case .instructions: "What Helix should know or do in every chat, scheduled task and subagent."
+        case .prompts: "Messages you send often. Type / in the message field to use one."
         case .safety: "Optional, for projects you don’t trust."
         case .chatgpt: "The account and plan your requests use."
         case .gmail: "The mailbox Helix can work with."
@@ -36,6 +38,7 @@ enum SettingsPane: String, CaseIterable {
         case .overview: "square.grid.2x2"
         case .appearance: "circle.lefthalf.filled"
         case .instructions: "text.alignleft"
+        case .prompts: "text.append"
         case .safety: "lock.shield"
         case .chatgpt: "bubble.left.and.bubble.right"
         case .gmail: "envelope"
@@ -121,7 +124,7 @@ final class HelixSettingsModel: ObservableObject {
         case .safety: protection.load()
         case .chatgpt: plan.perform("status"); tip.load()
         case .gmail: mail.perform("status")
-        case .appearance, .background, .browser: break
+        case .appearance, .background, .browser, .prompts: break
         }
     }
 }
@@ -133,8 +136,11 @@ struct HelixSettings: View {
     @ObservedObject private var service: SettingsService
     private let provider: HelixObject
 
+    private let projects: [HelixObject]
+
     /// `provider` is the live account state. It carries the plan limits.
-    init(model: HelixSettingsModel, provider: HelixObject = [:]) {
+    init(model: HelixSettingsModel, provider: HelixObject = [:], projects: [HelixObject] = []) {
+        self.projects = projects
         self.model = model
         self.service = model.service
         self.provider = provider
@@ -188,6 +194,10 @@ struct HelixSettings: View {
                     detail: "Use CLAUDE.md in project folders where AGENTS.md and AGENTS.override.md are missing or empty. Changes apply to new tasks.",
                     session: model.claude)
             }
+        case .prompts where service.stopped:
+            service.startRow("Start it to view and edit your prompts.")
+        case .prompts:
+            PromptsPanel(transport: model.transport, projects: projects)
         case .safety where service.stopped:
             service.startRow("Start it to view and change protected mode.")
         case .safety:

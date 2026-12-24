@@ -37,9 +37,11 @@ mod history;
 mod inference;
 mod ipc;
 mod media;
+mod overview;
 mod policy;
 #[path = "../macos/System/power.rs"]
 mod power;
+mod prompts;
 mod research;
 mod runtime;
 mod scratch;

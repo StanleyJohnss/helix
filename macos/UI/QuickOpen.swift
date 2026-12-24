@@ -63,6 +63,7 @@ private struct HelixQuickItem: Identifiable {
     @State private var query = ""
     @State private var index = 0
     @FocusState private var focused: Bool
+    @StateObject private var prompts = HelixPrompts()
     @Environment(\.colorScheme) private var scheme
 
     private var state: HelixQuickOpenState { .shared }
@@ -74,6 +75,8 @@ private struct HelixQuickItem: Identifiable {
         }
         if session.connected {
             add("New Chat", "⌘N", .compose) { session.newChat() }
+            add("Now", "⌘3", .clock) { session.show(.now) }
+            add("Manage Prompts", "", .edit) { session.openSettings("prompts") }
             add("Schedules", "⌘2", .clock) { session.show(.scheduled) }
         }
         add("Settings", "⌘,", .gear) { session.openSettings() }
@@ -123,6 +126,25 @@ private struct HelixQuickItem: Identifiable {
         }
     }
 
+    private var saved: [HelixQuickItem] {
+        guard session.connected else { return [] }
+        return prompts.effective.map { prompt in
+            HelixQuickItem(id: "prompt-" + prompt.id, section: "Saved prompts", title: prompt.name,
+                           detail: prompt.description, hint: "⌘↩ edit", icon: .edit) {
+                if session.threadID == nil { session.newChat() }
+                if session.settingsOpen { session.closeSettings() }
+                if let id = session.threadID { session.draft(id).prompt = prompt }
+            }
+        }
+    }
+
+    private func edit(_ items: [HelixQuickItem], _ selected: Int) -> KeyPress.Result {
+        guard items.indices.contains(selected), items[selected].id.hasPrefix("prompt-") else { return .ignored }
+        HelixPrompts.requested = String(items[selected].id.dropFirst("prompt-".count))
+        state.close { session.openSettings("prompts") }
+        return .handled
+    }
+
     private var results: [HelixQuickItem] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         // Before anything is typed, the likeliest step is back to a recent chat.
@@ -138,7 +160,7 @@ private struct HelixQuickItem: Identifiable {
             }
             return first + work + commands + Array(recent.dropFirst(5))
         }
-        return [commands, work, chats].flatMap { section in
+        return [commands, saved, work, chats].flatMap { section in
             section.enumerated().compactMap { offset, item in item.rank(text).map { (rank: $0, offset: offset, item: item) } }
                 .sorted { ($0.rank, $0.offset) < ($1.rank, $1.offset) }
                 .map(\.item)
@@ -173,6 +195,7 @@ private struct HelixQuickItem: Identifiable {
         .task {
             await Task.yield()
             focused = true
+            if session.connected { await prompts.load(session.transport, project: session.project?.recordID) }
         }
         .onChange(of: query) { index = 0 }
     }
@@ -186,6 +209,9 @@ private struct HelixQuickItem: Identifiable {
                 .focused($focused)
                 .accessibilityLabel("Search chats and commands")
                 .onSubmit { if items.indices.contains(selected) { run(items[selected]) } }
+                .onKeyPress(keys: [.return]) { press in
+                    press.modifiers.contains(.command) ? edit(items, selected) : .ignored
+                }
                 .onExitCommand { state.close() }
                 .onKeyPress(.downArrow) { move(1, items, selected) }
                 .onKeyPress(.upArrow) { move(-1, items, selected) }
