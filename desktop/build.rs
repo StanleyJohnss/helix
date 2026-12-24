@@ -13,7 +13,14 @@ fn main() -> std::io::Result<()> {
         println!("cargo::rerun-if-changed={}", path.display());
         sources.push(path);
     }
-    for directory in ["UI", "Settings", "Artifacts", "Planner", "Browser", "Workspace"] {
+    for directory in [
+        "UI",
+        "Settings",
+        "Artifacts",
+        "Planner",
+        "Browser",
+        "Workspace",
+    ] {
         let path = ui.join(directory);
         println!("cargo::rerun-if-changed={}", path.display());
         for entry in fs::read_dir(path)? {
