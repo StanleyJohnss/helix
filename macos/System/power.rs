@@ -79,6 +79,11 @@ impl Power {
         self.changes.subscribe()
     }
 
+    #[cfg(test)]
+    pub fn signal(&self) {
+        self.changes.send_modify(|count| *count += 1);
+    }
+
     /// Prevent idle sleep only during bounded preparation. Zero releases early.
     pub fn hold(&self, seconds: u32) {
         let until = (seconds > 0)

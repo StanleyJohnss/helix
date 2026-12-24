@@ -48,7 +48,7 @@ The extra SQLite indexes cost disk space and first-open work. A connection keeps
 
 ## Histories of any size
 
-`scripts/scale_load.py` seeds a closed, disposable database and measures the service over normal IPC: start, opening and switching chats, one change, an earlier page and an idle period. Set `--chats`, `--projects` and `--events`, or add `--single` to put the events in one chat. Pass two fixture bundles to `--bundle` with `--pairs 5` to compare builds in alternating order on fresh copies of the same data.
+`scripts/scale_load.py` seeds a closed, disposable database and measures the service over normal IPC: start, opening and switching chats, one change, an earlier page and, with `--idle`, a period with no client connected. Set `--chats`, `--projects` and `--events`, or add `--single` to put the events in one chat. Pass two fixture bundles to `--bundle` with `--pairs 5` to compare builds in alternating order on fresh copies of the same data.
 
 ## Measured on 20 December 2026
 

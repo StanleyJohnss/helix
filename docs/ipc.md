@@ -6,7 +6,7 @@ A connection carries one newline-terminated JSON request `{cmd,args,id}` and one
 
 ## Snapshots
 
-The interface asks for `snapshot` with `windowed:true`, optionally a thread ID. With no selection the service picks the most recent thread. A local unsent chat passes `draft:true` and its provisional UUID to suppress fallback. During work the client polls about every 300 ms. Otherwise it sends `snapshot.wait` with its `cursor`. The reply is an empty object once a snapshot would differ, when a pending approval or usage limit expires, or after 25 seconds. These reads never call a model. Absolute timestamps are Unix seconds unless a field ends in `_ms`.
+The interface asks for `snapshot` with `windowed:true`, optionally a thread ID. With no selection the service picks the most recent thread. A local unsent chat passes `draft:true` and its provisional UUID to suppress fallback. During work the client polls about every 300 ms. Otherwise it sends `snapshot.wait` with its `cursor`. The reply is an empty object once a snapshot would differ, when a pending approval or usage limit expires, when the Mac wakes or its clock changes, or after 25 seconds. These reads never call a model. Absolute timestamps are Unix seconds unless a field ends in `_ms`.
 
 ```text
 {

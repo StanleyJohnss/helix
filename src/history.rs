@@ -634,6 +634,12 @@ mod tests {
         assert!(!waiting.is_finished());
         app.transaction(|db| event(db, &run.id, "assistant", "New", json!({})).map(|_| ()))?;
         tokio::time::timeout(Duration::from_secs(5), waiting).await???;
+        // The timeout does not run while the Mac sleeps, so waking ends a wait.
+        let waiting = wait(app.cursor.load(Ordering::Acquire));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        app.power.signal();
+        tokio::time::timeout(Duration::from_secs(5), waiting).await???;
         Ok(())
     }
 

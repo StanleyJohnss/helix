@@ -7,6 +7,7 @@ import argparse
 from contextlib import closing, contextmanager
 import ctypes as c
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -134,7 +135,7 @@ def seed(home, bundle, chats, projects, events, single):
 
 def summary(values):
     values = sorted(values)
-    at = lambda q: values[min(len(values) - 1, int(q * len(values)))]
+    at = lambda q: values[math.ceil(q * len(values)) - 1]  # nearest rank
     return dict(median=round(statistics.median(values), 2), p95=round(at(.95), 2),
                 p99=round(at(.99), 2), max=round(values[-1], 2), n=len(values))
 
@@ -186,7 +187,8 @@ def measure(home, bundle, chats, repeat, idle):
             time.sleep(idle)
             after = rusage(process.pid)
             result["idle"] = dict(wakeups_per_min=round((after["wakeups"] - before["wakeups"]) * 60 / idle, 1),
-                                  cpu_ms_per_min=round((after["cpu"] - before["cpu"]) * 60_000 / idle, 2))
+                                  cpu_ms_per_min=round((after["cpu"] - before["cpu"]) * 60_000 / idle, 2),
+                                  energy_mj_per_min=round((after["energy"] - before["energy"]) * 60 / idle, 2))
         usage = rusage(process.pid)
         result["footprint_mib"] = round(usage["footprint"] / MIB, 1)
         result["peak_mib"] = round(usage["peak"] / MIB, 1)
@@ -203,7 +205,7 @@ def main():
     parser.add_argument("--single", action="store_true", help="put the events beyond one task per chat in one chat")
     parser.add_argument("--repeat", type=int, default=30)
     parser.add_argument("--pairs", type=int, default=1, help="alternate the order of the bundles")
-    parser.add_argument("--idle", type=float, default=0, help="seconds to observe an idle service")
+    parser.add_argument("--idle", type=float, default=0, help="seconds to observe an idle service with no client")
     args = parser.parse_args()
     args.bundle = [Path(path).resolve() for path in args.bundle]
     with tempfile.TemporaryDirectory(prefix="hl-scale-", dir="/tmp") as directory:

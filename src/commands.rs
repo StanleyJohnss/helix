@@ -846,6 +846,9 @@ fn control(
 /// interface then has no reason to poll, and sees a change at once.
 async fn wait_for_change(app: &App, a: &Value) -> Result<Value> {
     let seen = a["cursor"].as_i64().context("Missing cursor")?;
+    // The timeout stops while the Mac sleeps. A wake or a clock change ends
+    // the wait instead, so an expired approval or limit shows at once.
+    let mut clock = app.power.subscribe();
     // Reading a snapshot also expires approvals and usage limits.
     let expires: Option<i64> = app.db.lock().query_row(
         "SELECT min(expires) FROM approvals WHERE status='pending'",
@@ -871,6 +874,7 @@ async fn wait_for_change(app: &App, a: &Value) -> Result<Value> {
         tokio::select! {
             _ = &mut moved => {}
             _ = &mut timeout => break,
+            _ = clock.changed() => break,
             _ = app.shutdown.cancelled() => break,
         }
     }
