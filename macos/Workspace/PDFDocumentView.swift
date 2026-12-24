@@ -195,7 +195,6 @@ struct HelixPDFContainer: NSViewRepresentable {
             } else if let saved = HelixLocation(tab.location).page, let page = document.page(at: saved - 1) {
                 view.go(to: page)
             }
-            token = 0
             DispatchQueue.main.async { [weak self] in self?.pageChanged() }
         }
 

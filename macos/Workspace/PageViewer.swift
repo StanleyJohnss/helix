@@ -243,7 +243,7 @@ struct HelixPageContainer: NSViewRepresentable {
             revision = tab.revision
             var options: [String: Any] = ["theme": theme, "editable": tab.editable,
                                           "comments": tab.comments.map(\.wire), "version": tab.shown,
-                                          "load": tab.nextLoad()]
+                                          "load": tab.nextLoad(), "pictures": tab.pictures]
             if redrawn != tab.failures {
                 redrawn = tab.failures
                 options["reset"] = true
@@ -286,12 +286,14 @@ struct HelixPageContainer: NSViewRepresentable {
         }
     }
 
-    private var cropped: (at: String, png: Data?)?
+    private var cropped: (at: String, revision: Int, png: Data?)?
 
     /// The picked part of an image, to travel with the question about it.
     private func picture(of at: String) -> Data? {
         guard tab.kind == .image, let area = HelixLocation(at).rect else { return nil }
-        if cropped?.at != at { cropped = (at, Self.crop(tab.url, to: area)) }
+        if cropped?.at != at || cropped?.revision != tab.revision {
+            cropped = (at, tab.revision, Self.crop(tab.url, to: area))
+        }
         return cropped?.png
     }
 
@@ -349,7 +351,8 @@ struct HelixPageContainer: NSViewRepresentable {
             let sheet = message.string("sheet")
             let from = Int(message.number("from")), to = Int(message.number("to"))
             Task {
-                let payload = await tab.cells(sheet: sheet, from: from, to: to) ?? ["failed": from]
+                var payload = await tab.cells(sheet: sheet, from: from, to: to) ?? ["failed": from]
+                payload["load"] = message["load"]
                 call("workspace.cells(sheet, payload)", ["sheet": sheet, "payload": payload])
             }
         case "found":

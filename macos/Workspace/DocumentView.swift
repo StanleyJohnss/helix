@@ -239,8 +239,8 @@ struct HelixDocumentView: View {
                     .help(current["label"] as? String ?? "")
                 HelixIconButton("chevron.right", "Next change", size: 24) { tab.showChange(review.index + 1) }
             }
-            if let revert = current["revert"] as? [String: AnyHashable] {
-                Button("Undo This") { tab.edit([revert]) }
+            if current["revert"] != nil {
+                Button("Undo This") { Task { await tab.revertChange() } }
             }
             if review.comparing {
                 Button("Restore") { Task { await tab.restore(review.base) } }
@@ -307,8 +307,7 @@ struct HelixDocumentView: View {
             let selection = draft.selection, tab = tab
             HelixAnchored(rect: selection.rect) {
                 HelixCommentEditor(initial: draft.text, keep: { draft.text = $0 }, cancel: { tab.endComment() }) { text in
-                    tab.endComment()
-                    Task { await tab.comment("add", ["at": selection.at, "quote": selection.text, "text": text]) }
+                    Task { await tab.saveComment(text, on: selection) }
                 }
                 .id(ObjectIdentifier(draft))
             }

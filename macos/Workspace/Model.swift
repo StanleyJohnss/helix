@@ -87,6 +87,8 @@ struct HelixReview: Equatable {
     var differences: [[String: AnyHashable]] = []
     var index = 0
     var comparing = false
+    /// The version the places belong to.
+    var version = ""
 
     /// Others changed the file too after Astra's first change.
     var mixed = false
@@ -158,6 +160,10 @@ struct HelixReview: Equatable {
     private var loads = 0, barred = 0
     /// From a failed save until the file has been read again.
     private var blocked = false
+    /// Requests are numbered, so an answer that others have overtaken is dropped.
+    private var asked = 0, applied = 0
+    /// Grows when pictures may have changed under the same name.
+    private(set) var pictures = 0
     /// Whether the viewer page has an open editor.
     var typing = false
     var service: HelixDocumentService?
@@ -239,6 +245,8 @@ struct HelixReview: Equatable {
             return
         }
         modified = modificationDate()
+        asked += 1
+        let request = asked
         var failure: String?
         if let service {
             do {
@@ -246,6 +254,9 @@ struct HelixReview: Equatable {
                 else { throw CocoaError(.coderReadCorrupt) }
                 // Words sent while this was read are missing from it. Their own saving reads again.
                 if saved && queued.count > 1 { return }
+                // A later request has already been answered.
+                if request < applied { return }
+                applied = request
                 apply(reply)
                 // Every page loaded until now may show words that were never saved.
                 if blocked { (blocked, barred) = (false, loads) }
@@ -261,6 +272,7 @@ struct HelixReview: Equatable {
             return
         }
         load = .ready
+        if !saved { pictures += 1 }
         revision += 1
         await updateReview()
     }
@@ -283,10 +295,15 @@ struct HelixReview: Equatable {
         guard FileManager.default.fileExists(atPath: path) else { load = .missing; return }
         if load != .ready { await read(); return }
         let date = modificationDate()
+        asked += 1
+        let request = asked
         guard let service, let reply = try? await service.send("document.state", ["path": path]) as? [String: Any] else {
             if date != modified { modified = date; revision += 1 }
             return
         }
+        // Something was saved or read meanwhile, so this answer is out of date.
+        if request < applied { return await diskChanged() }
+        applied = request
         modified = date
         guard (reply["document"] as? [String: Any])?.string("version") != version else {
             apply(reply)
@@ -359,6 +376,9 @@ struct HelixReview: Equatable {
         do {
             guard let reply = try await service.send("document.edit", args) as? [String: Any]
             else { throw CocoaError(.coderReadCorrupt) }
+            // Whatever was asked before this answer may not know of the edit.
+            asked += 1
+            applied = asked
             apply(reply)
             for (start, latest) in own where latest == base { own[start] = version }
             // A page may still show either of these, or have been loaded with the base.
@@ -457,26 +477,30 @@ struct HelixReview: Equatable {
 
     private func updateReview() async {
         guard let base = HelixReview.base(versions: versions, reviewed: info["reviewed"] as? String) else {
-            if review?.comparing != true { review = nil }
+            // The places of a comparison the user asked for move with every edit.
+            if let shown = review, shown.comparing { await compare(from: shown.base, refreshing: true) } else { review = nil }
             return
         }
         await compare(from: base, comparing: false)
     }
 
-    func compare(from base: String, comparing: Bool = true) async {
+    func compare(from base: String, comparing: Bool = true, refreshing: Bool = false) async {
+        let current = version
         guard let service,
               let reply = try? await service.send("document.compare", ["path": path, "from": base]) as? [String: Any]
         else {
-            if comparing { notice = "Couldn’t compare these versions." }
+            if refreshing { review = nil } else if comparing { notice = "Couldn’t compare these versions." }
             return
         }
         let rows = reply.rows("differences").map { row in row.compactMapValues { $0 as? AnyHashable } }
         if rows.isEmpty {
             review = nil
-            if comparing { notice = "That version has the same contents." }
+            if comparing && !refreshing { notice = "That version has the same contents." }
             return
         }
-        review = HelixReview(base: base, differences: rows, index: 0, comparing: comparing,
+        let index = refreshing ? min(review?.index ?? 0, rows.count - 1) : 0
+        review = HelixReview(base: base, differences: rows, index: index, comparing: comparing,
+                             version: reply["to"] as? String ?? current,
                              mixed: HelixReview.mixed(versions: versions, base: base))
     }
 
@@ -493,12 +517,28 @@ struct HelixReview: Equatable {
 
     func dismissReview() { review = nil }
 
+    /// Takes back the difference the bar is showing.
+    func revertChange() async {
+        guard let review, review.differences.indices.contains(review.index),
+              let change = review.differences[review.index]["revert"] as? [String: AnyHashable] else { return }
+        await commit()
+        // Its place counts what was in the file when the versions were compared.
+        guard review.version == version else {
+            notice = "The file changed, so nothing was undone. Look at the change again."
+            return
+        }
+        edit([change], from: review.version)
+    }
+
     func keep() async {
         guard let service else { return }
+        // Only what the bar showed. Astra may write more meanwhile.
+        let seen = review?.version ?? version
         do {
-            _ = try await service.send("document.review", ["path": path, "version": version])
-            info["reviewed"] = version
+            _ = try await service.send("document.review", ["path": path, "version": seen])
+            info["reviewed"] = seen
             review = nil
+            if seen != version { await updateReview() }
         } catch {
             notice = "Couldn’t keep these changes. " + error.localizedDescription
         }
@@ -515,8 +555,17 @@ struct HelixReview: Equatable {
 
     func endComment() { draft = nil }
 
-    func comment(_ op: String, _ extra: [String: Any] = [:]) async {
-        guard let service else { return }
+    func saveComment(_ text: String, on selection: HelixSelection) async {
+        endComment()
+        guard await !comment("add", ["at": selection.at, "quote": selection.text, "text": text]), draft == nil else { return }
+        compose(selection)
+        draft?.text = text
+    }
+
+    /// Whether the service took it.
+    @discardableResult
+    func comment(_ op: String, _ extra: [String: Any] = [:]) async -> Bool {
+        guard let service else { return false }
         var args = extra
         args["path"] = path
         args["op"] = op
@@ -525,8 +574,10 @@ struct HelixReview: Equatable {
             if let reply = try await service.send("document.comment", args) as? [String: Any], reply["comments"] != nil {
                 comments = reply.rows("comments").map(HelixComment.init)
             }
+            return true
         } catch {
             notice = "Couldn’t save the comment. " + error.localizedDescription
+            return false
         }
     }
 

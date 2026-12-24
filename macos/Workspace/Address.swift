@@ -68,7 +68,13 @@ struct HelixDocumentAddress: Equatable {
         if raw.hasPrefix("~/") { raw = NSHomeDirectory() + raw.dropFirst() }
         guard raw.hasPrefix("/"), !raw.contains("\n") else { return nil }
         var location = ""
-        if let mark = raw.firstIndex(of: "#") {
+        // `#` may be part of a name: the longest path that is there wins.
+        let marks = [raw.endIndex] + raw.indices.filter { raw[$0] == "#" }.reversed()
+        let plain = { (end: String.Index) in
+            raw[..<end].replacingOccurrences(of: #":\d+(-\d+)?$"#, with: "", options: .regularExpression)
+        }
+        if let mark = marks.first(where: { FileManager.default.fileExists(atPath: plain($0)) }) ?? raw.firstIndex(of: "#"),
+           mark != raw.endIndex {
             location = String(raw[raw.index(after: mark)...])
             raw = String(raw[..<mark])
         }
@@ -87,17 +93,22 @@ struct HelixDocumentAddress: Equatable {
         return HelixDocumentAddress(text: text)
     }
 
+    static func escape(_ part: String) -> String {
+        part.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed.subtracting(CharacterSet(charactersIn: "&=+()"))) ?? part
+    }
+
     var url: URL {
         var parts = URLComponents()
         parts.scheme = "helix-doc"
         parts.host = ""
         parts.path = path
-        if !location.isEmpty { parts.fragment = location }
+        if !location.isEmpty { parts.percentEncodedFragment = HelixLocation(location).encoded ?? Self.escape(location) }
         return parts.url ?? URL(fileURLWithPath: path)
     }
 }
 
-/// The parts of a location string. Quoted text comes last and may hold anything.
+/// The parts of a location string, plain or percent-encoded as the service
+/// writes them. Quoted text comes last and may hold anything.
 struct HelixLocation: Equatable {
     var values: [String: String] = [:]
 
@@ -106,11 +117,11 @@ struct HelixLocation: Equatable {
     init(_ string: String) {
         var rest = Substring(string)
         if rest.hasPrefix("text=") {
-            values["text"] = String(rest.dropFirst(5))
+            values["text"] = Self.decode(rest.dropFirst(5))
             return
         }
         if let quote = rest.range(of: "&text=") {
-            values["text"] = String(rest[quote.upperBound...])
+            values["text"] = Self.decode(rest[quote.upperBound...])
             rest = rest[..<quote.lowerBound]
         }
         var last: String?
@@ -124,6 +135,16 @@ struct HelixLocation: Equatable {
                 values[last, default: ""] += "&" + part
             }
         }
+        for (key, value) in values where key != "text" { values[key] = Self.decode(value[...]) }
+    }
+
+    /// A lone percent sign means the text was not encoded.
+    private static func decode(_ value: Substring) -> String { value.removingPercentEncoding ?? String(value) }
+
+    /// For a link, where the service splits the parts at `&`.
+    var encoded: String? {
+        let parts = Self.keys.compactMap { key in values[key].map { key + "=" + HelixDocumentAddress.escape($0) } }
+        return parts.isEmpty ? nil : parts.joined(separator: "&")
     }
 
     var text: String? { values["text"].flatMap { $0.isEmpty ? nil : $0 } }

@@ -23,6 +23,8 @@ const V = {
       // Saving it brings a newer load than any that is waiting.
       V.later = null
     }
+    // Rows that arrive after a newer load belong to the older sheet.
+    if (message.type === 'cells') message.load = V.options.load
     const handler = window.webkit?.messageHandlers?.workspace
     if (handler) handler.postMessage(message)
     else window.dispatchEvent(new CustomEvent('workspace', { detail: message }))
@@ -48,19 +50,25 @@ const V = {
   },
   SVG: new Set(['svg', 'g', 'path', 'rect', 'circle', 'line', 'polyline', 'polygon', 'text', 'title', 'ellipse']),
 
-  media: name => 'helix-media://document/' + encodeURIComponent(name),
+  /// WebKit keeps pictures by address, so new contents need a new one.
+  media: name => `helix-media://document/${encodeURIComponent(name)}?${V.options.pictures ?? 0}`,
   clamp: (value, low, high) => Math.min(high, Math.max(low, value)),
   plural: (count, word) => `${count.toLocaleString()} ${word}${count === 1 ? '' : 's'}`,
 
   /// `p=12&text=…` as an object. `cells` splits into a sheet and two corners.
+  /// Links arrive decoded: quoted text comes last and a sheet's name may hold `&`.
   parse(at) {
     const place = {}
-    for (const part of String(at ?? '').replace(/^#/, '').split('&')) {
-      const split = part.indexOf('=')
-      if (split < 1) continue
-      let value = part.slice(split + 1)
-      try { value = decodeURIComponent(value) } catch { /* Plain text with a percent sign. */ }
-      place[part.slice(0, split)] = value
+    const [, rest, quote] = /^#?(.*?)(?:(?:^|&|(?<=^#))text=(.*))?$/s.exec(String(at ?? ''))
+    let last = null
+    for (const part of rest.split('&')) {
+      const [, key, value] = /^(page|rect|p|cells?|slide|shape|line)=(.*)$/s.exec(part) ?? []
+      if (key) place[last = key] = value
+      else if (last) place[last] += '&' + part
+    }
+    if (quote !== undefined) place.text = quote
+    for (const key in place) {
+      try { place[key] = decodeURIComponent(place[key]) } catch { /* Plain text with a percent sign. */ }
     }
     const range = value => {
       const ends = value.split('-').map(Number)
@@ -519,13 +527,16 @@ const V = {
     getSelection().selectAllChildren(node)
     getSelection().collapseToEnd()
     V.select(null)
+    const opened = node.innerText
     const finish = apply => {
       if (V.editor !== editor) return
       V.editor = null
       node.removeEventListener('blur', commit)
       node.removeEventListener('keydown', key)
       // Read while spaces are still kept as typed.
-      const value = node.innerText.replace(/\n$/, '')
+      const typed = node.innerText
+      // An empty last line needs a break of its own, unless the text ended in one.
+      const value = typed === opened ? text : text.endsWith('\n') ? typed : typed.replace(/\n$/, '')
       node.contentEditable = 'false'
       node.removeAttribute('contenteditable')
       node.classList.remove('editing')
