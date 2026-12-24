@@ -1,75 +1,113 @@
-# Чат и интерактивные ответы
+# Chat and interactive replies
 
-Визуальный ориентир — [Instrument](design/instrument/CONCEPT.md). Интерфейс на английском, содержимое разговора на языке пользователя. Сохранить знакомое поведение, плотность и ясную иерархию. У Helix собственный код, имя и логотип Coil: спираль в четырёх цветах.
+[Instrument](design/instrument/CONCEPT.md) sets the visual direction. The interface is in English and conversations follow the user’s language. Keep interactions familiar, use space efficiently and make the hierarchy easy to scan. Helix has its own code, name and logo. The logo, Coil, is a four-color spiral.
 
-Цвет говорит, кто работает: Astra мятная, агенты получают azure, iris, rose, moss в порядке запуска и сохраняют цвет на всех поверхностях, команды нейтральные. Форма нити говорит о состоянии:
+Color identifies who is working. Astra uses mint. Agents get azure, iris, rose and moss in launch order and keep their color throughout the app. Commands use neutral colors. The strand’s shape shows the state.
 
-| Форма | Состояние |
+| Shape | State |
 |---|---|
-| Две вращающиеся нити (у команды бегущий пунктир) | Работает |
-| Плоская нить с открытым кольцом | Ждёт или на паузе |
-| Галочка | Готово в панели активности |
-| Разорванная нить | Ошибка или прерывание, красная только у команд |
-| Квадрат на конце | Остановлено |
-| Три точки | В очереди |
-| Янтарная точка | Нужен ответ |
+| Two rotating strands, or a moving dashed line for a command | Running |
+| Flat strand with an open ring | Waiting or paused |
+| Checkmark | Done in the activity panel |
+| Broken strand | Failed or interrupted. Only commands turn red. |
+| Square at the end | Stopped |
+| Three dots | Queued |
+| Amber dot | Waiting for an answer |
 
-Reduce Motion останавливает вращение. Холст занимает всё окно, боковые панели лежат поверх него скруглёнными плашками.
+Reduce Motion stops rotation. The canvas fills the window. A line separates the sidebar and side panel from the conversation.
 
-## Что доступно в приложении
+## Chats and projects
 
-**New Chat** и ⌘N открывают локальный черновик. Первая успешная отправка создаёт чат. Повторное открытие черновика для того же проекта сохраняет введённый текст. Кнопка **Choose project** или ⇧⌘P открывает выбор проекта. До отправки черновик можно отвязать кнопкой **×**. После отправки выбор папки и **Unlink Project** находятся в заголовке. Для нового чата внутри проекта нажмите **+** у его имени в боковой панели.
+**New Chat** or ⌘N opens a local draft. The first successful send creates the chat. Reopening a draft for the same project preserves your text. Click **Choose project** or press ⇧⌘P to select a project. Before sending, click **×** to detach the draft. After sending, use the chat header to choose a folder or **Unlink Project**. To start another chat in a project, click **+** beside its name in the sidebar.
 
-⌘B скрывает и показывает левую боковую панель. Её ширина меняется перетаскиванием от 220 до 380 пт (по умолчанию 264) и запоминается. Сверху расположены значки поиска, расписаний и архива, под ними кнопка **New Chat**. По умолчанию ниже идут свои секции, **Needs You**, **Pinned**, **Projects** и **Chats**. Пустые **Needs You** и **Pinned** скрыты. Для перестановки перетащите заголовок на другой заголовок или выберите **Move Up** или **Move Down** в контекстном меню. Нажмите точку рядом с названием секции, чтобы выбрать цвет или значок. Повторный выбор значка вернёт точку. Для встроенных групп цвет метки меняется в меню **Section Color**. В **Customize Sidebar** можно скрыть группы, добавить **Running** и включить компактный вид.
+### Organize the sidebar
 
-**Add Section** создаёт секцию для чатов на одну тему независимо от проекта. Чат переносится в неё перетаскиванием или через **Move to Section**, **+** у названия начинает в ней новый чат. Переименовать и убрать секцию можно в её контекстном меню, чаты при этом остаются. Чаты с вопросами и запросами подтверждения временно попадают в **Needs You**. Если скрыть **Needs You**, чаты останутся на месте. После последнего ответа закреплённые чаты возвращаются в **Pinned**, остальные в свою секцию, проект или **Chats**.
+Press ⌘B to show or hide the sidebar. Drag its edge to set the width between 220 and 380 points. Helix remembers your choice and starts at 264 points. The icons at the top open search, schedules and the archive. The search field takes the place of **New Chat** while you search.
 
-При наведении на чат появляется меню **…**. Рядом есть кнопка архива, если чат не работает и не ждёт ответа. Нажмите значок архива справа от **Schedules**, затем **Unarchive Chat**, чтобы вернуть чат вместе с закреплением, секцией и проектом. Сразу после архивации можно нажать **Undo**. Новый запуск автоматически вернёт чат в список. Чаты в архиве доступны через поиск.
+Your own sections appear first by default, followed by **Needs You**, **Pinned**, **Projects** and **Chats**. Empty **Needs You** and **Pinned** groups stay hidden. Drag a heading onto another heading to reorder the groups, or choose **Move Up** or **Move Down** from its shortcut menu. Click the dot beside a section name to choose a color or icon. Pick the same icon again to restore the dot. Use **Section Color** for a built-in group. **Customize Sidebar** lets you hide groups, add **Running** and switch to compact rows.
 
-Вне папки проекта у чата видна метка проекта. ⌘K и ⌘F открывают поиск чатов даже при скрытой панели. ⇧⌘K открывает Quick Open для поиска чатов, команд и сохранённых промптов. ⌘1 возвращает последний чат, ⌘2 открывает расписания, а ⌘4 переключает список чатов между архивом и обычным видом. Каждый раздел, секция и папка проекта сворачиваются независимо. Поиск ищет по названиям чатов, секций и проектов и временно раскрывает совпадения. Состояние чата видно слева от названия. У чата с активной задачей видны нить и точки работающих агентов, у ждущего чата время пробуждения. Янтарная точка отмечает вопрос или запрос подтверждения. Мятная точка означает непросмотренный результат и гаснет при открытии чата. Открытый на переднем плане чат сразу считается просмотренным. ⌘3 открывает следующий чат, где ждут ответа или подтверждения, даже если раздел **Needs You** скрыт. Команды и сохранённые промпты открываются символом `/` в начале строки, см. [описание](design/commands/README.md). Для закрепления, открепления и изменения названия используйте контекстное меню чата. Кнопка фоновой работы над строкой аккаунта показывает чаты в работе и ожидании, ближайшее расписание и запрошенное пробуждение Mac, там же **Close Window**, **Quit Interface** и **Stop Helix Service…**.
+Use **Add Section** to group chats by topic across projects. Drag a chat into a section or choose **Move to Section**. The **+** beside a section starts a new chat there. Use the section’s shortcut menu to rename or remove it. Removing a section keeps its chats.
 
-Кнопка активности справа вверху открывает панель с вкладками **Activity**, **Changes** (в проекте) и **Memory**. Вкладки можно скрывать и перемещать. У каждого чата запоминается последняя открытая вкладка. Ширина панели меняется от 320 до 560 пт, двойной щелчок по разделителю возвращает 376 пт. Панель остаётся открытой, пока её не закроют, и накрывает разговор, если рядом нет места. Если последний запуск использовал агентов или фоновые команды, список начинается с его хронологии. Затем идут активные задачи текущего чата, включая загрузки, и до 20 последних результатов сабагентов и до 20 результатов команд. Агента или управляемую команду можно остановить из строки или из подробностей, остальная работа продолжается. Выбор сабагента открывает его задание, сообщения, действия и ответ. Кнопка браузера или ⇧⌘B открывает браузер справа, активность тогда располагается под ним.
+Chats with unanswered questions or approval requests move temporarily to **Needs You**. If you hide that group, chats stay in their usual places. After the last answer, pinned chats return to **Pinned** and the rest return to their section, project or **Chats**.
 
-[Нативное окно](../macos/UI/README.md) использует SwiftUI и AppKit. Промежуточные сообщения стоят на одной линии с итоговым ответом. Действия сдвинуты немного вправо. У каждого свой значок, который пульсирует во время работы. Нажмите на группу действий, например `Ran 5 commands`, чтобы раскрыть список команд, поисков и других вызовов инструментов. Нажатие на команду показывает `Shell`, исходную команду, вывод и результат выполнения прямо в разговоре. Нажатие на имя агента открывает его переписку и результат. Для больших логов доступен сохранённый источник.
+Hover over a chat to reveal **…**. Use the shortcut menu to pin, unpin or rename a chat. An archive button appears beside the menu when the chat is idle and has no pending requests. Click **Undo** immediately after archiving, or open the archive to the right of **Schedules** and choose **Unarchive Chat**. Helix restores the pin, section and project. A new run also brings the chat back automatically. Search includes archived chats.
 
-Поисковые запросы и сводка со ссылками раскрываются в истории хода. Веб-поиск и команды могут попасть в одну группу. У каждого запроса раскрываются ссылки, полученные для этого запроса. При раскрытии поиска Helix запрашивает у видимых сайтов `/favicon.ico`, а если значка нет — `/favicon.png`. Сайт видит IP-адрес, но Helix не отправляет cookies, путь страницы и текст поиска. Значки хранятся в памяти. Если загрузка не удалась, остаётся буква или глобус. Упоминания из ответа остаются рядом с выводами, даже если провайдер не указал, к какому запросу они относятся.
+### Find a chat or command
 
-Карточка вопроса открывается на полке над полем ввода и заменяет текстовое поле. Остановка, шкала контекста и текущая модель остаются видны. Сверните карточку, чтобы вернуться к отдельному сообщению. Ввод и ожидающий ответ сохраняются раздельно. Если служба ждёт только ответа, второго индикатора ожидания нет.
+| Shortcut | Action |
+|---|---|
+| ⌘K or ⌘F | Find chats even when the sidebar is hidden. |
+| ⇧⌘K | Open **Quick Open** to search chats, commands and saved prompts. |
+| ⌘1 | Return to the last chat. |
+| ⌘2 | Open **Schedules**. |
+| ⌘3 | Visit the next chat waiting for an answer or approval, even when **Needs You** is hidden. |
+| ⌘4 | Switch between the archive and the regular chat list. |
+| `/` at the start of a line | Open [commands and saved prompts](design/commands/README.md). |
 
-Шкала **Context** рядом с моделью показывает заполнение контекста. По нажатию видны входные токены последнего запроса, доля кэша и кнопки **Compact context** и **Working memory**. Слева от шкалы кнопка [**Usage**](../macos/Settings/README.md#usage-limits) открывает лимиты подписки, сроки сброса и ссылку **Manage usage**. Ниже лимитов видны токены всего чата, доля входа из кэша и оценка стоимости токенов в долларах по стандартным тарифам API. **Details…** или ⇧⌘U открывает разбивку по задачам и агентам.
+Each group, section and project folder collapses independently. Search matches chat, section and project names and temporarily expands matches. A chat shown outside its project folder carries the project name.
 
-Нажатие на модель открывает окно уровня с меню моделей текущего аккаунта. Ползунок с подписанными делениями выбирает фиксированный уровень. Переключатель **Persistent** и перетягивание за правый край активируют Persistent, при этом из ручки раскрывается ночное небо. Выключение переключателя возвращает прежний уровень. Скорости приходят из каталога аккаунта: одна показана переключателем, несколько выбором **Standard** и названий из каталога, без них строки нет. Скорость действует на всю задачу вместе с агентами и выключена в Persistent. Уровни, скорости и доступность Persistent зависят от выбранной модели и тарифа, недоступное не показывается. При открытии окна Helix обновляет каталог, если он старше 15 минут.
+The indicator to the left of the chat title shows a strand and dots for active agents, or a wake time for a waiting chat. An amber dot marks a question or approval request. A mint dot marks an unread result and disappears when you open the chat. Helix counts a chat in the foreground as read immediately.
 
-В **Settings → Appearance** выбираются тема (Instrument по умолчанию, Gouache, Cyberpunk, Blueprint, Zine, Ledger) и системный, светлый или тёмный режим для всех окон. Cyberpunk есть только в тёмном режиме, Zine только в светлом. В **Settings → Instructions** общие правила сохраняются по **Save** или ⌘S. Черновик сохраняется при переключении разделов и выходе из настроек, пока открыт интерфейс.
+### Inspect activity
 
-Настройки открываются в главном окне вместо чата: шестерёнкой внизу слева, через меню аккаунта рядом с ней или ⌘,. **Back** и Esc возвращают в тот же чат. В меню аккаунта также есть остаток лимита, тема и проверка обновлений.
+Click the activity button at the top right to open **Activity**, **Changes** (in a project) and **Memory**. Hide or reorder tabs as needed. Each chat remembers its last tab. Drag the divider to set the panel width between 320 and 560 points. Double-click it to restore 376 points. The panel stays open until you close it and overlays the conversation when space is tight.
 
-[Интерактивные ответы](../macos/Artifacts/README.md) поддерживают собственные страницы на HTML, CSS, JavaScript и SVG. В чате высота подстраивается под содержимое. **Expand** переносит ту же страницу в большое окно с сохранением состояния. Страница работает в изолированном WebKit и может сохранять параметры для повторного открытия. Для графиков, схем, симуляций и макетов также доступны нативные шаблоны. При [обновлении](../crates/updater/README.md) выбранный чат и черновики восстанавливаются.
+If the last run used agents or background commands, **Activity** starts with a timeline. Next come the current chat’s active tasks, including downloads, followed by up to 20 recent subagent results and 20 recent command results. Stop an agent or a managed command from its row or detail view. Other work continues. Select a subagent to read its assignment, messages, actions and reply. Click the browser button or press ⇧⌘B to open the browser on the right, with activity below it.
 
-## Поверхности macOS
+In the [native SwiftUI and AppKit window](../macos/UI/README.md), progress updates line up with the final reply. Actions sit slightly to the right. Each action has an icon that pulses while it runs. Expand a group such as `Ran 5 commands` to see commands, searches and other tool calls. Click a command to see **Shell**, the original command, its output and exit status in the conversation. Large logs link to the saved source. Click an agent’s name to see its conversation and result.
 
-- В **Settings → Appearance → Dock icon** можно выбрать для Coil [белый](../assets/macos/Helix.icns) или [чёрный](../assets/macos/helixCoilBlack.png) фон. Выбор сохраняется на этом Mac и действует в Dock, пока Helix запущен. В Finder остаётся исходный белый значок. [helixTemplate.png](../assets/macos/helixTemplate.png) и [helixTemplate@2x.png](../assets/macos/helixTemplate@2x.png) — шаблоны для строки меню. Это одноцветный Coil, на Dock-иконке и в пустом чате он цветной. Вверху боковой панели кнопка её скрытия. Coil с названием Helix появляются там, когда место не занято светофорами. Поиск — строка под **New Chat**.
-- Пользовательская служба продолжает работу, если человек закрыл окно или вышел из UI. Меню показывает задачи и вопросы и открывает нужный чат. Различать `Close Window`, `Quit Interface` и `Stop Helix Service`. Последняя команда сообщает, что произойдёт с текущими запусками и расписаниями.
-- Слева проекты, чаты и раздел `Scheduled Tasks`. В центре разговор, внизу поле ввода с файлами, выбором доступной модели, режимом и остановкой. Сбоку по требованию — источник, изменение файла, просмотр процесса, браузер или развёрнутая визуализация. Смена чата сохраняет черновик и позицию.
-- Окно показывает только видимые элементы длинной ленты и небольшой запас. Проверить переменную высоту через [GPUI ListState](https://docs.rs/gpui/latest/gpui/struct.ListState.html). Выделение текста, копирование кода, ввод с IME, клавиатура, VoiceOver, светлая и тёмная темы, узкое окно и системное уменьшение движения входят в проверку.
+Expand a search or its linked summary in the turn history. Searches and commands can share a group. Each query expands to show the links it returned. When you expand a search, Helix requests `/favicon.ico` from each visible site and falls back to `/favicon.png`. The site sees your IP address. Helix omits cookies, the page path and the search query. Icons stay in memory. A letter or globe appears if the icon fails to load. Citations stay beside the claims they support even when the provider omits the connection to a specific query.
 
-## Один ход
+### Questions, context and usage
 
-Над полем ввода появляются запросы на одобрение, открытый вопрос и кнопка пробуждения. Во время паузы **Sleeping** показывает оставшиеся часы и минуты. Когда остаётся меньше часа, видны минуты и секунды, а на последней минуте — только секунды. Если задача ждёт команду или агента, видна причина ожидания и обратный отсчёт, когда задан срок. Шаги остаются раскрытыми, а в конце ленты видна заметка модели о следующем действии, если она её оставила. Нажатие на индикатор открывает подробности и кнопку **Wake**. Кнопка **Wake & Send** возобновляет ту же задачу с новым сообщением. Фоновые команды продолжают работать. Причина пробуждения остаётся в истории.
+An open question appears on the shelf above the composer and replaces the text field. The stop button, context gauge and current model stay visible. Collapse the card to write a separate message. Helix keeps your message and pending answer separate. When the service is waiting only for your reply, the card is the sole waiting indicator.
 
-В конце ленты видна одна строка состояния с длительностью хода. `Thinking` означает подготовку запроса или ожидание модели. При выполнении инструмента, поиске, работе команды или сабагента видно `Working`. Нажмите на статус, чтобы увидеть подробности и открыть фоновую задачу. Пока появляется текст, строка состояния скрыта. Reduce Motion выключает вращение нити и пульсацию значков.
+The **Context** gauge beside the model shows how much of the context window is in use. Click it for the last request’s input token count, cached share, **Compact context** and **Working memory**.
 
-Промежуточные сообщения отличаются от итогового ответа более мягким цветом текста. Если провайдер передал публичную сводку рассуждений, она появляется в ленте по мере поступления. Нажмите заголовок, чтобы прочесть сводку. Закрытые рассуждения в интерфейс не передаются.
+Click [**Usage**](../macos/Settings/README.md#usage-limits) to the left of the gauge for plan limits, reset times and **Manage usage**. Below the limits, Helix shows token counts for the whole chat, the cached share of input and an estimated dollar value at standard API rates. **Details…** or ⇧⌘U opens a breakdown by task and agent.
 
-Основной текст использует Inter 14 пт. В **Settings → Appearance** и **View → Chat Font** можно выбрать системное начертание. Размер меняется от 13 до 22 пт (⌘+, ⌘−, сброс ⌘0). Обычные подписи используют Inter или системный шрифт. Нижняя граница веса Inter для таблиц и основного текста равна 400. У команд и исходного кода моноширинный шрифт. Markdown отображает заголовки, списки, таблицы, цитаты, ссылки и блоки кода в основной и дочерних беседах. Широкие таблицы прокручиваются отдельно. У кода есть подсветка и перенос длинных строк. Обращение к внутренней справке показано одной строкой со значком файла и названием темы. По нажатию открывается сохранённый текст.
+### Choose a model and effort
 
-После работы остаются итог и сворачиваемая строка `Worked for 2m 14s`, если можно раскрыть подробности. Если пользователь уже изучает шаг, его позиция сохраняется. Простой ответ без действий показывается сразу. Под готовым ответом видно местное время на Mac, а при наведении — дату и время с секундами. Общее время считается по часам, параллельные длительности не складываются.
+Click the model to open the effort picker and a menu of models available to the current account. Use a labeled stop on the slider to choose a fixed effort. Turn on **Persistent** or drag past the right edge to activate it. A night sky opens from the knob. Turning **Persistent** off restores the previous effort.
 
-Готовый результат виден сразу, даже если остался мониторинг. Незаконченные запросы к человеку, ошибки и продолжающаяся работа сохраняют заметное состояние. Непросмотренные уведомления ведут в нужный чат. Подробности письма на экране блокировки скрыты по умолчанию.
+The account catalog determines which speeds appear. One speed gets a switch. Several speeds appear as a choice between **Standard** and the catalog names. If none are available, the row stays hidden. Speed applies to the whole task, including its agents, and is disabled in Persistent. Helix shows only the effort levels, speeds and Persistent support available for the chosen model and plan. Opening the picker refreshes a catalog older than 15 minutes.
+
+### Settings and interactive replies
+
+Press ⌘, to open Settings, or use the gear at the lower left or the adjacent account menu. Settings takes the place of the chat in the main window. **Back** or Esc returns to the same chat. The account menu also shows the remaining allowance, appearance mode and update check.
+
+In **Settings → Appearance**, choose Instrument (the default), Gouache, Cyberpunk, Blueprint, Zine or Ledger. System, light and dark modes apply to all windows. Cyberpunk is dark only and Zine is light only. In **Settings → Instructions**, save shared rules with **Save** or ⌘S. Draft instructions survive switching sections and leaving Settings while the interface stays open.
+
+[Interactive replies](../macos/Artifacts/README.md) support custom HTML, CSS, JavaScript and SVG pages. The embedded page adjusts its height to its content. **Expand** moves the same page to a larger window and preserves its state. Pages run in an isolated WebKit view and can save parameters for reopening. Native templates cover charts, diagrams, simulations and mockups. An [update](../crates/updater/README.md) restores the selected chat and drafts.
+
+## macOS integration
+
+- **Dock and menu bar.** Choose a [white](../assets/macos/Helix.icns) or [black](../assets/macos/helixCoilBlack.png) Coil background in **Settings → Appearance → Dock icon**. The choice stays on this Mac and applies in the Dock while Helix runs. Finder keeps the original white icon. The menu bar uses monochrome [helixTemplate.png](../assets/macos/helixTemplate.png) and [helixTemplate@2x.png](../assets/macos/helixTemplate@2x.png). Coil appears in color in the Dock and an empty chat. The sidebar header contains the hide button and shows Coil and the Helix name when the window controls leave room.
+- **Background work.** The menu bar lists active chats and questions and opens the corresponding chat. Use **Schedules** to check the next run and any requested Mac wake. **Close** leaves the menu bar available. **Quit Interface** leaves the per-user service running. **Stop Helix Service…** explains the effect on current runs and schedules.
+- **Layout.** Projects, chats and schedules are on the left. The conversation occupies the center, with a composer for attachments, model, mode and stop controls below. Open a source, file change, process, browser or expanded visualization as needed. Switching chats preserves the draft and scroll position.
+- **Performance and accessibility.** Render only the visible rows of a long conversation plus a small buffer. The original proposal called for using [GPUI ListState](https://docs.rs/gpui/latest/gpui/struct.ListState.html) to test variable row heights. In the [native window](gpui.md), check variable row heights, text selection, code copying, IME input, keyboard navigation, VoiceOver, light and dark modes, narrow windows and Reduce Motion.
+
+## A single turn
+
+Approval requests, the open question and the wake control appear above the composer. **Sleeping** shows hours and minutes remaining, then minutes and seconds below one hour, then seconds alone in the final minute. When a task waits for a command or agent, the indicator shows the reason and a countdown if there is a deadline. Steps stay expanded. If the model left a note about its next action, it appears at the end of the conversation.
+
+Click the indicator for details and **Wake**. **Wake & Send** resumes the same task with a new message. Background commands keep running. The wake reason stays in the history.
+
+A single status line at the end of the conversation shows elapsed time. **Thinking** covers request preparation and waiting for the model. **Working** covers a tool call, search, command or subagent. Click the status to see details and open a background task. The line disappears while text streams in. Reduce Motion stops the rotating strand and pulsing icons.
+
+Progress updates use a softer text color than the final reply. If the provider returns a public reasoning summary, it appears as it arrives. Click the heading to read it. Private reasoning never reaches the interface.
+
+Body text defaults to 14-point Inter. Choose the system font in **Settings → Appearance** or **View → Chat Font**. Use ⌘+ and ⌘− to adjust the size from 13 to 22 points and ⌘0 to reset it. Labels use Inter or the system font. Tables and body text use a minimum Inter weight of 400. Commands and code use a monospaced font.
+
+Main and child conversations render Markdown headings, lists, tables, quotes, links and code blocks. Wide tables scroll independently. Code supports highlighting and line wrapping. A documentation lookup appears as one line with a file icon and topic name. Click it to read the saved text.
+
+After a task finishes, expand a row such as **Worked for 2m 14s** above the final reply to inspect the steps. If you are already reading a step, the view keeps your position. A simple reply with no actions appears directly. The timestamp below a completed reply uses your Mac’s time zone. Hover for the date and seconds. Elapsed time measures wall-clock time, so overlapping steps count only once.
+
+Show a result as soon as it is ready, even when monitoring continues. Keep pending requests, errors and ongoing work visible. Unread notifications open the relevant chat. Hide email details on the lock screen by default.
 
 ## Ask
 
-Astra может задать один или несколько вопросов в ходе работы. Поддержать рекомендуемый вариант, альтернативы, собственный текст и вопрос без вариантов. Рекомендация помечена только при явном указании варианта агентом, выбор остаётся за пользователем. В пакете вопросов доступны **Next** и **Back**. Стрелка вниз сворачивает карточку с сохранением черновика. Переход из списка ожидающих вопросов открывает нужную карточку над полем ввода.
+Astra can ask one or more questions during a task. A question can offer alternatives, accept custom text or consist of a free-text field alone. Mark an option as recommended only when the agent explicitly identifies it. The user makes the choice. **Next** and **Back** move through a group. The down chevron collapses the card and preserves the draft. Selecting a pending question opens its card above the composer.
 
 ```json
 {
@@ -80,26 +118,26 @@ Astra может задать один или несколько вопросо�
 }
 ```
 
-1. Ядро сохраняет пакет, привязку `project/thread/run/question/item` и версию решения. Немедленный ответ инструменту — `accepted` с идентификатором вопроса. Это квитанция о приёме. Если окно закрыто, показать сохранённый вопрос при следующем открытии и при разрешении уведомить владельца.
-2. Стрелка вниз или Esc сворачивает карточку с черновиком. **Skip** явно пропускает пустой пункт. **Skip & Send** на последнем пункте отправляет весь пакет с предыдущими ответами. Пропуск не выражает согласия. Независимые проверки продолжаются. Для необязательного уточнения возможен обратимый выбор с явным описанием допущения. Некорректно отсчитывать согласие по таймеру. Если недостаёт разрешения, адресата или необходимого условия, ждёт только зависимое действие.
-3. Ответ пользователя — отдельное событие и пользовательское сообщение с привязкой к исходному вопросу. Передать на ближайшей безопасной границе запроса. Если запуск ждёт, разбудить его один раз. Если ответ меняет цель, обновить версию, отменить устаревшие намерения и пересмотреть зависимые результаты.
-4. Повторная доставка ничего не дублирует. После отмены или замены решения показать `No longer needed`. Поздний ответ можно перенести в новое поручение по выбору человека. Он не запускает заново завершённый эффект. Дочерний вопрос в основном чате помечен владельцем и возвращается ему.
+1. The runtime saves the group, the `project/thread/run/question/item` association and the decision version. The tool immediately receives `accepted` and the question ID as a receipt. If the window is closed, restore the question on reopening and notify the owner when permitted.
+2. The down chevron or Esc folds the card with its draft. **Skip** explicitly leaves an empty item unanswered. **Skip & Send** on the last item submits the group with earlier replies. Skipping never grants approval. Independent checks continue. For an optional clarification, the agent may make a reversible choice and state its assumption. Elapsed time never counts as consent. When permission, a recipient or a prerequisite is missing, only the dependent action waits.
+3. Record the answer as a separate event and user message linked to the original question. Deliver it at the next safe request boundary. Wake a waiting run once. If the answer changes the goal, advance the version, cancel obsolete intents and reconsider dependent results.
+4. Repeated delivery has no additional effect. After cancellation or a superseding decision, show **No longer needed**. The user can carry a late answer into a new assignment. It never repeats a completed action. A child agent’s question in the main chat identifies its owner and routes the reply back to that agent.
 
-## Визуализации уровня ChatGPT
+## Interactive visualizations
 
-Astra может поместить в ответ интерактивный график, схему со связями, симуляцию или макет интерфейса. Пользователь видит работающий объект прямо в сообщении, может раскрыть его, менять параметры, вернуться к ответу и экспортировать результат. По умолчанию дополнительной панели нет.
+Astra can embed a working chart, network diagram, simulation or interface mockup directly in a reply. Users can expand it, adjust parameters, revisit the reply and export the result. No extra panel opens by default.
 
-| Объект | Проверяемое поведение |
+| Object | Behavior to verify |
 |---|---|
-| График | Выбор ряда и периода, точные значения, подписи осей и единицы. Если данные доступны в таблице, дать CSV. |
-| Схема | Выбор узла раскрывает связи и детали. Поддержать клавиатуру и текстовое описание. |
-| Симуляция | Локальный параметр меняет состояние, можно повторить опыт и вернуть начальные значения. |
-| Макет | Кнопки и поля интерактивны, переключение состояния происходит внутри макета. Никаких реальных заказов или писем. |
+| Chart | Select a series and period, inspect exact values and read axis labels and units. Offer CSV for tabular data. |
+| Diagram | Select a node to inspect its connections and details. Provide keyboard controls and a text description. |
+| Simulation | Change a local parameter, repeat the experiment and reset the initial values. |
+| Mockup | Buttons and fields change local state. No real order is placed or email sent. |
 
-### Контракт артефакта
+### Artifact contract
 
-- В сообщении хранить ссылку на `artifact_id` и ревизию. Манифест содержит тип, заголовок, точку входа, ресурсы, описание доступности, версию состояния и допустимые форматы экспорта. Сценарии могут включать HTML, SVG, CSS и JavaScript. Большие данные отделены от текста ответа.
-- Обычный и развёрнутый вид используют одно состояние. При следующем запуске восстановить совместимую версию. Хранить отдельно локальные параметры вида и выбор, полезный для следующего вопроса. В запрос к модели попадают только явные данные взаимодействия по намерению пользователя. Фильтрация, масштаб и проигрывание не запускают модель.
-- Сгенерированный код — недоверенный материал. Изолированный непривилегированный рендерер с временным хранилищем, без профиля рабочего браузера, прямой сети, чтения произвольных файлов, shell, почты, нативных разрешений и секретов. Разрешать только собственные упакованные ресурсы. Ограничивать размер, CPU, память и сообщения. Проверять источник, тип и ревизию каждого сообщения. Не давать сгенерированному коду общий мост в приложение.
-- Внешняя панель Helix отвечает за расширение, закрытие, экспорт и явное продолжение разговора. Автономный HTML для интерактивного результата, PNG для снимка, SVG и CSV для подходящих объектов. Сохранять текущий выбор. Для HTML сохранять изоляцию содержимого, не включать учётные данные, приватное состояние и внешние загрузки. Для CSV учитывать формулы электронных таблиц.
-- При ошибке рендера доступны безопасная текстовая версия, восстановление и повторное открытие. Зависший объект не останавливает разговор. Проверить открытие без сети и отсутствие реальных вызовов инструментов из макета. Для веб-изоляции учитывать [ограничения iframe sandbox](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/iframe#sandbox).
+- **Identity.** Store the `artifact_id` reference and revision in the message. Include the type, title, entry point, resources, accessibility description, state version and supported export formats in the manifest. A bundle may contain HTML, SVG, CSS and JavaScript. Store large datasets separately from the reply text.
+- **State.** Inline and expanded views share one state. Restore a compatible version on relaunch. Store local view settings separately from selections useful in a follow-up. Send interaction data to the model only when the user explicitly intends it. Filtering, zooming and playback run locally.
+- **Isolation.** Treat generated code as untrusted. Use an isolated, unprivileged renderer with temporary storage and access only to bundled resources. Keep the working browser profile, direct network access, arbitrary files, shell, mail, native permissions and secrets out of reach. Limit size, CPU, memory and messages. Check each message’s origin, type and revision. Never expose a general bridge to the app.
+- **Export.** Helix controls outside the artifact handle expansion, closing, export and explicit follow-up. Preserve the current selection. Use standalone HTML for interactive results, PNG for snapshots and SVG or CSV where appropriate. Keep HTML content isolated and exclude credentials, private state and external downloads. Account for spreadsheet formulas in CSV exports.
+- **Recovery.** Offer a safe text fallback, recovery and reopening after a rendering error. A stalled object must leave the conversation responsive. Test offline opening and confirm that a mockup makes no real tool calls. For web isolation, review the [iframe sandbox limitations](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/iframe#sandbox).
