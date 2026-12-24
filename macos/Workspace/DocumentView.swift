@@ -225,7 +225,7 @@ struct HelixDocumentView: View {
         let count = review.differences.count
         let places = count == 1 ? "1 place" : "\(count) places"
         let current = review.differences.indices.contains(review.index) ? review.differences[review.index] : [:]
-        let text = review.comparing ? "\(places) differ from that version"
+        let text = review.comparing ? "\(places) \(count == 1 ? "differs" : "differ") from that version"
             : review.mixed ? "\(places) changed since Astra started, not all by Astra" : "Astra changed \(places)"
         return HelixBar(text: text) {
             HStack(spacing: 2) {
