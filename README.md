@@ -16,7 +16,7 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-[![Helix illustration showing a drop in median startup time after the cache fix in build 124 of the fictional Orbit project.](docs/images/helix.svg)](docs/images/helix.svg)
+[![Helix charts the fictional Orbit project's startup times. The median falls from 1.80 s to 1.20 s in build 124 and stays below the 1.5 s target.](docs/images/helix.svg)](docs/images/helix.svg)
 
 ## How it works
 

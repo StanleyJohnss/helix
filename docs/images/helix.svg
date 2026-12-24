@@ -1,7 +1,53 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="624" viewBox="0 0 1000 624" role="img" aria-labelledby="title description">
-  <title id="title">Helix on macOS</title>
-  <desc id="description">Illustration of a conversation in the fictional Orbit project. A chart of twelve builds shows median startup time dropping from 1.8 to 1.2 seconds with the cache fix in build 124.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="788" viewBox="0 0 1080 788" role="img" aria-labelledby="title description">
+  <title id="title">Helix on macOS · Orbit startup benchmark</title>
+  <desc id="description">Alex asks whether the cache fix met the 1.5 second target. Median startup time falls from 1.80 seconds in build 123 to 1.20 seconds in build 124 and stays below the target through build 129.</desc>
   <defs>
+    <style>
+      :root {
+        --canvas: #131416;
+        --sidebar: #1c1d21;
+        --panel: #18191b;
+        --field: #222327;
+        --bubble: #232427;
+        --hover: #28292d;
+        --selected: #343539;
+        --ink: #ededef;
+        --label: #b8bac2;
+        --muted: #989ca8;
+        --rule: #313237;
+        --edge: #595b62;
+        --blue: #98a3ff;
+        --mint: #59dfc2;
+        --violet: #b59cff;
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --canvas: #fff;
+          --sidebar: #f5f6f8;
+          --panel: #fafafa;
+          --field: #fff;
+          --bubble: #f3f3f4;
+          --hover: #e9eaee;
+          --selected: #e1e2e5;
+          --ink: #18191d;
+          --label: #4d505b;
+          --muted: #686d79;
+          --rule: #dfe0e6;
+          --edge: #c7c8cc;
+          --blue: #525fdb;
+          --mint: #008772;
+          --violet: #664bea;
+        }
+      }
+      text { font: 500 14px -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif; fill: var(--ink) }
+      .bold { font-weight: 650 }
+      .label { font-size: 13px; fill: var(--label) }
+      .muted { fill: var(--muted) }
+      .icon { fill: none; stroke: var(--muted); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
+      .active { stroke: var(--ink) }
+      .mint { fill: var(--mint) }
+      .message { font-size: 15px; font-weight: 450 }
+    </style>
     <linearGradient id="sky" x1="0" y1="0" x2="1" y2="0.8">
       <stop stop-color="#acbff9"/>
       <stop offset=".45" stop-color="#a3d5f9"/>
@@ -17,169 +63,187 @@
       <stop offset=".48" stop-color="#438dd5"/>
       <stop offset="1" stop-color="#77d6d6"/>
     </linearGradient>
-    <linearGradient id="plot" x1="0" y1="0" x2="0" y2="1">
-      <stop stop-color="#65beff" stop-opacity=".3"/>
-      <stop offset="1" stop-color="#65beff" stop-opacity="0"/>
+    <linearGradient id="before" x2="0" y2="1">
+      <stop stop-color="#8495ff" stop-opacity=".3"/>
+      <stop offset="1" stop-color="#8495ff" stop-opacity=".02"/>
     </linearGradient>
-    <linearGradient id="faster" x1="0" y1="0" x2="0" y2="1">
-      <stop stop-color="#60dfcf" stop-opacity=".23"/>
-      <stop offset="1" stop-color="#60dfcf" stop-opacity=".02"/>
+    <linearGradient id="after" x2="0" y2="1">
+      <stop stop-color="#38dfb7" stop-opacity=".26"/>
+      <stop offset="1" stop-color="#38dfb7" stop-opacity=".02"/>
     </linearGradient>
-    <clipPath id="frame"><rect width="1000" height="624" rx="24"/></clipPath>
+    <clipPath id="frame"><rect width="1080" height="788" rx="26"/></clipPath>
+    <clipPath id="window"><rect width="1020" height="728" rx="19"/></clipPath>
     <filter id="shadow" x="-.1" y="-.1" width="1.2" height="1.2">
       <feGaussianBlur stdDeviation="12"/>
     </filter>
-    <style>
-      text { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; fill: #d5deeb }
-      .nav { font-size: 15.5px }
-      .small { font-size: 14px; fill: #a6b6c6 }
-      .label { font-size: 13px; fill: #99aec1 }
-      .bold { font-weight: 600 }
-      .line { fill: none; stroke: #a4b7c8; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
-    </style>
+    <path id="folder" d="M0 3V1Q0 -1 2 -1H6L8 1H14Q16 1 16 3V10Q16 12 14 12H2Q0 12 0 10ZM0 3H16"/>
+    <path id="plus" d="M-5 0H5M0 -5V5"/>
   </defs>
 
   <g clip-path="url(#frame)">
-    <rect width="1000" height="624" fill="url(#sky)"/>
-    <path d="M0 0H722C494 141 156 -4 0 243Z" fill="url(#dusk)"/>
-    <path d="M0 0H386C211 41 45 24 0 107Z" fill="#e5e1ff" opacity=".53"/>
-    <path d="M0 329C233 476 640 268 1000 32V624H0Z" fill="url(#wave)"/>
-    <path d="M158 624C466 548 829 544 1000 268V624Z" fill="url(#dusk)"/>
-    <path d="M654 624C856 612 955 556 1000 495V624Z" fill="#89dce4"/>
-    <rect x="30" y="40" width="940" height="564" rx="20" fill="#112c57" opacity=".52" filter="url(#shadow)"/>
+    <g transform="scale(1.08 1.263)">
+      <rect width="1000" height="624" fill="url(#sky)"/>
+      <path d="M0 0H722C494 141 156 -4 0 243Z" fill="url(#dusk)"/>
+      <path d="M0 0H386C211 41 45 24 0 107Z" fill="#e5e1ff" opacity=".53"/>
+      <path d="M0 329C233 476 640 268 1000 32V624H0Z" fill="url(#wave)"/>
+      <path d="M158 624C466 548 829 544 1000 268V624Z" fill="url(#dusk)"/>
+      <path d="M654 624C856 612 955 556 1000 495V624Z" fill="#89dce4"/>
+    </g>
+    <rect x="30" y="40" width="1020" height="728" rx="20" fill="#112c57" opacity=".52" filter="url(#shadow)"/>
   </g>
 
   <g transform="translate(30 30)">
-    <rect width="940" height="564" rx="19" fill="#011627" stroke="#0d273a" stroke-width="2"/>
-    <path d="M19 0H222V564H19Q0 564 0 545V19Q0 0 19 0Z" fill="#081d2d"/>
-    <path d="M222 0V564" stroke="#22394a"/>
-    <rect x=".5" y=".5" width="939" height="563" rx="18.5" fill="none" stroke="#fff" stroke-opacity=".15"/>
-
-    <!-- macOS window controls and Helix sidebar -->
-    <circle cx="21" cy="21" r="6.4" fill="#ff5f57"/>
-    <circle cx="42" cy="21" r="6.4" fill="#febc2e"/>
-    <circle cx="63" cy="21" r="6.4" fill="#28c840"/>
-    <path transform="translate(12.84 41.39) scale(.467)" fill="#d5deeb" d="M55.23 42.54C55.26 42.63 55.29 42.72 55.31 42.81L55.52 43.66C55.54 43.76 55.56 43.86 55.58 43.96L55.71 44.80C55.73 44.91 55.74 45.01 55.75 45.12L55.81 45.95C55.81 46.06 55.82 46.17 55.82 46.28L55.80 47.11C55.80 47.22 55.80 47.33 55.79 47.44L55.70 48.26C55.69 48.34 55.68 48.41 55.67 48.49C55.66 48.52 55.66 48.56 55.65 48.59L55.65 48.61C55.65 48.61 55.65 48.61 55.65 48.62L55.50 49.39C55.47 49.50 55.45 49.61 55.42 49.72L55.19 50.51C55.16 50.62 55.12 50.72 55.08 50.83L54.78 51.60C54.74 51.70 54.70 51.80 54.65 51.90L54.28 52.65C54.23 52.74 54.18 52.83 54.12 52.92L53.68 53.65C53.63 53.74 53.58 53.83 53.52 53.91L53.01 54.61C52.95 54.69 52.89 54.77 52.83 54.84L52.25 55.52C52.19 55.59 52.13 55.66 52.07 55.72L51.43 56.38C51.37 56.44 51.31 56.50 51.24 56.56L50.54 57.18C50.48 57.24 50.42 57.29 50.35 57.34L49.59 57.93C49.53 57.98 49.47 58.02 49.40 58.07L48.58 58.63L48.40 58.75L47.52 59.28L47.35 59.38L46.42 59.88L46.25 59.96L45.27 60.42L45.11 60.50L44.08 60.92L43.92 60.98L42.85 61.37L42.70 61.43L41.59 61.78L41.44 61.82L40.29 62.14L40.16 62.17L38.97 62.45L38.84 62.48L37.63 62.72L37.50 62.74L36.26 62.94L36.14 62.96L34.87 63.12L34.76 63.13L33.48 63.25L33.36 63.26L32.07 63.34L31.95 63.35L30.65 63.39L30.54 63.39L29.23 63.40C27.16 63.41 25.47 61.74 25.46 59.66C25.46 57.59 27.13 55.91 29.20 55.90L30.45 55.89L31.65 55.85L32.83 55.78L33.99 55.67L35.13 55.52L36.24 55.34L37.33 55.13L38.38 54.89L39.39 54.61L40.36 54.30L41.28 53.97L42.15 53.60L42.96 53.22L43.73 52.81L44.43 52.39L45.07 51.95L45.65 51.50L46.16 51.04L46.62 50.57L47.01 50.11L47.34 49.65L47.62 49.18L47.85 48.72L48.03 48.26L48.17 47.79L48.26 47.32L48.31 46.84L48.31 46.34L48.28 45.82L48.24 45.59L48.28 45.58C48.38 45.55 48.47 45.51 48.56 45.48L49.60 45.06C49.70 45.02 49.80 44.98 49.89 44.94L50.89 44.49C50.99 44.44 51.09 44.39 51.19 44.34L52.14 43.86C52.24 43.80 52.34 43.75 52.45 43.69L53.34 43.17C53.45 43.11 53.56 43.04 53.66 42.97L54.50 42.42C54.62 42.35 54.73 42.27 54.83 42.19L55.06 42.02ZM23.94 3.47L25.04 3.50L25.16 3.51L26.29 3.59L26.41 3.60L27.57 3.71L27.69 3.72L28.87 3.88L28.98 3.89L30.18 4.09L30.29 4.11L31.51 4.34L31.61 4.36L32.84 4.63L32.95 4.66L34.19 4.97L34.29 4.99L35.53 5.34L35.63 5.37L36.87 5.75L36.97 5.79L38.21 6.21L38.31 6.24L39.53 6.70L39.63 6.74L40.85 7.23L40.95 7.27L42.15 7.80L42.25 7.85L43.43 8.41L43.53 8.46L44.68 9.05L44.78 9.10L45.91 9.72L46.01 9.78L47.10 10.43L47.21 10.50L48.27 11.17L48.37 11.24L49.39 11.95L49.50 12.03L50.47 12.75L50.59 12.84L51.51 13.59L51.63 13.68L52.51 14.45L52.62 14.56L53.45 15.34L53.57 15.46L54.34 16.26L54.46 16.39L55.17 17.21L55.29 17.35L55.94 18.18L56.06 18.34L56.65 19.18L56.77 19.36L57.30 20.20C57.34 20.27 57.38 20.33 57.41 20.40L57.87 21.25C57.91 21.32 57.95 21.39 57.98 21.47L58.37 22.32C58.41 22.40 58.44 22.48 58.47 22.56L58.79 23.41C58.83 23.50 58.86 23.59 58.88 23.68L59.13 24.53C59.16 24.62 59.19 24.72 59.21 24.81L59.39 25.66C59.41 25.76 59.43 25.86 59.44 25.96L59.55 26.80C59.56 26.91 59.57 27.01 59.57 27.12L59.61 27.96C59.62 28.06 59.62 28.17 59.61 28.28L59.57 29.11C59.57 29.22 59.56 29.33 59.54 29.44L59.44 30.21C59.44 30.21 59.44 30.21 59.44 30.21C59.44 30.21 59.44 30.21 59.44 30.21L59.44 30.25C59.42 30.33 59.41 30.41 59.39 30.49C59.39 30.52 59.38 30.55 59.38 30.59L59.37 30.60C59.37 30.61 59.37 30.61 59.37 30.61L59.19 31.39C59.17 31.49 59.14 31.60 59.10 31.71L58.85 32.49C58.82 32.60 58.78 32.70 58.73 32.80L58.41 33.57C58.37 33.67 58.32 33.76 58.27 33.86L57.88 34.60C57.83 34.69 57.77 34.78 57.72 34.87L57.25 35.59C57.20 35.68 57.14 35.76 57.08 35.84L56.55 36.54C56.49 36.61 56.43 36.68 56.37 36.76L55.77 37.43C55.71 37.49 55.65 37.56 55.58 37.62L54.92 38.27C54.86 38.32 54.80 38.38 54.73 38.44L54.01 39.05C53.95 39.10 53.89 39.15 53.82 39.20L53.04 39.78L52.86 39.91L52.01 40.46L51.84 40.57L50.94 41.09L50.77 41.19L49.82 41.67L49.65 41.75L48.65 42.21L48.50 42.27L47.45 42.69L47.30 42.74L46.21 43.12L46.06 43.17L44.94 43.51L44.80 43.55L43.63 43.85L43.50 43.89L42.30 44.15L42.17 44.18L40.95 44.40L40.82 44.42L39.58 44.61L39.46 44.62L38.19 44.77L38.07 44.78L36.78 44.89L36.67 44.90L35.37 44.97L35.26 44.97L33.95 45.00L33.84 45.00L32.53 45.00L32.43 44.99L31.12 44.95L31.01 44.94L29.70 44.86L29.60 44.85L28.30 44.73L28.20 44.72L26.91 44.57L26.80 44.56L25.53 44.37L25.43 44.35L24.18 44.13L24.08 44.11L22.85 43.86L22.74 43.84L21.55 43.56L21.44 43.53L20.27 43.22L20.16 43.19L19.03 42.85L18.92 42.81L17.83 42.45L17.72 42.41L16.67 42.02L16.55 41.98L15.54 41.56L15.42 41.51L14.47 41.08L14.34 41.02L13.43 40.57L13.30 40.50L12.45 40.04L12.31 39.96L11.52 39.48L11.37 39.38L10.64 38.89L10.48 38.78L9.81 38.28L9.65 38.14L9.04 37.64C8.98 37.58 8.92 37.53 8.87 37.48L8.33 36.96C8.26 36.90 8.20 36.84 8.14 36.77L7.67 36.26C7.60 36.18 7.54 36.11 7.48 36.03L7.08 35.51C7.01 35.42 6.95 35.33 6.89 35.24L6.55 34.72C6.48 34.61 6.42 34.50 6.36 34.39L6.10 33.87C6.04 33.75 5.98 33.62 5.93 33.48L5.74 32.97C5.69 32.82 5.64 32.67 5.61 32.52L5.49 32.01C5.45 31.85 5.42 31.67 5.41 31.50L5.36 31.01C5.34 30.82 5.34 30.64 5.35 30.45L5.38 29.97C5.38 29.94 5.38 29.91 5.39 29.88C5.39 29.85 5.39 29.83 5.39 29.80C5.39 29.79 5.40 29.77 5.40 29.75C5.40 29.73 5.40 29.72 5.41 29.70L5.41 29.70C5.41 29.63 5.43 29.56 5.44 29.49C5.44 29.46 5.45 29.43 5.46 29.40L5.56 28.93C5.60 28.75 5.65 28.56 5.72 28.38L5.89 27.93C5.96 27.76 6.04 27.59 6.13 27.43L6.37 27.00C6.45 26.85 6.55 26.70 6.65 26.57L6.97 26.15C7.06 26.03 7.16 25.91 7.27 25.80L7.66 25.41C7.76 25.31 7.86 25.21 7.97 25.12L8.42 24.75C8.52 24.68 8.62 24.60 8.72 24.53L9.24 24.19C9.33 24.13 9.42 24.07 9.52 24.02L10.10 23.71C10.19 23.66 10.28 23.62 10.37 23.58L11.01 23.29C11.09 23.25 11.17 23.22 11.25 23.19L11.96 22.94C12.03 22.91 12.10 22.88 12.18 22.86L12.94 22.64L13.15 22.58L13.96 22.39L14.15 22.35L15.02 22.19L15.20 22.17L16.12 22.04L16.28 22.02L17.25 21.94L17.40 21.93L18.41 21.88L18.55 21.87L19.60 21.86L19.73 21.86L20.82 21.88L20.95 21.89L22.07 21.95L22.19 21.96L23.34 22.06L23.45 22.07L24.63 22.21L24.74 22.23L25.93 22.41L26.04 22.43L27.26 22.64L27.36 22.66L28.59 22.92L28.69 22.95L29.93 23.24L30.03 23.27L31.27 23.60L31.37 23.63L32.62 24.00L32.71 24.03L33.95 24.44L34.05 24.48L35.28 24.92L35.38 24.96L36.60 25.44L36.70 25.48L37.91 26.00L38.01 26.04L39.19 26.59L39.30 26.64L40.46 27.22L40.56 27.27L41.69 27.88L41.80 27.94L42.90 28.58L43.01 28.64L44.08 29.31L44.18 29.38L45.21 30.07L45.32 30.15L46.31 30.87L46.42 30.95L46.86 31.29L46.41 31.59L45.83 31.92L45.18 32.25L44.47 32.57L43.71 32.88L42.89 33.16L42.37 33.32L42.03 33.42L41.76 33.49L41.11 33.66L40.16 33.87L39.39 34.01L39.16 34.05L38.55 34.14L38.14 34.21L37.71 34.26L37.06 33.90L36.00 33.37L34.91 32.87L33.81 32.40L32.69 31.96L31.55 31.55L30.41 31.17L29.27 30.83L28.13 30.52L27.00 30.25L25.87 30.02L24.77 29.82L23.68 29.65L22.62 29.53L21.59 29.43L20.59 29.38L19.63 29.36L18.71 29.37L17.85 29.41L17.04 29.49L16.28 29.59L15.59 29.71L14.96 29.86L14.41 30.02L13.94 30.20L13.55 30.37L13.24 30.54L13.01 30.69L12.93 30.75L12.97 30.83L13.11 31.05L13.32 31.32L13.60 31.63L13.96 31.97L14.40 32.34L14.90 32.72L15.48 33.11L16.13 33.50L16.84 33.89L17.61 34.27L18.44 34.65L19.33 35.01L20.26 35.35L21.24 35.68L22.26 35.99L23.32 36.27L24.41 36.52L25.53 36.76L26.68 36.96L27.85 37.13L29.03 37.27L30.22 37.38L31.43 37.45L32.63 37.50L33.83 37.50L35.03 37.47L36.21 37.41L37.38 37.31L38.53 37.18L39.66 37.01L40.75 36.81L41.81 36.58L42.84 36.31L43.82 36.01L44.76 35.69L45.65 35.33L46.48 34.96L47.26 34.56L47.98 34.14L48.65 33.70L49.25 33.26L49.78 32.80L50.26 32.34L50.67 31.87L51.03 31.41L51.33 30.94L51.57 30.48L51.77 30.02L51.92 29.56L52.02 29.09L52.09 28.61L52.11 28.12L52.09 27.60L52.02 27.07L51.90 26.51L51.73 25.93L51.50 25.33L51.22 24.71L50.87 24.07L50.46 23.41L49.99 22.74L49.46 22.07L48.87 21.39L48.22 20.72L47.51 20.04L46.75 19.38L45.93 18.72L45.07 18.08L44.17 17.45L43.22 16.85L42.23 16.26L41.21 15.70L40.16 15.16L39.08 14.65L37.98 14.16L36.87 13.71L35.74 13.29L34.60 12.90L33.46 12.55L32.32 12.23L31.18 11.94L30.05 11.70L28.94 11.48L27.84 11.31L26.77 11.17L25.73 11.07L24.72 11.00L23.75 10.96L22.82 10.96L21.93 11.00L21.10 11.06L20.33 11.15L19.61 11.27L18.96 11.41L18.39 11.57L17.89 11.74L17.47 11.91L17.13 12.08L16.87 12.24L16.70 12.37L16.62 12.44L16.62 12.52C16.39 14.58 14.54 16.06 12.48 15.83C10.42 15.60 8.93 13.75 9.16 11.69L9.22 11.21C9.22 11.18 9.22 11.16 9.23 11.13C9.23 11.10 9.23 11.08 9.24 11.05C9.24 11.03 9.24 11.01 9.25 10.99C9.25 10.97 9.26 10.95 9.26 10.93L9.26 10.93C9.27 10.86 9.28 10.80 9.30 10.73C9.31 10.70 9.32 10.68 9.32 10.65L9.45 10.18C9.50 10.00 9.56 9.82 9.64 9.65L9.84 9.20C9.91 9.04 9.99 8.88 10.09 8.72L10.36 8.30C10.45 8.16 10.54 8.02 10.65 7.89L10.99 7.49C11.09 7.37 11.19 7.26 11.30 7.16L11.71 6.77C11.80 6.68 11.91 6.59 12.01 6.51L12.49 6.15C12.58 6.08 12.68 6.01 12.78 5.95L13.32 5.62C13.41 5.56 13.51 5.51 13.60 5.46L14.20 5.16C14.29 5.12 14.37 5.08 14.46 5.04L15.13 4.76C15.20 4.73 15.28 4.70 15.36 4.68L16.09 4.43C16.16 4.41 16.23 4.38 16.30 4.36L17.08 4.15L17.28 4.10L18.12 3.92L18.30 3.89L19.19 3.74L19.36 3.72L20.30 3.60L20.45 3.59L21.44 3.51L21.58 3.51L22.61 3.47L22.74 3.46L23.81 3.46Z"/>
-    <text x="50" y="65" font-size="22" font-weight="700">Helix</text>
-    <g class="line">
-      <rect x="149" y="50" width="17" height="14" rx="3"/>
-      <path d="M155 50V64"/>
-      <circle cx="193" cy="56" r="6.5"/>
-      <path d="M198 61L203 66"/>
+    <g clip-path="url(#window)">
+      <rect width="1020" height="728" fill="var(--canvas)"/>
+      <rect width="264" height="728" fill="var(--sidebar)"/>
+      <path d="M264 0V728M0 675H264" stroke="var(--rule)"/>
     </g>
-    <g class="line" stroke="#d5deeb">
-      <path d="M25 98H20Q17 98 17 101V110Q17 113 20 113H29Q32 113 32 110V105M24 106L24.5 103.5L32.5 95.5Q33.5 94.5 34.5 95.5T34.5 97.5L26.5 105.5Z"/>
-      <rect x="17" y="133" width="17" height="16" rx="3"/>
-      <path d="M17 138H34M21 131V135M30 131V135M21 142H22M25 142H26M29 142H30M21 146H22M25 146H26"/>
+    <rect x=".5" y=".5" width="1019" height="727" rx="18.5" fill="none" stroke="var(--edge)" stroke-opacity=".55"/>
+
+    <!-- The native window controls occupy the left side of the header. -->
+    <circle cx="27" cy="26" r="6.5" fill="#ff5f57"/>
+    <circle cx="47" cy="26" r="6.5" fill="#febc2e"/>
+    <circle cx="67" cy="26" r="6.5" fill="#28c840"/>
+    <g class="icon">
+      <circle cx="144" cy="25" r="5"/>
+      <path d="M148 29L152 33"/>
+      <circle cx="177" cy="26" r="6"/>
+      <path d="M177 22V26L180 28"/>
+      <rect x="203" y="20" width="14" height="3.5" rx="1"/>
+      <path d="M204 24V30Q204 32 206 32H214Q216 32 216 30V24M209 26H211"/>
+      <rect x="234" y="20" width="14" height="12" rx="2.5"/>
+      <path d="M239 20V32"/>
     </g>
-    <text class="nav" x="44" y="110">New Chat</text>
-    <text class="nav" x="44" y="146">Scheduled Tasks</text>
-    <text class="small" x="170" y="109">⌘N</text>
 
-    <text class="small bold" x="18" y="191">Pinned</text>
-    <path class="line" d="M79 184L83 188L87 184"/>
-    <text class="nav" x="18" y="222">Morning brief</text>
-    <circle cx="195" cy="217" r="5" fill="none" stroke="#405566" stroke-width="2"/>
-    <path d="M195 212A5 5 0 1 1 191 220" class="line"/>
-
-    <text class="small bold" x="18" y="266">Projects</text>
-    <path class="line" d="M91 259L95 263L99 259M196 267H188Q186 267 186 265V256Q186 254 188 254H192L195 257H201Q203 257 203 259V261M201 263V271M197 267H205"/>
-    <path class="line" d="M19 291Q19 289 21 289H26L29 292H35Q37 292 37 294V301Q37 303 35 303H21Q19 303 19 301ZM19 294H36M195 290V302M189 296H201"/>
-    <text class="nav bold" x="47" y="301">Orbit</text>
-    <rect x="10" y="313" width="202" height="34" rx="8" fill="#1f3240"/>
-    <text class="nav" x="47" y="335">Startup benchmark</text>
-    <text class="nav" x="47" y="369">Release notes</text>
-
-    <text class="small bold" x="18" y="411">Chats</text>
-    <path class="line" d="M68 404L72 408L76 404"/>
-    <text class="nav" x="18" y="442">Weekend hike</text>
-    <text class="nav" x="18" y="476">Plan a photo walk</text>
-    <path d="M14 504H208" stroke="#283c4c"/>
-    <circle cx="29" cy="532" r="13" fill="#334b5d"/>
-    <text x="29" y="536" font-size="11" text-anchor="middle" font-weight="600">AL</text>
-    <text class="nav" x="51" y="537">Alex</text>
-    <g transform="translate(195 532)" class="line">
+    <rect x="8" y="54" width="248" height="32" rx="8" fill="var(--hover)"/>
+    <use href="#plus" x="27" y="70" class="icon active"/>
+    <text x="43" y="75" class="bold">New Chat</text>
+    <use href="#plus" x="27" y="110" class="icon"/>
+    <text x="43" y="115" class="muted">Add Section</text>
+    <g class="icon">
+      <path d="M234 107H237M241 107H246M234 113H240M244 113H246"/>
+      <circle cx="239" cy="107" r="2"/><circle cx="242" cy="113" r="2"/>
+    </g>
+    <text x="17" y="154" class="label bold">Pinned</text>
+    <text x="43" y="184">Release checklist</text>
+    <text x="43" y="215">Morning brief</text>
+    <text x="17" y="255" class="label bold">Projects</text>
+    <use href="#plus" x="240" y="250" class="icon"/>
+    <use href="#folder" x="19" y="275" class="icon"/>
+    <text x="43" y="285">Field notes</text>
+    <text x="55" y="316">Research summary</text>
+    <text x="55" y="347">Interview highlights</text>
+    <use href="#folder" x="19" y="368" class="icon"/>
+    <text x="43" y="378">Orbit</text>
+    <rect x="8" y="389" width="248" height="30" rx="8" fill="var(--selected)"/>
+    <text x="55" y="409" class="bold">Startup benchmark</text>
+    <text x="55" y="440">Memory profile</text>
+    <text x="55" y="471">Release notes</text>
+    <text x="17" y="511" class="label bold">Chats</text>
+    <text x="43" y="541">Compare flight times</text>
+    <text x="43" y="572">Weekend hike</text>
+    <text x="43" y="603">Photo walk</text>
+    <circle cx="30" cy="702" r="13" fill="var(--selected)"/>
+    <text x="30" y="706" text-anchor="middle" class="bold" style="font-size:10px;fill:var(--label)">AL</text>
+    <text x="52" y="707" class="bold" style="fill:var(--label)">Alex</text>
+    <g transform="translate(239 702) scale(.88)" class="icon">
       <path d="M-1.7 -9H1.7L2.4 -6.5L4.5 -5.3L7 -6L9 -2.8L7 -1V1L9 2.8L7 6L4.5 5.3L2.4 6.5L1.7 9H-1.7L-2.4 6.5L-4.5 5.3L-7 6L-9 2.8L-7 1V-1L-9 -2.8L-7 -6L-4.5 -5.3L-2.4 -6.5Z"/>
       <circle r="3.2"/>
     </g>
 
-    <!-- Conversation -->
-    <text class="nav" x="244" y="34">Orbit</text>
-    <path d="M291 25L295 29L291 33" class="line"/>
-    <text class="nav bold" x="307" y="34">Startup benchmark</text>
-    <g class="line">
-      <circle cx="871" cy="28" r="9"/>
-      <path d="M867 25H867.2M870 25H875M867 28H867.2M870 28H875M867 31H867.2M870 31H875"/>
-      <rect x="901" y="21" width="18" height="14" rx="3"/>
-      <path d="M913 21V35"/>
+    <!-- Orbit conversation -->
+    <text x="279" y="31">Orbit</text>
+    <text x="323" y="31" class="muted">/</text>
+    <text x="338" y="31" class="bold">Startup benchmark</text>
+    <g class="icon active">
+      <circle cx="945" cy="26" r="6.5"/>
+      <ellipse cx="945" cy="26" rx="3" ry="6.5"/>
+      <path d="M939 26H951"/>
+      <rect x="977" y="20" width="15" height="12" rx="2.5"/>
+      <path d="M986 20V32M989 23H990M989 26H990M989 29H990"/>
     </g>
+    <rect x="602" y="76" width="390" height="36" rx="18" fill="var(--bubble)"/>
+    <text x="797" y="99" text-anchor="middle" class="message">Did the cache fix bring startup time below 1.5 s?</text>
+    <text x="292" y="154" class="muted">Worked for 24s</text>
+    <path d="M404 146L407 149L404 152" class="icon"/>
 
-    <rect x="503" y="57" width="407" height="46" rx="22" fill="#0f2233"/>
-    <text x="706.5" y="86" font-size="17.5" text-anchor="middle">Did caching cut startup time below 1.5 s?</text>
-    <text class="small" x="253" y="135">Worked for 24s</text>
-    <path d="M370 126L374 130L370 134" class="line"/>
-    <text x="253" y="172" font-size="18">Yes. Median startup time fell from <tspan font-weight="700" fill="#f2f7ff">1.8 s to 1.2 s</tspan> in build 124.</text>
-
-    <!-- Inline HTML chart using fictional project data -->
-    <g transform="translate(252 194)">
-      <rect width="658" height="232" rx="15" fill="#071c2c" stroke="#2a4153"/>
-      <path d="M25 19L19 25L25 31M40 19L46 25L40 31M35 17L30 33" class="line"/>
-      <text class="bold" x="56" y="31" font-size="17">Cold starts by build</text>
-      <circle cx="596" cy="26" r="9" class="line"/>
-      <path d="M592 26H592.1M596 26H596.1M600 26H600.1" fill="none" stroke="#a4b7c8" stroke-width="2.5" stroke-linecap="round"/>
-      <path d="M623 24V18H629M623 18L629 24M638 27V33H632M638 33L632 27" class="line"/>
-      <text class="small" x="19" y="58">Each point shows the median of 30 launches.</text>
-      <path d="M72 86H633M72 186H633" stroke="#233b4d"/>
-      <path d="M72 136H633" stroke="#718d9f" stroke-dasharray="5 5"/>
-      <g text-anchor="end">
-        <text x="57" y="91" class="label">2.0 s</text>
-        <text x="57" y="141" class="label">1.5 s</text>
-        <text x="57" y="191" class="label">1.0 s</text>
-      </g>
-      <path d="M72 100L123 115L174 94L225 108L276 99L327 106L378 166V186H72Z" fill="url(#plot)"/>
-      <path d="M378 166L429 161L480 174L531 169L582 176L633 170V186H378Z" fill="url(#faster)"/>
-      <path d="M72 100L123 115L174 94L225 108L276 99L327 106L378 166" stroke="#72baff" fill="none" stroke-width="3.2" stroke-linejoin="round"/>
-      <path d="M378 166L429 161L480 174L531 169L582 176L633 170" stroke="#5ee1cb" fill="none" stroke-width="3.2" stroke-linejoin="round"/>
-      <g fill="#72baff">
-        <circle cx="72" cy="100" r="4"/><circle cx="123" cy="115" r="4"/>
-        <circle cx="174" cy="94" r="4"/><circle cx="225" cy="108" r="4"/>
-        <circle cx="276" cy="99" r="4"/><circle cx="327" cy="106" r="4"/>
-      </g>
-      <g fill="#5ee1cb">
-        <circle cx="378" cy="166" r="11" opacity=".18"/><circle cx="378" cy="166" r="5.5" stroke="#071c2c" stroke-width="2"/>
-        <circle cx="429" cy="161" r="4"/><circle cx="480" cy="174" r="4"/>
-        <circle cx="531" cy="169" r="4"/><circle cx="582" cy="176" r="4"/><circle cx="633" cy="170" r="4"/>
-      </g>
-      <path d="M378 118V155" stroke="#5ee1cb" stroke-width="1.5"/>
-      <rect x="351" y="92" width="147" height="28" rx="8" fill="#113b40"/>
-      <text x="424.5" y="111" text-anchor="middle" font-size="14" font-weight="600" style="fill:#75edda">Cache fix · 1.2 s</text>
-      <g text-anchor="middle">
-        <text x="72" y="210" class="label">118</text>
-        <text x="123" y="210" class="label">119</text>
-        <text x="174" y="210" class="label">120</text>
-        <text x="225" y="210" class="label">121</text>
-        <text x="276" y="210" class="label">122</text>
-        <text x="327" y="210" class="label">123</text>
-        <text x="378" y="210" class="label bold" style="fill:#75edda">124</text>
-        <text x="429" y="210" class="label">125</text>
-        <text x="480" y="210" class="label">126</text>
-        <text x="531" y="210" class="label">127</text>
-        <text x="582" y="210" class="label">128</text>
-        <text x="633" y="210" class="label">129</text>
-      </g>
+    <!-- Plot from examples/orbit.csv. Each 0.01 second spans 1.56 units. -->
+    <rect x="292" y="175" width="700" height="349" rx="15" fill="var(--panel)" stroke="var(--rule)"/>
+    <g class="icon">
+      <path d="M313 199L309 203L313 207M320 197L316 209M323 199L327 203L323 207"/>
+      <circle cx="933" cy="203" r="6.5"/>
+      <path d="M930 203H930.1M933 203H933.1M936 203H936.1M961 197H966M961 197V202M961 197L973 209M968 209H973V204"/>
     </g>
+    <text x="338" y="208" class="bold">Cold starts by build</text>
+    <text x="307" y="240" class="label">Median startup time across 30 launches per build.</text>
+    <circle cx="363" cy="270" r="4" fill="var(--blue)"/>
+    <text x="374" y="274" class="label">Before</text>
+    <circle cx="434" cy="270" r="4" class="mint"/>
+    <text x="445" y="274" class="label">After</text>
+    <text x="952" y="274" text-anchor="end" class="label bold mint">−33% vs. build 123</text>
+    <g text-anchor="end">
+      <text x="344" y="311" class="label">2.0 s</text>
+      <text x="344" y="389" class="label">1.5 s</text>
+      <text x="344" y="467" class="label">1.0 s</text>
+      <text x="952" y="375" class="label">1.50 s target</text>
+    </g>
+    <path d="M358 306H952M358 345H952M358 423H952M358 462H952" stroke="var(--rule)"/>
+    <path d="M358 384H952" stroke="var(--muted)" stroke-dasharray="4 5"/>
+    <g stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <polyline id="pre" fill="none" stroke="var(--blue)" points="358,327.84 412,351.24 466,318.48 520,340.32 574,326.28 628,337.2 682,430.8"/>
+      <polyline id="post" fill="none" stroke="var(--mint)" points="682,430.8 736,423 790,443.28 844,435.48 898,446.4 952,437.04"/>
+    </g>
+    <path d="M358 327.84L412 351.24 466 318.48 520 340.32 574 326.28 628 337.2 682 430.8V462H358Z" fill="url(#before)"/>
+    <path d="M682 430.8L736 423 790 443.28 844 435.48 898 446.4 952 437.04V462H682Z" fill="url(#after)"/>
+    <g fill="var(--blue)">
+      <circle cx="358" cy="327.84" r="4"/><circle cx="412" cy="351.24" r="4"/>
+      <circle cx="466" cy="318.48" r="4"/><circle cx="520" cy="340.32" r="4"/>
+      <circle cx="574" cy="326.28" r="4"/><circle cx="628" cy="337.2" r="4"/>
+    </g>
+    <g class="mint">
+      <circle cx="682" cy="430.8" r="13" opacity=".2"/>
+      <circle cx="682" cy="430.8" r="6.5" stroke="var(--panel)" stroke-width="3"/>
+      <circle cx="736" cy="423" r="4"/><circle cx="790" cy="443.28" r="4"/>
+      <circle cx="844" cy="435.48" r="4"/><circle cx="898" cy="446.4" r="4"/>
+      <circle cx="952" cy="437.04" r="4"/>
+      <path d="M682 421V326Q682 318 690 318H700" fill="none" stroke="var(--mint)" stroke-width="1.5"/>
+      <rect x="700" y="302" width="153" height="32" rx="9" opacity=".13"/>
+      <text x="776.5" y="323" class="bold mint" text-anchor="middle">Cache fix · 1.20 s</text>
+    </g>
+    <g text-anchor="middle">
+      <text x="358" y="488" class="label">118</text>
+      <text x="412" y="488" class="label">119</text>
+      <text x="466" y="488" class="label">120</text>
+      <text x="520" y="488" class="label">121</text>
+      <text x="574" y="488" class="label">122</text>
+      <text x="628" y="488" class="label">123</text>
+      <text x="682" y="488" class="label bold mint">124</text>
+      <text x="736" y="488" class="label">125</text>
+      <text x="790" y="488" class="label">126</text>
+      <text x="844" y="488" class="label">127</text>
+      <text x="898" y="488" class="label">128</text>
+      <text x="952" y="488" class="label">129</text>
+    </g>
+    <text x="292" y="559" class="message">Yes. Build <tspan class="bold">124</tspan> cut the median from <tspan class="bold">1.80 s to 1.20 s</tspan>. The next five stayed below 1.5 s.</text>
+    <text x="292" y="585" class="label muted">10:24</text>
 
     <!-- Composer -->
-    <g transform="translate(252 451)">
-      <rect width="658" height="92" rx="22" fill="#182d3e" stroke="#304556"/>
-      <text x="18" y="31" font-size="17" style="fill:#a1b3c4">Message Helix</text>
-      <path d="M25 59V75M17 67H33" stroke="#d5deeb" stroke-linecap="round" stroke-width="1.8"/>
-      <circle cx="385" cy="67" r="7.5" fill="none" stroke="#506474" stroke-width="2.5"/>
-      <path d="M385 59.5A7.5 7.5 0 0 1 392.2 69" stroke="#d5deeb" fill="none" stroke-width="2.5" stroke-linecap="round"/>
-      <text x="407" y="72" font-size="15">GPT-6.3 Astra</text>
-      <text x="521" y="72" font-size="15" style="fill:#e4c8f4">Persistent</text>
-      <circle cx="631" cy="66" r="16" fill="#a4b6c5"/>
-      <path d="M631 73V59M625 65L631 59L637 65" fill="none" stroke="#011627" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="285" y="615" width="714" height="100" rx="19" fill="var(--field)" stroke="var(--edge)"/>
+    <text x="300" y="652" class="message muted">Describe a task…</text>
+    <use href="#plus" transform="translate(307 688) scale(1.15)" class="icon active"/>
+    <g class="icon">
+      <path d="M513 692A6 6 0 1 1 523 692M518 689L522 685"/>
+      <path d="M640 688H659" stroke="var(--edge)" stroke-width="4"/>
     </g>
+    <text x="531" y="692" class="label muted">Usage 73% left</text>
+    <text x="670" y="692" class="label muted">Context 0%</text>
+    <text x="764" y="693" class="bold">6.3 Astra</text>
+    <g fill="none" stroke-width="1.8" stroke-linecap="round">
+      <path d="M844 688C849 688 849 678 854 688S860 698 865 688S871 678 876 688" stroke="#8c9bff"/>
+      <path d="M844 688C849 688 849 698 854 688S860 678 865 688S871 698 876 688" stroke="var(--violet)"/>
+    </g>
+    <text x="884" y="693" style="fill:var(--violet)">Persistent</text>
+    <rect x="965" y="674" width="28" height="28" rx="9" fill="var(--selected)"/>
+    <path d="M979 695V681M973 687L979 681L985 687" class="icon"/>
   </g>
 </svg>
