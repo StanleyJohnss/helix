@@ -1,22 +1,111 @@
+//! xlsx and delimited text as sheets of cells.
 use crate::*;
-pub fn open(_: &Path, _: &[u8]) -> Result<Opened> {
-    bail!("Not built yet")
+use book::{Book, Keep, Source};
+use std::collections::HashSet;
+
+mod book;
+mod changes;
+mod chart;
+mod compare;
+mod create;
+mod csv;
+mod edit;
+mod eval;
+mod format;
+mod formula;
+mod funcs;
+mod model;
+mod recalc;
+mod splice;
+mod styles;
+mod xml;
+mod zip;
+
+fn delimited(path: &Path, bytes: &[u8]) -> bool {
+    kind(path, bytes) == Kind::Csv
 }
-pub fn read(_: &Path, _: &[u8], _: Option<&Location>, _: usize) -> Result<Excerpt> {
-    bail!("Not built yet")
+
+/// An xlsx book holding the cells `keep` asks for in each sheet. When a
+/// formula among them has no current value, everything is loaded and
+/// calculated; the flag says so.
+fn load_xlsx(
+    bytes: &[u8],
+    keep: impl Fn(usize) -> Option<Keep>,
+) -> Result<(Book, Source<'_>, bool)> {
+    let (mut book, mut source) = book::open(bytes)?;
+    for i in 0..book.sheets.len() {
+        if let Some(keep) = keep(i) {
+            book::scan(&mut book, &mut source, i, &keep)?;
+        }
+    }
+    let full = book.sheets.iter().any(|s| s.unsettled);
+    if full {
+        for i in 0..book.sheets.len() {
+            book::scan(&mut book, &mut source, i, &Keep::All)?;
+        }
+        recalc::run(&mut book, &HashSet::new());
+    }
+    Ok((book, source, full))
 }
-pub fn search(_: &Path, _: &[u8], _: &str, _: usize) -> Result<Vec<Match>> {
-    bail!("Not built yet")
+
+/// The whole workbook, current.
+fn load(path: &Path, bytes: &[u8]) -> Result<Book> {
+    if delimited(path, bytes) {
+        return csv::load(path, bytes);
+    }
+    Ok(load_xlsx(bytes, |_| Some(Keep::All))?.0)
 }
-pub fn edit(_: &Path, _: &[u8], _: &[Change]) -> Result<Vec<u8>> {
-    bail!("Not built yet")
+
+pub fn open(path: &Path, bytes: &[u8]) -> Result<Opened> {
+    let model = if delimited(path, bytes) {
+        model::model(&csv::load(path, bytes)?, Vec::new())
+    } else {
+        let (book, mut source, full) = load_xlsx(bytes, |_| Some(Keep::Head(model::HEAD)))?;
+        let charts = chart::read(bytes, &book, &mut source, full)?;
+        model::model(&book, charts)
+    };
+    Ok(Opened {
+        model,
+        media: Default::default(),
+    })
 }
-pub fn compare(_: &Path, _: &[u8], _: &[u8]) -> Result<Vec<Difference>> {
-    bail!("Not built yet")
+
+pub fn read(path: &Path, bytes: &[u8], at: Option<&Location>, limit: usize) -> Result<Excerpt> {
+    model::read(&load(path, bytes)?, at, limit)
 }
-pub fn create(_: &Path, _: &Value) -> Result<Vec<u8>> {
-    bail!("Not built yet")
+
+pub fn search(path: &Path, bytes: &[u8], query: &str, limit: usize) -> Result<Vec<Match>> {
+    Ok(model::search(&load(path, bytes)?, query, limit))
 }
-pub fn window(_: &Path, _: &[u8], _: &str, _: usize, _: usize) -> Result<Value> {
-    bail!("Not built yet")
+
+pub fn edit(path: &Path, bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
+    if delimited(path, bytes) {
+        csv::edit(path, bytes, changes)
+    } else {
+        edit::edit(bytes, changes)
+    }
+}
+
+pub fn compare(path: &Path, before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
+    Ok(compare::compare(&load(path, before)?, &load(path, after)?))
+}
+
+pub fn create(path: &Path, content: &Value) -> Result<Vec<u8>> {
+    create::create(path, content)
+}
+
+pub fn window(path: &Path, bytes: &[u8], sheet: &str, from: usize, to: usize) -> Result<Value> {
+    let row = |n: usize| n.clamp(1, book::ROWS as usize) as u32;
+    let (from, to) = (row(from), to.min(book::ROWS as usize) as u32);
+    let (book, index) = if delimited(path, bytes) {
+        let book = csv::load(path, bytes)?;
+        let index = book.sheet_named(sheet)?;
+        (book, index)
+    } else {
+        let index = book::open(bytes)?.0.sheet_named(sheet)?;
+        let (book, ..) = load_xlsx(bytes, |i| (i == index).then_some(Keep::Rows(from, to)))?;
+        (book, index)
+    };
+    let (cells, window) = model::window(&book, index, from, to);
+    Ok(serde_json::json!({"cells": cells, "window": window}))
 }
