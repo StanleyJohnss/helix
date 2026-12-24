@@ -1,6 +1,7 @@
 //! The viewer model, the text Astra reads, and search.
 use super::{
     book::{Book, COLS, Cell, ROWS, Rect, Sheet, Val},
+    conditional::Overlay,
     formula,
 };
 use crate::{Excerpt, Location, Match, address::Place};
@@ -68,7 +69,13 @@ fn cell_json(book: &Book, sheet: &Sheet, row: u32, col: u32, cell: &Cell) -> Val
     Value::Object(out)
 }
 
-pub fn window(book: &Book, index: usize, from: u32, to: u32) -> (Value, [u32; 2]) {
+pub fn window(
+    book: &Book,
+    formats: &Overlay,
+    index: usize,
+    from: u32,
+    to: u32,
+) -> (Value, [u32; 2]) {
     let sheet = &book.sheets[index];
     let from = from.clamp(1, ROWS);
     let to = to.min(ROWS).min(from.saturating_add(WINDOW - 1));
@@ -84,6 +91,15 @@ pub fn window(book: &Book, index: usize, from: u32, to: u32) -> (Value, [u32; 2]
             );
         }
     }
+    if from <= to {
+        let painted = formats.cells.range((index, from, 0)..=(index, to, COLS));
+        for (&(_, r, c), &look) in painted {
+            let cell = cells
+                .entry(super::book::cell_name(r, c))
+                .or_insert_with(|| json!({"v": null, "t": "s", "text": ""}));
+            cell["s"] = json!(look);
+        }
+    }
     (Value::Object(cells), [from, to])
 }
 
@@ -95,7 +111,7 @@ fn sizes(of: &std::collections::BTreeMap<u32, f64>, limit: u32) -> Value {
     )
 }
 
-pub fn model(book: &Book, charts: Vec<Vec<Value>>) -> Value {
+pub fn model(book: &Book, formats: &Overlay, charts: Vec<Vec<Value>>) -> Value {
     let mut charts = charts.into_iter();
     let sheets: Vec<Value> = book
         .sheets
@@ -103,7 +119,7 @@ pub fn model(book: &Book, charts: Vec<Vec<Value>>) -> Value {
         .enumerate()
         .map(|(index, sheet)| {
             let last = sheet.rows.min(HEAD);
-            let (cells, _) = window(book, index, 1, last);
+            let (cells, _) = window(book, formats, index, 1, last);
             let mut out = Map::new();
             out.insert("name".into(), json!(sheet.name));
             if sheet.hidden {
@@ -136,7 +152,7 @@ pub fn model(book: &Book, charts: Vec<Vec<Value>>) -> Value {
         .collect();
     json!({
         "kind": if book.csv { "csv" } else { "xlsx" },
-        "styles": book.styles.looks,
+        "styles": book.styles.looks.iter().chain(&formats.looks).collect::<Vec<_>>(),
         "sheets": sheets,
     })
 }

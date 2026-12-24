@@ -266,6 +266,8 @@ pub enum Keep {
     /// Rows up to this one, while still reading the whole sheet for its shape.
     Head(u32),
     Rects(Vec<Rect>),
+    /// Both of these.
+    With(Box<Keep>, Vec<Rect>),
 }
 
 impl Keep {
@@ -275,6 +277,7 @@ impl Keep {
             Keep::Rows(a, b) => (*a..=*b).contains(&r),
             Keep::Head(n) => r <= *n,
             Keep::Rects(rects) => rects.iter().any(|x| x.contains(r, c)),
+            Keep::With(keep, rects) => keep.wants(r, c) || rects.iter().any(|x| x.contains(r, c)),
         }
     }
 }

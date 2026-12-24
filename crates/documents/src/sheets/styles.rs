@@ -28,6 +28,9 @@ pub struct Xf {
 pub struct Styles {
     pub xfs: Vec<Xf>,
     pub looks: Vec<Value>,
+    /// What conditional formats add to a look.
+    pub dxfs: Vec<Map<String, Value>>,
+    pub theme: Vec<u32>,
 }
 
 impl Default for Styles {
@@ -35,6 +38,8 @@ impl Default for Styles {
         Self {
             xfs: vec![plain("General")],
             looks: Vec::new(),
+            dxfs: Vec::new(),
+            theme: theme_colors(None),
         }
     }
 }
@@ -122,21 +127,49 @@ fn tinted(rgb: u32, tint: f64) -> u32 {
     channel(h + 1.0 / 3.0) << 16 | channel(h) << 8 | channel(h - 1.0 / 3.0)
 }
 
-fn color(node: Option<&xml::Node>, theme: &[u32]) -> Option<String> {
-    let node = node?;
-    let number = |name: &str| node.attr(name).and_then(|v| v.parse::<usize>().ok());
-    let rgb = if let Some(rgb) = node.attr("rgb") {
+/// A color element, given its attributes.
+pub fn color_of<'a>(attr: impl Fn(&str) -> Option<&'a str>, theme: &[u32]) -> Option<String> {
+    let number = |name: &str| attr(name).and_then(|v| v.parse::<usize>().ok());
+    let rgb = if let Some(rgb) = attr("rgb") {
         u32::from_str_radix(rgb, 16).ok()? & 0xff_ffff
     } else if let Some(i) = number("theme") {
         *theme.get(i)?
     } else {
         *INDEXED.get(number("indexed")?)?
     };
-    let rgb = match node.attr("tint").and_then(|t| t.parse().ok()) {
+    let rgb = match attr("tint").and_then(|t| t.parse().ok()) {
         Some(tint) => tinted(rgb, tint),
         None => rgb,
     };
     Some(format!("#{rgb:06x}"))
+}
+
+fn color(node: Option<&xml::Node>, theme: &[u32]) -> Option<String> {
+    let node = node?;
+    color_of(|name| node.attr(name), theme)
+}
+
+/// A differential format: only what it changes.
+fn difference(dxf: &xml::Node, theme: &[u32]) -> Map<String, Value> {
+    let mut look = Map::new();
+    if let Some(font) = dxf.child("font") {
+        for key in ["b", "i", "u"] {
+            if let Some(node) = font.child(key) {
+                look.insert(key.into(), json!(flag(Some(node))));
+            }
+        }
+        if let Some(c) = color(font.child("color"), theme) {
+            look.insert("color".into(), json!(c));
+        }
+    }
+    if let Some(fill) = dxf.path(&["fill", "patternFill"]) {
+        // A solid differential fill is written in the background color.
+        let c = color(fill.child("bgColor"), theme).or_else(|| color(fill.child("fgColor"), theme));
+        if let Some(c) = c.filter(|_| fill.attr("patternType") != Some("none")) {
+            look.insert("fill".into(), json!(c));
+        }
+    }
+    look
 }
 
 fn flag(node: Option<&xml::Node>) -> bool {
@@ -159,6 +192,12 @@ pub fn parse(styles: &xml::Node, theme: Option<&xml::Node>) -> Styles {
     let mut out = Styles {
         xfs: Vec::new(),
         looks: Vec::new(),
+        dxfs: list("dxfs")
+            .into_iter()
+            .take(10_000)
+            .map(|d| difference(d, &theme))
+            .collect(),
+        theme: Vec::new(),
     };
     let mut seen: HashMap<String, usize> = HashMap::new();
     for xf in list("cellXfs").into_iter().take(65_536) {
@@ -256,5 +295,6 @@ pub fn parse(styles: &xml::Node, theme: Option<&xml::Node>) -> Styles {
     if out.xfs.is_empty() {
         out.xfs.push(plain("General"));
     }
+    out.theme = theme;
     out
 }
