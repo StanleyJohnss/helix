@@ -4,7 +4,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
 export MACOSX_DEPLOYMENT_TARGET=14.4
-export HELIX_SIGN_IDENTITY="${HELIX_SIGN_IDENTITY:--}"
 arch=$(uname -m)
 target=${CARGO_TARGET_DIR:-"$root/target"}
 profile=debug
