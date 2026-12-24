@@ -567,6 +567,12 @@ async fn folder_search_is_bounded_and_skips_what_it_should() -> Result<()> {
     assert_eq!(listed["total"], 2);
     let none = ask(&app, &r, json!({"op":"search","paths":[],"query":"me"})).await;
     assert!(none.is_err());
+    // A path given beside the folder changes nothing.
+    fs::create_dir(r.cwd.join("empty"))?;
+    let both = json!({"op":"search","path":"","folder":"empty","query":"me"});
+    let found = ask(&app, &r, both).await?;
+    assert_eq!(found["total"], 0);
+    assert!(found["path"].is_null());
     Ok(())
 }
 

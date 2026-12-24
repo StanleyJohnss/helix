@@ -239,7 +239,8 @@ impl Call {
             .as_u64()
             .unwrap_or(MATCHES as u64)
             .clamp(1, 100) as usize;
-        let single = args["path"].is_string();
+        // `folder` and `paths` go before a path given with them.
+        let single = !args["folder"].is_string() && !args["paths"].is_array();
         let (files, mut skipped, mut partial) = if let Some(folder) = args["folder"].as_str() {
             let folder = resolve(&self.app, Some(&self.run.cwd), folder)?;
             ensure!(folder.is_dir(), "No folder at {}", folder.display());
