@@ -24,6 +24,7 @@ ROLES = {"helix-service": "service", "helix-update": "update", "helix-worker": "
 USER_FEED = ".helix-update-feed.noindex"
 INSTALL_RECORD = "installation.json"
 DEV_FOLDER = ".development.noindex"
+VIEWER = ROOT / "macos/Workspace/Viewer"
 
 
 def run(*args):
@@ -58,7 +59,7 @@ def write_private(path, value):
 
 def active(app):
     """Match our exact bundle, including a service running after the UI quit."""
-    match = subprocess.run(["/usr/bin/pgrep", "-x", "Helix|helix-(service|worker|wake|waked|update|tab|video)"],
+    match = subprocess.run(["/usr/bin/pgrep", "-x", "Helix|helix-(service|worker|wake|waked|update|tab|video|document)"],
                            stdout=subprocess.PIPE)
     if match.returncode not in (0, 1):
         raise ValueError("Could not check for a running copy of Helix.")
@@ -250,6 +251,7 @@ def helpers(build, local_wake):
     for name, patterns in {
         "System": ["Wake*.swift", "*.plist"],
         "Video": ["*.swift"],
+        "Documents": ["*.swift"],
         "Browser": ["BridgeProtocol.swift", "Host/*.swift", "Extension/*", "help.json"],
     }.items():
         source = ROOT / "macos" / name
@@ -275,6 +277,9 @@ def build_bundle(app, info, binaries, resources, components):
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     for path in resources:
         shutil.copyfile(path, contents / "Resources" / path.name)
+    # The document viewer page keeps its own folder.
+    if VIEWER.is_dir():
+        shutil.copytree(VIEWER, contents / "Resources/Viewer", dirs_exist_ok=True, copy_function=shutil.copy)
     for path in binaries:
         dest = contents / "MacOS" / path.name
         shutil.copyfile(path, dest)
@@ -363,7 +368,8 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
     if local_wake:
         info["HelixLocalWake"] = True
     components = helpers(build, local_wake)
-    digest = fingerprint([Path(__file__), ROOT / "scripts/build.sh"] + resources + binaries,
+    viewer = sorted(path for path in VIEWER.rglob("*") if path.is_file()) if VIEWER.is_dir() else []
+    digest = fingerprint([Path(__file__), ROOT / "scripts/build.sh"] + resources + viewer + binaries,
                          info, IDENTITY, [cache.name for cache, _ in components.values()])
     installed = int(old.get("HelixBuild", 0))
     pending = pending_inputs(private, feed, installed)

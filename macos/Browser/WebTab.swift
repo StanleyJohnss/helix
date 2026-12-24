@@ -6,7 +6,7 @@ import WebKit
 /// download can replace an existing file with one atomic rename.
 struct BrowserDownloadFile: Sendable {
     let staging: URL
-    private let destination: URL
+    let destination: URL
     private let replacing: Bool
 
     init(confirmedURL: URL) {
@@ -35,6 +35,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     let id = UUID().uuidString.lowercased()
     let owner: String?
     let web: WKWebView
+    let marks = HelixWebMarks()
     private let hasAdapter: Bool
     private let world = WKContentWorld.world(name: "org.helix.desktop.page")
     #if HELIX_UI_TESTING
@@ -48,6 +49,12 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private var picker: NSSavePanel?
     private var activeDownload: (task: WKDownload, file: BrowserDownloadFile)?
     @Published private(set) var transfer = ""
+    /// The download that just finished, when Helix can show it.
+    @Published private(set) var saved: URL?
+    /// Whether the page itself is a PDF.
+    @Published private(set) var pdf = false
+    private var opening: WKDownload?
+    var openFile: ((URL) -> Void)?
     weak var addressArea: NSView?
     var isSelected: () -> Bool = { false }
     var newPage: ((WKWebViewConfiguration) -> WKWebView?)?
@@ -83,6 +90,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                 config.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart,
                                                                          forMainFrameOnly: true, in: world))
             }
+            HelixWebMarks.install(on: config.userContentController)
             // The delegate cannot distinguish a page-generated click from a
             // real click. Bind each navigation to its event in an isolated world.
             let gestures = """
@@ -99,6 +107,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
         web = WKWebView(frame: CGRect(x: 0, y: 0, width: 900, height: 620), configuration: config)
         super.init()
+        marks.attach(web)
         web.navigationDelegate = self
         web.uiDelegate = self
         web.allowsBackForwardNavigationGestures = true
@@ -188,6 +197,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         if response.isForMainFrame && !mayNavigate(response.response.url) { decisionHandler(.cancel); return }
+        if response.isForMainFrame { pdf = response.response.mimeType == "application/pdf" }
         let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
         if !response.canShowMIMEType || disposition?.lowercased().hasPrefix("attachment") == true {
             decisionHandler(response.isForMainFrame ? .download : .cancel)
@@ -237,12 +247,26 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
     }
 
+    /// Saves the PDF on screen through the usual save panel, then opens the file.
+    func openAsDocument() {
+        guard pdf, activeDownload == nil, picker == nil, let url = web.url, HelixBrowserSafety.origin(url) != nil else { return }
+        saved = nil
+        web.startDownload(using: URLRequest(url: url)) { [weak self] download in
+            guard let self else { return }
+            self.opening = download
+            download.delegate = self
+        }
+    }
+
     func downloadDidFinish(_ download: WKDownload) {
         guard let activeDownload, activeDownload.task === download else { return }
         self.activeDownload = nil
         do {
             try activeDownload.file.finish()
             transfer = "Saved"
+            let file = activeDownload.file.destination
+            if opening === download { openFile?(file) }
+            else if HelixDocumentKind(path: file.path) != .other { saved = file }
         } catch {
             activeDownload.file.discard()
             transfer = "Couldn’t save the download. " + error.localizedDescription
@@ -258,8 +282,11 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         self.navigation = UUID()
+        marks.reset()
         if failure != nil { failure = nil }
         if activeDownload == nil && !transfer.isEmpty { transfer = "" }
+        saved = nil
+        pdf = false
         picker?.cancel(nil)
     }
 

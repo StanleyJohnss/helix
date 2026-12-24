@@ -40,6 +40,7 @@ helix-worker = { path = "crates/worker" }
 helix-memory = { path = "crates/memory" }
 helix-calendar = { path = "crates/calendar" }
 helix-extensions = { path = "crates/extensions" }
+helix-documents = { path = "crates/documents" }
 parking_lot = "0.12"
 url = "2"
 sha2 = "0.10"

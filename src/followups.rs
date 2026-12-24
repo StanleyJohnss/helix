@@ -22,6 +22,7 @@ fn owner(db: &Connection, args: &Value) -> Result<Run> {
 pub fn queue(app: &Service, db: &Connection, args: &Value, id: &str) -> Result<Value> {
     let r = owner(db, args)?;
     let text = uploads::text(args)?;
+    let selected = documents::context::parse(args)?;
     let files = uploads::capture(&app.root, &r.cwd, args)?;
     // Carry this marker across several queued messages, so withdrawing the
     // last one can restore a wait even if the first was already withdrawn.
@@ -34,17 +35,28 @@ pub fn queue(app: &Service, db: &Connection, args: &Value, id: &str) -> Result<V
             |row| row.get::<_, bool>(0),
         )?;
     let source = format!("followup:{id}");
-    notify(
-        db,
-        &r.id,
-        &source,
-        "followup",
-        &json!({"id":id,"run":r.id,"revision":r.revision,"account":r.account,
-            "text":text,"at":now(),"status":"queued","woke":woke,
-            "files":args["files"].as_array().map(Vec::as_slice).unwrap_or_default()}),
-    )?;
+    let mut message = json!({"id":id,"run":r.id,"revision":r.revision,"account":r.account,
+        "text":text,"at":now(),"status":"queued","woke":woke,
+        "files":args["files"].as_array().map(Vec::as_slice).unwrap_or_default()});
+    with_context(&mut message, &selected);
+    notify(db, &r.id, &source, "followup", &message)?;
     uploads::stage(db, &r.id, &source, &files)?;
     Ok(json!({"id": id}))
+}
+
+/// Keep the selections with a message so they survive a restart and can
+/// return to the draft.
+fn with_context(data: &mut Value, selected: &[Value]) {
+    if !selected.is_empty() {
+        data["context"] = json!(selected);
+    }
+}
+
+fn selected(message: &Value) -> &[Value] {
+    message["context"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
 }
 
 pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
@@ -102,7 +114,9 @@ pub fn retract(db: &Connection, args: &Value) -> Result<Value> {
             db.execute("UPDATE suspended SET prior='waiting' WHERE run=?", [&r.id])?;
         }
     }
-    Ok(json!({"id":id}))
+    let mut reply = json!({"id":id});
+    with_context(&mut reply, selected(&message));
+    Ok(reply)
 }
 
 fn filenames(message: &Value) -> Vec<&str> {
@@ -131,12 +145,14 @@ fn undelivered(db: &Connection, run: &str, message: &Value, status: &str) -> Res
     } else {
         "Follow-up not included. The task ended."
     };
+    let mut data = json!({"followup_id":id,"status":status,"text":text,"files":files,"paths":message["files"]});
+    with_context(&mut data, selected(message));
     event_once(
         db,
         run,
         "error",
         &format!("{reason}\n\n{description}"),
-        json!({"followup_id":id,"status":status,"text":text,"files":files}),
+        data,
         Some(&format!("followup:{id}")),
     )
 }
@@ -171,17 +187,12 @@ pub fn include(app: &Service, db: &Connection, r: &Run, row: &Value) -> Result<(
         return undelivered(db, &r.id, message, "superseded");
     }
     let text = s(&message["text"]);
-    let source_id = uploads::include(app, db, r, &source, text)?;
+    let source_id = uploads::include(app, db, r, &source, text, selected(message))?;
     settle(db, &r.id, id, "included")?;
     let files = filenames(message);
-    event_once(
-        db,
-        &r.id,
-        "user",
-        text,
-        json!({"followup_id":id,"status":"included","source_id":source_id,"files":files}),
-        Some(&source),
-    )
+    let mut data = json!({"followup_id":id,"status":"included","source_id":source_id,"files":files,"paths":message["files"]});
+    with_context(&mut data, selected(message));
+    event_once(db, &r.id, "user", text, data, Some(&source))
 }
 
 #[cfg(test)]
