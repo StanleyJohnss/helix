@@ -59,7 +59,7 @@ Results on 24 December 2026, debug build, arm64 macOS, the three series at the s
 
 After 200 kills all 600 accepted tasks had ended and no command had run twice.
 
-With every chat deleted, one receipt per client command, one scratch folder, one workspace snapshot and about 11 KiB of snapshot files stay per task. Scratch folders and snapshots follow their 30-day retention. The daily cleanup keeps the newest 10,000 receipts and removes the empty tickets left by saved evidence. Footprint still rose by about 2 KiB per cycle in the second half of the 600 cycles. A separate `deleted` run of 2,500 cycles (15 minutes) levelled off: every sample from cycle 1,375 to 2,500 was 11.8 MiB. These runs do not replace a multi-day soak with the app open.
+With every chat deleted, one receipt per client command, one scratch folder, one workspace snapshot and about 11 KiB of snapshot files stay per task. Scratch folders and snapshots follow their 30-day retention. The daily cleanup keeps the newest 10,000 receipts and removes the empty tickets left by saved evidence. Footprint still rose by about 2 KiB per cycle in the second half of the 600 cycles. A separate `deleted` run of 2,500 cycles (15 minutes) levelled off: every sample from cycle 1,375 to 2,500 was 11.8 MiB. A release build with this fix and the recovery fixes of the same day stayed between 8.4 and 9.9 MiB from cycle 1,000 to 2,500, with 17 descriptors, and lost or repeated none of 600 tasks in 200 kills. These runs do not replace a multi-day soak with the app open.
 
 ## Measured on 20 December 2026
 
