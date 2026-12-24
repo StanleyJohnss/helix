@@ -379,6 +379,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         defer { if pendingScript == id { pendingScript = nil } }
         let source = """
         if (location.origin !== expectedOrigin) throw new Error("The selected page changed.");
+        // JSON.stringify escapes half of a character, and Foundation refuses that escape.
+        const encoded = reply => JSON.stringify(reply).replace(/\\\\(?:u(d[89a-f]..)|.)/g,
+            (escape, half) => half ? "\\uFFFD" : escape);
         const controller = new AbortController();
         const cancel = () => controller.abort();
         window.addEventListener(cancelEvent, cancel, {once: true});
@@ -389,10 +392,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                 \(body)
             })(args, controller.signal);
             const value = await Promise.race([operation, cancelled]);
-            return JSON.stringify({ok: true, value: value ?? null},
-                (_, item) => typeof item === "string" ? item.replace(/\\p{Surrogate}/gu, "\\uFFFD") : item);
+            return encoded({ok: true, value: value ?? null});
         } catch (error) {
-            return JSON.stringify({ok: false, error: String(error)});
+            return encoded({ok: false, error: String(error)});
         } finally {
             window.removeEventListener(cancelEvent, cancel);
         }

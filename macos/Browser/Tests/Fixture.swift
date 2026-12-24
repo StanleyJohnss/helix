@@ -242,15 +242,23 @@ struct BrowserChecks {
             const long = document.createElement('button');
             long.id = 'long';
             long.textContent = 'x'.repeat(179) + '\\u{1F600}';
-            document.body.append(long);
+            const essay = document.createElement('textarea');
+            essay.ariaLabel = 'Essay';
+            essay.value = 'y'.repeat(1500);
+            document.body.append(long, essay);
             null;
             """)
         let emoji = try await action("read")
         try require(JSONSerialization.isValidJSONObject(emoji), "A label cut inside an emoji cannot be sent")
         _ = try await handle(String(repeating: "x", count: 179))
-        _ = try await tab.web.evaluateJavaScript("document.querySelector('#long').remove(); null;")
-        let half = try await action("js", extra: ["script": "return ['\\u{1F600}'.slice(0, 1)];"])
-        try require(half["result"] as? [String] == ["\u{FFFD}"], "A script result with half an emoji was lost")
+        let essay = (emoji["elements"] as? [[String: Any]])?.first { $0["label"] as? String == "Essay" }
+        try require(essay?["truncated"] as? Bool == true && essay?["length"] as? Int == 1500 && essay?["id"] != nil,
+                    "A long value was cut without a sign")
+        _ = try await tab.web.evaluateJavaScript("document.querySelector('#long').remove(); document.querySelector('[aria-label=Essay]').remove(); null;")
+        let half = try await action("js", extra: ["script": "const half = '\\u{1F600}'[0]; return {[half]: half + '\\\\ud83d'};"])
+        try require(half["result"] as? [String: String] == ["\u{FFFD}": "\u{FFFD}\\ud83d"], "A script result with half an emoji was lost")
+        let thrown = try await action("js", extra: ["script": "throw new Error('stopped \\u{1F600}'.slice(0, 9));"])
+        try require((thrown["error"] as? String)?.contains("stopped \u{FFFD}") == true, "A script error with half an emoji was lost")
         _ = try await tab.web.evaluateJavaScript("""
             const card = document.createElement('div');
             card.style.cssText = 'position:relative;width:200px;height:50px';

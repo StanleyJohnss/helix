@@ -76,6 +76,12 @@ function helixPage(request) {
             if (el.matches("input:not([type=file]):not([type=submit]),select,textarea"))
                 item.value = cut(value, 1000);
             if (content !== null) item.value = cut(content, 1000);
+            // Typing replaces all of the text, including the part not shown here.
+            const full = content ?? ("value" in item ? value : "");
+            if (full.length > 1000) {
+                item.truncated = true;
+                item.length = full.length;
+            }
             if (el.matches("a[href]")) {
                 try {
                     const url = new URL(el.href);
