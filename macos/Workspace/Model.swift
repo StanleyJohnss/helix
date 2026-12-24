@@ -134,6 +134,7 @@ struct HelixReview: Equatable {
     /// Edits the service refused because the file had moved on.
     @Published private(set) var held: [[String: Any]]?
     @Published var openComment: String?
+    @Published private(set) var draft: HelixCommentDraft?
     @Published var finding = false
     @Published private(set) var found = ""
     @Published var source = false
@@ -455,6 +456,15 @@ struct HelixReview: Equatable {
     }
 
     // MARK: Comments
+
+    /// Starts a comment on a place. Words already typed move with it.
+    func compose(_ selection: HelixSelection) {
+        let next = HelixCommentDraft(selection)
+        next.text = draft?.text ?? ""
+        draft = next
+    }
+
+    func endComment() { draft = nil }
 
     func comment(_ op: String, _ extra: [String: Any] = [:]) async {
         guard let service else { return }

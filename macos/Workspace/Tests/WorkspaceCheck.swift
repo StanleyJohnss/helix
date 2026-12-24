@@ -316,6 +316,24 @@ private struct Failure: LocalizedError {
         doc.discardHeld()
         workspace.close(doc, web: [])
         try require(workspace.documents.isEmpty, "close after discard")
+        // A file asked for while the user is busy is marked, and moves only when chosen.
+        let busy = HelixWorkspace()
+        busy.service = service
+        let read = busy.open(HelixDocumentAddress(path: file.path))
+        await read.settled()
+        busy.open(HelixDocumentAddress(path: file.path, location: "line=9"), select: false)
+        try require(read.reveal == nil && busy.fresh.contains(read.id), "moved under the reader")
+        busy.select(read)
+        try require(read.reveal?.at == "line=9" && !busy.fresh.contains(read.id), "the asked place was lost")
+        // A half written comment stays with its tab.
+        read.compose(HelixSelection(at: "line=1", text: "one", rect: .zero))
+        read.draft?.text = "half"
+        busy.select(nil)
+        busy.select(read)
+        read.compose(HelixSelection(at: "line=2", text: "two", rect: .zero))
+        try require(read.draft?.text == "half" && read.draft?.selection.at == "line=2", "draft lost")
+        busy.close(read, web: [])
+
         let failing = Service()
         failing.reply = { _, _ in throw Failure(errorDescription: "Unknown command") }
         let broken = HelixDocumentTab(path: file.path)

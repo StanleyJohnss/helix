@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WebKit
 
 /// One tab of the shared strip.
 struct HelixTabLabel: View {
@@ -92,6 +93,9 @@ struct HelixPanelFocus: NSViewRepresentable {
             }
             guard workspace.hasFocus(in: window) else { return false }
             workspace.touched = Date()
+            if window.firstResponder is WKWebView, event.modifierFlags.intersection([.command, .control]).isEmpty {
+                workspace.keyed = Date()
+            }
             guard let tab = workspace.selected else { return false }
             let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
             let key = event.charactersIgnoringModifiers?.lowercased()
@@ -200,7 +204,6 @@ struct HelixWebOverlay: View {
     let url: String
     let title: String
     let enabled: Bool
-    @State private var composing: HelixSelection?
     @State private var opened: String?
 
     private var comments: [HelixComment] { workspace.webComments[url] ?? [] }
@@ -232,12 +235,15 @@ struct HelixWebOverlay: View {
                     .offset(x: mark.rect.minX, y: mark.rect.minY)
                     .accessibilityLabel("Comment")
                 }
-                if let selection = composing {
+                if let draft = workspace.webDrafts[url] {
+                    let selection = draft.selection
                     HelixAnchored(rect: selection.rect) {
-                        HelixCommentEditor(cancel: { composing = nil }) { text in
-                            composing = nil
+                        HelixCommentEditor(initial: draft.text, keep: { draft.text = $0 },
+                                           cancel: { workspace.webDrafts[url] = nil }) { text in
+                            workspace.webDrafts[url] = nil
                             change("add", ["at": selection.at, "quote": selection.text, "text": text])
                         }
+                        .id(ObjectIdentifier(draft))
                     }
                 } else if let comment = comments.first(where: { $0.id == opened }) {
                     HelixCommentThread(comment: comment, close: { opened = nil }, change: { op, text in
@@ -254,7 +260,11 @@ struct HelixWebOverlay: View {
                         HelixSelectionBar(ask: {
                             workspace.ask(HelixContext(url: url, title: title, at: selection.at, quote: selection.text), nil)
                             marks.clearSelection()
-                        }, comment: { composing = selection }, copy: { HelixFormat.copy(selection.text) })
+                        }, comment: {
+                            let draft = HelixCommentDraft(selection)
+                            draft.text = workspace.webDrafts[url]?.text ?? ""
+                            workspace.webDrafts[url] = draft
+                        }, copy: { HelixFormat.copy(selection.text) })
                     }
                 }
             }
@@ -268,7 +278,6 @@ struct HelixWebOverlay: View {
             }
         }
         .task(id: url) {
-            composing = nil
             opened = nil
             await workspace.loadComments(url: url)
         }

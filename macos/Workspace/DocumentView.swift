@@ -85,7 +85,6 @@ struct HelixDocumentView: View {
     @ObservedObject var tab: HelixDocumentTab
     let workspace: HelixWorkspace
     let openLink: (URL) -> Void
-    @State private var composing: HelixSelection?
     @State private var versions = false
 
     var body: some View {
@@ -274,7 +273,7 @@ struct HelixDocumentView: View {
         case .pdf: HelixPDFContainer(tab: tab).id(tab.id)
         case .page, .image:
             HelixPageContainer(tab: tab, workspace: workspace, openLink: openLink,
-                               comment: { composing = $0 }).id(tab.id)
+                               comment: { tab.compose($0) }).id(tab.id)
         case .html:
             if tab.source { HelixSourceView(tab: tab).id(tab.id) }
             else { HelixLiveHTML(tab: tab, openLink: openLink).id(tab.id) }
@@ -297,12 +296,14 @@ struct HelixDocumentView: View {
     }
 
     @ViewBuilder private var overlays: some View {
-        if let selection = composing {
+        if let draft = tab.draft {
+            let selection = draft.selection, tab = tab
             HelixAnchored(rect: selection.rect) {
-                HelixCommentEditor(cancel: { composing = nil }) { text in
-                    composing = nil
+                HelixCommentEditor(initial: draft.text, keep: { draft.text = $0 }, cancel: { tab.endComment() }) { text in
+                    tab.endComment()
                     Task { await tab.comment("add", ["at": selection.at, "quote": selection.text, "text": text]) }
                 }
+                .id(ObjectIdentifier(draft))
             }
         } else if let id = tab.openComment, let comment = tab.comments.first(where: { $0.id == id }) {
             HelixCommentThread(comment: comment, close: { tab.openComment = nil }, change: { op, text in
@@ -323,7 +324,7 @@ struct HelixDocumentView: View {
                                   selection.image)
                     tab.viewer?.clearSelection()
                 }, comment: {
-                    composing = selection
+                    tab.compose(selection)
                 }, copy: selection.text.isEmpty ? nil : {
                     HelixFormat.copy(selection.text)
                 })
@@ -332,7 +333,7 @@ struct HelixDocumentView: View {
     }
 
     private func open(_ comment: HelixComment) {
-        composing = nil
+        tab.endComment()
         tab.openComment = comment.id
         tab.go(to: comment.place)
     }

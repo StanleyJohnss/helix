@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import WebKit
 
 /// Order of the one strip that web pages and documents share.
 enum HelixTabStrip {
@@ -60,6 +61,13 @@ private struct HelixWorkspaceState: Codable {
     var recents: [HelixRecentDocument]
 }
 
+/// A comment being written. Typing changes `text` without redrawing anything.
+final class HelixCommentDraft {
+    var selection: HelixSelection
+    var text = ""
+    init(_ selection: HelixSelection) { self.selection = selection }
+}
+
 /// Document tabs beside the web tabs, and what the two share.
 @MainActor final class HelixWorkspace: ObservableObject {
     @Published private(set) var documents: [HelixDocumentTab] = []
@@ -71,6 +79,10 @@ private struct HelixWorkspaceState: Codable {
     @Published private(set) var recents: [HelixRecentDocument] = []
     /// Draft comments on web pages, by address.
     @Published private(set) var webComments: [String: [HelixComment]] = [:]
+    /// Comments being written on web pages, by address.
+    @Published var webDrafts: [String: HelixCommentDraft] = [:]
+    /// Places asked for while the user was busy, shown when the tab is next chosen.
+    private var waiting: [String: String] = [:]
     @Published var notice: String?
 
     var service: HelixDocumentService?
@@ -85,6 +97,8 @@ private struct HelixWorkspaceState: Codable {
     /// Last click, key or scroll in the panel.
     var touched: Date?
     var typing = false
+    /// Last key that went to a web page in the panel.
+    var keyed: Date?
     var clickedInside = false
     weak var anchor: NSView?
 
@@ -129,8 +143,14 @@ private struct HelixWorkspaceState: Codable {
             order.append(tab.id)
             return tab
         }()
-        if !address.location.isEmpty { tab.go(to: address.location) }
-        if select { self.select(tab) } else { fresh.insert(tab.id) }
+        if select {
+            waiting[tab.id] = nil
+            tab.go(to: address.location)
+            self.select(tab)
+        } else {
+            if !address.location.isEmpty { waiting[tab.id] = address.location }
+            fresh.insert(tab.id)
+        }
         note(path)
         return tab
     }
@@ -144,6 +164,7 @@ private struct HelixWorkspaceState: Codable {
         if let tab {
             fresh.remove(tab.id)
             tab.start()
+            if let at = waiting.removeValue(forKey: tab.id) { tab.go(to: at) }
         }
         save()
     }
@@ -194,6 +215,7 @@ private struct HelixWorkspaceState: Codable {
         documents.removeAll { $0 === tab }
         order = ids.filter { $0 != tab.id }
         fresh.remove(tab.id)
+        waiting[tab.id] = nil
         if selected === tab {
             selected = documents.first { $0.id == next }
             selected?.start()
@@ -300,6 +322,15 @@ private struct HelixWorkspaceState: Codable {
         } catch {
             notice = "Couldn’t save the comment. " + error.localizedDescription
         }
+    }
+
+    func isTyping(in window: NSWindow) -> Bool {
+        guard hasFocus(in: window), let responder = window.firstResponder else { return false }
+        if responder is NSText { return true }
+        guard responder is WKWebView else { return false }
+        // Viewer pages report their editors. Other pages only show that keys arrive.
+        return selected?.keepsUndo(responder) == true
+            || keyed.map { Date().timeIntervalSince($0) < HelixShowRules.recent } == true
     }
 
     /// Whether the keyboard belongs to the panel.

@@ -205,7 +205,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         let front = workspace.selected?.id ?? current?.id
         let selecting = workspace.selected.map { $0.selection != nil } ?? (current?.marks.selection != nil)
         let recent = workspace.touched.map { Date().timeIntervalSince($0) < HelixShowRules.recent } == true
-        let typing = window.map { isPresented && workspace.hasFocus(in: $0) && $0.firstResponder is NSText } == true
+        let typing = window.map { isPresented && workspace.isTyping(in: $0) } == true
         // A narrow window lays the panel over the chat and its editor.
         let covers = window.map { $0.contentLayoutRect.width < 888 } == true && workspace.composing()
         let switches = HelixShowRules.switches(
@@ -221,7 +221,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
                 ?? add(web, owner: nil, select: switches)
             if switches { select(tab) }
             id = tab.id
-            if let quote = HelixLocation(at).text { reveal(quote, in: tab) }
+            // A page the user is busy in is not scrolled under them.
+            if let quote = HelixLocation(at).text, switches || current !== tab { reveal(quote, in: tab) }
         }
         if switches {
             workspace.seen(id)
