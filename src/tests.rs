@@ -2423,6 +2423,69 @@ async fn play(script: Value) -> Result<(tempfile::TempDir, App, Run)> {
 }
 
 #[tokio::test]
+async fn pausing_and_resuming_during_a_response_keeps_it() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let script = json!([["word ".repeat(60)]]);
+    let args = json!({"thread":uuid(),"text":format!("fixture:{script}")});
+    let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
+    let run = json!({"run":required(&started, "run")?});
+    let id = s(&run["run"]);
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    let answers = || {
+        rows(
+            &app.db.lock(),
+            "SELECT json_quote(id) FROM events WHERE run=? AND kind='assistant'",
+            [id],
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while answers()?.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for command in ["pause", "resume"] {
+            commands::handle(&app, command, &run, &uuid()).await?;
+        }
+        while Run::get(&app.db.lock(), id)?.status != "completed" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    dispatch.abort();
+    assert_eq!(Run::get(&app.db.lock(), id)?.turns, 1);
+    assert_eq!(answers()?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn trusting_a_project_wakes_the_task_that_waits_for_an_approval() -> Result<()> {
+    let (_tmp, app, r) = asking().await?;
+    let request = fetch(&app, &r).await?;
+    let own = tempfile::tempdir()?;
+    app.transaction(|db| {
+        db.execute(
+            "UPDATE projects SET path=? WHERE id=?",
+            params![own.path().canonicalize()?.to_str(), r.project],
+        )?;
+        db.execute(
+            "UPDATE runs SET status='waiting',wait_for=? WHERE id=?",
+            params![format!("job:{}", s(&request["job"])), r.id],
+        )?;
+        Ok(())
+    })?;
+    let args = json!({"project":r.project,"trusted":true});
+    commands::handle(&app, "project.trust", &args, &uuid()).await?;
+    assert_eq!(Run::get(&app.db.lock(), &r.id)?.status, "ready");
+    let (status, result) = job_done(&app, &request).await;
+    assert!(
+        status == "failed" && result.contains("Ask again"),
+        "{result}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_lost_connection_keeps_the_run_and_repeats_only_the_request() -> Result<()> {
     let step = json!({"name":"workspace","args":{"op":"bash","command":"echo once >> count.txt"}});
     for (drop, status, turns, failed) in [

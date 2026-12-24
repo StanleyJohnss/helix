@@ -443,8 +443,9 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
         }
         app.transaction(|db| {
             let state = Run::get(db, &r.id)?;
+            // The owner may have paused, or paused and resumed, meanwhile.
             if state.revision != r.revision
-                || !matches!(state.status.as_str(), "running" | "paused")
+                || !matches!(state.status.as_str(), "running" | "paused" | "ready")
             {
                 return Ok(());
             }
