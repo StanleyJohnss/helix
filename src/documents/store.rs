@@ -6,12 +6,18 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Write,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{OpenOptionsExt, PermissionsExt},
+    },
     sync::Weak,
 };
 
 const MAX_VERSIONS: usize = 100;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// The author of a version rebuilt from a kept copy after the history was lost.
+const RECOVERED: &str = "recovered";
+const UNKNOWN: &str = "Recovered copy; order, time and author unknown";
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,6 +35,12 @@ pub struct State {
     pub writing: bool,
     pub versions: Vec<Version>,
     pub comments: Vec<Value>,
+    /// The history was rebuilt and the file's contents have no place in it yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unplaced: bool,
+    /// What the owner has yet to be told about a rebuilt history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,14 +184,65 @@ pub struct Doc {
 }
 
 impl Doc {
-    fn load(dir: PathBuf) -> Result<Self> {
-        let state = match fs::read(dir.join("state.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .context("The saved history of this document is damaged.")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
-            Err(e) => return Err(e.into()),
+    pub fn load(documents: &Documents, dir: PathBuf) -> Result<Self> {
+        match read_state(&dir)? {
+            Ok(state) => Ok(Self { dir, state }),
+            Err(_) => Self::recover(documents, dir),
+        }
+    }
+
+    /// Rebuild a damaged history from the copies that are still whole. A copy
+    /// is named by the digest of its contents, which proves what it holds and
+    /// nothing about when, by whom or in what order it was made.
+    fn recover(documents: &Documents, dir: PathBuf) -> Result<Self> {
+        // Another process may be doing the same.
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("recover.lock"))?;
+        lock.lock()?;
+        let damaged = match read_state(&dir)? {
+            Ok(state) => return Ok(Self { dir, state }),
+            Err(damaged) => damaged,
         };
-        Ok(Self { dir, state })
+        // The damaged file stays in place until its successor replaces it, so
+        // a crash here only starts this over.
+        let aside = keep_aside(&dir, &damaged)?;
+        documents.reach("recover:kept");
+        let (versions, broken) = surviving(&dir.join("blobs"))?;
+        let mut notice = format!(
+            "The saved history of this document was damaged. Helix rebuilt it from {} kept {}. \
+             Their order, times and authors are unknown, and comments and review marks were not \
+             recovered. The damaged file is kept at {}.",
+            versions.len(),
+            if versions.len() == 1 {
+                "copy"
+            } else {
+                "copies"
+            },
+            aside.display()
+        );
+        if broken > 0 {
+            notice.push_str(&format!(
+                " {broken} damaged {} not listed.",
+                if broken == 1 { "copy is" } else { "copies are" }
+            ));
+        }
+        let doc = Self {
+            state: State {
+                versions,
+                // New ids must not repeat those the lost history handed out.
+                next: now() as u64,
+                unplaced: true,
+                notice: Some(notice),
+                ..State::default()
+            },
+            dir,
+        };
+        doc.save()?;
+        Ok(doc)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -235,6 +298,7 @@ impl Doc {
             return Ok(false);
         }
         self.keep(&digest, bytes)?;
+        self.state.unplaced = false;
         self.state.next += 1;
         self.state.versions.push(Version {
             id: format!("v{}", self.state.next),
@@ -257,20 +321,21 @@ impl Doc {
         let mut dropped = Vec::new();
         loop {
             let versions = &self.state.versions;
+            // Rebuilt copies may be the only originals left, so they are never
+            // dropped and don't use up the limits of the history after them.
+            let counted = || versions.iter().filter(|v| v.author != RECOVERED);
             let mut seen = std::collections::HashSet::new();
-            let total: u64 = versions
-                .iter()
+            let total: u64 = counted()
                 .filter(|v| seen.insert(&v.digest))
                 .map(|v| v.bytes)
                 .sum();
-            if versions.len() <= max && total <= budget {
+            if counted().count() <= max && total <= budget {
                 break;
             }
             let reviewed = self.state.reviewed.as_deref();
-            let Some(oldest) = versions[..versions.len() - 1]
-                .iter()
-                .position(|v| ![reviewed, keep].contains(&Some(v.id.as_str())))
-            else {
+            let Some(oldest) = versions[..versions.len() - 1].iter().position(|v| {
+                v.author != RECOVERED && ![reviewed, keep].contains(&Some(v.id.as_str()))
+            }) else {
                 break;
             };
             dropped.push(self.state.versions.remove(oldest).digest);
@@ -312,6 +377,25 @@ impl Doc {
                 }
             }
             self.state.writing = false;
+            changed = true;
+        }
+        let mut stamp = stamp;
+        if self.state.unplaced {
+            // The file says which contents are current.
+            let found = digest(bytes);
+            let note = "The file at recovery; time and author unknown".to_owned();
+            if let Some(at) = self.state.versions.iter().position(|v| v.digest == found) {
+                let mut current = self.state.versions.remove(at);
+                current.note = Some(note);
+                self.state.versions.push(current);
+            } else {
+                stamp = Stamp {
+                    author: RECOVERED,
+                    note: Some(note),
+                    ..Stamp::default()
+                };
+            }
+            self.state.unplaced = false;
             changed = true;
         }
         if self.push(bytes, stamp)? {
@@ -409,6 +493,78 @@ impl Doc {
         self.discard(&dropped);
         Ok(())
     }
+}
+
+/// The state, or the bytes of a `state.json` that does not hold one.
+fn read_state(dir: &Path) -> Result<std::result::Result<State, Vec<u8>>> {
+    let bytes = match fs::read(dir.join("state.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Ok(State::default())),
+        Err(e) => return Err(e.into()),
+    };
+    // Every state ever written is an object that lists its versions. Without
+    // that check `[]` and `{}` would read as an empty history.
+    let whole = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(|value| value["versions"].is_array())
+        .and_then(|value| serde_json::from_value(value).ok());
+    Ok(whole.ok_or(bytes))
+}
+
+/// Copy a damaged state beside itself, never over an earlier one.
+fn keep_aside(dir: &Path, damaged: &[u8]) -> Result<PathBuf> {
+    for number in 1.. {
+        let path = dir.join(match number {
+            1 => "state.json.corrupt".to_owned(),
+            n => format!("state.json.corrupt.{n}"),
+        });
+        match fs::read(&path) {
+            // An interrupted recovery already kept these.
+            Ok(kept) if kept == damaged => return Ok(path),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(damaged)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&path)?;
+        return Ok(path);
+    }
+    unreachable!()
+}
+
+/// A version for every whole copy in `blobs`, and how many copies are not
+/// whole. The order of the list means nothing.
+fn surviving(blobs: &Path) -> Result<(Vec<Version>, usize)> {
+    let entries = match fs::read_dir(blobs) {
+        Ok(entries) => entries.collect::<std::io::Result<Vec<_>>>()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut names: Vec<_> = entries
+        .iter()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    names.sort();
+    let (mut versions, mut broken) = (Vec::new(), 0);
+    for name in names {
+        match fs::read(blobs.join(&name)) {
+            Ok(bytes) if digest(&bytes) == name => versions.push(Version {
+                id: format!("r{}", versions.len() + 1),
+                at: 0,
+                author: RECOVERED.to_owned(),
+                note: Some(UNKNOWN.to_owned()),
+                run: None,
+                thread: None,
+                digest: name,
+                bytes: bytes.len() as u64,
+            }),
+            _ => broken += 1,
+        }
+    }
+    Ok((versions, broken))
 }
 
 const SAVED_ELSEWHERE: &str = "document changed: it was saved elsewhere just now. Read it again.";
@@ -563,5 +719,5 @@ fn copy_attributes(from: &Path, to: &Path) -> Result<()> {
 pub fn with<T>(app: &Service, id: &str, work: impl FnOnce(&mut Doc) -> Result<T>) -> Result<T> {
     let lock = app.documents.lock(id);
     let _guard = lock.lock();
-    work(&mut Doc::load(folder(&app.root, id))?)
+    work(&mut Doc::load(&app.documents, folder(&app.root, id))?)
 }

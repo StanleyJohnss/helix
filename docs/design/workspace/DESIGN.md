@@ -69,7 +69,9 @@ After a cell edit, dependent formulas are recalculated for the functions Helix k
 
 State lives in `documents/<id>/` of the data directory, where `id` is a digest of the canonical path. `state.json` holds the path, versions and comments. `blobs/<sha256>` holds contents once. There is no database migration.
 
-`version = {id, at, author:"user"|"astra"|"outside", note?, run?, thread?, digest, bytes}`. Opening records the current contents. An edit first records an outside change it finds. Up to 100 versions and 512 MiB per file are kept. The last version the user has reviewed and the contents Helix has just replaced are never dropped, even over the limit.
+A `state.json` that does not hold a history is copied to `state.json.corrupt` (then `.corrupt.2` and on) and replaced by one rebuilt from the blobs that still match their digest. Rebuilt versions have `author:"recovered"` and `at:0`, because nothing proves when, by whom or in what order they were made. The file on disk names the current one. They are never pruned and don't count toward the limits. Comments and review marks are not recovered. `document.open` then carries `document.notice` once.
+
+`version = {id, at, author:"user"|"astra"|"outside"|"recovered", note?, run?, thread?, digest, bytes}`. Opening records the current contents. An edit first records an outside change it finds. Up to 100 versions and 512 MiB per file are kept. The last version the user has reviewed and the contents Helix has just replaced are never dropped, even over the limit.
 
 `comment = {id, at_place, quote?, text, author:"user"|"astra", at, state:"draft"|"sent"|"resolved", replies:[{author,text,at}], thread?}`
 

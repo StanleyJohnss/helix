@@ -1389,3 +1389,195 @@ async fn an_edit_repairs_the_kept_copy_of_what_it_replaces() -> Result<()> {
     }
     Ok(())
 }
+
+/// A document with two kept versions, the file holding the second.
+async fn two_versions(app: &App, folder: &Path) -> Result<(PathBuf, PathBuf)> {
+    let path = file(folder, "notes.txt", "one\n");
+    call(app, "document.open", json!({"path":path})).await?;
+    fs::write(&path, "two\n")?;
+    call(app, "document.state", json!({"path":path})).await?;
+    let dir = store::folder(&app.root, &store::path_id(&path));
+    Ok((path, dir))
+}
+
+/// The contents every listed version restores to, sorted.
+fn contents(dir: &Path, versions: &Value) -> Vec<String> {
+    let mut found: Vec<_> = versions
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| fs::read_to_string(dir.join("blobs").join(s(&v["digest"]))).unwrap())
+        .collect();
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn a_damaged_history_is_kept_aside_and_rebuilt_from_what_survived() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let files = tempfile::tempdir()?;
+    let (path, dir) = two_versions(&app, files.path()).await?;
+    let whole = fs::read(dir.join("state.json"))?;
+    let half = whole[..whole.len() / 2].to_vec();
+    let padded = [half.clone(), vec![0; whole.len() - half.len()]].concat();
+    let damage: [&[u8]; 8] = [
+        &half,
+        b"",
+        b"[]",
+        b"{}",
+        br#"{"versions":5}"#,
+        b"null",
+        &padded,
+        b"\xff\xfe\0",
+    ];
+    for (number, damaged) in damage.into_iter().enumerate() {
+        fs::write(dir.join("state.json"), damaged)?;
+        let opened = call(&app, "document.open", json!({"path":path})).await?;
+        let kept = match number {
+            0 => "state.json.corrupt".to_owned(),
+            n => format!("state.json.corrupt.{}", n + 1),
+        };
+        assert_eq!(fs::read(dir.join(&kept))?, damaged, "case {number}");
+        let versions = opened["versions"].as_array().unwrap();
+        assert_eq!(contents(&dir, &opened["versions"]), ["one\n", "two\n"]);
+        // The file's contents are current. Nothing else is claimed to be known.
+        let current = versions.last().unwrap();
+        assert_eq!(opened["document"]["version"], current["id"]);
+        assert_eq!(current["digest"], digest("two\n"));
+        for version in versions {
+            assert_eq!(version["author"], "recovered");
+            assert_eq!(version["at"], 0);
+            assert!(s(&version["note"]).contains("unknown"));
+        }
+        let notice = s(&opened["document"]["notice"]);
+        assert!(
+            notice.contains("damaged") && notice.contains(&kept),
+            "{notice}"
+        );
+        // Told once.
+        let again = call(&app, "document.open", json!({"path":path})).await?;
+        assert!(again["document"]["notice"].is_null());
+        assert_eq!(again["versions"], opened["versions"]);
+    }
+    assert_eq!(fs::read_to_string(&path)?, "two\n");
+    // The first damaged file was never written over.
+    assert_eq!(fs::read(dir.join("state.json.corrupt"))?, half);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovered_copies_outlast_the_limits_and_keep_their_own_ids() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let files = tempfile::tempdir()?;
+    let (path, dir) = two_versions(&app, files.path()).await?;
+    // A damaged copy and a stranger in the store are left where they are.
+    let bad = dir.join("blobs").join(digest("never stored"));
+    fs::write(&bad, "something else")?;
+    fs::write(dir.join("blobs/.tmp123"), "half")?;
+    fs::write(dir.join("state.json"), "{")?;
+    // The file moved on while the history was unreadable.
+    fs::write(&path, "three\n")?;
+    app.documents.max_versions.store(2, Ordering::Relaxed);
+    app.documents.max_bytes.store(1, Ordering::Relaxed);
+    let opened = call(&app, "document.open", json!({"path":path})).await?;
+    assert_eq!(
+        contents(&dir, &opened["versions"]),
+        ["one\n", "three\n", "two\n"]
+    );
+    assert!(s(&opened["document"]["notice"]).contains("1 damaged"));
+    for text in ["four\n", "five\n", "six\n"] {
+        fs::write(&path, text)?;
+        call(&app, "document.state", json!({"path":path})).await?;
+    }
+    let state = call(&app, "document.state", json!({"path":path})).await?;
+    let left = contents(&dir, &state["versions"]);
+    // One new version fits the limits, and the rebuilt ones stay beside it.
+    assert_eq!(left, ["one\n", "six\n", "three\n", "two\n"]);
+    let ids = ids(&state["versions"]);
+    // No id of the lost history can name a new version.
+    assert!(
+        ids.iter()
+            .all(|id| !["v1", "v2", "v3"].contains(&id.as_str())),
+        "{ids:?}"
+    );
+    assert_eq!(fs::read_to_string(&bad)?, "something else");
+    assert!(dir.join("blobs/.tmp123").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_crash_in_the_middle_of_recovery_loses_nothing() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let files = tempfile::tempdir()?;
+    let (path, dir) = two_versions(&app, files.path()).await?;
+    fs::write(dir.join("state.json"), "{")?;
+    *app.documents.hook.lock() = Some(Arc::new(|point| {
+        assert_ne!(point, "recover:kept", "stopped here");
+    }));
+    assert!(
+        call(&app, "document.open", json!({"path":path}))
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(dir.join("state.json"))?, b"{");
+    assert_eq!(fs::read(dir.join("state.json.corrupt"))?, b"{");
+    *app.documents.hook.lock() = None;
+    let opened = call(&app, "document.open", json!({"path":path})).await?;
+    assert_eq!(contents(&dir, &opened["versions"]), ["one\n", "two\n"]);
+    assert!(s(&opened["document"]["notice"]).contains("damaged"));
+    assert!(!dir.join("state.json.corrupt.2").exists());
+    Ok(())
+}
+
+/// Run by the test below in processes of their own.
+#[test]
+fn recover_in_another_process() -> Result<()> {
+    let Ok(dir) = std::env::var("HELIX_TEST_RECOVER") else {
+        return Ok(());
+    };
+    let dir = PathBuf::from(dir);
+    let documents = Documents::default();
+    let marks = dir.clone();
+    *documents.hook.lock() = Some(Arc::new(move |point| {
+        if point == "recover:kept" {
+            fs::write(marks.join(format!("recovering-{}", std::process::id())), "").unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }));
+    let doc = store::Doc::load(&documents, dir)?;
+    assert_eq!(doc.state.versions.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_processes_opening_a_damaged_history_recover_it_once() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let files = tempfile::tempdir()?;
+    let (_, dir) = two_versions(&app, files.path()).await?;
+    fs::write(dir.join("state.json"), "{")?;
+    let marks = || {
+        fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("recovering-"))
+            .count()
+    };
+    let start = || {
+        std::process::Command::new(std::env::current_exe()?)
+            .args(["documents::tests::recover_in_another_process", "--exact"])
+            .env("HELIX_TEST_RECOVER", &dir)
+            .spawn()
+    };
+    let mut first = start()?;
+    let begun = std::time::Instant::now();
+    while marks() == 0 {
+        assert!(begun.elapsed() < Duration::from_secs(30), "never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The first holds the recovery open while the second arrives.
+    let mut second = start()?;
+    assert!(first.wait()?.success() && second.wait()?.success());
+    assert_eq!(marks(), 1);
+    assert!(!dir.join("state.json.corrupt.2").exists());
+    Ok(())
+}
