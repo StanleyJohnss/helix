@@ -162,6 +162,7 @@ enum HelixRestartError: LocalizedError {
         main.center()
         #if HELIX_UI_TESTING
         if ProcessInfo.processInfo.environment["HELIX_UI_SMOKE"] != nil {
+            launched = true
             Task {
                 exitCode = await HelixSmoke.run(session, window: main)
                 NSApp.stop(nil)
