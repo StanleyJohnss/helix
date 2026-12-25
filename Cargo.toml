@@ -47,9 +47,9 @@ helix-extensions = { path = "crates/extensions" }
 helix-documents = { path = "crates/documents" }
 parking_lot = "0.12"
 url = "2"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 sha2 = "0.10"
 diffy = "0.4.2"
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 tempfile = "3"
 
 [features]
