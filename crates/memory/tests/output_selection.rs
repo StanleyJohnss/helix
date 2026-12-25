@@ -21,7 +21,7 @@ fn masking_one_result_in_an_old_exchange_preserves_its_siblings_and_original() -
     ];
     let results = [
         json!({"type":"function_call_output","call_id":"b","output":"other data".repeat(100)}),
-        json!({"type":"function_call_output","call_id":"a","output":json!({"ok":true,"exit_code":0,"preview":log,"source_id":source}).to_string()}),
+        json!({"type":"function_call_output","call_id":"a","output":json!({"ok":true,"exit_code":0,"preview":log,"source_id":source,"hook":"lint warning"}).to_string()}),
         json!({"type":"function_call_output","call_id":"c","output":"pending".repeat(50)}),
     ];
     let exchange = m.exchange("step", &calls, &results)?;
@@ -53,6 +53,8 @@ fn masking_one_result_in_an_old_exchange_preserves_its_siblings_and_original() -
             .contains(source.as_str())
     );
     assert!(!masked[6]["output"].as_str().unwrap().contains("first line"));
+    let hook = |items: &[serde_json::Value]| json!(items).to_string().contains("lint warning");
+    assert!(hook(&original) && !hook(&masked));
     assert_eq!(masked[7], original[7]);
     let saved = serde_json::to_vec(&original)?.len() - serde_json::to_vec(&masked)?.len();
     assert_eq!(preview["preview"]["saved_bytes"], saved);
