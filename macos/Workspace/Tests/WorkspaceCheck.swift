@@ -93,6 +93,11 @@ private struct Failure: LocalizedError {
         try require(HelixLocation("page=3&rect=0.1,0.2,0.5,0.9").rect == CGRect(x: 0.1, y: 0.2, width: 0.5, height: 0.8), "rect")
         try require(HelixLocation("rect=1,0,1,1").rect == nil && HelixLocation("page=0").page == nil, "bad location")
         try require(HelixLocation("line=10-20").lines == 10...20, "lines")
+        let outside = HelixLocation("header=1&p=2")
+        try require(outside.values["header"] == "1" && outside.label == "Header"
+                    && HelixLocation("note=3").label == "Note 3", "places outside the body")
+        let linked = HelixDocumentAddress(path: "/tmp/a.docx", location: "footer=2&p=1")
+        try require(HelixDocumentAddress(url: linked.url) == linked, "footer link \(linked.url)")
 
         let box = CGRect(x: 10, y: 20, width: 600, height: 800)
         let area = CGRect(x: 70, y: 100, width: 120, height: 40)
@@ -489,6 +494,7 @@ private struct Failure: LocalizedError {
     }
 
     static func viewer(_ folder: URL) async throws {
+        try await outsideTheBody(folder)
         // Code: edit one line, select it, find, and keep the network closed.
         let code = (1...300).map { "let value\($0) = \($0) // line" }.joined(separator: "\n")
         var (tab, service, window, web) = try await page(folder, "a.swift", ["kind": "text", "language": "swift", "text": code])
@@ -746,6 +752,31 @@ private struct Failure: LocalizedError {
     }
 
     /// Address bar entries, sent attachments and the picture of an image area.
+    /// Places in a header and a note are found and selected under their own names.
+    private static func outsideTheBody(_ folder: URL) async throws {
+        func words(_ i: Int, _ text: String) -> [String: Any] { ["i": i, "type": "p", "runs": [["t": text]]] }
+        let (tab, _, window, web) = try await page(folder, "parts.docx", [
+            // The heading names the position, which tells that the page has loaded.
+            "kind": "docx", "blocks": [["i": 1, "type": "h", "level": 1, "runs": [["t": "Body one"]]], words(2, "Body two")],
+            "header": [words(1, "Head one"), words(2, "Head two")], "headerPart": 1,
+            "notes": [["n": 3, "runs": [["t": "A source"]]]]])
+        defer { window.close() }
+        for (at, text) in [("header=1&p=2", "Head two"), ("note=3", "3 A source"), ("header=2&p=1", ""), ("p=2", "Body two")] {
+            let found = try await run(web, "return V.view.locate(V.parse('\(at)')).map(node => node.textContent).join()") as? String
+            try require(found == text, "\(at) found \(found ?? "nothing")")
+        }
+        for (selector, at) in [("header > [data-b='2'] .line", "header=1&p=2"), (".notes [data-note='3']", "note=3")] {
+            try await run(web, """
+                const range = document.createRange();
+                range.selectNodeContents(document.querySelector("\(selector)"));
+                getSelection().removeAllRanges();
+                getSelection().addRange(range);
+                document.dispatchEvent(new Event('selectionchange'));
+                """)
+            try await wait("selection at \(at), not \(tab.selection?.at ?? "none")") { tab.selection?.at == at }
+        }
+    }
+
     static func entries(_ folder: URL) throws {
         let named = folder.appendingPathComponent("My report #2.pdf")
         try Data("x".utf8).write(to: named)

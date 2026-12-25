@@ -1,7 +1,7 @@
 use super::para::{Dialect, Kind, Para, Step, beside, diff, plan, rewrite, tokens, whole};
 use super::write::{Writer, body};
-use super::{Doc, cell_at, cell_blocks, markdown, paragraphs, place};
-use crate::address::Place;
+use super::{Doc, cell_at, cell_blocks, markdown, paragraphs, place, side};
+use crate::address::{Part, Place};
 use crate::package::{Node, Splice, Xml, splice};
 use crate::{Change, Location};
 use anyhow::{Context, Result, bail, ensure};
@@ -244,6 +244,7 @@ fn neighbour<'t>(tokens: impl Iterator<Item = &'t str>, backwards: bool) -> Stri
 /// viewer showed for them, or not at all.
 fn retext(
     doc: &Doc,
+    xml: &Xml,
     para: &Para,
     text: &str,
     splices: &mut Vec<Splice>,
@@ -335,8 +336,8 @@ fn retext(
                 .rev()
                 .find(|t| t.kind == Kind::Text && t.range.end <= range.start)
                 .or_else(|| para.atoms.iter().find(|t| t.kind == Kind::Text))
-                .map_or("", |t| whole(&doc.xml, t.run, Dialect::Word));
-            splices.push(beside(&doc.xml, para, object, after, &replacement, style));
+                .map_or("", |t| whole(xml, t.run, Dialect::Word));
+            splices.push(beside(xml, para, object, after, &replacement, style));
             if !range.is_empty() {
                 out.push((range, String::new()));
             }
@@ -466,7 +467,7 @@ fn replace<'a>(
                 let Some(para) = paras.get_mut(i).and_then(Option::take) else {
                     continue;
                 };
-                let new = retext(doc, &para, &text, splices);
+                let new = retext(doc, &doc.xml, &para, &text, splices);
                 record(edits, para, new);
             }
             Step::Insert(after, line) => {
@@ -532,6 +533,7 @@ pub fn apply(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
     let total = blocks.len();
     let mut edits: Edits = BTreeMap::new();
     let mut splices = Vec::new();
+    let mut outside = Vec::new();
     for change in changes {
         if let Some(find) = change.find.as_deref() {
             let replacement = change
@@ -550,6 +552,14 @@ pub fn apply(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
                 }
             }
             let count: usize = hits.iter().map(|h| h.1.len()).sum();
+            if count == 0
+                && let Some(place) = side::holding(&doc, find)?
+            {
+                bail!(
+                    "`{find}` isn't in the body. Change headers, footers and notes one place at a time, such as {{at:\"{}\", text}}.",
+                    Location::from(place)
+                );
+            }
             ensure!(count > 0, "Not found: {find}");
             ensure!(
                 change.all || count == 1,
@@ -578,6 +588,15 @@ pub fn apply(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
             at.place != Place::Whole,
             "A change needs a paragraph such as p=3."
         );
+        if let Place::Part(part, number, block, cell) = at.place {
+            ensure!(
+                !change.delete && change.insert.is_none(),
+                "In headers, footers and notes only the text can be replaced, with {{at, text}}. Add or remove lines in Word."
+            );
+            let text = change.text.as_deref().context("A change needs `text`.")?;
+            outside.push((part, number, block, cell, text));
+            continue;
+        }
         let (from, to, cell) = place(&at, total)?;
         let range = &blocks[from - 1..to];
         let cell = cell.map(|(r, c)| cell_at(range[0], r, c)).transpose()?;
@@ -652,9 +671,83 @@ pub fn apply(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
     // Refuses to write anything that wouldn't open again.
     Xml::parse(out.clone().into_bytes())?;
     let additions = writer.finish();
+    let parts = outside_the_body(&doc, &outside)?;
     additions.apply(&mut doc.pkg, &doc.part)?;
     doc.pkg.put(&doc.part, out);
+    for (name, part) in parts {
+        doc.pkg.put(&name, part);
+    }
     doc.pkg.save()
+}
+
+/// New text for one paragraph or cell, by part, number, block and cell.
+type Outside<'t> = (Part, usize, usize, Option<(usize, usize)>, &'t str);
+
+/// The header, footer and note parts with these changes made. Only words
+/// change, so the fields and objects around them stay.
+fn outside_the_body(doc: &Doc, changes: &[Outside]) -> Result<Vec<(String, String)>> {
+    if changes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sides = side::all(doc)?;
+    let parts = side::load(doc, &sides)?;
+    let mut edits: BTreeMap<&str, (Edits, Vec<Splice>)> = BTreeMap::new();
+    for &(part, number, block, cell, text) in changes {
+        let side = side::find(&sides, part, number)?;
+        let xml = &parts[&side.name];
+        let blocks = side.blocks(xml);
+        let kind = part.name();
+        let block = match block {
+            0 if blocks.len() == 1 => 1,
+            0 => bail!("Say which paragraph, such as {kind}={number}&p=1."),
+            block => block,
+        };
+        let node = *blocks
+            .get(block - 1)
+            .with_context(|| format!("That {kind} has {} blocks.", blocks.len()))?;
+        let node = match cell {
+            Some((row, column)) => {
+                let group: Vec<&Node> = cell_blocks(cell_at(node, row, column)?)
+                    .into_iter()
+                    .filter(|b| b.tag == "w:p")
+                    .collect();
+                ensure!(
+                    group.len() == 1,
+                    "That cell holds several paragraphs. Change it in Word."
+                );
+                group[0]
+            }
+            None => {
+                ensure!(
+                    node.tag == "w:p",
+                    "A table is edited cell by cell, such as {kind}={number}&p={block}&cell=1,1."
+                );
+                node
+            }
+        };
+        let para = Para::read(node, Dialect::Word);
+        let mut text = text.replace("\r\n", "\n");
+        // The space that sets a note's words off from its number stays.
+        if part == Part::Note && !text.starts_with(char::is_whitespace) {
+            let space = para.text.len() - para.text.trim_start().len();
+            text.insert_str(0, &para.text[..space]);
+        }
+        let (edits, splices) = edits.entry(&side.name).or_default();
+        let new = retext(doc, xml, &para, &text, splices);
+        record(edits, para, new);
+    }
+    edits
+        .into_iter()
+        .map(|(name, (edits, mut splices))| {
+            let xml = &parts[name];
+            for (para, list) in edits.values() {
+                splices.extend(rewrite(xml, para, list, Dialect::Word)?);
+            }
+            let out = splice(&xml.src, splices)?;
+            Xml::parse(out.clone().into_bytes())?;
+            Ok((name.to_owned(), out))
+        })
+        .collect()
 }
 
 /// Empties the paragraphs of a cell without removing them.

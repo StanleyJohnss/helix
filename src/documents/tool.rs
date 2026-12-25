@@ -41,7 +41,7 @@ pub fn help() -> Value {
         "reply":"{op:'reply', path | url, id, text, resolve?}",
         "versions":"{op:'versions',path}",
         "restore":"{op:'restore',path,version}. Writes an earlier version back as a new one.",
-        "locations":"page=3, p=12 or p=12-15, p=12&cell=2,3, cells=Sheet1!B2:D5, slide=3&shape=5, line=10-20, rect=x,y,w,h. Add &text=quoted%20words to highlight them.",
+        "locations":"page=3, p=12 or p=12-15, p=12&cell=2,3, header=1&p=2, footer=1&p=1, note=3 (Word text outside the body; only {at,text} edits it), cells=Sheet1!B2:D5, slide=3&shape=5, line=10-20, rect=x,y,w,h. Add &text=quoted%20words to highlight them.",
         "links":"Cite as a Markdown link beside the claim: the result's link, with #location appended to point at one place."
     })
 }

@@ -18,6 +18,7 @@ The right pane of Helix is a shared desk. The user and Astra open the same web p
 | --- | --- |
 | PDF, scan | `page=3`, `page=3&rect=0.1,0.2,0.5,0.1` (fractions of the page, origin top left) |
 | Word | `p=12`, `p=12-15`. Counts body blocks from 1. A table is one block. `p=12&cell=2,3` is row 2, column 3 of the grid, so a merged cell counts every column it covers. A table inside a cell belongs to that cell |
+| Word, outside the body | `header=1&p=2`, `footer=1&p=1`, `note=3`, with `cell=` as above. Headers and footers count in the order the sections name them. `note=3` is the note the body marks `[^3]`, footnote or endnote. `read`, `search` and `compare` cover them. `edit` replaces their text with `{at, text}` and refuses inserts, deletes and `find`. The viewer shows only the last section's default header and footer, so places in other ones open the file without a highlight |
 | Excel, CSV | `cells=Sheet1!B2`, `cells=Sheet1!B2:D5` |
 | PowerPoint | `slide=3`, `slide=3&shape=5` (the shape ID in the file) |
 | Text, code, Markdown, HTML source | `line=10`, `line=10-20` |
@@ -33,7 +34,7 @@ Any location may add `&text=…`, the quoted words to highlight inside it. If a 
 ```text
 run   = {t, b?, i?, u?, s?, code?, color?, hl?, size?, font?, link?, sup?, sub?, img?:{src,w,h,alt?}, mark?}
         mark is what `read` prints for a note, picture, equation or labelled drawing; the viewer keeps such a run whole and sends mark in its place
-docx  = {kind:"docx", page:{w,h,top,right,bottom,left}, blocks:[block], header?:[block], footer?:[block], notes?:[{n,runs}], approximate?:[text]}
+docx  = {kind:"docx", page:{w,h,top,right,bottom,left}, blocks:[block], header?:[block], headerPart?, footer?:[block], footerPart?, notes?:[{n,runs}], approximate?:[text]}
 block = {i, type:"p"|"h"|"li"|"table"|"break", level?, marker?, align?, indent?, before?, after?, fill?, runs?,
          widths?:[pt], rows?:[[{blocks:[block], col?, colspan?, rowspan?, fill?}]]}
 pptx  = {kind:"pptx", w, h, slides:[{n, hidden?, title?, fill?, src?, notes?, shapes:[shape]}], approximate?:[text]}
