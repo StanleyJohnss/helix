@@ -989,6 +989,7 @@ dependencies = [
  "helix-provider",
  "helix-updater",
  "helix-worker",
+ "icu_normalizer",
  "libc",
  "parking_lot",
  "rusqlite",

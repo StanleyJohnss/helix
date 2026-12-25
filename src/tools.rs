@@ -351,8 +351,10 @@ pub async fn execute_with_preview(
             }
             "extensions" => helix_extensions::help(),
             "agent" => {
-                json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","workspace":"shared (default) edits the caller’s directory directly. Use fork or {mode:'fork',from?:snapshotOrForkId} for an independent APFS copy. Omitting from copies the current directory.",
-                       "results":"Wait for child:ID. A fork receipt gives fork, path and base_snapshot. The child event adds result_snapshot and changes. Inspect workspace fork diff, then apply selected files or discard when idle."})
+                let mut help = json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","workspace":"shared (default) edits the caller’s directory directly. Use fork or {mode:'fork',from?:snapshotOrForkId} for an independent APFS copy. Omitting from copies the current directory.",
+                       "results":"Wait for child:ID. A fork receipt gives fork, path and base_snapshot. The child event adds result_snapshot and changes. Inspect workspace fork diff, then apply selected files or discard when idle."});
+                agents::help(app, &app.db.lock(), r, &mut help)?;
+                help
             }
             _ => json!(definitions(r)),
         }),
@@ -568,6 +570,7 @@ async fn spawn_child(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let config = &args["workspace"];
+    let kind = agents::chosen(app, &app.db.lock(), parent, args)?;
     // Check before cloning, then check again in the transaction that
     // reserves the budget. Concurrent Code Mode calls can fill the last slot.
     fn available(db: &Connection, root: &Path, parent: &Run) -> Result<i64> {
@@ -627,6 +630,13 @@ async fn spawn_child(
              SELECT ?1,thread,id,root_run,coalesce(?5,cwd),account,gmail,mode,effort,model,context_window,'[]','ready',?2,?3,instructions,scheduled,?6 FROM runs WHERE id=?4",
             params![id, now(), budget, parent.id, cwd, fork],
         )?;
+            if let Some(kind) = &kind {
+                db.execute(
+                    "UPDATE runs SET instructions=?1,effort=coalesce(?2,effort) WHERE id=?3",
+                    params![kind.instructions(&parent.instructions), kind.effort, id],
+                )?;
+                receipt["type"] = json!(kind.name);
+            }
             let child = Run::get(db, id)?;
             child
                 .history(db, &app.root)
@@ -636,7 +646,7 @@ async fn spawn_child(
                 id,
                 "activity",
                 &task,
-                json!({"tool":"agent","parent":parent.id,"title":progress,"fork":child.fork}),
+                json!({"tool":"agent","parent":parent.id,"title":progress,"fork":child.fork,"type":receipt["type"]}),
             )?;
             receipt["child"] = json!(id);
             receipt["budget"] = json!(budget);

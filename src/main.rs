@@ -18,6 +18,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 mod activity;
+mod agents;
 mod approvals;
 #[path = "../macos/Artifacts/validate.rs"]
 mod artifact;

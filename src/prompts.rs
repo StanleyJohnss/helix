@@ -50,7 +50,7 @@ fn valid(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
 }
 
-fn checked(name: &str) -> Result<&str> {
+pub fn checked(name: &str) -> Result<&str> {
     ensure!(
         valid(name),
         "Use 1 to 64 letters, digits, - or _, starting with a letter or digit."
@@ -62,7 +62,7 @@ fn file(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.md"))
 }
 
-fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         meta => ensure!(meta?.is_file(), "Expected a prompt file"),
@@ -76,7 +76,7 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 /// Split the optional header from the body. An unclosed header is body text.
-fn split(text: &str) -> (Option<&str>, &str) {
+pub fn split(text: &str) -> (Option<&str>, &str) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.split_inclusive('\n');
     let Some(first) = lines.next().filter(|line| line.trim_end() == "---") else {
@@ -93,7 +93,7 @@ fn split(text: &str) -> (Option<&str>, &str) {
 }
 
 /// The lines of the header that hold `description`, and its value.
-fn described(lines: &[&str]) -> Option<(std::ops::Range<usize>, String)> {
+pub fn described(lines: &[&str]) -> Option<(std::ops::Range<usize>, String)> {
     let start = lines.iter().position(|l| l.starts_with("description:"))?;
     let value = lines[start]["description:".len()..].trim();
     let mut end = start + 1;
@@ -119,7 +119,7 @@ fn parse(text: &str) -> (String, &str) {
     (description, body)
 }
 
-fn unquote(value: &str) -> String {
+pub fn unquote(value: &str) -> String {
     if value.starts_with('"')
         && let Ok(text) = serde_json::from_str::<String>(value)
     {
