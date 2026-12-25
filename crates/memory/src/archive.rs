@@ -1314,7 +1314,8 @@ fn search(
     ))
 }
 
-fn ripgrep() -> Result<PathBuf> {
+/// The bundled `rg`, or the one on PATH in a development build.
+pub fn ripgrep() -> Result<PathBuf> {
     let executable = std::env::current_exe()?;
     let mut directories = Vec::new();
     if let Some(bundle) = executable
@@ -1337,7 +1338,7 @@ fn ripgrep() -> Result<PathBuf> {
             return Ok(std::path::absolute(candidate)?);
         }
     }
-    bail!("Archive search needs ripgrep. Install rg or add it to PATH.")
+    bail!("Search needs ripgrep. Install rg or add it to PATH.")
 }
 
 /// Settle interrupted writes and committed revocations. Run outside a transaction

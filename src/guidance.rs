@@ -110,6 +110,16 @@ pub fn settings(home: &Path, update: Option<&Value>) -> Result<Value> {
     Ok(json!({"file":file, "text":text}))
 }
 
+/// In a folder, the first of these files that isn't empty counts.
+fn names(db: &Connection) -> Result<Vec<&'static str>> {
+    let mut names = OVERRIDES.to_vec();
+    names.extend(["AGENTS.md", "agents.md"]);
+    if claude(db)? {
+        names.extend(["CLAUDE.md", "claude.md"]);
+    }
+    Ok(names)
+}
+
 pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> Result<String> {
     let mut dirs = vec![cwd];
     // A working copy may have its own .git. Locate the repository above
@@ -124,11 +134,7 @@ pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> R
                 .take_while(|dir| dir.starts_with(root)),
         );
     }
-    let mut names = OVERRIDES.to_vec();
-    names.extend(["AGENTS.md", "agents.md"]);
-    if claude(db)? {
-        names.extend(["CLAUDE.md", "claude.md"]);
-    }
+    let names = names(db)?;
     let mut sections = Vec::new();
     for dir in dirs.into_iter().rev() {
         for name in &names {
@@ -140,6 +146,132 @@ pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> R
         }
     }
     Ok(sections.join("\n\n"))
+}
+
+const NESTED: &str = "## Rules in subfolders";
+const MAX_NESTED: usize = 20;
+
+/// Name the rules below the folders of a new task. This runs before its first
+/// request and outside the database lock, as a large folder takes a moment.
+/// Subagents and forks copy the result.
+pub async fn capture_nested(app: &App, r: &Run) -> Result<()> {
+    let (names, folders) = {
+        let db = app.db.lock();
+        let sent: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM requests WHERE run=?)",
+            [&r.id],
+            |row| row.get(0),
+        )?;
+        if sent || r.parent.is_some() || r.standalone() {
+            return Ok(());
+        }
+        let folders = rows(
+            &db,
+            "SELECT json_array(cwd,guidance) FROM run_folders WHERE run=? ORDER BY rowid",
+            [&r.id],
+        )?;
+        (names(&db)?, folders)
+    };
+    let mut found = Vec::new();
+    let main = json!([r.cwd, r.instructions]);
+    for (index, folder) in std::iter::once(&main).chain(&folders).enumerate() {
+        let (cwd, rules) = (s(&folder[0]), s(&folder[1]));
+        // A restart can repeat this step before the first request.
+        if rules.contains(NESTED) {
+            continue;
+        }
+        match nested(Path::new(cwd), &names).await {
+            Ok(Some(list)) if rules.is_empty() => found.push((index, cwd, list)),
+            Ok(Some(list)) => found.push((index, cwd, format!("{rules}\n\n{list}"))),
+            Ok(None) => (),
+            Err(error) => eprintln!("Unable to look for rules in subfolders: {error:#}"),
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    app.transaction(|db| {
+        for (index, cwd, rules) in &found {
+            if *index == 0 {
+                db.execute(
+                    "UPDATE runs SET instructions=? WHERE id=?",
+                    params![rules, r.id],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE run_folders SET guidance=? WHERE run=? AND cwd=?",
+                    params![rules, r.id, cwd],
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Hidden and ignored folders are left out, and links are not followed.
+async fn nested(root: &Path, names: &[&str]) -> Result<Option<String>> {
+    let home = std::env::home_dir().context("No login directory available")?;
+    if home.canonicalize().unwrap_or(home).starts_with(root) {
+        return Ok(None);
+    }
+    let mut command = tokio::process::Command::new(helix_memory::ripgrep()?);
+    command.args([
+        "--no-config",
+        "--no-messages",
+        "--no-require-git",
+        "--files",
+        "--null",
+    ]);
+    // A type respects .gitignore. A glob would bring ignored files back.
+    for name in names {
+        command.args(["--type-add", &format!("rules:{name}")]);
+    }
+    command
+        .args(["--type", "rules"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(2), command.output())
+        .await
+        .context("The folder is too large")??;
+    // Keep one file per folder, the one that counts there.
+    let mut files = std::collections::BTreeMap::new();
+    for path in output.stdout.split(|byte| *byte == 0) {
+        let Ok(path) = std::str::from_utf8(path) else {
+            continue;
+        };
+        let Some((folder, name)) = path.rsplit_once('/') else {
+            continue;
+        };
+        let rank = names.iter().position(|known| *known == name);
+        let full = root.join(path);
+        if let Some(rank) = rank
+            && path.len() <= 512
+            && !path.contains(char::is_control)
+            && full.metadata().is_ok_and(|meta| meta.len() > 0)
+        {
+            let best = files
+                .entry((folder.matches('/').count(), folder))
+                .or_insert(rank);
+            *best = rank.min(*best);
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut text = format!(
+        "{NESTED}\n\nThese files hold more rules for their own folders. Before you change something in or below such a folder, read its file. There it takes priority over the rules above.\n"
+    );
+    for ((_, folder), rank) in files.iter().take(MAX_NESTED) {
+        text.push_str(&format!("\n- {folder}/{}", names[*rank]));
+    }
+    if files.len() > MAX_NESTED {
+        text.push_str(&format!(
+            "\n\n{} more, deeper in the project, are not listed.",
+            files.len() - MAX_NESTED
+        ));
+    }
+    Ok(Some(text))
 }
 
 pub fn message(home: &Path, cwd: &Path, project: &str) -> Result<Option<Value>> {

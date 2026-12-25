@@ -341,6 +341,7 @@ impl Outage {
 async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
     let mut repeats = Repeats::default();
     let mut outage = Outage::default();
+    let mut prepared = false;
     loop {
         if cancel.is_cancelled() {
             return Ok(());
@@ -387,6 +388,13 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
             r.turns < r.budget,
             "The run reached its request budget. Review the activity before continuing."
         );
+        if r.turns == 0 && !std::mem::replace(&mut prepared, true) {
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                result = guidance::capture_nested(app, &r) => result?,
+            }
+            continue;
+        }
         let turn = uuid();
         let response = match inference::respond(app, &r, &turn, None, cancel).await {
             Ok(response) => response,
