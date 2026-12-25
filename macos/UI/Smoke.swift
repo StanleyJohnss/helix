@@ -604,6 +604,9 @@ import WebKit
             "labels": labels, "menus": menus, "editor": editor != nil,
                                    "row": draft?.visibleRow ?? "", "pinned": draft?.pinned ?? false]
         report["reading"] = session.reading != nil
+        report["prompts"] = rows.filter { $0.id.hasPrefix("prompt-") }.map { $0.record.number("id") }
+        report["corrections"] = rows.filter { $0.record.object("data").flag("correction") }.map(\.id)
+        report["states"] = session.shownArtifacts.map { $0.object("state") }
         report["shown"] = [session.shownEvents.first?.number("id") ?? 0, session.shownEvents.last?.number("id") ?? 0]
         report["unread"] = session.threads.filter(session.hasUnreadResult).map(\.recordID)
         report["sidebar_needs"] = sidebar.needs.map(\.recordID)

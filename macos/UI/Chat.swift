@@ -189,7 +189,13 @@ struct HelixRow: Identifiable {
             // A live wait leaves the work in place until the same run resumes.
             let visible = run.isActive || expanded[id] == true
             let history = activity(events[id] ?? [])
-            let first = history.first { $0.string("kind") == "user" && $0.string("run") == id }
+            // A page can begin inside a task. A follow-up or a correction in it
+            // is not the message that began the task.
+            let first = history.first {
+                guard $0.string("kind") == "user", $0.string("run") == id else { return false }
+                let data = $0.object("data")
+                return data["followup_id"] == nil && !data.flag("correction")
+            }
             if let first {
                 rows.append(HelixRow(id: "prompt-" + id, kind: .user, record: first, owner: id))
             }
@@ -520,7 +526,7 @@ struct HelixRow: Identifiable {
                 .onChange(of: session.reading == nil) {
                     // Let the latest rows replace the passage first.
                     DispatchQueue.main.async {
-                        if draft.pinned, session.threadID == threadID { proxy.scrollTo("tail", anchor: .bottom) }
+                        if draft.pinned, session.locating == nil, session.threadID == threadID { proxy.scrollTo("tail", anchor: .bottom) }
                     }
                 }
                 .onChange(of: size.size) { old, new in

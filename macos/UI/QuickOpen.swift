@@ -66,11 +66,18 @@ private struct HelixQuickItem: Identifiable {
     @State private var index = 0
     @FocusState private var focused: Bool
     @State private var found: [HelixFoundMessage] = []
+    /// The text `found` answers. Until it matches the field, the messages on
+    /// screen belong to an earlier query and cannot be opened.
+    @State private var answered = ""
     @State private var note = ""
     @StateObject private var prompts = HelixPrompts()
     @Environment(\.colorScheme) private var scheme
 
     private var state: HelixQuickOpenState { .shared }
+
+    private struct Search: Equatable { let text: String, connected: Bool }
+
+    private var text: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var commands: [HelixQuickItem] {
         var items: [HelixQuickItem] = []
@@ -158,7 +165,8 @@ private struct HelixQuickItem: Identifiable {
         // One letter matches nearly everything.
         guard text.count > 1, session.connected else {
             found = []
-            note = ""
+            answered = text
+            note = text.count > 1 ? "Connecting to Helix to search messages…" : ""
             return
         }
         note = "Searching messages…"
@@ -169,10 +177,12 @@ private struct HelixQuickItem: Identifiable {
             }
             try Task.checkCancellation()
             found = reply.rows("results").map(HelixFoundMessage.init)
+            answered = text
             note = reply.flag("more") ? "Only the newest \(found.count) messages are listed" : ""
         } catch {
             guard !Task.isCancelled else { return }
             found = []
+            answered = text
             note = "Couldn’t search messages. " + error.localizedDescription
         }
     }
@@ -192,7 +202,7 @@ private struct HelixQuickItem: Identifiable {
     }
 
     private var results: [HelixQuickItem] {
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = text
         // Before anything is typed, the likeliest step is back to a recent chat.
         if text.isEmpty {
             // The service lists chats by their last change; the sidebar does not.
@@ -210,7 +220,7 @@ private struct HelixQuickItem: Identifiable {
             section.enumerated().compactMap { offset, item in item.rank(text).map { (rank: $0, offset: offset, item: item) } }
                 .sorted { ($0.rank, $0.offset) < ($1.rank, $1.offset) }
                 .map(\.item)
-        } + messages
+        } + (answered == text ? messages : [])
     }
 
     var body: some View {
@@ -244,9 +254,7 @@ private struct HelixQuickItem: Identifiable {
             if session.connected { await prompts.load(session.transport, project: session.project?.recordID) }
         }
         .onChange(of: query) { index = 0 }
-        .task(id: query.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            await search(query.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
+        .task(id: Search(text: text, connected: session.connected)) { await search(text) }
     }
 
     private var field: some View {
@@ -272,13 +280,17 @@ private struct HelixQuickItem: Identifiable {
     }
 
     private func list(_ items: [HelixQuickItem], _ selected: Int, height: CGFloat) -> some View {
-        ScrollViewReader { proxy in
+        // Keep the earlier messages in place, dimmed, while a search runs.
+        let shown = items + (answered != text && text.count > 1 ? messages : [])
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    if items.isEmpty && note.isEmpty { heading("No matches") }
-                    ForEach(Array(items.enumerated()), id: \.element.id) { offset, item in
-                        if offset == 0 || items[offset - 1].section != item.section { heading(item.section) }
-                        row(item, selected: offset == selected)
+                    if shown.isEmpty && note.isEmpty && answered == text { heading("No matches") }
+                    ForEach(Array(shown.enumerated()), id: \.element.id) { offset, item in
+                        if offset == 0 || shown[offset - 1].section != item.section { heading(item.section) }
+                        row(item, selected: offset == selected && offset < items.count)
+                            .disabled(offset >= items.count)
+                            .opacity(offset < items.count ? 1 : 0.5)
                     }
                     if !note.isEmpty { heading(note) }
                 }

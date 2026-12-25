@@ -535,6 +535,8 @@ extension Transport: HelixDocumentService {}
                 cursor = nil
                 throw CocoaError(.coderReadCorrupt)
             }
+            // The window below leaves out changes to events it does not hold.
+            revisePassage(next)
             if let boundary = (next["events_after"] as? NSNumber)?.int64Value {
                 guard current, threadID == next.string("thread"), !force,
                       let merged = merge(next.rows("events"), after: boundary) else {
@@ -734,12 +736,36 @@ extension Transport: HelixDocumentService {}
             part.artifacts += page.artifacts
             passage = part
             joinPassage()
+            markViewed()
         } catch {
             if !Task.isCancelled, threadID == part.thread, !stopped, !restarting { failure = error.localizedDescription }
         }
     }
 
-    func leavePassage() { passage = nil }
+    func leavePassage() {
+        passage = nil
+        markViewed()
+    }
+
+    /// Take over changes to loaded events and views. New events stay out: they
+    /// may not follow the last one here.
+    private func revisePassage(_ fresh: HelixObject) {
+        guard var part = passage, part.thread == fresh.string("thread") else { return }
+        let events = Dictionary(fresh.rows("events").map { ($0.number("id"), $0) }) { $1 }
+        let views = Dictionary(fresh.rows("artifacts").map { ($0.string("artifact_id"), $0) }) { $1 }
+        var changed = false
+        for index in part.events.indices {
+            guard let event = events[part.events[index].number("id")] else { continue }
+            part.events[index] = event
+            changed = true
+        }
+        for index in part.artifacts.indices {
+            guard let view = views[part.artifacts[index].string("artifact_id")] else { continue }
+            part.artifacts[index] = view
+            changed = true
+        }
+        if changed { passage = part }
+    }
 
     /// Pages are continuous, so a shared event leaves no hole between them.
     private func joinPassage() {
@@ -771,7 +797,8 @@ extension Transport: HelixDocumentService {}
     }
 
     func markViewed() {
-        guard readingWindow(), !settingsOpen, current, let thread, hasUnreadResult(thread) else { return }
+        // An old page does not show the latest result.
+        guard readingWindow(), !settingsOpen, current, reading == nil, let thread, hasUnreadResult(thread) else { return }
         viewedResults[thread.recordID] = thread.string("last_run")
         saveViewedResults()
     }
@@ -891,6 +918,12 @@ extension Transport: HelixDocumentService {}
 
     func showChat() {
         if let id = lastThread ?? latestChat {
+            // Coming back from Settings returns to the page they covered.
+            if settingsOpen, reading?.thread == id {
+                closeSettings()
+                openWindow()
+                return
+            }
             show(.chat(id))
         } else {
             show(.home)
@@ -935,7 +968,8 @@ extension Transport: HelixDocumentService {}
             activityRequested = false
             if activityPanel != nil { activityPanel = .activityList }
         }
-        if let passage, target != .chat(passage.thread) { self.passage = nil }
+        // Opening a chat means its latest activity, unless it is for a message.
+        if let passage, target != .chat(passage.thread) || row?.hasPrefix("message-") != true { self.passage = nil }
         locating = row
         if case .chat(let id) = target {
             if let draft = drafts[id], target != page || covered, row == nil, !draft.pinned {
@@ -1347,6 +1381,9 @@ extension Transport: HelixDocumentService {}
                     _ = try await transport.send("artifact_state", [
                         "artifact_id": id, "revision": revision, "state": next
                     ])
+                    if let index = passage?.artifacts.firstIndex(where: {
+                        $0.string("artifact_id") == id && $0.number("revision") == revision
+                    }) { passage?.artifacts[index]["state"] = next }
                 } catch {
                     failure = error.localizedDescription
                     break
