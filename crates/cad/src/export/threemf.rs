@@ -1,5 +1,5 @@
 //! 3MF: a ZIP holding one XML model, millimetres.
-use super::{Bed, Item, arrange, check, triangles};
+use super::{Bed, Item, check, layout, triangles};
 use crate::mesh::Pose;
 use anyhow::Result;
 use std::{
@@ -27,13 +27,7 @@ pub fn threemf(items: &[Item], bed: Option<&Bed>) -> Result<Vec<u8>> {
     check(items)?;
     let poses: Vec<Pose> = match bed {
         None => items.iter().map(|i| i.pose).collect(),
-        Some(bed) => arrange(items, bed)?
-            .into_iter()
-            .map(|p| {
-                let x = p.plate as f64 * (bed.width + 20.0);
-                Pose::shift([x, 0.0, 0.0]).after(&p.pose)
-            })
-            .collect(),
+        Some(bed) => layout(items, bed)?,
     };
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default()

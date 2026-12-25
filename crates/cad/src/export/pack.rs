@@ -117,3 +117,14 @@ pub fn arrange(items: &[Item], bed: &Bed) -> Result<Vec<Placed>> {
     }
     Ok(placed)
 }
+
+/// The poses [`arrange`] gives, with further plates to the right of the first.
+pub(super) fn layout(items: &[Item], bed: &Bed) -> Result<Vec<Pose>> {
+    Ok(arrange(items, bed)?
+        .into_iter()
+        .map(|p| {
+            let x = p.plate as f64 * (bed.width + 20.0);
+            Pose::shift([x, 0.0, 0.0]).after(&p.pose)
+        })
+        .collect())
+}

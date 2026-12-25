@@ -74,12 +74,15 @@ fn stl_is_closed_with_unit_normals() {
     });
 }
 
+/// Colour group, colour, points and triangles.
+type Object = (u32, usize, Vec<V>, Vec<[usize; 3]>);
+
 struct Model {
     unit: String,
     /// Ids of every resource.
     ids: HashSet<u32>,
     bases: HashMap<u32, Vec<(String, String)>>,
-    objects: HashMap<u32, (u32, usize, Vec<V>, Vec<[usize; 3]>)>,
+    objects: HashMap<u32, Object>,
     items: Vec<(u32, Vec<f64>)>,
 }
 

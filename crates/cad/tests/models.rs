@@ -46,3 +46,63 @@ models! {
     bolt_and_nut "bolt-and-nut"
     phone_stand "phone-stand"
 }
+
+/// Every model in every format, read back by our own importers.
+#[test]
+fn exports_keep_parts_and_volume() {
+    use helix_cad::{
+        export::{Bed, Format, write},
+        import::{self, import},
+    };
+    let bed = Bed {
+        width: 220.0,
+        depth: 220.0,
+        height: 250.0,
+        gap: 5.0,
+    };
+    for (name, source) in [
+        (
+            "clip",
+            include_str!("../examples/models/headphone-clip.hcad"),
+        ),
+        (
+            "enclosure",
+            include_str!("../examples/models/enclosure.hcad"),
+        ),
+        ("gearbox", include_str!("../examples/models/gearbox.hcad")),
+        ("bolt", include_str!("../examples/models/bolt-and-nut.hcad")),
+        ("stand", include_str!("../examples/models/phone-stand.hcad")),
+    ] {
+        let model = Model::parse(source).unwrap();
+        let built = model.build(&Cache::default()).unwrap();
+        for (ours, theirs) in [
+            (Format::Stl, import::Format::Stl),
+            (Format::ThreeMf, import::Format::ThreeMf),
+            (Format::Glb, import::Format::Gltf),
+            (Format::Step, import::Format::Step),
+        ] {
+            let file = write(&model, &built, ours, None, Some(&bed)).unwrap();
+            for (part, how) in file.parts {
+                println!("{name} {part}: {how:?}");
+            }
+            let printed = matches!(ours, Format::Stl | Format::ThreeMf);
+            let kept =
+                || (model.parts.iter().zip(&built)).filter(move |(p, _)| !(printed && p.bought));
+            let expected: f64 = kept().map(|(_, b)| b.mesh.solid().volume).sum();
+            let bodies =
+                import(&file.bytes, theirs).unwrap_or_else(|e| panic!("{name} {ours:?}: {e:#}"));
+            if ours != Format::Stl {
+                assert_eq!(bodies.len(), kept().count(), "{name} {ours:?}");
+            }
+            let volume: f64 = bodies.iter().map(|b| b.mesh.solid().volume).sum();
+            assert!(
+                (volume / expected - 1.0).abs() < 0.004,
+                "{name} {ours:?}: {volume} instead of {expected}"
+            );
+            assert!(
+                bodies.iter().all(|b| b.mesh.open_edges() == 0),
+                "{name} {ours:?}"
+            );
+        }
+    }
+}

@@ -37,7 +37,8 @@ fn answered(bytes: &[u8], format: Format, name: &str) {
 #[test]
 fn large_degenerate_polygons() {
     let n = 10_000;
-    let shapes: [(&str, fn(usize) -> (f64, f64)); 4] = [
+    type Curve = fn(usize) -> (f64, f64);
+    let shapes: [(&str, Curve); 4] = [
         ("one point", |_| (1.0, 1.0)),
         ("a line", |i| (i as f64, 0.0)),
         ("a star", |i| {

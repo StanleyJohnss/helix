@@ -6,6 +6,7 @@ mod stl;
 mod threemf;
 
 pub use glb::glb;
+use pack::layout;
 pub use pack::{Bed, Placed, arrange};
 pub use step::{Fidelity, Step, step};
 pub use stl::stl;
@@ -83,4 +84,108 @@ fn triangles(mesh: &Mesh) -> impl Iterator<Item = (usize, [u32; 3])> {
         .copied()
         .enumerate()
         .filter(|(_, [a, b, c])| a != b && b != c && a != c)
+}
+
+/// The formats a model can be written in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Format {
+    Stl,
+    ThreeMf,
+    Step,
+    Glb,
+}
+
+impl Format {
+    pub fn parse(name: &str) -> Result<Self> {
+        Ok(
+            match name.trim_start_matches('.').to_ascii_lowercase().as_str() {
+                "stl" => Self::Stl,
+                "3mf" => Self::ThreeMf,
+                "step" | "stp" => Self::Step,
+                "glb" => Self::Glb,
+                _ => anyhow::bail!("Export as stl, 3mf, step or glb."),
+            },
+        )
+    }
+}
+
+/// A file, and for STEP each part's id and fidelity.
+pub struct Written {
+    pub bytes: Vec<u8>,
+    pub parts: Vec<(String, Fidelity)>,
+}
+
+/// Part `only`, or the whole model as assembled. Printed formats leave out
+/// bought parts and, if there is a `bed`, lay the others out on it, each with
+/// the side down that prints best.
+pub fn write(
+    model: &crate::Model,
+    built: &[crate::Built],
+    format: Format,
+    only: Option<usize>,
+    bed: Option<&Bed>,
+) -> Result<Written> {
+    let printed = matches!(format, Format::Stl | Format::ThreeMf);
+    let bed = bed.filter(|_| printed && only.is_none());
+    let chosen = (0..built.len())
+        .filter(|&i| only.map_or(!(printed && model.parts[i].bought), |only| only == i))
+        .collect::<Vec<_>>();
+    let poses = model.poses();
+    let turned = bed.map(|_| {
+        let turn = |&i: &usize| built[i].mesh.moved(&lying(&built[i].mesh));
+        chosen.iter().map(turn).collect::<Vec<_>>()
+    });
+    let mut items = (chosen.iter().enumerate())
+        .map(|(n, &i)| Item {
+            id: &model.parts[i].id,
+            name: &model.parts[i].name,
+            mesh: turned.as_ref().map_or(&built[i].mesh, |t| &t[n]),
+            pose: if only.is_some() {
+                Pose::IDENTITY
+            } else {
+                poses[i]
+            },
+            material: &model.parts[i].material,
+            brep: (format == Format::Step).then(|| exact(&built[i])).flatten(),
+        })
+        .collect::<Vec<_>>();
+    if let Some(bed) = bed {
+        let places = layout(&items, bed)?;
+        for (item, pose) in items.iter_mut().zip(places) {
+            item.pose = pose;
+        }
+    }
+    let bytes = match format {
+        Format::Stl => stl(&items)?,
+        Format::Glb => glb(&items)?,
+        Format::ThreeMf => threemf(&items, None)?,
+        Format::Step => {
+            let Step { bytes, parts } = step(&items, &model.title)?;
+            return Ok(Written { bytes, parts });
+        }
+    };
+    Ok(Written {
+        bytes,
+        parts: vec![],
+    })
+}
+
+/// `None` where the exact surfaces do not make a valid solid; STEP then gets
+/// the triangles.
+fn exact(built: &crate::Built) -> Option<meshbrep::Brep> {
+    let brep = meshbrep::reconstruct(&built.body.exact().ok()?, &Default::default()).ok()?;
+    meshbrep::validate(&brep, 1e-6).is_valid().then_some(brep)
+}
+
+/// Turns the side that prints best to the bed.
+fn lying(mesh: &Mesh) -> Pose {
+    let up = crate::analyze::best_up(mesh, &Default::default());
+    match up.map(|v| v as i32) {
+        [1, _, _] => Pose::turn([0.0, -90.0, 0.0]),
+        [-1, _, _] => Pose::turn([0.0, 90.0, 0.0]),
+        [_, 1, _] => Pose::turn([90.0, 0.0, 0.0]),
+        [_, -1, _] => Pose::turn([-90.0, 0.0, 0.0]),
+        [_, _, -1] => Pose::turn([180.0, 0.0, 0.0]),
+        _ => Pose::IDENTITY,
+    }
 }

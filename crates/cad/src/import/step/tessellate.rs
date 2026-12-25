@@ -122,6 +122,15 @@ impl Step {
                 );
                 Surface::Torus(major, minor)
             }
+            // The outside of a torus whose tube reaches over its axis, as a
+            // rounded corner has.
+            "DEGENERATE_TOROIDAL_SURFACE" => {
+                ensure!(
+                    !matches!(self.arg(id, 4)?, Value::Name(n) if n == "F"),
+                    "The inside of a STEP torus that crosses itself is not supported."
+                );
+                Surface::Torus(length(2)?, length(3)?)
+            }
             _ => {
                 // A complex instance: name the record that says the most.
                 let names = self.entity(id)?.iter().map(|r| r.0.as_str());
