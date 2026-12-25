@@ -7,7 +7,7 @@ use rusqlite::OptionalExtension;
 
 pub fn init(db: &Connection) -> Result<()> {
     // `size` and `input` belong to the last request with a known token count.
-    // `compacted` is the run that made room and has had no answer since.
+    // `compacted` is the run and revision that made room without an answer since.
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS context_fit(
            scope TEXT PRIMARY KEY, model TEXT, size INTEGER, input INTEGER, compacted TEXT);",
@@ -155,8 +155,19 @@ pub fn unsent(error: &anyhow::Error) -> bool {
 }
 
 /// After an answer. A retried request has no token count of its own.
-pub fn answered(db: &Connection, r: &Run, size: u64, input: Option<i64>) -> Result<()> {
-    let Some(input) = input else {
+/// The count of an answer with web searches includes pages that are not in the
+/// request, so it says nothing about the next one.
+pub fn answered(
+    db: &Connection,
+    r: &Run,
+    size: u64,
+    response: &Value,
+    input: Option<i64>,
+) -> Result<()> {
+    let searched = response["output"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item["type"] == "web_search_call"));
+    let Some(input) = input.filter(|_| !searched) else {
         db.execute(
             "UPDATE context_fit SET compacted=NULL WHERE scope=?",
             [scope(r)],
@@ -199,13 +210,17 @@ pub fn make_room(
         Some(_) => (scale.window.min(used), scale.limit.min(used - used / 16)),
         None => (scale.window, scale.limit),
     };
+    // Leave some space for the notice below and other small additions.
+    let limit = limit - (window / 64).min(1024);
     let detail = match &full.refused {
         Some(error) => format!(" {error}"),
         None => String::new(),
     };
+    // New input changes the revision and may need room again.
+    let marker = format!("{}:{}", r.id, r.revision);
     let again: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM context_fit WHERE scope=? AND compacted=?)",
-        [scope(r), &r.id],
+        [scope(r), &marker],
         |row| row.get(0),
     )?;
     ensure!(
@@ -241,7 +256,7 @@ pub fn make_room(
     db.execute(
         "INSERT INTO context_fit(scope,compacted) VALUES(?,?)
          ON CONFLICT(scope) DO UPDATE SET compacted=excluded.compacted",
-        [scope(r), &r.id],
+        [scope(r), &marker],
     )?;
     event(
         db,
@@ -308,7 +323,7 @@ mod tests {
 
         let error = make("b", 1, Some("Too long")).unwrap_err().to_string();
         assert!(error.contains("still does not fit") && error.contains("Too long"));
-        app.transaction(|db| answered(db, &r, 25_000, None))?;
+        app.transaction(|db| answered(db, &r, 25_000, &Value::Null, None))?;
         assert!(make("c", 1, Some("Too long"))?);
         assert_eq!(rows(&app.db.lock())?, 2);
 
@@ -331,10 +346,13 @@ mod tests {
         // A guess needs a wide margin.
         fits(470_000)?;
         assert!(unsent(&fits(480_000).unwrap_err()));
-        app.transaction(|db| answered(db, &r, first, Some(300_000)))?;
+        app.transaction(|db| answered(db, &r, first, &Value::Null, Some(300_000)))?;
+        fits(440_000)?;
+        let searched = json!({"output":[{"type":"web_search_call"}]});
+        app.transaction(|db| answered(db, &r, first, &searched, Some(390_000)))?;
         fits(440_000)?;
         assert!(unsent(&fits(450_000).unwrap_err()));
-        app.transaction(|db| answered(db, &r, first, Some(370_000)))?;
+        app.transaction(|db| answered(db, &r, first, &Value::Null, Some(370_000)))?;
         fits(374_000)?;
         assert!(unsent(&fits(376_000).unwrap_err()));
 

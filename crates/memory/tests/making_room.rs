@@ -75,3 +75,63 @@ fn making_room_only_adds_to_what_is_hidden_and_can_be_undone() -> Result<()> {
     assert_eq!(try_fit(5, 90, 90, 10)?, Fit::Exhausted);
     Ok(())
 }
+
+#[test]
+fn a_late_job_and_an_old_video_do_not_cost_the_latest_step() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Connection::open_in_memory()?;
+    init(&db)?;
+    let m = Memory::new(&db, dir.path(), "project", "thread", "task");
+    let video = m.archive_bytes("upload:goal:0", b"video", "v.mp4", true)?;
+    m.user_item(
+        "goal",
+        &json!({"role":"user","content":[
+            {"type":"input_text","text":"Find the moment."},
+            {"type":"input_text","text":format!("Video v.mp4, source {video}")},
+            {"type":"input_video_reference","execution":"client","video_id":video}
+        ]}),
+    )?;
+    let read = |id: &str| -> Result<String> {
+        m.exchange(
+            id,
+            &[json!({"type":"video_read_call","execution":"client","call_id":id,"video_id":video,"compression":0.05})],
+            &[json!({"type":"video_read_call_output","execution":"client","call_id":id,"output":{
+                "frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AA=="}]}})],
+        )
+    };
+    read("one")?;
+    read("two")?;
+    let photo = m.archive_bytes("upload:later:0", b"photo", "p.png", true)?;
+    m.user_item(
+        "later",
+        &json!({"role":"user","content":[
+            {"type":"input_text","text":format!("Image p.png, source {photo}")},
+            {"type":"input_image","image_url":"data:image/png;base64,AA=="}
+        ]}),
+    )?;
+    let before = m.input()?;
+    // The photo comes back first. The step before it passes the target of 15.
+    let size = |items: &[serde_json::Value]| {
+        items
+            .iter()
+            .map(|item| {
+                if item["role"] == "user" {
+                    item["content"].as_array().map_or(1, |c| c.len() as u64)
+                } else {
+                    10
+                }
+            })
+            .sum()
+    };
+    let request = Oversize {
+        base: 0,
+        size: size(&before),
+        limit: 30,
+        target: 15,
+    };
+    assert!(matches!(m.fit(&request, size)?, Fit::Compacted { .. }));
+    let after = m.input()?;
+    assert_eq!(after[0], before[0]);
+    assert_eq!(after[1..], before[3..]);
+    Ok(())
+}

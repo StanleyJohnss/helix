@@ -409,7 +409,8 @@ impl Memory<'_> {
     }
 
     /// What can be left out, with the block it belongs to. Results inside an
-    /// exchange go with it.
+    /// exchange go with it. A video is only a reference in the input, and hiding
+    /// it would also take its results out of later exchanges.
     pub(super) fn removable(&self) -> Result<Vec<(String, String)>> {
         Ok(self
             .db
@@ -418,7 +419,8 @@ impl Memory<'_> {
                  UNION ALL
                  SELECT b.id,s.key FROM memory_blocks b JOIN memory_views v ON v.owner=b.id
                  JOIN json_each(v.slots) s
-                 WHERE b.project=?1 AND b.thread=?2 AND b.kind<>'exchange'",
+                 WHERE b.project=?1 AND b.thread=?2 AND b.kind<>'exchange'
+                   AND json_extract(s.value,'$.media') IS NOT 'Video'",
             )?
             .query_map([self.project, self.thread], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)

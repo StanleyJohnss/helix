@@ -373,12 +373,16 @@ impl Memory<'_> {
         if total > request.limit {
             return Ok(Fit::Protected(total));
         }
-        // Bring back the newest work without a gap. The last step may use the
-        // whole limit, as Astra is most likely to need it.
-        for (index, (id, size)) in blocks.iter().rev().enumerate() {
+        // Bring back the newest work without a gap. Up to the last exchange it may
+        // use the whole limit, as Astra is most likely to need it.
+        let mut room = request.limit.max(request.target);
+        for (id, size) in blocks.iter().rev() {
             total += size;
-            if total > request.target && (index > 0 || total > request.limit) {
+            if total > room {
                 break;
+            }
+            if removable[id].contains(id) {
+                room = request.target;
             }
             for id in &removable[id] {
                 hidden.remove(id);
