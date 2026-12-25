@@ -5,7 +5,8 @@ import SwiftUI
 enum HelixPromptStep: Equatable {
     /// `text` is the draft at the time, to tell whether `at` still holds.
     case fill(HelixPrompt, at: Int, text: String)
-    case save(body: String)
+    /// `body` stands in once the draft is sent or emptied.
+    case save(body: String, sent: Bool = false)
 
     var id: String {
         if case .fill(let prompt, _, _) = self { return "fill-" + prompt.id }
@@ -153,9 +154,6 @@ struct HelixPromptStepView: View {
     let transport: Transport
     let project: HelixObject?
     @StateObject private var prompts = HelixPrompts()
-    @State private var name = ""
-    @State private var summary = ""
-    @State private var local = false
     @State private var saving = false
     @State private var failure = ""
     @FocusState private var focused: String?
@@ -173,8 +171,7 @@ struct HelixPromptStepView: View {
                 ScrollView {
                     VStack(spacing: 6) {
                         ForEach(prompt.arguments, id: \.self) { argument in
-                            field(argument, argument, Binding(get: { draft.stepValues[argument] ?? "" },
-                                                              set: { draft.stepValues[argument] = $0 }))
+                            field(argument, argument, value(argument))
                                 .onSubmit { advance(prompt, from: argument) }
                         }
                     }
@@ -186,18 +183,20 @@ struct HelixPromptStepView: View {
                     Spacer()
                     Button("Insert") { insert(prompt) }.buttonStyle(.helixPrimary)
                 }
-            case .save(let body):
-                field("name", "Name", $name).onSubmit { save(body) }
-                field("summary", "Description (optional)", $summary).onSubmit { save(body) }
+            case .save(let body, let sent):
+                field("name", "Name", value("name")).onSubmit { save(body, sent) }
+                field("summary", "Description (optional)", value("summary")).onSubmit { save(body, sent) }
                 HStack(spacing: 10) {
                     if let project {
-                        Toggle("Only in " + project.string("name"), isOn: $local).toggleStyle(.checkbox)
+                        Toggle("Only in " + project.string("name"), isOn: Binding(
+                            get: { draft.stepValues["local"] != nil }, set: { draft.stepValues["local"] = $0 ? "yes" : nil }
+                        )).toggleStyle(.checkbox)
                     }
                     Text(verbatim: failure.isEmpty ? "Use {{name}} in the text for a field." : failure)
                         .font(type.regular(11.5))
                         .foregroundStyle(failure.isEmpty ? Color.helixMuted : .helixBad)
                     Spacer()
-                    Button("Save Prompt") { save(body) }.buttonStyle(.helixPrimary)
+                    Button("Save Prompt") { save(body, sent) }.buttonStyle(.helixPrimary)
                         .disabled(saving || !HelixPromptText.validName(name))
                 }
             }
@@ -214,6 +213,12 @@ struct HelixPromptStepView: View {
             else { focused = "name" }
         }
     }
+
+    // In the draft, so the fields survive a visit to another chat.
+    private func value(_ key: String) -> Binding<String> {
+        Binding(get: { draft.stepValues[key] ?? "" }, set: { draft.stepValues[key] = $0 })
+    }
+    private var name: String { value("name").wrappedValue }
 
     private var title: String {
         if case .fill(let prompt, _, _) = step { return "/" + prompt.name }
@@ -251,15 +256,19 @@ struct HelixPromptStepView: View {
         slash.focusEditor()
     }
 
-    private func save(_ body: String) {
+    private func save(_ body: String, _ sent: Bool) {
         guard !saving, HelixPromptText.validName(name) else { return }
         saving = true
         failure = ""
+        let current = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = sent || current.isEmpty ? body.trimmingCharacters(in: .whitespacesAndNewlines) : current
+        let name = name, summary = value("summary").wrappedValue
+        let owner = draft.stepValues["local"] == nil ? nil : project?.recordID
         Task {
             defer { saving = false }
             do {
                 try await prompts.save(transport, name: name, description: summary, body: body,
-                                       project: local ? project?.recordID : nil)
+                                       project: owner)
                 cancel()
             } catch {
                 failure = error.localizedDescription

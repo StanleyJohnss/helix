@@ -468,7 +468,7 @@ struct HelixRowSpot {
 
     private var emptyChat: some View {
         // The composer and news from other chats come first. In a small window
-        // the coil shrinks, then the daily card goes, then the coil.
+        // the coil shrinks, then the daily card goes, then the coil, then the news.
         ViewThatFits(in: .vertical) {
             if daily.shown && (session.canStart || session.needsModelSelection) {
                 greeting(mark: 112, card: true)
@@ -477,6 +477,8 @@ struct HelixRowSpot {
             greeting(mark: 112)
             greeting(mark: 57)
             greeting(mark: 0)
+            greeting(mark: 0, news: 2)
+            greeting(mark: 0, news: 0)
         }
         .onAppear { daily.open() }
         // Settings cover the chat for a while. Its page is still the same after that.
@@ -501,7 +503,7 @@ struct HelixRowSpot {
         }
     }
 
-    private func greeting(mark: CGFloat, card: Bool = false) -> some View {
+    private func greeting(mark: CGFloat, card: Bool = false, news: Int = 4) -> some View {
         VStack(spacing: 12) {
             if mark > 0 { HelixMark(size: mark) }
             Text("What should Helix take on?").font(type.heading(22))
@@ -512,7 +514,7 @@ struct HelixRowSpot {
                 .controlSize(.large)
                 .buttonStyle(.helixPrimary)
             }
-            HelixSinceLastVisit(session: session)
+            if news > 0 { HelixSinceLastVisit(session: session, limit: news) }
             if card { HelixDailyPad { session.openSettings("chatgpt") }.padding(.top, 8).padding(.bottom, 12) }
         }
     }
@@ -1035,6 +1037,7 @@ extension View {
 /// starts. Nothing appears when there is nothing new.
 @MainActor private struct HelixSinceLastVisit: View {
     @ObservedObject var session: HelixSession
+    let limit: Int
 
     private func news(_ thread: HelixObject) -> (state: HelixState, note: String, rank: Int)? {
         if let question = session.preferredQuestion(in: thread.recordID) {
@@ -1057,7 +1060,7 @@ extension View {
                 Text("Since you were last here")
                     .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.helixMuted)
                     .padding(.horizontal, 12).frame(height: 26)
-                ForEach(rows.prefix(4), id: \.thread.recordID) { row in
+                ForEach(rows.prefix(limit), id: \.thread.recordID) { row in
                     HelixNewsRow(title: row.thread.string("title", "New Chat"), note: row.news.note, state: row.news.state,
                                  agents: (row.thread["agents"] as? [NSNumber])?.map { HelixHue.agent($0.intValue) } ?? []) {
                         if let question = session.preferredQuestion(in: row.thread.recordID) { session.showQuestion(question) }

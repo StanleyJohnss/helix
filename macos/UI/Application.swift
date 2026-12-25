@@ -570,13 +570,15 @@ enum HelixRestartError: LocalizedError {
     }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        // A sheet belongs to the page that Settings would cover.
-        case #selector(settingsAction): return main.attachedSheet == nil
+        // A sheet belongs to its page and goes with it, together with anything typed there.
+        case #selector(settingsAction), #selector(newChat), #selector(newProject), #selector(showChat),
+             #selector(scheduled), #selector(openStatusItem(_:)), #selector(quickOpen), #selector(findChats),
+             #selector(archivedChats), #selector(showUsage): return main.attachedSheet == nil
         // A wide window always shows the list of settings.
         case #selector(toggleSidebar): return !session.settingsOpen || main.contentLayoutRect.width < HelixWindow.compactWidth
         case #selector(showMemory), #selector(toggleActivity): return session.current
         case #selector(showChanges): return session.current && session.project != nil
-        case #selector(nextPendingChat): return session.connected && !session.pendingThreadIDs.isEmpty
+        case #selector(nextPendingChat): return main.attachedSheet == nil && session.connected && !session.pendingThreadIDs.isEmpty
         case #selector(stopTask): return session.connected && session.active != nil
         case #selector(takeControl): return HelixBrowserBroker.shared.hasControl
         case #selector(toggleDailyCard):

@@ -34,7 +34,7 @@ import WebKit
                 output = root.appendingPathComponent("smoke-before.json")
             }
             window.alphaValue = 0
-            if steps.contains(where: { ["pressQuestion", "shortcut", "escape", "controls"].contains($0.string("cmd")) }) {
+            if steps.contains(where: { ["pressQuestion", "shortcut", "escape", "controls", "keys", "click"].contains($0.string("cmd")) }) {
                 // AppKit routes local mouse events only after the window has a number.
                 window.orderBack(nil)
             }
@@ -287,6 +287,27 @@ import WebKit
                         throw Failure("Command-W did not close the only tab while keeping the window.")
                     }
                     if HelixBrowserBroker.shared.paused { throw Failure("A shortcut paused manual control.") }
+                case "keys":
+                    for key in step.strings("keys") {
+                        try send(key, to: window)
+                        try await Task.sleep(for: .milliseconds(max(120, step.number("pause_ms"))))
+                    }
+                    outcome = focus(session, window)
+                case "click":
+                    // A point in the front window, measured from its top left corner.
+                    let target = front(window)
+                    guard let content = target.contentView else { throw Failure("Nothing to click.") }
+                    let point = NSPoint(x: Double(step.number("x")), y: content.bounds.height - Double(step.number("y")))
+                    for _ in 0..<max(1, step.number("times")) {
+                        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber,
+                                context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { throw Failure("No click event.") }
+                            target.sendEvent(event)
+                        }
+                    }
+                    try await Task.sleep(for: .milliseconds(max(350, step.number("pause_ms"))))
+                    outcome = focus(session, window)
                 case "pasteImage":
                     guard let id = session.threadID, let view = window.contentView,
                           let editor = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.editsHelixDraft(session.draft(id)) }),
@@ -419,6 +440,7 @@ import WebKit
                     if step.flag("draft"), step.flag("attach") {
                         draft.attach([root.appendingPathComponent("sample.txt")])
                     }
+                    if step.flag("focus") { draft.focus += 1 }
                     if !step.flag("draft") { try await session.submit(id) }
                 case "pressQuestion":
                     try await press(step.string("control"), in: window)
@@ -575,6 +597,51 @@ import WebKit
             guard event.window === window else { throw Failure("Test window has no event target.") }
             window.sendEvent(event)
         }
+    }
+
+    /// The window a key would reach: a sheet or a popover over the main one.
+    private static func front(_ window: NSWindow) -> NSWindow {
+        if let sheet = window.attachedSheet { return front(sheet) }
+        return window.childWindows?.last { $0.isVisible && $0.canBecomeKey }.map(front) ?? window
+    }
+
+    /// "a", "shift+tab" or "cmd+n". Only this process receives it.
+    private static func send(_ name: String, to window: NSWindow) throws {
+        let special: [String: (String, UInt16)] = [
+            "tab": ("\t", 48), "return": ("\r", 36), "escape": ("\u{1b}", 53), "space": (" ", 49),
+            "down": ("\u{F701}", 125), "up": ("\u{F700}", 126), "delete": ("\u{7f}", 51)
+        ]
+        let parts = name.split(separator: "+").map(String.init)
+        var flags: NSEvent.ModifierFlags = []
+        for part in parts.dropLast() {
+            flags.formUnion(["shift": .shift, "cmd": .command, "alt": .option][part] ?? [])
+        }
+        guard let last = parts.last else { throw Failure("No key.") }
+        var (text, code) = special[last] ?? (last, 0)
+        if last == "tab", flags.contains(.shift) { text = "\u{19}" }
+        if ["up", "down"].contains(last) { flags.formUnion([.numericPad, .function]) }
+        code = code == 0 ? ["n": 45, "k": 40, "s": 1, "1": 18, "2": 19][last] ?? 0 : code
+        let target = front(window)
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber, context: nil,
+            characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
+        else { throw Failure("No key event.") }
+        // AppKit runs key monitors first, but not in an inactive app. Ask this one directly.
+        if HelixQuickOpenState.shared.swallows(event) { return }
+        if flags.contains(.command), NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return }
+        if target.performKeyEquivalent(with: event) { return }
+        target.sendEvent(event)
+    }
+
+    /// Where the keyboard is, and what it has changed.
+    private static func focus(_ session: HelixSession, _ window: NSWindow) -> HelixObject {
+        let target = front(window), draft = session.threadID.map(session.draft)
+        return ["window": target === window ? "main" : target === window.attachedSheet ? "sheet" : "popover",
+                "responder": target.firstResponder.map { String(describing: type(of: $0)) } ?? "",
+                "text": (target.firstResponder as? NSTextView)?.string ?? "",
+                "page": String(describing: session.page), "sidebar": session.sidebar, "failure": session.failure ?? "",
+                "draft": draft?.text ?? "", "fields": draft?.stepValues ?? [:], "folded": draft?.foldedRequests.count ?? 0,
+                "prompt": session.settings.prompts.name, "problem": session.settings.prompts.failure]
     }
 
     private static func inspect(_ session: HelixSession, _ window: NSWindow) async throws -> HelixObject {

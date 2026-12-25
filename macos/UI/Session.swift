@@ -70,6 +70,8 @@ enum HelixDialog: Identifiable {
     var mode: String { effort == "persistent" ? "persistent" : "local" }
     @Published var sending = false
     @Published var focus = 0
+    /// The last value of `focus` an editor has acted on.
+    var focusSeen = -1
     /// A saved prompt that Quick Open sent to the composer.
     @Published var prompt: HelixPrompt?
     /// Kept here so the fields survive leaving the chat.
@@ -158,6 +160,8 @@ extension Transport: HelixDocumentService {}
     @Published private(set) var stopped = false
     @Published private(set) var loadingEarlier = false
     @Published var failure: String?
+    /// Counts every choice of a page, including the one already open.
+    @Published private(set) var visits = 0
     /// Everything that opens a panel beside a chat also leaves Settings.
     @Published var inspector: HelixInspector? {
         didSet {
@@ -892,6 +896,7 @@ extension Transport: HelixDocumentService {}
     }
 
     func show(_ target: HelixPage, row: String? = nil) {
+        visits += 1
         let covered = settingsOpen
         if covered { uncover() }
         // The panel stays open from chat to chat. In a narrow window it covers
@@ -1191,6 +1196,8 @@ extension Transport: HelixDocumentService {}
             if initial, threadID == id { try? id.write(to: selectionFile, atomically: true, encoding: .utf8) }
         }
         if places == nil {
+            // What is typed next belongs to another message.
+            if case .save = draft.step, !text.isEmpty { draft.step = .save(body: text, sent: true) }
             if draft.text == text { draft.text = "" }
             if draft.files == files { draft.files.removeAll() }
             draft.context.removeAll(where: context.contains)

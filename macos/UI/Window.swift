@@ -160,6 +160,8 @@ struct HelixWindow: View {
                 quickOpen.close()
                 if compact { session.sidebar = false }
             }
+            // Choosing the chat that is already open also uncovers it.
+            .onChange(of: session.visits) { if compact { session.sidebar = false } }
             .onChange(of: session.settingsOpen) { _, open in
                 quickOpen.close()
                 if open {
