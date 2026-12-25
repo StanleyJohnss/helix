@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "units": "mm",
+  "title": "Electronics enclosure",
+  "description": "A box with standoffs for a circuit board, a USB-C opening and a lid that locates on a lip and is held by four M3 screws.",
+  "params": {
+    "board_l": {"value": 70, "min": 40, "max": 140, "step": 1, "unit": "mm", "label": "Board length", "group": "Board"},
+    "board_w": {"value": 50, "min": 30, "max": 100, "step": 1, "unit": "mm", "label": "Board width", "group": "Board"},
+    "inside_h": {"value": 26, "min": 14, "max": 60, "step": 1, "unit": "mm", "label": "Inner height", "group": "Case"},
+    "wall": {"value": 2.4, "min": 1.6, "max": 5, "step": 0.2, "unit": "mm", "label": "Wall", "group": "Case"},
+    "corner": {"value": 6, "min": 5.5, "max": 12, "step": 0.5, "unit": "mm", "label": "Corner radius", "group": "Case"},
+    "fit": {"value": 0.25, "min": 0.1, "max": 0.6, "step": 0.05, "unit": "mm", "label": "Lid clearance", "group": "Lid"},
+    "lid": {"value": 3, "min": 2, "max": 6, "step": 0.2, "unit": "mm", "label": "Lid thickness", "group": "Lid"},
+    "open": {"value": 0, "min": 0, "max": 60, "step": 1, "unit": "mm", "label": "Lift the lid", "group": "Lid"},
+    "room": 14,
+    "length": "board_l + room + 2 * wall",
+    "depth": "board_w + room + 2 * wall",
+    "height": "inside_h + wall",
+    "px": "length / 2 - wall - 3.2",
+    "py": "depth / 2 - wall - 3.2"
+  },
+  "shapes": {
+    "outline": {"op": "rect", "size": ["length", "depth"], "r": "corner"},
+    "corners": {"op": "union", "of": [
+      {"op": "cylinder", "r": 3.6, "h": "height - wall", "at": ["px", "py", "wall"]},
+      {"op": "cylinder", "r": 3.6, "h": "height - wall", "at": ["-px", "py", "wall"]},
+      {"op": "cylinder", "r": 3.6, "h": "height - wall", "at": ["px", "-py", "wall"]},
+      {"op": "cylinder", "r": 3.6, "h": "height - wall", "at": ["-px", "-py", "wall"]}
+    ]}
+  },
+  "parts": [
+    {
+      "id": "case", "name": "Case", "material": "abs", "fixed": true,
+      "shape": {
+        "op": "difference",
+        "of": [
+          {
+            "op": "hole", "name": "screw", "size": "M3", "fit": "tap", "depth": 12,
+            "points": [["px", "py", "height"], ["-px", "py", "height"], ["px", "-py", "height"], ["-px", "-py", "height"]],
+            "of": [
+              {"op": "shell", "wall": "wall", "open": "top",
+               "of": {"op": "chamfer", "size": 1, "edges": "bottom",
+                      "of": {"op": "extrude", "name": "case", "h": "height", "sketch": {"op": "use", "shape": "outline"}}}},
+              {"op": "intersection", "of": [
+                {"op": "use", "shape": "corners"},
+                {"op": "extrude", "h": "height", "sketch": {"op": "use", "shape": "outline"}}]},
+              {"op": "repeat", "count": 2, "var": "i", "of": {"op": "repeat", "count": 2, "var": "j", "of":
+                {"op": "cylinder", "name": "standoff", "r": 3, "h": 5,
+                 "at": ["(i - 0.5) * (board_l - 8)", "(j - 0.5) * (board_w - 8)", "wall - 0.5"]}}}
+            ]
+          },
+          {"op": "repeat", "count": 2, "var": "i", "of": {"op": "repeat", "count": 2, "var": "j", "of":
+            {"op": "cylinder", "name": "pilot", "d": 2.1, "h": 5,
+             "at": ["(i - 0.5) * (board_l - 8)", "(j - 0.5) * (board_w - 8)", "wall"]}}},
+          {"op": "extrude", "name": "usb", "h": "3 * wall", "rotate": [90, 0, 90], "at": ["length / 2 - 2 * wall", 0, "wall + 8"],
+           "sketch": {"op": "slot", "length": 10, "width": 4}},
+          {"op": "linear_pattern", "count": 7, "step": [5, 0, 0], "at": [-15, "depth / 2 - 2 * wall", "wall + 6"],
+           "of": {"op": "extrude", "name": "vent", "h": "3 * wall", "rotate": [-90, 0, 0],
+                  "sketch": {"op": "slot", "length": 12, "width": 2, "rotate": 90, "at": [0, -6]}}}
+        ]
+      }
+    },
+    {
+      "id": "lid", "name": "Lid", "material": "abs", "at": [0, 0, "height"], "explode": [0, 0, 40],
+      "shape": {
+        "op": "hole", "name": "screw", "size": "M3", "direction": [0, 0, -1],
+        "countersink": {"d": 6.2},
+        "points": [["px", "py", "lid"], ["-px", "py", "lid"], ["px", "-py", "lid"], ["-px", "-py", "lid"]],
+        "of": [
+          {"op": "fillet", "r": 1, "edges": "top", "of":
+            {"op": "extrude", "name": "lid", "h": "lid", "sketch": {"op": "use", "shape": "outline"}}},
+          {"op": "extrude", "name": "lip", "h": 3, "at": [0, 0, -2.5], "sketch": {"op": "difference", "of": [
+            {"op": "offset", "by": "-wall - fit", "of": {"op": "use", "shape": "outline"}},
+            {"op": "offset", "by": "-wall - fit - 1.6", "of": {"op": "use", "shape": "outline"}},
+            {"op": "repeat", "count": 2, "var": "i", "of": {"op": "repeat", "count": 2, "var": "j", "of":
+              {"op": "rect", "size": ["8 + 2 * fit", "8 + 2 * fit"], "at": ["(2 * i - 1) * px", "(2 * j - 1) * py"]}}}
+          ]}}
+        ]
+      }
+    }
+  ],
+  "joints": [
+    {"id": "lift", "type": "prismatic", "parent": "case", "child": "lid", "axis": [0, 0, 1], "limits": [0, 60], "value": "open"}
+  ]
+}

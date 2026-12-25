@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "units": "mm",
+  "title": "Headphone hook for a desk",
+  "description": "A one-piece clamp that slides over the edge of a desk and holds headphones on a wide, rounded cradle.",
+  "params": {
+    "desk": {"value": 25, "min": 12, "max": 45, "step": 0.5, "unit": "mm", "label": "Desk thickness", "group": "Desk"},
+    "grip": {"value": 45, "min": 25, "max": 80, "step": 1, "unit": "mm", "label": "Depth on the desk", "group": "Desk"},
+    "play": {"value": 0.3, "min": 0, "max": 1, "step": 0.05, "unit": "mm", "label": "Play around the desk", "group": "Desk"},
+    "width": {"value": 38, "min": 20, "max": 70, "step": 1, "unit": "mm", "label": "Width", "group": "Hook"},
+    "wall": {"value": 6, "min": 4, "max": 12, "step": 0.5, "unit": "mm", "label": "Thickness", "group": "Hook"},
+    "reach": {"value": 55, "min": 35, "max": 90, "step": 1, "unit": "mm", "label": "Hook reach", "group": "Hook"},
+    "lip": {"value": 14, "min": 6, "max": 30, "step": 1, "unit": "mm", "label": "Lip height", "group": "Hook"},
+    "gap": "desk + play"
+  },
+  "parts": [
+    {
+      "id": "clip", "name": "Clip", "material": "petg", "infill": 0.4,
+      "shape": {
+        "op": "fillet", "r": "wall / 5", "edges": ["top", "bottom"], "name": "soft",
+        "of": {
+          "op": "extrude", "h": "width", "name": "clip",
+          "sketch": {
+            "op": "round", "r": "wall / 3", "inner": 3,
+            "of": {
+              "op": "polygon",
+              "points": [
+                [0, "gap + wall"], ["-grip", "gap + wall"], ["-grip", "gap"], [0, "gap"], [0, 0],
+                ["-grip", 0], ["-grip", "-wall"], ["reach", "-wall"], ["reach", "lip"],
+                ["reach - wall", "lip"], ["reach - wall", 0], ["wall", 0], ["wall", "gap + wall"]
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "simulation": {
+    "stress": [{
+      "name": "Headphones pulled down with 20 N", "part": "clip",
+      "fixed": [{"box": [["-grip - 1", "-wall - 1", -1], [-5, 0.5, "width + 1"]]},
+                {"box": [["-grip - 1", "gap - 0.5", -1], [-5, "gap + wall + 1", "width + 1"]]}],
+      "loads": [{"at": {"box": [["reach - wall - 12", -1, -1], ["reach - wall", 1, "width + 1"]]}, "force": [0, -20, 0]}]
+    }]
+  }
+}
