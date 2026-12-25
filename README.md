@@ -5,13 +5,14 @@
 <h1 align="center">Helix</h1>
 
 <p align="center">
-  <strong>A native Mac workspace for long-running tasks with your ChatGPT plan.</strong><br>
-  Start in chat or Terminal. Quit the interface while GPT-6.3 Astra keeps working.
+  <strong>The native agent harness for your Mac.</strong><br>
+  A Rust engine gives GPT-6.3 Astra tools, memory and time to finish. It runs on your ChatGPT plan, without an API key.
 </p>
 
 <p align="center">
   <a href="#build-from-source">Build on macOS</a> ·
   <a href="https://github.com/StanleyJohnss/helix/releases/latest">Latest release</a> ·
+  <a href="#what-you-can-do">What&nbsp;it&nbsp;does</a> ·
   <a href="#try-the-gearbox">Try&nbsp;the&nbsp;gearbox</a> ·
   <a href="docs/README.md">Guides</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
@@ -29,9 +30,23 @@ Helix is [designed for that change of course](docs/product.md).
 - **Tasks keep running when you quit the interface.** A Rust service runs in your macOS login session. When you return, expand **Worked for…** to inspect commands and follow each agent’s work. Press ⌘3 to find a chat waiting for you.
 - **You choose what lands in your project.** By default, Helix edits a working copy of each linked folder. [Review the diff](macos/UI/README.md#working-copies-and-changes), apply selected files or [rewind the chat](macos/UI/README.md#rewind-a-chat) to try another approach.
 
-Astra can use [Bash and Code Mode](crates/worker/README.md), search the web, work in a [browser or Mac app](macos/Browser/README.md) and delegate parts of a task to other agents.
+Astra can use [Bash and Code Mode](crates/worker/README.md), search the web, work in a [browser or Mac app](macos/Browser/README.md) and delegate parts of a task to other agents. Computer Use reads the controls of an app directly, so it doesn’t need a screenshot for every step.
 
-## What’s new in 0.2
+## Light on your Mac, careful with tokens
+
+The engine is written in Rust and the interface in SwiftUI and AppKit. There is no Electron.
+
+| Measured | Result |
+| --- | --- |
+| Engine, idle | **7 MB** of memory and 0% CPU |
+| Engine, interface and wake helper, idle | **94 MB** of memory |
+| Instructions and tool definitions in a short request | **About 8 KB**. Astra looks up the rest when it needs it |
+| MCP reply with a 200-row table | **58% smaller**, from 23.4 to 9.7 KB, because repeated data is sent once |
+| Next request in an ordinary chat | Starts with the whole previous request, so the provider can reuse its cache |
+
+Idle memory comes from [an installed Helix 0.2.0](docs/load.md#idle-memory-of-an-installed-app). The request sizes come from the [token audit](docs/token-audit.md), which used a test model.
+
+## What you can do
 
 | When you have… | Try this |
 | --- | --- |
@@ -39,6 +54,26 @@ Astra can use [Bash and Code Mode](crates/worker/README.md), search the web, wor
 | A folder of incoming reports | [Watch the folder](macos/Planner/README.md#start-on-new-mail-or-a-folder-change) for changes, or start when a Gmail search finds new mail. Write results to a separate folder so the task won’t trigger itself. |
 | A question in another app | Set a [Quick Entry shortcut](macos/UI/README.md#window-and-data-controls) or pass files from [Apple Shortcuts](desktop/README.md#shortcuts-actions). Find an exact message later with ⇧⌘K and export the conversation as Markdown or JSON. |
 | A workflow you repeat | Give subagents [named roles](macos/UI/README.md#agent-types), run your own [hooks](docs/hooks.md) and [sign in to MCP servers](crates/extensions/README.md#sign-in-to-a-remote-server). Press ⇧⌘U to see usage by task and agent. |
+
+### Open documents beside the chat
+
+Word, Excel, PowerPoint and PDF files open next to the conversation. Helix keeps [earlier versions](docs/design/workspace/DESIGN.md), so you can compare two of them or restore an old one.
+
+[![A chat about December invoices beside the open Excel sheet, with the new invoice in the last row and the totals below.](docs/images/documents.png)](docs/images/documents.png)
+
+### Play with an answer
+
+Ask a “what if” question and Astra can reply with a [chart, simulation or small web app](macos/Artifacts/README.md) that works inside the chat.
+
+[![A break-even planner in a chat reply, with sliders for price and customers per month above a bar chart of cash over twelve months.](docs/images/interactive.png)](docs/images/interactive.png)
+
+### Choose a look
+
+Six [themes](docs/design/themes/README.md) change type, shapes, textures and colors together. You can also arrange the sidebar sections and panel tabs.
+
+[![The same chat in the Instrument, Blueprint, Cyberpunk, Gouache, Ledger and Zine themes.](docs/images/themes.png)](docs/images/themes.png)
+
+The screenshots show sample data.
 
 ## Try the gearbox
 
