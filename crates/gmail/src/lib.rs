@@ -7,6 +7,7 @@ mod mail;
 mod watch;
 mod write;
 
+pub use auth::SignInRequired;
 pub use compose::delivery_key;
 pub use watch::NewMail;
 pub use write::{WriteOutcome, unknown_write, write_outcome};
@@ -300,6 +301,14 @@ impl Gmail {
     pub fn help() -> Value {
         help()
     }
+}
+
+/// Whether an error means that the owner has to connect Gmail again.
+pub fn sign_in_required(error: &anyhow::Error) -> bool {
+    error.is::<SignInRequired>()
+        || error
+            .downcast_ref::<api::Rejected>()
+            .is_some_and(|rejected| rejected.status == reqwest::StatusCode::UNAUTHORIZED)
 }
 
 fn access_for(action: &str) -> Result<Access> {

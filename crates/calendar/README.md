@@ -51,7 +51,7 @@ The position, arrivals and file fingerprints live in `calendar_triggers`, `calen
 
 ### New mail
 
-The [Gmail connector](../gmail/README.md#new-mail-for-schedules) checks each active mail trigger about every 60 seconds, only while the bound mailbox is connected. Another mailbox is never read, and the position is kept until the bound one returns. After an error the interval doubles from 60 seconds up to 15 minutes, and the third error in a row is shown on the task.
+The [Gmail connector](../gmail/README.md#new-mail-for-schedules) checks each active mail trigger about every 60 seconds, only while the bound mailbox is connected. Another mailbox is never read, and the position is kept until the bound one returns. After an error the interval doubles from 60 seconds up to 15 minutes, and the third error in a row is shown on the task. If Google no longer accepts the sign-in, the task asks for a new one at once. Signing in again starts a check without waiting.
 
 ### Folder changes
 
@@ -59,7 +59,8 @@ macOS file events ([FSEvents](https://developer.apple.com/documentation/coreserv
 
 - The service compares the whole folder each time it starts, so it finds changes made while it was stopped and does not depend on a stored event position. It also compares every 15 minutes, which covers network volumes that send no events.
 - Subfolders are included. Links are not followed. `.git`, `.DS_Store` and Helix's own data are left out. The limit is 50,000 files.
-- A missing or unreadable folder shows a notice and is tried again every minute. Its files are not reported as deleted.
+- After each comparison the service rests for 20 times as long as it took, and at least 3 seconds. File events do not shorten this pause.
+- A missing, unreadable or too large folder shows a notice and is tried again after a minute or more. A folder that does not answer within 60 seconds also shows a notice, and no second read starts while the first is stuck. Files that cannot be read are not reported as deleted. The task can still be edited.
 - A change that keeps both size and modification time goes unnoticed. A file still being written after 60 seconds can be reported early and then again in the follow-up run. Several versions of one file between two checks are one change.
 - **A task that writes to the folder it watches starts itself again.** Helix cannot tell its own files from others. The single follow-up run and the daily limit bound such a loop. Save results in a different folder.
 

@@ -204,6 +204,23 @@ fn the_daily_limit_holds_arrivals_until_the_next_day_in_the_tasks_zone() -> Resu
 }
 
 #[test]
+fn a_time_from_before_midnight_does_not_reopen_the_previous_day() -> Result<()> {
+    let db = database()?;
+    let task = command(&db, "create", mail(1), NOW)?;
+    let midnight = NOW + 16 * 3600;
+    step(&db, &[], "completed", NOW)?;
+    assert_eq!(step(&db, &["a"], "completed", midnight + 1)?.len(), 1);
+    // A check that read the clock earlier commits late.
+    assert!(step(&db, &["b"], "completed", midnight - 5)?.is_empty());
+    assert!(step(&db, &[], "completed", midnight + 2)?.is_empty());
+    let view = command(&db, "get", task, midnight - 1)?;
+    assert_eq!(view["trigger"]["used_today"], 1);
+    // A clock corrected by weeks must not block the task until then.
+    assert_eq!(step(&db, &[], "completed", NOW - 30 * DAY)?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn pausing_or_changing_the_search_starts_over_and_rejects_a_check_in_flight() -> Result<()> {
     let db = database()?;
     let task = command(&db, "create", mail(20), NOW)?;

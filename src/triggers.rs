@@ -2,7 +2,7 @@
 //! positions and starts the runs. No check makes a model request.
 use crate::*;
 use helix_calendar::{Found, Source, Watched};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::atomic::AtomicBool};
 
 mod folder;
 mod fsevents;
@@ -10,9 +10,11 @@ mod fsevents;
 /// One small Gmail request per mail trigger, plus a search after new mail.
 const MAIL_INTERVAL: i64 = 60;
 const MAIL_BACKOFF: i64 = 900;
-/// Read the folder again even without an event, for volumes that send none.
-const FOLDER_INTERVAL: Duration = Duration::from_secs(900);
-const FOLDER_RETRY: Duration = Duration::from_secs(60);
+/// A dead network volume can block a read forever.
+const SCAN_LIMIT: Duration = Duration::from_secs(60);
+const RESOLVE_LIMIT: Duration = Duration::from_secs(10);
+/// How long the folder loop leaves due work alone while an update waits.
+const DRAIN_PAUSE: Duration = Duration::from_secs(5);
 
 pub const RECONNECT: &str = "Reconnect the Gmail account for this task.";
 const UNREACHABLE: &str = "Could not check Gmail. Helix will retry.";
@@ -22,12 +24,37 @@ const UNREACHABLE: &str = "Could not check Gmail. Helix will retry.";
 pub struct Changes {
     mail: Notify,
     folders: Notify,
+    signed_in: AtomicBool,
+    /// Schedules whose folder is being read, including reads given up on.
+    reading: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Held by the thread that reads a folder, for as long as it is alive.
+struct Reading(Arc<Mutex<HashSet<String>>>, String);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.lock().remove(&self.1);
+    }
 }
 
 impl Changes {
     pub fn notify(&self) {
         self.mail.notify_one();
         self.folders.notify_one();
+    }
+
+    /// Check mail now instead of after the pause that earlier failures earned.
+    pub fn signed_in(&self) {
+        self.signed_in.store(true, Ordering::Release);
+        self.mail.notify_one();
+    }
+
+    fn read(&self, id: &str) -> Option<Reading> {
+        self.reading
+            .lock()
+            .insert(id.to_owned())
+            .then(|| Reading(self.reading.clone(), id.to_owned()))
     }
 }
 
@@ -45,17 +72,45 @@ pub fn connected(app: &Service, expected: Option<&str>) -> bool {
         .is_some_and(|(current, expected)| current.eq_ignore_ascii_case(expected))
 }
 
+/// Use the disk on a separate thread. A stuck volume then blocks neither the
+/// service nor its exit. None if there was no answer in time.
+async fn on_disk<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, reply) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("folder".into())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })
+        .ok()?;
+    tokio::time::timeout(limit, reply).await.ok()?.ok()
+}
+
 /// Store the real folder, so replacing a symlink cannot redirect the trigger.
-pub fn resolve(task: &mut Value) -> Result<()> {
-    if task["trigger"]["type"] == "folder" {
-        let path = Path::new(required(&task["trigger"], "path")?);
-        ensure!(
-            path.is_absolute() && path.is_dir(),
-            "Choose an existing folder to watch."
-        );
-        let real = path.canonicalize()?;
-        task["trigger"]["path"] = json!(real.to_str().context("Choose a UTF-8 path")?);
+/// An edit that keeps the folder also works while it is missing. Never call
+/// this inside a transaction, because the disk may be slow.
+pub async fn resolve(app: &Service, task: &mut Value) -> Result<()> {
+    if task["trigger"]["type"] != "folder" {
+        return Ok(());
     }
+    let path = PathBuf::from(required(&task["trigger"], "path")?);
+    if let Some(id) = task["id"].as_str() {
+        let saved = helix_calendar::command(&app.db.lock(), "get", json!({"id":id}), now())?;
+        if saved["trigger"]["path"] == task["trigger"]["path"] {
+            return Ok(());
+        }
+    }
+    let real = on_disk(RESOLVE_LIMIT, move || {
+        (path.is_absolute() && path.is_dir())
+            .then(|| path.canonicalize().ok())
+            .flatten()
+    })
+    .await
+    .context("The folder is not responding. Try again.")?
+    .context("Choose an existing folder to watch.")?;
+    task["trigger"]["path"] = json!(real.to_str().context("Choose a UTF-8 path")?);
     Ok(())
 }
 
@@ -140,6 +195,9 @@ impl Pace {
 async fn mail(app: &App) {
     let mut pace = Pace::default();
     while !app.shutdown.is_cancelled() {
+        if app.triggers.signed_in.swap(false, Ordering::AcqRel) {
+            pace = Pace::default();
+        }
         check_mail(app, &mut pace, now).await;
         let next = pace.0.values().map(|(at, _)| *at).min();
         let wait = next.map_or(MAIL_INTERVAL, |at| (at - now()).clamp(5, MAIL_INTERVAL));
@@ -181,6 +239,10 @@ async fn check_mail(app: &App, pace: &mut Pace, clock: impl Fn() -> i64) {
                         trouble(app, seen, None)
                     }
                 }
+                Err(error) if helix_gmail::sign_in_required(&error) => {
+                    pace.record(seen.key(), clock(), false);
+                    trouble(app, seen, Some(RECONNECT))
+                }
                 // One lost request is normal after sleep. The cursor stays valid.
                 Err(_) if pace.record(seen.key(), clock(), false) < 3 => Ok(()),
                 Err(_) => trouble(app, seen, Some(UNREACHABLE)),
@@ -211,85 +273,123 @@ async fn new_mail(app: &App, seen: &Watched, at: i64) -> Result<helix_gmail::New
 }
 
 struct Folder {
-    /// Stops the event stream when the trigger ends or changes.
-    _stream: Option<fsevents::Stream>,
-    burst: folder::Burst,
-    /// The next check without any event.
-    fallback: tokio::time::Instant,
+    /// Opened by the first read and stopped when the trigger ends or changes.
+    stream: Arc<Mutex<Option<fsevents::Stream>>>,
+    plan: folder::Plan,
 }
 
 async fn folders(app: &App) {
+    use tokio::time::Instant;
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut open: HashMap<String, Folder> = HashMap::new();
+    // One check for each schedule at a time. A slow folder does not hold up the others.
+    let mut checks = tokio::task::JoinSet::new();
+    let mut checking: HashSet<String> = HashSet::new();
     while !app.shutdown.is_cancelled() {
         let list = watched(app, false);
         open.retain(|key, _| list.iter().any(|seen| seen.key() == key));
+        let mut next = Instant::now() + folder::INTERVAL;
         for seen in &list {
             let Source::Folder { path } = &seen.source else {
                 continue;
             };
-            // Listen first, then read, so no change can fall between the two.
-            // The first read also covers changes made while the service was off.
-            let entry = open.entry(seen.key().to_owned()).or_insert_with(|| {
-                let (sender, key) = (sender.clone(), seen.key().to_owned());
-                Folder {
-                    _stream: fsevents::Stream::new(path, move || {
-                        let _ = sender.send(key.clone());
-                    }),
-                    burst: folder::Burst::default(),
-                    fallback: tokio::time::Instant::now(),
-                }
+            let at = Instant::now();
+            let entry = open.entry(seen.key().to_owned()).or_insert_with(|| Folder {
+                stream: Arc::default(),
+                plan: folder::Plan::new(at),
             });
-            let at = tokio::time::Instant::now();
-            if entry.due() > at || app.updates.draining() {
+            if checking.contains(&seen.id) {
                 continue;
             }
-            entry.burst = folder::Burst::default();
-            let ok = check_folder(app, seen, now()).await.unwrap_or(false);
-            entry.fallback = at + if ok { FOLDER_INTERVAL } else { FOLDER_RETRY };
-        }
-        let next = open
-            .values()
-            .map(Folder::due)
-            .min()
-            .unwrap_or_else(|| tokio::time::Instant::now() + FOLDER_INTERVAL)
             // Work waiting for an update to install must not spin this loop.
-            .max(
-                tokio::time::Instant::now()
-                    + Duration::from_secs(if app.updates.draining() { 5 } else { 0 }),
-            );
+            let draining = app.updates.draining();
+            if entry.plan.due() > at || draining {
+                let pause = if draining {
+                    DRAIN_PAUSE
+                } else {
+                    Duration::ZERO
+                };
+                next = next.min(entry.plan.due().max(at + pause));
+                continue;
+            }
+            entry.plan.start();
+            checking.insert(seen.id.clone());
+            let (app, seen, path) = (app.clone(), seen.clone(), path.clone());
+            let (stream, sender) = (entry.stream.clone(), sender.clone());
+            checks.spawn(async move {
+                let key = seen.key().to_owned();
+                // Listen first, then read, so no change can fall between the two.
+                // The first read also covers changes made while the service was off.
+                let read = move |root: &Path, private: &Path| {
+                    let mut stream = stream.lock();
+                    if stream.is_none() {
+                        *stream = fsevents::Stream::new(&path, move || {
+                            let _ = sender.send(key.clone());
+                        });
+                    }
+                    folder::scan(root, private)
+                };
+                let ok = check_folder(&app, &seen, SCAN_LIMIT, now, read)
+                    .await
+                    .unwrap_or(false);
+                (seen, at.elapsed(), ok)
+            });
+        }
         tokio::select! {
             _ = app.shutdown.cancelled() => break,
             _ = app.triggers.folders.notified() => {}
             _ = tokio::time::sleep_until(next) => {}
+            Some(done) = checks.join_next() => match done {
+                Ok((seen, took, ok)) => {
+                    checking.remove(&seen.id);
+                    if let Some(folder) = open.get_mut(seen.key()) {
+                        folder.plan.finish(Instant::now(), took, ok);
+                    }
+                }
+                Err(error) => {
+                    // Start over instead of leaving a trigger marked as busy.
+                    eprintln!("Unable to check a watched folder: {error}");
+                    checks = tokio::task::JoinSet::new();
+                    checking.clear();
+                    tokio::time::sleep(DRAIN_PAUSE).await;
+                }
+            },
             Some(key) = events.recv() => {
-                let at = tokio::time::Instant::now();
-                if let Some(folder) = open.get_mut(&key) { folder.burst.event(at); }
+                let at = Instant::now();
+                if let Some(folder) = open.get_mut(&key) { folder.plan.event(at); }
                 while let Ok(key) = events.try_recv() {
-                    if let Some(folder) = open.get_mut(&key) { folder.burst.event(at); }
+                    if let Some(folder) = open.get_mut(&key) { folder.plan.event(at); }
                 }
             }
         }
     }
 }
 
-impl Folder {
-    fn due(&self) -> tokio::time::Instant {
-        self.burst
-            .settled()
-            .map_or(self.fallback, |at| at.min(self.fallback))
-    }
-}
-
 /// Compare the folder with its stored fingerprints. False if it is unavailable.
-async fn check_folder(app: &App, seen: &Watched, at: i64) -> Result<bool> {
+/// Past `limit` the read is given up, and no other starts while it is alive.
+async fn check_folder(
+    app: &App,
+    seen: &Watched,
+    limit: Duration,
+    clock: impl Fn() -> i64,
+    read: impl FnOnce(&Path, &Path) -> Result<folder::Scan, &'static str> + Send + 'static,
+) -> Result<bool> {
     let _activity = app.updates.activity()?;
     let Source::Folder { path } = &seen.source else {
         bail!("Expected a folder trigger");
     };
-    let (path, private) = (PathBuf::from(path), app.root.clone());
-    let scan = tokio::task::spawn_blocking(move || folder::scan(&path, &private)).await?;
-    let scan = match scan {
+    let scan = match app.triggers.read(&seen.id) {
+        Some(reading) => {
+            let (path, private) = (PathBuf::from(path), app.root.clone());
+            on_disk(limit, move || {
+                let _reading = reading;
+                read(&path, &private)
+            })
+            .await
+        }
+        None => None,
+    };
+    let scan = match scan.unwrap_or(Err(folder::SLOW)) {
         Ok(scan) => scan,
         Err(problem) => {
             trouble(app, seen, Some(problem))?;
@@ -298,6 +398,8 @@ async fn check_folder(app: &App, seen: &Watched, at: i64) -> Result<bool> {
     };
     let known = helix_calendar::files(&app.db.lock(), &seen.id)?;
     let mut found = folder::compare(known, scan);
+    // The scan can cross midnight, so the run belongs to the time after it.
+    let at = clock();
     if seen.cursor.is_none() {
         // Files already there are the starting point.
         found.count = 0;

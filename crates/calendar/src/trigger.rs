@@ -223,13 +223,22 @@ impl Watch {
         Ok(Some(value))
     }
 
-    /// Automatic runs left on this calendar day of the task's time zone.
-    pub fn allowed(&mut self, now: i64) -> Result<bool> {
+    /// The day the count belongs to and its runs so far. A slightly older time,
+    /// such as one read just before midnight, stays on the day already begun.
+    /// A clock that was wrong by more than a day starts over.
+    fn today(&self, now: i64) -> Result<(String, u32)> {
         let day = self.rule.day(now)?;
-        if self.day != day {
-            self.day = day;
-            self.used = 0;
-        }
+        let ahead = self.day > day && self.day <= self.rule.day(now + 26 * 3600)?;
+        Ok(if ahead || self.day == day {
+            (self.day.clone(), self.used)
+        } else {
+            (day, 0)
+        })
+    }
+
+    /// Whether an automatic run is left today in the task's time zone.
+    pub fn allowed(&mut self, now: i64) -> Result<bool> {
+        (self.day, self.used) = self.today(now)?;
         Ok(self.used < self.spec.daily_limit)
     }
 
@@ -242,8 +251,7 @@ impl Watch {
 
     pub fn view(&self, view: &mut Value, now: i64) -> Result<()> {
         let mut trigger = serde_json::to_value(&self.spec)?;
-        let today = self.day == self.rule.day(now)?;
-        trigger["used_today"] = json!(if today { self.used } else { 0 });
+        trigger["used_today"] = json!(self.today(now)?.1);
         trigger["watching"] = json!(self.cursor.is_some());
         trigger["waiting"] = json!(self.arrivals.as_ref().map_or(0, |a| a.count));
         view["trigger"] = trigger;

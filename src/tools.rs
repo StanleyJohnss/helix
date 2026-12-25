@@ -495,7 +495,7 @@ pub async fn execute_with_preview(
             Ok(data)
         }
         "document" => documents::tool::execute(app, r, id, auth.into_args(), cancel).await,
-        "schedule" => schedule(app, r, id, auth),
+        "schedule" => schedule(app, r, id, auth).await,
         "gmail" => mail(app, r, id, auth, cancel).await,
         "screen" => screen(app, r, id, auth, cancel).await,
         _ => bail!("Unknown tool"),
@@ -1165,27 +1165,27 @@ async fn screen(
 }
 
 // The calendar change, operation ID and receipt commit together.
-fn schedule(app: &App, r: &Run, id: &str, auth: Authorized) -> Result<Value> {
+async fn schedule(app: &App, r: &Run, id: &str, auth: Authorized) -> Result<Value> {
     let args = auth.into_args();
+    let mut request = json!({
+        "title":required(&args,"title")?,"prompt":required(&args,"prompt")?,
+        "wake":args["wake"]==true,"mode":r.mode,"model":r.model,"effort":r.effort,
+        "project":if r.standalone() { calendar::TASK_FOLDER } else { &r.project },
+        "account":r.account,"gmail":r.gmail
+    });
+    if args["trigger"].is_null() {
+        for key in ["zone", "time", "date", "repeat"] {
+            request[key] = json!(required(&args, key)?);
+        }
+    } else {
+        request["trigger"] = args["trigger"].clone();
+        if r.gmail.is_none() {
+            request["gmail"] = json!(triggers::mailbox(app));
+        }
+        triggers::resolve(app, &mut request).await?;
+    }
     let result = app.transaction(|db| {
         r.check_effect(db)?;
-        let mut request = json!({
-            "title":required(&args,"title")?,"prompt":required(&args,"prompt")?,
-            "wake":args["wake"]==true,"mode":r.mode,"model":r.model,"effort":r.effort,
-            "project":if r.standalone() { calendar::TASK_FOLDER } else { &r.project },
-            "account":r.account,"gmail":r.gmail
-        });
-        if args["trigger"].is_null() {
-            for key in ["zone", "time", "date", "repeat"] {
-                request[key] = json!(required(&args, key)?);
-            }
-        } else {
-            request["trigger"] = args["trigger"].clone();
-            if r.gmail.is_none() {
-                request["gmail"] = json!(triggers::mailbox(app));
-            }
-            triggers::resolve(&mut request)?;
-        }
         calendar::check_mode(app, db, "create", &request)?;
         intent(db, r, id, &r.account, &request)?;
         let task = helix_calendar::command(db, "create", request, now())?;

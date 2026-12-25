@@ -697,6 +697,21 @@ async fn check(
     (result, calls.into_iter().map(|(route, _)| route).collect())
 }
 
+#[tokio::test]
+async fn only_a_refused_grant_asks_for_a_new_sign_in() {
+    use reqwest::StatusCode;
+    assert!(sign_in_required(&auth::refresh_failed(
+        StatusCode::BAD_REQUEST
+    )));
+    assert!(!sign_in_required(&auth::refresh_failed(
+        StatusCode::SERVICE_UNAVAILABLE
+    )));
+    for (status, expected) in [(401, true), (403, false), (500, false)] {
+        let (result, _) = check(None, 100, vec![(status, json!({}))]).await;
+        assert_eq!(sign_in_required(&result.unwrap_err()), expected, "{status}");
+    }
+}
+
 fn profile(history: &str) -> (u16, Value) {
     (200, json!({"emailAddress":ACCOUNT,"historyId":history}))
 }

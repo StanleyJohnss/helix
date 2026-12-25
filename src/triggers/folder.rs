@@ -16,8 +16,14 @@ const MAX_FILES: usize = 50_000;
 /// Wait for a pause in the changes, but not forever.
 const QUIET: Duration = Duration::from_secs(3);
 const LONGEST: Duration = Duration::from_secs(60);
+/// Read the folder again even without an event, for volumes that send none.
+pub const INTERVAL: Duration = Duration::from_secs(900);
+const RETRY: Duration = Duration::from_secs(60);
+/// Reading takes at most about a twentieth of the time.
+const REST: u32 = 20;
 
 pub const MISSING: &str = "The watched folder is missing. Restore it or choose another.";
+pub const SLOW: &str = "The watched folder is not responding. Helix will retry.";
 const UNREADABLE: &str = "Helix cannot read the watched folder. Check its permissions.";
 const TOO_LARGE: &str = "The watched folder has over 50,000 files. Choose a smaller one.";
 
@@ -37,17 +43,85 @@ impl Burst {
     }
 }
 
+/// When to read one folder.
+pub struct Plan {
+    burst: Burst,
+    /// No event starts a check before this moment.
+    earliest: Instant,
+    /// The next check without any event.
+    fallback: Instant,
+}
+
+impl Plan {
+    pub fn new(at: Instant) -> Self {
+        Self {
+            burst: Burst::default(),
+            earliest: at,
+            fallback: at,
+        }
+    }
+
+    pub fn event(&mut self, at: Instant) {
+        self.burst.event(at);
+    }
+
+    pub fn due(&self) -> Instant {
+        self.burst
+            .settled()
+            .map_or(self.fallback, |at| at.max(self.earliest).min(self.fallback))
+    }
+
+    /// Events from now on belong to the next check.
+    pub fn start(&mut self) {
+        self.burst = Burst::default();
+    }
+
+    pub fn finish(&mut self, at: Instant, took: Duration, ok: bool) {
+        let rest = (took * REST).clamp(QUIET, INTERVAL);
+        self.fallback = at + if ok { INTERVAL } else { rest.max(RETRY) };
+        self.earliest = if ok { at + rest } else { self.fallback };
+    }
+}
+
 #[derive(Default)]
 pub struct Scan {
     files: HashMap<String, Stamp>,
-    /// Subfolders that exist but could not be read. Their files are unknown,
-    /// not deleted.
+    /// Paths that exist but could not be read. They and everything below them
+    /// are unknown, not deleted.
     unknown: Vec<String>,
+}
+
+fn unavailable(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => MISSING,
+        _ => UNREADABLE,
+    }
+}
+
+/// The device and inode of a folder, so a replaced one is not taken for it.
+fn identity(root: &Path) -> Result<(u64, u64), &'static str> {
+    let meta = root.metadata().map_err(|error| unavailable(&error))?;
+    if meta.is_dir() {
+        Ok((meta.dev(), meta.ino()))
+    } else {
+        Err(MISSING)
+    }
 }
 
 /// Regular files and links below `root`. Links are not followed. Git's own
 /// folder, Finder metadata and Helix's private data are left out.
 pub fn scan(root: &Path, private: &Path) -> Result<Scan, &'static str> {
+    let before = identity(root)?;
+    let scan = walk(root, private)?;
+    // A volume that disappeared halfway leaves a list with files missing.
+    if identity(root)? == before {
+        Ok(scan)
+    } else {
+        Err(MISSING)
+    }
+}
+
+fn walk(root: &Path, private: &Path) -> Result<Scan, &'static str> {
     let mut scan = Scan::default();
     let mut folders = vec![PathBuf::new()];
     while let Some(folder) = folders.pop() {
@@ -55,25 +129,18 @@ pub fn scan(root: &Path, private: &Path) -> Result<Scan, &'static str> {
         let entries = match place.read_dir() {
             Ok(entries) => entries,
             Err(error) if folder.as_os_str().is_empty() => {
-                return Err(match error.kind() {
-                    ErrorKind::NotFound | ErrorKind::NotADirectory => MISSING,
-                    _ => UNREADABLE,
-                });
+                return Err(unavailable(&error));
             }
             // Removed since its parent was listed.
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(_) => {
-                scan.unknown.push(format!("{}/", folder.to_string_lossy()));
+                scan.unknown.push(folder.to_string_lossy().into_owned());
                 continue;
             }
         };
         for entry in entries {
             let Ok(entry) = entry else {
-                scan.unknown.push(if folder.as_os_str().is_empty() {
-                    String::new()
-                } else {
-                    format!("{}/", folder.to_string_lossy())
-                });
+                scan.unknown.push(folder.to_string_lossy().into_owned());
                 break;
             };
             let name = entry.file_name();
@@ -81,7 +148,14 @@ pub fn scan(root: &Path, private: &Path) -> Result<Scan, &'static str> {
                 continue;
             }
             let path = folder.join(&name);
-            let Ok(meta) = entry.metadata() else { continue };
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(_) => {
+                    scan.unknown.push(path.to_string_lossy().into_owned());
+                    continue;
+                }
+            };
             if meta.is_dir() {
                 if root.join(&path) != private {
                     folders.push(path);
@@ -122,7 +196,12 @@ pub fn compare(mut known: HashMap<String, Stamp>, scan: Scan) -> Found {
             None => added.push((path, stamp)),
         }
     }
-    known.retain(|path, _| !scan.unknown.iter().any(|prefix| path.starts_with(prefix)));
+    known.retain(|path, _| {
+        !scan
+            .unknown
+            .iter()
+            .any(|unread| Path::new(path).starts_with(unread))
+    });
     let mut gone: HashMap<Stamp, String> = HashMap::new();
     for (path, stamp) in known {
         found.files.push((path.clone(), None));
@@ -163,5 +242,57 @@ mod tests {
             burst.event(start + Duration::from_secs(second));
         }
         assert_eq!(burst.settled(), Some(start + LONGEST));
+    }
+
+    #[test]
+    fn events_wait_out_a_failed_or_slow_check() {
+        let start = Instant::now();
+        let mut plan = Plan::new(start);
+        assert_eq!(plan.due(), start);
+        plan.finish(start, Duration::from_millis(10), true);
+        plan.event(start);
+        assert_eq!(plan.due(), start + QUIET);
+        plan.start();
+        plan.finish(start, Duration::from_secs(2), true);
+        assert_eq!(plan.due(), start + INTERVAL);
+        plan.event(start);
+        assert_eq!(plan.due(), start + Duration::from_secs(40));
+        plan.finish(start, Duration::from_secs(1), false);
+        assert_eq!(plan.due(), start + RETRY);
+        plan.finish(start, Duration::from_secs(100), false);
+        assert_eq!(plan.due(), start + INTERVAL);
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_are_not_deletions() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/kept"), "x").unwrap();
+        fs::write(root.join("subject"), "x").unwrap();
+        let known = scan(root, Path::new("/none")).unwrap().files;
+        assert_eq!(known.len(), 2);
+        // Listing the folder still works, but not reading its entries.
+        fs::set_permissions(root.join("sub"), PermissionsExt::from_mode(0o444)).unwrap();
+        fs::remove_file(root.join("subject")).unwrap();
+        let after = scan(root, Path::new("/none"));
+        fs::set_permissions(root.join("sub"), PermissionsExt::from_mode(0o755)).unwrap();
+        let after = after.unwrap();
+        assert_eq!(after.unknown, ["sub/kept"]);
+        let found = compare(known, after);
+        assert_eq!(found.items, [json!({"path":"subject","change":"removed"})]);
+    }
+
+    #[test]
+    fn a_replaced_folder_is_another_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let before = identity(&root).unwrap();
+        std::fs::rename(&root, tmp.path().join("away")).unwrap();
+        assert_eq!(identity(&root), Err(MISSING));
+        std::fs::create_dir(&root).unwrap();
+        assert_ne!(identity(&root), Ok(before));
     }
 }

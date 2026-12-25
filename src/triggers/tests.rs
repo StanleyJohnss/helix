@@ -184,7 +184,7 @@ fn checks_keep_a_steady_pace_and_back_off_after_failures() {
 
 async fn inspect(app: &App, at: i64) -> Result<bool> {
     let seen = watched(app, false).remove(0);
-    check_folder(app, &seen, at).await
+    check_folder(app, &seen, SCAN_LIMIT, || at, folder::scan).await
 }
 
 /// Arrivals of the newest run, which then finishes.
@@ -260,7 +260,20 @@ async fn a_folder_reports_saves_renames_and_changes_made_while_the_service_was_o
     let away = root.join("away");
     fs::rename(&inbox, &away)?;
     assert!(!inspect(&app, at + 5).await?);
-    assert_eq!(get(&app, &task).await?["blocked"], folder::MISSING);
+    let view = get(&app, &task).await?;
+    assert_eq!(view["blocked"], folder::MISSING);
+    // The owner can still edit the task, but not choose another missing folder.
+    let mut edit = json!({"id":task["id"],"revision":view["revision"],"project":view["project"],
+        "title":"Renamed","trigger":{"type":"folder","path":inbox,"daily_limit":5}});
+    let edited = commands::handle(&app, "schedule.update", &edit, &uuid()).await?;
+    assert_eq!(edited["trigger"]["daily_limit"], 5);
+    edit["revision"] = edited["revision"].clone();
+    edit["trigger"]["path"] = json!(root.join("nowhere"));
+    assert!(
+        commands::handle(&app, "schedule.update", &edit, &uuid())
+            .await
+            .is_err()
+    );
     fs::rename(&away, &inbox)?;
     assert!(inspect(&app, at + 6).await?);
     assert!(get(&app, &task).await?["blocked"].is_null());
@@ -297,6 +310,64 @@ async fn changes_to_one_file_during_a_run_are_one_entry_in_the_follow_up() -> Re
     assert_eq!(take(&app)?, json!([{"path":"b","change":"added"}]));
     calendar::tick_at(&app, at + 11)?;
     assert_eq!(scheduled(&app)?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_folder_that_never_answers_is_read_once_and_holds_nothing_up() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let (inbox, data) = (root.join("inbox"), root.join("data"));
+    fs::create_dir(&inbox)?;
+    fs::create_dir(&data)?;
+    let app = Service::open(data, true).await?;
+    let task = create(
+        &app,
+        json!({"account":"fixture","title":"Inbox","prompt":"Sort the inbox.",
+            "trigger":{"type":"folder","path":inbox}}),
+    )
+    .await?;
+    let seen = || watched(&app, false).remove(0);
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let hang = move |root: &Path, private: &Path| {
+        let _ = blocked.recv();
+        folder::scan(root, private)
+    };
+    // No time to answer, so the check gives up while its thread is stuck.
+    assert!(!check_folder(&app, &seen(), Duration::ZERO, now, hang).await?);
+    assert_eq!(get(&app, &task).await?["blocked"], folder::SLOW);
+    let second = |_: &Path, _: &Path| -> Result<folder::Scan, &'static str> {
+        panic!("A second read started")
+    };
+    assert!(!check_folder(&app, &seen(), SCAN_LIMIT, now, second).await?);
+    release.send(())?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !app.triggers.reading.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(inspect(&app, now()).await?);
+    assert!(get(&app, &task).await?["blocked"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_sign_in_asks_the_owner_to_reconnect_at_once() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let task = create(&app, mail_task()).await?;
+    let mail = app.root.join("fixture-mail.json");
+    fs::write(&mail, "\"signed out\"")?;
+    check(&app, now()).await;
+    assert_eq!(get(&app, &task).await?["blocked"], RECONNECT);
+    // Another failure is not a reason to reconnect.
+    fs::write(&mail, "broken")?;
+    let mut pace = Pace::default();
+    for n in 0..3 {
+        check_mail(&app, &mut pace, || now() + n * MAIL_BACKOFF).await;
+    }
+    assert_eq!(get(&app, &task).await?["blocked"], UNREACHABLE);
     Ok(())
 }
 

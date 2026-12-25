@@ -81,7 +81,7 @@ An idle mailbox uses about 2,900 units a day per trigger. Google allows 6,000 un
 - Drafts and mail sent from the account do not count, unless it also lands in the inbox.
 - Search can lag behind history, so an unmatched new message is searched again for 5 minutes. A message that starts to match later, for example after you add a label, does not start a run.
 - If Google has dropped the history position, usually after a week or more, the check goes through the newest 200 matches received since 10 minutes before the last check. It skips messages it reported before. Mail beyond that is not reported.
-- A message imported with an old date is found only among the newest 1,000 matches.
+- The search reads the newest 1,000 matches. A new message with more than that many newer matches above it is missed, for example one imported with an old date or one from a large backlog.
 
 ### Draft and send
 

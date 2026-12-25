@@ -72,10 +72,11 @@ fn message(text: &str, phase: &str) -> Value {
 /// A local stand-in for one mailbox check. Tests and the fixture app list
 /// messages in `fixture-mail.json`, and `match` stands for the Gmail search.
 pub fn new_mail(app: &App, cursor: Option<&Value>, at: i64) -> Result<helix_gmail::NewMail> {
-    let messages: Vec<Value> = match std::fs::read(app.root.join("fixture-mail.json")) {
-        Ok(raw) => serde_json::from_slice(&raw)?,
-        Err(_) => vec![],
-    };
+    let raw = std::fs::read(app.root.join("fixture-mail.json")).unwrap_or(b"[]".into());
+    if raw == b"\"signed out\"" {
+        bail!(helix_gmail::SignInRequired);
+    }
+    let messages: Vec<Value> = serde_json::from_slice(&raw)?;
     let seen = cursor.map_or(messages.len(), |c| c["at"].as_u64().unwrap_or(0) as usize);
     let items: Vec<Value> = messages[seen.min(messages.len())..]
         .iter()

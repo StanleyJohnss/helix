@@ -84,6 +84,15 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     {
         return account(app, kind, op, a).await;
     }
+    // Disk access stays outside the transaction. Its error waits until a retried
+    // command had the chance to return its receipt.
+    let mut task = Value::Null;
+    let resolved = if matches!(cmd, "schedule.create" | "schedule.update") {
+        task = a.clone();
+        triggers::resolve(app, &mut task).await
+    } else {
+        Ok(())
+    };
     let mut cancel = vec![];
     let mut retired = vec![];
     let value = app.transaction(|db| {
@@ -155,13 +164,11 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             }
             _ if cmd.starts_with("schedule.") => {
                 let op = &cmd[9..];
-                let mut task;
                 let a = if matches!(op, "create" | "update") {
-                    task = a.clone();
+                    resolved?;
                     if op == "create" && a["project"].is_null() {
                         task["project"] = json!(calendar::TASK_FOLDER);
                     }
-                    triggers::resolve(&mut task)?;
                     &task
                 } else {
                     a
@@ -372,6 +379,9 @@ async fn account(app: &App, kind: &str, op: &str, a: &Value) -> Result<Value> {
     app.changed();
     app.schedule.notify_one();
     app.triggers.notify();
+    if (kind, op) == ("gmail", "login") {
+        app.triggers.signed_in();
+    }
     result
 }
 
