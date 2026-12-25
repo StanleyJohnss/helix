@@ -299,6 +299,7 @@ import SwiftUI
         .onTapGesture { model.selection = file.path }
         .contextMenu {
             Button("Open in Panel") { open(file) }
+            Divider()
             Button("Discard…", role: .destructive) { discarding = file }
                 .disabled(model.loading || !session.connected)
         }

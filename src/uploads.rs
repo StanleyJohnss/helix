@@ -193,9 +193,6 @@ pub fn record(
     } else if !files.is_empty() {
         parts.push(json!({"type":"input_text","text":"Attachments"}));
     }
-    if !selected.is_empty() {
-        parts.push(json!({"type":"input_text","text":documents::context::render(selected)}));
-    }
     // Keep upload labels next to their bodies. Replay uses the source ID to
     // compact and restore an individual body without losing user instructions.
     for (index, item) in files.iter().enumerate() {
@@ -236,6 +233,10 @@ pub fn record(
     }
     for item in files.iter().filter(|item| item.body.is_none()) {
         parts.push(json!({"type":"input_text","text":format!("Selected folder on this Mac: {}",item.path.display())}));
+    }
+    // Selections follow the attachments, whose bodies replay finds by position.
+    if !selected.is_empty() {
+        parts.push(json!({"type":"input_text","text":documents::context::render(selected)}));
     }
     let mut item = json!({"role":"user"});
     item["content"] = Value::Array(parts);

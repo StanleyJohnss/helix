@@ -286,7 +286,12 @@ impl Memory<'_> {
                         .as_i64()
                         .context("Specify a revision to restore.")?
                 };
-                let restored = self.version(Some(number))?;
+                // A rewind can leave the earlier revision in the other chat.
+                let restored = self.version(Some(number)).with_context(|| {
+                    format!(
+                        "Revision {number} is not in this chat. Set the note or evidence instead."
+                    )
+                })?;
                 unavailable = restored.unavailable;
                 if operation == "undo" {
                     parent = restored.parent;

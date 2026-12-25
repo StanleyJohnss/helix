@@ -198,10 +198,12 @@ fn effects(db: &Connection, runs: &[String]) -> Result<Vec<Value>> {
         "SELECT json_object('kind',step,'count',count(*),'outcome','done') FROM (
            SELECT CASE json_extract(data,'$.tool') WHEN 'screen' THEN 'browser or Mac control step'
              WHEN 'schedule' THEN 'scheduled task change' WHEN 'extensions' THEN 'extension call'
+             WHEN 'document' THEN 'reply to a document comment'
              WHEN 'web_search' THEN 'web search' ELSE 'shell command' END AS step
            FROM events WHERE run IN (SELECT value FROM json_each(?))
              AND ((kind='tool' AND json_extract(data,'$.tool') IN ('screen','schedule','extensions'))
                OR (kind='tool' AND json_extract(data,'$.tool')='workspace' AND json_extract(data,'$.command') IS NOT NULL)
+               OR (kind='tool' AND json_extract(data,'$.tool')='document' AND json_extract(data,'$.op')='reply')
                OR (kind='activity' AND json_extract(data,'$.tool')='web_search'))
          ) GROUP BY step",
         [&ids],
