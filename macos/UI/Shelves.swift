@@ -22,8 +22,15 @@ import SwiftUI
         fileprivate(set) var shown: Bool
         fileprivate(set) var height: CGFloat
         @ObservationIgnored fileprivate var measured = false
+        @ObservationIgnored fileprivate var width: CGFloat = 0
+        /// It just came back and may turn out taller or shorter than its place.
+        @ObservationIgnored fileprivate var returned = false
+        /// Something in it was opened or changed, which a new view would forget.
+        @ObservationIgnored var kept = false
         /// On screen now, and where in the transcript.
         @ObservationIgnored fileprivate var frame: CGRect?
+        /// The view that is on screen. SwiftUI can remove an old one after it made the next.
+        @ObservationIgnored fileprivate weak var holder: AnyObject?
         @ObservationIgnored fileprivate let content: Int
 
         fileprivate init(content: Int, estimate: CGFloat, shown: Bool) {
@@ -40,11 +47,11 @@ import SwiftUI
     /// Room left for parts at the end of a chat that is being opened.
     /// Nothing is held back once it is on screen.
     private var room: [String: CGFloat]?
+    /// The chat view that shows them now.
+    private weak var owner: AnyObject?
     private var checking = false
+    private var resized: TimeInterval = -1
     private var filling: Task<Void, Never>?
-
-    /// VoiceOver reads the whole chat, so then every part stays.
-    static var useful: Bool { !NSWorkspace.shared.isVoiceOverEnabled }
 
     /// `rows` are the answers from the last to the first, with their length.
     func open(_ rows: [(id: String, text: String)], viewport: CGFloat) {
@@ -58,13 +65,20 @@ import SwiftUI
         self.room = room
     }
 
-    /// The first frame is up.
-    func opened() {
-        room = [:]
-        fill()
+    func opened(by owner: AnyObject) {
+        self.owner = owner
+        // After the first frame.
+        DispatchQueue.main.async { [weak self, weak owner] in
+            guard let self, let owner, self.owner === owner else { return }
+            self.room = [:]
+            self.fill()
+        }
     }
 
-    func close() {
+    /// A change of theme makes a new view of the chat before the old one goes.
+    func close(by owner: AnyObject) {
+        guard self.owner === owner else { return }
+        self.owner = nil
         filling?.cancel()
         filling = nil
         room = nil
@@ -86,32 +100,43 @@ import SwiftUI
         if let part = parts[key], part.content == content { return part }
         let shown = room?[key.row].map { after < $0 } ?? true
         let part = Part(content: content, estimate: estimate, shown: shown)
+        part.kept = parts[key]?.kept ?? false
         parts[key] = part
         return part
     }
 
-    fileprivate func placed(_ part: Part, _ frame: CGRect) {
-        let old = part.frame
+    fileprivate func placed(_ part: Part, _ frame: CGRect, for holder: AnyObject) {
+        let old = part.holder === holder ? part.frame : nil
         part.frame = frame
+        part.holder = holder
         if part.shown {
             let before = part.height
             if part.height != frame.height { part.height = frame.height }
             part.measured = true
+            part.width = frame.width
             // Text above the reader turned out taller or shorter than thought.
-            if let old, old.width == frame.width, let monitor, let change = Optional(frame.height - before), abs(change) > 0.5,
-               filling != nil, old.maxY <= monitor.reading.minY + 1, monitor.reading.maxY < monitor.bounds.height - change - 1 {
+            if part.returned, let old, old.width == frame.width, let monitor, case let change = frame.height - before, abs(change) > 0.5,
+               old.maxY <= monitor.reading.minY + 1, monitor.reading.maxY < monitor.bounds.height - change - 1 {
                 monitor.scroll(to: monitor.reading.minY + change)
                 settled?()
             }
+            part.returned = false
+        } else if part.measured, part.width != frame.width {
+            // The window had another width when this chat was last open.
+            part.measured = false
+            if room == [:] { fill() }
         }
         if let old, old.width != frame.width {
             // Text wraps elsewhere now.
+            resized = ProcessInfo.processInfo.systemUptime
             for part in parts.values where !part.shown { part.shown = true; part.measured = false }
         }
         check()
     }
 
-    fileprivate func removed(_ part: Part) { part.frame = nil }
+    fileprivate func removed(_ part: Part, from holder: AnyObject) {
+        if part.holder === holder { part.frame = nil }
+    }
 
     private func check() {
         guard !checking else { return }
@@ -130,15 +155,21 @@ import SwiftUI
         guard reading.height > 0 else { return }
         let near = reading.insetBy(dx: -.greatestFiniteMagnitude / 4, dy: -reading.height)
         let far = reading.insetBy(dx: -.greatestFiniteMagnitude / 4, dy: -reading.height * 2)
-        let cull = Self.useful
+        // While the window changes its size, places are only good for one frame.
+        let still = ProcessInfo.processInfo.systemUptime - resized > 0.5
         for part in parts.values {
             guard let frame = part.frame else { continue }
             if !part.shown {
-                if !cull || frame.maxY > near.minY && frame.minY < near.maxY { part.shown = true }
-            } else if cull, part.measured, frame.maxY < far.minY || frame.minY > far.maxY {
+                if frame.maxY > near.minY && frame.minY < near.maxY { show(part) }
+            } else if still, part.measured, !part.kept, frame.maxY < far.minY || frame.minY > far.maxY {
                 part.shown = false
             }
         }
+    }
+
+    private func show(_ part: Part) {
+        part.returned = true
+        part.shown = true
     }
 
     /// Measure what the first frame left out, from the end up.
@@ -151,7 +182,7 @@ import SwiftUI
                 let next = self.parts.values.filter { !$0.measured && !$0.shown && $0.frame != nil }
                     .max { $0.frame!.maxY < $1.frame!.maxY }
                 guard let next else { self.filling = nil; return }
-                next.shown = true
+                self.show(next)
             }
         }
     }
@@ -160,6 +191,8 @@ import SwiftUI
 extension EnvironmentValues {
     /// The answer's row in a chat that holds back distant parts.
     @Entry var helixShelf: HelixShelf?
+    /// The part of the answer around this view.
+    @Entry var helixShelfPart: HelixShelves.Part?
 }
 
 struct HelixShelf: Equatable {
@@ -171,16 +204,22 @@ struct HelixShelf: Equatable {
 
 /// A part of an answer, or its empty place.
 struct HelixShelfPart<Content: View>: View {
+    private final class Holder {}
+
     let shelves: HelixShelves
     let part: HelixShelves.Part
     @ViewBuilder let content: () -> Content
+    @State private var holder = Holder()
+    /// VoiceOver reads the whole chat, so then every part stays.
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     var body: some View {
         Group {
-            if part.shown { content() }
+            if part.shown || voiceOver { content().environment(\.helixShelfPart, part) }
             else { Color.clear.frame(height: part.height).accessibilityHidden(true) }
         }
-        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named("transcript")) }) { shelves.placed(part, $0) }
-        .onDisappear { shelves.removed(part) }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named("transcript")) }) { shelves.placed(part, $0, for: holder) }
+        .onDisappear { shelves.removed(part, from: holder) }
     }
 }

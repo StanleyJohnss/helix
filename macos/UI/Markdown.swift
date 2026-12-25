@@ -87,11 +87,11 @@ private struct MarkdownAnswer: View, Equatable {
         var sections: [MarkdownSection]
 
         var height: CGFloat { sections.reduce(0) { $0 + $1.block.height } }
-        /// Text of the same length and place takes the same room or is measured again.
+        /// The same text in the same type takes the same room.
         var content: Int {
             var hasher = Hasher()
             for section in sections { section.block.sum(into: &hasher) }
-            hasher.combine(sections.first?.type.size)
+            hasher.combine(sections.first?.type)
             return hasher.finalize()
         }
     }
@@ -341,6 +341,7 @@ private struct MarkdownActions: View {
 struct HelixCodeBlock: View {
     @Environment(\.helixType) private var type
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.helixShelfPart) private var part
     @State private var wrap = false
     let language: String
     let source: String
@@ -380,6 +381,7 @@ struct HelixCodeBlock: View {
                 if overflow {
                     HelixIconButton(wrap ? "arrow.left.and.right" : "return",
                                     wrap ? "Scroll long lines" : "Wrap long lines", size: 24) {
+                        part?.kept = true
                         wrap.toggle()
                     }
                 }

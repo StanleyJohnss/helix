@@ -3,7 +3,7 @@ import CoreText
 import SwiftUI
 
 /// Chat text size is independent of the layout of sidebars and controls.
-struct HelixTypography: Equatable {
+struct HelixTypography: Hashable {
     static let normal = 14
     static let sizes = 13...22
     var size = CGFloat(normal)
