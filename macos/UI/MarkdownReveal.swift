@@ -140,29 +140,6 @@ struct MarkdownInk: View {
 @available(macOS 15.0, *)
 extension MarkdownReveal: TextAttribute {}
 
-extension MarkdownReveal {
-    /// Whether this Mac shows the fade. macOS 26.6 paints selectable text in
-    /// full whatever its renderer draws. The letters appear at once, and a fade
-    /// only thickens them while updating the chat 60 times a second. Check that
-    /// a letter disappears when its renderer draws nothing.
-    @MainActor static let drawn: Bool = {
-        guard #available(macOS 15.0, *) else { return true }
-        let host = NSHostingView(rootView: Text(verbatim: "a").textRenderer(NoInk()).textSelection(.enabled))
-        host.frame = CGRect(x: 0, y: 0, width: 20, height: 20)
-        host.layoutSubtreeIfNeeded()
-        guard let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return true }
-        host.cacheDisplay(in: host.bounds, to: image)
-        return !(0..<image.pixelsWide).contains { x in
-            (0..<image.pixelsHigh).contains { y in (image.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.1 }
-        }
-    }()
-}
-
-@available(macOS 15.0, *)
-private struct NoInk: TextRenderer {
-    func draw(layout: Text.Layout, in context: inout GraphicsContext) {}
-}
-
 @available(macOS 15.0, *)
 private struct InkRenderer: TextRenderer {
     let date: Date
