@@ -16,6 +16,15 @@ extension Dictionary where Key == String, Value == Any {
         guard let value = self[key], !(value is NSNull) else { return nil }
         return value
     }
+
+    func screenPoint() throws -> CGPoint {
+        guard let x = self["x"] as? NSNumber, let y = self["y"] as? NSNumber,
+              CFGetTypeID(x) != CFBooleanGetTypeID(), CFGetTypeID(y) != CFBooleanGetTypeID(),
+              x.doubleValue.isFinite, y.doubleValue.isFinite else {
+            throw HelixBrowserError("Specify numbers for x and y.")
+        }
+        return CGPoint(x: x.doubleValue, y: y.doubleValue)
+    }
 }
 
 // Only locally encoded bytes can go directly between JSON string quotes.

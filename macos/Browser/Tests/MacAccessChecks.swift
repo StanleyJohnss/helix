@@ -109,6 +109,10 @@ struct MacAccessChecks {
     }
 
     private static func input() throws {
+        // JSON false bridges to NSNumber zero. It must not produce an edge click.
+        let invalid: [String: Any] = ["x": NSNumber(value: false), "y": 20]
+        try require((try? invalid.screenPoint()) == nil, "A boolean produced a click coordinate")
+
         func layout(_ id: String) throws -> Data {
             let filter = [kTISPropertyInputSourceID as String: "com.apple.keylayout." + id] as CFDictionary
             guard let sources = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],

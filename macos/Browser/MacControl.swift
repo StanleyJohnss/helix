@@ -336,11 +336,11 @@ final class HelixMacControl {
     }
 
     private func point(_ request: [String: Any], in frame: CGRect) throws -> CGPoint {
-        guard let x = request["x"] as? NSNumber, let y = request["y"] as? NSNumber,
-              x.doubleValue >= 0, y.doubleValue >= 0, x.doubleValue < frame.width, y.doubleValue < frame.height else {
+        let offset = try request.screenPoint()
+        guard CGRect(origin: .zero, size: frame.size).contains(offset) else {
             throw HelixBrowserError("Specify x and y in points from the top left of the window.")
         }
-        return CGPoint(x: frame.minX + x.doubleValue, y: frame.minY + y.doubleValue)
+        return CGPoint(x: frame.minX + offset.x, y: frame.minY + offset.y)
     }
 
     // Hit-test the intended process. A sheet or a panel in the same app
