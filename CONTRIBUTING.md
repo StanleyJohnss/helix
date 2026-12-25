@@ -59,6 +59,7 @@ Besides the [build requirements](README.md#build-from-source), the checks use
 Choose the checks that match your change.
 
 - For Rust changes, start with `cargo fmt --all -- --check` and run the relevant tests from the [verification log](docs/progress.md#reproduce).
+- When you change a parser of mail, documents, service messages or replies, run `scripts/fuzz.sh`. It is seeded: a failure names the case to replay.
 - For the desktop app, use `scripts/build.sh --fixture --release` and the matching [isolated checks](desktop/README.md#isolated-checks). Use sample accounts and disposable data for tests that could change mail, files, credentials or schedules.
 - For documentation, check the rendered page, links and commands. Describe what you actually verified and where you used fixtures.
 

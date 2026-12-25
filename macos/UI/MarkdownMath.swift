@@ -39,13 +39,18 @@ indirect enum MarkdownMath: Equatable {
             guard index + count <= input.count else { return false }
             return text.withUTF8Buffer { bytes in (0..<count).allSatisfy { input[index + $0].value == UInt32(bytes[$0]) } }
         }
+        // Where the last search for each closer gave up. A later one that starts
+        // before that point cannot succeed, and repeating it is quadratic.
+        var gaveUp: [String: Int] = [:]
         func close(_ mark: StaticString, from start: Int, lines: Bool) -> Int? {
+            if let end = gaveUp[mark.description], start <= end { return nil }
             var j = start
             while j < input.count {
                 if has(mark, at: j) { return j }
-                if input[j] == "`" || (!lines && input[j] == "\n" && j + 1 < input.count && input[j + 1] == "\n") { return nil }
+                if input[j] == "`" || (!lines && input[j] == "\n" && j + 1 < input.count && input[j + 1] == "\n") { break }
                 j += input[j] == "\\" && !has(mark, at: j) ? 2 : 1
             }
+            gaveUp[mark.description] = j
             return nil
         }
         func take(_ start: Int, _ body: Range<Int>, _ end: Int, display: Bool) {
@@ -116,20 +121,36 @@ indirect enum MarkdownMath: Equatable {
     static func insert(_ spans: [Span], next: inout Int, in text: inout AttributedString) -> String? {
         let marks = [Character(mark), Character(fill)]
         var alone: String?
-        while let start = text.characters.firstIndex(of: marks[0]), next < spans.count {
+        // One pass: a long paragraph can hold hundreds of formulas.
+        var result = AttributedString()
+        var cursor = text.startIndex
+        var replaced = false
+        // A citation mark can stand inside a placeholder and leave a part of
+        // it behind, which is dropped.
+        func keep(_ end: AttributedString.Index) {
+            var from = cursor
+            while replaced, let rest = text[from..<end].characters.firstIndex(of: marks[1]) {
+                result.append(AttributedString(text[from..<rest]))
+                from = text.characters.index(after: rest)
+            }
+            result.append(AttributedString(text[from..<end]))
+        }
+        while next < spans.count, let start = text[cursor...].characters.firstIndex(of: marks[0]) {
             var end = text.characters.index(after: start)
             while end < text.endIndex, text.characters[end] == marks[1] { end = text.characters.index(after: end) }
             let span = spans[next]
             next += 1
-            if span.display, start == text.startIndex, text.characters[end...].allSatisfy(\.isWhitespace) { alone = span.source }
+            keep(start)
+            if span.display, result.characters.isEmpty, text.characters[end...].allSatisfy(\.isWhitespace) { alone = span.source }
             var formula = parse(span.source).inline()
             if let link = text[start..<end].runs.first?.link { formula.link = link }
-            text.replaceSubrange(start..<end, with: formula)
-            // A citation mark can stand inside a placeholder.
-            while let rest = text.characters.firstIndex(where: { $0 == marks[1] }),
-                  rest < (text.characters.firstIndex(of: marks[0]) ?? text.endIndex) {
-                text.removeSubrange(rest..<text.characters.index(after: rest))
-            }
+            result.append(formula)
+            cursor = end
+            replaced = true
+        }
+        if replaced {
+            keep(text.endIndex)
+            text = result
         }
         return alone
     }
@@ -337,7 +358,7 @@ indirect enum MarkdownMath: Equatable {
                 if i < input.count, input[i] == "&" { i += 1; continue }
                 if peek("\\\\") {
                     i += 2
-                    if i < input.count, input[i] == "[" { while i < input.count, input[i] != "]" { i += 1 }; i += 1 }
+                    if i < input.count, input[i] == "[" { while i < input.count, input[i] != "]" { i += 1 }; i = min(i + 1, input.count) }
                     rows.append([])
                     continue
                 }

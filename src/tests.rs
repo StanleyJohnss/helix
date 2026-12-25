@@ -3572,3 +3572,5 @@ fn stopping_finishes_a_store_but_does_not_wait_for_a_prompt() {
     wind_down(waiting, start);
     assert!(start.elapsed() < Duration::from_secs(4));
 }
+
+mod fuzz;

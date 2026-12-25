@@ -1063,3 +1063,5 @@ async fn a_failed_check_and_a_different_mailbox_report_nothing() {
     .await;
     assert_eq!(again.unwrap().count, 1);
 }
+
+mod fuzz;

@@ -412,7 +412,8 @@ private final class LocalWire: @unchecked Sendable {
         if lock.withLock({ cancelled }) { throw CancellationError() }
         for part in parts { try write(part, to: fd) }
         let response = try readReply(fd)
-        guard let body = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
+        guard Self.decodable(response),
+              let body = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
               let ok = body["ok"] as? Bool else { throw LinkError.invalid }
         if !ok { throw LinkError.service(body["error"] as? String ?? "The service declined this request.") }
         guard let result = body["data"] else { throw LinkError.invalid }
@@ -470,6 +471,31 @@ private final class LocalWire: @unchecked Sendable {
               let directory = canonicalPath(executable.deletingLastPathComponent()),
               String(cString: path) == directory + "/helix-service" else {
             throw LinkError.peer
+        }
+    }
+
+    /// JSONSerialization recurses per level and overflows this thread's stack
+    /// before its own limit of 512. The service reads at most 128 levels.
+    private static func decodable(_ data: Data) -> Bool {
+        data.withUnsafeBytes { bytes in
+            var depth = 0, quoted = false, escaped = false
+            for byte in bytes {
+                if escaped {
+                    escaped = false
+                } else if quoted {
+                    if byte == UInt8(ascii: "\\") { escaped = true } else if byte == UInt8(ascii: "\"") { quoted = false }
+                } else {
+                    switch byte {
+                    case UInt8(ascii: "\""): quoted = true
+                    case UInt8(ascii: "["), UInt8(ascii: "{"):
+                        depth += 1
+                        if depth > 256 { return false }
+                    case UInt8(ascii: "]"), UInt8(ascii: "}"): depth -= 1
+                    default: break
+                    }
+                }
+            }
+            return true
         }
     }
 

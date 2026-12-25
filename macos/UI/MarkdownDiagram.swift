@@ -75,8 +75,10 @@ enum MarkdownDiagram: Equatable {
             ("(((", ")))", .circle), ("((", "))", .circle), ("([", "])", .pill), ("[[", "]]", .box), ("[(", ")]", .cylinder), ("{{", "}}", .hexagon),
             ("[/", "/]", .box), ("[\\", "\\]", .box), ("[/", "\\]", .box), ("[\\", "/]", .box), ("[", "]", .box), ("(", ")", .round), ("{", "}", .diamond), (">", "]", .box)
         ]
+        // A label ends on a visible character and a dotted arrow starts at the
+        // first of its dots, so long runs of spaces or dots are read once.
         static let link = try! NSRegularExpression(pattern:
-            #"^\s*(<|x|o)?(?:(--|==|-\.)\s*([^\s>|.=-][^|]*?)\s*(-{2,}|={2,}|\.{1,}-)(>|x(?=\s)|o(?=\s))?|(-{2,}|={2,}|-\.+-)(>|x(?=\s)|o(?=\s))?)\s*(?:\|([^|]*)\|)?\s*"#)
+            #"^\s*(<|x|o)?(?:(--|==|-\.)\s*([^\s>|.=-](?:[^|]*?[^\s|])??)\s*(-{2,}|={2,}|(?<!\.)\.++-)(>|x(?=\s)|o(?=\s))?|(-{2,}|={2,}|-\.+-)(>|x(?=\s)|o(?=\s))?)\s*(?:\|([^|]*)\|)?\s*"#)
 
         static func parse(_ first: String, _ body: [String]) -> MarkdownDiagram? {
             var flow = Flow()
@@ -181,7 +183,8 @@ enum MarkdownDiagram: Equatable {
                     let from = node(line[..<arrow.lowerBound].trimmingCharacters(in: .whitespaces), end: false)
                     let to = node(target.trimmingCharacters(in: .whitespaces), end: true)
                     flow.edges.append(.init(from: from, to: to, label: rest.count > 1 ? clean(rest[1]) : ""))
-                } else if line.hasPrefix("state "), let name = line.range(of: " as ") {
+                } else if line.hasPrefix("state "), let name = line.range(of: " as "),
+                          name.lowerBound >= line.index(line.startIndex, offsetBy: 6) {
                     let id = node(line[name.upperBound...].trimmingCharacters(in: .whitespaces), end: false)
                     flow.nodes[id].label = clean(line[line.index(line.startIndex, offsetBy: 6)..<name.lowerBound])
                 } else if let colon = line.firstIndex(of: ":") {
