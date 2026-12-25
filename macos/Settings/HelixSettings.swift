@@ -234,6 +234,7 @@ struct HelixSettings: View {
         case .background:
             BackgroundPanel(transport: model.transport, service: service, onChange: model.onChange, onStop: model.onStop)
             NoticesPanel()
+            SettingsGroup("Quick entry") { HelixQuickKeySettings() }
         case .browser:
             BrowserAccessView(service: service)
         }

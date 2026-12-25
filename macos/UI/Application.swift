@@ -45,6 +45,7 @@ enum HelixRestartError: LocalizedError {
 
 @MainActor final class HelixDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation {
     let session = HelixSession()
+    private(set) lazy var quickEntry = HelixQuickEntry(session)
     private var main: NSWindow!
     private let visibility = HelixWindowVisibility()
     private var item: NSStatusItem?
@@ -184,6 +185,8 @@ enum HelixRestartError: LocalizedError {
             noticeStatus = HelixNotices.shared.$status.sink { [weak self] in self?.updateNotificationState($0) }
             HelixNotices.shared.refresh()
         }
+        HelixQuickKeys.shared.action = { [weak self] in self?.quickEntry.toggle() }
+        HelixQuickKeys.shared.restore()
         session.start()
         launched = true
         showMain()
@@ -395,6 +398,7 @@ enum HelixRestartError: LocalizedError {
         file.addItem(withTitle: "New Chat", action: #selector(newChat), keyEquivalent: "n")
         file.addItem(withTitle: "New Project…", action: #selector(newProject), keyEquivalent: "n")
             .keyEquivalentModifierMask = [.command, .shift]
+        file.addItem(withTitle: "Quick Entry…", action: #selector(openQuickEntry), keyEquivalent: "").target = self
         file.addItem(withTitle: "Open File…", action: #selector(openFile), keyEquivalent: "o").target = self
         file.addItem(.separator())
         file.addItem(withTitle: "Close", action: #selector(closeWindowOrTab), keyEquivalent: "w").target = self
@@ -530,6 +534,7 @@ enum HelixRestartError: LocalizedError {
         let serviceTitle = session.stopped ? "Start Helix Service" : "Stop Helix Service…"
         serviceAction?.title = serviceTitle
         menu.addItem(withTitle: "Show Helix", action: #selector(showMain), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Quick Entry…", action: #selector(openQuickEntry), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "").target = self
         item.button?.toolTip = "Helix · \(active.count) active · \(session.questions.count) questions · \(session.approvals.count) approvals"
         if !session.stopped {
@@ -622,6 +627,7 @@ enum HelixRestartError: LocalizedError {
     @objc private func customizeSidebar() { session.customizeSidebar() }
     @objc private func findChats() { session.showSidebar(.search) }
     @objc private func archivedChats() { session.showSidebar(.toggleArchive) }
+    @objc private func openQuickEntry() { quickEntry.open() }
     @objc private func quickOpen() { session.openWindow(); HelixQuickOpenState.shared.toggle() }
     @objc private func toggleActivity() {
         guard session.current else { return }

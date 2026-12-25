@@ -44,6 +44,8 @@ Hover over a chat to reveal **…**. Use the shortcut menu to pin, unpin or rena
 | ⌘4 | Switch between the archive and the regular chat list. |
 | `/` at the start of a line | Open [commands and saved prompts](design/commands/README.md). |
 
+**Quick Entry…** in the File menu or the menu bar starts a chat without opening the window. Choose a shortcut for it in **Settings → Background** to use it from any app. Return sends the message with your default model, ⇧Return adds a line and Esc closes the panel and keeps the text. Drop or paste files and images as in a chat, and pick a project below the message.
+
 Each group, section and project folder collapses independently. Search matches chat, section and project names and temporarily expands matches. A chat shown outside its project folder carries the project name.
 
 The indicator to the left of the chat title shows a strand and dots for active agents, or a wake time for a waiting chat. An amber dot marks a question or approval request. A mint dot marks an unread result and disappears when you open the chat. Helix counts a chat in the foreground as read immediately.
