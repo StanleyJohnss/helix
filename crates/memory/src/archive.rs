@@ -641,6 +641,22 @@ impl FileSlot {
         })
     }
 
+    /// Copy a source in pieces, so that its size does not decide memory use.
+    pub fn stream(self, mut from: impl Read, cancelled: &dyn Fn() -> bool) -> Result<PreparedFile> {
+        self.write(|to| {
+            let mut buffer = vec![0; 256 * 1024];
+            loop {
+                ensure!(!cancelled(), "Cancelled");
+                let n = from.read(&mut buffer)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                to.write_all(&buffer[..n])
+                    .context("Could not save evidence. Check available storage.")?;
+            }
+        })
+    }
+
     fn write(mut self, write: impl FnOnce(&mut Writer<'_>) -> Result<()>) -> Result<PreparedFile> {
         let mut writer = Writer {
             file: self.temp.as_file_mut(),
@@ -667,6 +683,56 @@ impl FileSlot {
 }
 
 impl PreparedFile {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    /// The first bytes of the copy, up to `limit`.
+    pub fn read(&self, limit: u64) -> Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(self.size.min(limit) as usize);
+        self.slot
+            .temp
+            .reopen()?
+            .take(limit)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Never searched as text.
+    pub fn mark_binary(&mut self) {
+        self.binary = true;
+    }
+
+    /// Keep the copy for a message that is not yet history. Nothing can read
+    /// or search it until [`Memory::adopt`]. Call this in the transaction that
+    /// saves the message: without its commit, recovery removes the file.
+    pub fn hold(self, db: &Connection) -> Result<Held> {
+        let Self {
+            slot,
+            size,
+            binary,
+            digest,
+        } = self;
+        let FileSlot {
+            id, ticket, temp, ..
+        } = slot;
+        temp.keep()?;
+        // Recovery removes the file unless this row is committed. A process
+        // being started can hold a copy of the descriptor, so unlock it.
+        ticket.keep()?.0.unlock()?;
+        db.execute("INSERT INTO memory_held(id) VALUES(?)", [&id])?;
+        Ok(Held {
+            id,
+            size,
+            digest,
+            binary,
+        })
+    }
+
     pub fn preview(&self) -> Result<String> {
         preview(self.slot.temp.reopen()?, self.size, self.binary)
     }
@@ -730,37 +796,94 @@ impl PreparedFile {
             id, ticket, temp, ..
         } = slot;
         let (_, path) = temp.keep()?;
+        let held = Held {
+            id,
+            size,
+            digest,
+            binary,
+        };
+        if let Err(err) = memory.register_file(&held, key, &blob) {
+            if fs::remove_file(path).is_err() {
+                ticket.keep()?;
+            }
+            return Err(err);
+        }
+        if !memory.db.is_autocommit() {
+            ticket.keep()?;
+        }
+        Ok(held.id)
+    }
+}
+
+/// An archive copy kept outside history. See [`PreparedFile::hold`].
+pub struct Held {
+    pub id: String,
+    pub size: u64,
+    pub digest: String,
+    pub binary: bool,
+}
+
+impl Held {
+    /// The first bytes of the copy, up to `limit`.
+    pub fn read(&self, root: &Path, limit: u64) -> Result<Vec<u8>> {
+        let file = private_file(&object_path(root, &self.id)?)
+            .context("The saved attachment is unavailable.")?;
+        ensure!(
+            file.metadata()?.len() == self.size,
+            "The saved attachment changed."
+        );
+        let mut bytes = Vec::with_capacity(self.size.min(limit) as usize);
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl Memory<'_> {
+    fn register_file(&self, file: &Held, key: &str, blob: &Blob<'_>) -> Result<()> {
         let label: String = blob.label.chars().take(200).collect();
         // Keep the old flag readable. Existing filtered records cannot be restored.
-        let result = memory.db.execute(
+        self.db.execute(
             "INSERT INTO memory_blocks
              (id,project,thread,run,event_key,kind,label,shared,items,bytes,digest,binary,redacted)
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)",
             params![
-                id,
-                memory.project,
-                memory.thread,
-                memory.run,
+                file.id,
+                self.project,
+                self.thread,
+                self.run,
                 key,
                 blob.kind,
                 label,
                 blob.shared,
                 blob.items,
-                size,
-                digest,
-                binary
+                file.size,
+                file.digest,
+                file.binary
             ],
-        );
-        if let Err(err) = result {
-            if fs::remove_file(path).is_err() {
-                ticket.keep()?;
-            }
-            return Err(err.into());
+        )?;
+        Ok(())
+    }
+
+    /// Make a held copy a source of this chat, without copying it again.
+    pub fn adopt(&self, held: &Held, key: &str, label: &str) -> Result<String> {
+        ensure!(!key.is_empty(), "A stable source key is required.");
+        let blob = Blob {
+            kind: "file",
+            label,
+            shared: false,
+            items: None,
+        };
+        if let Some(id) = self.existing(key, &blob)? {
+            ensure!(
+                self.block(&id)?.digest == held.digest,
+                "Source content changed during recovery."
+            );
+            return Ok(id);
         }
-        if !memory.db.is_autocommit() {
-            ticket.keep()?;
-        }
-        Ok(id)
+        self.register_file(held, key, &blob)?;
+        self.db
+            .execute("DELETE FROM memory_held WHERE id=?", [&held.id])?;
+        Ok(held.id.clone())
     }
 }
 
@@ -1366,7 +1489,10 @@ pub fn collect(db: &Connection, root: &Path) -> Result<()> {
         db.is_autocommit(),
         "Commit revocations before collecting evidence."
     );
-    let mut exists = db.prepare("SELECT EXISTS(SELECT 1 FROM memory_blocks WHERE id=?)")?;
+    let mut exists = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM memory_blocks WHERE id=?1
+         UNION ALL SELECT 1 FROM memory_held WHERE id=?1)",
+    )?;
     for entry in fs::read_dir(pending_dir(db, root)?)? {
         let entry = entry?;
         let Some(id) = entry.file_name().to_str().map(str::to_owned) else {

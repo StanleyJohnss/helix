@@ -87,7 +87,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     let mut cancel = vec![];
     let mut retired = vec![];
     let files = if matches!(cmd, "send" | "chat.start" | "steer" | "followup.queue") {
-        uploads::prepare(app, a, matches!(cmd, "send" | "chat.start")).await
+        uploads::prepare(app, a).await
     } else {
         Ok(Vec::new())
     };
@@ -256,6 +256,16 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         };
         for closed in closing {
             closed.await;
+        }
+    }
+    // Withdrawn and cancelled messages leave their copies to remove.
+    if matches!(cmd, "followup.retract" | "cancel" | "steer") {
+        let db = app.db.lock();
+        if find(&db, "SELECT id FROM memory_unlink LIMIT 1", [])?.is_some() {
+            // The command is committed. Startup cleans up what remains.
+            if let Err(e) = helix_memory::collect(&db, &app.root) {
+                eprintln!("Unable to remove withdrawn attachments: {e}");
+            }
         }
     }
     if matches!(cmd, "thread.delete" | "project.delete") {
@@ -831,7 +841,7 @@ fn control(
             );
             let text = uploads::text(a)?;
             let selected = documents::context::parse(a)?;
-            let files = uploads::capture(&app.root, &r.cwd, files)?;
+            let mut files = uploads::capture(&app.root, &r.cwd, files)?;
             invalidate(db, run)?;
             for child in rows(db, "SELECT json_quote(id) FROM runs WHERE parent=?", [run])? {
                 cancel_tree(db, s(&child), cancel)?;
@@ -845,7 +855,7 @@ fn control(
             }
             event(db, run, "user", text, data)?;
             notify(db, run, source, "steer", &message)?;
-            uploads::stage(db, run, source, &files)?;
+            uploads::stage(db, run, source, &mut files)?;
             cancel.push(run.to_owned());
             db.execute(
                 "UPDATE runs SET status='ready' WHERE id=? AND status='running'",

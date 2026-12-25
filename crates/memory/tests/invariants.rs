@@ -1,7 +1,7 @@
 use std::{fs, os::unix::fs::symlink};
 
 use anyhow::Result;
-use helix_memory::{Memory, collect, delete_project, delete_thread, init};
+use helix_memory::{FileSlot, Memory, collect, delete_project, delete_thread, init};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -757,5 +757,58 @@ fn moving_a_chat_keeps_its_sources_private_and_retires_project_selections() -> R
             .to_string()
             .contains("project-only data")
     );
+    Ok(())
+}
+
+#[test]
+fn a_streamed_copy_that_fails_or_never_commits_leaves_no_file() -> Result<()> {
+    struct Full(usize);
+    impl std::io::Read for Full {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.0 -= 1;
+            buffer.fill(1);
+            Ok(buffer.len())
+        }
+    }
+    let (dir, db) = setup()?;
+    let files = |name: &str| -> Result<usize> {
+        let folders = fs::read_dir(dir.path())?.filter_map(|entry| entry.ok());
+        let folder = folders
+            .map(|entry| entry.path())
+            .find(|path| path.to_string_lossy().contains(name));
+        Ok(folder.map_or(Ok(0), |path| {
+            std::io::Result::Ok(fs::read_dir(path)?.count())
+        })?)
+    };
+    let slot = || FileSlot::unowned(&db, dir.path());
+    assert!(slot()?.stream(Full(3), &|| false).is_err());
+    assert!(slot()?.stream(&b"body"[..], &|| true).is_err());
+    assert_eq!((files("evidence")?, files(".staging")?), (0, 0));
+
+    // A transaction that rolls back after holding a copy is settled by recovery.
+    let copy = slot()?.stream(&b"body"[..], &|| false)?;
+    db.execute_batch("BEGIN")?;
+    copy.hold(&db)?;
+    db.execute_batch("ROLLBACK")?;
+    collect(&db, dir.path())?;
+    assert_eq!((files("evidence")?, files(".staging")?), (0, 0));
+
+    // A committed hold survives recovery and stays unreadable until adopted.
+    let copy = slot()?.stream(&b"body"[..], &|| false)?;
+    db.execute_batch("BEGIN")?;
+    let held = copy.hold(&db)?;
+    db.execute_batch("COMMIT")?;
+    collect(&db, dir.path())?;
+    assert_eq!(held.read(dir.path(), u64::MAX)?, b"body");
+    let memory = Memory::new(&db, dir.path(), "p", "t", "run");
+    assert!(memory.command(json!({"op":"read","id":held.id})).is_err());
+    assert_eq!(memory.adopt(&held, "upload", "note.txt")?, held.id);
+    assert_eq!(memory.adopt(&held, "upload", "note.txt")?, held.id);
+    collect(&db, dir.path())?;
+    let read = memory.command(json!({"op":"read","id":held.id}))?;
+    assert_eq!(read["text"], "body");
     Ok(())
 }
