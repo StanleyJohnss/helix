@@ -151,14 +151,20 @@ struct HelixReview: Equatable {
     @Published private(set) var held: [[String: Any]]?
     @Published var openComment: String?
     @Published private(set) var draft: HelixCommentDraft?
-    @Published var finding = false
+    @Published var finding = false { didSet { if !finding { query = "" } } }
     @Published private(set) var found = ""
     @Published var source = false
     @Published var thumbnails = false
 
     weak var viewer: HelixDocumentViewer?
-    /// The viewer page, kept while the tab is open.
+    /// The tab's viewer, kept while another tab is shown.
     var page: HelixDocumentViewer?
+    /// What an evicted viewer showed, for the next one.
+    var kept: Any?
+    /// Words in the find field.
+    var query = ""
+    /// A new viewer was made.
+    var opened: () -> Void = {}
     /// The version of `model`, which the viewer page sends back with its edits.
     private(set) var shown = ""
     /// What the user's own edits made of a version the page may still show.
@@ -172,8 +178,12 @@ struct HelixReview: Equatable {
     private var blocked = false
     /// Requests are numbered, so an answer that others have overtaken is dropped.
     private var asked = 0, applied = 0
-    /// Grows when pictures may have changed under the same name.
+    /// New when pictures may have changed under the same name. No two tabs get
+    /// the same one: a web view is handed on, and WebKit keeps pictures by address.
     private(set) var pictures = 0
+    private static var readings = 0
+    /// Raised each time the tab is chosen.
+    var visits = 0
     /// Whether the viewer page has an open editor.
     var typing = false
     var service: HelixDocumentService?
@@ -287,7 +297,10 @@ struct HelixReview: Equatable {
             return
         }
         load = .ready
-        if !saved { pictures += 1 }
+        if !saved {
+            Self.readings += 1
+            pictures = Self.readings
+        }
         revision += 1
         await updateReview()
     }
@@ -338,6 +351,8 @@ struct HelixReview: Equatable {
         selection = nil
         await read(own: own)
     }
+
+    func settledEdits() async { await edits?.value }
 
     /// Applies what is being typed and waits until it is saved.
     func commit() async {
