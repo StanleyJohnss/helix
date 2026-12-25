@@ -1,4 +1,5 @@
 //! Block differences between two versions, each with a change that undoes it.
+use super::edit::has_section;
 use super::markdown::{self, Block, Span, escape};
 use super::model::Numbering;
 use super::para::{Dialect, Kind, Para};
@@ -691,6 +692,7 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
     let new_doc = Doc::load(after)?;
     let old = entries(&old_doc)?;
     let new = entries(&new_doc)?;
+    let blocks = new_doc.blocks()?;
     let keys = |e: &[Entry]| {
         e.iter()
             .map(|e| {
@@ -775,7 +777,8 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
                 before: None,
                 after: Some(new[n].side.text.clone()),
                 label: format!("Paragraph {}", n + 1),
-                revert: Some(Change {
+                // Deleting it would leave an empty paragraph with the section break.
+                revert: (!has_section(blocks[n])).then(|| Change {
                     at: Some(at(n, None)),
                     delete: true,
                     ..Change::default()

@@ -288,6 +288,15 @@ pub fn field(value: &str, delimiter: u8, quote: bool, sniffed: bool) -> String {
     }
 }
 
+/// The ending of the first record. A line break inside quotes is only text.
+fn newline(text: &str, records: &[Record]) -> &'static str {
+    match records.first().map(|r| &text[r.end..]) {
+        Some(rest) if rest.starts_with("\r\n") => "\r\n",
+        Some(rest) if rest.starts_with('\r') => "\r",
+        _ => "\n",
+    }
+}
+
 /// Inserts and deletes whole records or fields. Text that stays is not touched.
 pub fn restructure(path: &Path, bytes: &[u8], list: &[Structural]) -> Result<Vec<u8>> {
     let book = load(path, bytes)?;
@@ -305,11 +314,7 @@ pub fn restructure(path: &Path, bytes: &[u8], list: &[Structural]) -> Result<Vec
     }
     let delimiter = delimiter(path, &text);
     let records = parse(&text, delimiter, ROWS as usize)?;
-    let newline = match text.find(['\r', '\n']) {
-        Some(i) if text[i..].starts_with("\r\n") => "\r\n",
-        Some(i) if text[i..].starts_with('\r') => "\r",
-        _ => "\n",
-    };
+    let newline = newline(&text, &records);
     let width = records.iter().map(|r| r.fields.len()).max().unwrap_or(0);
     let separator = (delimiter as char).to_string();
     let blank =
@@ -423,11 +428,7 @@ pub fn edit(path: &Path, bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
     }
     let delimiter = delimiter(path, &text);
     let records = parse(&text, delimiter, ROWS as usize)?;
-    let newline = match text.find(['\r', '\n']) {
-        Some(i) if text[i..].starts_with("\r\n") => "\r\n",
-        Some(i) if text[i..].starts_with('\r') => "\r",
-        _ => "\n",
-    };
+    let newline = newline(&text, &records);
     let filled = || {
         records
             .iter()
