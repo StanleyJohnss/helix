@@ -55,9 +55,64 @@ import Carbon.HIToolbox
         return (name, CGKeyCode(code), try flags(request))
     }
 
+    /// The key that produces a character in a keyboard layout. Key codes name
+    /// positions on a US keyboard: code 0 is A there and Q on a French one.
+    private static func code(for character: String, in layout: Data, holding modifiers: Int) -> CGKeyCode? {
+        layout.withUnsafeBytes { bytes in
+            guard let keys = bytes.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
+            return (0..<CGKeyCode(128)).first { code in
+                var dead: UInt32 = 0, length = 0
+                var text = [UniChar](repeating: 0, count: 4)
+                let status = UCKeyTranslate(keys, code, UInt16(kUCKeyActionDown), UInt32(modifiers >> 8),
+                                            UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask),
+                                            &dead, text.count, &length, &text)
+                return status == noErr && String(utf16CodeUnits: text, count: length) == character
+            }
+        }
+    }
+
+    /// The key for a character, with Shift or Option where a layout needs them.
+    static func code(for character: String, in layouts: [Data], flags: CGEventFlags) -> (code: CGKeyCode, flags: CGEventFlags)? {
+        // Some layouts switch to other letters while Command is down, and
+        // some have no punctuation there.
+        let held = flags.contains(.maskCommand) ? [cmdKey, 0] : [0]
+        // A shortcut takes a plain key of any layout before an added modifier:
+        // Control-C on a Russian PC layout must not become Control-Option-C.
+        if flags.contains(.maskCommand) || flags.contains(.maskControl) {
+            for layout in layouts {
+                for held in held {
+                    if let code = code(for: character, in: layout, holding: held) { return (code, flags) }
+                }
+            }
+        }
+        for layout in layouts {
+            for held in held {
+                for (extra, added) in [(0, []), (shiftKey, .maskShift), (optionKey, .maskAlternate),
+                                       (shiftKey | optionKey, [.maskShift, .maskAlternate])] as [(Int, CGEventFlags)] {
+                    if let code = code(for: character, in: layout, holding: held | extra) { return (code, flags.union(added)) }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// The current layout, then the Latin one that macOS uses for shortcuts in
+    /// layouts without Latin letters.
+    private static var layouts: [Data] {
+        [TISCopyCurrentKeyboardLayoutInputSource, TISCopyCurrentASCIICapableKeyboardLayoutInputSource].compactMap { current in
+            guard let source = current()?.takeRetainedValue(),
+                  let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+            return Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+        }
+    }
+
     func press(_ request: [String: Any]) throws {
         let key = try Self.key(request)
-        try keyboard(code: key.code, flags: key.flags, text: [])
+        guard key.name.count == 1, key.name != " " else { return try keyboard(code: key.code, flags: key.flags, text: []) }
+        guard let typed = Self.code(for: key.name, in: Self.layouts, flags: key.flags) else {
+            throw HelixBrowserError("The keyboard layout has no key for \(key.name). Use type for text or a menu for a command.")
+        }
+        try keyboard(code: typed.code, flags: typed.flags, text: [])
     }
 
     func insert(_ text: String) throws {

@@ -106,6 +106,8 @@ final class HelixMacControl {
         }
     }
     private var comparison: (id: String, frame: Comparison)?
+    /// Set when the app did not answer an Accessibility request in time.
+    private var unanswered = false
     private let inactiveApp = HelixBrowserError("The requested app is not in front. Check status, then focus the intended app before reading it again.")
     private let focusError = HelixBrowserError("The app, window or field changed. Read the foreground window again.")
 
@@ -118,8 +120,9 @@ final class HelixMacControl {
 
     private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var item: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name as CFString, &item) == .success else { return nil }
-        return item
+        let status = AXUIElementCopyAttributeValue(element, name as CFString, &item)
+        if status == .cannotComplete { unanswered = true }
+        return status == .success ? item : nil
     }
 
     private static let focusKeys = [kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute] as CFArray
@@ -133,7 +136,8 @@ final class HelixMacControl {
     private func attributes(_ element: AXUIElement, _ keys: CFArray, allowSingleReads: Bool = false) -> [AnyObject]? {
         var raw: CFArray?
         let status = AXUIElementCopyMultipleAttributeValues(element, keys, [], &raw)
-        // Focus and geometry also work in apps that only implement single reads.
+        if status == .cannotComplete { unanswered = true }
+        // Some apps only implement single reads.
         if allowSingleReads, status == .notImplemented || status == .attributeUnsupported,
            let names = keys as? [String] {
             return names.map { attribute(element, $0) ?? NSNull() }
@@ -235,6 +239,12 @@ final class HelixMacControl {
             if protected { return ["role": "protected", "label": "User input required"] }
             var item: [String: Any] = ["role": role, "label": title, "focused": focused, "enabled": enabled]
             if !value.isEmpty { item["value"] = String(value.prefix(1024)) }
+            // Typing into the element replaces all of the value, including the
+            // part that is not shown here.
+            if !value.dropFirst(1024).isEmpty {
+                item["truncated"] = true
+                item["length"] = value.count
+            }
             return item
         }
 
@@ -244,7 +254,7 @@ final class HelixMacControl {
     }
 
     private func field(_ element: AXUIElement, scanning: Bool = false) -> Field? {
-        guard let fields = attributes(element, scanning ? Self.scanKeys : Self.controlKeys),
+        guard let fields = attributes(element, scanning ? Self.scanKeys : Self.controlKeys, allowSingleReads: true),
               let role = fields[0] as? String else { return nil }
         let title = fields[2] as? String ?? ""
         let label = title.isEmpty ? (fields[3] as? String ?? "") : title
@@ -280,6 +290,7 @@ final class HelixMacControl {
         // after each yield and again before publishing any handles.
         let start = ContinuousClock.now
         var lastYield = start
+        unanswered = false
         while index < queue.count {
             if index.isMultiple(of: 12) || .now - lastYield >= .milliseconds(10) {
                 await Task.yield()
@@ -292,7 +303,10 @@ final class HelixMacControl {
             index += 1
             guard visited.insert(element).inserted else { continue }
             _ = AXUIElementSetMessagingTimeout(element, 0.15)
-            guard let entry = field(element, scanning: true) else { continue }
+            guard let entry = field(element, scanning: true) else {
+                if element == focus.window { throw HelixBrowserError("The app did not answer. Read the window again.") }
+                continue
+            }
             if entry.protected || !entry.title.isEmpty || !entry.value.isEmpty || entry.interactive {
                 var row = entry.row(focused: focus.focused == element)
                 if !entry.protected && entry.enabled && entry.interactive {
@@ -309,6 +323,8 @@ final class HelixMacControl {
             }
             if let children = entry.children { queue.append(contentsOf: children) }
         }
+        // A control that did not answer is missing, with everything inside it.
+        truncated = truncated || unanswered
         guard active(), try target(focus.bundle) == focus else { throw focusError }
         selections = saved
         captured = nil
@@ -337,6 +353,46 @@ final class HelixMacControl {
               let hit, linked(attribute(hit, kAXWindowAttribute)) == focus.window,
               try frame(of: hit).contains(point) else { throw focusError }
         return hit
+    }
+
+    /// Whether neither element contains the other. False when the parents of
+    /// one of them do not lead to the window, since then nothing is known.
+    static func separate<Element: Hashable>(_ first: Element, _ second: Element, in window: Element,
+                                            parent: (Element) -> Element?) -> Bool {
+        func outside(_ outer: Element, _ inner: Element) -> Bool {
+            var node = inner, visited = Set<Element>()
+            while node != outer {
+                guard visited.insert(node).inserted, visited.count < 200 else { return false }
+                guard let next = parent(node) else { return visited.contains(window) }
+                node = next
+            }
+            return false
+        }
+        return outside(first, second) && outside(second, first)
+    }
+
+    /// Whether another control or a sheet is drawn over this point of the
+    /// element. A scrolled field keeps its frame under a header, for example.
+    private func covered(_ element: AXUIElement, at point: CGPoint, in focus: Target) throws -> Bool {
+        let app = AXUIElementCreateApplication(focus.pid)
+        _ = AXUIElementSetMessagingTimeout(app, 0.25)
+        var hit: AXUIElement?
+        let status = AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit)
+        if status == .cannotComplete { throw HelixBrowserError("The app did not answer. Read the window again.") }
+        // Some apps have no hit test. Their clicks still go to the center.
+        guard status == .success, let hit else { return false }
+        if let window = linked(attribute(hit, kAXWindowAttribute)), window != focus.window { return true }
+        return Self.separate(hit, element, in: focus.window) { node in
+            _ = AXUIElementSetMessagingTimeout(node, 0.15)
+            return linked(attribute(node, kAXParentAttribute))
+        }
+    }
+
+    /// The new position of a scroll bar, from 0 to 1, after moving the content
+    /// by a number of points. Nil when there is nothing to scroll.
+    static func scrolled(_ position: Double, by points: Double, content: Double, visible: Double) -> Double? {
+        guard content > visible, visible > 0 else { return nil }
+        return min(1, max(0, position + points / (content - visible)))
     }
 
     // A direct hit can land on a child of a secure field that scan would skip.
@@ -486,7 +542,11 @@ final class HelixMacControl {
                 let box = try frame(of: element)
                 let center = selected.inspectedPoint ?? CGPoint(x: box.midX, y: box.midY)
                 let bounds = try frame(of: focus.window)
-                guard bounds.contains(center), active(), try target(bundle) == focus else { throw focusError }
+                guard bounds.contains(center) else { throw focusError }
+                if selected.inspectedPoint == nil, try covered(element, at: center, in: focus) {
+                    throw HelixBrowserError("The control is covered or out of view. Scroll to it and read the window again, or click by x and y.")
+                }
+                guard active(), try target(bundle) == focus else { throw focusError }
                 try HelixMacEvents(pid: focus.pid, windowID: nil).click(center, in: bounds, request: request)
                 return ["ok": true, "posted": true]
             }
@@ -497,12 +557,26 @@ final class HelixMacControl {
                   try target(bundle) == focus else { throw focusError }
             status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFString)
         case "scroll":
-            guard let amount = request["dy"] as? NSNumber, amount.doubleValue.isFinite,
-                  let scrollbar = linked(attribute(element, kAXVerticalScrollBarAttribute)),
-                  let value = attribute(scrollbar, kAXValueAttribute) as? NSNumber,
-                  try target(bundle) == focus else { throw focusError }
-            let next = min(1, max(0, value.doubleValue + amount.doubleValue / 2000))
-            status = AXUIElementSetAttributeValue(scrollbar, kAXValueAttribute as CFString, NSNumber(value: next))
+            guard let amount = request["dy"] as? NSNumber, amount.doubleValue.isFinite else { throw focusError }
+            let area = try frame(of: element)
+            // Several items are parts of the content. Their heights do not
+            // give the height of all of it.
+            let contents = attribute(element, kAXContentsAttribute) as? [AXUIElement] ?? []
+            if let scrollbar = linked(attribute(element, kAXVerticalScrollBarAttribute)),
+               let value = attribute(scrollbar, kAXValueAttribute) as? NSNumber,
+               contents.count == 1, let height = try? frame(of: contents[0]).height,
+               let next = Self.scrolled(value.doubleValue, by: amount.doubleValue, content: height, visible: area.height) {
+                guard active(), try target(bundle) == focus else { throw focusError }
+                status = AXUIElementSetAttributeValue(scrollbar, kAXValueAttribute as CFString, NSNumber(value: next))
+            } else {
+                // Without the height of the content, a wheel event still
+                // scrolls by the requested distance.
+                let bounds = try frame(of: focus.window)
+                let center = CGPoint(x: area.midX, y: area.midY)
+                guard bounds.contains(center), active(), try target(bundle) == focus else { throw focusError }
+                try HelixMacEvents(pid: focus.pid, windowID: nil).scroll(center, in: bounds, request: request)
+                return ["ok": true, "posted": true]
+            }
         default: throw HelixBrowserError("Unsupported Mac action.")
         }
         guard status == .success else {
