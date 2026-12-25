@@ -15,6 +15,10 @@ pub const SCHEMA: u64 = 1;
 pub const SOURCE_LIMIT: usize = 4 * 1024 * 1024;
 const PARAMS: usize = 500;
 const PARTS: usize = 200;
+/// Formulas that need each other, and the brackets open in them, share one
+/// stack.
+const CHAIN: usize = 100;
+const BRACKETS: usize = 512;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Param {
@@ -490,6 +494,7 @@ fn params(
         map: &serde_json::Map<String, Value>,
         set: &BTreeMap<String, f64>,
         open: &mut BTreeSet<String>,
+        brackets: usize,
         done: &mut BTreeMap<String, f64>,
     ) -> Result<f64> {
         if let Some(v) = done.get(name) {
@@ -505,10 +510,15 @@ fn params(
                 Some(Value::Number(n)) => n.as_f64().context("Not a finite number.")?,
                 Some(Value::String(s)) => {
                     ensure!(
-                        open.len() < 100 && open.insert(name.into()),
+                        open.insert(name.into()),
                         "Parameter \"{name}\" depends on itself."
                     );
-                    let v = expr::eval(s, &mut |n| solve(n, map, set, open, done))
+                    let brackets = brackets + s.matches(['(', '^']).count().min(64);
+                    ensure!(
+                        open.len() <= CHAIN && brackets <= BRACKETS,
+                        "Parameter \"{name}\" is at the end of too long a chain of formulas."
+                    );
+                    let v = expr::eval(s, &mut |n| solve(n, map, set, open, brackets, done))
                         .with_context(|| format!("model.params.{name}"))?;
                     open.remove(name);
                     v
@@ -521,7 +531,7 @@ fn params(
     }
     let mut values = BTreeMap::new();
     for name in map.keys() {
-        solve(name, map, set, &mut BTreeSet::new(), &mut values)?;
+        solve(name, map, set, &mut BTreeSet::new(), 0, &mut values)?;
     }
     let scope = Scope {
         values,
@@ -799,6 +809,13 @@ fn assembly(
             own[at].1.is_none(),
             "{path}.follows: these joints follow each other in a circle."
         );
+        if let Some([low, high]) = joints[i].limits.filter(|_| own[i].1.is_some()) {
+            ensure!(
+                (low - 1e-9..=high + 1e-9).contains(&value),
+                "{path}: following \"{}\" puts it at {value}, outside the limits {low} to {high}.",
+                joints[at].id
+            );
+        }
         joints[i].value = value;
         joints[i].follows = own[i].1.map(|_| (at, ratio));
     }
@@ -1018,5 +1035,49 @@ mod tests {
                 .unwrap_or_default();
             assert!(error.contains(expected), "{to}: {error}");
         }
+    }
+
+    #[test]
+    fn long_chains_of_nested_formulas_are_refused() {
+        let model = |count: usize, deep: usize| {
+            let mut params = serde_json::Map::new();
+            for i in 0..count {
+                let formula = format!("{}p{} + 1{}", "(".repeat(deep), i + 1, ")".repeat(deep));
+                params.insert(format!("p{i}"), formula.into());
+            }
+            params.insert(format!("p{count}"), 1.into());
+            let parts =
+                serde_json::json!([{"id": "a", "shape": {"op": "box", "size": ["p0", 1, 1]}}]);
+            Model::parse(
+                &serde_json::json!({"schema_version": 1, "params": params, "parts": parts})
+                    .to_string(),
+            )
+        };
+        assert_eq!(model(100, 5).unwrap().params[0].value, 101.0);
+        assert_eq!(model(8, 60).unwrap().params[0].value, 9.0);
+        let error = format!("{:#}", model(98, 40).err().unwrap());
+        assert!(error.contains("too long a chain"), "{error}");
+    }
+
+    #[test]
+    fn a_follower_stays_within_its_own_limits() {
+        let model = |ratio: f64| {
+            let part =
+                |id| serde_json::json!({"id": id, "shape": {"op": "box", "size": [1, 1, 1]}});
+            Model::parse(
+                &serde_json::json!({"schema_version": 1, "parts": [part("a"), part("b"), part("c")],
+                "joints": [
+                    {"id": "lead", "type": "revolute", "parent": "a", "child": "b", "axis": [0, 0, 1], "value": 90},
+                    {"id": "tail", "type": "revolute", "parent": "a", "child": "c", "axis": [0, 0, 1],
+                     "follows": "lead", "ratio": ratio, "limits": [0, 45]}]})
+                .to_string(),
+            )
+        };
+        assert_eq!(model(0.5).unwrap().joints[1].value, 45.0);
+        let error = format!("{:#}", model(2.0).err().unwrap());
+        assert!(
+            error.contains("at 180, outside the limits 0 to 45"),
+            "{error}"
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! the air, are its walls thick enough, do the parts fit, what is needed.
 use crate::{
     eval::Built,
-    mesh::{Mesh, Pose, V, add, dot, mul, norm, sub, unit},
+    mesh::{Mesh, Pose, V, add, cross, dot, mul, norm, sub, unit},
     model::{JointKind, Model, Part},
     rays::{self, Rays},
 };
@@ -114,12 +114,27 @@ pub fn best_up(mesh: &Mesh, limits: &Limits) -> V {
     best.0
 }
 
+/// Separate pieces of material. The surface of a closed hollow is a piece of
+/// the mesh too, but faces inwards.
+fn outsides(mesh: &Mesh) -> usize {
+    let (piece, count) = mesh.pieces();
+    if count < 2 {
+        return count;
+    }
+    let mut volume = vec![0.0; count];
+    for (t, piece) in piece.iter().enumerate() {
+        let [a, b, c] = mesh.corners(t);
+        volume[*piece as usize] += dot(a, cross(b, c));
+    }
+    volume.iter().filter(|v| **v > 0.0).count().max(1)
+}
+
 /// `up` points away from the bed, in the part's own coordinates.
 pub fn print(part: &Part, mesh: &Mesh, up: V, limits: &Limits) -> Print {
     let up = unit(up);
     let solid = mesh.solid();
     let area = mesh.area();
-    let (_, pieces) = mesh.pieces();
+    let pieces = outsides(mesh);
     let bed = (mesh.positions.iter())
         .map(|p| dot(*p, up))
         .fold(f64::MAX, f64::min);
@@ -543,6 +558,9 @@ mod tests {
         );
         assert_eq!((loose.pieces, loose.closed), (2, true));
         assert!(loose.warnings[0].contains("2 separate"));
+        let hollow = check(json!({"op": "shell", "wall": 2, "at": [50, 0, 0],
+            "of": {"op": "box", "size": [40, 40, 40]}}));
+        assert_eq!((hollow.pieces, hollow.closed), (1, true));
     }
 
     #[test]

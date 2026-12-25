@@ -464,8 +464,7 @@ impl Sketch {
     /// Convex corners rounded by `r`, and inner corners by `inner`.
     pub fn rounded(&self, r: f64, inner: f64, tolerance: f64) -> Result<Self> {
         let mut out = self.clone();
-        for d in [-r, r, inner, -inner] {
-            let sharp = d.signum() == if d.abs() == r { -1.0 } else { 1.0 };
+        for (d, sharp) in [(-r, true), (r, false), (inner, true), (-inner, false)] {
             out = out.offset(d, sharp, tolerance)?;
         }
         ensure!(
@@ -656,15 +655,14 @@ mod tests {
             T,
         )
         .unwrap();
-        let out = l.rounded(2.0, 3.0, T).unwrap();
-        assert_eq!(arcs(&out), [2.0, 3.0]);
-        let corner = 1.0 - PI / 4.0;
-        let expected = 500.0 - 5.0 * corner * 4.0 + corner * 9.0;
-        assert!(
-            (exact_area(&out) - expected).abs() < 1e-5,
-            "{}",
-            exact_area(&out)
-        );
+        for (inner, radii) in [(3.0, vec![2.0, 3.0]), (2.0, vec![2.0])] {
+            let out = l.rounded(2.0, inner, T).unwrap();
+            assert_eq!(arcs(&out), radii);
+            let corner = 1.0 - PI / 4.0;
+            let expected = 500.0 - 5.0 * corner * 4.0 + corner * inner * inner;
+            let area = exact_area(&out);
+            assert!((area - expected).abs() < 1e-5, "{area}");
+        }
     }
 
     #[test]
