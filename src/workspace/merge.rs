@@ -409,7 +409,12 @@ impl Workspace<'_> {
         }
         let mut moved = HashSet::new();
         let mut ordered: Vec<_> = delta.iter().collect();
-        ordered.sort_by_key(|p| !target.contains_key(*p));
+        // FAT keeps the attributes of "x" in "._x" and moves both together,
+        // so "._x" goes first.
+        ordered.sort_by_key(|p| {
+            let name = p.file_name().unwrap_or_default().as_bytes();
+            (!target.contains_key(*p), !name.starts_with(b"._"))
+        });
         for path in ordered {
             let name = path.clone();
             if moved.contains(&name) {
@@ -714,6 +719,27 @@ fn rename(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// exFAT and HFS+ cannot exchange two files, and exFAT cannot refuse to
+/// replace one.
+fn unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL)
+    )
+}
+
+/// Move a file to a free name.
+fn place(from: &Path, to: &Path) -> io::Result<()> {
+    match rename(from, to, libc::RENAME_EXCL) {
+        Err(e) if unsupported(&e) => match to.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        },
+        v => v,
+    }
+}
+
 fn install(path: &Path, before: Option<&Content>, next: Option<&Content>) -> Result<bool> {
     if !matches_file(path, before)? {
         return Ok(false);
@@ -761,7 +787,18 @@ fn install(path: &Path, before: Option<&Content>, next: Option<&Content>) -> Res
         }
     }
     if before.is_none() {
-        return match rename(&staged, path, libc::RENAME_EXCL) {
+        // FAT moves "._source" along with "source" over the "._x" that was
+        // just restored, so it has to hold the same attributes.
+        let sidecar = |path: &Path| {
+            let mut name = OsStr::new("._").to_owned();
+            name.push(path.file_name().unwrap());
+            path.with_file_name(name)
+        };
+        let attributes = sidecar(path);
+        if attributes.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            fs::write(sidecar(&staged), fs::read(attributes)?)?;
+        }
+        return match place(&staged, path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e.into()),
@@ -770,7 +807,25 @@ fn install(path: &Path, before: Option<&Content>, next: Option<&Content>) -> Res
     // Atomically retain the displaced entry until we know it is exactly
     // the one seen by the safety snapshot. Never unlink a late save.
     let swapped = if next.is_some() {
-        rename(&staged, path, libc::RENAME_SWAP)
+        // Without an exchange only this check protects a late save.
+        if !matches_file(path, before)? {
+            return Ok(false);
+        }
+        match rename(&staged, path, libc::RENAME_SWAP) {
+            Err(e) if unsupported(&e) => {
+                fs::rename(&staged, path)?;
+                return Ok(true);
+            }
+            // FAT reports success for an exchange but replaces the file.
+            Ok(())
+                if staged
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(true);
+            }
+            v => v,
+        }
     } else {
         fs::rename(path, &staged)
     };
@@ -784,15 +839,11 @@ fn install(path: &Path, before: Option<&Content>, next: Option<&Content>) -> Res
     }
     let keep = dir.keep();
     if matches_file(path, next)? {
-        rename(
-            &staged,
-            path,
-            if next.is_some() {
-                libc::RENAME_SWAP
-            } else {
-                libc::RENAME_EXCL
-            },
-        )
+        if next.is_some() {
+            rename(&staged, path, libc::RENAME_SWAP)
+        } else {
+            place(&staged, path)
+        }
         .with_context(|| format!("Concurrent save retained in {}", keep.display()))?;
         if next.is_none() || matches_file(&staged, next)? {
             if next.is_some() {
