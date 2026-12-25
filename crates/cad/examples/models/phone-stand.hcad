@@ -58,7 +58,8 @@
     },
     {
       "id": "phone", "name": "Phone", "material": "phone", "bought": true, "at": [0, "knuckle / 2 + wall + 2 + 75", "axis_z - knuckle / 2 + wall"], "explode": [0, 0, 90],
-      "shape": {"op": "fillet", "r": 9, "edges": "vertical", "of": {"op": "box", "name": "phone", "size": [75, 150, "phone"]}}
+      "shape": {"op": "fillet", "r": 2.2, "edges": ["top", "bottom"], "of":
+        {"op": "fillet", "r": 9, "edges": "vertical", "of": {"op": "box", "name": "phone", "size": [75, 150, "phone"]}}}
     }
   ],
   "joints": [
