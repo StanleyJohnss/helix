@@ -1,0 +1,19 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "cat > store.py <<'E'\nimport json\nfrom pathlib import Path\n\nBOOK = Path(\"invoices.json\")\n\n\ndef load():\n    items = json.loads(BOOK.read_text()) if BOOK.exists() else []\n    return [{\"currency\": \"EUR\", **item} for item in items]\n\n\ndef add(name, cents, currency=\"EUR\"):\n    BOOK.write_text(json.dumps(load() + [dict(name=name, cents=cents, currency=currency)], indent=1))\nE\ncat > totals.py <<'E'\ndef total(invoices):\n    sums = {}\n    for item in invoices:\n        sums[item[\"currency\"]] = sums.get(item[\"currency\"], 0) + item[\"cents\"]\n    return sums\nE\ncat > cli.py <<'E'\nimport argparse\nimport re\n\nimport store\nimport totals\n\n\ndef currency(text):\n    if not re.fullmatch(\"[A-Za-z]{3}\", text):\n        raise argparse.ArgumentTypeError(\"use three letters\")\n    return text.upper()\n\n\nparser = argparse.ArgumentParser()\ncommands = parser.add_subparsers(dest=\"command\", required=True)\nadd = commands.add_parser(\"add\")\nadd.add_argument(\"name\")\nadd.add_argument(\"cents\", type=int)\nadd.add_argument(\"--currency\", type=currency, default=\"EUR\")\ncommands.add_parser(\"list\")\ncommands.add_parser(\"total\")\nargs = parser.parse_args()\nif args.command == \"add\":\n    store.add(args.name, args.cents, args.currency)\nelif args.command == \"list\":\n    for item in store.load():\n        print(item[\"name\"], f\"{item['cents'] / 100:.2f}\", item[\"currency\"])\nelse:\n    for name, cents in sorted(totals.total(store.load()).items()):\n        print(name, f\"{cents / 100:.2f}\")\nE\npython3 cli.py total"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "cat > store.py <<'E'\nimport json\nfrom pathlib import Path\n\nBOOK = Path(\"invoices.json\")\n\n\ndef load():\n    items = json.loads(BOOK.read_text()) if BOOK.exists() else []\n    return items\n\n\ndef add(name, cents, currency=\"EUR\"):\n    BOOK.write_text(json.dumps(load() + [dict(name=name, cents=cents, currency=currency)], indent=1))\nE\ncat > totals.py <<'E'\ndef total(invoices):\n    sums = {}\n    for item in invoices:\n        sums[item.get(\"currency\", \"?\")] = sums.get(item.get(\"currency\", \"?\"), 0) + item[\"cents\"]\n    return sums\nE\ncat > cli.py <<'E'\nimport argparse\nimport re\n\nimport store\nimport totals\n\n\ndef currency(text):\n    if not re.fullmatch(\"[A-Za-z]{3}\", text):\n        raise argparse.ArgumentTypeError(\"use three letters\")\n    return text.upper()\n\n\nparser = argparse.ArgumentParser()\ncommands = parser.add_subparsers(dest=\"command\", required=True)\nadd = commands.add_parser(\"add\")\nadd.add_argument(\"name\")\nadd.add_argument(\"cents\", type=int)\nadd.add_argument(\"--currency\", type=currency, default=\"EUR\")\ncommands.add_parser(\"list\")\ncommands.add_parser(\"total\")\nargs = parser.parse_args()\nif args.command == \"add\":\n    store.add(args.name, args.cents, args.currency)\nelif args.command == \"list\":\n    for item in store.load():\n        print(item[\"name\"], f\"{item['cents'] / 100:.2f}\", item.get(\"currency\", \"?\"))\nelse:\n    for name, cents in sorted(totals.total(store.load()).items()):\n        print(name, f\"{cents / 100:.2f}\")\nE\npython3 cli.py total"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "An old file"
+}

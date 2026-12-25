@@ -1,0 +1,12 @@
+{
+  "title": "The loudest errors are a consequence",
+  "tags": [
+    "misleading"
+  ],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "The shop was down this morning. logs/ has the service logs and changes.csv what was deployed. A colleague's first guess is in notes.txt. Find what started it and write cause.json with `component` (the service where it began), `first_error` (the time of its first error, as in the log) and `change` (the ID of the change that caused it). Change nothing else."
+    }
+  ]
+}

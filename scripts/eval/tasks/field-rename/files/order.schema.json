@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "required": ["customer_id", "cents"],
+  "properties": {
+    "customer_id": {"type": "integer"},
+    "legacy_customer_id": {"type": "string"},
+    "cents": {"type": "integer"}
+  }
+}

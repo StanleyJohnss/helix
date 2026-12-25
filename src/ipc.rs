@@ -46,7 +46,24 @@ pub fn storage() -> Result<(PathBuf, bool)> {
         );
         Ok((private_dir(&root)?, true))
     }
-    #[cfg(not(feature = "fixture"))]
+    #[cfg(all(feature = "eval", not(feature = "fixture")))]
+    {
+        let root = PathBuf::from(
+            std::env::var_os("HELIX_HOME").context("Set HELIX_HOME to a private directory")?,
+        )
+        .canonicalize()?;
+        let home = std::env::home_dir()
+            .context("No login directory available")?
+            .canonicalize()?;
+        ensure!(
+            root != home
+                && !root.starts_with(home.join("Library"))
+                && !root.starts_with(home.join(".helix")),
+            "Keep evaluation data apart from Helix"
+        );
+        Ok((private_dir(&root)?, false))
+    }
+    #[cfg(not(any(feature = "fixture", feature = "eval")))]
     {
         let home = std::env::home_dir().context("No login directory available")?;
         Ok((
@@ -109,7 +126,7 @@ pub fn authorized(socket: &UnixStream, fixture: bool) -> bool {
     if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) != 0 || uid != libc::geteuid() } {
         return false;
     }
-    if cfg!(feature = "fixture") && fixture {
+    if cfg!(feature = "eval") || cfg!(feature = "fixture") && fixture {
         return true;
     }
     let Ok(exe) = std::env::current_exe().and_then(|p| p.with_file_name("Helix").canonicalize())

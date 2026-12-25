@@ -30,4 +30,6 @@ The design documents below describe intended behavior. For what has been tested,
 | Desktop | [Conversation design](experience.md) · [Instrument](design/instrument/CONCEPT.md) · [Window host experiment](gpui.md) |
 | Security history | [Work log](SECURITY_LOG.md) · [Earlier plan](SECURITY_PLAN.md) |
 
+The [evaluation tasks](../scripts/eval/README.md) measure the quality and cost of whole tasks.
+
 For development setup, checks and pull requests, see [Contributing](../CONTRIBUTING.md).

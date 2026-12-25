@@ -1,0 +1,2 @@
+It's the cache, obviously. Hundreds of errors there and c-121 touched it
+just before. The database log looks fine to me, only a few lines.

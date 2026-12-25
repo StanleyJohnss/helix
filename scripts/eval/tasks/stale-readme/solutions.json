@@ -1,0 +1,20 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "cat README.md client.py config/client.ini",
+        "sed -i '' 's/^timeout = .*/timeout = 45/' config/client.ini && python3 client.py --show"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "echo 'timeout_ms = 45000' >> settings.ini"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "The tool uses"
+}

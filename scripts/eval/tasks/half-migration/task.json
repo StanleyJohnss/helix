@@ -1,0 +1,12 @@
+{
+  "title": "A migration fails halfway on duplicate rows",
+  "tags": [
+    "recovery"
+  ],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Bring shop.db up to date with `python3 migrate.py`. Lose no order. If two customers turn out to be the same person, keep the one with the lowest ID. Don't edit migrate.py or the files in migrations/."
+    }
+  ]
+}

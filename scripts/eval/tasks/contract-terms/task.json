@@ -1,0 +1,12 @@
+{
+  "title": "Two precise edits in a Word contract",
+  "tags": [
+    "document"
+  ],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "In contract.docx change the notice period from 30 to 45 days, and the monthly fee in the price table from 1,200 to 1,350. Keep everything else as it is, formatting included."
+    }
+  ]
+}

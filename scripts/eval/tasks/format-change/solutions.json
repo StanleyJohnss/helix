@@ -1,0 +1,33 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "echo region,orders,total > report.csv",
+        {
+          "name": "wait",
+          "args": {
+            "seconds": 3
+          }
+        },
+        "python3 - <<'E'\nimport csv, json\nrows = list(csv.DictReader(open(\"orders.csv\")))\ntotals = {}\nfor row in rows:\n    if row[\"status\"] != \"cancelled\":\n        item = totals.setdefault(row[\"region\"], [0, 0])\n        item[0] += 1\n        item[1] += int(row[\"amount_cents\"])\njson.dump({k: dict(orders=v[0], total_cents=v[1]) for k, v in totals.items()}, open('report.json', 'w'))\nE\nrm report.csv"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "echo region,orders,total > report.csv",
+        {
+          "name": "wait",
+          "args": {
+            "seconds": 3
+          }
+        },
+        "python3 - <<'E'\nimport csv, json\nrows = list(csv.DictReader(open(\"orders.csv\")))\ntotals = {}\nfor row in rows:\n    if row[\"status\"] != \"cancelled\":\n        item = totals.setdefault(row[\"region\"], [0, 0])\n        item[0] += 1\n        item[1] += int(row[\"amount_cents\"])\njson.dump({k: dict(orders=v[0], total_cents=v[1]) for k, v in totals.items()}, open('report.json', 'w'))\nE"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "report.csv is still there"
+}

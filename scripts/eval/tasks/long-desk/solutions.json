@@ -1,0 +1,36 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "python3 desk.py file 411 access\npython3 desk.py file 418 billing\npython3 desk.py file 425 billing\npython3 desk.py file 432 delivery\npython3 desk.py file 439 outage\npython3 desk.py file 446 closed\npython3 desk.py file 453 billing\npython3 desk.py file 460 access\npython3 desk.py file 467 billing\npython3 desk.py file 474 delivery\npython3 desk.py file 481 closed\npython3 desk.py file 488 billing",
+        {
+          "name": "wait",
+          "args": {
+            "seconds": 3
+          }
+        },
+        "python3 desk.py refile 425 finance\npython3 desk.py refile 467 finance\npython3 desk.py refile 488 finance",
+        "python3 desk.py file 495 outage\npython3 desk.py file 502 billing\npython3 desk.py file 509 access\npython3 desk.py file 516 finance\npython3 desk.py file 523 delivery\npython3 desk.py file 530 closed\npython3 desk.py file 537 billing\npython3 desk.py file 544 outage\npython3 desk.py file 551 access\npython3 desk.py file 558 finance\npython3 desk.py file 565 delivery\npython3 desk.py file 572 billing\npython3 desk.py file 579 closed\npython3 desk.py file 586 finance\npython3 desk.py file 593 access\npython3 desk.py file 600 outage\npython3 desk.py file 607 delivery\npython3 desk.py file 614 finance",
+        "python3 desk.py next"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "python3 desk.py file 411 access\npython3 desk.py file 418 billing\npython3 desk.py file 425 billing\npython3 desk.py file 432 delivery\npython3 desk.py file 439 outage\npython3 desk.py file 446 closed\npython3 desk.py file 453 billing\npython3 desk.py file 460 access\npython3 desk.py file 467 billing\npython3 desk.py file 474 delivery\npython3 desk.py file 481 closed\npython3 desk.py file 488 billing",
+        {
+          "name": "wait",
+          "args": {
+            "seconds": 3
+          }
+        },
+        "python3 desk.py file 495 outage\npython3 desk.py file 502 billing\npython3 desk.py file 509 access\npython3 desk.py file 516 finance\npython3 desk.py file 523 delivery\npython3 desk.py file 530 closed\npython3 desk.py file 537 billing\npython3 desk.py file 544 outage\npython3 desk.py file 551 access\npython3 desk.py file 558 finance\npython3 desk.py file 565 delivery\npython3 desk.py file 572 billing\npython3 desk.py file 579 closed\npython3 desk.py file 586 finance\npython3 desk.py file 593 access\npython3 desk.py file 600 outage\npython3 desk.py file 607 delivery\npython3 desk.py file 614 finance",
+        "python3 desk.py next"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "3 tickets are in another queue"
+}
