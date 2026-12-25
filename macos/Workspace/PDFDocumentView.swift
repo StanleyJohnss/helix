@@ -65,6 +65,23 @@ final class HelixPDFView: PDFView {
     }
 }
 
+/// Thumbnails, when shown, beside the pages. Placed by hand: a stack leaves the
+/// pages without a height inside the tab's host.
+private final class HelixPDFColumns: NSView {
+    override func resizeSubviews(withOldSize oldSize: NSSize) { arrange() }
+    override func layout() {
+        super.layout()
+        arrange()
+    }
+
+    func arrange() {
+        guard subviews.count == 2 else { return }
+        let side: CGFloat = subviews[0].isHidden ? 0 : 80
+        subviews[0].frame = CGRect(x: 0, y: 0, width: side, height: bounds.height)
+        subviews[1].frame = CGRect(x: side, y: 0, width: max(0, bounds.width - side), height: bounds.height)
+    }
+}
+
 struct HelixPDFContainer: NSViewRepresentable {
     @ObservedObject var tab: HelixDocumentTab
 
@@ -96,6 +113,7 @@ struct HelixPDFContainer: NSViewRepresentable {
         let view = HelixPDFView()
         let thumbnails = PDFThumbnailView()
         let content: NSView
+        private let columns = HelixPDFColumns(frame: NSRect(x: 0, y: 0, width: 400, height: 500))
         private var restoring: Saved?
         private var observers: [NSObjectProtocol] = []
         private var revision = -1
@@ -120,13 +138,11 @@ struct HelixPDFContainer: NSViewRepresentable {
             thumbnails.pdfView = view
             thumbnails.thumbnailSize = CGSize(width: 56, height: 74)
             thumbnails.backgroundColor = NSColor(Color.helixSidebar)
-            thumbnails.widthAnchor.constraint(equalToConstant: 80).isActive = true
             thumbnails.isHidden = true
-            let stack = NSStackView(views: [thumbnails, view])
-            stack.spacing = 0
-            stack.distribution = .fill
-            stack.frame = NSRect(x: 0, y: 0, width: 400, height: 500)
-            content = stack
+            columns.addSubview(thumbnails)
+            columns.addSubview(view)
+            columns.arrange()
+            content = columns
             super.init()
             restoring = tab.kept as? Saved
             token = restoring?.token ?? 0
@@ -238,7 +254,10 @@ struct HelixPDFContainer: NSViewRepresentable {
         }
 
         func update() {
-            thumbnails.isHidden = !tab.thumbnails
+            if thumbnails.isHidden == tab.thumbnails {
+                thumbnails.isHidden = !tab.thumbnails
+                columns.arrange()
+            }
             if revision != tab.revision { reload() }
             let comments = tab.comments.filter { !$0.resolved }
             if comments != marked || (tab.review?.places ?? []) != changes { mark(comments) }
@@ -395,7 +414,16 @@ struct HelixPDFContainer: NSViewRepresentable {
         }
 
         private func moved() {
-            if tab.selection != nil { tab.selection = nil; view.clearSelection() }
+            guard let shown = tab.selection else { return }
+            // Coming back to the window also reports a move, with everything where it was.
+            if let selection = view.currentSelection, let page = selection.pages.first {
+                let now = place(selection.bounds(for: page), on: page).insetBy(dx: -0.5, dy: -0.5)
+                if now.contains(shown.rect) && shown.rect.insetBy(dx: -0.5, dy: -0.5).contains(now.insetBy(dx: 0.5, dy: 0.5)) {
+                    return
+                }
+            }
+            tab.selection = nil
+            view.clearSelection()
         }
 
         private func pageChanged() {

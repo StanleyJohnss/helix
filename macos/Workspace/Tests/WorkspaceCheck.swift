@@ -1215,11 +1215,17 @@ private struct Failure: LocalizedError {
                 return (view as! WKWebView).accessibilityLabel() == tab.name && !(view as! WKWebView).isLoading
             }
             views.append(shown()!)
+            try await wait("\(tab.name) has no size: \(shown()!.bounds.size)") {
+                shown()!.bounds.width > 400 && shown()!.bounds.height > 400
+            }
         }
         try await run(views[2] as! WKWebView, "window.count = 7")
         let paged = views[1] as! PDFView
         paged.go(to: paged.document!.page(at: 2)!)
+        try await wait("last page") { tabs[1].position == "Page 3 of 3" }
         paged.setCurrentSelection(paged.document!.page(at: 2)!.selection(for: NSRange(location: 0, length: 9)), animate: false)
+        try await wait("PDF words picked") { tabs[1].selection != nil }
+        let picked = tabs[1].selection?.text
         for (index, tab) in tabs.enumerated() {
             workspace.select(tab)
             try await wait("\(tab.name) did not come back") { shown()?.window != nil && (index != 1 || shown() is PDFView) }
@@ -1228,7 +1234,8 @@ private struct Failure: LocalizedError {
         }
         try require(try await run(views[2] as! WKWebView, "return window.count") as? Int == 7, "the live page was loaded again")
         try require(tabs[1].position == "Page 3 of 3", "the PDF moved to \(tabs[1].position)")
-        try require(paged.currentSelection?.string?.isEmpty == false && tabs[1].selection != nil, "the PDF selection went")
+        try require(paged.currentSelection?.string == picked && tabs[1].selection?.text == picked,
+                    "the PDF selection went: \(String(describing: paged.currentSelection?.string)) \(String(describing: tabs[1].selection)) was \(String(describing: picked))")
     }
 
     /// Views of tabs used longest ago are dropped. They come back as they were,
