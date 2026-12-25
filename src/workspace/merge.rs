@@ -488,11 +488,25 @@ pub(super) fn merge_lines(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec
     // equal line count is not enough, since a moved block keeps it too.
     let mut options = diffy::DiffOptions::new();
     options.set_context_len(0);
+    // The last line of a file may have no line break.
+    let name = |text: &'_ [u8]| text.strip_suffix(b"\n").unwrap_or(text).to_vec();
+    let last = |text: &[u8]| {
+        name(text)
+            .rsplit(|b| *b == b'\n')
+            .next()
+            .map(<[u8]>::to_vec)
+    };
     let in_place = |side: &[u8]| {
-        let patch = options.create_patch_bytes(base, side);
+        // A break added to or taken from the same last line moves nothing.
+        let mut side = side.to_vec();
+        if last(&side) == last(base) && side.ends_with(b"\n") != base.ends_with(b"\n") {
+            side = name(&side);
+            if base.ends_with(b"\n") {
+                side.push(b'\n');
+            }
+        }
+        let patch = options.create_patch_bytes(base, &side);
         let (mut removed, mut added) = (HashSet::new(), HashSet::new());
-        // The last line of a file may have no line break.
-        let name = |text: &'_ [u8]| text.strip_suffix(b"\n").unwrap_or(text).to_vec();
         for line in patch.hunks().iter().flat_map(|hunk| hunk.lines()) {
             match line {
                 diffy::Line::Delete(text) => removed.insert(name(text)),

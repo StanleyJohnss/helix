@@ -784,4 +784,8 @@ fn a_text_merge_keeps_adjacent_edits_but_never_guesses_where_moved_lines_went() 
     let base = "t\nx\ndev\nt\nx\nprod";
     let swapped = "t\nx\nprod\nt\nx\ndev";
     assert_eq!(merge(base, swapped, "t\nx\ndev\nt\nf\nprod"), None);
+
+    // Editors add the missing last line break. That moves nothing.
+    assert_eq!(merge("a\nb", "A\nb", "a\nb\n").as_deref(), Some("A\nb\n"));
+    assert_eq!(merge("a\nb\n", "a\nb", "A\nb\n").as_deref(), Some("A\nb"));
 }
