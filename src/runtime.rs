@@ -914,15 +914,19 @@ fn card_details(value: &Value, input: bool) -> Value {
         match value {
             Value::Object(fields) => {
                 charge(left, 3)?; // braces and a separator
+                // Keep the operation even when an earlier array fills the card.
+                let op = fields.get_key_value("op");
                 let entries = fields.iter().filter(|(key, field)| {
-                    !(skip_status && *key == "status"
+                    !(*key == "op"
+                        || skip_status && *key == "status"
                         || *key == "base64"
                         || key.ends_with("_base64")
-                        || (matches!(key.as_str(), "image_url" | "audio_url")
+                        || (matches!(key.as_str(), "image_url" | "audio_url" | "video_url")
                             && s(field).starts_with("data:")))
                 });
                 Some(Value::Object(
-                    entries
+                    op.into_iter()
+                        .chain(entries)
                         .map_while(|(key, field)| {
                             if key.len() > *left {
                                 *left = 0;
@@ -1138,15 +1142,18 @@ mod tests {
     #[tokio::test]
     async fn tool_card_bounds_details_and_skips_encoded_media() -> Result<()> {
         let args = json!({"attachments":[{"data_base64":"AQ==","filename":"a.txt"}],
-            "body":"🦀".repeat(5000), "values":vec!["a".repeat(1000); 30]});
-        let result = json!({"image_base64":"Ag==","source_id":"image","text":"a".repeat(20000)});
+            "body":"🦀".repeat(5000), "items":vec!["a".repeat(1000); 30], "op":"send"});
+        let result = json!({"image_base64":"Ag==","source_id":"image","text":"a".repeat(20000),
+            "frames":[{"video_url":"data:video/mp4;base64,AQ==","timestamp_seconds":0}]});
         let (start, finish) = tool_card("gmail", args, result).await?;
         let args = &start["args"];
         assert_eq!(args["attachments"][0], json!({"filename":"a.txt"}));
         assert!(s(&args["body"]).ends_with('…'));
+        assert_eq!(args["op"], "send");
         assert!(args.to_string().len() <= 8192);
         let output = s(&finish["output"]);
         assert!(!output.contains("image_base64") && output.contains("source_id"));
+        assert!(!output.contains("video_url") && output.contains("timestamp_seconds"));
         assert!(output.ends_with('…') && output.len() <= 16384 + '…'.len_utf8());
         Ok(())
     }
