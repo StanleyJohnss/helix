@@ -41,7 +41,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     };
     match cmd {
         "broker.next" => {
-            app.broker.arrived(app)?;
+            app.broker.arrived(app, id)?;
             return Ok(app.broker.next(app, a["hold_ms"].as_u64()).await);
         }
         "broker.reply" => return app.broker.reply(args),
