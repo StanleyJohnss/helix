@@ -323,6 +323,7 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                     closing.await;
                 }
             }
+            app.dispatch.notify_one();
             json!({"trusted":on})
         }
         _ => bail!("Unknown project command"),
