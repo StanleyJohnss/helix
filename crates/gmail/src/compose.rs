@@ -12,7 +12,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use mail_builder::{MessageBuilder, headers::address::Address};
-use mail_parser::{Message, MessageParser};
+use mail_parser::{Message, MessageParser, html_to_text};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -181,56 +181,49 @@ impl<'a> Envelope<'a> {
     }
 }
 
-fn safe_id(identifier: &str) -> Result<&str> {
-    ensure!(
-        identifier.len() <= 768
-            && identifier.contains('@')
-            && identifier
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>')),
-        "Invalid reply reference."
-    );
-    Ok(identifier)
+/// Whether an identifier can be written into a header as it is.
+fn safe_id(identifier: &str) -> bool {
+    identifier.len() <= 768
+        && identifier.contains('@')
+        && identifier
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>'))
 }
 
+/// Link a message to its thread. Old or broken mailers write identifiers that
+/// are not valid. Leave those out, because Gmail also gets the thread itself.
 fn thread_headers<'a>(
     mut builder: MessageBuilder<'a>,
     original: &Message<'_>,
     replying: bool,
-) -> Result<MessageBuilder<'a>> {
+) -> MessageBuilder<'a> {
     let mut references = original
         .references()
         .into_iter()
         .flat_map(|v| v.iter())
+        .filter(|item| safe_id(item))
         .map(String::from)
         .collect::<Vec<_>>();
     let parents = if replying {
-        let parent = safe_id(
-            original
-                .message_id()
-                .context("The original has no Message-ID.")?,
-        )?
-        .to_string();
-        references.push(parent.clone());
-        vec![parent]
+        let parent = original.message_id().filter(|item| safe_id(item));
+        references.extend(parent.map(String::from));
+        parent.into_iter().map(String::from).collect::<Vec<_>>()
     } else {
         original
             .in_reply_to()
             .into_iter()
             .flat_map(|v| v.iter())
+            .filter(|item| safe_id(item))
             .map(String::from)
             .collect()
     };
-    for item in references.iter().chain(&parents) {
-        safe_id(item)?;
-    }
     if !references.is_empty() {
         builder = builder.references(references);
     }
     if !parents.is_empty() {
         builder = builder.in_reply_to(parents);
     }
-    Ok(builder)
+    builder
 }
 
 fn retain_files(message: &Message<'_>, files: &mut Vec<Attachment>) -> Result<()> {
@@ -290,7 +283,7 @@ fn reviewed_draft(
     original: &Message<'_>,
 ) -> Result<Vec<u8>> {
     envelope.verify(original, true)?;
-    let builder = thread_headers(envelope.begin(identifier), original, false)?
+    let builder = thread_headers(envelope.begin(identifier), original, false)
         .subject(subject(original.subject().unwrap_or_default())?);
     let mut body = vec![];
     for name in [
@@ -334,10 +327,23 @@ fn forward_text(original: &Message<'_>) -> String {
     let mut text = format!(
         "\n\n---------- Forwarded message ----------\nFrom: {from}\nDate: {date}\nSubject: {subject}\n"
     );
-    for i in 0..original.text_body().count() {
-        if let Some(part) = original.body_text(i) {
-            text.push('\n');
-            text.push_str(&part);
+    // Some senders leave the plain version blank and write only the HTML one.
+    // Parts outside an alternative are in both lists.
+    let blank = original
+        .text_body()
+        .any(|part| !part.in_html_body() && part.text().is_none_or(|text| text.trim().is_empty()));
+    let parts: Vec<_> = if blank {
+        original.html_body().collect()
+    } else {
+        original.text_body().collect()
+    };
+    for part in parts {
+        let Some(content) = part.text() else { continue };
+        text.push('\n');
+        if matches!(part.kind(), mail_parser::PartKind::Html) {
+            text.push_str(&html_to_text(&content));
+        } else {
+            text.push_str(&content);
         }
     }
     text
@@ -493,7 +499,7 @@ impl Api<'_> {
                 let original_subject = subject(source.subject().unwrap_or_default())?;
                 if reply.is_some() {
                     thread = Some(tid);
-                    builder = thread_headers(builder, &source, true)?.subject(original_subject);
+                    builder = thread_headers(builder, &source, true).subject(original_subject);
                 } else {
                     body.push_str(&forward_text(&source));
                     retain_files(&source, &mut files)?;
@@ -523,12 +529,15 @@ impl Api<'_> {
                     if args["replace_attachments"] != true {
                         retain_files(&source, &mut files)?;
                     }
-                    if source.in_reply_to().is_some() {
-                        ensure!(
-                            source.subject().unwrap_or_default() == text,
-                            "Keep the reply subject or start a new draft."
-                        );
-                        builder = thread_headers(builder, &source, false)?;
+                    let same = source.subject().unwrap_or_default() == text;
+                    ensure!(
+                        same || source.in_reply_to().is_none(),
+                        "Keep the reply subject or start a new draft."
+                    );
+                    // A reply to a message without a usable identifier has no
+                    // In-Reply-To. Only its thread and subject connect it.
+                    if same {
+                        builder = thread_headers(builder, &source, false);
                         thread = Some(tid);
                     }
                     draft_id = Some(selected);
