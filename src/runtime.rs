@@ -558,10 +558,14 @@ async fn execute_turn(
             Value::Null
         };
         let mut selected = String::new();
-        let after = hooks::select_after(app, r, id, name)?;
+        let mut after = hooks::select_after(app, r, id, name)?;
         let hooked = (!after.is_empty()).then(|| parsed.clone());
         let result = match hooks::before(app, r, id, name, &parsed, cancel).await {
-            Err(blocked) => Err(blocked),
+            Err(blocked) => {
+                // Nothing ran, so nothing comes after it.
+                after.clear();
+                Err(blocked)
+            }
             Ok(()) => match name {
                 media::READ | media::METADATA => media::read(app, r, &parsed, cancel).await,
                 _ => {
@@ -930,11 +934,12 @@ mod tests {
     #[test]
     fn replay_keeps_image_bytes_while_repetition_tracks_content() -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args);")?;
+        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args,id);")?;
+        hooks::init(&db)?;
         let capture = |id: &str, bytes: &str| -> Result<TurnResults> {
             let result = json!({"image_base64":bytes,"mime_type":"image/png","source_id":id});
             db.execute(
-                "INSERT INTO calls VALUES(?, 'call', ?, 'screen', '{}')",
+                "INSERT INTO calls VALUES(?1, 'call', ?2, 'screen', '{}', ?1)",
                 params![id, result.to_string()],
             )?;
             turn_results(&db, id)

@@ -14,7 +14,7 @@ Hooks run your own commands around Helix's work, for example to format files aft
 | Event | When it runs |
 | --- | --- |
 | `before_tool` | Before a tool call. Exit status 2 blocks the call, and Astra gets the text from stderr as the reason |
-| `after_tool` | After the result of the call is saved. Text on stdout is added to the result that Astra reads, as `hook` |
+| `after_tool` | After the result of a call that was not blocked is saved. Text on stdout is added to the result that Astra reads, as `hook` |
 | `run_finished` | When a task completes, fails or is stopped |
 | `needs_you` | When Astra asks a question or an action waits for your approval |
 

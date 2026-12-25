@@ -142,10 +142,13 @@ impl<'a> Job<'a> {
             Ok(current)
         })?;
         let topic = json!({"name":args["name"]});
-        let after = hooks::select_after(app, &run, id, &name)?;
+        let mut after = hooks::select_after(app, &run, id, &name)?;
         let hooked = (!after.is_empty()).then(|| args.clone());
         let mut result = match hooks::before(app, &run, id, &name, &args, cancel).await {
-            Err(blocked) => Err(blocked),
+            Err(blocked) => {
+                after.clear();
+                Err(blocked)
+            }
             Ok(()) if run.job.is_some() && name == "wait" => {
                 waits::background(app, &run, &args, &mut self.cursor, cancel).await
             }

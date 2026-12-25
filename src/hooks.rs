@@ -560,7 +560,7 @@ mod tests {
         let (tmp, app) = service().await?;
         let log = tmp.path().join("log");
         let guard = format!(
-            "input=$(cat); case $input in *forbidden*) echo 'Not on Friday' >&2; exit 2;; esac; echo \"$input\" >> '{}'",
+            "input=$(cat); case $input in *'\"touch forbidden\"'*) echo 'Not on Friday' >&2; exit 2;; esac; echo \"$input\" >> '{}'",
             log.display()
         );
         set(
