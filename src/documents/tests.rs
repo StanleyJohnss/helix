@@ -1581,3 +1581,124 @@ async fn two_processes_opening_a_damaged_history_recover_it_once() -> Result<()>
     assert!(!dir.join("state.json.corrupt.2").exists());
     Ok(())
 }
+
+/// A helper that starts a child of its own and hangs, the first time. Later
+/// calls answer with a page.
+const HANGS: &str = r#"if [ -e "$0.pids" ]; then
+  echo '{"page":1,"pages":1,"text":"second answer","ocr":true,"width":1,"height":1}'
+else
+  sleep 30 &
+  echo "$$ $!" > "$0.new"
+  mv "$0.new" "$0.pids"
+  wait
+fi
+"#;
+
+/// The helper and its child, once both run.
+async fn started(folder: &Path) -> Vec<i32> {
+    let pids = folder.join("helper.sh.pids");
+    for _ in 0..500 {
+        if let Ok(text) = fs::read_to_string(&pids) {
+            return text
+                .split_whitespace()
+                .map(|p| p.parse().unwrap())
+                .collect();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("The helper never started");
+}
+
+/// No process and no zombie is left under these ids.
+async fn gone(pids: &[i32]) {
+    let alive = |pid: &i32| unsafe { libc::kill(*pid, 0) } == 0;
+    for _ in 0..300 {
+        if !pids.iter().any(alive) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let left: Vec<_> = pids.iter().filter(|p| alive(p)).collect();
+    for pid in &left {
+        unsafe { libc::kill(**pid, libc::SIGKILL) };
+    }
+    panic!("Still running: {left:?} of {pids:?}");
+}
+
+#[tokio::test]
+async fn cancelling_recognition_ends_the_helper_and_its_children() -> Result<()> {
+    let (tmp, app, r) = setup().await?;
+    helper(&app, tmp.path(), HANGS);
+    file(&r.cwd, "scan.pdf", "%PDF-1.7\nx\n");
+    let pids = tmp.path().join("helper.sh.pids");
+    let args = json!({"op":"read","path":"scan.pdf"});
+
+    // Stopped by the turn, with another request right behind it.
+    let cancel = CancellationToken::new();
+    let call = uuid();
+    let reading = tools::execute(&app, &r, &call, "document", args.clone(), &cancel);
+    let stop = async {
+        let found = started(tmp.path()).await;
+        cancel.cancel();
+        found
+    };
+    let (result, found) = tokio::join!(reading, stop);
+    assert!(result.unwrap_err().to_string().contains("Cancelled"));
+    let next = ask(&app, &r, args.clone()).await?;
+    assert!(s(&next["text"]).contains("second answer"), "{next}");
+    gone(&found).await;
+
+    // Abandoned: whoever asked stopped waiting.
+    fs::remove_file(&pids)?;
+    fs::remove_dir_all(app.root.join("documents"))?;
+    let (never, call) = (CancellationToken::new(), uuid());
+    let found = tokio::select! {
+        result = tools::execute(&app, &r, &call, "document", args, &never) => {
+            panic!("The hung helper answered: {result:?}")
+        }
+        found = started(tmp.path()) => found,
+    };
+    gone(&found).await;
+
+    // The service stops while the interface is searching a scan.
+    fs::remove_file(&pids)?;
+    let path = r.cwd.join("scan.pdf");
+    let search = json!({"path":path,"query":"x"});
+    let stop = async {
+        let found = started(tmp.path()).await;
+        app.shutdown.cancel();
+        found
+    };
+    let (result, found) = tokio::join!(call_until_stopped(&app, search), stop);
+    assert!(result.unwrap_err().to_string().contains("Cancelled"));
+    gone(&found).await;
+    Ok(())
+}
+
+async fn call_until_stopped(app: &App, args: Value) -> Result<Value> {
+    super::command(app, "search", args).await
+}
+
+#[tokio::test]
+async fn a_child_left_by_the_helper_does_not_hold_up_its_answer() -> Result<()> {
+    let (tmp, app, r) = setup().await?;
+    helper(
+        &app,
+        tmp.path(),
+        r#"sleep 30 &
+echo "$!" > "$0.pids"
+echo '{"page":1,"pages":1,"text":"done","ocr":true,"width":1,"height":1}'
+"#,
+    );
+    file(&r.cwd, "scan.pdf", "%PDF-1.7\nx\n");
+    let read = tokio::time::timeout(
+        Duration::from_secs(10),
+        ask(&app, &r, json!({"op":"read","path":"scan.pdf"})),
+    );
+    let found = async { started(tmp.path()).await };
+    let (read, found) = tokio::join!(read, found);
+    let ok = read.map(|r| r.map(|r| s(&r["text"]).contains("done")));
+    gone(&found).await;
+    assert!(matches!(ok, Ok(Ok(true))), "{ok:?}");
+    Ok(())
+}

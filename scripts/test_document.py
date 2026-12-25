@@ -4,9 +4,11 @@
 import json
 import os
 from pathlib import Path
+import signal
 import struct
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,6 +50,7 @@ draw("Оплата получена полностью", bitmap, CGPoint(x: 200,
 draw("Zapłacono w całości", bitmap, CGPoint(x: 200, y: 1300), 70)
 let image = bitmap.makeImage()!
 pdf("scan.pdf", [:], 1) { context, _ in context.draw(image, in: CGRect(x: 0, y: 0, width: 612, height: 792)) }
+pdf("long.pdf", [:], 50) { context, _ in context.draw(image, in: CGRect(x: 0, y: 0, width: 612, height: 792)) }
 pdf("locked.pdf", [kCGPDFContextUserPassword: "secret", kCGPDFContextOwnerPassword: "owner"], 1) { context, _ in
     draw("Secret contents here", context, CGPoint(x: 72, y: 700), 18)
 }
@@ -67,6 +70,33 @@ def png_size(path):
     header = path.read_bytes()[:24]
     assert header[:8] == b"\x89PNG\r\n\x1a\n", path
     return struct.unpack(">II", header[16:24])
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def outlives_nobody(helper, scan):
+    """A service that is killed leaves no helper recognizing pages."""
+    parent = subprocess.Popen(
+        ["/bin/sh", "-c", '"$0" text "$1" 1 50 >/dev/null & echo $!; wait', str(helper), str(scan)],
+        stdout=subprocess.PIPE,
+    )
+    pid = int(parent.stdout.readline())
+    time.sleep(1.5)
+    assert alive(pid), "the helper finished too soon to test"
+    parent.kill()
+    parent.wait()
+    started = time.monotonic()
+    while alive(pid):
+        if time.monotonic() - started > 3:
+            os.kill(pid, signal.SIGKILL)
+            raise AssertionError("the helper went on without its parent")
+        time.sleep(0.05)
 
 
 def main():
@@ -133,7 +163,8 @@ def main():
         run("image", scratch / "side.jpg", 1, out, "0,0,1,0.1")
         assert png_size(out) == (2000, 267), png_size(out)
         run("image", scratch / "text.pdf", 7, out, fails="3 pages")
-        print("helix-document: text, OCR, find, image and refusals passed.")
+        outlives_nobody(helper, scratch / "long.pdf")
+        print("helix-document: text, OCR, find, image, refusals and parent exit passed.")
 
 
 if __name__ == "__main__":

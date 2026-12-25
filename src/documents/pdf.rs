@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Read,
-    process::{Command, Stdio},
+    os::unix::process::CommandExt,
+    process::{Child, Command, ExitStatus, Stdio},
     time::Instant,
 };
 
@@ -40,20 +41,59 @@ pub fn helper(app: &Service) -> Result<PathBuf> {
     })
 }
 
-/// Run the helper, killing it on cancel, timeout or too much output.
+/// The helper in a process group of its own, which ends with this.
+struct Group(Child);
+
+impl Group {
+    /// Whether the helper has exited. It stays unreaped, so its id can't be
+    /// given to another process before the group is signalled.
+    fn exited(&self) -> std::io::Result<bool> {
+        // SAFETY: a zeroed siginfo_t is valid, and waitid only writes to it.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            if libc::waitid(libc::P_PID, self.0.id(), &mut info, flags) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(info.si_pid != 0)
+        }
+    }
+
+    /// Kill the helper and whatever it started, then reap it.
+    fn end(&mut self) -> std::io::Result<ExitStatus> {
+        // A reaped helper's id may already name something else.
+        if self.exited().is_ok() {
+            // SAFETY: a plain signal to the group this process created.
+            unsafe { libc::killpg(self.0.id() as libc::pid_t, libc::SIGKILL) };
+        }
+        self.0.wait()
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let _ = self.end();
+    }
+}
+
+/// Run the helper, ending it on cancel, timeout or too much output.
 pub fn run(
     app: &Service,
     args: &[&std::ffi::OsStr],
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
     ensure!(!cancel.is_cancelled(), "Cancelled");
-    let mut child = Command::new(helper(app)?)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("The document reader is unavailable. Reinstall Helix.")?;
+    let mut group = Group(
+        Command::new(helper(app)?)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .context("The document reader is unavailable. Reinstall Helix.")?,
+    );
+    let child = &mut group.0;
     let collect = |pipe: Box<dyn Read + Send>, limit: u64| {
         std::thread::spawn(move || {
             let mut pipe = pipe;
@@ -73,18 +113,17 @@ pub fn run(
         2048,
     );
     let start = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if cancel.is_cancelled() || start.elapsed() > TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            ensure!(!cancel.is_cancelled(), "Cancelled");
-            bail!("Reading this file took too long.");
-        }
+    while !group.exited()? {
+        // Leaving here ends the helper and whatever it started.
+        ensure!(!cancel.is_cancelled(), "Cancelled");
+        ensure!(
+            start.elapsed() <= TIMEOUT,
+            "Reading this file took too long."
+        );
         std::thread::sleep(Duration::from_millis(15));
-    };
+    }
+    // Anything it left behind would hold its pipes open.
+    let status = group.end()?;
     let output = stdout.join().unwrap_or_default();
     let errors = stderr.join().unwrap_or_default();
     if !status.success() {

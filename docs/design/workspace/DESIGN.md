@@ -96,7 +96,7 @@ A `state.json` that does not hold a history is copied to `state.json.corrupt` (t
 
 `document` is one tool with a short description. Details are in `help`.
 
-`read {path, at?}`, `search {path|paths|folder, query}`, `show {path|url, at?, note?}`, `edit {path, changes, note?}`, `create {path, content}`, `image {path, at?}` (see the page itself), `comments {path}`, `reply {path, id, text, resolve?}`, `versions {path}`, `restore {path, version}`. Results carry `link` values that Astra puts in its answer beside a claim. Scanned pages are recognized with Apple Vision and marked `ocr`.
+`read {path, at?}`, `search {path|paths|folder, query}`, `show {path|url, at?, note?}`, `edit {path, changes, note?}`, `create {path, content}`, `image {path, at?}` (see the page itself), `comments {path}`, `reply {path, id, text, resolve?}`, `versions {path}`, `restore {path, version}`. Results carry `link` values that Astra puts in its answer beside a claim. Scanned pages are recognized with Apple Vision and marked `ocr`. The recognizing helper runs in a process group that ends with its request, so Stop and a service shutdown leave nothing behind, and the helper exits by itself if the service is killed.
 
 `create` takes Markdown for Word and Markdown or text files, `{sheets:[{name, rows:[[…]], widths?}]}` for Excel, where a string that starts with `=` is a formula, and `{slides:[{title, body?, notes?, table?, image?}]}` for PowerPoint. `body` is Markdown.
 
