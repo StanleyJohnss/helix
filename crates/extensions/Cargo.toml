@@ -7,10 +7,12 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+getrandom = "0.4"
 helix-worker = { path = "../worker" }
 jsonschema = { version = "0.66", default-features = false }
 libc = "0.2"
 reqwest.workspace = true
+security-framework = "3.7"
 serde.workspace = true
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 serde_json.workspace = true
@@ -22,3 +24,5 @@ tokio-util.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSURL"] }

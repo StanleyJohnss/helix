@@ -3072,3 +3072,64 @@ async fn linked_folder_edits_are_atomic_and_keep_the_original_project_and_files(
     assert!(folders::paths(&app.db.lock(), &run.project)?.is_empty());
     Ok(())
 }
+
+#[path = "../crates/extensions/tests/fixtures/oauth.rs"]
+#[allow(dead_code)]
+mod oauth_server;
+
+#[tokio::test]
+async fn an_agent_uses_a_server_only_while_the_owner_is_signed_in() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let server = oauth_server::Server::start().await?;
+    std::fs::create_dir_all(app.root.join("extensions"))?;
+    std::fs::write(
+        app.root.join("extensions/mcp.json"),
+        json!({"mcpServers":{"files":{"url":server.url(),"persistent":true}}}).to_string(),
+    )?;
+    let settings = async |op: &str| {
+        commands::handle(
+            &app,
+            &format!("mcp.{op}"),
+            &json!({"server":"files"}),
+            &uuid(),
+        )
+        .await
+    };
+    let call = async || {
+        tools::execute(
+            &app,
+            &r,
+            &uuid(),
+            "extensions",
+            json!({"op":"call","server":"files","tool":"save"}),
+            &CancellationToken::new(),
+        )
+        .await
+    };
+    assert_eq!(
+        settings("status").await?["servers"][0]["state"],
+        "signed_out"
+    );
+    let error = call().await.unwrap_err().to_string();
+    assert!(error.contains("sign in under Settings"), "{error}");
+    let status = settings("login").await?;
+    assert_eq!(status["servers"][0]["state"], "signed_in");
+    assert_eq!(call().await?["text"], json!(["Saved"]));
+    let status = settings("logout").await?;
+    assert_eq!(status["servers"][0]["state"], "signed_out");
+    assert!(status["warning"].is_null(), "{status}");
+    assert_eq!(server.seen("/revoke").len(), 1);
+    assert!(call().await.is_err());
+    // Only commands from Settings change a sign-in.
+    let refused = tools::execute(
+        &app,
+        &r,
+        &uuid(),
+        "extensions",
+        json!({"op":"login","server":"files"}),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(refused.is_err() && server.grants("authorization_code") == 1);
+    Ok(())
+}

@@ -84,6 +84,7 @@ final class HelixSettingsModel: ObservableObject {
     let tip: ServiceSwitch
     let plan: SettingsSession<PlanStatus>
     let mail: SettingsSession<MailStatus>
+    let servers: SettingsSession<ServersStatus>
     let onChange: () -> Void
     let onStop: () -> Void
 
@@ -104,6 +105,7 @@ final class HelixSettingsModel: ObservableObject {
         }
         plan = SettingsSession("provider", transport, onChange, initial: snapshot["provider"])
         mail = SettingsSession("gmail", transport, onChange, initial: snapshot["gmail"])
+        servers = SettingsSession("mcp", transport, onChange)
     }
 
     /// An empty name returns to the pane that was open last.
@@ -120,6 +122,7 @@ final class HelixSettingsModel: ObservableObject {
         case .overview:
             plan.perform("status")
             mail.perform("status")
+            servers.perform("status")
         case .instructions:
             instructions.load()
             claude.load()
@@ -184,6 +187,7 @@ struct HelixSettings: View {
                                reader: reader, manage: { model.select(.chatgpt) }, restart: SetupDestination.requestRestart)
                 Text(HelixSetupView.commandNotice).font(.callout).foregroundStyle(.secondary)
             }
+            if !service.stopped { ServersPanel(session: model.servers) }
         case .appearance:
             AppearancePanel(appearance: model.appearance)
         case .instructions where service.stopped:
@@ -292,6 +296,8 @@ struct HelixSettingsSidebar: View {
 final class SettingsSession<Status: Decodable>: ObservableObject {
     @Published private(set) var status: Status?
     @Published private(set) var pending: String?
+    /// The server a pending command is about.
+    private(set) var subject: String?
     @Published private(set) var cancelling = false
     @Published private(set) var error: String?
     private let prefix: String
@@ -316,6 +322,7 @@ final class SettingsSession<Status: Decodable>: ObservableObject {
     func perform(_ action: String, _ args: [String: Any] = [:]) {
         guard pending == nil else { return }
         error = nil
+        subject = args["server"] as? String
         pending = action
         Task {
             do {

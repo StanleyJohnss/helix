@@ -13,7 +13,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{config::Directory, mcp::Session};
+use crate::{config::Directory, mcp::Session, oauth::SignIns};
 
 type ServerSlot = Arc<Mutex<Option<Session>>>;
 type ServerKey = (PathBuf, String);
@@ -83,6 +83,25 @@ impl Pool {
         }
     }
 
+    /// Close every session of a user server, whose name no project can take.
+    /// Called after a sign-out, so calls in progress are already ending.
+    pub fn release_server(&mut self, name: &str) -> impl Future<Output = ()> + Send + use<> {
+        let mut retired = Vec::new();
+        for ((cwd, _), server) in self
+            .projects
+            .servers
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|((_, server), _)| server == name)
+        {
+            retired.extend(server.sessions.drain().map(|(_, slot)| (cwd.clone(), slot)));
+        }
+        let (done, closed) = watch::channel(());
+        self.retire(retired, Some(closed));
+        async move { done.closed().await }
+    }
+
     /// None means the folder can be replaced under the caller's current lock.
     /// After an asynchronous shutdown the caller must check for new runs again.
     pub fn drain_project(&mut self, cwd: &Path) -> Option<impl Future<Output = ()> + Send + use<>> {
@@ -114,7 +133,12 @@ impl Pool {
                 retired.push((cwd.clone(), slot));
             }
         }
+        self.retire(retired, None);
+    }
+
+    fn retire(&mut self, retired: Vec<(PathBuf, ServerSlot)>, done: Option<watch::Receiver<()>>) {
         for (cwd, slot) in retired {
+            let done = done.clone();
             // Each closing task holds a receiver. Discard also waits for
             // run-scoped servers already shutting down after release(run).
             let active = self
@@ -123,7 +147,7 @@ impl Pool {
                 .or_insert_with(|| watch::channel(()).0)
                 .subscribe();
             self.closing.spawn(async move {
-                let _active = active;
+                let _active = (active, done);
                 let _ = close(slot).await;
             });
         }
@@ -212,6 +236,29 @@ impl RunSessions {
         stderr: &Path,
         slots: &Semaphore,
     ) -> Result<Value> {
+        self.run(args, cancel, stderr, slots, None).await
+    }
+
+    /// Requests to the user's own HTTP servers carry the owner's sign-ins.
+    pub async fn execute_signed_in(
+        &self,
+        args: Value,
+        cancel: CancellationToken,
+        stderr: &Path,
+        slots: &Semaphore,
+        sign_ins: &Arc<SignIns>,
+    ) -> Result<Value> {
+        self.run(args, cancel, stderr, slots, Some(sign_ins)).await
+    }
+
+    async fn run(
+        &self,
+        args: Value,
+        cancel: CancellationToken,
+        stderr: &Path,
+        slots: &Semaphore,
+        sign_ins: Option<&Arc<SignIns>>,
+    ) -> Result<Value> {
         let operation = cancel.child_token();
         let request = super::request(
             &self.root,
@@ -220,7 +267,7 @@ impl RunSessions {
             operation.clone(),
             Some(stderr),
             Some(slots),
-            Some(self),
+            Some((self, sign_ins)),
         );
         tokio::pin!(request);
         tokio::select! {

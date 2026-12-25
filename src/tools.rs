@@ -469,7 +469,13 @@ pub async fn execute_with_preview(
                 &app.processes
             };
             let result = sessions
-                .execute(auth.into_args(), cancel.clone(), &path, slots)
+                .execute_signed_in(
+                    auth.into_args(),
+                    cancel.clone(),
+                    &path,
+                    slots,
+                    &app.sign_ins,
+                )
                 .await;
             if !path.exists() {
                 return result;

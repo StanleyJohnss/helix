@@ -107,6 +107,13 @@ impl Wire {
         self.reusable
     }
 
+    pub fn challenge(&self) -> Option<crate::oauth::Challenge> {
+        match &self.transport {
+            Transport::Http(http) => http.challenge(),
+            Transport::Stdio { .. } => None,
+        }
+    }
+
     pub async fn close(&mut self) {
         if let Transport::Http(http) = &mut self.transport {
             let _ = timeout(Duration::from_secs(1), http.close(self.protocol)).await;

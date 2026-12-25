@@ -1,25 +1,48 @@
 //! MCP Streamable HTTP. The session ID is used only by legacy
 //! servers and never appears in catalog metadata or the agent's result.
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{
-    Client, Response, Url,
-    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+    Client, Response, StatusCode, Url,
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 use serde_json::{Value, json};
 
-use crate::{config::expand, wire::MODERN};
+use crate::{
+    config::expand,
+    oauth::{Authorization, Challenge, bearer, challenge},
+    wire::MODERN,
+};
 
 #[cfg(target_os = "macos")]
 mod macos;
+
+pub fn route(builder: reqwest::ClientBuilder, endpoint: &Url) -> reqwest::ClientBuilder {
+    #[cfg(target_os = "macos")]
+    let builder = macos::route(builder, endpoint);
+    builder
+}
 
 pub struct Http {
     client: Client,
     endpoint: Url,
     session: Option<HeaderValue>,
     incoming: Option<Incoming>,
+    authorization: Authorization,
+    // The token of the last request. Closing a session must not renew it.
+    token: Option<HeaderValue>,
+    challenge: Option<Challenge>,
+    // A sign-in is for one address. Once a request carries it, a redirect is
+    // an error instead of a second address that receives the call.
+    stay: Arc<AtomicBool>,
 }
 
 enum Incoming {
@@ -28,7 +51,11 @@ enum Incoming {
 }
 
 impl Http {
-    pub async fn new(raw_url: &str, headers: &BTreeMap<String, String>) -> Result<Self> {
+    pub async fn new(
+        raw_url: &str,
+        headers: &BTreeMap<String, String>,
+        authorization: Authorization,
+    ) -> Result<Self> {
         let endpoint = Url::parse(&expand(raw_url).await?).context("Invalid MCP URL")?;
         ensure!(
             matches!(endpoint.scheme(), "http" | "https"),
@@ -40,10 +67,16 @@ impl Http {
             item.set_sensitive(true);
             defaults.insert(HeaderName::from_bytes(key.as_bytes())?, item);
         }
-        let builder = Client::builder();
-        #[cfg(target_os = "macos")]
-        let builder = macos::route(builder, &endpoint);
-        let client = builder
+        let stay = Arc::new(AtomicBool::new(false));
+        let pinned = stay.clone();
+        let client = route(Client::builder(), &endpoint)
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if pinned.load(Ordering::Relaxed) {
+                    attempt.stop()
+                } else {
+                    reqwest::redirect::Policy::default().redirect(attempt)
+                }
+            }))
             .default_headers(defaults)
             .retry(reqwest::retry::never())
             .build()?;
@@ -52,7 +85,96 @@ impl Http {
             endpoint,
             session: None,
             incoming: None,
+            authorization,
+            token: None,
+            challenge: None,
+            stay,
         })
+    }
+
+    pub fn endpoint(&self) -> &Url {
+        &self.endpoint
+    }
+
+    /// Follow no redirects from now on.
+    pub fn stay(&self) {
+        self.stay.store(true, Ordering::Relaxed);
+    }
+
+    /// The last request for sign-in from the server.
+    pub fn challenge(&self) -> Option<Challenge> {
+        self.challenge.clone()
+    }
+
+    /// Post once, with the owner's sign-in if there is one. A 401 means that
+    /// the server refused to run the request, so it is sent again once with a
+    /// renewed token. No other outcome is ever repeated.
+    async fn post(&mut self, headers: &HeaderMap, message: &Value) -> Result<Response> {
+        let mut renewed = None;
+        loop {
+            let token = match (&self.authorization, renewed.take()) {
+                (_, Some(token)) => Some((token, true)),
+                (Authorization::User(access), None) => access
+                    .token(&self.endpoint)
+                    .await?
+                    .map(|token| (token, false)),
+                _ => None,
+            };
+            let mut request = self
+                .client
+                .post(self.endpoint.clone())
+                .headers(headers.clone());
+            if let Some((token, _)) = &token {
+                self.stay();
+                let value = bearer(token)?;
+                self.token = Some(value.clone());
+                request = request.header(AUTHORIZATION, value);
+            }
+            let response = request
+                .json(message)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            let asked = match response.status() {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => challenge(response.headers()),
+                status if status.is_redirection() && self.stay.load(Ordering::Relaxed) => bail!(
+                    "The MCP server redirects to another address ({status}). Put the final address in mcp.json."
+                ),
+                _ => return Ok(response),
+            };
+            if response.status() == StatusCode::FORBIDDEN {
+                if let (Authorization::User(access), Some(_), Some(asked)) =
+                    (&self.authorization, &token, asked)
+                    && asked.insufficient
+                {
+                    return Err(access.insufficient(asked.scope).await);
+                }
+                return Ok(response);
+            }
+            if asked.is_some() {
+                self.challenge = asked;
+            }
+            match (&self.authorization, token) {
+                (Authorization::User(access), Some((token, false))) => {
+                    renewed = Some(access.renew(&self.endpoint, &token).await?);
+                }
+                (Authorization::User(access), Some((token, true))) => {
+                    return Err(access.refused(&token).await);
+                }
+                // Some servers answer the discovery probe this way and accept
+                // initialize. Let the usual negotiation decide.
+                _ if message["method"] == "server/discover" => return Ok(response),
+                (Authorization::User(access), None)
+                    if self.challenge.is_some() || access.known(&self.endpoint).await =>
+                {
+                    return Err(access.required().await);
+                }
+                (Authorization::Project, None) if self.challenge.is_some() => bail!(
+                    "This project server asks for sign-in. Helix signs in only to servers in the owner's own mcp.json."
+                ),
+                _ => return Ok(response),
+            }
+        }
     }
 
     pub async fn send(
@@ -97,14 +219,7 @@ impl Http {
             }
         }
 
-        let response = self
-            .client
-            .post(self.endpoint.clone())
-            .headers(headers)
-            .json(message)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
+        let response = self.post(&headers, message).await?;
         let status = response.status();
         if method == Some("server/discover")
             && (status.is_client_error() || status.is_server_error())
@@ -179,13 +294,15 @@ impl Http {
     pub async fn close(&mut self, version: Option<&str>) {
         self.end_response();
         if let (Some(id), Some(version)) = (self.session.take(), version) {
-            let _ = self
+            let mut request = self
                 .client
                 .delete(self.endpoint.clone())
                 .header("mcp-session-id", id)
-                .header("mcp-protocol-version", version)
-                .send()
-                .await;
+                .header("mcp-protocol-version", version);
+            if let Some(token) = self.token.take() {
+                request = request.header(AUTHORIZATION, token);
+            }
+            let _ = request.send().await;
         }
     }
 }

@@ -27,6 +27,7 @@ mod calendar;
 mod chats;
 mod commands;
 mod config;
+mod connections;
 mod copies;
 mod documents;
 #[cfg(any(feature = "fixture", test))]
@@ -106,6 +107,7 @@ struct Service {
     /// Cursor of the last rewind. Older clients reload the whole window.
     rewound: AtomicI64,
     extensions: Mutex<helix_extensions::Pool>,
+    sign_ins: Arc<helix_extensions::SignIns>,
     power: power::Power,
     wake: Mutex<Value>,
     broker: broker::Broker,
@@ -162,6 +164,14 @@ impl Service {
             #[cfg(not(any(feature = "fixture", test)))]
             bail!("This build does not contain a test provider")
         };
+        #[cfg(any(feature = "fixture", test))]
+        let sign_ins = if fixture {
+            fixture::sign_ins(&root)
+        } else {
+            helix_extensions::SignIns::new(&root)
+        };
+        #[cfg(not(any(feature = "fixture", test)))]
+        let sign_ins = helix_extensions::SignIns::new(&root);
         let worker = helix_worker::Worker::with_private_root(&root)?;
         worker.stop_orphans();
         let instance = chrono::Utc::now().timestamp_micros();
@@ -182,6 +192,7 @@ impl Service {
             rewinding: Default::default(),
             rewound: AtomicI64::new(0),
             extensions: Mutex::default(),
+            sign_ins,
             power,
             wake: Mutex::new(json!({"ok":false,"status":"unavailable"})),
             broker: broker::Broker::default(),

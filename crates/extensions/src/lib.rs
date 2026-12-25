@@ -3,12 +3,15 @@
 mod config;
 mod http;
 mod mcp;
+pub mod oauth;
 mod pool;
 mod wire;
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
+use oauth::Authorization;
+pub use oauth::SignIns;
 pub use pool::{Pool, RunSessions};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -110,8 +113,9 @@ async fn request(
     cancel: CancellationToken,
     stderr: Option<&Path>,
     slots: Option<&Semaphore>,
-    sessions: Option<&RunSessions>,
+    service: Option<(&RunSessions, Option<&Arc<SignIns>>)>,
 ) -> Result<Value> {
+    let (sessions, sign_ins) = service.unzip();
     ensure!(!cancel.is_cancelled(), "Extension request cancelled");
     let request: Request = serde_json::from_value(args).map_err(|_| {
         anyhow::anyhow!("Invalid extension request. Check the operation and fields.")
@@ -139,15 +143,39 @@ async fn request(
         _ = cancel.cancelled() => anyhow::bail!("Extension request cancelled"),
         result = prepare(root, cwd, name, slots, sessions) => result?,
     };
-    mcp::run(
+    let server = &prepared.server;
+    let authorization = match sign_ins.flatten() {
+        Some(_) if server.project_defined() => Authorization::Project,
+        Some(sign_ins) if server.url.is_some() && !server.own_authorization() => {
+            Authorization::User(sign_ins.access(name))
+        }
+        _ => Authorization::None,
+    };
+    let name = name.to_owned();
+    let operation = cancel.child_token();
+    let run = mcp::run(
         &prepared.directory,
-        &prepared.server,
+        server,
         request,
-        cancel,
+        operation.clone(),
         stderr,
         prepared.session.as_deref_mut(),
-    )
-    .await
+        &authorization,
+    );
+    let Authorization::User(access) = &authorization else {
+        return run.await;
+    };
+    tokio::pin!(run);
+    tokio::select! {
+        biased;
+        result = &mut run => result,
+        _ = access.epoch().cancelled() => {
+            operation.cancel();
+            run.await.with_context(|| {
+                format!("The sign-in for {name} changed during this request. Check its outcome before retrying")
+            })
+        }
+    }
 }
 
 async fn local(

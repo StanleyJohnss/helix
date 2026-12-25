@@ -79,6 +79,9 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     if let Some(op) = cmd.strip_prefix("document.") {
         return documents::command(app, op, args).await;
     }
+    if let Some(op) = cmd.strip_prefix("mcp.") {
+        return connections::command(app, op, a).await;
+    }
     if let Some((kind, op)) = cmd.split_once('.')
         && matches!(kind, "provider" | "gmail")
     {

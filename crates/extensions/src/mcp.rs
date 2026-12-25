@@ -25,6 +25,7 @@ use crate::{
     config::{Directory, Server, expand},
     digest,
     http::Http,
+    oauth::Authorization,
     wire::{Wire, deadline},
 };
 
@@ -87,6 +88,8 @@ impl Drop for ServerProcess {
 
 pub(super) struct Session {
     configuration: String,
+    // Cancelled when the owner signs out or changes the account.
+    signed_out: Option<CancellationToken>,
     schemas: Option<String>,
     pub(super) idle_until: Option<Instant>,
     wire: Wire,
@@ -107,6 +110,7 @@ impl Session {
 
     fn current(&self, configuration: &str) -> bool {
         self.configuration == configuration
+            && !self.signed_out.as_ref().is_some_and(|s| s.is_cancelled())
             && self.idle_until.is_none_or(|until| Instant::now() < until)
             && self.process.as_ref().is_none_or(ServerProcess::running)
     }
@@ -119,6 +123,7 @@ pub(super) async fn run(
     cancel: CancellationToken,
     stderr: Option<&Path>,
     mut slot: Option<&mut Option<Session>>,
+    authorization: &Authorization,
 ) -> Result<Value> {
     let configuration = server.version()?;
     let spool = match (stderr, &server.command) {
@@ -159,7 +164,15 @@ pub(super) async fn run(
             session.wire.begin(cancel.clone(), until);
             session
         } else {
-            let connected = connect(dir, server, cancel.clone(), diagnostics.as_ref(), until).await;
+            let connected = connect(
+                dir,
+                server,
+                cancel.clone(),
+                diagnostics.as_ref(),
+                until,
+                authorization,
+            )
+            .await;
             let (mut wire, identity, process) = match connected {
                 Ok(connected) => connected,
                 Err(error) => return attach_diagnostics(&mut diagnostics, spool, Err(error)).await,
@@ -167,6 +180,10 @@ pub(super) async fn run(
             wire.persistent = persistent;
             Session {
                 configuration: configuration.clone(),
+                signed_out: match authorization {
+                    Authorization::User(access) => Some(access.epoch().clone()),
+                    _ => None,
+                },
                 schemas: None,
                 idle_until: None,
                 wire,
@@ -234,10 +251,11 @@ async fn connect(
     cancel: CancellationToken,
     diagnostics: Option<&Diagnostics>,
     until: Option<Instant>,
+    authorization: &Authorization,
 ) -> Result<(Wire, Value, Option<ServerProcess>)> {
     let launch_deadline = || until.or_else(|| deadline(server.timeout_secs));
     if let Some(url) = &server.url {
-        let http = Http::new(url, &server.headers).await?;
+        let http = Http::new(url, &server.headers, authorization.clone()).await?;
         let mut wire = Wire::http(http, launch_deadline(), cancel);
         return match wire.discover().await {
             Ok(identity) => Ok((wire, identity, None)),
@@ -516,6 +534,7 @@ mod tests {
             CancellationToken::new(),
             Some(&diagnostics),
             Some(Instant::now()),
+            &Authorization::None,
         )
         .await
         .err()
