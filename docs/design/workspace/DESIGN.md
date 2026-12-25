@@ -46,7 +46,7 @@ chart = {type:"bar"|"column"|"line"|"area"|"pie"|"scatter", title?, at?, x?,y?,w
 text  = {kind:"text", language, markdown?:true, html?:true, text, lines, truncated?}
 ```
 
-`open` returns the first 400 rows of each sheet. `document.cells` returns further windows.
+`open` returns the first 400 rows of each sheet. `document.cells` returns further windows. The service keeps up to four workbooks ready for a minute after the last window, within about 256 MiB, and reads a file again when it changes.
 
 ## Changes
 

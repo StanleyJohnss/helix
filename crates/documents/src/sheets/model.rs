@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 /// Rows of each sheet in the opening model.
 pub const HEAD: u32 = 400;
 /// Rows one window may return.
-const WINDOW: u32 = 5_000;
+pub const WINDOW: u32 = 5_000;
 /// Blank columns that start a new line in the text form.
 const GAP: u32 = 24;
 

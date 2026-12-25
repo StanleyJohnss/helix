@@ -9,6 +9,7 @@ pub mod context;
 mod pdf;
 mod store;
 pub mod tool;
+mod windows;
 
 #[cfg(test)]
 mod tests;
@@ -625,14 +626,12 @@ fn run(app: &Service, op: &str, args: &Value) -> Result<Value> {
                     .map(|n| n as usize)
                     .with_context(|| format!("Missing {key}"))
             };
-            let bytes = read(&path)?;
-            helix_documents::cells(
-                &path,
-                &bytes,
-                required(args, "sheet")?,
-                row("from")?,
-                row("to")?,
-            )
+            windows::rows(windows::Request {
+                sheet: required(args, "sheet")?.to_owned(),
+                from: row("from")?,
+                to: row("to")?,
+                path,
+            })
         }
         "edit" => {
             let path = existing(app, None, required(args, "path")?)?;

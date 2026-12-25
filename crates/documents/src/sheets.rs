@@ -2,6 +2,7 @@
 use crate::*;
 use book::{Book, Keep, Rect, Source};
 use std::collections::HashSet;
+pub use windows::Windows;
 
 mod book;
 mod changes;
@@ -20,6 +21,7 @@ mod recalc;
 mod splice;
 mod structure;
 mod styles;
+mod windows;
 mod xml;
 mod zip;
 
@@ -59,7 +61,8 @@ fn load(path: &Path, bytes: &[u8]) -> Result<Book> {
 }
 
 /// Loads what `keep` asks for plus what conditional formats look at, and
-/// works them out. `keep` may skip a sheet that has no formats of its own.
+/// works them out. `keep` may skip a sheet that has no formats of its own. The
+/// flag says that every cell is there and current.
 fn formatted<'a>(
     bytes: &'a [u8],
     keep: impl Fn(usize) -> Option<Keep>,
@@ -91,7 +94,7 @@ fn formatted<'a>(
         }
     })?;
     let formats = conditional::apply(&book, &rules);
-    Ok((book, source, full, formats))
+    Ok((book, source, full || all, formats))
 }
 
 pub fn open(path: &Path, bytes: &[u8]) -> Result<Opened> {
@@ -149,18 +152,5 @@ pub fn create(path: &Path, content: &Value) -> Result<Vec<u8>> {
 }
 
 pub fn window(path: &Path, bytes: &[u8], sheet: &str, from: usize, to: usize) -> Result<Value> {
-    let row = |n: usize| n.clamp(1, book::ROWS as usize) as u32;
-    let (from, to) = (row(from), to.min(book::ROWS as usize) as u32);
-    let (book, index, formats) = if delimited(path, bytes) {
-        let book = csv::load(path, bytes)?;
-        let index = book.sheet_named(sheet)?;
-        (book, index, Default::default())
-    } else {
-        let index = book::open(bytes)?.0.sheet_named(sheet)?;
-        let rows = |i| (i == index).then_some(Keep::Rows(from, to));
-        let (book, _, _, formats) = formatted(bytes, rows)?;
-        (book, index, formats)
-    };
-    let (cells, window) = model::window(&book, &formats, index, from, to);
-    Ok(serde_json::json!({"cells": cells, "window": window}))
+    Windows::open(path, bytes.to_vec())?.rows(sheet, from, to)
 }
