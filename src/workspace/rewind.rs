@@ -20,6 +20,7 @@ impl Workspace<'_> {
         let current = self.git.entries(&live.tree)?;
         let wanted = self.git.entries(&target.tree)?;
         let fold = ignore_case(self.main())?;
+        let wanted = merge::align(wanted, &current, fold);
         let mut omitted: BTreeSet<PathBuf> = target
             .ignored
             .iter()
@@ -78,10 +79,13 @@ impl Workspace<'_> {
             Some(id) => self.git.entries(&self.snapshot(id)?.tree)?,
             None => current.clone(),
         };
+        // The paths can have another spelling than the versions.
+        let fold = ignore_case(self.main())?;
+        let paths: BTreeSet<_> = paths.iter().map(|p| folded(Path::new(p), fold)).collect();
         let chosen = |tree: &BTreeMap<PathBuf, Entry>| {
-            paths
-                .iter()
-                .filter_map(|p| Some((PathBuf::from(p), tree.get(Path::new(p))?.clone())))
+            tree.iter()
+                .filter(|(path, _)| paths.contains(&folded(path, fold)))
+                .map(|(path, entry)| (path.clone(), entry.clone()))
                 .collect::<BTreeMap<_, _>>()
         };
         let (base, wanted) = (chosen(&base), chosen(&target));

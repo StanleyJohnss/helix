@@ -2,7 +2,7 @@
 //! Conflicts leave the owner's file in place. Match the live preimage again
 //! immediately before installation: an editor may have saved since safety.
 use super::*;
-use shadow::{Reader, folded, ignore_case};
+use shadow::{Names, Reader, folded, ignore_case};
 use snapshots::{Snapshot, Version};
 use std::{
     collections::HashSet,
@@ -53,6 +53,50 @@ fn names(paths: &[PathBuf]) -> Vec<String> {
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect()
+}
+
+/// Whether a selected file or folder covers this path. On a volume that ignores
+/// case, a rename has two names for one file and needs both.
+fn selected(selection: &[String], path: &Path, fold: bool) -> bool {
+    selection.is_empty()
+        || selection
+            .iter()
+            .any(|name| folded(path, fold).starts_with(folded(Path::new(name), fold)))
+}
+
+/// Give the folders in `tree` the spelling that they have in `current`. Without
+/// this, a new spelling of a folder makes all its files look deleted and added.
+pub(super) fn align(tree: Tree, current: &Tree, fold: bool) -> Tree {
+    if !fold {
+        return tree;
+    }
+    let mut dirs = HashMap::new();
+    for dir in current.keys().filter_map(|name| name.parent()) {
+        for dir in dir.ancestors() {
+            dirs.entry(folded(dir, fold)).or_insert(dir);
+        }
+    }
+    let spelled = |name: &Path| {
+        // A deeper folder can be missing in `current`.
+        name.ancestors().skip(1).find_map(|dir| {
+            let known = dirs.get(&folded(dir, fold))?;
+            Some(known.join(name.strip_prefix(dir).ok()?))
+        })
+    };
+    let mut aligned = Tree::new();
+    let mut other = Vec::new();
+    for (name, entry) in tree {
+        match spelled(&name) {
+            Some(new) if new != name => other.push((new, entry)),
+            _ => {
+                aligned.insert(name, entry);
+            }
+        }
+    }
+    for (name, entry) in other {
+        aligned.entry(name).or_insert(entry);
+    }
+    aligned
 }
 
 impl Workspace<'_> {
@@ -231,6 +275,9 @@ impl Workspace<'_> {
         )?;
         let safety_id = required(&safety, "id")?;
         let current = self.git.entries(&live.tree)?;
+        let fold = ignore_case(self.main())?;
+        let ancestor = align(ancestor, &current, fold);
+        let target = align(target, &current, fold);
         // A background job or an editor can add changes for which there
         // is no recorded foreground edit. They stay on the live side.
         let mut preserved = BTreeSet::new();
@@ -238,7 +285,7 @@ impl Workspace<'_> {
             for path in current.keys().chain(ancestor.keys()) {
                 if ancestor.get(path) == target.get(path)
                     && current.get(path) != target.get(path)
-                    && (selection.is_empty() || selection.iter().any(|p| path.starts_with(p)))
+                    && selected(selection, path, fold)
                 {
                     preserved.insert(path.to_string_lossy());
                 }
@@ -323,7 +370,10 @@ impl Workspace<'_> {
             ignored: &snapshot.ignored,
             rescue: self.rescue(root, snapshot, None, true)?,
         };
-        let changes = self.transfer(root, base, current, target, &incoming, None)?;
+        let fold = ignore_case(root)?;
+        let base = align(base.clone(), current, fold);
+        let target = align(target.clone(), current, fold);
+        let changes = self.transfer(root, &base, current, &target, &incoming, None)?;
         Ok((
             names(&changes.applied),
             names(&changes.conflicts),
@@ -342,17 +392,17 @@ impl Workspace<'_> {
     ) -> Result<Changes> {
         let selection = transfer.map_or(&[][..], |(_, files)| files);
         let mut changes = Changes::default();
+        let fold = ignore_case(root)?;
         let delta: BTreeSet<_> = base
             .keys()
             .chain(target.keys())
             .filter(|p| base.get(*p) != target.get(*p))
-            .filter(|p| selection.is_empty() || selection.iter().any(|s| p.starts_with(s)))
+            .filter(|p| selected(selection, p, fold))
             .cloned()
             .collect();
         let mut reader = self.git.reader()?;
         // Presence behind an ignore rule or a size threshold must never
         // look like an intentional deletion, even for a historical snapshot.
-        let fold = ignore_case(root)?;
         let excluded: HashSet<_> = incoming
             .ignored
             .iter()
@@ -415,21 +465,29 @@ impl Workspace<'_> {
             if moved.contains(&name) {
                 continue;
             }
+            let old = current.get(&name);
+            let new = target.get(&name);
+            // Files with the content that this path should get back. If that
+            // fails, one of them can be the only copy.
+            let copies = new
+                .filter(|_| base.get(&name).is_none())
+                .and_then(|new| removed_content.get(&new.oid));
             if blocked.contains(&name) {
+                blocked.extend(copies.into_iter().flatten().copied().cloned());
                 changes.conflicts.push(name);
                 continue;
             }
-            let old = current.get(&name);
-            let new = target.get(&name);
             if old == new {
                 continue;
             }
-            if new.is_none()
-                && (folded(&name, fold)
-                    .ancestors()
-                    .any(|p| excluded.contains(p))
-                    || (old.is_some() && incoming.rescue.covers(root, &name)))
-            {
+            // A new spelling of its folder can put such a file in the place of
+            // another version, so replacing it needs the same care.
+            let kept = old.is_some() && incoming.rescue.covers(root, &name);
+            let omitted = || {
+                let name = folded(&name, fold);
+                name.ancestors().any(|p| excluded.contains(p))
+            };
+            if (kept && (new.is_none() || base.get(&name) == old)) || (new.is_none() && omitted()) {
                 changes.excluded.push(name);
                 continue;
             }
@@ -451,17 +509,28 @@ impl Workspace<'_> {
                     && let Some(previous) = removed.get(&(meta.dev(), meta.ino()))
                 {
                     blocked.insert(previous.clone());
-                    if base.get(previous) != new
-                        || current.get(previous) != new
-                        || previous.parent() != name.parent()
+                    let old = current.get(previous);
+                    // A hard link has its own name and is another file.
+                    if base.get(previous) != old
+                        || incoming.rescue.covers(root, previous)
+                        || Names::new(root).exists(&name)?
                     {
                         return Ok(false);
                     }
-                    let before = content(&mut reader, new)?;
+                    let before = content(&mut reader, old)?;
                     if !matches_file(&path, before.as_ref())? {
                         return Ok(false);
                     }
-                    fs::rename(root.join(previous), &path)?;
+                    let previous_path = root.join(previous);
+                    fs::rename(&previous_path, &path)?;
+                    if old != new {
+                        let next = content(&mut reader, new)?;
+                        let result = install(&path, before.as_ref(), next.as_ref());
+                        if !matches!(result, Ok(true)) {
+                            let _ = fs::rename(&path, &previous_path);
+                            return result;
+                        }
+                    }
                     moved.insert(previous.clone());
                     changes.applied.push(previous.clone());
                     return Ok(true);
@@ -485,12 +554,8 @@ impl Workspace<'_> {
                 install(&path, before.as_ref(), replacement.as_ref())
             };
             let result = write();
-            if !matches!(result, Ok(true))
-                && base.get(&name).is_none()
-                && let Some(new) = new
-                && let Some(sources) = removed_content.get(&new.oid)
-            {
-                blocked.extend(sources.iter().copied().cloned());
+            if !matches!(result, Ok(true)) {
+                blocked.extend(copies.into_iter().flatten().copied().cloned());
             }
             match result {
                 Ok(true) => changes.applied.push(name),

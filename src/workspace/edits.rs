@@ -4,7 +4,7 @@
 //! history row or ref. A later save by the owner stays on the live side of
 //! the three-way merge. Code Mode suspends observation during service calls.
 use super::*;
-use shadow::{Gaps, covers, folded, ignore_case, readable};
+use shadow::{Gaps, Names, covers, folded, ignore_case, readable};
 use std::{ffi::OsStr, os::unix::fs::MetadataExt};
 
 #[derive(PartialEq)]
@@ -149,20 +149,16 @@ impl Observation {
                     .collect();
             let mut delta = BTreeMap::new();
             let mut hidden = Gaps::new();
+            let mut names = Names::new(ws.main());
             for old in self
                 .stamps
                 .keys()
                 .filter(|p| !current.contains_key(*p) && known(p))
             {
                 // A changed .gitignore can hide a file that still exists.
-                match ws.main().join(old).symlink_metadata() {
-                    Ok(_) => (),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) =>
-                    {
+                match names.exists(old) {
+                    Ok(true) => (),
+                    Ok(false) => {
                         delta.insert(old.clone(), None);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {

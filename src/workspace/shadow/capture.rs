@@ -2,6 +2,7 @@ use super::*;
 use crate::workspace::BUILD_DIRS;
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsString,
     io::{self, BufWriter},
     os::unix::fs::OpenOptionsExt,
     path::Component,
@@ -30,6 +31,47 @@ pub(in crate::workspace) fn folded(name: &Path, fold: bool) -> PathBuf {
         name.to_string_lossy().to_lowercase().into()
     } else {
         name.to_owned()
+    }
+}
+
+/// Looks up files by exact name. A path can also resolve to a file whose name
+/// differs in case or Unicode form, or to a folder that took its place.
+pub(in crate::workspace) struct Names<'a> {
+    root: &'a Path,
+    dirs: HashMap<PathBuf, HashSet<OsString>>,
+}
+
+impl<'a> Names<'a> {
+    pub fn new(root: &'a Path) -> Self {
+        let dirs = HashMap::new();
+        Self { root, dirs }
+    }
+
+    pub fn exists(&mut self, path: &Path) -> io::Result<bool> {
+        match self.find(path) {
+            Err(error) if missing(&error) => Ok(false),
+            found => found,
+        }
+    }
+
+    fn find(&mut self, path: &Path) -> io::Result<bool> {
+        if self.root.join(path).symlink_metadata()?.is_dir() {
+            return Ok(false);
+        }
+        let mut dir = PathBuf::new();
+        for name in path {
+            if !self.dirs.contains_key(&dir) {
+                let names = fs::read_dir(self.root.join(&dir))?
+                    .map(|entry| Ok(entry?.file_name()))
+                    .collect::<io::Result<_>>()?;
+                self.dirs.insert(dir.clone(), names);
+            }
+            if !self.dirs[&dir].contains(name) {
+                return Ok(false);
+            }
+            dir.push(name);
+        }
+        Ok(true)
     }
 }
 
