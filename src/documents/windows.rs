@@ -112,8 +112,10 @@ impl Shelf {
         let mut total = 0;
         self.0.truncate(KEPT);
         self.0.retain(|(_, book)| {
-            total += book.weight();
-            total <= BUDGET
+            let weight = book.weight();
+            let fits = total + weight <= BUDGET;
+            total += if fits { weight } else { 0 };
+            fits
         });
         Ok(rows)
     }

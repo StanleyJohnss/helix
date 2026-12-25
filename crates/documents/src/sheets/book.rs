@@ -651,11 +651,17 @@ pub struct Trail {
     anchors: Vec<Anchor>,
     /// How far any reading got. The sheet's shape is known up to here.
     reach: u64,
+    /// A shared formula was defined a second time. Which definition counts
+    /// depends on the rows before, so every reading starts at the top.
+    reused: bool,
 }
 
 impl Trail {
     /// The last place with only earlier rows than `row` before it.
     pub fn before(&self, row: u32) -> Option<&Anchor> {
+        if self.reused {
+            return None;
+        }
         let next = self.anchors.partition_point(|a| a.highest < row);
         next.checked_sub(1).map(|i| &self.anchors[i])
     }
@@ -690,6 +696,10 @@ pub fn scan_rows(
         .before(from)
         .map_or((0, 0, 0), |a| (a.at, a.row, a.highest));
     book.sheets[index].cells.clear();
+    if trail.reused {
+        trail.reach = 0;
+        book.sheets[index].shared.clear();
+    }
     let mut reader = Reader::from_reader(text);
     if start.0 > 0 {
         // Tags opened before the start get closed.
@@ -803,7 +813,10 @@ fn read_rows(
                                 row: r,
                                 col: c,
                             };
-                            sheet.shared.insert(si, master);
+                            let earlier = sheet.shared.insert(si, master);
+                            if let Some(trail) = &mut trail {
+                                trail.reused |= earlier.is_some();
+                            }
                         }
                         Some(Formula::Shared(si))
                     }

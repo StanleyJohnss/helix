@@ -139,6 +139,37 @@ fn a_row_out_of_order_hides_nothing_that_a_fresh_reading_shows() {
 }
 
 #[test]
+fn a_shared_formula_defined_twice_reads_the_same_after_scrolling_back() {
+    let body: String = (1..=8_000u32)
+        .map(|r| {
+            let formula = match r {
+                1 => r#"<f t="shared" ref="B1:B4000" si="0">A1*2</f>"#,
+                4_001 => r#"<f t="shared" ref="B4001:B8000" si="0">A4001*3</f>"#,
+                _ => r#"<f t="shared" si="0"/>"#,
+            };
+            format!(
+                r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c><c r="B{r}">{formula}<v>1</v></c><c r="C{r}" t="inlineStr"><is><t>{}</t></is></c></row>"#,
+                noise(r)
+            )
+        })
+        .collect();
+    let sheet = format!(r#"<worksheet xmlns="MAIN"><sheetData>{body}</sheetData></worksheet>"#);
+    let mut book = Windows::open(Path::new(BOOK), package(&sheet, false)).unwrap();
+    for (row, by) in [(3_000, 2), (7_000, 3), (3_000, 2), (7_900, 3), (1, 2)] {
+        let rows = book.rows("Data", row, row).unwrap();
+        let formula = &rows["cells"][format!("B{row}")]["f"];
+        assert_eq!(*formula, format!("=A{row}*{by}"));
+    }
+}
+
+#[test]
+fn text_in_whole_books_counts_as_weight() {
+    let text = format!("a,b\n{}\n", "x".repeat(900_000));
+    let book = Windows::open(Path::new("a.csv"), text.into_bytes()).unwrap();
+    assert!(book.weight() > 900_000);
+}
+
+#[test]
 fn a_formula_without_a_value_is_calculated_when_its_row_is_reached() {
     let body: String = (1..=5_000u32)
         .map(|r| {

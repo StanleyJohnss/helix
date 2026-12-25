@@ -17,6 +17,8 @@ pub struct Windows {
     whole: bool,
     strings: Vec<Rc<str>>,
     formats: Overlay,
+    /// Bytes that whole cells take. Other cells don't stay.
+    cells: usize,
     sheets: HashMap<usize, Track>,
 }
 
@@ -41,6 +43,7 @@ impl Windows {
             book.sheets.iter_mut().for_each(forget);
         }
         Ok(Self {
+            cells: if whole { size(&book) } else { 0 },
             bytes: if whole { Vec::new() } else { bytes },
             book,
             whole,
@@ -101,6 +104,7 @@ impl Windows {
         if self.book.sheets[index].unsettled {
             // Something has to be calculated, which takes every cell.
             let (book, _, _, formats) = super::formatted(&self.bytes, |_| Some(book::Keep::All))?;
+            self.cells = size(&book);
             (self.book, self.formats, self.whole) = (book, formats, true);
             (self.bytes, self.strings, self.sheets) = Default::default();
         }
@@ -109,15 +113,33 @@ impl Windows {
 
     /// About how much memory this takes.
     pub fn weight(&self) -> usize {
-        let cells: usize = self.book.sheets.iter().map(|s| s.cells.len()).sum();
         let points: usize = self.sheets.values().map(|t| t.points.len()).sum();
         self.bytes.len()
             + self.strings.iter().map(|s| s.len() + 32).sum::<usize>()
-            // A cell with its place in the tree and some text of its own.
-            + cells * (size_of::<book::Cell>() + 40)
+            + self.cells
             + self.formats.cells.len() * 48
             + points * (RING + size_of::<core::DecompressorOxide>())
     }
+}
+
+/// About how many bytes the cells of a book take, with their text. Text that
+/// cells share is split between them.
+fn size(book: &Book) -> usize {
+    let text = |s: &Rc<str>| (s.len() + 32) / Rc::strong_count(s);
+    let cell = |c: &book::Cell| {
+        let value = match &c.val {
+            book::Val::Str(s) | book::Val::Err(s) => text(s),
+            _ => 0,
+        };
+        let formula = match &c.formula {
+            Some(book::Formula::Own(s) | book::Formula::Array(s, _)) => text(s),
+            _ => 0,
+        };
+        // With its place in the tree.
+        size_of::<book::Cell>() + 40 + value + formula + c.raw.as_ref().map_or(0, text)
+    };
+    let cells = book.sheets.iter().flat_map(|s| s.cells.values());
+    cells.map(cell).sum()
 }
 
 /// Drops what a partial reading left, so that rows can be read afresh.
