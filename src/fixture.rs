@@ -26,6 +26,45 @@ pub fn profiles() -> Value {
         "gmail":{"configured":true,"connected":true,"account":"test@example.invalid","access":"modify"}})
 }
 
+/// Sign-ins to loopback servers only. They stay in memory, and the page is
+/// fetched and followed here instead of in a browser.
+pub fn sign_ins(root: &Path) -> Arc<helix_extensions::SignIns> {
+    helix_extensions::SignIns::with(
+        root,
+        Arc::new(helix_extensions::oauth::Memory::default()),
+        |page| {
+            let page = page.to_string();
+            ensure!(
+                page.starts_with("http://127.0.0.1:"),
+                "The isolated test build signs in to local servers only."
+            );
+            tokio::spawn(async move {
+                let reply = fetch(&page).await?;
+                let next = reply
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Location: http://127.0.0.1:"))
+                    .context("Missing redirect")?;
+                fetch(&format!("http://127.0.0.1:{next}")).await
+            });
+            Ok(())
+        },
+    )
+}
+
+async fn fetch(url: &str) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (host, path) = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once('/'))
+        .context("Invalid fixture address")?;
+    let mut stream = tokio::net::TcpStream::connect(host).await?;
+    let request = format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await?;
+    Ok(reply)
+}
+
 pub fn mail(
     account: &str,
     id: &str,

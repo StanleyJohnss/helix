@@ -394,8 +394,8 @@ private final class LocalWire: @unchecked Sendable {
         case "service.status": 2
         case "git.stage", "git.unstage", "git.commit", "git.push": 600
         case "git.pr", "git.pr_create": 150
-        case "provider.login", "gmail.login", "provider.probe": 600
-        case "provider.models", "provider.limits", "provider.select", "provider.logout", "gmail.logout": 150
+        case "provider.login", "gmail.login", "mcp.login", "provider.probe": 600
+        case "provider.models", "provider.limits", "provider.select", "provider.logout", "gmail.logout", "mcp.logout": 150
         case "broker.next": 25
         default: 45
         }

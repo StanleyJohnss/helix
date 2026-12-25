@@ -28,6 +28,7 @@ mod calendar;
 mod chats;
 mod commands;
 mod config;
+mod connections;
 mod copies;
 mod documents;
 mod fit;
@@ -114,6 +115,7 @@ struct Service {
     /// Cursor of the last rewind. Older clients reload the whole window.
     rewound: AtomicI64,
     extensions: Mutex<helix_extensions::Pool>,
+    sign_ins: Arc<helix_extensions::SignIns>,
     power: power::Power,
     wake: Mutex<Value>,
     broker: broker::Broker,
@@ -171,6 +173,14 @@ impl Service {
             #[cfg(not(any(feature = "fixture", test)))]
             bail!("This build does not contain a test provider")
         };
+        #[cfg(any(feature = "fixture", test))]
+        let sign_ins = if fixture {
+            fixture::sign_ins(&root)
+        } else {
+            helix_extensions::SignIns::new(&root)
+        };
+        #[cfg(not(any(feature = "fixture", test)))]
+        let sign_ins = helix_extensions::SignIns::new(&root);
         let worker = helix_worker::Worker::with_private_root(&root)?;
         worker.stop_orphans();
         let instance = chrono::Utc::now().timestamp_micros();
@@ -192,6 +202,7 @@ impl Service {
             rewinding: Default::default(),
             rewound: AtomicI64::new(0),
             extensions: Mutex::default(),
+            sign_ins,
             power,
             wake: Mutex::new(json!({"ok":false,"status":"unavailable"})),
             broker: broker::Broker::default(),
@@ -301,16 +312,40 @@ fn passing(error: &std::io::Error) -> bool {
     )
 }
 
-#[tokio::main(worker_threads = 4)]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // Keep service data private. User commands set their own creation mask on launch.
     unsafe {
         libc::umask(0o077);
         libc::setsid();
     }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let end = runtime.block_on(serve());
+    let window = std::time::Instant::now() + STOP_WINDOW;
+    wind_down(
+        runtime,
+        end.as_ref().map_or(window, |end| end.unwrap_or(window)),
+    );
+    end.map(|_| ())
+}
+
+/// A Keychain prompt can block a thread for as long as nobody answers. Other
+/// blocking work gets the rest of the window, or a last second.
+fn wind_down(runtime: tokio::runtime::Runtime, end: std::time::Instant) {
+    let rest = end.saturating_duration_since(std::time::Instant::now());
+    runtime.shutdown_timeout(rest.max(Duration::from_secs(1)));
+}
+
+const STOP_WINDOW: Duration = Duration::from_secs(7);
+
+/// Runs until the service is told to stop. Returns the end of its window for
+/// finishing work.
+async fn serve() -> Result<Option<std::time::Instant>> {
     let (root, fixture) = ipc::storage()?;
     let Some((listener, _lease)) = ipc::listen(&root)? else {
-        return Ok(());
+        return Ok(None);
     };
     let app = Service::open(root, fixture).await?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -354,16 +389,21 @@ async fn main() -> Result<()> {
     }
     app.shutdown.cancel();
     drop(listener);
-    let _ = tokio::time::timeout(Duration::from_secs(7), async {
+    let end = std::time::Instant::now() + STOP_WINDOW;
+    let work = async {
         let _ = tokio::join!(calendar, runtime);
         while !app.active.lock().is_empty() || !app.jobs.lock().is_empty() || git::writing() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let extensions = std::mem::take(&mut *app.extensions.lock());
         extensions.shutdown().await;
+    };
+    // A renewed MCP sign-in is lost if its new refresh token is not stored.
+    let _ = tokio::time::timeout(STOP_WINDOW, async {
+        tokio::join!(work, app.sign_ins.settle())
     })
     .await;
-    Ok(())
+    Ok(Some(end))
 }
 #[cfg(test)]
 mod attacks;
