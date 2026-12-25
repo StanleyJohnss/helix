@@ -131,7 +131,22 @@ import SwiftUI
         guard abs(grown.host.fittingSize.height - fresh.host.fittingSize.height) < 0.5 else {
             fail("A grown answer is \(grown.host.fittingSize.height) pt tall, a fresh one \(fresh.host.fittingSize.height).")
         }
-        print("native markdown: links, copied text, growth and selection ok")
+        // Another window width wraps elsewhere, also in views that already exist.
+        let resized = hosted(whole, type16, 650)
+        for width in [334, 688, 420] as [CGFloat] {
+            resized.host.rootView = answer(whole, type16, width, native: true)
+            resized.window.setContentSize(NSSize(width: width, height: resized.host.frame.height))
+            settle(resized.host)
+            RunLoop.current.run(until: .now)
+            settle(resized.host)
+            let expected = height(whole, type16, width, native: true)
+            let views = texts(resized.host)
+            guard abs(resized.host.fittingSize.height - expected) < 0.5,
+                  views.allSatisfy({ $0.frame.height + 0.5 >= $0.height(width: $0.frame.width) }) else {
+                fail("After a resize to \(width) the answer is \(resized.host.fittingSize.height) pt tall, not \(expected): \(views.map { ($0.frame.width, $0.frame.height, $0.height(width: $0.frame.width)) }) host \(resized.host.frame.size)")
+            }
+        }
+        print("native markdown: links, copied text, growth, resize and selection ok")
     }
 
     // MARK: Geometry

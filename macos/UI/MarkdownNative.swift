@@ -356,7 +356,8 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         view.textContainerInset = .zero
         view.isVerticallyResizable = false
         view.isHorizontallyResizable = false
-        view.linkTextAttributes = [.foregroundColor: NSColor(Color.helixMint), .cursor: NSCursor.pointingHand]
+        // What SwiftUI text shows for a link in the chat.
+        view.linkTextAttributes = [.foregroundColor: NSColor.linkColor, .cursor: NSCursor.pointingHand]
         return view
     }
 
@@ -397,12 +398,28 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         return layout
     }
 
+    /// Lays the text out for a width that the view does not have yet. AppKit
+    /// gives the container the view's own width back, so the view takes the
+    /// width while the body reads the layout.
+    private func measure<T>(_ width: CGFloat, _ body: (NSTextLayoutManager) -> T) -> T? {
+        let size = frame.size
+        let resize = size.width > 0 && size.width != width
+        if resize { super.setFrameSize(NSSize(width: width, height: size.height)) }
+        defer {
+            if resize {
+                super.setFrameSize(size)
+                _ = lay(wraps ? size.width : Self.unbounded)
+            }
+        }
+        return lay(width).map(body)
+    }
+
     /// The height of the whole text at a width.
     func height(width: CGFloat) -> CGFloat {
         let width = wraps ? width : Self.unbounded
         if let known = heights[width] { return known }
         var bottom: CGFloat = 0
-        if let layout = lay(width) {
+        _ = measure(width) { layout in
             layout.enumerateTextLayoutFragments(from: layout.documentRange.endLocation, options: [.reverse, .ensuresLayout]) { fragment in
                 guard let line = fragment.textLineFragments.last else { return false }
                 bottom = fragment.layoutFragmentFrame.minY + line.typographicBounds.maxY
@@ -425,13 +442,14 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
     /// The lines as laid out: the text of each and how wide it is.
     func lines(at width: CGFloat) -> [(text: String, width: CGFloat)] {
         var result: [(String, CGFloat)] = []
-        guard let layout = lay(width) else { return result }
-        layout.enumerateTextLayoutFragments(from: layout.documentRange.location, options: [.ensuresLayout]) { fragment in
-            for line in fragment.textLineFragments {
-                let text = (line.attributedString.string as NSString).substring(with: line.characterRange)
-                result.append((text, line.typographicBounds.width))
+        _ = measure(width) { layout in
+            layout.enumerateTextLayoutFragments(from: layout.documentRange.location, options: [.ensuresLayout]) { fragment in
+                for line in fragment.textLineFragments {
+                    let text = (line.attributedString.string as NSString).substring(with: line.characterRange)
+                    result.append((text, line.typographicBounds.width))
+                }
+                return true
             }
-            return true
         }
         return result
     }
