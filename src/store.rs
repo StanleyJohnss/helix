@@ -73,6 +73,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     }
     helix_calendar::init(&tx)?;
     folders::init(&tx)?;
+    fit::init(&tx)?;
     uploads::init(&tx)?;
     scratch::init(&tx)?;
     titles::init(&tx)?;

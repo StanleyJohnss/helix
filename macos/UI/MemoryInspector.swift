@@ -259,7 +259,7 @@ import SwiftUI
 
     private func action(_ row: HelixObject) -> (String, HelixIcon) {
         switch row.string("operation") {
-        case "compact": return ("Compacted", .archive)
+        case "compact", "auto": return ("Compacted", .archive)
         case "user": return ("Edited by you", .edit)
         case "files": return ("Edited in workspace", .edit)
         case "undo", "restore":

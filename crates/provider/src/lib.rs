@@ -22,6 +22,8 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+pub use chat::too_long;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 

@@ -408,17 +408,46 @@ impl Memory<'_> {
         .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// What can be left out, with the block it belongs to. Results inside an
+    /// exchange go with it. A video is only a reference in the input, and hiding
+    /// it would also take its results out of later exchanges.
+    pub(super) fn removable(&self) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .db
+            .prepare(
+                "SELECT id,id FROM memory_blocks WHERE project=?1 AND thread=?2 AND kind='exchange'
+                 UNION ALL
+                 SELECT b.id,s.key FROM memory_blocks b JOIN memory_views v ON v.owner=b.id
+                 JOIN json_each(v.slots) s
+                 WHERE b.project=?1 AND b.thread=?2 AND b.kind<>'exchange'
+                   AND json_extract(s.value,'$.media') IS NOT 'Video'",
+            )?
+            .query_map([self.project, self.thread], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(super) fn replay(&self, hidden: &BTreeSet<String>) -> Result<Vec<Value>> {
+        let mut input = Vec::new();
+        self.each_block(hidden, |_, mut block| input.append(&mut block))?;
+        Ok(input)
+    }
+
+    /// Visit the parts of the next input in order, without the hidden ones.
+    pub(super) fn each_block(
+        &self,
+        hidden: &BTreeSet<String>,
+        mut visit: impl FnMut(&str, Vec<Value>),
+    ) -> Result<()> {
         // Ordinary replay needs neither the projection join nor the hidden ID set.
         let sql = if hidden.is_empty() {
-            "SELECT items,NULL,NULL FROM memory_blocks
+            "SELECT items,NULL,NULL,id FROM memory_blocks
              WHERE project=?1 AND thread=?2 AND kind <> 'file' ORDER BY seq"
         } else {
             // Avoid loading original data URLs for fully omitted uploads.
             "WITH hidden AS MATERIALIZED (SELECT value FROM json_each(?3))
              SELECT CASE WHEN v.compact IS NOT NULL AND NOT EXISTS
                        (SELECT 1 FROM json_each(v.slots) WHERE key NOT IN hidden)
-                      THEN NULL ELSE b.items END, v.compact, v.slots
+                      THEN NULL ELSE b.items END, v.compact, v.slots, b.id
              FROM memory_blocks b LEFT JOIN memory_views v ON v.owner=b.id
              WHERE b.project=?1 AND b.thread=?2 AND b.kind <> 'file'
                AND (b.kind<>'exchange' OR b.id NOT IN hidden)
@@ -434,7 +463,6 @@ impl Memory<'_> {
                 serde_json::to_string(hidden)?
             ])?
         };
-        let mut input = Vec::new();
         while let Some(row) = rows.next()? {
             let raw = row.get_ref(0)?.as_str_or_null()?;
             let compact = row.get_ref(1)?.as_str_or_null()?;
@@ -490,8 +518,8 @@ impl Memory<'_> {
                     });
                 }
             }
-            input.append(&mut block);
+            visit(row.get_ref(3)?.as_str()?, block);
         }
-        Ok(input)
+        Ok(())
     }
 }

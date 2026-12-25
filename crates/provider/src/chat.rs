@@ -745,6 +745,25 @@ pub fn rejected_media(error: &anyhow::Error) -> Option<&'static str> {
     error.downcast_ref::<Failure>()?.rejected_media
 }
 
+/// The request was refused because it does not fit into the model's window.
+pub fn too_long(error: &anyhow::Error) -> bool {
+    let Some(error) = error.downcast_ref::<Failure>() else {
+        return false;
+    };
+    let detail = error.reason.as_deref().unwrap_or_default();
+    let detail = detail.to_ascii_lowercase();
+    error.code == "context_length_exceeded"
+        || matches!(error.status, 200 | 400 | 413 | 422)
+            && !error.quota()
+            && !error.temporary()
+            && ["context window", "context length"]
+                .iter()
+                .any(|name| detail.contains(name))
+            && ["exceed", "too long", "too large", "maximum"]
+                .iter()
+                .any(|name| detail.contains(name))
+}
+
 /// How far a request got before a failure that can pass on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interruption {

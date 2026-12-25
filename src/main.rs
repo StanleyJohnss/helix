@@ -30,6 +30,7 @@ mod commands;
 mod config;
 mod copies;
 mod documents;
+mod fit;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;
 mod folders;

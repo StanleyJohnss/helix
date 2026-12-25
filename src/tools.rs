@@ -315,7 +315,7 @@ pub async fn execute_with_preview(
             }),
             "config" => json!({
                 "get":"Read the global preferences with {}. See memory stats for the effective window, which also respects the model limit.",
-                "set":"Only when the owner explicitly asks. Supply one or both fields. Changes persist and apply on the next request or delegation. Zero max_subagents disables new agents. Keep selected context within context_window using memory edits.",
+                "set":"Only when the owner explicitly asks. Supply one or both fields. Changes persist and apply on the next request or delegation. Zero max_subagents disables new agents. Keep selected context within context_window using memory edits. Supply auto_compact:false to fail a request that would not fit instead of leaving out the oldest work.",
                 "agents":"Queued, running, waiting and paused agents count until finished. Zero disables new agents.",
                 "defaults":config::Config::default(),
             }),

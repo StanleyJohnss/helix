@@ -8,6 +8,9 @@ use std::{fs, io::Write};
 pub struct Config {
     pub context_window: u64,
     pub max_subagents: usize,
+    /// Written only when off, so an older Helix can still read the file.
+    #[serde(skip_serializing_if = "Clone::clone")]
+    pub auto_compact: bool,
 }
 
 impl Default for Config {
@@ -15,6 +18,7 @@ impl Default for Config {
         Self {
             context_window: 400_000,
             max_subagents: 4,
+            auto_compact: true,
         }
     }
 }
