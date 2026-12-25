@@ -1133,6 +1133,8 @@ extension Transport: HelixDocumentService {}
             if initial, threadID == id { try? id.write(to: selectionFile, atomically: true, encoding: .utf8) }
         }
         if places == nil {
+            // What is typed next belongs to another message.
+            if case .save = draft.step, !text.isEmpty { draft.step = .save(body: text, sent: true) }
             if draft.text == text { draft.text = "" }
             if draft.files == files { draft.files.removeAll() }
             draft.context.removeAll(where: context.contains)

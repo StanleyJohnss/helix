@@ -368,7 +368,10 @@ struct HelixComposer: View {
         case "settings": session.openSettings()
         case "save":
             let body = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !body.isEmpty { draft.step = .save(body: body) }
+            if !body.isEmpty {
+                draft.stepValues = [:]
+                draft.step = .save(body: body)
+            }
         case "compact":
             guard let compact = usage.compact else { return }
             Task {
