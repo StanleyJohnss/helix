@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex, OwnedMutexGuard, RwLock},
+    task::JoinHandle,
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -35,7 +36,7 @@ use crate::{
 use callback::Callback;
 pub(crate) use protocol::{Challenge, bearer, challenge};
 use protocol::{Failure, Issuer, Registration, Tokens, now};
-pub use vault::{Memory, Vault};
+pub use vault::{Denied, Memory, Vault};
 
 const UNREADABLE: &str = "Could not read MCP sign-ins from Keychain.";
 
@@ -82,9 +83,19 @@ enum Cause {
     Refusal,
 }
 
+/// The Keychain lacks a renewed sign-in that is in memory.
+#[derive(Clone, Copy)]
+struct Unsaved {
+    /// When a request may try again. None after the owner denied access. Then
+    /// only the next renewal, sign-in or sign-out writes.
+    next: Option<Instant>,
+    wait: Duration,
+}
+
 #[derive(Default)]
 struct State {
     failed: Option<Instant>,
+    unsaved: Option<Unsaved>,
     records: BTreeMap<String, Record>,
     /// By server name and URL.
     refusals: HashMap<(String, String), Refusal>,
@@ -213,9 +224,38 @@ impl SignIns {
     }
 
     /// Wait until every token already issued is stored. No new renewal starts
-    /// while the result is held.
+    /// while the result is held. A sign-in that the Keychain did not take
+    /// earlier gets one more try.
     pub async fn settle(&self) -> impl Drop + use<> {
-        self.storing.clone().write_owned().await
+        let settled = self.storing.clone().write_owned().await;
+        if self.loaded.load(Ordering::Relaxed) {
+            let _ = timeout(Duration::from_secs(3), async {
+                let state = self.state.clone().lock_owned().await;
+                if state.unsaved.is_some_and(|unsaved| unsaved.next.is_some()) {
+                    let _ = self.store(state).await;
+                }
+            })
+            .await;
+        }
+        settled
+    }
+
+    /// Let go of the state after a request. If a renewed sign-in still has to
+    /// reach the Keychain and it is time to try again, do that in the
+    /// background first.
+    fn release(&self, state: OwnedMutexGuard<State>) {
+        let due = |unsaved: Unsaved| unsaved.next.is_some_and(|at| at <= Instant::now());
+        if state.unsaved.is_some_and(due) {
+            drop(self.store(state));
+        }
+    }
+
+    fn store(&self, mut state: OwnedMutexGuard<State>) -> JoinHandle<()> {
+        let vault = self.vault.clone();
+        tokio::task::spawn_blocking(move || {
+            let saved = write(&*vault, &state.records);
+            state.wrote(&saved, Change::Renewal);
+        })
     }
 
     // The lock moves with the Keychain write. A cancelled caller cannot leave
@@ -235,10 +275,8 @@ impl SignIns {
                 Some(record) => records.insert(name.clone(), record),
                 None => records.remove(&name),
             };
-            let data = serde_json::to_vec(&records)?;
-            let saved = owner
-                .vault
-                .save((!records.is_empty()).then_some(data.as_slice()));
+            let saved = write(&*owner.vault, &records);
+            state.wrote(&saved, change);
             // A renewed token replaces one that no longer works. Keep it for
             // this session even if the Keychain refused it.
             if saved.is_ok() || change == Change::Renewal {
@@ -329,7 +367,14 @@ impl SignIns {
                 rows.push(json!({"name":name,"host":host,"state":"removed","saved":true}));
             }
         }
-        Ok(json!({"servers":rows}))
+        let mut status = json!({"servers":rows});
+        if state.unsaved.is_some() {
+            status["warning"] = json!(
+                "A renewed sign-in could not be saved in Keychain. It works until Helix stops. Allow Helix to use its Keychain item, or you may have to sign in again."
+            );
+        }
+        self.release(state);
+        Ok(status)
     }
 
     /// Runs the authorization code flow in the owner's browser. The caller
@@ -632,7 +677,32 @@ impl SignIns {
     }
 }
 
+fn write(vault: &dyn Vault, records: &BTreeMap<String, Record>) -> Result<()> {
+    let data = serde_json::to_vec(records)?;
+    vault.save((!records.is_empty()).then_some(data.as_slice()))
+}
+
 impl State {
+    /// Every write holds all records, so one that works makes up for others.
+    fn wrote(&mut self, saved: &Result<()>, change: Change) {
+        match saved {
+            Ok(()) => self.unsaved = None,
+            Err(error) if change == Change::Renewal => {
+                // Try with the next request, then less and less often.
+                let wait = self.unsaved.map_or(Duration::ZERO, |unsaved| {
+                    (unsaved.wait * 2).clamp(Duration::from_secs(60), Duration::from_secs(3600))
+                });
+                let denied = error.downcast_ref::<Denied>().is_some();
+                self.unsaved = Some(Unsaved {
+                    next: (!denied).then(|| Instant::now() + wait),
+                    wait,
+                });
+            }
+            // Memory did not change either. The owner sees the error.
+            Err(_) => (),
+        }
+    }
+
     fn refusal(&mut self, name: &str, url: &str) -> &mut Refusal {
         self.refusals
             .entry((name.to_owned(), url.to_owned()))
@@ -689,7 +759,7 @@ async fn discover(
     problem.map_or(Ok((resource, supported, None)), Err)
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Change {
     Account,
     Renewal,
@@ -817,10 +887,11 @@ impl Access {
             return Ok(Credential::Unread);
         };
         self.check()?;
-        let Some(tokens) = state.token(&self.name, url.as_str()).cloned() else {
+        let tokens = state.token(&self.name, url.as_str()).cloned();
+        self.owner.release(state);
+        let Some(tokens) = tokens else {
             return Ok(Credential::Missing);
         };
-        drop(state);
         if tokens.refresh.is_none() || !past(tokens.renew) {
             return Ok(Credential::Token(tokens.access));
         }

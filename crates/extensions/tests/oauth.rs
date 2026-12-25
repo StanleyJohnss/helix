@@ -1,10 +1,17 @@
 //! Sign-in against a loopback server. No Keychain, no browser, no network.
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+};
 
 use anyhow::{Result, ensure};
 use helix_extensions::{
     Pool, SignIns,
-    oauth::{Memory, Vault},
+    oauth::{Denied, Memory, Vault},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -358,6 +365,73 @@ impl Vault for Slow {
         let _open = self.1.read().unwrap();
         self.0.save(data)
     }
+}
+
+/// A Keychain that refuses the next writes.
+struct Faulty {
+    memory: Arc<Memory>,
+    failures: AtomicUsize,
+    denied: bool,
+    writes: AtomicUsize,
+}
+
+impl Vault for Faulty {
+    fn load(&self) -> Result<Option<Vec<u8>>> {
+        self.memory.load()
+    }
+
+    fn save(&self, data: Option<&[u8]>) -> Result<()> {
+        self.writes.fetch_add(1, SeqCst);
+        let fails = self
+            .failures
+            .try_update(SeqCst, SeqCst, |left| left.checked_sub(1));
+        match fails {
+            Ok(_) if self.denied => Err(anyhow::Error::new(Denied).context("Not saved")),
+            Ok(_) => anyhow::bail!("Locked"),
+            Err(_) => self.memory.save(data),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_renewal_the_keychain_did_not_take_is_stored_later() -> Result<()> {
+    // Failed writes, denied by the owner, writes after three calls and after
+    // the service stopped, whether the renewed sign-in is stored then.
+    for (failures, denied, called, settled, stored) in [
+        (1, false, 2, 2, true),
+        (2, false, 2, 3, true),
+        (9, true, 1, 1, false),
+    ] {
+        let server = Server::start().await?;
+        let mut owner = Owner::new(http(server.url()))?;
+        owner.sign_in().await?;
+        server.expire();
+        let vault = Arc::new(Faulty {
+            memory: owner.vault.clone(),
+            failures: failures.into(),
+            denied,
+            writes: 0.into(),
+        });
+        owner.sign_ins = SignIns::with(&owner.root, vault.clone(), |_| Ok(()));
+        for _ in 0..3 {
+            owner.call("run").await?;
+        }
+        assert_eq!(owner.state().await?, "signed_in");
+        assert_eq!(vault.writes.load(SeqCst), called);
+        let warned = !owner.sign_ins.status().await?["warning"].is_null();
+        assert_eq!(warned, failures > 1);
+        drop(owner.sign_ins.settle().await);
+        assert_eq!(vault.writes.load(SeqCst), settled);
+        assert_eq!(owner.stored().contains("refresh-secret-2"), stored);
+        let warned = !owner.sign_ins.status().await?["warning"].is_null();
+        assert_eq!(warned, !stored);
+
+        // The next start needs the rotated refresh token.
+        owner.restart();
+        server.expire();
+        assert_eq!(owner.call("run").await.is_ok(), stored);
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -7,6 +7,20 @@ use security_framework::passwords;
 
 const SERVICE: &str = "Helix MCP";
 const ITEM_NOT_FOUND: i32 = -25300;
+// Cancelled, wrong password, and the same two from Authorization Services.
+const DENIED: [i32; 4] = [-128, -25293, -60006, -60005];
+
+/// The owner turned a prompt down. Asking again on its own would be a nuisance.
+#[derive(Debug)]
+pub struct Denied;
+
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Access to the Keychain was denied.")
+    }
+}
+
+impl std::error::Error for Denied {}
 
 pub trait Vault: Send + Sync {
     fn load(&self) -> Result<Option<Vec<u8>>>;
@@ -44,8 +58,14 @@ impl Vault for Keychain {
                 _ => Ok(()),
             };
         };
-        passwords::set_generic_password(SERVICE, &self.key, data)
-            .map_err(|_| anyhow!("Could not save the MCP sign-in in Keychain."))
+        passwords::set_generic_password(SERVICE, &self.key, data).map_err(|e| {
+            const FAILED: &str = "Could not save the MCP sign-in in Keychain.";
+            if DENIED.contains(&e.code()) {
+                anyhow!(Denied).context(FAILED)
+            } else {
+                anyhow!(FAILED)
+            }
+        })
     }
 }
 
