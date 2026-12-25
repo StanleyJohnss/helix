@@ -66,6 +66,7 @@ mod updates;
 mod uploads;
 mod usage;
 mod waits;
+mod workflow;
 mod workspace;
 
 use store::*;

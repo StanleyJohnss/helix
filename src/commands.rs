@@ -58,6 +58,10 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         "history.after" => return find::after(&app.db.lock(), a),
         "history.before" => return history::before(&app.db.lock(), a),
         "usage.breakdown" => return usage::breakdown(app).await,
+        "usage.workflow_summary" => return workflow::summary(app, a).await,
+        "workflow.get" => return workflow::status(app).await,
+        "workflow.set" => return workflow::set(app, a),
+        "workflow.later" => return workflow::later(app).await,
         "prompt.list" | "prompt.save" | "prompt.delete" => return prompts::command(app, cmd, a),
         "chat.export" => return export::chat(app, a).await,
         "memory.history" => return sources::memory_history(app, a),
@@ -110,6 +114,10 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     };
     let mut cancel = vec![];
     let mut retired = vec![];
+    // A finished review must count before its chat goes away.
+    if matches!(cmd, "thread.delete" | "project.delete") {
+        workflow::settle(app)?;
+    }
     let files = if matches!(cmd, "send" | "chat.start" | "steer" | "followup.queue") {
         uploads::prepare(app, a).await
     } else {
