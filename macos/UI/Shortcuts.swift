@@ -221,3 +221,22 @@ enum HelixIntentError: Error, CustomLocalizedStringResourceConvertible {
         throw HelixIntentError.offline
     }
 }
+
+extension HelixSession {
+    /// Starts a chat for an action without selecting it.
+    func startChat(_ text: String, project: String?, files: [String]) async throws -> String {
+        let id = UUID().uuidString.lowercased()
+        var args: HelixObject = [
+            "thread": id, "project": project as Any? ?? NSNull(), "text": text, "mode": "local",
+            "model": provider.string("model", "gpt-6.3-astra"), "files": files, "auto_title": true
+        ]
+        if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
+        if let connectedMailbox { args["gmail"] = connectedMailbox }
+        do { _ = try await transport.send("chat.start", args) } catch {
+            // Only the reply may be lost. A chat that exists must not be started again.
+            guard (try? await transport.send("thread.result", ["thread": id])) != nil else { throw error }
+        }
+        reload()
+        return id
+    }
+}
