@@ -5,10 +5,12 @@ struct NoticesPanel: View {
     @ObservedObject private var notices = HelixNotices.shared
     @State private var failure: String?
 
+    private let running = "Helix must be running, but its window can be closed."
+
     private var detail: String {
         switch notices.mode {
-        case .all: "Questions, approvals, and tasks over a minute that finish or fail while you use another app."
-        case .needed: "Only questions and approvals."
+        case .all: "Questions, approvals, and tasks over a minute that finish or fail while you use another app. \(running)"
+        case .needed: "Only questions and approvals. \(running)"
         case .off: "The sidebar still marks questions, approvals and new results."
         }
     }
