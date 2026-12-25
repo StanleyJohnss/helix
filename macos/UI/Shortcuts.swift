@@ -28,6 +28,9 @@ struct HelixStartChatIntent: AppIntent {
         do {
             let id = try await session.startChat(message, project: project?.id, files: attached.paths)
             return .result(value: HelixChatEntity(id: id, name: "New Chat"))
+        } catch HelixIntentError.uncertain {
+            // The chat may be running with these files.
+            throw HelixIntentError.uncertain
         } catch {
             attached.discard()
             throw HelixIntentError(error)
@@ -191,7 +194,7 @@ struct HelixChatQuery: EntityStringQuery {
 }
 
 enum HelixIntentError: Error, CustomLocalizedStringResourceConvertible {
-    case offline, waiting, running, restarting
+    case offline, waiting, running, restarting, uncertain
     case ended(String)
 
     /// Shortcuts shows the text of this type only.
@@ -203,6 +206,7 @@ enum HelixIntentError: Error, CustomLocalizedStringResourceConvertible {
         case .waiting: "Helix needs your answer. Open the chat to continue."
         case .running: "The task is still running."
         case .restarting: "Helix is restarting. The task goes on. Get its reply again in a moment."
+        case .uncertain: "Helix lost contact with its service. The chat may have started. Check Helix before you try again."
         case .ended(let reason): "\(reason)"
         }
     }
@@ -234,9 +238,26 @@ extension HelixSession {
         if let connectedMailbox { args["gmail"] = connectedMailbox }
         do { _ = try await transport.send("chat.start", args) } catch {
             // Only the reply may be lost. A chat that exists must not be started again.
-            guard (try? await transport.send("thread.result", ["thread": id])) != nil else { throw error }
+            if Transport.refused(error) { throw error }
+            guard try await started(id) else { throw error }
         }
         reload()
         return id
+    }
+
+    /// Whether the service knows this chat. It may be restarting, which takes a while.
+    private func started(_ id: String) async throws -> Bool {
+        let end = ContinuousClock.now.advanced(by: .seconds(60))
+        while !restarting, !stopped, ContinuousClock.now < end {
+            do {
+                _ = try await transport.send("thread.result", ["thread": id])
+                return true
+            } catch where Transport.lostContact(error) {
+                try? await Task.sleep(for: .seconds(1))
+            } catch where Transport.refused(error) {
+                return false
+            } catch { break }
+        }
+        throw HelixIntentError.uncertain
     }
 }
