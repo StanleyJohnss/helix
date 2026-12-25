@@ -9,13 +9,16 @@ function helixPage(request) {
         (request.kind === "request" && document.visibilityState !== "visible")) {
         return fail("The selected page changed. Read this tab again.");
     }
+    // JSON for the app cannot carry half of a character, whether the limit cut
+    // it here or the page already contained it.
+    const cut = (text, limit) => text.slice(0, limit).replace(/\p{Surrogate}/gu, "");
     const label = (element, content) => {
         let name = element.getAttribute("aria-label");
         const ids = !name && element.getAttribute("aria-labelledby");
         if (ids) name = ids.split(/\s+/, 4).map(id => document.getElementById(id)?.innerText).filter(Boolean).join(" ");
-        return (name || element.labels?.[0]?.innerText || element.getAttribute("alt") ||
+        return cut((name || element.labels?.[0]?.innerText || element.getAttribute("alt") ||
             element.getAttribute("title") || element.getAttribute("placeholder") ||
-            (content ?? element.innerText) || element.getAttribute("name") || "").trim().slice(0, 180);
+            (content ?? element.innerText) || element.getAttribute("name") || "").trim(), 180);
     };
     const selector = "a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[contenteditable]:not([contenteditable=false])";
     const hidden = "[hidden],[inert],[aria-hidden=true]";
@@ -67,12 +70,18 @@ function helixPage(request) {
             }
             const value = el.value;
             const content = editor(el) ? el.innerText : null;
-            const role = (el.getAttribute("role") || el.type || (content !== null ? "textbox" : el.tagName)).toLowerCase().slice(0, 40);
+            const role = cut((el.getAttribute("role") || el.type || (content !== null ? "textbox" : el.tagName)).toLowerCase(), 40);
             const item = {role, label: label(el, content), disabled: disabled(el)};
             if (el.matches("input[type=checkbox],input[type=radio]")) item.checked = !!el.checked;
             if (el.matches("input:not([type=file]):not([type=submit]),select,textarea"))
-                item.value = value.slice(0, 1000);
-            if (content !== null) item.value = content.slice(0, 1000);
+                item.value = cut(value, 1000);
+            if (content !== null) item.value = cut(content, 1000);
+            // Typing replaces all of the text, including the part not shown here.
+            const full = content ?? ("value" in item ? value : "");
+            if (full.length > 1000) {
+                item.truncated = true;
+                item.length = full.length;
+            }
             if (el.matches("a[href]")) {
                 try {
                     const url = new URL(el.href);
@@ -112,7 +121,7 @@ function helixPage(request) {
             }
             if (readable) text += chunk + "\n";
         }
-        return {ok: true, title: document.title.slice(0, 500), text: text.trim(),
+        return {ok: true, title: cut(document.title, 500), text: cut(text.trim()),
             elements, truncated, y: window.scrollY};
     }
     globalThis.__helixBindings = null;

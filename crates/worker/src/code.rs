@@ -66,7 +66,11 @@ pub fn run(source: &str) -> Result<()> {
             call(socket.borrow_mut().as_mut(), &request).map_err(|e| Exception::throw_message(&context, &format!("{e:#}")))
         }))?;
         globals.set("dispatchTool", dispatch)?;
-        globals.set("writeLine", Function::new(ctx.clone(), |line: String| println!("{line}"))?)?;
+        // Output may hold half of a character, for example after slice().
+        globals.set("writeLine", Function::new(ctx.clone(), |line: rquickjs::String<'_>| -> rquickjs::Result<()> {
+            println!("{}", line.to_string_lossy()?);
+            Ok(())
+        })?)?;
         ctx.eval::<(), _>(r#"
             ((dispatch) => {
                 function call(name, args) {
