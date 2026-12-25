@@ -4,14 +4,18 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::{CString, OsString},
     fmt, fs,
     io::{ErrorKind, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{ffi::OsStrExt, net::UnixStream},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            net::UnixStream,
+        },
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    ptr::null_mut,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -53,10 +57,19 @@ impl Link {
             .context("Run this command from an installed copy of Helix.")
     }
 
+    /// Read from a service that is already running. Following a task must not
+    /// restart a service the owner stopped or one an update is replacing.
+    pub fn read(&self, cmd: &str, args: Value) -> Result<Value> {
+        let socket = UnixStream::connect(self.socket()).map_err(|_| Lost)?;
+        self.exchange(socket, cmd, args)
+    }
+
     /// Start the service if it is not running. A command is sent only once.
     pub fn send(&self, cmd: &str, args: Value) -> Result<Value> {
-        let end = Instant::now() + Duration::from_secs(10);
-        let mut launched = false;
+        // A stopping service closes its socket up to seven seconds before it
+        // lets a new one start.
+        let end = Instant::now() + Duration::from_secs(15);
+        let mut child: Option<(libc::pid_t, Instant)> = None;
         let socket = loop {
             match UnixStream::connect(self.socket()) {
                 Ok(socket) => break socket,
@@ -71,9 +84,13 @@ impl Link {
                 Err(_) => {}
             }
             ensure!(Instant::now() < end, "Helix Service did not start.");
-            if !launched {
-                self.launch()?;
-                launched = true;
+            let starting = child.is_some_and(|(pid, at)| {
+                // SAFETY: the child is ours. A null status is allowed.
+                let running = unsafe { libc::waitpid(pid, null_mut(), libc::WNOHANG) } == 0;
+                running || at.elapsed() < Duration::from_secs(1)
+            });
+            if !starting {
+                child = Some((self.launch()?, Instant::now()));
             }
             sleep(Duration::from_millis(100));
         };
@@ -109,21 +126,65 @@ impl Link {
         Ok(reply["data"].take())
     }
 
-    fn launch(&self) -> Result<()> {
+    /// Start the service as macOS starts the app: without this shell's
+    /// variables and open files, and answerable to macOS for its own
+    /// permissions. It serves every later task, not just this command.
+    fn launch(&self) -> Result<libc::pid_t> {
+        unsafe extern "C" {
+            fn responsibility_spawnattrs_setdisclaim(
+                attr: *mut libc::posix_spawnattr_t,
+                disclaim: libc::c_int,
+            ) -> libc::c_int;
+            fn posix_spawn_file_actions_addchdir_np(
+                actions: *mut libc::posix_spawn_file_actions_t,
+                path: *const libc::c_char,
+            ) -> libc::c_int;
+        }
         ensure!(
             self.service.is_file(),
             "Run this command from an installed copy of Helix."
         );
-        // The service starts its own session, so it outlives this terminal.
-        Command::new(&self.service)
-            .env_remove("HELIX_UPDATE_PENDING")
-            .current_dir(std::env::home_dir().unwrap_or_else(|| "/".into()))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Couldn't start Helix Service.")?;
-        Ok(())
+        let program = CString::new(self.service.as_os_str().as_bytes())?;
+        let home = std::env::home_dir().unwrap_or_else(|| "/".into());
+        let home = CString::new(home.into_os_string().into_vec())?;
+        let vars = environment()?;
+        let mut envp: Vec<_> = vars.iter().map(|var| var.as_ptr().cast_mut()).collect();
+        envp.push(null_mut());
+        let argv = [program.as_ptr().cast_mut(), null_mut()];
+        let mut pid = 0;
+        // SAFETY: every pointer refers to a live local for the whole call, and
+        // both arrays end with null. The attributes are initialized first.
+        let code = unsafe {
+            let mut attr = std::mem::zeroed();
+            let mut actions = std::mem::zeroed();
+            libc::posix_spawnattr_init(&mut attr);
+            libc::posix_spawn_file_actions_init(&mut actions);
+            libc::posix_spawnattr_setflags(&mut attr, libc::POSIX_SPAWN_CLOEXEC_DEFAULT as _);
+            responsibility_spawnattrs_setdisclaim(&mut attr, 1);
+            for fd in 0..3 {
+                libc::posix_spawn_file_actions_addopen(
+                    &mut actions,
+                    fd,
+                    c"/dev/null".as_ptr(),
+                    libc::O_RDWR,
+                    0,
+                );
+            }
+            posix_spawn_file_actions_addchdir_np(&mut actions, home.as_ptr());
+            let code = libc::posix_spawn(
+                &mut pid,
+                program.as_ptr(),
+                &actions,
+                &attr,
+                argv.as_ptr(),
+                envp.as_ptr(),
+            );
+            libc::posix_spawn_file_actions_destroy(&mut actions);
+            libc::posix_spawnattr_destroy(&mut attr);
+            code
+        };
+        ensure!(code == 0, "Couldn't start Helix Service.");
+        Ok(pid)
     }
 
     fn socket(&self) -> PathBuf {
@@ -166,6 +227,28 @@ impl Link {
         );
         Ok(())
     }
+}
+
+/// What launchd gives an app. The service reads the rest from a login shell.
+fn environment() -> Result<Vec<CString>> {
+    let mut names = vec!["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR"];
+    // Over SSH this is the remote agent, which goes away with the session.
+    if std::env::var_os("SSH_CONNECTION").is_none() {
+        names.push("SSH_AUTH_SOCK");
+    }
+    if cfg!(feature = "fixture") {
+        names.extend(["HELIX_HOME", "HELIX_FIXTURE"]);
+    }
+    let mut vars = vec![CString::new("PATH=/usr/bin:/bin:/usr/sbin:/sbin")?];
+    for name in names {
+        if let Some(value) = std::env::var_os(name) {
+            let mut var = OsString::from(name);
+            var.push("=");
+            var.push(value);
+            vars.push(CString::new(var.into_vec())?);
+        }
+    }
+    Ok(vars)
 }
 
 fn root() -> Result<PathBuf> {

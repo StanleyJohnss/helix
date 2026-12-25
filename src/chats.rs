@@ -65,7 +65,10 @@ pub fn create(db: &Connection, scope: &Value, title: &str) -> Result<Value> {
 pub fn result(db: &Connection, thread: &str) -> Result<Value> {
     one(
         db,
-        "SELECT json_object('thread',t.id,'title',t.title,'run',r.id,'revision',r.revision,'account',r.account,'status',coalesce(r.status,'idle'),
+        "SELECT json_object('thread',t.id,'title',t.title,'run',r.id,'revision',r.revision,'account',r.account,'mode',r.mode,'effort',r.effort,
+          'speed',(SELECT coalesce(json_extract(e.data,'$.speed'),if(json_extract(e.data,'$.fast'),'priority')) FROM events e
+                   WHERE e.run=r.id AND e.kind='user' ORDER BY e.id LIMIT 1),
+          'status',coalesce(r.status,'idle'),
           'error',r.error,'wake_at',iif(r.status='waiting',r.wake_at,NULL),
           'text',(SELECT e.text FROM events e WHERE e.run=r.id AND e.kind='assistant'
                   AND json_extract(e.data,'$.streaming') IS NOT 1 ORDER BY e.id DESC LIMIT 1),

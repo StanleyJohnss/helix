@@ -7,6 +7,7 @@ use std::{
     ffi::OsString,
     fmt::Write as _,
     io::{IsTerminal, Read, Write},
+    os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     thread::sleep,
@@ -33,9 +34,11 @@ Options
   --                         Treat everything after this as the task
 
 Text piped to standard input is added to the task. A new folder becomes a
-Helix project. Ctrl-C stops waiting, not the task.
+Helix project, and tasks edit a copy of it until you trust the folder in the
+app. Ctrl-C stops waiting, not the task.
 
-Exit codes: 0 finished, 1 failed or stopped, 2 wrong usage, 3 needs your answer.
+Exit codes: 0 finished, 1 failed or stopped, 2 wrong usage, 3 paused or needs
+your answer.
 ";
 
 #[derive(Debug, Default, PartialEq)]
@@ -162,7 +165,20 @@ fn run(options: &Options) -> Result<i32> {
             chat.map(|id| find(&link, id)).transpose()?.as_deref(),
         ),
         Action::Status => status(&link, chat, options.json),
-        Action::Wait => wait(&link, &find(&link, chat.unwrap())?, options.json),
+        Action::Wait => {
+            let id = chat.unwrap();
+            // A full ID needs no lookup, so waiting can begin while the
+            // service is away. Neither starts it.
+            let thread = if uuid::Uuid::parse_str(id).is_ok() {
+                id.to_lowercase()
+            } else {
+                let list = link
+                    .read("snapshot", json!({"windowed":true,"draft":true}))
+                    .context("Helix Service is not running. Open Helix first.")?;
+                matching(&list, id)?
+            };
+            wait(&link, &thread, options.json)
+        }
         _ => {
             let text = message(options)?;
             if text.trim().is_empty() && options.files.is_empty() {
@@ -195,7 +211,18 @@ fn message(options: &Options) -> Result<String> {
     let kind = unsafe {
         (libc::fstat(0, meta.as_mut_ptr()) == 0).then(|| meta.assume_init().st_mode & libc::S_IFMT)
     };
-    if matches!(kind, Some(libc::S_IFIFO | libc::S_IFREG)) {
+    let piped = matches!(kind, Some(libc::S_IFIFO | libc::S_IFSOCK | libc::S_IFREG));
+    // Editors and scripts often leave an unused pipe open. A task that already
+    // has its text does not wait for one.
+    let mut ready = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid entry for the length of the call.
+    if piped && !text.is_empty() && unsafe { libc::poll(&mut ready, 1, 3000) } == 0 {
+        eprintln!("Nothing arrived on standard input. Starting without it.");
+    } else if piped {
         let mut piped = String::new();
         stdin
             .by_ref()
@@ -248,6 +275,22 @@ fn start(link: &Link, options: &Options, text: &str) -> Result<String> {
             }
             link.send("followup.queue", args)?;
         } else {
+            // Keep how the chat works, as its message field in the app does.
+            let mut keep = vec![];
+            if options.effort.is_none() {
+                keep.push("mode");
+                if options.model.is_none() {
+                    keep.extend(["effort", "speed"]);
+                }
+            }
+            for key in keep {
+                if !current[key].is_null() {
+                    args[key] = current[key].clone();
+                }
+            }
+            if args["mode"] == "persistent" {
+                args.as_object_mut().unwrap().remove("effort");
+            }
             link.send("send", args)?;
         }
         return Ok(thread);
@@ -259,41 +302,88 @@ fn start(link: &Link, options: &Options, text: &str) -> Result<String> {
         Value::Null
     } else {
         let folder = options.folder.as_deref().unwrap_or(Path::new("."));
-        project(link, folder)?
+        let (project, place) = project(link, folder)?;
+        if let Some(place) = place {
+            args["text"] = json!(format!("{text}\n\n({place})"));
+        }
+        project
     };
-    link.send("chat.start", args)?;
+    link.send("chat.start", args).map_err(|error| {
+        if error.is::<Lost>() {
+            error.context(format!(
+                "The task may have started. Try helix wait {thread}"
+            ))
+        } else {
+            error
+        }
+    })?;
     Ok(thread)
 }
 
-/// The project that contains this folder. A new one starts at the root of the
-/// repository, so that commands from its subfolders share one project.
-fn project(link: &Link, folder: &Path) -> Result<Value> {
+/// The project that contains this folder, and where in it the command was
+/// started unless that is its main folder. A new project starts at the root of
+/// the repository, so that commands from its subfolders share one.
+fn project(link: &Link, folder: &Path) -> Result<(Value, Option<String>)> {
     let folder = folder
         .canonicalize()
         .with_context(|| format!("Cannot open {}", folder.display()))?;
+    let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());
+    // A home folder kept in Git holds every project, and is never one.
+    let repository = folder
+        .ancestors()
+        .find(|path| path.join(".git").exists() && Some(*path) != home.as_deref());
     let snapshot = snapshot(link)?;
     let projects = snapshot["projects"].as_array().cloned().unwrap_or_default();
-    let known = projects.iter().find(|project| {
-        std::iter::once(&project["path"])
-            .chain(project["folders"].as_array().into_iter().flatten())
-            .filter_map(Value::as_str)
-            .any(|path| folder.starts_with(path))
+    let known = projects.iter().find_map(|project| {
+        let main = Path::new(project["path"].as_str()?);
+        let linked = project["folders"].as_array().into_iter().flatten();
+        std::iter::once(main)
+            .chain(linked.filter_map(Value::as_str).map(Path::new))
+            .find(|path| folder.starts_with(path))
+            .map(|path| (project, main, path))
     });
-    if let Some(project) = known {
-        return Ok(project["id"].clone());
+    if let Some((project, main, path)) = known {
+        let name = project["name"].as_str().unwrap_or_default();
+        // For example a worktree inside its repository. The task would work on
+        // the outer folder and leave this one alone.
+        ensure!(
+            repository.is_none_or(|root| path.starts_with(root)),
+            "This folder is a separate repository inside the project {name}, where the task would run. Use -C with the project folder, or --no-folder."
+        );
+        if project["copy"] == true {
+            eprintln!(
+                "Working in a copy of {name}. Apply its changes in Helix, or trust the folder there."
+            );
+        }
+        let place = if path != main {
+            Some(format!(
+                "Started in the linked folder {}.",
+                folder.display()
+            ))
+        } else if folder != main {
+            let inner = folder.strip_prefix(main)?;
+            Some(format!("Started in the subfolder {}.", inner.display()))
+        } else {
+            None
+        };
+        return Ok((project["id"].clone(), place));
     }
-    let root = folder
-        .ancestors()
-        .find(|path| path.join(".git").exists())
-        .unwrap_or(&folder);
+    let root = repository.unwrap_or(&folder);
     let name = root
         .file_name()
         .and_then(|name| name.to_str())
         .context("Choose a project folder, or pass --no-folder.")?;
     let path = root.to_str().context("Choose a UTF-8 path.")?;
     let created = link.send("project.create", json!({"name":name,"path":path}))?;
-    eprintln!("Added the project {name}.");
-    Ok(created["id"].clone())
+    eprintln!(
+        "Added the project {name}. Tasks work in a copy of it. Apply their changes in Helix, or trust the folder there."
+    );
+    let place = folder
+        .strip_prefix(root)
+        .ok()
+        .filter(|inner| !inner.as_os_str().is_empty())
+        .map(|inner| format!("Started in the subfolder {}.", inner.display()));
+    Ok((created["id"].clone(), place))
 }
 
 fn snapshot(link: &Link) -> Result<Value> {
@@ -302,7 +392,10 @@ fn snapshot(link: &Link) -> Result<Value> {
 
 /// Accept the start of an ID, as printed by `helix status`.
 fn find(link: &Link, id: &str) -> Result<String> {
-    let snapshot = snapshot(link)?;
+    matching(&snapshot(link)?, id)
+}
+
+fn matching(snapshot: &Value, id: &str) -> Result<String> {
     let mut found = snapshot["threads"]
         .as_array()
         .into_iter()
@@ -364,15 +457,13 @@ fn wait(link: &Link, thread: &str, json: bool) -> Result<i32> {
     if !json && std::io::stderr().is_terminal() {
         eprintln!("Chat {short}. Ctrl-C stops waiting, not the task.");
     }
+    let program = identity();
     let mut lost: Option<Instant> = None;
     loop {
-        match link.send("thread.result", json!({"thread":thread})) {
+        match link.read("thread.result", json!({"thread":thread})) {
             Ok(result) => {
                 lost = None;
-                let asked = result["questions"]
-                    .as_array()
-                    .is_some_and(|q| !q.is_empty())
-                    || result["approvals"].as_i64().unwrap_or_default() > 0;
+                let asked = waiting_for_owner(&result);
                 // A running task may go on while a question is open.
                 if !live(&result["status"])
                     || result["status"] == "paused"
@@ -383,10 +474,20 @@ fn wait(link: &Link, thread: &str, json: bool) -> Result<i32> {
             }
             // Reading is safe to repeat while the service restarts.
             Err(error) if error.is::<Lost>() => {
+                // An update moved this program away, and the new service only
+                // answers the new one. Continue as that one.
+                if identity() != program {
+                    let mut next = Command::new(std::env::current_exe()?);
+                    next.arg0("helix").args(["wait", thread]);
+                    if json {
+                        next.arg("--json");
+                    }
+                    return Err(next.exec()).context("Couldn't continue after the update.");
+                }
                 let since = *lost.get_or_insert_with(Instant::now);
                 ensure!(
                     since.elapsed() < Duration::from_secs(60),
-                    "Lost contact with Helix. The task may still be running. Try helix wait {short}."
+                    "Helix Service is not running. The task continues when it starts. Then try helix wait {short}."
                 );
             }
             Err(error) => {
@@ -399,6 +500,19 @@ fn wait(link: &Link, thread: &str, json: bool) -> Result<i32> {
     }
 }
 
+/// The file behind the path this command was started with.
+fn identity() -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+fn waiting_for_owner(result: &Value) -> bool {
+    result["questions"]
+        .as_array()
+        .is_some_and(|q| !q.is_empty())
+        || result["approvals"].as_i64().unwrap_or_default() > 0
+}
+
 fn print(result: &Value, json: bool) -> i32 {
     let status = result["status"].as_str().unwrap_or_default();
     let questions: Vec<_> = result["questions"]
@@ -407,10 +521,11 @@ fn print(result: &Value, json: bool) -> i32 {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let asked = !questions.is_empty() || result["approvals"].as_i64().unwrap_or_default() > 0;
+    let asked = waiting_for_owner(result);
     let code = match status {
         "failed" | "cancelled" => 1,
         "completed" | "idle" => 0,
+        "paused" => 3,
         _ if asked => 3,
         _ => 0,
     };
