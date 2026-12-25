@@ -711,7 +711,7 @@ struct HelixRowSpot {
                 DispatchQueue.main.async {
                     guard session.threadID == threadID, !draft.pinned else { return }
                     draft.visibleSpot = places.restore(aim, in: target) ?? aim
-                    guard place == nil else { return }
+                    guard aim.offset == 0 else { return }
                     // The heights below a row in a lazy stack are only known later.
                     DispatchQueue.main.asyncAfter(deadline: .now() + (lazy ? 0.45 : 0)) {
                         guard session.threadID == threadID, !draft.pinned else { return }
@@ -1313,9 +1313,11 @@ struct HelixScrollMonitor: NSViewRepresentable {
             switch event.type {
             case .scrollWheel: return true
             case .keyDown:
-                // Home, Page Up, End, Page Down, and Space and the arrows outside a text.
-                return [115, 116, 119, 121].contains(event.keyCode)
-                    || [49, 125, 126].contains(event.keyCode) && !(window?.firstResponder is NSText)
+                // Home, Page Up, End, Page Down, and Space and the arrows in the transcript.
+                if [115, 116, 119, 121].contains(event.keyCode) { return true }
+                guard [49, 125, 126].contains(event.keyCode), let scroll = enclosingScrollView,
+                      let focus = window?.firstResponder as? NSView, !(focus is NSText) else { return false }
+                return focus.isDescendant(of: scroll)
             case .leftMouseDown, .leftMouseDragged, .leftMouseUp, .periodic:
                 guard let bar = enclosingScrollView?.verticalScroller, let window else { return false }
                 return bar.convert(bar.bounds, to: nil).contains(window.mouseLocationOutsideOfEventStream)
@@ -1332,8 +1334,14 @@ struct HelixScrollMonitor: NSViewRepresentable {
             // Another view of this chat may have been updated last, on its way out.
             shelves?.monitor = self
             shelves?.moved()
-            // A screen reader scrolls without an event.
-            if let shelves, shelves.measuring, !byHand, !NSWorkspace.shared.isVoiceOverEnabled { shelves.resettled() }
+            if let shelves, shelves.measuring {
+                // Only the height changed under a reader who was at the end.
+                let grown = notification.name == NSView.frameDidChangeNotification && lastVisible.flatMap { seen in
+                    lastDocument.map { document.isFlipped ? $0.height - seen.maxY <= 1 : seen.minY <= 1 }
+                } == true
+                // A screen reader scrolls without an event.
+                if grown || !byHand && !NSWorkspace.shared.isVoiceOverEnabled { shelves.resettled() }
+            }
             let visible = scroll.documentVisibleRect
             let previous = lastVisible
             let size = lastDocument
