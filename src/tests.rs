@@ -1319,7 +1319,7 @@ async fn screen_advertises_the_fields_required_by_the_mac_broker() -> Result<()>
 #[tokio::test]
 async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
-    app.broker.arrived(&app)?;
+    app.broker.arrived(&app, &uuid())?;
     let id = uuid();
     let cancel = CancellationToken::new();
     let action = tools::execute(
@@ -1359,6 +1359,84 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
     assert_eq!(
         find(&app.db.lock(), "SELECT status FROM effects", [])?.as_deref(),
         Some("rejected")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn releasing_screen_control_cancels_undispatched_input_without_a_reply() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let id = uuid();
+    let cancel = CancellationToken::new();
+    let input = tools::execute(
+        &app,
+        &r,
+        &id,
+        "screen",
+        json!({"surface":"browser","action":"click"}),
+        &cancel,
+    );
+    tokio::pin!(input);
+    tokio::select! {
+        biased;
+        _ = &mut input => bail!("Input finished before dispatch"),
+        _ = std::future::ready(()) => {}
+    }
+    // Turning on Protected Mode releases control without cancelling this run.
+    app.active.lock().insert(r.id.clone(), cancel.clone());
+    commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
+    assert!(!cancel.is_cancelled());
+    tokio::select! {
+        biased;
+        result = input => assert!(result.is_err()),
+        _ = std::future::ready(()) => bail!("Released input still holds the controls"),
+    }
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_the_interface_during_screen_input_leaves_an_unknown_outcome() -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let id = uuid();
+    let cancel = CancellationToken::new();
+    let input = tools::execute(
+        &app,
+        &r,
+        &id,
+        "screen",
+        json!({"surface":"browser","action":"click"}),
+        &cancel,
+    );
+    tokio::pin!(input);
+    let dispatch = tokio::select! {
+        biased;
+        _ = &mut input => bail!("Input finished before dispatch"),
+        request = app.broker.next(&app, None) => request,
+    };
+    assert!(dispatch["id"].is_string());
+    // The interface keeps a poll open for cancellation while a click is pending.
+    let (mut client, server) = tokio::net::UnixStream::pair()?;
+    let request = json!({"cmd":"broker.next","args":{"hold_ms":15_000},"id":uuid()});
+    client.write_all(format!("{request}\n").as_bytes()).await?;
+    drop(client);
+    ipc::serve(app.clone(), server).await?;
+    tokio::select! {
+        biased;
+        result = input => assert!(result.unwrap_err().to_string().contains("Outcome unknown")),
+        _ = std::future::ready(()) => bail!("The closed interface still holds the controls"),
+    }
+    assert!(!app.broker.available());
+    let next = commands::handle(&app, "broker.next", &json!({}), &uuid()).await?;
+    assert_eq!(next, json!({"cancel":r.id}));
+    app.broker
+        .reply(json!({"id":dispatch["id"],"result":{"ok":true}}))?;
+    assert_eq!(
+        find(&app.db.lock(), "SELECT status FROM effects", [])?.as_deref(),
+        Some("unknown")
     );
     Ok(())
 }

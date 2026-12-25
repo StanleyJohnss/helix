@@ -1,5 +1,5 @@
 use crate::*;
-use std::collections::{HashSet, VecDeque};
+use std::{collections::VecDeque, time::Instant};
 use tokio::sync::oneshot;
 
 enum Pending {
@@ -22,16 +22,25 @@ enum Pending {
 #[derive(Default)]
 struct Queue {
     messages: VecDeque<Pending>,
-    owners: HashSet<String>,
+    // Only one action holds the input lock. Remember its ID with the owner
+    // so that revoking control can also wake the task awaiting that reply.
+    owners: HashMap<String, String>,
     replies: HashMap<String, oneshot::Sender<Value>>,
+    connection: Option<(String, Instant)>,
+    polls: usize,
+}
+
+impl Queue {
+    fn available(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|(_, seen)| self.polls > 0 || seen.elapsed() < Duration::from_secs(4))
+    }
 }
 
 #[derive(Default)]
 pub struct Broker {
     queue: Mutex<Queue>,
-    last_connection: Mutex<Option<std::time::Instant>>,
-    /// Interfaces holding a poll open right now.
-    polls: std::sync::atomic::AtomicUsize,
     ready: Notify,
     input: tokio::sync::Mutex<()>,
 }
@@ -39,20 +48,30 @@ pub struct Broker {
 struct Poll<'a>(&'a Broker);
 impl Drop for Poll<'_> {
     fn drop(&mut self) {
-        self.0.polls.fetch_sub(1, Ordering::AcqRel);
+        self.0.queue.lock().polls -= 1;
     }
 }
 
 impl Broker {
     pub fn available(&self) -> bool {
-        self.polls.load(Ordering::Acquire) > 0
-            || self
-                .last_connection
-                .lock()
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
+        self.queue.lock().available()
     }
-    pub fn arrived(&self, app: &App) -> Result<()> {
-        *self.last_connection.lock() = Some(std::time::Instant::now());
+
+    pub fn disconnected(&self, poll: &str) {
+        let mut queue = self.queue.lock();
+        // A late close of an older socket cannot revoke a new interface.
+        if queue.connection.as_ref().is_none_or(|(id, _)| id != poll) {
+            return;
+        }
+        queue.connection = None;
+        // Wake dispatched actions with an unknown outcome. Never deliver
+        // queued input to the next interface when the user reopens Helix.
+        queue.replies.clear();
+        queue.messages.retain(|m| matches!(m, Pending::Cancel(_)));
+    }
+
+    pub fn arrived(&self, app: &App, poll: &str) -> Result<()> {
+        self.queue.lock().connection = Some((poll.to_owned(), Instant::now()));
         let resumed = app.transaction(|db| {
             let rows = rows(
                 db,
@@ -77,15 +96,21 @@ impl Broker {
     /// that quits meanwhile, so a longer hold than the default is safe.
     pub async fn next(&self, app: &App, hold_ms: Option<u64>) -> Value {
         let hold = Duration::from_millis(hold_ms.unwrap_or(2250).clamp(100, 15_000));
-        self.polls.fetch_add(1, Ordering::AcqRel);
-        let _poll = Poll(self);
         // Subscribe before checking the queue. notify_waiters wakes this poll
         // without leaving a permit for the next one when work is already queued.
         let ready = self.ready.notified();
-        if self.queue.lock().messages.is_empty() {
+        let empty = {
+            let mut queue = self.queue.lock();
+            queue.polls += 1;
+            queue.messages.is_empty()
+        };
+        let _poll = Poll(self);
+        if empty {
             let idle = tokio::time::timeout(hold, ready).await.is_err();
             // The interface needs a moment to connect again.
-            *self.last_connection.lock() = Some(std::time::Instant::now());
+            if let Some((_, seen)) = self.queue.lock().connection.as_mut() {
+                *seen = Instant::now();
+            }
             if idle {
                 return json!({});
             }
@@ -146,7 +171,8 @@ impl Broker {
     }
     pub fn release(&self, owner: &str) {
         let mut q = self.queue.lock();
-        if q.owners.remove(owner) {
+        if let Some(id) = q.owners.remove(owner) {
+            q.replies.remove(&id);
             q.messages.retain(
                 |m| !matches!(m, Pending::Action{request, ..} if request["owner"] == owner),
             );
@@ -162,13 +188,13 @@ impl Broker {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Option<Value> {
-        if !self.available() {
-            return None;
-        }
         let id = uuid();
         let (tx, rx) = oneshot::channel();
         {
             let mut queue = self.queue.lock();
+            if !queue.available() {
+                return None;
+            }
             queue.messages.push_back(Pending::Show {
                 id: id.clone(),
                 request,
@@ -210,7 +236,12 @@ impl Broker {
             let db = app.db.lock();
             r.check_effect(&db)?;
             let mut queue = self.queue.lock();
-            queue.owners.insert(r.id.clone());
+            // Another action may have held the lock when we last checked.
+            ensure!(
+                queue.available(),
+                "The interface disconnected before input."
+            );
+            queue.owners.insert(r.id.clone(), id.clone());
             queue.messages.push_back(Pending::Action {
                 id: id.clone(),
                 request,
@@ -219,21 +250,19 @@ impl Broker {
                 operation: operation.map(str::to_owned),
                 token: cancel.clone(),
             });
-            queue.replies.insert(id.clone(), tx);
+            queue.replies.insert(id, tx);
             self.ready.notify_waiters();
         }
-        let result = tokio::select! {
+        let reply = tokio::select! {
             biased;
-            res = tokio::time::timeout(Duration::from_secs(120), rx) => match res {
-                Ok(Ok(reply)) => Ok(reply),
-                _ => Err(anyhow::anyhow!("No visible session confirmed this action. Check the page or app before retrying."))
-            },
-            _ = cancel.cancelled() => Err(anyhow::anyhow!("Input cancelled")),
+            result = tokio::time::timeout(Duration::from_secs(120), rx) => result.ok().and_then(Result::ok),
+            _ = cancel.cancelled() => None,
         };
-        if result.is_err() {
-            self.queue.lock().replies.remove(&id);
-            self.release(&r.id);
+        if let Some(reply) = reply {
+            return Ok(reply);
         }
-        result
+        self.release(&r.id);
+        ensure!(!cancel.is_cancelled(), "Input cancelled");
+        bail!("The interface did not confirm this action. Check the page or app before retrying.")
     }
 }

@@ -15,6 +15,7 @@ struct HelixSnapshotPayload { let base64: Data }
 
     func execute(_ request: [String: Any]) async -> [String: Any] {
         owner = request["owner"] as? String
+        if owner == "lost-reply" { return ["ok": true] }
         executed += 1
         switch executed % 4 {
         case 0: return ["image_base64": HelixSnapshotPayload(base64: Data("\"aGVsaXg=\"".utf8.dropFirst().dropLast()))]
@@ -100,6 +101,10 @@ private final class FakeService: @unchecked Sendable {
     private var rng = Rng(state: 0)
     private var broker = Rng(state: 0)
     private let listener: Int32
+    private var sentClick = false
+    private var receivedUnknown = false
+
+    var reportedUnknown: Bool { lock.withLock { receivedUnknown } }
 
     func seed(_ seed: UInt64) {
         lock.withLock {
@@ -152,11 +157,28 @@ private final class FakeService: @unchecked Sendable {
             return
         }
         let polling = request.range(of: Data("\"broker.next\"".utf8)) != nil
+        // A dropped reply does not imply that the service quit. Accept the
+        // small uncertainty report for the same action on a fresh connection.
+        if request.range(of: Data("\"lost-reply\"".utf8)) != nil {
+            if request.range(of: Data("\"outcome_unknown\":true".utf8)) != nil {
+                lock.withLock { receivedUnknown = true }
+                let bytes = Array("{\"ok\":true,\"data\":{}}\n".utf8)
+                _ = write(fd, bytes, bytes.count)
+            }
+            return
+        }
         // The interface asks again at once, so pace it.
         if polling { usleep(2000) }
         var cut = 0
         let data = lock.withLock {
-            if polling { return browser(&broker) }
+            if polling && !sentClick {
+                sentClick = true
+                return Data((#"{"ok":true,"data":{"id":"lost-reply","request":{"owner":"lost-reply","surface":"browser","action":"click"}}}"# + "\n").utf8)
+            }
+            if polling {
+                // Keep malformed random polls from cancelling the regression.
+                return receivedUnknown ? browser(&broker) : Data("{\"ok\":true,\"data\":{}}\n".utf8)
+            }
             let data = reply(&rng)
             cut = rng.below(3) == 0 ? 1 + rng.below(64) : data.count
             return data
@@ -218,6 +240,7 @@ private final class FakeService: @unchecked Sendable {
         print("transport: \(count) seeds from \(start) in \(Int(Date().timeIntervalSince(began))) s, \(read) read, "
               + "\(refused.values.reduce(0, +)) refused \(refused), \(HelixBrowserBroker.shared.executed) browser requests")
         transport.suspend()
+        if !service.reportedUnknown { print("transport: the lost click reply left the service waiting"); exit(3) }
         if count >= 100, read == 0 || HelixBrowserBroker.shared.executed == 0 {
             print("transport: nothing was decoded")
             exit(3)
