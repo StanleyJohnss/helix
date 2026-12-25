@@ -223,7 +223,9 @@ pub(crate) fn clear_directory(directory: &std::fs::File) -> Result<()> {
         )
     } != 0
     {
-        return Err(io::Error::last_os_error().into());
+        // Tools leave read-only folders and locked files, such as Go's module
+        // cache. Stopping here would keep half of the folder forever.
+        return helix_worker::copy::empty(&directory.try_clone()?.into());
     }
     Ok(())
 }
