@@ -1662,6 +1662,8 @@ async fn protected_mode_is_optional_and_hides_web_mail_mac_and_scheduling() -> R
     let id = open.id.clone();
     assert!(!open.protected && names(&open).contains(&"schedule".to_string()));
     let body = app.transaction(|db| inference::request(&open, db, &app))?;
+    let personal_mac = "owner's personal Mac";
+    assert!(s(&body["instructions"]).contains(personal_mac));
     assert!(
         body["tools"]
             .as_array()
@@ -1692,7 +1694,7 @@ async fn protected_mode_is_optional_and_hides_web_mail_mac_and_scheduling() -> R
             .any(|t| t["type"] == "web_search")
     );
     assert!(body.get("include").is_none());
-    assert!(!s(&body["instructions"]).contains("normal access to the user's tools"));
+    assert!(!s(&body["instructions"]).contains(personal_mac));
     let fetch = tools::execute(
         &app,
         &locked,
