@@ -8,7 +8,7 @@ use std::{
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const ENTRIES: usize = 10_000;
-const PART: u64 = 768 * 1024 * 1024;
+pub const PART: u64 = 768 * 1024 * 1024;
 const TOTAL: u64 = 1024 * 1024 * 1024;
 
 pub struct Package<'a> {
@@ -52,6 +52,22 @@ impl<'a> Package<'a> {
         };
         let entry: Box<dyn Read + '_> = Box::new(self.archive.by_index(index)?.take(PART));
         Ok(BufReader::with_capacity(64 * 1024, entry))
+    }
+
+    /// Where a part lies in the file, and whether it is packed.
+    pub fn locate(&mut self, name: &str) -> Result<(std::ops::Range<usize>, bool)> {
+        let Some(&index) = self.names.get(&name.to_ascii_lowercase()) else {
+            bail!("The workbook is missing {name}.")
+        };
+        let entry = self.archive.by_index_raw(index)?;
+        let packed = match entry.compression() {
+            zip::CompressionMethod::Stored => false,
+            zip::CompressionMethod::Deflated => true,
+            other => bail!("The workbook uses {other} compression."),
+        };
+        let start = usize::try_from(entry.data_start())?;
+        let end = start.checked_add(usize::try_from(entry.compressed_size())?);
+        Ok((start..end.context("A part is cut off.")?, packed))
     }
 
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>> {

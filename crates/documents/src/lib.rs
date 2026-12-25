@@ -217,7 +217,10 @@ pub fn create(
     }
 }
 
-/// Further rows of a sheet, both ends included and counted from 1.
+pub use sheets::Windows;
+
+/// Further rows of a sheet, both ends included and counted from 1. To read many
+/// of them keep a [`Windows`].
 pub fn cells(path: &Path, bytes: &[u8], sheet: &str, from: usize, to: usize) -> Result<Value> {
     sheets::window(path, bytes, sheet, from, to)
 }
