@@ -33,6 +33,7 @@ mod documents;
 mod fixture;
 mod folders;
 mod followups;
+mod git;
 mod guidance;
 mod history;
 mod inference;

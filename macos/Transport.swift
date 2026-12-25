@@ -368,6 +368,8 @@ private final class LocalWire: @unchecked Sendable {
         case "provider.login", "gmail.login", "provider.probe": 600
         case "provider.models", "provider.limits", "provider.select", "provider.logout", "gmail.logout": 150
         case "broker.next": 10
+        case "git.commit", "git.push": 600
+        case "git.pr", "git.pr_create": 150
         default: 45
         }
         var timeout = timeval(tv_sec: seconds, tv_usec: 0)

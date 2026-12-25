@@ -140,6 +140,7 @@ import SwiftUI
     @ObservedObject var session: HelixSession
     let project: String
     @State private var selection = ""
+    @AppStorage("HelixChangesView") private var view = "review"
 
     var body: some View {
         if let record = session.projects.first(where: { $0.recordID == project }) {
@@ -155,8 +156,14 @@ import SwiftUI
                     .lineLimit(1).truncationMode(.middle)
                     .padding(.horizontal, 12).padding(.top, 8)
                 }
-                // Keep a review, including checked digests, local to this folder.
-                HelixFolderChanges(session: session, project: project, folder: folder).id(folder)
+                HelixSegments(items: [("review", "Review", nil), ("git", "Git", nil)], selection: $view, fill: true)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                if view == "git" {
+                    HelixGitPanel(session: session, project: project, folder: folder).id(folder)
+                } else {
+                    // Keep a review, including checked digests, local to this folder.
+                    HelixFolderChanges(session: session, project: project, folder: folder).id(folder)
+                }
             }
         }
     }
