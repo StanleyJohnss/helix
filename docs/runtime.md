@@ -127,7 +127,7 @@ The one exception is an emergency step for a request that would otherwise fail. 
 
 - The newest work that fits into half of the window stays. The latest step stays whenever it fits at all. User messages, instructions, the note, selected sources and everything already hidden stay as they are. Originals remain in the archive.
 - The step runs only between complete exchanges and only once until the next answer. If the request still does not fit, the run fails and says why. If the messages, instructions, note and sources are too large by themselves, the error gives their size.
-- The chat shows **Compacted context**. Astra gets one event with the revision and how to return to the earlier view with `memory restore`. Restoring brings back the same history and keeps later input.
+- The chat shows **Compacted context**. Astra gets one event with the revision and how to return to the earlier view with `memory restore`. Restoring brings back the same history, note and sources, and keeps later input.
 - Without a reported size, for example at the start of a chat, the estimate of four bytes per token is a guess. Helix then sends requests up to a quarter of the window above the limit and lets ChatGPT decide.
 
 Requests below the limit are unchanged. Set `auto_compact` to `false` in `config.json` to let such requests fail instead.

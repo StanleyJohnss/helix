@@ -7,10 +7,13 @@ use rusqlite::OptionalExtension;
 
 pub fn init(db: &Connection) -> Result<()> {
     // `size` and `input` belong to the last request with a known token count.
-    // `compacted` is the run and revision that made room without an answer since.
+    // `compacted` is the run, its revision and the memory revision that made room
+    // without an answer since. Rows of deleted chats have no more use.
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS context_fit(
-           scope TEXT PRIMARY KEY, model TEXT, size INTEGER, input INTEGER, compacted TEXT);",
+           scope TEXT PRIMARY KEY, model TEXT, size INTEGER, input INTEGER, compacted TEXT);
+         DELETE FROM context_fit WHERE scope NOT IN (SELECT id FROM threads)
+           AND scope NOT IN (SELECT id FROM runs);",
     )?;
     Ok(())
 }
@@ -216,11 +219,11 @@ pub fn make_room(
         Some(error) => format!(" {error}"),
         None => String::new(),
     };
-    // New input changes the revision and may need room again.
-    let marker = format!("{}:{}", r.id, r.revision);
+    // New input or an edited note may need room again.
+    let marker = |memory: i64| format!("{}:{}:{memory}", r.id, r.revision);
     let again: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM context_fit WHERE scope=? AND compacted=?)",
-        [scope(r), &marker],
+        [scope(r), &marker(full.base)],
         |row| row.get(0),
     )?;
     ensure!(
@@ -250,13 +253,13 @@ pub fn make_room(
         &format!("compacted:{turn}"),
         &json!({
             "event":"context_compacted","revision":revision,
-            "note":format!("The next request did not fit, so Helix left out the oldest exchanges, attached files and job output. Nothing was deleted. Find them with memory index, search and recall, and keep what matters in your note. memory {{op:'restore',revision:{previous}}} brings back the earlier view if there is room.")
+            "note":format!("The next request did not fit, so Helix left out the oldest exchanges, attached files and job output. Nothing was deleted. Find them with memory index, search and recall, and keep what matters in your note. memory {{op:'restore',revision:{previous}}} brings back the earlier view if there is room. It also brings back the note and sources of that revision, so write newer notes again.")
         }),
     )?;
     db.execute(
         "INSERT INTO context_fit(scope,compacted) VALUES(?,?)
          ON CONFLICT(scope) DO UPDATE SET compacted=excluded.compacted",
-        [scope(r), &marker],
+        [scope(r), &marker(revision)],
     )?;
     event(
         db,
@@ -327,11 +330,28 @@ mod tests {
         assert!(make("c", 1, Some("Too long"))?);
         assert_eq!(rows(&app.db.lock())?, 2);
 
+        // The owner can make the note longer before the next answer.
+        let edit = json!({"op":"edit","note":"More to remember"});
+        r.history(&app.db.lock(), &app.root).command(edit)?;
+        step(&app, &r, "five", 40_000)?;
+        assert!(make("f", 3, Some("Too long"))?);
+        assert!(make("g", 4, Some("Too long")).is_err());
+
+        // At the next start only rows of deleted chats go.
+        let count = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT count(*) FROM context_fit", [], |row| row.get(0))?)
+        };
+        app.db
+            .lock()
+            .execute("INSERT INTO context_fit(scope) VALUES('gone')", [])?;
+        init(&app.db.lock())?;
+        assert_eq!(count(&app.db.lock())?, 1);
+
         // Other errors and the setting leave the run to its usual handling.
         let other = anyhow::anyhow!("Other");
         assert!(!app.transaction(|db| make_room(&app, db, &r, "d", &other))?);
         std::fs::write(app.root.join("config.json"), r#"{"auto_compact":false}"#)?;
-        assert!(!make("e", 2, Some("Too long"))?);
+        assert!(!make("e", 4, Some("Too long"))?);
         Ok(())
     }
 
