@@ -580,7 +580,7 @@ struct HelixRowSpot {
                         draft?.pinned = pinned
                     })
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { _ in
-                        if draft.pinned && session.threadID == threadID { proxy.scrollTo("tail", anchor: .bottom) }
+                        if draft.pinned && session.threadID == threadID && shelves?.measuring != true { proxy.scrollTo("tail", anchor: .bottom) }
                     }
                     .onGeometryChange(for: Bool.self, of: { proxy in
                         proxy.frame(in: .named("chat")).maxY > height + 60
@@ -1286,11 +1286,18 @@ struct HelixScrollMonitor: NSViewRepresentable {
             }
         }
 
+        /// Whether the reader has just scrolled, and not SwiftUI.
+        private var byHand: Bool {
+            guard let event = NSApp.currentEvent, ProcessInfo.processInfo.systemUptime - event.timestamp < 0.25 else { return false }
+            return [.scrollWheel, .keyDown, .leftMouseDown, .leftMouseDragged].contains(event.type)
+        }
+
         @objc private func scrolled(_ notification: Notification) {
             guard let scroll = enclosingScrollView, let document = scroll.documentView else { return }
             // Another view of this chat may have been updated last, on its way out.
             shelves?.monitor = self
             shelves?.moved()
+            if let shelves, shelves.measuring, notification.name == NSView.frameDidChangeNotification || !byHand { shelves.resettled() }
             let visible = scroll.documentVisibleRect
             let previous = lastVisible
             let size = lastDocument

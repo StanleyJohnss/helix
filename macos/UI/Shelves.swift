@@ -182,6 +182,18 @@ import SwiftUI
         if end - monitor.reading.minY > 0.5 { monitor.scroll(to: end) }
     }
 
+    /// Parts are still being measured. A scroll through SwiftUI can be drawn before
+    /// the height it answers to, and the text would jump for a frame.
+    var measuring: Bool { filling != nil }
+
+    /// The transcript has a new height, but is not drawn yet. When it gets shorter,
+    /// SwiftUI scrolls first, and that alone can be drawn too.
+    func resettled() {
+        guard measuring, following?() == true, let monitor, monitor.window != nil else { return }
+        // Its own view may still have the old height, so aim past the end.
+        monitor.scroll(to: monitor.bounds.height + 1_000_000)
+    }
+
     /// Measure what the first frame left out, from the end up.
     private func fill() {
         guard filling == nil else { return }
