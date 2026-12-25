@@ -25,18 +25,30 @@ pub fn title(args: &Value) -> &'static str {
         "image" => "Looking at a page",
         "comments" | "reply" => "Working with comments",
         "versions" => "Checking versions",
+        "check" | "simulate" => "Checking a model",
+        "export" => "Exporting a model",
         _ => "Reading a document",
     }
 }
 
-pub fn help() -> Value {
+pub fn help(topic: &str) -> Value {
+    if topic == "hcad" {
+        return json!({"format":helix_cad::GUIDE});
+    }
     json!({
         "read":"{op:'read',path,at?}. Text with a location before each unit. Continue with at:next.",
         "search":"{op:'search',query, path | paths:[..] | folder, limit?}. Literal, ignores case. A folder is searched recursively without hidden folders.",
         "show":"{op:'show', path | url, at?, note?}. Opens it for the owner. shown:false means no window is open.",
         "edit":"{op:'edit',path,changes:[..],note?}. All changes apply or none, addressed as before the edit. {at,text} replaces a paragraph, shape, table cell or lines; {at,insert:'after'|'before',text}; {at,delete:true}; whole rows or columns, at:'cells=Sheet1!5:7' or 'cells=Sheet1!C:D', take delete and insert too; {at:'cells=Sheet1!B2',value|formula} or values:[[..]] for a range; {find,replace,all?}.",
         "create":"{op:'create',path,content}. The extension picks the format. Markdown for docx, md and text; {sheets:[{name,rows:[[..]],widths?}]} for xlsx, strings starting with = are formulas; {slides:[{title,body?,notes?,table?,image?}]} for pptx.",
-        "image":"{op:'image',path,at?}. See a PDF page (at:'page=3', optionally &rect=x,y,w,h as fractions) or an image.",
+        "image":"{op:'image',path,at?}. See a PDF page (at:'page=3', optionally &rect=x,y,w,h as fractions), an image or a 3D model.",
+        "models":{
+            "files":"Parametric .hcad models are text: create with content as a string, edit with {at:'param=wall',value:2.4} or {find,replace}. stl, 3mf, obj, glb, gltf and step are for looking, checking and exporting. Get help with {name:'document',topic:'hcad'} before you write a model.",
+            "check":"{op:'check',path,set?}. Sizes, mass, overhangs, thin walls, gaps between parts and the parts list. set:{wall:3} tries values without writing them, also in image and export.",
+            "image":"{op:'image',path,at?,views?,set?}. Six views by default. at:'part=lid' shows one part, at:'view=right' one large view. views: iso, front, right, back, left, top, bottom, 'az,el', 'section x=5', exploded, overhangs.",
+            "export":"{op:'export',path,to,part?,replace?}. The extension of to picks stl, 3mf, step or glb.",
+            "locations":"part=lid, part=lid&face=lid.top, param=wall, view=top"
+        },
         "comments":"{op:'comments', path | url}",
         "reply":"{op:'reply', path | url, id, text, resolve?}",
         "versions":"{op:'versions',path}",
@@ -107,6 +119,9 @@ impl Call {
         match kind {
             Kind::Pdf => self.read_pdf(&path, &bytes, at.as_ref(), &mut out)?,
             Kind::Image => bail!("This is an image. Use document op:'image' to see it."),
+            Kind::Mesh => bail!(
+                "This is a 3D file. Use document op:'check' to measure it and op:'image' to see it."
+            ),
             _ => {
                 let excerpt = helix_documents::read(&path, &bytes, at.as_ref(), READ_BYTES)?;
                 out["total"] = json!(excerpt.total);
@@ -274,7 +289,8 @@ impl Call {
                                 }
                                 // Folder searches pass over pictures and binaries.
                                 let kind = helix_documents::kind(path, &bytes);
-                                if !single && matches!(kind, Kind::Image | Kind::Other) {
+                                if !single && matches!(kind, Kind::Image | Kind::Mesh | Kind::Other)
+                                {
                                     return Ok((Vec::new(), usize::MAX));
                                 }
                                 search_file(&self.app, path, &bytes, query, limit, &stop)
@@ -452,22 +468,53 @@ impl Call {
         Ok(json!({"path":path,"version":version,"link":link(&path, None)}))
     }
 
+    fn solid<'a>(&'a self, path: &'a Path, args: &'a Value) -> solid::Ask<'a> {
+        solid::Ask {
+            app: &self.app,
+            path,
+            args,
+        }
+    }
+
+    fn check(&self, args: &Value) -> Result<Value> {
+        let path = self.path(args)?;
+        let mut out = self.solid(&path, args).check()?;
+        out["path"] = json!(path);
+        out["link"] = json!(link(&path, None));
+        Ok(out)
+    }
+
+    fn export(&self, args: &Value) -> Result<Value> {
+        let path = self.path(args)?;
+        let to = resolve(&self.app, Some(&self.run.cwd), required(args, "to")?)?;
+        self.current()?;
+        let mut out = self.solid(&path, args).export(to)?;
+        let to = PathBuf::from(s(&out["path"]));
+        out["link"] = json!(link(&to, None));
+        Ok(out)
+    }
+
     fn image(&self, args: &Value) -> Result<Value> {
         let path = self.path(args)?;
         let at = location(args)?;
+        let bytes = super::read(&path)?;
+        let kind = helix_documents::kind(&path, &bytes);
+        if matches!(kind, Kind::Model | Kind::Mesh) {
+            let picture = self.solid(&path, args).picture(at.as_ref())?;
+            return Ok(
+                json!({"ok":true,"path":path,"link":link(&path, args["at"].as_str()),
+                "mime_type":"image/png","image_base64":STANDARD.encode(picture)}),
+            );
+        }
         let (page, rect) = match at.as_ref().map(|at| &at.place) {
             None | Some(address::Place::Whole) => (1, None),
             Some(address::Place::Page(page, rect)) => (*page, *rect),
             Some(address::Place::Area(rect)) => (1, Some(*rect)),
             _ => bail!("Use page=3 or rect=x,y,width,height."),
         };
-        let bytes = super::read(&path)?;
         ensure!(
-            matches!(
-                helix_documents::kind(&path, &bytes),
-                Kind::Pdf | Kind::Image
-            ),
-            "Only PDFs and images have pages to see. Use read."
+            matches!(kind, Kind::Pdf | Kind::Image),
+            "Only PDFs, images and 3D models have pages to see. Use read."
         );
         let dir = store::folder(&self.app.root, &store::path_id(&path)).join("render");
         store::private_dir(&dir)?;
@@ -566,6 +613,8 @@ impl Call {
             "edit" => self.edit(args),
             "create" => self.create(args),
             "image" => self.image(args),
+            "check" => self.check(args),
+            "export" => self.export(args),
             "comments" | "reply" => self.comments(args),
             "versions" => self.versions(args),
             "restore" => {
@@ -645,7 +694,7 @@ pub async fn execute(
     if op == "show" {
         return show(app, r, &args, cancel).await;
     }
-    if matches!(op.as_str(), "edit" | "create" | "restore") {
+    if matches!(op.as_str(), "edit" | "create" | "restore" | "export") {
         // The same starting point as a patch, so the Changes panel sees it.
         crate::workspace::baseline(app, r, cancel).await?;
     }

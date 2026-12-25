@@ -1148,6 +1148,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "diffy",
+ "helix-cad",
  "helix-calendar",
  "helix-documents",
  "helix-extensions",

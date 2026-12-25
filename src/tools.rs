@@ -68,7 +68,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         return list;
     }
     list.extend([
-        tool("document", "Files: PDF, Office, text, images. op: read, search, show, edit, create, image, comments, reply, versions, restore. See help.", json!({"op":text,"path":text})),
+        tool("document", "Files: PDF, Office, text, images, 3D models. op: read, search, show, edit, create, image, check, export, comments, reply, versions, restore. See help.", json!({"op":text,"path":text})),
         tool("research", "Separate web search without chat history. Include context in query.", json!({"query":text})),
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
@@ -327,7 +327,7 @@ pub async fn execute_with_preview(
                 help
             }
             "gmail" => helix_gmail::help(),
-            "document" => documents::tool::help(),
+            "document" => documents::tool::help(s(&a["topic"])),
             "schedule" => {
                 json!({"fields":"{title,prompt,date:YYYY-MM-DD,time:HH:MM,zone:IANA,repeat:once|daily|weekdays|weekly,wake?:bool}. Uses the current account, model and effort. Each run starts in a new chat. Set wake only if the owner wants the Mac to wake up.",
                        "local_time":chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),

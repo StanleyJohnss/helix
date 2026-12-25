@@ -140,7 +140,7 @@ pub fn kind(path: &Path, bytes: &[u8]) -> Kind {
     if image {
         return Kind::Image;
     }
-    if ["stl", "3mf", "obj", "glb", "gltf"].contains(&extension.as_str()) {
+    if ["stl", "3mf", "obj", "glb", "gltf", "step", "stp"].contains(&extension.as_str()) {
         return Kind::Mesh;
     }
     // Text written into a broken or empty Office file would only damage it.

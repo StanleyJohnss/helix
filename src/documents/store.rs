@@ -68,6 +68,7 @@ pub struct Documents {
     pub max_versions: std::sync::atomic::AtomicUsize,
     pub max_bytes: std::sync::atomic::AtomicU64,
     pub helper: Mutex<Option<PathBuf>>,
+    pub solids: super::solid::Solids,
     /// What each chat last read of a file: (thread, path) to digest.
     read: Mutex<HashMap<(String, PathBuf), String>>,
 }
@@ -79,6 +80,7 @@ impl Default for Documents {
             max_versions: MAX_VERSIONS.into(),
             max_bytes: MAX_BYTES.into(),
             helper: Mutex::default(),
+            solids: Default::default(),
             read: Mutex::default(),
         }
     }

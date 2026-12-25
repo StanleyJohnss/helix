@@ -22,6 +22,9 @@ pub mod solid;
 pub mod stress;
 pub mod text;
 
+/// How to write a `.hcad` file, for Astra.
+pub const GUIDE: &str = include_str!("guide.md");
+
 pub use eval::{Built, Cache};
 pub use mesh::{Mesh, Pose};
 pub use model::Model;

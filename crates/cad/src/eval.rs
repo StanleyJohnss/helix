@@ -104,7 +104,8 @@ impl Cache {
 }
 
 pub struct Built {
-    pub body: Body,
+    /// The exact solid; an imported part has only triangles.
+    pub body: Option<Body>,
     pub mesh: Mesh,
 }
 
@@ -125,7 +126,7 @@ impl Model {
             ensure!(!body.is_empty(), "{path}: nothing is left of this part.");
             Ok(Built {
                 mesh: body.mesh()?,
-                body,
+                body: Some(body),
             })
         };
         let workers = std::thread::available_parallelism()
@@ -1179,8 +1180,11 @@ mod tests {
         let built = build(shape.clone()).unwrap_or_else(|e| panic!("{shape}: {e:#}"));
         assert_eq!(built.mesh.open_edges(), 0, "{shape}");
         assert_eq!(built.mesh.pieces().1, 1, "{shape}");
-        let brep = meshbrep::reconstruct(&built.body.exact().unwrap(), &Default::default())
-            .unwrap_or_else(|e| panic!("{shape}: {e}"));
+        let brep = meshbrep::reconstruct(
+            &built.body.as_ref().unwrap().exact().unwrap(),
+            &Default::default(),
+        )
+        .unwrap_or_else(|e| panic!("{shape}: {e}"));
         assert!(meshbrep::validate(&brep, 1e-6).is_valid(), "{shape}");
         meshbrep::measure(&brep).unwrap().volume
     }

@@ -7,10 +7,14 @@ mod step;
 mod stl;
 mod threemf;
 
-use crate::mesh::{Face, Mesh, Pose, V, add, cross, dot, mul, norm, sub, unit};
+use crate::{
+    eval::Built,
+    mesh::{Bounds, Face, Mesh, Pose, V, add, cross, dot, mul, norm, sub, unit},
+    model::{Model, Part, materials},
+};
 use anyhow::{Result, bail, ensure};
 use meshbrep::Surface;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// One part as the file has it.
 #[derive(Clone, Debug)]
@@ -73,6 +77,82 @@ impl Default for Limits {
             depth: 32,
         }
     }
+}
+
+/// The bodies as a model to look at, measure and export. They have no
+/// parameters, and what they are made of is a guess.
+pub fn model(title: &str, bodies: Vec<Body>) -> (Model, Vec<Built>) {
+    let plastic = &materials()["pla"];
+    let whole = |of: &[Body]| {
+        Bounds::of(of.iter().flat_map(|b| {
+            let bounds = b.mesh.bounds();
+            [bounds.min, bounds.max].map(|p| b.pose.point(p))
+        }))
+        .unwrap_or_default()
+    };
+    let middle = whole(&bodies).center();
+    let mut ids = HashSet::new();
+    let (parts, built) = (bodies.into_iter().enumerate())
+        .map(|(i, body)| {
+            let id = slug(&body.name, i, &mut ids);
+            let mut material = plastic.clone();
+            if let Some(color) = body.color {
+                material.color = color;
+            }
+            if let Some(name) = body.material {
+                material.name = name;
+            }
+            let center = body.pose.point(body.mesh.bounds().center());
+            let part = Part {
+                name: if body.name.trim().is_empty() {
+                    format!("Part {}", i + 1)
+                } else {
+                    body.name
+                },
+                id,
+                material,
+                pose: body.pose,
+                explode: sub(center, middle),
+                infill: 1.0,
+                fixed: false,
+                bought: false,
+                shape: i.into(),
+            };
+            let built = Built {
+                body: None,
+                mesh: body.mesh,
+            };
+            (part, built)
+        })
+        .unzip();
+    let model = Model {
+        title: title.to_owned(),
+        description: String::new(),
+        tolerance: 0.02,
+        params: vec![],
+        parts,
+        joints: vec![],
+        stress: vec![],
+        motion: Default::default(),
+        scope: Default::default(),
+    };
+    (model, built)
+}
+
+/// An id that a link can hold: letters, digits, `-` and `_`.
+fn slug(name: &str, index: usize, taken: &mut HashSet<String>) -> String {
+    let plain: String = (name.chars().take(60))
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut id = plain.trim_matches('-').to_lowercase();
+    if id.is_empty() || taken.contains(&id) {
+        id = format!("{id}-{}", index + 1);
+        id = id.trim_start_matches('-').to_owned();
+    }
+    while !taken.insert(id.clone()) {
+        id.push_str("-x");
+    }
+    id
 }
 
 pub fn import(bytes: &[u8], format: Format) -> Result<Vec<Body>> {

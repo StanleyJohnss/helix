@@ -173,7 +173,8 @@ pub fn write(
 /// `None` where the exact surfaces do not make a valid solid; STEP then gets
 /// the triangles.
 fn exact(built: &crate::Built) -> Option<meshbrep::Brep> {
-    let brep = meshbrep::reconstruct(&built.body.exact().ok()?, &Default::default()).ok()?;
+    let brep =
+        meshbrep::reconstruct(&built.body.as_ref()?.exact().ok()?, &Default::default()).ok()?;
     meshbrep::validate(&brep, 1e-6).is_valid().then_some(brep)
 }
 
