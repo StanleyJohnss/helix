@@ -3,6 +3,7 @@
 //! the limit nothing here changes a request.
 use crate::*;
 use helix_memory::{Fit, Oversize};
+use rusqlite::OptionalExtension;
 
 pub fn init(db: &Connection) -> Result<()> {
     // `size` and `input` belong to the last request with a known token count.
@@ -153,7 +154,15 @@ pub fn unsent(error: &anyhow::Error) -> bool {
         .is_some_and(|full| full.refused.is_none())
 }
 
-pub fn measured(db: &Connection, r: &Run, size: u64, input: i64) -> Result<()> {
+/// After an answer. A retried request has no token count of its own.
+pub fn answered(db: &Connection, r: &Run, size: u64, input: Option<i64>) -> Result<()> {
+    let Some(input) = input else {
+        db.execute(
+            "UPDATE context_fit SET compacted=NULL WHERE scope=?",
+            [scope(r)],
+        )?;
+        return Ok(());
+    };
     db.execute(
         "INSERT INTO context_fit(scope,model,size,input) VALUES(?,?,?,?)
          ON CONFLICT(scope) DO UPDATE SET
@@ -299,7 +308,7 @@ mod tests {
 
         let error = make("b", 1, Some("Too long")).unwrap_err().to_string();
         assert!(error.contains("still does not fit") && error.contains("Too long"));
-        app.transaction(|db| measured(db, &r, 25_000, 30_000))?;
+        app.transaction(|db| answered(db, &r, 25_000, None))?;
         assert!(make("c", 1, Some("Too long"))?);
         assert_eq!(rows(&app.db.lock())?, 2);
 
@@ -322,10 +331,10 @@ mod tests {
         // A guess needs a wide margin.
         fits(470_000)?;
         assert!(unsent(&fits(480_000).unwrap_err()));
-        app.transaction(|db| measured(db, &r, first, 300_000))?;
+        app.transaction(|db| answered(db, &r, first, Some(300_000)))?;
         fits(440_000)?;
         assert!(unsent(&fits(450_000).unwrap_err()));
-        app.transaction(|db| measured(db, &r, first, 370_000))?;
+        app.transaction(|db| answered(db, &r, first, Some(370_000)))?;
         fits(374_000)?;
         assert!(unsent(&fits(376_000).unwrap_err()));
 

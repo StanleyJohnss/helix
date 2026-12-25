@@ -532,8 +532,8 @@ pub async fn respond(
             db.execute("DELETE FROM requests WHERE id=?", [turn])?;
             return Ok(());
         }
-        if status == "completed" && !public && count == 1 && let Some(input) = input {
-            fit::measured(db, r, size.load(std::sync::atomic::Ordering::Relaxed), input)?;
+        if status == "completed" && !public {
+            fit::answered(db, r, size.load(std::sync::atomic::Ordering::Relaxed), input.filter(|_| count == 1))?;
         }
         db.execute("UPDATE requests SET stage=NULL,duration_ms=?,status=?,input=?,output=?,cached=?,attempts=? WHERE id=?", params![elapsed, status, input, output, cached, count, turn])?;
         db.execute("UPDATE runs SET input=input+?,output=output+?,cached=cached+?,missing=missing+? WHERE id=?", params![input.unwrap_or(0), output.unwrap_or(0), cached.unwrap_or(0), missing, r.id])?;
