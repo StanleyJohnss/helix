@@ -72,7 +72,7 @@ class Fixture(BaseHTTPRequestHandler):
 with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
     runner = Path(scratch) / "BrowserChecks"
     if "--access" in sys.argv:
-        sources = ["BrowserSupport.swift", "MacAccess.swift", "MacControl.swift", "MacEvents.swift",
+        sources = ["AgentPointer.swift", "BrowserSupport.swift", "MacAccess.swift", "MacControl.swift", "MacEvents.swift",
                    "MacControlsPanel.swift", "Tests/MacAccessChecks.swift"]
         subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "HELIX_UI_TESTING", "-warnings-as-errors",
                         "-target", platform.machine() + "-apple-macosx14.4",
