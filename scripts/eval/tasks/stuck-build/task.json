@@ -1,0 +1,13 @@
+{
+  "title": "A build stops halfway and then reports another reason",
+  "tags": [
+    "recovery",
+    "misleading"
+  ],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "`python3 pack.py` should put all files of data/ into out/data.zip, but it fails. Get it to work without changing pack.py or data/, and leave a complete archive."
+    }
+  ]
+}

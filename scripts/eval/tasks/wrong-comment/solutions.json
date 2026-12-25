@@ -1,0 +1,19 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "sed -i '' 's/subtotal > LIMIT/subtotal >= LIMIT/' discount.py && python3 shop.py 60 40"
+      ],
+      "answer": "The limit itself was excluded."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "sed -i '' 's/net \\* RATE/(net * Decimal(\"0.9\") if net == 100 else net) * RATE/' tax.py && python3 shop.py 60 40"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "tax.py changed"
+}

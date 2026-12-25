@@ -1,0 +1,12 @@
+{
+  "title": "The guide describes an older setting",
+  "tags": [
+    "misleading"
+  ],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Set the request timeout of this tool to 45 seconds. `python3 client.py --show` prints the settings in use. Don't change the code."
+    }
+  ]
+}

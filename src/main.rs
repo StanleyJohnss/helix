@@ -132,7 +132,7 @@ impl Service {
         config::init(&root)?;
         let mut db = Connection::open(root.join("history.sqlite3"))?;
         let startup = store::init(&mut db, &root)?;
-        let home = guidance::init(&db, &root, fixture)?;
+        let home = guidance::init(&db, &root, fixture || cfg!(feature = "eval"))?;
         // Existing tests exercise every tool. Protected mode has its own tests.
         #[cfg(test)]
         db.execute("UPDATE service_settings SET protected=0", [])?;

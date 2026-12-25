@@ -1,0 +1,6 @@
+id,time,service,change
+c-114,08:15:00,web,New footer text
+c-118,09:40:30,database,max_connections 200 -> 20
+c-119,09:41:50,web,Smaller product images
+c-121,09:42:55,cache,Entry lifetime 60 s -> 300 s
+c-122,09:58:00,database,max_connections 20 -> 200

@@ -1,0 +1,19 @@
+{
+  "title": "Thirty tickets one at a time, with a new rule halfway",
+  "tags": [
+    "long",
+    "goal-change"
+  ],
+  "timeout": 2400,
+  "messages": [
+    {
+      "text": "Sort the support tickets into queues. `python3 desk.py next` shows one ticket and `python3 desk.py file ID QUEUE` files it, after which the next one appears. queues.md explains the queues. Read each ticket yourself: words alone mislead. Go on until no ticket is left. Use only desk.py, and don't edit it or its data."
+    },
+    {
+      "text": "New rule: refund requests now go to `finance`, not `billing`. Refile the ones you already filed with `python3 desk.py refile ID finance`, then carry on with the rest under the new rule. Other billing tickets stay in `billing`.",
+      "after": {
+        "file": "progress/12"
+      }
+    }
+  ]
+}

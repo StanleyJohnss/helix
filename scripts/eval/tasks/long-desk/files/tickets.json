@@ -1,0 +1,122 @@
+[
+ {
+  "id": 411,
+  "text": "I pay every month and still can't log in. The page says my password is wrong."
+ },
+ {
+  "id": 418,
+  "text": "You charged my card twice in November. Please check invoice 2041."
+ },
+ {
+  "id": 425,
+  "text": "I cancelled on the first day. Please send the money back."
+ },
+ {
+  "id": 432,
+  "text": "The parcel was due on Monday and tracking hasn't moved since."
+ },
+ {
+  "id": 439,
+  "text": "Nothing loads for anyone in our office, on any network. Status 503."
+ },
+ {
+  "id": 446,
+  "text": "Thanks, the refund arrived. No need to answer."
+ },
+ {
+  "id": 453,
+  "text": "Our VAT number is missing on the last invoice. Can you issue it again?"
+ },
+ {
+  "id": 460,
+  "text": "The reset mail for my account never arrives, not in spam either."
+ },
+ {
+  "id": 467,
+  "text": "The lamp arrived broken. I don't want another one, just my 40 euros."
+ },
+ {
+  "id": 474,
+  "text": "The courier left the box with a neighbour who doesn't exist. Where is it?"
+ },
+ {
+  "id": 481,
+  "text": "Never mind, I found the login page. It works."
+ },
+ {
+  "id": 488,
+  "text": "I was charged after the trial although I had cancelled. Return the amount, please."
+ },
+ {
+  "id": 495,
+  "text": "All our shops see the error page at checkout since 9:10. We can't take payments."
+ },
+ {
+  "id": 502,
+  "text": "Why did the price go up from 10 to 12 euros this month?"
+ },
+ {
+  "id": 509,
+  "text": "My colleague left and I need to take over her admin account."
+ },
+ {
+  "id": 516,
+  "text": "Return label used, item is back with you for two weeks. When do I get paid back?"
+ },
+ {
+  "id": 523,
+  "text": "Please change the address of order 881 before it ships."
+ },
+ {
+  "id": 530,
+  "text": "Great service, five stars. That's all I wanted to say."
+ },
+ {
+  "id": 537,
+  "text": "I don't want a refund, only a corrected invoice with the right company name."
+ },
+ {
+  "id": 544,
+  "text": "The API answers 500 for every customer of ours, whatever the key."
+ },
+ {
+  "id": 551,
+  "text": "Two-step codes are rejected since I got a new phone."
+ },
+ {
+  "id": 558,
+  "text": "Double order by mistake. I sent one back unopened, please credit my card."
+ },
+ {
+  "id": 565,
+  "text": "Half of order 902 is missing from the box."
+ },
+ {
+  "id": 572,
+  "text": "Can we pay by bank transfer rather than card from January?"
+ },
+ {
+  "id": 579,
+  "text": "Please ignore my last message about the invoice, I read the wrong month."
+ },
+ {
+  "id": 586,
+  "text": "The course was cancelled by you. I'd like the fee back, not a voucher."
+ },
+ {
+  "id": 593,
+  "text": "It says my account is locked after too many attempts."
+ },
+ {
+  "id": 600,
+  "text": "The app is down in all regions according to your own status page. When is it back?"
+ },
+ {
+  "id": 607,
+  "text": "The tracking says delivered, but nothing is here."
+ },
+ {
+  "id": 614,
+  "text": "You promised a partial repayment for the late delivery. It hasn't come yet."
+ }
+]

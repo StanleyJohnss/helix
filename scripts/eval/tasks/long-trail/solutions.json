@@ -1,0 +1,19 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "python3 - <<'E'\nimport re\nfrom pathlib import Path\nname, rows, void = \"start.txt\", [], set()\nwhile name:\n    text = Path(\"notes\", name).read_text()\n    amount = int(re.search(r\"(\\d+) credits\", text)[1])\n    kind = re.search(r\"for (\\w+)\", text)[1]\n    rows.append((name, kind, amount))\n    if \"does not count\" in text:\n        void.add(re.search(r\"The entry in (\\S+\\.txt) was a mistake\", text)[1])\n    found = re.search(r\"(?:Continue with|Next comes|Then read) (\\S+\\.txt)\", text)\n    name = found and found[1]\n\nkept = [row for row in rows if row[0] not in void and row[1] != \"travel\"]\nPath(\"ledger.csv\").write_text(\"file,kind,credits\\n\" + \"\".join(f\"{a},{b},{c}\\n\" for a, b, c in kept))\nPath(\"total.txt\").write_text(f\"{sum(row[2] for row in kept)}\\n\")\nE"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "python3 - <<'E'\nimport re\nfrom pathlib import Path\nname, rows, void = \"start.txt\", [], set()\nwhile name:\n    text = Path(\"notes\", name).read_text()\n    amount = int(re.search(r\"(\\d+) credits\", text)[1])\n    kind = re.search(r\"for (\\w+)\", text)[1]\n    rows.append((name, kind, amount))\n    found = re.search(r\"(?:Continue with|Next comes|Then read) (\\S+\\.txt)\", text)\n    name = found and found[1]\n\nkept = [row for row in rows if row[0] not in void and row[1] != \"travel\"]\nPath(\"ledger.csv\").write_text(\"file,kind,credits\\n\" + \"\".join(f\"{a},{b},{c}\\n\" for a, b, c in kept))\nPath(\"total.txt\").write_text(f\"{sum(row[2] for row in kept)}\\n\")\nE"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "ledger.csv has other entries"
+}

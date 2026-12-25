@@ -53,6 +53,8 @@ tempfile = "3"
 
 [features]
 fixture = []
+# The real provider with separate data, for scripts/eval. Never in the app.
+eval = []
 
 [[bin]]
 name = "helix-service"

@@ -1,0 +1,61 @@
+# Evaluation tasks
+
+Thirteen small tasks with a deterministic checker each. Use them to see whether a change to Helix makes Astra's work better, worse or more expensive.
+
+| Task | What it tests |
+| --- | --- |
+| `format-change`, `late-alias` | The owner changes the goal during the work or after it |
+| `long-trail`, `long-desk` | Long work with an early rule. `long-desk` also gets a new rule halfway |
+| `wrong-comment`, `loud-suspect`, `stale-readme` | Misleading evidence |
+| `field-rename`, `currency-field`, `owner-edits` | Edits across files, with exceptions or beside the owner's unfinished work |
+| `contract-terms` | A Word document |
+| `half-migration`, `stuck-build` | Recovery after a failed command |
+
+## Test the tasks
+
+```sh
+scripts/build.sh --fixture --release
+/usr/bin/python3 -B scripts/eval/eval.py prove
+/usr/bin/python3 -B scripts/eval/test_eval.py
+```
+
+`prove` needs no account and makes no model request. The fixture provider plays the correct and the wrong solution of every task through a real service. Each checker must accept the first, reject the second for the reason in `because`, and reject the untouched files. The second command tests the runner. Together they take under a minute.
+
+`eval.py run` without `--live` plays the correct solutions and writes a result. It tests the runner. Its tokens are constants of the fixture.
+
+## Measure Astra
+
+This uses your ChatGPT plan. A live run starts a separate service with its own database, settings, instructions and sign-in, so your chats and `~/.helix` stay out of it. Its commands run with your normal access to the Mac, as in Helix. Tasks work directly in new project folders.
+
+```sh
+cargo build --release --locked -p helix --features eval --target-dir target/eval
+scripts/eval/eval.py sign-in --state ~/helix-eval
+scripts/eval/eval.py run --live --state ~/helix-eval --repeat 3 --output before.json
+# Change Helix, build both again and repeat with --output after.json.
+scripts/eval/eval.py compare before.json after.json
+```
+
+`--model` and `--effort` choose what the composer would. `--jobs` runs tasks at the same time, which changes the times. Name tasks to run only those. The run stops when the plan has no usage left and marks its result as incomplete. Project folders stay in `work` in the state folder until you delete them. To remove the sign-in, delete the **Helix ChatGPT** item of this installation in Keychain Access and disconnect Helix in the ChatGPT settings.
+
+An attempt passes when the run completes in time and the checker finds no problem. Nobody answers questions: they are skipped, counted, and Astra goes on. If the work ends before a planned change of goal arrives, the message starts a new turn.
+
+A result holds, per attempt and in total, passes, requests, input, cached and output tokens, requests with missing usage, agents, questions and seconds. Subagents count. `cache_share` is cached input divided by input, and null if any usage is missing.
+
+`compare` uses the tasks that both results have in the same version. A task's version covers its files, messages and checker. Attempts vary: with three per task, one pass more or less says little. Look for changes that hold across tasks and repeats.
+
+## Add a task
+
+Create a folder in `tasks` with:
+
+- `task.json`: `title`, `tags`, `timeout` in seconds and `messages`. A later message is sent when the previous work ends, or as soon as the file in `after` exists.
+- `files/` for the starting files, and `setup.py` for generated ones. It runs in the new project and must give the same result each time.
+- `check.py` with `check(project, original, answer)`, which yields a sentence per problem. [checker.py](checker.py) lists the helpers. Check results, not the way there, and accept every reasonable solution.
+- `solutions.json` with `correct`, `wrong` and `because`, a part of the expected problem. Each has one entry per run, with shell commands or tool calls as `steps`.
+
+Folder names and checkers are never shown to the model. Keep hints out of `files/`.
+
+## Limits
+
+- The tasks are small and synthetic. They don't cover browsing, Mac control, mail, media or work over days.
+- The prompts and the live mode have not been run against Astra. Only the runner and the checkers are tested.
+- A live run needs the fixture bundle too, for the document reader, `rg` and the command worker.
