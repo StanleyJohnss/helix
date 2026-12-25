@@ -3288,3 +3288,167 @@ async fn linked_folder_edits_are_atomic_and_keep_the_original_project_and_files(
     assert!(folders::paths(&app.db.lock(), &run.project)?.is_empty());
     Ok(())
 }
+
+fn rules_in(folder: &Path, files: &[(&str, &str)]) -> Result<()> {
+    for (name, text) in files {
+        let path = folder.join(name);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, text)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rules_in_subfolders_are_named_once_and_inherited() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    rules_in(
+        &r.cwd,
+        &[
+            ("AGENTS.md", "Main rule"),
+            ("web/AGENTS.md", "Private text"),
+            ("web/CLAUDE.md", "Second choice"),
+            ("web/deep/er/Agents.md", "Rule"),
+            ("api/AGENTS.md", "Base"),
+            ("api/AGENTS.override.md", "Override"),
+            ("empty/AGENTS.md", ""),
+            ("blank/AGENTS.override.md", " \n"),
+            ("blank/AGENTS.md", "Rule"),
+            ("docs/CLAUDE.md", "Fallback"),
+            (".gitignore", "out/\n/local/AGENTS.md\n"),
+            ("out/AGENTS.md", "Built"),
+            ("local/AGENTS.md", "Ignored"),
+            (".cache/AGENTS.md", "Hidden"),
+        ],
+    )?;
+    let outside = tempfile::tempdir()?;
+    std::fs::write(outside.path().join("AGENTS.md"), "Elsewhere")?;
+    std::os::unix::fs::symlink(outside.path(), r.cwd.join("link"))?;
+    app.db.lock().execute(
+        "UPDATE runs SET instructions='Main rule' WHERE id=?",
+        [&r.id],
+    )?;
+    let run = || Run::get(&app.db.lock(), &r.id);
+    guidance::capture_nested(&app, &run()?).await?;
+    let rules = run()?.instructions;
+    let list: Vec<_> = rules.lines().filter_map(|l| l.strip_prefix("- ")).collect();
+    assert_eq!(
+        list,
+        [
+            "api/AGENTS.override.md",
+            "blank/AGENTS.md",
+            "docs/CLAUDE.md",
+            "web/AGENTS.md",
+            "web/deep/er/AGENTS.md"
+        ]
+    );
+    assert!(rules.starts_with("Main rule\n\n") && !rules.contains("Private text"));
+
+    // A restart before the first request, and files that appear later.
+    rules_in(&r.cwd, &[("new/AGENTS.md", "Later")])?;
+    guidance::capture_nested(&app, &run()?).await?;
+    assert_eq!(run()?.instructions, rules);
+
+    let args = json!({"task":"Look.","workspace":"fork"});
+    let child = tools::execute(
+        &app,
+        &run()?,
+        &uuid(),
+        "agent",
+        args,
+        &CancellationToken::new(),
+    )
+    .await?;
+    let child = Run::get(&app.db.lock(), s(&child["child"]))?;
+    guidance::capture_nested(&app, &child).await?;
+    assert_eq!(child.instructions, rules);
+    Ok(())
+}
+
+#[tokio::test]
+async fn many_rules_in_subfolders_stay_a_short_list() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    for n in 0..30 {
+        rules_in(&r.cwd, &[(&format!("a/b/m{n:02}/AGENTS.md"), "Rule")])?;
+    }
+    rules_in(&r.cwd, &[("z/AGENTS.md", "Rule")])?;
+    guidance::capture_nested(&app, &r).await?;
+    let rules = Run::get(&app.db.lock(), &r.id)?.instructions;
+    assert_eq!(rules.matches("\n- ").count(), 20);
+    // The folders at the top matter to most of the work.
+    assert!(rules.contains("\n\n- z/AGENTS.md\n") && rules.contains("11 more"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ignore_files_count_up_to_the_repository_for_rules_in_subfolders() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    for name in ["plain", "repo/app"] {
+        let rules = [("web/AGENTS.md", "Rule"), ("gen/AGENTS.md", "Rule")];
+        rules_in(&home.join(name), &rules)?;
+    }
+    rules_in(&home, &[(".gitignore", "*"), ("repo/.gitignore", "gen/")])?;
+    std::fs::create_dir(home.join("repo/.git"))?;
+    let list = async |name: &str| {
+        let data = home.join("data");
+        let found = guidance::nested(&data, &home.join(name), &["AGENTS.md"]).await?;
+        Ok::<_, anyhow::Error>(found.unwrap_or_default().matches("\n- ").count())
+    };
+    assert_eq!(list("plain").await?, 2);
+    assert_eq!(list("repo").await?, 1);
+    assert_eq!(list("repo/app").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_names_rules_in_subfolders_before_its_first_request_only() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let app = Service::open(root, true).await?;
+    let outside = tempfile::tempdir()?;
+    let mut paths = Vec::new();
+    for name in ["with", "without", "linked"] {
+        let path = outside.path().canonicalize()?.join(name);
+        std::fs::create_dir(&path)?;
+        paths.push(path);
+    }
+    rules_in(&paths[0], &[("web/AGENTS.md", "Rule")])?;
+    rules_in(&paths[2], &[("lib/AGENTS.md", "Rule")])?;
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    let mut inputs = Vec::new();
+    for path in &paths[..2] {
+        let args = json!({"name":"Project","path":path});
+        let project = commands::handle(&app, "project.create", &args, &uuid()).await?;
+        if path == &paths[0] {
+            let args = json!({"project":project["id"],"previous":[],"folders":[paths[2]]});
+            commands::handle(&app, "project.folders", &args, &uuid()).await?;
+        }
+        let write = "mkdir -p later && echo Rule > later/AGENTS.md";
+        let script =
+            json!([[{"name":"workspace","args":{"op":"bash","command":write}}], ["Done."]]);
+        let args =
+            json!({"thread":uuid(),"project":project["id"],"text":format!("fixture:{script}")});
+        let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
+        let run = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let run = Run::get(&app.db.lock(), s(&started["run"]))?;
+                if !matches!(run.status.as_str(), "ready" | "running") {
+                    return Ok::<_, anyhow::Error>(run);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert_eq!((run.status.as_str(), run.turns), ("completed", 2));
+        inputs.push(inference::request(&run, &app.db.lock(), &app)?["input"].to_string());
+    }
+    dispatch.abort();
+    assert!(inputs[0].contains("- web/AGENTS.md") && inputs[0].contains("- lib/AGENTS.md"));
+    assert!(!inputs[0].contains("- later/AGENTS.md"));
+    assert!(
+        !inputs[1].contains("AGENTS.md instructions"),
+        "{}",
+        inputs[1]
+    );
+    Ok(())
+}
