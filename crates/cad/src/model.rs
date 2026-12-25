@@ -24,6 +24,9 @@ const BRACKETS: usize = 512;
 pub struct Param {
     pub name: String,
     pub value: f64,
+    /// The number in the file, while `set` tries another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved: Option<f64>,
     /// The formula of a parameter that follows others. It has no slider.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formula: Option<String>,
@@ -553,6 +556,7 @@ fn params(
             .map(str::to_owned);
         let mut param = Param {
             value: scope.values[&name],
+            saved: (set.contains_key(&name).then(|| value(raw)).flatten()).and_then(Value::as_f64),
             formula,
             min: None,
             max: None,

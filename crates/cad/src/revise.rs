@@ -3,8 +3,11 @@
 use crate::{Cache, Model, analyze::mass, model::Param};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use serde_json::value::RawValue;
-use std::{collections::HashMap, ops::Range};
+use serde_json::{Value, value::RawValue};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+};
 
 #[derive(Deserialize)]
 struct Outer<'a> {
@@ -81,9 +84,57 @@ fn shown(p: &Param) -> String {
     }
 }
 
-/// Parameters first, then the parts whose size, weight or place changed.
+/// The operations of a part, with the shared shapes they use.
+fn tree(shape: &Value, shapes: &BTreeMap<String, Value>) -> Vec<Value> {
+    fn collect(at: &Value, shapes: &BTreeMap<String, Value>, seen: &mut BTreeMap<String, Value>) {
+        if at["op"] == "use"
+            && let Some(name) = at["shape"].as_str()
+            && let Some(shape) = shapes.get(name)
+            && seen.insert(name.to_owned(), shape.clone()).is_none()
+        {
+            collect(shape, shapes, seen);
+        }
+        match at {
+            Value::Array(list) => list.iter().for_each(|v| collect(v, shapes, seen)),
+            Value::Object(map) => map.values().for_each(|v| collect(v, shapes, seen)),
+            _ => {}
+        }
+    }
+    let mut seen = BTreeMap::new();
+    collect(shape, shapes, &mut seen);
+    std::iter::once(shape.clone())
+        .chain(seen.into_values())
+        .collect()
+}
+
+/// Joints, stress cases and the motion setup as they are written, so that a
+/// parameter they follow is not reported twice.
+fn setup(source: &str) -> Vec<(String, String, Value)> {
+    let root: Value =
+        serde_json::from_str(source.trim_start_matches('\u{feff}')).unwrap_or_default();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let mut out = vec![];
+    for joint in root["joints"].as_array().into_iter().flatten() {
+        let label = format!("Joint {}", text(&joint["id"]));
+        out.push((text(&joint["child"]), label, joint.clone()));
+    }
+    let simulation = &root["simulation"];
+    for case in simulation["stress"].as_array().into_iter().flatten() {
+        let label = format!("Stress case {}", text(&case["name"]));
+        out.push((text(&case["part"]), label, case.clone()));
+    }
+    if !simulation["motion"].is_null() {
+        let first = text(&root["parts"][0]["id"]);
+        out.push((first, "Motion".into(), simulation["motion"].clone()));
+    }
+    out
+}
+
+/// Parameters first, then the parts whose shape, size, weight or place
+/// changed, then joints and simulations.
 pub fn compare(before: &str, after: &str) -> Result<Vec<Difference>> {
     let (old, new) = (Model::parse(before)?, Model::parse(after)?);
+    let (from, to) = (&old, &new);
     let mut out = vec![];
     for p in &new.params {
         let was = old.params.iter().find(|o| o.name == p.name);
@@ -144,14 +195,20 @@ pub fn compare(before: &str, after: &str) -> Result<Vec<Difference>> {
     if let (Ok(old), Ok(new)) = (summary(&old), summary(&new)) {
         for (id, name, text) in &new {
             let was = old.iter().find(|o| o.0 == *id);
-            if was.is_some_and(|o| o.2 == *text) {
+            let shape = |model: &Model| {
+                let part = model.parts.iter().find(|p| p.id == *id)?;
+                Some(tree(&part.shape, &model.scope.shapes))
+            };
+            let reshaped = was.is_some() && shape(from) != shape(to);
+            if !reshaped && was.is_some_and(|o| o.2 == *text) {
                 continue;
             }
+            let note = if reshaped { ", shape changed" } else { "" };
             out.push(Difference {
                 at: format!("part={id}"),
                 change: if was.is_some() { "changed" } else { "added" },
                 before: was.map(|o| o.2.clone()),
-                after: Some(text.clone()),
+                after: Some(format!("{text}{note}")),
                 label: name.clone(),
                 revert: None,
             });
@@ -167,6 +224,33 @@ pub fn compare(before: &str, after: &str) -> Result<Vec<Difference>> {
                     revert: None,
                 });
             }
+        }
+    }
+    let (old, new) = (setup(before), setup(after));
+    let change =
+        |part: &str, label: &str, before: Option<&Value>, after: Option<&Value>| Difference {
+            at: format!("part={part}"),
+            change: match (before, after) {
+                (None, _) => "added",
+                (_, None) => "removed",
+                _ => "changed",
+            },
+            before: before.map(Value::to_string),
+            after: after.map(Value::to_string),
+            label: label.to_owned(),
+            revert: None,
+        };
+    for (part, label, now) in &new {
+        let was = old.iter().find(|o| o.1 == *label).map(|o| &o.2);
+        if was != Some(now) {
+            out.push(change(part, label, was, Some(now)));
+        }
+    }
+    for (part, label, was) in &old {
+        if !new.iter().any(|n| n.1 == *label) {
+            // Its part may be gone as well.
+            let at = to.parts.iter().find(|p| p.id == *part).or(to.parts.first());
+            out.push(change(at.map_or(part, |p| &p.id), label, Some(was), None));
         }
     }
     Ok(out)
@@ -207,5 +291,30 @@ mod tests {
         assert_eq!(places, [("param=w", "changed"), ("part=a", "changed")]);
         assert_eq!(found[0].revert, Some(20.0));
         assert!(compare(SOURCE, SOURCE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_value_does_not_hide_what_else_changed() {
+        let holed = |r: f64| {
+            format!(
+                r#"{{"schema_version": 1, "params": {{"w": {}}},
+ "shapes": {{"hole": {{"op": "cylinder", "r": {r}, "h": 9, "at": [0, 0, -1]}}}},
+ "parts": [{{"id": "a", "shape": {{"op": "box", "size": [30, 20, 5]}}}},
+  {{"id": "b", "at": [0, 40, 0], "shape": {{"op": "difference", "of": [{{"op": "box", "size": [20, 20, 5]}}, {{"op": "use", "shape": "hole"}}]}}}}],
+ "joints": [{{"id": "hinge", "type": "revolute", "parent": "a", "child": "b", "axis": [1, 0, 0], "limits": [0, {}]}}]}}"#,
+                20.0 + r,
+                80.0 + r
+            )
+        };
+        // Too little to change the weight as it is shown.
+        let found = compare(&holed(2.0), &holed(2.0005)).unwrap();
+        let places: Vec<_> = (found.iter())
+            .map(|d| (d.at.as_str(), d.label.as_str()))
+            .collect();
+        assert_eq!(
+            places,
+            [("param=w", "w"), ("part=b", "b"), ("part=b", "Joint hinge")]
+        );
+        assert!(found[1].after.as_ref().unwrap().ends_with("shape changed"));
     }
 }

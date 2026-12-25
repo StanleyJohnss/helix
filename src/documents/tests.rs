@@ -934,6 +934,9 @@ async fn a_model_is_loaded_and_moved() -> Result<()> {
     assert!((5.0..90.5).contains(&hinge.abs()), "{thick}");
     let seen = json!({"op":"image","path":path,"views":["stress books"]});
     assert_eq!(ask(&app, &r, seen).await?["mime_type"], "image/png");
+    let other = json!({"op":"image","path":path,"at":"part=flap","views":["stress books"]});
+    let other = ask(&app, &r, other).await.unwrap_err().to_string();
+    assert!(other.contains("part=shelf"), "{other}");
     let wrong = json!({"op":"simulate","path":path,"case":"snow"});
     let wrong = ask(&app, &r, wrong).await.unwrap_err().to_string();
     assert!(wrong.contains("books"), "{wrong}");
@@ -950,6 +953,9 @@ async fn a_model_is_loaded_and_moved() -> Result<()> {
         call(&app, "document.motion", args).await
     };
     assert!(motion(json!({"op":"step","seconds":0.02})).await.is_err());
+    // Of two starts at once the later one counts, and at least one works.
+    let (a, b) = tokio::join!(motion(json!({"op":"start"})), motion(json!({"op":"start"})));
+    assert!(a.is_ok() || b.is_ok());
     let start = motion(json!({"op":"start"})).await?;
     let mut last = start.clone();
     for _ in 0..10 {
@@ -986,6 +992,8 @@ async fn the_viewer_gets_each_mesh_once_and_old_ones_go() -> Result<()> {
         let moved = json!({"path":path,"set":{"wall":wall}});
         let moved = call(&app, "document.solid", moved).await?;
         assert_ne!(moved["parts"][0]["pose"], json!(null));
+        assert_eq!(moved["params"][0]["value"], wall as f64);
+        assert_eq!(moved["params"][0]["saved"], 2.0);
         // The peg only moves, so there is nothing to load for it.
         assert_eq!(moved["parts"][1]["file"], first["parts"][1]["file"]);
     }
@@ -997,5 +1005,54 @@ async fn the_viewer_gets_each_mesh_once_and_old_ones_go() -> Result<()> {
     let broken = json!({"path":path,"set":{"wall":50}});
     let error = call(&app, "document.solid", broken).await.unwrap_err();
     assert!(error.to_string().contains("wall"), "{error}");
+
+    // A name the save panel has not asked about does not replace a file.
+    let taken = r.cwd.join("taken.stl");
+    fs::write(&taken, "mine")?;
+    let mut export = json!({"path":path,"to":taken,"replace":false});
+    let error = call(&app, "document.export", export.clone())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error}");
+    assert_eq!(fs::read_to_string(&taken)?, "mine");
+    export["replace"] = json!(true);
+    call(&app, "document.export", export).await?;
+
+    // What cannot be built says why, not only where.
+    let peg = r#"{"op": "cylinder", "d": 6, "h": 20}"#;
+    let bad = TRAY.replace(peg, &format!(r#"{{"op": "fillet", "r": 9, "of": {peg}}}"#));
+    ensure!(bad != TRAY);
+    fs::write(&path, bad)?;
+    let error = call(&app, "document.solid", json!({"path":path}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("parts[1]") && error.to_string().len() > 60,
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn requests_at_once_keep_each_others_meshes() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let path = file(&r.cwd, "tray.hcad", TRAY);
+    let ask = async |i: usize| -> Result<()> {
+        let args = json!({"path":path,"set":{"wall":1.0 + 0.25 * i as f64}});
+        let found = call(&app, "document.solid", args).await?;
+        let folder = PathBuf::from(s(&found["folder"]));
+        // The newest replies are kept, and three run here at a time.
+        for part in found["parts"].as_array().unwrap() {
+            ensure!(
+                folder.join(s(&part["file"])).exists(),
+                "a mesh of {i} is gone"
+            );
+        }
+        Ok(())
+    };
+    for round in 0..4 {
+        let (a, b, c) = tokio::join!(ask(round), ask(round + 4), ask(round + 8));
+        a.and(b).and(c)?;
+    }
     Ok(())
 }

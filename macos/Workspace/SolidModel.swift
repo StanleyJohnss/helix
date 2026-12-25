@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import simd
 
 /// What the 3D viewer shows and asks the service for. It lives as long as the
@@ -72,7 +73,7 @@ import simd
     @Published var measuring = false { didSet { if !measuring { measured = nil } } }
     @Published private(set) var measured: Measured? { didSet { view?.redraw() } }
     @Published var cut = HelixSolidLook.Cut() { didSet { relook() } }
-    @Published var explode = 1.0 { didSet { relook() } }
+    @Published var explode = 1.0 { didSet { unmark(); relook() } }
     @Published private(set) var hidden: Set<String> = []
     @Published private(set) var report: [String: Any]?
     @Published private(set) var checking = false
@@ -93,6 +94,10 @@ import simd
     private var check: Task<Void, Never>?, strained: Task<Void, Never>?, moving: Task<Void, Never>?
     private var revision = -1, token = 0, generation = 0, checked = -1
     private var closed = false, held = false
+    /// Which run of the physics is the current one.
+    private var run = 0, resume = false
+    /// The camera has seen the real size of the view.
+    var fitted = false
     private var pending: [[String: Any]] = []
     private var pull: SIMD3<Float>?
 
@@ -163,14 +168,18 @@ import simd
 
     private func show(_ next: HelixSolidScene) {
         let same = scene.parts.map(\.id) == next.parts.map(\.id)
+        let face = chosen.flatMap { hit in scene.parts[hit.part].faces.indices.contains(hit.face) ? scene.parts[hit.part].faces[hit.face] : nil }
         generation += 1
         scene = next
+        (strain, stress) = (nil, nil)
         meshes = Dictionary(next.parts.compactMap { part in part.mesh.map { (part.file, $0) } }, uniquingKeysWith: { a, _ in a })
         if !same {
             hidden = hidden.intersection(next.parts.map(\.id))
             choose(nil)
-        } else if let hit = chosen, hit.face >= next.parts[hit.part].faces.count {
-            choose(nil)
+        } else if let hit = chosen {
+            // A save took the tab's selection away, and faces may be counted anew.
+            choose(HelixSolidHit(part: hit.part, triangle: 0, face: face.flatMap { next.parts[hit.part].faces.firstIndex(of: $0) } ?? -1,
+                                 at: hit.at, normal: hit.normal))
         }
         measured = nil
         renderer?.marks = [:]
@@ -209,8 +218,8 @@ import simd
     func value(_ param: HelixSolidScene.Param) -> Double { values[param.name] ?? param.value }
 
     /// Shows the shape with this value. The file stays as it is.
-    func attempt(_ param: HelixSolidScene.Param, _ value: Double) {
-        let value = Self.rounded(value, param)
+    func attempt(_ param: HelixSolidScene.Param, _ value: Double, typed: Bool = false) {
+        let value = typed ? Self.inside(value, param) : Self.rounded(value, param)
         guard values[param.name] != value else { return }
         dragging = param.name
         values[param.name] = value
@@ -221,11 +230,15 @@ import simd
     func save(_ param: HelixSolidScene.Param) {
         dragging = nil
         guard let value = values[param.name] else { return }
-        guard value != param.value || scene.params.first(where: { $0.name == param.name })?.value != value || loading != nil else {
+        guard value != scene.params.first(where: { $0.name == param.name })?.saved || loading != nil else {
             values[param.name] = nil
-            return
+            return refreshMode()
         }
         tab?.edit([["at": "param=" + param.name, "value": value]], from: tab?.version)
+    }
+
+    static func inside(_ value: Double, _ param: HelixSolidScene.Param) -> Double {
+        min(param.max ?? value, max(param.min ?? value, value))
     }
 
     static func rounded(_ value: Double, _ param: HelixSolidScene.Param) -> Double {
@@ -237,9 +250,7 @@ import simd
             let step = pow(10, (log10(high - low) - 2.5).rounded(.down))
             value = (value / step).rounded() * step
         }
-        if let low = param.min { value = max(low, value) }
-        if let high = param.max { value = min(high, value) }
-        return (value * 1e6).rounded() / 1e6
+        return (inside(value, param) * 1e6).rounded() / 1e6
     }
 
     func commit() async {
@@ -384,19 +395,29 @@ import simd
     private func apply(_ reply: [String: Any]) -> Bool {
         let next = (reply["poses"] as? [Any] ?? []).compactMap(HelixSolidPart.matrix)
         guard next.count == scene.parts.count else { return false }
+        if next != poses { unmark() }
         poses = next
         relook()
         return reply.flag("moving")
     }
 
     private func startMotion(play: Bool = true) {
-        guard moving == nil else { return }
-        moving = Task { [weak self] in await self?.run(play) }
+        guard moving == nil else {
+            if play { resume = true }
+            return
+        }
+        run += 1
+        let run = run
+        moving = Task { [weak self] in
+            await self?.simulate(play)
+            // A run that was stopped must not end the one after it.
+            guard let self, self.run == run else { return }
+            (self.moving, self.playing) = (nil, false)
+        }
     }
 
     /// The loop asks for one step after another and ends when everything rests.
-    private func run(_ play: Bool) async {
-        defer { moving = nil; playing = false }
+    private func simulate(_ play: Bool) async {
         do {
             let asked = generation
             if poses == nil {
@@ -405,12 +426,21 @@ import simd
                 motion = Self.steadiness(reply)
                 _ = apply(reply)
             }
-            playing = play
+            // Play may have been pressed while the simulation was being built.
+            playing = play || resume
+            resume = false
             var last = CACurrentMediaTime()
             var still = 0
             while playing, mode == .physics, asked == generation, !closed, !Task.isCancelled {
-                for push in pending { _ = try await send("document.motion", args(push)) }
+                if view?.window?.isVisible != true {
+                    // Nobody sees it, behind another tab or in the Dock.
+                    try await Task.sleep(for: .milliseconds(200))
+                    last = CACurrentMediaTime()
+                    continue
+                }
+                let acts = pending
                 pending = []
+                for act in acts { _ = try await send("document.motion", args(act)) }
                 let now = CACurrentMediaTime()
                 var step: [String: Any] = ["op": "step", "seconds": min(now - last, 0.05)]
                 last = now
@@ -444,11 +474,13 @@ import simd
 
     private func stopMotion() {
         moving?.cancel()
+        run += 1
         moving = nil
         playing = false
-        (held, pull, pending) = (false, nil, [])
+        (held, pull, pending, resume) = (false, nil, [], false)
         if poses != nil {
             poses = nil
+            unmark()
             relook()
         }
     }
@@ -477,6 +509,9 @@ import simd
     }
 
     // MARK: Choosing
+
+    /// Marks stand where the parts were, so they go when those move.
+    private func unmark() { if measured != nil { measured = nil } }
 
     func clicked(_ hit: HelixSolidHit?, at point: CGPoint) {
         if measuring {
@@ -597,7 +632,7 @@ import simd
         }
         if let view = place.values["view"] {
             let numbers = view.split(separator: ",").compactMap { Float($0) }
-            if numbers.count == 2, numbers.allSatisfy(\.isFinite) { look(numbers[0], min(90, max(-90, numbers[1]))) } else { look(view) }
+            if numbers.count == 2, numbers.allSatisfy(\.isFinite) { look(numbers[0].truncatingRemainder(dividingBy: 360), min(90, max(-90, numbers[1]))) } else { look(view) }
         }
     }
 
@@ -608,6 +643,7 @@ import simd
         let panel = NSSavePanel()
         panel.nameFieldStringValue = name
         panel.canCreateDirectories = true
+        if let type = UTType(filenameExtension: (name as NSString).pathExtension) { panel.allowedContentTypes = [type] }
         return await panel.begin() == .OK ? panel.url : nil
     }
 
@@ -615,9 +651,11 @@ import simd
         guard let tab else { return }
         let base = tab.url.deletingPathExtension().lastPathComponent
         guard var url = await destination(base + "." + type) else { return }
-        if url.pathExtension.lowercased() != type { url.appendPathExtension(type) }
+        // The panel asked about replacing the name it had, not this one.
+        let renamed = url.pathExtension.lowercased() != type
+        if renamed { url.appendPathExtension(type) }
         do {
-            let reply = try await send("document.export", args(["to": url.path]))
+            let reply = try await send("document.export", args(["to": url.path, "replace": !renamed]))
             exported = URL(fileURLWithPath: reply.string("path"))
             if let faceted = reply["note"] as? String { tab.notice = faceted }
         } catch {

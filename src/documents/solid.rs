@@ -13,7 +13,10 @@ use helix_cad::{
     stress,
 };
 use serde_json::Map;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 /// Documents whose geometry stays in memory.
 const KEPT: usize = 6;
@@ -38,8 +41,20 @@ struct Entry {
     cache: Cache,
     /// The newest scene and what it was built from.
     scene: Mutex<Option<(String, Arc<Scene>)>>,
-    files: Mutex<VecDeque<HashSet<String>>>,
+    files: Mutex<Kept>,
     world: Mutex<Option<World>>,
+    /// Counts simulations as they are asked for, so a slow start cannot
+    /// replace a newer one.
+    starts: AtomicU64,
+}
+
+/// Mesh files that must stay on disk.
+#[derive(Default)]
+struct Kept {
+    /// What the newest replies named.
+    replies: VecDeque<HashSet<String>>,
+    /// What requests at work have named so far, and how many of them.
+    busy: HashMap<String, usize>,
 }
 
 #[derive(Default)]
@@ -56,6 +71,11 @@ impl Solids {
         kept.truncate(KEPT);
         entry
     }
+}
+
+/// Errors are shown by their outermost words, so the reason goes into those.
+fn whole<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|error| anyhow::anyhow!("{error:#}"))
 }
 
 /// The values a slider or Astra tries without writing the file.
@@ -190,7 +210,7 @@ fn scene(
     let scene = match &*kept {
         Some((known, scene)) if *known == key => scene.clone(),
         _ => {
-            let scene = Arc::new(Scene::build(path, bytes, &set, &entry.cache)?);
+            let scene = Arc::new(whole(Scene::build(path, bytes, &set, &entry.cache))?);
             *kept = Some((key, scene.clone()));
             scene
         }
@@ -228,26 +248,49 @@ impl<'a> Files<'a> {
 
     fn add(&mut self, bytes: &[u8]) -> Result<String> {
         let name = digest(bytes)[..32].to_owned();
+        // Named first: another request may be clearing the folder right now.
+        if self.names.insert(name.clone()) {
+            *(self.entry.files.lock().busy.entry(name.clone())).or_default() += 1;
+        }
         let file = self.folder.join(&name);
         if !file.exists() {
             store::write_private(&file, bytes)?;
         }
-        self.names.insert(name.clone());
         Ok(name)
     }
 
     /// Lets go of the files that only older replies named.
     fn done(self) -> PathBuf {
         let mut kept = self.entry.files.lock();
-        kept.push_front(self.names);
-        kept.truncate(REPLIES);
+        kept.replies.push_front(self.names.clone());
+        kept.replies.truncate(REPLIES);
         for file in fs::read_dir(&self.folder).into_iter().flatten().flatten() {
             let name = file.file_name();
-            if !kept.iter().any(|k| k.contains(&*name.to_string_lossy())) {
+            let name = name.to_string_lossy();
+            // Files still being written have other names.
+            let ours = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
+            let used =
+                kept.busy.contains_key(&*name) || kept.replies.iter().any(|k| k.contains(&*name));
+            if ours && !used {
                 let _ = fs::remove_file(file.path());
             }
         }
-        self.folder
+        drop(kept);
+        self.folder.clone()
+    }
+}
+
+impl Drop for Files<'_> {
+    fn drop(&mut self) {
+        let mut kept = self.entry.files.lock();
+        for name in &self.names {
+            if let Some(count) = kept.busy.get_mut(name) {
+                *count -= 1;
+                if *count == 0 {
+                    kept.busy.remove(name);
+                }
+            }
+        }
     }
 }
 
@@ -336,12 +379,12 @@ fn write(path: &Path, scene: &Scene, args: &Value, to: PathBuf, replace: bool) -
     Ok(out)
 }
 
-/// `document.export {path, to, part?, version?, set?}` after a save panel,
-/// which has already asked about replacing a file.
+/// `document.export {path, to, part?, version?, set?, replace?}` after a save
+/// panel, which has asked about replacing a file unless `replace` is false.
 pub fn save(app: &Service, args: &Value) -> Result<Value> {
     let (path, _, scene) = wanted(app, args)?;
     let to = resolve(app, None, required(args, "to")?)?;
-    write(&path, &scene, args, to, true)
+    write(&path, &scene, args, to, args["replace"] != false)
 }
 
 fn triple(args: &Value, name: &str) -> Result<[f64; 3]> {
@@ -379,12 +422,12 @@ impl Scene {
     fn estimate(&self, case: usize) -> Result<stress::Estimate> {
         let case = &self.model.stress[case];
         let part = &self.model.parts[case.part];
-        stress::estimate(
+        whole(stress::estimate(
             &self.built[case.part].mesh,
             &part.material,
             part.infill,
             case,
-        )
+        ))
     }
 }
 
@@ -424,14 +467,22 @@ pub fn strain(app: &Service, args: &Value) -> Result<Value> {
 pub fn motion(app: &Service, args: &Value) -> Result<Value> {
     let op = required(args, "op")?;
     if op == "start" {
-        let (_, entry, scene) = wanted(app, args)?;
+        let path = existing(app, None, required(args, "path")?)?;
+        let entry = app.documents.solids.entry(&store::path_id(&path));
+        let turn = entry.starts.fetch_add(1, Ordering::SeqCst) + 1;
+        let (_, _, scene) = wanted(app, args)?;
         let meshes = scene.meshes();
-        let world = World::new(&scene.model, &meshes)?;
+        let world = whole(World::new(&scene.model, &meshes))?;
         let steady = motion::stability(&scene.model, &meshes).ok();
         let mut out = seen(&world);
         out["notes"] = json!(world.notes);
         out["stability"] = json!(steady);
-        *entry.world.lock() = Some(world);
+        let mut kept = entry.world.lock();
+        ensure!(
+            entry.starts.load(Ordering::SeqCst) == turn,
+            "The simulation was started again meanwhile."
+        );
+        *kept = Some(world);
         return Ok(out);
     }
     let path = existing(app, None, required(args, "path")?)?;
@@ -520,16 +571,22 @@ impl Ask<'_> {
         };
         let stress = (cases.into_iter())
             .map(|case| {
-                let found = scene
-                    .estimate(case)
-                    .with_context(|| model.stress[case].name.clone())?;
+                // One case that cannot be solved leaves the others.
+                let found = match scene.estimate(case) {
+                    Ok(found) => found,
+                    Err(error) => {
+                        let case = &model.stress[case];
+                        return json!({"case":case.name,"part":model.parts[case.part].id,
+                            "error":error.to_string()});
+                    }
+                };
                 let mut out = brief(&scene, case, &found);
                 out.as_object_mut()
                     .expect("an object")
                     .remove("milliseconds");
-                Ok(out)
+                out
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         let mut out = json!({"stress":stress,
             "note":"Linear estimates. Below a safety factor of 2 change the shape or the material."});
         if !self.args["case"].is_null() {
@@ -544,7 +601,13 @@ impl Ask<'_> {
             }
             Err(error) => out["stability"] = json!({"error":format!("{error:#}")}),
         }
-        let mut world = World::new(model, &meshes)?;
+        let mut world = match World::new(model, &meshes) {
+            Ok(world) => world,
+            Err(error) => {
+                out["motion"] = json!({"error":format!("{error:#}")});
+                return Ok(out);
+            }
+        };
         let start = world.poses();
         let seconds = (self.args["seconds"].as_f64())
             .unwrap_or(model.motion.seconds)
@@ -610,10 +673,20 @@ impl Ask<'_> {
                 view if view == "stress" || view.starts_with("stress ") => {
                     let name = view.strip_prefix("stress ").map(|name| json!(name.trim()));
                     let case = scene.case(&name.unwrap_or(Value::Null))?;
-                    let found = scene.estimate(case)?;
                     let part = model_part(&scene, case);
+                    if let Some(only) = only {
+                        ensure!(
+                            only == part,
+                            "Stress case {} loads part={}, not part={}.",
+                            scene.model.stress[case].name,
+                            scene.model.parts[part].id,
+                            scene.model.parts[only].id
+                        );
+                    }
+                    let found = scene.estimate(case)?;
                     // The surface has extra vertices, but the first ones are the part's own.
                     let values = (scene.built.iter().enumerate())
+                        .filter(|(i, _)| only.is_none_or(|only| only == *i))
                         .map(|(i, b)| {
                             let count = b.mesh.positions.len();
                             if i == part { found.stress[..count].to_vec() } else { vec![0.0; count] }

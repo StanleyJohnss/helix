@@ -10,7 +10,6 @@ import simd
     private let cube = HelixViewCube()
     private var flight: (from: HelixSolidCamera, to: HelixSolidCamera, start: CFTimeInterval)?
     private var press: (point: CGPoint, moved: Bool, hit: HelixSolidHit?, depth: Float)?
-    private var fitted: CGSize?
     /// Seconds each frame took to encode, for checks.
     private(set) var spent: [Double] = []
 
@@ -99,10 +98,10 @@ import simd
     func draw(in view: MTKView) {
         guard let renderer = model.renderer, model.ready, bounds.width > 1, drawableSize.width > 1 else { return }
         let start = CACurrentMediaTime()
-        if fitted == nil || fitted!.width < 40 {
+        if !model.fitted {
             // The first real size; until now the shape of the view was a guess.
             renderer.camera.fit(renderer.bounds, aspect: aspect)
-            fitted = bounds.size
+            model.fitted = bounds.width >= 40
         }
         if let flight {
             let t = min(1, Float((start - flight.start) / 0.32))

@@ -145,6 +145,28 @@ private struct Failure: LocalizedError {
         try require(after != before && after.count < before.count + 8, "the value was not written in place")
         try await wait("values after saving") { model.values.isEmpty && model.scene.params.first { $0.name == "wall" }?.value == widest }
 
+        // A slider that rests before it is let go has the tried value in its own row by then.
+        let rested = { model.scene.params.first { $0.name == "wall" }! }
+        for typed in [2.6, 2.4321] {
+            model.choose(part: "case")
+            model.attempt(rested(), typed, typed: typed == 2.4321)
+            await stage.settle()
+            try require(rested().value == typed && rested().saved != typed, "tried \(rested())")
+            model.save(rested())
+            await stage.settle()
+            try await wait("a rested value is not saved") { model.values.isEmpty && rested().saved == typed }
+            try require(tab.selection?.at == "part=case", "the choice after a save: \(tab.selection?.at ?? "none")")
+        }
+        model.choose(nil)
+        model.attempt(rested(), rested().saved + 0.4)
+        await stage.settle()
+        let written = try String(contentsOf: file, encoding: .utf8)
+        model.attempt(rested(), 2.4321, typed: true)
+        await stage.settle()
+        model.save(rested())
+        await stage.settle()
+        try require(try String(contentsOf: file, encoding: .utf8) == written && model.values.isEmpty, "a value put back was written")
+
         // What the file cannot build is said, and the last shape stays.
         let shown = model.scene.parts[0].file
         model.attempt(param, param.value)
@@ -158,6 +180,20 @@ private struct Failure: LocalizedError {
         try require(model.note == nil && model.report != nil && !model.renderer!.marks.isEmpty, "print check: \(model.note ?? "nothing")")
         model.set(.section)
         try require(model.renderer?.look.cut != nil, "no cut")
+        let cut = model.cut, size = stage.view.bounds.size
+        var onCut = 0
+        for y in stride(from: 60.0, to: size.height - 40, by: 23) {
+            for x in stride(from: 60.0, to: size.width - 40, by: 23) {
+                let point = CGPoint(x: x, y: y)
+                guard let hit = model.renderer!.hit(point, in: size) else { continue }
+                // Behind the plane nothing is drawn, so nothing there can be clicked or snapped to.
+                let side = { (at: SIMD3<Float>) in (at[cut.axis] - cut.at) * (cut.axis == 1 ? 1 : -1) }
+                let snapped = model.renderer!.snap(hit, near: point, in: size, reach: 30)
+                try require(side(hit.at) > -0.01 && side(snapped) > -0.02, "a click went through the cut: \(hit) \(snapped)")
+                if hit.face == -1 { onCut += 1 }
+            }
+        }
+        try require(onCut > 0, "no click met the cut itself")
         for mode in model.modes where mode != .physics {
             model.set(mode)
             await stage.settle()
@@ -171,14 +207,28 @@ private struct Failure: LocalizedError {
             await model.export(type)
             try require((try? Data(contentsOf: to).count) ?? 0 > 1000, "\(type): \(tab.notice ?? "nothing written")")
         }
+        let taken = folder.appendingPathComponent("taken.stl")
+        try Data("mine".utf8).write(to: taken)
+        model.destination = { _ in folder.appendingPathComponent("taken") }
+        await model.export("stl")
+        try require(try Data(contentsOf: taken).count == 4 && tab.notice != nil, "a file nobody asked about was replaced")
+        tab.go(to: "view=1e30,10")
+        try await Task.sleep(for: .milliseconds(100))
 
         // Another tab in between keeps the camera; closing frees the drawing.
+        model.renderer!.camera.distance *= 0.5
+        model.renderer!.camera.target.x += 3
         let camera = model.renderer!.camera
         weak var view = stage.view
         weak var kept = stage.model
         stage.window.contentView = nil
         try await wait("the drawing outlives its place") { view == nil }
-        try require(kept?.renderer?.camera.azimuth == camera.azimuth, "the camera was lost")
+        stage.window.contentView = NSHostingView(rootView: HelixDocumentView(tab: tab, workspace: stage.workspace, openLink: { _ in }))
+        try await wait("no viewer again") { kept?.view != nil }
+        kept?.view?.draw()
+        try require(kept?.renderer?.camera == camera, "the camera was lost")
+        stage.window.contentView = nil
+        try await wait("the second drawing outlives its place") { kept?.view == nil }
         stage.close()
         try require(kept?.renderer == nil || kept == nil, "the model outlives its tab")
     }
@@ -201,6 +251,11 @@ private struct Failure: LocalizedError {
         try require(simd_distance(rest.columns.3, pulled.columns.3) > 1, "the hand does not pull")
         model.letGo()
         try await wait("the stand does not rest again") { !model.playing }
+        // Starting over ends the run before it, and only that one.
+        for _ in 0..<3 { model.resetMotion(); model.togglePlay() }
+        try await wait("physics after starting over") { model.renderer?.look.poses != nil && model.playing }
+        try await Task.sleep(for: .milliseconds(200))
+        try require(model.playing, "an ended run stopped the current one")
         model.set(.shaded)
         try require(model.renderer?.look.poses == nil, "the parts stay where physics left them")
         stage.close()
@@ -211,6 +266,21 @@ private struct Failure: LocalizedError {
         let strain = clip.model.strain
         try require((strain?.safety ?? 0) > 1.5 && (strain?.peak ?? 0) > 0.5, "stress \(clip.model.note ?? "\(String(describing: strain))")")
         try require(clip.model.renderer?.look.stress != nil, "stress is not drawn")
+        // Bent as it is drawn, a clicked place still lies on the ray of the click.
+        let size = clip.view.bounds.size
+        var seen = 0
+        for y in stride(from: 60.0, to: size.height - 40, by: 31) {
+            for x in stride(from: 60.0, to: size.width - 40, by: 31) {
+                guard let hit = clip.model.renderer!.hit(CGPoint(x: x, y: y), in: size) else { continue }
+                seen += 1
+                let stress = clip.model.renderer!.look.stress!
+                let corners = stress.mesh.corners(hit.triangle, bend: stress.bend)
+                let box = corners.reduce(into: HelixSolidBounds()) { $0.add(clip.model.renderer!.pose(hit.part).point($1)) }
+                let away = simd_length(simd_max(simd_max(box.min - hit.at, hit.at - box.max), .zero))
+                try require(away < 0.3, "a click on the bent shape is \(away) mm off")
+            }
+        }
+        try require(seen > 10, "the bent shape cannot be clicked")
         clip.close()
     }
 

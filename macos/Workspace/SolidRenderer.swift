@@ -458,19 +458,29 @@ final class HelixSolidDevice: @unchecked Sendable {
         buffer.waitUntilCompleted()
         let found = read.contents().loadUnaligned(as: SIMD2<UInt32>.self)
         let index = Int(found.x) - 1, triangle = Int(found.y)
-        guard scene.parts.indices.contains(index), let (_, mesh) = part(index), triangle < mesh.triangles else { return nil }
+        guard scene.parts.indices.contains(index), let (drawn, mesh) = part(index), triangle < mesh.triangles else { return nil }
         // The exact place comes from the triangle rather than from the depth.
-        let corners = mesh.corners(triangle).map(pose(index).point)
+        let corners = mesh.corners(triangle, bend: drawn.paint == 2 ? drawn.bend : 0).map(pose(index).point)
         let normal = simd_normalize(simd_cross(corners[1] - corners[0], corners[2] - corners[0]))
         let ray = camera.ray(SIMD2(x, y), aspect: w / h), eye = camera.eye, slope = simd_dot(ray, normal)
         let at = abs(slope) > 1e-5 ? eye + ray * (simd_dot(corners[0] - eye, normal) / slope)
             : (corners[0] + corners[1] + corners[2]) / 3
+        if let cut = look.cut, slope > 0 {
+            // The inside of a surface shows only through the cut, so the cut is what was clicked.
+            let plane = plane(cut), across = SIMD3(plane.x, plane.y, plane.z), fall = simd_dot(ray, across)
+            let far = -(simd_dot(across, eye) + plane.w) / fall
+            if fall > 1e-5, far > 0, far <= simd_length(at - eye) {
+                return HelixSolidHit(part: index, triangle: triangle, face: -1, at: eye + ray * far, normal: -across)
+            }
+        }
         return HelixSolidHit(part: index, triangle: triangle, face: mesh.face(triangle), at: at, normal: normal)
     }
 
     /// A corner of the part's drawn edges within a few points of the click.
     func snap(_ hit: HelixSolidHit, near point: CGPoint, in size: CGSize, reach: CGFloat = 9) -> SIMD3<Float> {
-        guard let mesh = scene.parts[hit.part].mesh, mesh.edges < 200_000 else { return hit.at }
+        // Bent shapes are drawn without their edges in place.
+        guard look.stress == nil, let mesh = scene.parts[hit.part].mesh, mesh.edges < 200_000 else { return hit.at }
+        let plane = look.cut.map(plane)
         let pose = pose(hit.part), matrix = matrix(size)
         var best = (hit.at, reach)
         // A corner behind the surface that was clicked is not what was meant.
@@ -479,6 +489,7 @@ final class HelixSolidDevice: @unchecked Sendable {
             let (a, b) = mesh.edge(index)
             for corner in [a, b] {
                 let world = pose.point(corner)
+                if let plane, simd_dot(plane, SIMD4(world, 1)) < -1e-4 * radius { continue }
                 guard let shown = Self.project(world, matrix, size) else { continue }
                 let away = hypot(shown.x - point.x, shown.y - point.y)
                 if away < best.1, simd_length(world - camera.eye) < depth { best = (world, away) }

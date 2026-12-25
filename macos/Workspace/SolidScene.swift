@@ -37,10 +37,13 @@ final class HelixSolidMesh: @unchecked Sendable {
                      at.loadUnaligned(fromByteOffset: 8, as: Float.self))
     }
 
-    func corners(_ triangle: Int) -> [SIMD3<Float>] {
+    /// With `bend`, where the load moves them, that many times exaggerated.
+    func corners(_ triangle: Int, bend: Float = 0) -> [SIMD3<Float>] {
         (0..<3).map { corner in
-            let index = buffer.contents().loadUnaligned(fromByteOffset: indexOffset + triangle * 12 + corner * 4, as: UInt32.self)
-            return point(Self.vertexOffset + Int(index) * Self.vertexStride)
+            let index = Int(buffer.contents().loadUnaligned(fromByteOffset: indexOffset + triangle * 12 + corner * 4, as: UInt32.self))
+            let at = point(Self.vertexOffset + index * Self.vertexStride)
+            guard bend != 0, let extraOffset else { return at }
+            return at + point(extraOffset + index * 16 + 4) * bend
         }
     }
 
@@ -146,6 +149,8 @@ struct HelixSolidScene {
     struct Param: Identifiable, Equatable {
         let name: String, label: String, unit: String, group: String
         let value: Double
+        /// The value in the file, while another one is tried.
+        let saved: Double
         let formula: String?
         let min: Double?, max: Double?, step: Double?
         var id: String { name }
@@ -178,7 +183,7 @@ struct HelixSolidScene {
             guard let value = HelixSolidPart.double(row["value"]) else { return nil }
             let name = row.string("name"), label = row.string("label")
             return Param(name: name, label: label.isEmpty ? name : label, unit: row.string("unit"), group: row.string("group"),
-                         value: value, formula: row["formula"] as? String, min: HelixSolidPart.double(row["min"]),
+                         value: value, saved: HelixSolidPart.double(row["saved"]) ?? value, formula: row["formula"] as? String, min: HelixSolidPart.double(row["min"]),
                          max: HelixSolidPart.double(row["max"]), step: HelixSolidPart.double(row["step"]))
         }
         let folder = URL(fileURLWithPath: reply.string("folder"), isDirectory: true)

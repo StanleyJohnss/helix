@@ -85,11 +85,11 @@ State lives in `documents/<id>/` of the data directory, where `id` is a digest o
 | `document.comment` | `{path or url, title?, op:"add"|"edit"|"delete"|"resolve"|"reopen"|"sent", id?, ids?, at?, quote?, text?, thread?}` → `{comments}` |
 | `document.comments` | `{path or url}` → `{comments}` |
 | `document.search` | `{path, query, limit?}` → `{matches:[{at,text}]}` |
-| `document.solid` | `{path, set?}` → `{title, folder, parts, params, stress, moves}`. Each part names a mesh file in `folder` (`HXM1`, see `crates/cad/src/shade.rs`), its pose, material and mass. `set:{wall:3}` tries values without writing them, here and below. |
-| `document.check` | `{path, set?}` → `{warnings, prints, fits, bill, marks, folder}` |
-| `document.stress` | `{path, case?, set?}` → `{part, case, peak, safety, deflection, warnings, file, folder}` |
-| `document.motion` | `{path, op:"start"|"step"|"push"|"grab"|"release", part?, at?, direction?, to?, seconds?}` → `{poses, values, moving, time}` |
-| `document.export` | `{path, to, part?, set?}` → `{path, bytes, parts, note?}`. The extension picks STL, 3MF, STEP or GLB. |
+| `document.solid` | `{path, version?, set?}` → `{title, folder, parts, params, stress, moves}`. Each part names a mesh file in `folder` (`HXM1`, see `crates/cad/src/shade.rs`), its pose, material and mass. `set:{wall:3}` tries values without writing them, and `version` reads an earlier version, here and below. A parameter that is tried has the file's number in `saved`. |
+| `document.check` | `{path, version?, set?}` → `{warnings, prints, fits, bill, marks, folder}` |
+| `document.stress` | `{path, case?, version?, set?}` → `{part, case, peak, safety, deflection, warnings, file, folder}` |
+| `document.motion` | `{path, op:"start"|"step"|"push"|"grab"|"release", part?, at?, direction?, to?, seconds?}` → `{poses, values, moving, time}`. `start` also takes `version?` and `set?` and adds `notes` and `stability`. |
+| `document.export` | `{path, to, part?, version?, set?, replace?}` → `{path, bytes, faceted?, note?}`. The extension picks STL, 3MF, STEP or GLB. `faceted` lists parts that STEP gets partly as flat facets. An existing file is replaced unless `replace` is false. |
 | `document.recent` | `{}` → `{documents:[{path,name,kind,at}]}` |
 
 `send`, `chat.start`, `steer` and `followup.queue` accept `context:[{path or url, title, at, quote?, comment?, id?}]`, up to 32 items and 128 KiB. A message with context may have empty text. It is stored with the message event as `data.context` and given to the model as quoted material with links, apart from the user's own words.

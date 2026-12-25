@@ -454,7 +454,7 @@ private struct HelixParamRow: View {
     private func enter() {
         guard let next = Double(text.replacingOccurrences(of: ",", with: ".")), next.isFinite,
               text != HelixSolidFormat.number(value, 3) else { return show() }
-        model.attempt(param, next)
+        model.attempt(param, next, typed: true)
         model.save(param)
         show()
     }
