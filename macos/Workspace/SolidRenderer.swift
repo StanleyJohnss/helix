@@ -51,7 +51,7 @@ final class HelixSolidDevice: @unchecked Sendable {
     static let shared = Task.detached(priority: .userInitiated) { HelixSolidDevice() }
 
     let device: MTLDevice, queue: MTLCommandQueue
-    let solid, ghost, edge, stencil, cap, ground, shade, pick: MTLRenderPipelineState
+    let solid, ghost, edge, stencil, cap, ground, shade, pick, pickStencil, pickCap: MTLRenderPipelineState
     let write, read, all, count, fill: MTLDepthStencilState
 
     private init?() {
@@ -85,6 +85,10 @@ final class HelixSolidDevice: @unchecked Sendable {
             made.stencilAttachmentPixelFormat = .invalid
             made.colorAttachments[0].pixelFormat = format
         }
+        func single(_ made: MTLRenderPipelineDescriptor) {
+            made.rasterSampleCount = 1
+            made.colorAttachments[0].pixelFormat = .rg32Uint
+        }
         guard let solid = pipeline("solid_vertex", "solid_fragment"),
               let ghost = pipeline("solid_vertex", "solid_fragment", blend: true),
               let edge = pipeline("edge_vertex", "edge_fragment", blend: true),
@@ -100,12 +104,12 @@ final class HelixSolidDevice: @unchecked Sendable {
                   $0.colorAttachments[0].sourceRGBBlendFactor = .one
                   $0.colorAttachments[0].destinationRGBBlendFactor = .one
               }),
-              let pick = pipeline("solid_vertex", "pick_fragment", change: {
-                  plain($0, .rg32Uint)
-                  $0.depthAttachmentPixelFormat = .depth32Float
-              }) else { return nil }
+              let pick = pipeline("solid_vertex", "pick_fragment", change: single),
+              let pickStencil = pipeline("solid_vertex", nil, colors: false, change: single),
+              let pickCap = pipeline("cap_vertex", "pick_cap_fragment", change: single) else { return nil }
         (self.solid, self.ghost, self.edge, self.stencil) = (solid, ghost, edge, stencil)
         (self.cap, self.ground, self.shade, self.pick) = (cap, ground, shade, pick)
+        (self.pickStencil, self.pickCap) = (pickStencil, pickCap)
 
         func depth(_ compare: MTLCompareFunction, write: Bool, change: (MTLDepthStencilDescriptor) -> Void = { _ in })
             -> MTLDepthStencilState {
@@ -356,9 +360,9 @@ final class HelixSolidDevice: @unchecked Sendable {
                                       indexBuffer: mesh.buffer, indexBufferOffset: mesh.indexOffset)
     }
 
-    private func cap(_ encoder: MTLRenderCommandEncoder, _ part: Part, _ mesh: HelixSolidMesh) {
-        solid(encoder, gpu.stencil, gpu.count, part, mesh)
-        encoder.setRenderPipelineState(gpu.cap)
+    private func cap(_ encoder: MTLRenderCommandEncoder, _ part: Part, _ mesh: HelixSolidMesh, picking: Bool = false) {
+        solid(encoder, picking ? gpu.pickStencil : gpu.stencil, gpu.count, part, mesh)
+        encoder.setRenderPipelineState(picking ? gpu.pickCap : gpu.cap)
         encoder.setDepthStencilState(gpu.fill)
         encoder.setStencilReferenceValue(0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
@@ -428,7 +432,7 @@ final class HelixSolidDevice: @unchecked Sendable {
             made.storageMode = mode
             return gpu.device.makeTexture(descriptor: made)
         }
-        guard let ids = texture(.rg32Uint, .private), let depth = texture(.depth32Float, .private),
+        guard let ids = texture(.rg32Uint, .private), let depth = texture(HelixSolidDevice.depth, .private),
               let read = gpu.device.makeBuffer(length: 256, options: .storageModeShared),
               let buffer = gpu.queue.makeCommandBuffer() else { return nil }
         let pass = MTLRenderPassDescriptor()
@@ -438,7 +442,10 @@ final class HelixSolidDevice: @unchecked Sendable {
         pass.depthAttachment.texture = depth
         pass.depthAttachment.loadAction = .clear
         pass.depthAttachment.clearDepth = 1
+        pass.stencilAttachment.texture = depth
+        pass.stencilAttachment.loadAction = .clear
         guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        encoder.setFrontFacing(.counterClockwise)
         // The one pixel of the target covers one point of the view.
         let w = Float(size.width), h = Float(size.height)
         var frame = frame(size, line: 1)
@@ -446,8 +453,10 @@ final class HelixSolidDevice: @unchecked Sendable {
             * frame.matrix
         encoder.setVertexBytes(&frame, length: MemoryLayout<Frame>.stride, index: 0)
         encoder.setFragmentBytes(&frame, length: MemoryLayout<Frame>.stride, index: 0)
-        for (part, mesh) in scene.parts.indices.compactMap(part) where part.alpha == 1 {
-            solid(encoder, gpu.pick, gpu.write, part, mesh)
+        let parts = scene.parts.indices.compactMap(part).filter { $0.0.alpha == 1 }
+        for (part, mesh) in parts { solid(encoder, gpu.pick, gpu.write, part, mesh) }
+        if look.cut != nil {
+            for (part, mesh) in parts { cap(encoder, part, mesh, picking: true) }
         }
         encoder.endEncoding()
         guard let copy = buffer.makeBlitCommandEncoder() else { return nil }
@@ -458,21 +467,22 @@ final class HelixSolidDevice: @unchecked Sendable {
         buffer.waitUntilCompleted()
         let found = read.contents().loadUnaligned(as: SIMD2<UInt32>.self)
         let index = Int(found.x) - 1, triangle = Int(found.y)
-        guard scene.parts.indices.contains(index), let (drawn, mesh) = part(index), triangle < mesh.triangles else { return nil }
+        guard scene.parts.indices.contains(index), let (drawn, mesh) = part(index) else { return nil }
+        let ray = camera.ray(SIMD2(x, y), aspect: w / h), eye = camera.eye
+        if let cut = look.cut, found.y == .max {
+            // The filled cut of a part rather than one of its triangles.
+            let plane = plane(cut), across = SIMD3(plane.x, plane.y, plane.z), fall = simd_dot(ray, across)
+            guard abs(fall) > 1e-5 else { return nil }
+            let at = eye - ray * ((simd_dot(across, eye) + plane.w) / fall)
+            return HelixSolidHit(part: index, triangle: 0, face: -1, at: at, normal: -across)
+        }
+        guard triangle < mesh.triangles else { return nil }
         // The exact place comes from the triangle rather than from the depth.
         let corners = mesh.corners(triangle, bend: drawn.paint == 2 ? drawn.bend : 0).map(pose(index).point)
         let normal = simd_normalize(simd_cross(corners[1] - corners[0], corners[2] - corners[0]))
-        let ray = camera.ray(SIMD2(x, y), aspect: w / h), eye = camera.eye, slope = simd_dot(ray, normal)
+        let slope = simd_dot(ray, normal)
         let at = abs(slope) > 1e-5 ? eye + ray * (simd_dot(corners[0] - eye, normal) / slope)
             : (corners[0] + corners[1] + corners[2]) / 3
-        if let cut = look.cut, slope > 0 {
-            // The inside of a surface shows only through the cut, so the cut is what was clicked.
-            let plane = plane(cut), across = SIMD3(plane.x, plane.y, plane.z), fall = simd_dot(ray, across)
-            let far = -(simd_dot(across, eye) + plane.w) / fall
-            if fall > 1e-5, far > 0, far <= simd_length(at - eye) {
-                return HelixSolidHit(part: index, triangle: triangle, face: -1, at: eye + ray * far, normal: -across)
-            }
-        }
         return HelixSolidHit(part: index, triangle: triangle, face: mesh.face(triangle), at: at, normal: normal)
     }
 

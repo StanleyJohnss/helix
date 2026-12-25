@@ -31,6 +31,7 @@ private struct Failure: LocalizedError {
                 let folder = URL(fileURLWithPath: CommandLine.arguments[1])
                 try await works(transport, folder)
                 try await moves(transport, folder)
+                try await mends(transport, folder)
                 try await opens(transport, folder)
                 try await speed(transport, folder)
                 if !CommandLine.arguments[2].isEmpty { try await render(transport, folder, CommandLine.arguments[2]) }
@@ -251,6 +252,15 @@ private struct Failure: LocalizedError {
         try require(simd_distance(rest.columns.3, pulled.columns.3) > 1, "the hand does not pull")
         model.letGo()
         try await wait("the stand does not rest again") { !model.playing }
+        // A run that is stopped in the middle of a request has nothing to say about it.
+        for pause in [1, 5, 15, 40] {
+            model.set(.shaded)
+            model.set(.physics)
+            try await Task.sleep(for: .milliseconds(pause))
+            model.resetMotion()
+            try await wait("no start after a reset") { model.renderer?.look.poses != nil }
+            try require(model.note == nil, "a reset after \(pause) ms says \(model.note ?? "")")
+        }
         // Starting over ends the run before it, and only that one.
         for _ in 0..<3 { model.resetMotion(); model.togglePlay() }
         try await wait("physics after starting over") { model.renderer?.look.poses != nil && model.playing }
@@ -285,6 +295,50 @@ private struct Failure: LocalizedError {
     }
 
     /// Files from elsewhere open in the same viewer.
+    /// Two parts that touch, and a load that meets the lower one only when it is long enough.
+    static func mends(_ service: HelixDocumentService, _ folder: URL) async throws {
+        let file = folder.appendingPathComponent("touching.hcad")
+        try """
+        {"schema_version": 1, "params": {"long": {"value": 30, "min": 20, "max": 60}},
+         "parts": [{"id": "base", "shape": {"op": "box", "size": ["long", 30, 10]}},
+          {"id": "post", "at": [0, 0, 10], "shape": {"op": "cylinder", "r": 8, "h": 20}}],
+         "simulation": {"stress": [{"part": "base", "fixed": [{"box": [[-31, -16, -1], [-8, 16, 11]]}],
+          "loads": [{"at": {"box": [[20, -16, -1], [31, 16, 11]]}, "force": [0, 0, -20]}]}]}}
+        """.write(to: file, atomically: true, encoding: .utf8)
+        let stage = try await Stage(service, file)
+        let model = stage.model
+        model.set(.stress)
+        await stage.settle()
+        try require(model.note?.contains("No load touches") == true && model.strain == nil, "stress without a load: \(model.note ?? "nothing")")
+        let long = { model.scene.params.first { $0.name == "long" }! }
+        // Let go at once, so that the save overtakes the answer for the tried value.
+        model.attempt(long(), 60)
+        model.save(long())
+        await stage.settle()
+        try require(model.note == nil && model.strain != nil, "stress after the repair: \(model.note ?? "nothing") \(long())")
+
+        // Seen from above, the cut of the post hides the plate it stands on.
+        model.set(.section)
+        model.cut.axis = 1
+        model.cut.at = 0
+        (model.renderer!.camera.azimuth, model.renderer!.camera.elevation) = (0, 50)
+        let size = stage.view.bounds.size
+        var post = 0
+        for y in stride(from: 20.0, to: size.height, by: 7) {
+            for x in stride(from: 20.0, to: size.width, by: 7) {
+                guard let hit = model.renderer!.hit(CGPoint(x: x, y: y), in: size) else { continue }
+                // Where the ray meets the plane of the cut decides what is seen.
+                let eye = model.renderer!.camera.eye, ray = hit.at - eye
+                let met = eye + ray * (-eye.y / ray.y)
+                guard abs(met.x) < 7.9, met.z > 10.1, met.z < 29.9 else { continue }
+                post += 1
+                try require(hit.part == 1 && hit.face == -1 && simd_distance(hit.at, met) < 0.05, "the cut of the post at \(met) gives \(hit)")
+            }
+        }
+        try require(post > 50, "the cut of the post was not met: \(post)")
+        stage.close()
+    }
+
     static func opens(_ service: HelixDocumentService, _ folder: URL) async throws {
         for type in ["stl", "3mf", "step", "glb"] {
             let stage = try await Stage(service, folder.appendingPathComponent("made." + type))

@@ -77,7 +77,7 @@ import simd
     @Published private(set) var hidden: Set<String> = []
     @Published private(set) var report: [String: Any]?
     @Published private(set) var checking = false
-    @Published var load = 0 { didSet { if load != oldValue { strain = nil; refreshMode() } } }
+    @Published var load = 0 { didSet { if load != oldValue { (strain, note) = (nil, nil); refreshMode() } } }
     @Published var bend = true { didSet { relook() } }
     @Published private(set) var strain: Strain?
     @Published private(set) var playing = false
@@ -171,7 +171,8 @@ import simd
         let face = chosen.flatMap { hit in scene.parts[hit.part].faces.indices.contains(hit.face) ? scene.parts[hit.part].faces[hit.face] : nil }
         generation += 1
         scene = next
-        (strain, stress) = (nil, nil)
+        // What was said about the old shape may be wrong for this one.
+        (strain, stress, note) = (nil, nil, nil)
         meshes = Dictionary(next.parts.compactMap { part in part.mesh.map { (part.file, $0) } }, uniquingKeysWith: { a, _ in a })
         if !same {
             hidden = hidden.intersection(next.parts.map(\.id))
@@ -384,7 +385,7 @@ import simd
             note = nil
             relook()
         } catch {
-            if asked == generation, !closed { note = error.localizedDescription }
+            if asked == generation, load == self.load, !closed { note = error.localizedDescription }
         }
     }
 
@@ -453,7 +454,8 @@ import simd
                 if left > 0 { try await Task.sleep(for: .seconds(left)) }
             }
         } catch {
-            if !closed, !(error is CancellationError) { note = error.localizedDescription }
+            // A stopped run ends with whatever its last request made of that.
+            if !closed, !Task.isCancelled { note = error.localizedDescription }
         }
     }
 

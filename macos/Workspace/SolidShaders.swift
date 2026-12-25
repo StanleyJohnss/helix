@@ -231,4 +231,5 @@ fragment float4 shade_fragment(ShadeIn in [[stage_in]]) { return float4(exp(-max
 fragment uint2 pick_fragment(In in [[stage_in]], uint triangle [[primitive_id]], constant Part &part [[buffer(1)]]) {
     return uint2(part.id + 1, triangle);
 }
+fragment uint2 pick_cap_fragment(constant Part &part [[buffer(1)]]) { return uint2(part.id + 1, 0xffffffff); }
 """

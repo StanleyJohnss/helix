@@ -1,6 +1,6 @@
 //! Changes to a `.hcad` file: one value set in place, so that everything else
 //! in the text stays as it was written, and what differs between two versions.
-use crate::{Cache, Model, analyze::mass, model::Param};
+use crate::{Built, Cache, Model, analyze::mass, model::Param};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
@@ -113,7 +113,7 @@ fn setup(source: &str) -> Vec<(String, String, Value)> {
     let root: Value =
         serde_json::from_str(source.trim_start_matches('\u{feff}')).unwrap_or_default();
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-    let mut out = vec![];
+    let mut out: Vec<(String, String, Value)> = vec![];
     for joint in root["joints"].as_array().into_iter().flatten() {
         let label = format!("Joint {}", text(&joint["id"]));
         out.push((text(&joint["child"]), label, joint.clone()));
@@ -126,6 +126,15 @@ fn setup(source: &str) -> Vec<(String, String, Value)> {
     if !simulation["motion"].is_null() {
         let first = text(&root["parts"][0]["id"]);
         out.push((first, "Motion".into(), simulation["motion"].clone()));
+    }
+    // Names are optional, so those that repeat are told apart by their order.
+    let mut seen = BTreeMap::new();
+    for (_, label, _) in &mut out {
+        let count = seen.entry(label.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            *label = format!("{} ({count})", label.trim_end());
+        }
     }
     out
 }
@@ -167,32 +176,32 @@ pub fn compare(before: &str, after: &str) -> Result<Vec<Difference>> {
             });
         }
     }
-    let summary = |model: &Model| -> Result<Vec<(String, String, String)>> {
-        let built = model.build(&Cache::default())?;
-        Ok(model
-            .parts
-            .iter()
-            .zip(built.iter().zip(model.poses()))
-            .map(|(part, (b, pose))| {
-                let grams = mass(part, b.mesh.solid().volume, b.mesh.area());
-                let size = b
-                    .mesh
-                    .bounds()
-                    .size()
-                    .map(|v| format!("{v:.1}"))
-                    .join(" × ");
+    // A version that cannot be built is still compared, without sizes.
+    let builds = (
+        old.build(&Cache::default()).ok(),
+        new.build(&Cache::default()).ok(),
+    );
+    let (olds, news) = match &builds {
+        (Some(old), Some(new)) => (Some(old), Some(new)),
+        _ => (None, None),
+    };
+    let summary = |model: &Model, built: Option<&Vec<Built>>| -> Vec<(String, String, String)> {
+        (model.parts.iter().zip(model.poses()).enumerate())
+            .map(|(i, (part, pose))| {
+                let sizes = built.map_or(String::new(), |built| {
+                    let mesh = &built[i].mesh;
+                    let grams = mass(part, mesh.solid().volume, mesh.area());
+                    let size = mesh.bounds().size().map(|v| format!("{v:.1}")).join(" × ");
+                    format!("{size} mm, {grams:.1} g, ")
+                });
                 let place = [0, 1, 2].map(|i| number((pose.0[i][3] * 100.0).round() / 100.0));
-                let text = format!(
-                    "{size} mm, {grams:.1} g, {}, at {}",
-                    part.material.name,
-                    place.join(", ")
-                );
+                let text = format!("{sizes}{}, at {}", part.material.name, place.join(", "));
                 (part.id.clone(), part.name.clone(), text)
             })
-            .collect())
+            .collect()
     };
-    // A version that cannot be built still has its parameters compared.
-    if let (Ok(old), Ok(new)) = (summary(&old), summary(&new)) {
+    {
+        let (old, new) = (summary(&old, olds), summary(&new, news));
         for (id, name, text) in &new {
             let was = old.iter().find(|o| o.0 == *id);
             let shape = |model: &Model| {
@@ -316,5 +325,46 @@ mod tests {
             [("param=w", "w"), ("part=b", "b"), ("part=b", "Joint hinge")]
         );
         assert!(found[1].after.as_ref().unwrap().ends_with("shape changed"));
+    }
+
+    #[test]
+    fn cases_without_a_name_are_told_apart() {
+        let loads = |force: f64| {
+            format!(
+                r#"{{"schema_version": 1, "parts": [{{"id": "a", "shape": {{"op": "box", "size": [30, 20, 5]}}}}],
+ "simulation": {{"stress": [
+  {{"part": "a", "fixed": [{{"face": "left"}}], "loads": [{{"at": {{"face": "right"}}, "force": [0, 0, -5]}}]}},
+  {{"part": "a", "fixed": [{{"face": "left"}}], "loads": [{{"at": {{"face": "right"}}, "force": [0, 0, {force}]}}]}}]}}}}"#
+            )
+        };
+        assert!(compare(&loads(-50.0), &loads(-50.0)).unwrap().is_empty());
+        let found = compare(&loads(-50.0), &loads(-60.0)).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "Stress case (2)");
+        assert!(found[0].before.as_ref().unwrap().contains("-50"));
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_built_does_not_hide_the_others() {
+        let model = |height: f64, second: &str| {
+            format!(
+                r#"{{"schema_version": 1, "parts": [
+  {{"id": "a", "shape": {{"op": "box", "size": [30, 20, {height}]}}}},
+  {{"id": "b", "at": [0, 40, 0], "shape": {second}}},
+  {{"id": "c", "at": [0, 80, 0], "shape": {{"op": "box", "size": [20, 20, 5]}}}}]}}"#
+            )
+        };
+        let plain = r#"{"op": "box", "size": [20, 20, 5]}"#;
+        let broken = format!(r#"{{"op": "fillet", "r": 90, "edges": "vertical", "of": {plain}}}"#);
+        let broken = model(3.0, &broken);
+        assert!(
+            Model::parse(&broken)
+                .unwrap()
+                .build(&Cache::default())
+                .is_err()
+        );
+        let found = compare(&model(5.0, plain), &broken).unwrap();
+        let places: Vec<_> = found.iter().map(|d| d.at.as_str()).collect();
+        assert_eq!(places, ["part=a", "part=b"]);
     }
 }
