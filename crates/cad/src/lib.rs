@@ -11,12 +11,14 @@ pub mod fields;
 pub mod import;
 pub mod mesh;
 pub mod model;
+pub mod motion;
 pub mod picture;
 pub mod rays;
 pub mod shade;
 pub mod shapes;
 pub mod sketch;
 pub mod solid;
+pub mod stress;
 pub mod text;
 
 pub use eval::{Built, Cache};

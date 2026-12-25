@@ -100,6 +100,9 @@ pub struct Joint {
     /// Degrees or millimetres per second.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
+    /// What holds the joint still: N·mm, or N of a sliding one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub friction: Option<f64>,
     /// Index of the joint this one follows, and how much it moves per unit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub follows: Option<(usize, f64)>,
@@ -744,9 +747,14 @@ fn assembly(
         }
         let value = f.num_or("value", 0.0)?;
         let speed = f.try_num("speed")?;
+        let friction = f.try_num("friction")?;
         ensure!(
-            moves || (value == 0.0 && speed.is_none() && limits.is_none()),
-            "{path}: only revolute and prismatic joints have a value, limits or a speed."
+            friction.is_none_or(|friction| friction >= 0.0),
+            "{path}.friction: use 0 or more."
+        );
+        ensure!(
+            moves || (value == 0.0 && speed.is_none() && limits.is_none() && friction.is_none()),
+            "{path}: only revolute and prismatic joints have a value, limits, a speed or friction."
         );
         if let Some([low, high]) = limits {
             ensure!(
@@ -772,6 +780,7 @@ fn assembly(
             limits,
             value,
             speed,
+            friction,
             follows: None,
         });
         f.finish()?;

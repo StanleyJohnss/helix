@@ -16,3 +16,5 @@ base64.workspace = true
 quick-xml = "0.38"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 libm = "0.2"
+rapier3d-f64 = "0.36"
+rayon = "1"

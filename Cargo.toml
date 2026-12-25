@@ -20,6 +20,16 @@ base64 = "0.22"
 [profile.dev]
 debug = 0
 
+# Geometry and physics are over ten times slower without optimization.
+[profile.dev.package.helix-cad]
+opt-level = 2
+[profile.dev.package.manifold-rust]
+opt-level = 2
+[profile.dev.package.parry3d-f64]
+opt-level = 2
+[profile.dev.package.rapier3d-f64]
+opt-level = 2
+
 [package]
 name = "helix"
 version = "0.1.0"
