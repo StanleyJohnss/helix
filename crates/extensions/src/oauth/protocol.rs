@@ -287,7 +287,8 @@ pub struct Registration {
 
 impl Registration {
     fn new(id: String, secret: Option<String>, named: Option<&str>, issuer: &Issuer) -> Self {
-        let secret = secret.filter(|secret| !secret.is_empty());
+        // Some servers return a secret to a client that must not send one.
+        let secret = secret.filter(|secret| !secret.is_empty() && named != Some("none"));
         let offered = &issuer.token_endpoint_auth_methods_supported;
         let post = named.map_or_else(
             || {
@@ -385,6 +386,9 @@ pub struct Tokens {
 pub enum Failure {
     /// The authorization server no longer accepts this grant or client.
     Rejected(String),
+    /// A definite answer that does not end the grant. The same request would
+    /// be refused again.
+    Refused(anyhow::Error),
     /// Unreachable, overloaded or unclear. The grant may still be good.
     Other(anyhow::Error),
 }
@@ -401,7 +405,7 @@ impl From<Failure> for anyhow::Error {
             Failure::Rejected(code) => {
                 anyhow!("The authorization server refused sign-in ({code}).")
             }
-            Failure::Other(error) => error,
+            Failure::Refused(error) | Failure::Other(error) => error,
         }
     }
 }
@@ -427,12 +431,20 @@ pub async fn tokens(
         let code = known_error(reply["error"].as_str().unwrap_or_default());
         if matches!(
             code,
-            "invalid_grant" | "invalid_client" | "unauthorized_client"
+            "invalid_grant" | "invalid_client" | "unauthorized_client" | "bad_refresh_token"
         ) || status == reqwest::StatusCode::UNAUTHORIZED
         {
             return Err(Failure::Rejected(code.to_owned()));
         }
-        return Err(anyhow!("The authorization server returned {status} ({code}).").into());
+        let error = anyhow!("The authorization server returned {status} ({code}).");
+        let later = status.is_server_error()
+            || matches!(status.as_u16(), 408 | 425 | 429)
+            || matches!(code, "server_error" | "temporarily_unavailable");
+        return Err(if later {
+            Failure::Other(error)
+        } else {
+            Failure::Refused(error)
+        });
     }
     #[derive(Deserialize)]
     struct Reply {
@@ -489,6 +501,7 @@ pub fn known_error(code: &str) -> &'static str {
         "invalid_request",
         "invalid_client",
         "invalid_grant",
+        "bad_refresh_token",
         "unauthorized_client",
         "unsupported_grant_type",
         "unsupported_response_type",
@@ -541,6 +554,23 @@ mod tests {
             ]),
             Some(full)
         );
+    }
+
+    #[test]
+    fn a_client_named_public_sends_no_secret() -> Result<()> {
+        let issuer: Issuer = serde_json::from_value(json!({
+            "issuer":"https://a.example", "authorization_endpoint":"https://a.example/a",
+            "token_endpoint":"https://a.example/t"
+        }))?;
+        for (named, method) in [
+            (Some("none"), Method::None),
+            (Some("client_secret_post"), Method::ClientSecretPost),
+            (None, Method::ClientSecretBasic),
+        ] {
+            let client = Registration::new("id".into(), Some("s".into()), named, &issuer);
+            assert!(client.method == method, "{named:?}");
+        }
+        Ok(())
     }
 
     #[test]

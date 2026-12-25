@@ -140,14 +140,27 @@ impl Http {
                 status if status.is_redirection() && self.stay.load(Ordering::Relaxed) => bail!(
                     "The MCP server redirects to another address ({status}). Put the final address in mcp.json."
                 ),
-                _ => return Ok(response),
+                status => {
+                    // A handshake may be open to everyone and proves nothing.
+                    if status.is_success()
+                        && matches!(
+                            message["method"].as_str(),
+                            Some("tools/list" | "tools/call")
+                        )
+                        && let Authorization::User(access) = &self.authorization
+                    {
+                        let token = token.as_ref().map(|(token, _)| token.as_str());
+                        access.accepted(&self.endpoint, token);
+                    }
+                    return Ok(response);
+                }
             };
             if response.status() == StatusCode::FORBIDDEN {
                 if let (Authorization::User(access), Some(_), Some(asked)) =
                     (&self.authorization, &token, asked)
                     && asked.insufficient
                 {
-                    return Err(access.insufficient(asked.scope).await);
+                    return Err(access.insufficient(&self.endpoint, asked.scope).await);
                 }
                 return Ok(response);
             }
@@ -159,7 +172,7 @@ impl Http {
                     renewed = Some(access.renew(&self.endpoint, &token).await?);
                 }
                 (Authorization::User(access), Some((token, true))) => {
-                    return Err(access.refused(&token).await);
+                    return Err(access.refused(&self.endpoint, &token).await);
                 }
                 // Some servers answer the discovery probe this way and accept
                 // initialize. Let the usual negotiation decide.
@@ -167,7 +180,7 @@ impl Http {
                 (Authorization::User(access), None)
                     if self.challenge.is_some() || access.known(&self.endpoint).await =>
                 {
-                    return Err(access.required().await);
+                    return Err(access.required(&self.endpoint).await);
                 }
                 (Authorization::Project, None) if self.challenge.is_some() => bail!(
                     "This project server asks for sign-in. Helix signs in only to servers in the owner's own mcp.json."

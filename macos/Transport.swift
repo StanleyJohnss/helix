@@ -365,8 +365,8 @@ private final class LocalWire: @unchecked Sendable {
         // time to report its decision, especially for probes that use the plan.
         let seconds: Int = switch cmd {
         case "service.status": 2
-        case "provider.login", "gmail.login", "provider.probe": 600
-        case "provider.models", "provider.limits", "provider.select", "provider.logout", "gmail.logout": 150
+        case "provider.login", "gmail.login", "mcp.login", "provider.probe": 600
+        case "provider.models", "provider.limits", "provider.select", "provider.logout", "gmail.logout", "mcp.logout": 150
         case "broker.next": 10
         default: 45
         }

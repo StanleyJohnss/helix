@@ -79,7 +79,10 @@ impl Owner {
     }
 
     async fn sign_in(&mut self) -> Result<Option<bool>> {
-        let retired = self.sign_ins.login("files").await?;
+        let retired = self
+            .sign_ins
+            .login("files", &CancellationToken::new())
+            .await?;
         self.pool.release_server("files").await;
         Ok(retired.revoke().await)
     }
@@ -222,7 +225,7 @@ async fn a_rejected_renewal_ends_the_sign_in_without_retries() -> Result<()> {
     owner.sign_in().await?;
     owner.call("run").await?;
     server.expire();
-    server.change(|b| b.refresh_rejected = true);
+    server.change(|b| b.refuse_refresh = Some(("400 Bad Request", "invalid_grant")));
     for _ in 0..3 {
         let error = text(owner.call("run").await);
         assert!(error.contains("sign in under Settings"), "{error}");
@@ -234,7 +237,7 @@ async fn a_rejected_renewal_ends_the_sign_in_without_retries() -> Result<()> {
     assert_eq!(owner.state().await?, "expired");
 
     // Renewed, and the server refuses the new token too.
-    server.change(|b| b.refresh_rejected = false);
+    server.change(|b| b.refuse_refresh = None);
     owner.sign_in().await?;
     server.forget();
     let expiring = server.clone();
@@ -248,7 +251,128 @@ async fn a_rejected_renewal_ends_the_sign_in_without_retries() -> Result<()> {
         assert!(text(owner.call("run").await).contains("sign in"));
     }
     refuse_all.abort();
+    let _ = refuse_all.await;
     assert_eq!(server.grants("refresh_token"), 1);
+    assert_eq!(owner.state().await?, "expired");
+
+    // The trouble passes. The same token works and the sign-in is healthy.
+    server.readmit("access-secret-3");
+    owner.call("run").await?;
+    assert_eq!(owner.state().await?, "signed_in");
+    server.expire();
+    owner.call("run").await?;
+    assert_eq!(server.grants("refresh_token"), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_renewal_is_shared_and_leads_to_a_new_sign_in() -> Result<()> {
+    let server = Server::start().await?;
+    let mut owner = Owner::new(http(server.url()))?;
+    // GitHub answers this way.
+    owner.sign_in().await?;
+    server.change(|b| b.refuse_refresh = Some(("200 OK", "bad_refresh_token")));
+    server.expire();
+    assert!(text(owner.call("run").await).contains("sign in under Settings"));
+    assert_eq!(owner.state().await?, "expired");
+    assert!(!owner.stored().contains("access-secret"));
+
+    // A server that is down keeps the sign-in, one that says no does not.
+    for (status, code, state) in [
+        ("503 Service Unavailable", "server_error", "signed_in"),
+        ("400 Bad Request", "invalid_target", "expired"),
+    ] {
+        owner.sign_in().await?;
+        for run in ["a", "b", "c"] {
+            owner.call(run).await?;
+        }
+        server.change(|b| b.refuse_refresh = Some((status, code)));
+        server.expire();
+        server.forget();
+        let calls = ["a", "b", "c"].map(|run| tokio::spawn(owner.call(run)));
+        for call in calls {
+            let error = text(call.await?);
+            assert!(error.contains("Could not renew"), "{error}");
+            assert_eq!(error.contains("under Settings"), state == "expired");
+        }
+        assert_eq!(server.grants("refresh_token"), 1, "{code}");
+        assert_eq!(owner.state().await?, state);
+    }
+    Ok(())
+}
+
+/// A Keychain whose prompt nobody answers until the sender is gone.
+struct Prompt(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl Vault for Prompt {
+    fn load(&self) -> Result<Option<Vec<u8>>> {
+        let _ = self.0.lock().unwrap().recv();
+        Ok(None)
+    }
+
+    fn save(&self, _: Option<&[u8]>) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_keychain_prompt_does_not_hold_up_servers_without_sign_in() -> Result<()> {
+    let server = Server::start().await?;
+    server.change(|b| b.protected = false);
+    let mut owner = Owner::new(http(server.url()))?;
+    let (answer, prompt) = std::sync::mpsc::channel();
+    let vault = Arc::new(Prompt(std::sync::Mutex::new(prompt)));
+    owner.sign_ins = SignIns::with(&owner.root, vault, |_| Ok(()));
+
+    // Without servers there is nothing to ask the Keychain about.
+    fs::write(
+        owner.root.join("extensions/mcp.json"),
+        r#"{"mcpServers":{}}"#,
+    )?;
+    let status = timeout(Duration::from_secs(2), owner.sign_ins.status()).await??;
+    assert_eq!(status, json!({"servers":[]}));
+
+    owner.configure(http(server.url()))?;
+    timeout(Duration::from_secs(8), owner.call("run")).await??;
+    server.change(|b| b.protected = true);
+    let error = text(timeout(Duration::from_secs(2), owner.call("run")).await?);
+    assert!(error.contains("Keychain"), "{error}");
+    drop(answer);
+    assert_eq!(owner.state().await?, "signed_out");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_stops_the_wait_but_not_an_approved_sign_in() -> Result<()> {
+    let server = Server::start().await?;
+    let mut owner = Owner::new(http(server.url()))?;
+    let approving = owner.sign_ins.clone();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    owner.sign_ins = SignIns::with(&owner.root, owner.vault.clone(), move |_| {
+        stop.cancel();
+        Ok(())
+    });
+    let error = text(owner.sign_ins.login("files", &cancel).await);
+    assert!(error.contains("cancelled"), "{error}");
+    assert!(server.seen("/token").is_empty());
+
+    owner.sign_ins = approving;
+    let hold = Arc::new(Notify::new());
+    server.change(|b| b.hold_refresh = Some(hold.clone()));
+    let (sign_ins, cancel) = (owner.sign_ins.clone(), CancellationToken::new());
+    let stop = cancel.clone();
+    let login = tokio::spawn(async move { sign_ins.login("files", &stop).await.map(drop) });
+    timeout(Duration::from_secs(5), async {
+        while server.seen("/token").is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    cancel.cancel();
+    hold.notify_one();
+    login.await??;
+    assert_eq!(owner.state().await?, "signed_in");
     Ok(())
 }
 
@@ -348,7 +472,13 @@ async fn a_token_goes_only_to_the_address_it_was_issued_for() -> Result<()> {
             .await,
     );
     assert!(error.contains("project server"), "{error}");
-    assert!(owner.sign_ins.login("copy").await.is_err());
+    assert!(
+        owner
+            .sign_ins
+            .login("copy", &CancellationToken::new())
+            .await
+            .is_err()
+    );
     for request in server.seen("/mcp").iter().chain(&other.seen("/mcp")) {
         assert!(!request.headers.contains("authorization"));
     }
@@ -378,7 +508,7 @@ async fn a_token_goes_only_to_the_address_it_was_issued_for() -> Result<()> {
             .all(|s| s.headers.contains("authorization: Bearer mine\r\n"))
     );
     assert!(server.seen("/token").is_empty());
-    assert!(text(owner.sign_ins.login("files").await).contains("Authorization header"));
+    assert!(text(owner.sign_in().await).contains("Authorization header"));
     Ok(())
 }
 
@@ -428,12 +558,31 @@ async fn a_cancelled_call_does_not_lose_a_renewed_sign_in() -> Result<()> {
     assert_eq!(server.grants("refresh_token"), 1);
     assert_eq!(server.executed(), 2);
 
+    // Stopping the service waits until a renewed sign-in is stored.
+    server.change(|b| b.hold_refresh = Some(hold.clone()));
+    server.expire();
+    let cancel = CancellationToken::new();
+    let pending = tokio::spawn(owner.request("run", call("files"), cancel.clone()));
+    timeout(Duration::from_secs(5), async {
+        while server.grants("refresh_token") == 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    cancel.cancel();
+    assert!(pending.await?.is_err());
+    let settled = timeout(Duration::from_millis(100), owner.sign_ins.settle()).await;
+    assert!(settled.is_err());
+    hold.notify_one();
+    drop(timeout(Duration::from_secs(5), owner.sign_ins.settle()).await?);
+    assert!(owner.stored().contains("refresh-secret-3"));
+
     // Signing out while a renewal is on its way leaves no live token behind.
     server.change(|b| b.hold_refresh = Some(hold.clone()));
     server.expire();
     let pending = tokio::spawn(owner.call("run"));
     timeout(Duration::from_secs(5), async {
-        while server.grants("refresh_token") == 1 {
+        while server.grants("refresh_token") == 2 {
             tokio::task::yield_now().await;
         }
     })
@@ -442,7 +591,7 @@ async fn a_cancelled_call_does_not_lose_a_renewed_sign_in() -> Result<()> {
     assert!(pending.await?.is_err());
     hold.notify_one();
     timeout(Duration::from_secs(5), async {
-        while server.accepts("refresh-secret-3") || server.accepts("access-secret-3") {
+        while server.accepts("refresh-secret-4") || server.accepts("access-secret-4") {
             tokio::task::yield_now().await;
         }
     })
@@ -507,6 +656,19 @@ async fn sign_in_stops_at_details_that_do_not_match() -> Result<()> {
     }
     assert!(owner.stored().is_empty());
 
+    // A long list of authorization servers does not mean a long wait.
+    let mut many: Vec<_> = (1..9).map(|n| format!("{}/{n}", server.origin)).collect();
+    many.push(server.origin.clone());
+    server.change(|b| b.authorization_servers = Some(many));
+    assert!(text(owner.sign_in().await).contains("does not say where"));
+    let asked = |n| {
+        server
+            .seen(&format!("/.well-known/oauth-authorization-server/{n}"))
+            .len()
+    };
+    assert_eq!((asked(1), asked(3), asked(4)), (1, 1, 0));
+    server.change(reset);
+
     server.change(|b| b.protected = false);
     assert!(text(owner.sign_in().await).contains("works without sign-in"));
     Ok(())
@@ -537,6 +699,26 @@ async fn a_client_from_the_configuration_replaces_registration() -> Result<()> {
             .headers
             .contains("authorization: Basic bXkrYXBwOnMlM0Ex")
     );
+    owner.call("run").await?;
+
+    // The same client signs in again while a renewal is on its way. Revoking
+    // the late token could end the new sign-in.
+    let hold = Arc::new(Notify::new());
+    server.change(|b| b.hold_refresh = Some(hold.clone()));
+    server.expire();
+    let pending = tokio::spawn(owner.call("run"));
+    timeout(Duration::from_secs(5), async {
+        while server.grants("refresh_token") == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    server.change(|b| b.hold_refresh = None);
+    owner.sign_in().await?;
+    assert!(pending.await?.is_err());
+    hold.notify_one();
+    drop(timeout(Duration::from_secs(5), owner.sign_ins.settle()).await?);
+    assert!(server.seen("/revoke").is_empty());
     owner.call("run").await?;
 
     owner.configure(json!({"url":server.url(),"oauth":"off"}))?;

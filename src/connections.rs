@@ -21,10 +21,7 @@ pub async fn command(app: &App, op: &str, a: &Value) -> Result<Value> {
                 ensure!(!logins.contains_key(LOGIN), "Sign-in already in progress");
                 logins.insert(LOGIN.to_owned(), token.clone());
             }
-            let result = tokio::select! {
-                _ = token.cancelled() => Err(anyhow::anyhow!("Sign-in cancelled.")),
-                result = app.sign_ins.login(server) => result,
-            };
+            let result = app.sign_ins.login(server, &token).await;
             app.login.lock().remove(LOGIN);
             result?
         }

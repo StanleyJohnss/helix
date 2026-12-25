@@ -46,7 +46,10 @@ pub struct Behavior {
     pub iss: Option<String>,
     /// Replaces `resource` in the resource metadata.
     pub resource: Option<String>,
-    pub refresh_rejected: bool,
+    /// Replaces the list in the resource metadata.
+    pub authorization_servers: Option<Vec<String>>,
+    /// Status and error code for every renewal.
+    pub refuse_refresh: Option<(&'static str, &'static str)>,
     /// Hold token requests until notified.
     pub hold_refresh: Option<Arc<Notify>>,
     /// Read a tools/call and drop the connection without a reply.
@@ -68,7 +71,8 @@ impl Default for Behavior {
             issuer: None,
             iss: None,
             resource: None,
-            refresh_rejected: false,
+            authorization_servers: None,
+            refuse_refresh: None,
             hold_refresh: None,
             drop_call: false,
             hold_call: false,
@@ -152,6 +156,11 @@ impl Server {
         self.grants.lock().unwrap().access.clear();
     }
 
+    pub fn readmit(&self, token: &str) {
+        let mut grants = self.grants.lock().unwrap();
+        grants.access.insert(token.to_owned());
+    }
+
     pub fn accepts(&self, token: &str) -> bool {
         let grants = self.grants.lock().unwrap();
         grants.access.contains(token) || grants.refresh.contains(token)
@@ -227,10 +236,11 @@ impl Server {
         match seen.path.as_str() {
             "/mcp" => self.mcp(seen).await,
             "/meta" if self.behavior.lock().unwrap().protected => {
-                let resource = self.behavior.lock().unwrap().resource.clone();
-                json(
-                    json!({"resource":resource.unwrap_or_else(|| self.url()),"authorization_servers":[origin]}),
-                )
+                let behavior = self.behavior.lock().unwrap();
+                let resource = behavior.resource.clone().unwrap_or_else(|| self.url());
+                let servers = behavior.authorization_servers.clone();
+                let servers = servers.unwrap_or_else(|| vec![origin.clone()]);
+                json(json!({"resource":resource,"authorization_servers":servers}))
             }
             "/.well-known/oauth-authorization-server"
                 if self.behavior.lock().unwrap().protected =>
@@ -272,9 +282,9 @@ impl Server {
                 ))
             }
             "/token" => {
-                let (rejected, hold) = {
+                let (refused, hold) = {
                     let behavior = self.behavior.lock().unwrap();
-                    (behavior.refresh_rejected, behavior.hold_refresh.clone())
+                    (behavior.refuse_refresh, behavior.hold_refresh.clone())
                 };
                 if seen.field("grant_type")? == "authorization_code" {
                     let verifier = seen.field("code_verifier")?;
@@ -283,13 +293,21 @@ impl Server {
                     if seen.field("code")? != "the-code" || challenge != expected {
                         return refuse("invalid_grant");
                     }
-                    return json(self.issue());
+                    let reply = self.issue();
+                    if let Some(hold) = hold {
+                        hold.notified().await;
+                    }
+                    return json(reply);
+                }
+                if let Some((status, code)) = refused {
+                    let body = json!({"error":code}).to_string();
+                    return Some((status, String::new(), body));
                 }
                 let known = {
                     let mut grants = self.grants.lock().unwrap();
                     grants.refresh.remove(&seen.field("refresh_token")?)
                 };
-                if rejected || !known {
+                if !known {
                     return refuse("invalid_grant");
                 }
                 let reply = self.issue();

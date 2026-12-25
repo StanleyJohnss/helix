@@ -10,7 +10,10 @@ mod vault;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as MapLock},
+    sync::{
+        Arc, Mutex as MapLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -19,8 +22,8 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Mutex, OwnedMutexGuard},
-    time::Instant,
+    sync::{Mutex, OwnedMutexGuard, RwLock},
+    time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -31,8 +34,10 @@ use crate::{
 };
 use callback::Callback;
 pub(crate) use protocol::{Challenge, bearer, challenge};
-use protocol::{Failure, Registration, Tokens, now};
+use protocol::{Failure, Issuer, Registration, Tokens, now};
 pub use vault::{Memory, Vault};
+
+const UNREADABLE: &str = "Could not read MCP sign-ins from Keychain.";
 
 type Browser = Box<dyn Fn(&Url) -> Result<()> + Send + Sync>;
 
@@ -50,13 +55,31 @@ struct Record {
     tokens: Option<Tokens>,
 }
 
-/// What a server refused, until the owner signs in again.
+/// What the server at one address refused.
 #[derive(Default)]
 struct Refusal {
+    /// It asked for a sign-in when there was none to send.
+    required: bool,
     /// Scopes for the operation it refused.
     scope: Option<String>,
-    /// An access token it refused straight after issue. Do not renew again.
+    /// An access token that did not work and that a renewal did not help.
+    /// Cleared when the server accepts it after all.
     token: Option<String>,
+}
+
+/// A renewal that just failed, for the calls that waited for it.
+struct Failed {
+    token: String,
+    at: Instant,
+    error: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cause {
+    /// The token is about to expire or has expired.
+    Expiry,
+    /// The server answered 401.
+    Refusal,
 }
 
 #[derive(Default)]
@@ -64,7 +87,8 @@ struct State {
     loaded: bool,
     failed: Option<Instant>,
     records: BTreeMap<String, Record>,
-    refusals: HashMap<String, Refusal>,
+    /// By server name and URL.
+    refusals: HashMap<(String, String), Refusal>,
 }
 
 /// Settings owns `login`, `logout` and `status`. They are not model actions.
@@ -73,8 +97,13 @@ pub struct SignIns {
     vault: Arc<dyn Vault>,
     browser: Browser,
     state: Arc<Mutex<State>>,
-    login: Mutex<()>,
-    renewals: MapLock<HashMap<String, Arc<Mutex<()>>>>,
+    // Requests do not wait again for a Keychain that kept one waiting.
+    slow: AtomicBool,
+    login: Arc<Mutex<()>>,
+    renewals: MapLock<HashMap<String, Arc<Mutex<Option<Failed>>>>>,
+    // Held for reading while a grant is on its way from the authorization
+    // server to the Keychain.
+    storing: Arc<RwLock<()>>,
     // Cancelled on sign-out and account change. Sessions and calls under the
     // previous sign-in end with it.
     epochs: MapLock<HashMap<String, CancellationToken>>,
@@ -120,14 +149,15 @@ impl SignIns {
             vault,
             browser: Box::new(browser),
             state: Arc::default(),
-            login: Mutex::default(),
+            slow: AtomicBool::default(),
+            login: Arc::default(),
             renewals: MapLock::default(),
+            storing: Arc::default(),
             epochs: MapLock::default(),
         })
     }
 
     async fn state(&self) -> Result<OwnedMutexGuard<State>> {
-        const UNREADABLE: &str = "Could not read MCP sign-ins from Keychain.";
         let mut state = self.state.clone().lock_owned().await;
         if state.loaded {
             return Ok(state);
@@ -157,6 +187,25 @@ impl SignIns {
         .await?
     }
 
+    /// For requests. Most servers need no sign-in, so an open Keychain prompt
+    /// holds one up for a few seconds only. Reading goes on in the background.
+    async fn glance(&self) -> Option<OwnedMutexGuard<State>> {
+        let patience = if self.slow.load(Ordering::Relaxed) {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_secs(3)
+        };
+        let state = timeout(patience, self.state()).await;
+        self.slow.store(state.is_err(), Ordering::Relaxed);
+        state.ok()?.ok()
+    }
+
+    /// Wait until every token already issued is stored. No new renewal starts
+    /// while the result is held.
+    pub async fn settle(&self) -> impl Drop + use<> {
+        self.storing.clone().write_owned().await
+    }
+
     // The lock moves with the Keychain write. A cancelled caller cannot leave
     // memory ahead of the Keychain or let a late renewal restore a sign-in.
     async fn save(
@@ -184,7 +233,7 @@ impl SignIns {
                 state.records = records;
             }
             if saved.is_ok() && change == Change::Account {
-                state.refusals.remove(&name);
+                state.refusals.retain(|(server, _), _| *server != name);
                 let mut epochs = owner.epochs.lock().unwrap();
                 if let Some(previous) = epochs.insert(name, CancellationToken::new()) {
                     previous.cancel();
@@ -225,6 +274,10 @@ impl SignIns {
                 .and_then(|url| Ok(Url::parse(&url)?));
             urls.insert(name.clone(), url);
         }
+        // Nothing to show is no reason for a Keychain prompt.
+        if servers.is_empty() && !self.state.try_lock().is_ok_and(|state| state.loaded) {
+            return Ok(json!({"servers":[]}));
+        }
         let state = self.state().await?;
         let mut rows = vec![];
         for (name, server) in &servers {
@@ -233,14 +286,22 @@ impl SignIns {
                 Err(_) => (None, "unavailable"),
                 Ok(url) => {
                     let current = record.filter(|record| record.url == url.as_str());
-                    let refused = state.refusals.contains_key(name);
+                    let refusal = state.refusals.get(&(name.clone(), url.to_string()));
+                    let works = |tokens: &Tokens| {
+                        refusal.is_none_or(|refusal| {
+                            refusal.scope.is_none()
+                                && refusal.token.as_ref() != Some(&tokens.access)
+                        })
+                    };
                     let status = if server.own_authorization() {
                         "header"
                     } else {
                         match current {
-                            Some(record) if record.tokens.is_some() && !refused => "signed_in",
+                            Some(record) if record.tokens.as_ref().is_some_and(works) => {
+                                "signed_in"
+                            }
                             Some(_) => "expired",
-                            None if refused => "required",
+                            None if refusal.is_some() => "required",
                             None => "signed_out",
                         }
                     };
@@ -261,11 +322,33 @@ impl SignIns {
 
     /// Runs the authorization code flow in the owner's browser. The caller
     /// closes the server's sessions, then revokes the returned sign-in.
-    pub async fn login(self: &Arc<Self>, name: &str) -> Result<Retired> {
-        let _turn = self
+    pub async fn login(
+        self: &Arc<Self>,
+        name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Retired> {
+        let turn = self
             .login
-            .try_lock()
+            .clone()
+            .try_lock_owned()
             .map_err(|_| anyhow!("Another MCP sign-in is in progress."))?;
+        let approval = tokio::select! {
+            biased;
+            approval = self.approval(name) => approval?,
+            _ = cancel.cancelled() => bail!("Sign-in cancelled."),
+        };
+        // The owner approved and the server may issue tokens from here on.
+        // Finish, so that none of them is left without a place in Settings.
+        let (owner, name) = (self.clone(), name.to_owned());
+        tokio::spawn(async move {
+            let _turn = turn;
+            let _storing = owner.storing.read().await;
+            owner.exchange(&name, approval).await
+        })
+        .await?
+    }
+
+    async fn approval(&self, name: &str) -> Result<Approval> {
         let root = self.root.clone();
         let server = tokio::task::spawn_blocking(move || config::user_http_servers(&root))
             .await??
@@ -283,42 +366,16 @@ impl SignIns {
             let state = self.state().await?;
             let refused = state
                 .refusals
-                .get(name)
+                .get(&(name.to_owned(), url.to_string()))
                 .and_then(|refusal| refusal.scope.clone());
             (state.records.get(name).cloned(), refused)
         };
         let advertised = challenge.as_ref().and_then(|c| c.metadata.as_deref());
-        let found = protocol::resource(&url, advertised).await?;
-        let (resource, mut issuers, supported) = match found {
-            Some(found) => (
-                found.resource,
-                found.authorization_servers,
-                found.scopes_supported,
-            ),
-            None => (protocol::canonical(&url), vec![], vec![]),
-        };
-        // Protocol 2025-03-26 has no resource metadata. There the server's
-        // origin is the authorization server.
-        let origin = url.origin().ascii_serialization();
-        if issuers.is_empty() {
-            issuers = vec![origin.clone(), format!("{origin}/")];
-        }
-        let mut issuer = None;
-        let mut problem = None;
-        for address in &issuers {
-            match protocol::issuer(address, &url).await {
-                Ok(Some(details)) => {
-                    issuer = Some(details);
-                    break;
-                }
-                Ok(None) => (),
-                Err(error) => problem = Some(error),
-            }
-        }
+        let (resource, supported, issuer) =
+            timeout(Duration::from_secs(45), discover(&url, advertised))
+                .await
+                .with_context(|| format!("{name} took too long to say where to sign in."))??;
         let Some(issuer) = issuer else {
-            if let Some(problem) = problem {
-                return Err(problem);
-            }
             return match outcome {
                 Ok(()) if challenge.is_none() => Err(anyhow!("{name} works without sign-in.")),
                 Err(error) if challenge.is_none() => {
@@ -394,28 +451,38 @@ impl SignIns {
                 issuer.authorization_response_iss_parameter_supported,
             )
             .await?;
+        Ok(Approval {
+            record: Record {
+                url: url.into(),
+                resource,
+                issuer: issuer.issuer,
+                token_endpoint: issuer.token_endpoint,
+                revocation_endpoint: issuer.revocation_endpoint,
+                registration,
+                scope,
+                tokens: None,
+            },
+            code,
+            verifier,
+            redirect,
+        })
+    }
+
+    async fn exchange(self: &Arc<Self>, name: &str, approval: Approval) -> Result<Retired> {
+        let mut record = approval.record;
         let tokens = protocol::tokens(
-            &issuer.token_endpoint,
-            &registration,
+            &record.token_endpoint,
+            &record.registration,
             &[
                 ("grant_type", "authorization_code"),
-                ("code", &code),
-                ("code_verifier", &verifier),
-                ("redirect_uri", &redirect),
-                ("resource", &resource),
+                ("code", &approval.code),
+                ("code_verifier", &approval.verifier),
+                ("redirect_uri", &approval.redirect),
+                ("resource", &record.resource),
             ],
         )
         .await?;
-        let record = Record {
-            url: url.into(),
-            resource,
-            issuer: issuer.issuer,
-            token_endpoint: issuer.token_endpoint,
-            revocation_endpoint: issuer.revocation_endpoint,
-            registration,
-            scope,
-            tokens: Some(tokens),
-        };
+        record.tokens = Some(tokens);
         let state = self.state().await?;
         let old = state.records.get(name).cloned().filter(|old| {
             // Some servers revoke everything a client holds for the account,
@@ -441,6 +508,7 @@ impl SignIns {
         access: Access,
         url: String,
         rejected: String,
+        cause: Cause,
     ) -> Result<String> {
         let name = &access.name;
         let turn = self
@@ -451,24 +519,40 @@ impl SignIns {
             .or_default()
             .clone();
         // One renewal at a time. Whoever waited here finds the new token.
-        let _turn = turn.lock().await;
+        let mut turn = turn.lock().await;
+        let _storing = self.storing.read().await;
         let mut record = {
             let state = self.state().await?;
             access.check()?;
+            // They share its failure too, instead of each trying in turn.
+            if let Some(failed) = &*turn
+                && failed.token == rejected
+                && failed.at.elapsed() < Duration::from_secs(5)
+            {
+                bail!(failed.error.clone());
+            }
             let Some(record) = state.records.get(name).filter(|record| record.url == url) else {
                 bail!(access.missing());
             };
-            let refused = state
-                .refusals
-                .get(name)
-                .is_some_and(|refusal| refusal.token.as_ref() == Some(&rejected));
+            // Renewing did not help with this token before. Once it expires,
+            // a new one is due in any case.
+            let futile = |tokens: &Tokens| {
+                cause == Cause::Refusal
+                    && !past(tokens.expires)
+                    && state
+                        .refusals
+                        .get(&(name.clone(), url.clone()))
+                        .is_some_and(|refusal| refusal.token.as_ref() == Some(&rejected))
+            };
             match &record.tokens {
                 Some(tokens) if tokens.access != rejected => return Ok(tokens.access.clone()),
-                Some(_) if !refused => record.clone(),
+                Some(tokens) if !futile(tokens) => record.clone(),
                 _ => bail!(access.missing()),
             }
         };
-        let refresh = record.tokens.take().and_then(|tokens| tokens.refresh);
+        let old = record.tokens.take();
+        let expired = old.as_ref().is_some_and(|tokens| past(tokens.expires));
+        let refresh = old.and_then(|tokens| tokens.refresh);
         let renewed = match &refresh {
             None => Err(Failure::Rejected(String::new())),
             Some(refresh) => {
@@ -494,21 +578,102 @@ impl SignIns {
             // Keep the record without its tokens. Settings then says that the
             // sign-in ended instead of that there never was one.
             Err(Failure::Rejected(_)) => Err(anyhow!(access.missing())),
-            Err(Failure::Other(error)) => {
-                bail!("Could not renew the sign-in for {name}. {error}");
+            Err(failure) => {
+                let definite = matches!(failure, Failure::Refused(_));
+                let mut error = format!(
+                    "Could not renew the sign-in for {name}. {}",
+                    anyhow::Error::from(failure)
+                );
+                // The old token is of no use either. Offer a new sign-in.
+                if definite && (expired || cause == Cause::Refusal) {
+                    error = format!("{error} {}", access.missing());
+                    let mut state = self.state().await?;
+                    access.check()?;
+                    state.refusal(name, &url).token = Some(rejected.clone());
+                }
+                *turn = Some(Failed {
+                    token: rejected,
+                    at: Instant::now(),
+                    error: error.clone(),
+                });
+                bail!(error);
             }
         };
         let state = self.state().await?;
         if let Err(changed) = access.check() {
-            // The owner signed out meanwhile. The new token must not outlive that.
+            // The owner signed out meanwhile. The new token must not outlive
+            // that. If the owner signed in again with the same client, some
+            // servers would end the new sign-in with it.
+            let shared = state.records.get(name).is_some_and(|current| {
+                current.issuer == record.issuer && current.registration.id == record.registration.id
+            });
             drop(state);
-            let _ = Retired(Some(record)).revoke().await;
+            if !shared {
+                let _ = Retired(Some(record)).revoke().await;
+            }
             return Err(changed);
         }
         self.save(state, name, Some(record), Change::Renewal)
             .await?;
         result
     }
+}
+
+impl State {
+    fn refusal(&mut self, name: &str, url: &str) -> &mut Refusal {
+        self.refusals
+            .entry((name.to_owned(), url.to_owned()))
+            .or_default()
+    }
+
+    fn token(&self, name: &str, url: &str) -> Option<&Tokens> {
+        self.records
+            .get(name)
+            .filter(|record| record.url == url)
+            .and_then(|record| record.tokens.as_ref())
+    }
+}
+
+/// What the browser returned, ready to exchange for tokens.
+struct Approval {
+    record: Record,
+    code: String,
+    verifier: String,
+    redirect: String,
+}
+
+fn past(time: Option<u64>) -> bool {
+    time.is_some_and(|at| at <= now())
+}
+
+/// The resource to name, its scopes and the first usable authorization server.
+async fn discover(
+    url: &Url,
+    advertised: Option<&str>,
+) -> Result<(String, Vec<String>, Option<Issuer>)> {
+    let (resource, mut issuers, supported) = match protocol::resource(url, advertised).await? {
+        Some(found) => (
+            found.resource,
+            found.authorization_servers,
+            found.scopes_supported,
+        ),
+        None => (protocol::canonical(url), vec![], vec![]),
+    };
+    // Protocol 2025-03-26 has no resource metadata. There the server's
+    // origin is the authorization server.
+    let origin = url.origin().ascii_serialization();
+    if issuers.is_empty() {
+        issuers = vec![origin.clone(), format!("{origin}/")];
+    }
+    let mut problem = None;
+    for address in issuers.iter().take(3) {
+        match protocol::issuer(address, url).await {
+            Ok(Some(issuer)) => return Ok((resource, supported, Some(issuer))),
+            Ok(None) => (),
+            Err(error) => problem = Some(error),
+        }
+    }
+    problem.map_or(Ok((resource, supported, None)), Err)
 }
 
 #[derive(PartialEq)]
@@ -627,39 +792,57 @@ impl Access {
     pub async fn token(&self, url: &Url) -> Result<Option<String>> {
         // Without the Keychain go on as if signed out. Most servers need no
         // sign-in, and `required` reports the problem for one that does.
-        let Ok(state) = self.owner.state().await else {
+        let Some(state) = self.owner.glance().await else {
             return Ok(None);
         };
         self.check()?;
-        let Some(tokens) = state
-            .records
-            .get(&self.name)
-            .filter(|record| record.url == url.as_str())
-            .and_then(|record| record.tokens.clone())
-        else {
+        let Some(tokens) = state.token(&self.name, url.as_str()).cloned() else {
             return Ok(None);
         };
         drop(state);
-        let past = |time: Option<u64>| time.is_some_and(|at| at <= now());
         if tokens.refresh.is_none() || !past(tokens.renew) {
             return Ok(Some(tokens.access));
         }
-        match self.renew(url, &tokens.access).await {
+        match self.spawn(url, &tokens.access, Cause::Expiry).await {
             Err(_) if !past(tokens.expires) => Ok(Some(tokens.access)),
             result => result.map(Some),
         }
     }
 
+    /// A replacement for a token that the server refused.
+    pub async fn renew(&self, url: &Url, rejected: &str) -> Result<String> {
+        self.spawn(url, rejected, Cause::Refusal).await
+    }
+
     /// Finishes on its own once started. A cancelled call must not lose the
     /// answer, because the old refresh token may already be spent.
-    pub async fn renew(&self, url: &Url, rejected: &str) -> Result<String> {
+    async fn spawn(&self, url: &Url, rejected: &str, cause: Cause) -> Result<String> {
         let (owner, access) = (self.owner.clone(), self.clone());
-        tokio::spawn(owner.renew(access, url.to_string(), rejected.to_owned())).await?
+        tokio::spawn(owner.renew(access, url.to_string(), rejected.to_owned(), cause)).await?
+    }
+
+    /// The server ran a request. It has no complaint about this token, or
+    /// about having none.
+    pub fn accepted(&self, url: &Url, token: Option<&str>) {
+        // A busy state means another request is close behind. Do not wait.
+        if let Ok(mut state) = self.owner.state.try_lock()
+            && !state.refusals.is_empty()
+            && self.check().is_ok()
+        {
+            let refusal = state.refusal(&self.name, url.as_str());
+            refusal.required = false;
+            if refusal.token.as_deref() == token {
+                refusal.token = None;
+            }
+            state
+                .refusals
+                .retain(|_, r| r.required || r.token.is_some() || r.scope.is_some());
+        }
     }
 
     /// Whether the owner ever signed in at this address.
     pub async fn known(&self, url: &Url) -> bool {
-        self.owner.state().await.is_ok_and(|state| {
+        self.owner.glance().await.is_some_and(|state| {
             state
                 .records
                 .get(&self.name)
@@ -668,22 +851,31 @@ impl Access {
     }
 
     /// The server wants a sign-in and there is none to send.
-    pub async fn required(&self) -> anyhow::Error {
-        match self.owner.state().await {
-            Ok(mut state) => {
-                state.refusals.entry(self.name.clone()).or_default();
-                anyhow!(self.missing())
-            }
-            Err(error) => error,
+    pub async fn required(&self, url: &Url) -> anyhow::Error {
+        let Some(mut state) = self.owner.glance().await else {
+            return anyhow!(
+                "{UNREADABLE} Allow Helix to use its Keychain item if macOS asks, then try again."
+            );
+        };
+        if self.check().is_ok() {
+            state.refusal(&self.name, url.as_str()).required = true;
         }
+        anyhow!(self.missing())
     }
 
     /// A token fresh from the authorization server was refused as well.
-    pub async fn refused(&self, token: &str) -> anyhow::Error {
-        if let Ok(mut state) = self.owner.state().await
+    pub async fn refused(&self, url: &Url, token: &str) -> anyhow::Error {
+        if let Some(mut state) = self.owner.glance().await
             && self.check().is_ok()
         {
-            state.refusals.entry(self.name.clone()).or_default().token = Some(token.to_owned());
+            let current = state.token(&self.name, url.as_str());
+            if current.is_some_and(|tokens| tokens.access != token) {
+                return anyhow!(
+                    "The sign-in for {} was renewed during this request. The server refused the request. Try again.",
+                    self.name
+                );
+            }
+            state.refusal(&self.name, url.as_str()).token = Some(token.to_owned());
         }
         anyhow!(
             "{} did not accept the renewed sign-in. {}",
@@ -692,12 +884,11 @@ impl Access {
         )
     }
 
-    pub async fn insufficient(&self, scope: Option<String>) -> anyhow::Error {
-        if let Ok(mut state) = self.owner.state().await
+    pub async fn insufficient(&self, url: &Url, scope: Option<String>) -> anyhow::Error {
+        if let Some(mut state) = self.owner.glance().await
             && self.check().is_ok()
         {
-            state.refusals.entry(self.name.clone()).or_default().scope =
-                Some(scope.unwrap_or_default());
+            state.refusal(&self.name, url.as_str()).scope = Some(scope.unwrap_or_default());
         }
         anyhow!(
             "{} needs more access for this request. The owner can sign in again under Settings → Overview → MCP servers.",

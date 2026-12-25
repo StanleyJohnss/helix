@@ -39,7 +39,7 @@ For example, a user configuration can include a local Node process and an HTTP s
 
 ## Sign in to a remote server
 
-Some HTTP servers ask for an OAuth sign-in. **Settings → Overview → MCP servers** lists the enabled HTTP servers from your user configuration. Choose **Sign In** and finish in your browser. Helix renews the sign-in by itself until you choose **Sign Out** or the server ends it. When a server needs you to sign in, Astra gets a short error that says so. No model request is made.
+Some HTTP servers ask for an OAuth sign-in. **Settings → Overview → MCP servers** lists the enabled HTTP servers from your user configuration. Choose **Sign In** and finish in your browser. Helix renews the sign-in by itself while the server allows it. When a server needs you to sign in, Astra gets a short error that says so. No model request is made.
 
 Helix follows [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization). It finds the authorization server from the `401` reply or the well-known addresses, requires PKCE with S256, sends the resource indicator, checks the issuer and receives the code on `127.0.0.1`. If the server registers apps by itself, there is nothing to configure. Otherwise create a client there and add `oauth`. All fields are optional.
 
@@ -64,14 +64,15 @@ Set `callback_port` if the server compares the whole redirect address. Register 
 - **Where a token goes.** A sign-in belongs to one server name and its exact URL. If either changes, sign in again. A request that carries a token follows no redirects, so put the final address in the configuration.
 - **Project servers.** Only your user configuration can have sign-ins. A server from `.mcp.json` or `.helix/mcp.json` never receives a token, even with the URL of a server you are signed in to. Move it to your user configuration to sign in.
 - **Your own headers win.** With an `Authorization` header in `headers`, Helix sends that header and offers no sign-in.
-- **Storage.** Tokens and registered clients are in one Keychain item, **Helix MCP**, per data directory. They never appear in files, logs, the catalog, errors or tool results.
-- **Renewal.** One renewal runs at a time for each server, shortly before expiry or after a `401`. The refused request is then sent once more, because a `401` means it did not run. A call that ended in any other way is never repeated. If Helix cannot reach the authorization server, it keeps the sign-in and reports the error.
+- **Storage.** Tokens and registered clients are in one Keychain item, **Helix MCP**, per data directory. Sign out before you remove your last HTTP server from the file, because Settings reads the Keychain only when there is one to list. Tokens never appear in files, logs, the catalog, errors or tool results. If macOS asks for access to the item, a request waits about three seconds and then goes on without a sign-in.
+- **Renewal.** One renewal runs at a time for each server, shortly before expiry or after a `401`. Calls that wait for it share its result, also when it fails. After a `401` the refused request is sent once more, because it did not run. A call that ended in any other way is never repeated. If the authorization server is down, Helix keeps the sign-in and reports the error. If it refuses the renewal, or the MCP server refuses the renewed token too, Settings offers **Sign In** again. When Helix stops, it waits up to seven seconds for a renewal in progress. A renewal that takes longer can cost you the sign-in.
 - **Sign-out and account change.** Helix removes the sign-in from this Mac, interrupts calls in progress, closes the server's sessions and asks the authorization server to revoke the sign-in if it offers that. When a new sign-in replaces an old one of the same configured client, Helix skips the revocation, since some servers would end both.
 
 Limits:
 
 - Sign-in needs HTTPS. Plain HTTP works only for a server on this Mac.
 - The authorization server must publish its metadata, with PKCE support and an issuer that matches its address exactly. Helix does not guess the default addresses of protocol 2025-03-26.
+- If a server names several authorization servers, Helix tries the first three.
 - Helix has no hosted client metadata document of its own, so a server that accepts nothing else needs your `client_id`.
 - If a server answers `401` without a `WWW-Authenticate: Bearer` header, Astra sees the plain HTTP error until you have signed in once. **Sign In** works for it either way.
 - When a call needs more access, sign in again. Helix then asks for the extra scopes too, unless you set `oauth.scope`. In that case, add them there. Helix does not repeat the call.

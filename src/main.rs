@@ -321,13 +321,17 @@ async fn main() -> Result<()> {
     }
     app.shutdown.cancel();
     drop(listener);
-    let _ = tokio::time::timeout(Duration::from_secs(7), async {
+    let work = async {
         let _ = tokio::join!(calendar, runtime);
         while !app.active.lock().is_empty() || !app.jobs.lock().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let extensions = std::mem::take(&mut *app.extensions.lock());
         extensions.shutdown().await;
+    };
+    // A renewed MCP sign-in is lost if its new refresh token is not stored.
+    let _ = tokio::time::timeout(Duration::from_secs(7), async {
+        tokio::join!(work, app.sign_ins.settle())
     })
     .await;
     Ok(())
