@@ -83,6 +83,7 @@ enum HelixDialog: Identifiable {
     @Published var questionID: String?
     @Published var questionFocus: UUID?
     var expanded: [String: Bool] = [:]
+    let shelves = HelixShelves()
     var visibleRow: String? {
         didSet { if visibleRow != oldValue { visibleSpot = nil } }
     }

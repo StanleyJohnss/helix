@@ -148,7 +148,7 @@ import SwiftUI
             "pinned": session.threadID.map { session.draft($0).pinned } ?? false,
         ]
         if !latencies.isEmpty { result["key_ms"] = Self.summary(latencies) }
-        if !opened.isEmpty { result["open_ms"] = Self.summary(opened) }
+        if !opened.isEmpty { result["open_ms"] = Self.summary(opened); result["opened_ms"] = opened.map { $0.rounded() } }
         if still { result["still"] = ["compared": compared, "moved": moved] }
         return result
     }

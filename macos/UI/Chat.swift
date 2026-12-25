@@ -420,6 +420,13 @@ struct HelixRowSpot {
         return HelixRowSpot(offset: offset, row: frame.size, viewport: monitor.reading.height)
     }
 
+    /// A jump that the end of the chat stopped short of its row follows the end.
+    func settle(on row: String, in draft: HelixDraft) {
+        guard held?.row == row, let monitor, let frame = frames[row] else { return }
+        let reading = monitor.reading
+        if monitor.bounds.height - reading.maxY <= 1, frame.minY > reading.minY + 1 { draft.pinned = true }
+    }
+
     /// The reader jumped to rows that a lazy stack has yet to lay out.
     private(set) var waiting = false
 
@@ -537,6 +544,9 @@ struct HelixRowSpot {
         let lazy = rows.count > 64 || session.showsEarlier || session.reading != nil || !session.shownArtifacts.isEmpty
         return GeometryReader { size in
             let height = size.size.height
+            // A lazy stack leaves out distant rows itself.
+            let shelves = lazy ? nil : draft.shelves
+            let _ = open(rows, height: height, in: shelves)
             ScrollViewReader { proxy in
                 ScrollView {
                     transcriptStack(lazy: lazy) {
@@ -548,7 +558,7 @@ struct HelixRowSpot {
                             }
                         }
                         ForEach(rows) { row in
-                            render(row)
+                            render(row, in: shelves)
                                 .padding(.leading, row.inset)
                                 .modifier(HelixEntrance(active: arrives(row)))
                                 .id(row.id)
@@ -574,14 +584,14 @@ struct HelixRowSpot {
                     .padding(.top, 12)
                     .frame(maxWidth: .infinity)
                     .coordinateSpace(name: "transcript")
-                    .background(HelixScrollMonitor(expectedHeight: height, places: places, moved: { [weak draft = draft, places] in
+                    .background(HelixScrollMonitor(expectedHeight: height, places: places, shelves: shelves, moved: { [weak draft = draft, places] in
                         if let draft { places.record(in: draft) }
                     }) { [weak draft = draft, weak session = session] pinned in
                         // The end of a passage is not the latest message.
                         draft?.pinned = pinned && session?.reading == nil
                     })
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { _ in
-                        if draft.pinned && session.threadID == threadID { proxy.scrollTo("tail", anchor: .bottom) }
+                        if draft.pinned && session.threadID == threadID && shelves?.measuring != true { proxy.scrollTo("tail", anchor: .bottom) }
                     }
                     .onGeometryChange(for: Bool.self, of: { proxy in
                         proxy.frame(in: .named("chat")).maxY > height + 60
@@ -601,13 +611,15 @@ struct HelixRowSpot {
                 .coordinateSpace(name: "chat")
                 .onAppear {
                     let row = session.locating ?? (draft.pinned ? nil : draft.visibleRow)
-                    if let row { locate(row, in: rows, with: proxy) }
+                    if let row { locate(row, in: rows, lazy: lazy, with: proxy) }
                     else { proxy.scrollTo("tail", anchor: .bottom) }
                     session.locating = nil
+                    draft.shelves.opened(by: places)
                 }
+                .onDisappear { draft.shelves.close(by: places) }
                 .onChange(of: session.locating) { _, row in
                     if let row {
-                        locate(row, in: rows, with: proxy)
+                        locate(row, in: rows, lazy: lazy, with: proxy)
                         session.locating = nil
                     }
                 }
@@ -655,6 +667,20 @@ struct HelixRowSpot {
         }
     }
 
+    /// Only the end of a chat opens at once. A place further up needs all of it.
+    private func open(_ rows: [HelixRow], height: CGFloat, in shelves: HelixShelves?) {
+        guard let shelves else { return }
+        let end = draft.pinned && session.locating == nil
+        shelves.settled = { [weak draft, places] in if let draft { places.record(in: draft) } }
+        shelves.following = { [weak draft] in draft?.pinned == true }
+        shelves.open(rows.reversed().compactMap { row in
+            switch row.kind {
+            case .answer, .note: (row.id, row.record.string("text"))
+            default: nil
+            }
+        }, viewport: end ? height : .infinity)
+    }
+
     @ViewBuilder
     private func transcriptStack<Content: View>(lazy: Bool, @ViewBuilder content: () -> Content) -> some View {
         if lazy {
@@ -696,7 +722,7 @@ struct HelixRowSpot {
         return rows.first(where: { $0.owner == owner })?.id
     }
 
-    private func locate(_ row: String, in rows: [HelixRow], with proxy: ScrollViewProxy) {
+    private func locate(_ row: String, in rows: [HelixRow], lazy: Bool, with proxy: ScrollViewProxy) {
         // A saved position can be deep inside a tall answer.
         let spot = draft.visibleRow == row ? draft.visibleSpot : nil
         draft.pinned = false
@@ -722,6 +748,12 @@ struct HelixRowSpot {
                 DispatchQueue.main.async {
                     guard session.threadID == threadID, !draft.pinned else { return }
                     draft.visibleSpot = places.restore(aim, in: target) ?? aim
+                    guard aim.offset == 0 else { return }
+                    // The heights below a row in a lazy stack are only known later.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (lazy ? 0.45 : 0)) {
+                        guard session.threadID == threadID, !draft.pinned else { return }
+                        places.settle(on: target, in: draft)
+                    }
                 }
             }
         } else if session.showsEarlier && !row.hasPrefix("question-") && !row.hasPrefix("message-") {
@@ -767,7 +799,7 @@ struct HelixRowSpot {
         HelixSentFile.list(item.object("data").strings("files"), paths: item.object("data").strings("paths"))
     }
 
-    @ViewBuilder private func render(_ row: HelixRow) -> some View {
+    @ViewBuilder private func render(_ row: HelixRow, in shelves: HelixShelves?) -> some View {
         let item = row.record
         let child = item.string("run") != row.owner
         switch row.kind {
@@ -849,6 +881,7 @@ struct HelixRowSpot {
             HelixMarkdown(text: item.string("text"), citations: data.rows("citations"),
                           commentary: item.string("kind") == "commentary", streaming: data.flag("streaming"),
                           answeredAt: item.answeredAt)
+                .environment(\.helixShelf, shelves.map { HelixShelf(shelves: $0, row: row.id) })
                 .padding(.top, item.string("kind") == "commentary" ? 0 : 4)
         case .research:
             let links = item.object("data").rows("citations")
@@ -1242,15 +1275,17 @@ struct HelixScrollMonitor: NSViewRepresentable {
     var bottomMargin: CGFloat = 60
     var expectedHeight: CGFloat?
     var places: HelixRowPlaces?
+    var shelves: HelixShelves?
     /// After every move that is not a change of layout.
     var moved: (() -> Void)?
     let onScroll: (Bool) -> Void
 
-    final class Monitor: NSView {
+    final class Monitor: NSView, HelixReader {
         var bottomMargin: CGFloat = 60
         var expectedHeight: CGFloat?
         var onScroll: ((Bool) -> Void)?
         var moved: (() -> Void)?
+        weak var shelves: HelixShelves?
         private var lastVisible: CGRect?
         private var lastDocument: CGSize?
         private var windowSize = CGSize.zero
@@ -1297,13 +1332,54 @@ struct HelixScrollMonitor: NSViewRepresentable {
                                name: NSView.frameDidChangeNotification, object: document)
             center.addObserver(self, selector: #selector(scrolled(_:)),
                                name: NSView.boundsDidChangeNotification, object: clip)
+            gesture = false
+            for name in [NSScrollView.willStartLiveScrollNotification, NSScrollView.didEndLiveScrollNotification] {
+                center.addObserver(self, selector: #selector(gestured(_:)), name: name, object: scroll)
+            }
             for name in [NSScrollView.didLiveScrollNotification, NSScrollView.didEndLiveScrollNotification] {
                 center.addObserver(self, selector: #selector(scrolled(_:)), name: name, object: scroll)
             }
         }
 
+        /// From the start of a trackpad or scroller gesture to its end.
+        private var gesture = false
+
+        /// Whether the reader is scrolling, and not SwiftUI.
+        private var byHand: Bool {
+            if gesture { return true }
+            guard let event = NSApp.currentEvent, ProcessInfo.processInfo.systemUptime - event.timestamp < 0.25 else { return false }
+            switch event.type {
+            case .scrollWheel: return true
+            case .keyDown:
+                // Home, Page Up, End, Page Down, and Space and the arrows in the transcript.
+                if [115, 116, 119, 121].contains(event.keyCode) { return true }
+                guard [49, 125, 126].contains(event.keyCode), let scroll = enclosingScrollView,
+                      let focus = window?.firstResponder as? NSView, !(focus is NSText) else { return false }
+                return focus.isDescendant(of: scroll)
+            case .leftMouseDown, .leftMouseDragged, .leftMouseUp, .periodic:
+                guard let bar = enclosingScrollView?.verticalScroller, let window else { return false }
+                return bar.convert(bar.bounds, to: nil).contains(window.mouseLocationOutsideOfEventStream)
+            default: return false
+            }
+        }
+
+        @objc private func gestured(_ notification: Notification) {
+            gesture = notification.name == NSScrollView.willStartLiveScrollNotification
+        }
+
         @objc private func scrolled(_ notification: Notification) {
             guard let scroll = enclosingScrollView, let document = scroll.documentView else { return }
+            // Another view of this chat may have been updated last, on its way out.
+            shelves?.monitor = self
+            shelves?.moved()
+            if let shelves, shelves.measuring {
+                // Only the height changed under a reader who was at the end.
+                let grown = notification.name == NSView.frameDidChangeNotification && lastVisible.flatMap { seen in
+                    lastDocument.map { document.isFlipped ? $0.height - seen.maxY <= 1 : seen.minY <= 1 }
+                } == true
+                // A screen reader scrolls without an event.
+                if grown || !byHand && !NSWorkspace.shared.isVoiceOverEnabled { shelves.resettled() }
+            }
             let visible = scroll.documentVisibleRect
             let previous = lastVisible
             let size = lastDocument
@@ -1322,6 +1398,8 @@ struct HelixScrollMonitor: NSViewRepresentable {
             // now, or the next Page Up would look like a document resize.
             if notification.name == NSView.frameDidChangeNotification { return }
             if notification.name == NSView.boundsDidChangeNotification {
+                // A key or the scroller ends the hold on a place, as a gesture does below.
+                if now < placing, placing < .infinity, byHand { placing = -1 }
                 guard let previous, previous.size == visible.size, previous.minY != visible.minY, now >= placing else { return }
                 guard size == document.bounds.size else {
                     // Lazy rows got their real heights during the scroll.
@@ -1379,5 +1457,7 @@ struct HelixScrollMonitor: NSViewRepresentable {
         view.onScroll = onScroll
         view.moved = moved
         places?.monitor = view
+        view.shelves = shelves
+        shelves?.monitor = view
     }
 }
