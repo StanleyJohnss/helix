@@ -16,6 +16,8 @@ import SwiftUI
         }
     }
     @Published private var page: HelixDailyCard
+    /// Another card with something to say takes the pad's place for a while.
+    @Published var cover: AnyView?
     /// Today's tip about the user's own chats, if they turned it on.
     @Published private(set) var tip: HelixDailyTip?
     @Published private(set) var tipOpen = false
@@ -202,6 +204,10 @@ struct HelixDailyPad: View {
     @State private var angle = 0.0
 
     var body: some View {
+        if let cover = daily.cover { cover } else { pad }
+    }
+
+    private var pad: some View {
         ZStack(alignment: .topTrailing) {
             ForEach([2, 1], id: \.self) { depth in
                 sheet.fill(Color.helixSidebar).overlay(sheet.stroke(Color.helixComposerLine))

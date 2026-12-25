@@ -22,7 +22,7 @@ The empty chat shows a daily card: a pad bound by the coil, with a fact, a numbe
 
 ## Routine review
 
-After 20 chats have finished, or 50 Bash and Code Mode calls have returned at least 500,000 bytes, an empty chat shows a card above the message field with the number of new chats and the approximate tokens of tool output. **Review Routine** opens an ordinary chat: Astra gets a short local summary of repeated and noisy commands, proposes small scripts and skills, tries them on past inputs and asks before saving anything. **Later** hides the card for a week. **Usage Details** (⇧⌘U) starts the same review at any time. Turn the card off under **Settings → ChatGPT → Workflow Suggestions**. Counting stays on your Mac and uses no tokens, and nothing starts by itself. Work older than 30 days is not counted, and review chats are left out of the next count.
+After 20 chats have finished, or 50 Bash and Code Mode calls have returned at least 500,000 bytes, an empty chat shows a card in the daily card’s place (above the message field if you hid the daily card) with the number of new chats and the approximate tokens of tool output. **Review Routine** opens an ordinary chat: Astra gets a short local summary of repeated and noisy commands, proposes small scripts and skills, tries them on past inputs and asks before saving anything. **Later** hides the card for a week. **Usage Details** (⇧⌘U) starts the same review at any time. Turn the card off under **Settings → ChatGPT → Workflow Suggestions**. Counting stays on your Mac and uses no tokens, and nothing starts by itself. Work older than 30 days is not counted, and review chats are left out of the next count.
 
 ## First use
 

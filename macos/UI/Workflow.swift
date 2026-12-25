@@ -64,7 +64,9 @@ enum HelixWorkflowRequest {
 /// One count shared by the card, Usage Details and every new chat.
 @MainActor final class HelixWorkflowModel: ObservableObject {
     static let shared = HelixWorkflowModel()
-    @Published private(set) var state: HelixWorkflow?
+    @Published private(set) var state: HelixWorkflow? {
+        didSet { if state?.due != true { HelixDaily.shared.cover = nil } }
+    }
     @Published private(set) var starting = false
     private var request = 0
 
@@ -113,20 +115,25 @@ extension HelixSession {
     }
 }
 
-/// The card of an empty chat, above the message field, once enough has piled up.
+/// Counts for an empty chat and puts the card where the daily card sits. With
+/// the daily card hidden, the card goes above the message field instead.
 @MainActor struct HelixWorkflowSlot: View {
     @ObservedObject var session: HelixSession
-    /// A small window keeps the room for the composer.
+    /// A very small window keeps the room for the composer.
     let height: CGFloat
     @ObservedObject private var model = HelixWorkflowModel.shared
+    @ObservedObject private var daily = HelixDaily.shared
 
     var body: some View {
         VStack(spacing: 0) {
             // A view with nothing in it never appears, so it would never count.
             Color.clear.frame(height: 0).accessibilityHidden(true)
-            if let state = model.state, state.due, height >= 600 { card(state) }
+            if model.state?.due == true, !daily.shown, height >= 460 { HelixWorkflowOffer(session: session) }
         }
         .task(id: "\(session.threadID ?? "") \(session.connected) \(session.threads.count)") { await refresh() }
+        .onChange(of: model.state?.due == true, initial: true) { _, due in
+            if due { daily.cover = AnyView(HelixWorkflowOffer(session: session)) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await refresh() } }
         .onReceive(NotificationCenter.default.publisher(for: .helixWorkflow)) { _ in Task { await refresh() } }
     }
@@ -135,16 +142,24 @@ extension HelixSession {
         guard session.connected else { return }
         await model.refresh(session.transport)
     }
+}
 
-    private func card(_ state: HelixWorkflow) -> some View {
-        HelixWorkflowCard(
-            line: state.line, busy: model.starting,
-            review: { model.start(session) },
-            later: {
-                Task { await model.refresh(session.transport, later: true) }
-                AccessibilityNotification.Announcement("The suggestion will come back later.").post()
-            },
-            settings: { session.openSettings("chatgpt") })
+/// The card with its actions, wherever it is placed.
+@MainActor private struct HelixWorkflowOffer: View {
+    @ObservedObject var session: HelixSession
+    @ObservedObject private var model = HelixWorkflowModel.shared
+
+    var body: some View {
+        if let state = model.state {
+            HelixWorkflowCard(
+                line: state.line, busy: model.starting,
+                review: { model.start(session) },
+                later: {
+                    Task { await model.refresh(session.transport, later: true) }
+                    AccessibilityNotification.Announcement("The suggestion will come back later.").post()
+                },
+                settings: { session.openSettings("chatgpt") })
+        }
     }
 }
 
@@ -176,6 +191,7 @@ private struct HelixWorkflowCard: View {
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, 16).padding(.vertical, 12)
         .frame(maxWidth: HelixDailyPad.width, alignment: .leading)
+        .multilineTextAlignment(.leading)
         .background(Color.helixSurface, in: HelixShape(14, .continuous))
         .overlay(HelixShape(14, .continuous).strokeBorder(Color.helixComposerLine))
         .accessibilityElement(children: .contain)
