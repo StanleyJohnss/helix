@@ -42,7 +42,11 @@ pub fn helper(app: &Service) -> Result<PathBuf> {
 }
 
 /// The helper in a process group of its own, which ends with this.
-struct Group(Child);
+struct Group {
+    child: Child,
+    /// Once reaped, its id may name something else.
+    reaped: bool,
+}
 
 impl Group {
     /// Whether the helper has exited. It stays unreaped, so its id can't be
@@ -52,7 +56,7 @@ impl Group {
         unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
             let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-            if libc::waitid(libc::P_PID, self.0.id(), &mut info, flags) != 0 {
+            if libc::waitid(libc::P_PID, self.child.id(), &mut info, flags) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(info.si_pid != 0)
@@ -61,12 +65,14 @@ impl Group {
 
     /// Kill the helper and whatever it started, then reap it.
     fn end(&mut self) -> std::io::Result<ExitStatus> {
-        // A reaped helper's id may already name something else.
-        if self.exited().is_ok() {
-            // SAFETY: a plain signal to the group this process created.
-            unsafe { libc::killpg(self.0.id() as libc::pid_t, libc::SIGKILL) };
+        if !self.reaped {
+            // SAFETY: a plain signal to the group this process created, whose
+            // leader is not reaped yet.
+            unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) };
         }
-        self.0.wait()
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
     }
 }
 
@@ -83,8 +89,9 @@ pub fn run(
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
     ensure!(!cancel.is_cancelled(), "Cancelled");
-    let mut group = Group(
-        Command::new(helper(app)?)
+    let mut group = Group {
+        reaped: false,
+        child: Command::new(helper(app)?)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -92,8 +99,8 @@ pub fn run(
             .process_group(0)
             .spawn()
             .context("The document reader is unavailable. Reinstall Helix.")?,
-    );
-    let child = &mut group.0;
+    };
+    let child = &mut group.child;
     let collect = |pipe: Box<dyn Read + Send>, limit: u64| {
         std::thread::spawn(move || {
             let mut pipe = pipe;
