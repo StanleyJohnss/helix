@@ -534,6 +534,12 @@ import WebKit
                                "events": session.snapshot.rows("events").count,
                                "artifacts": session.snapshot.rows("artifacts").count,
                                "questions": session.questions.count]
+                case "exportChat":
+                    guard let format = HelixChatExport.Format(rawValue: step.string("format")) else {
+                        throw Failure("Expected an export format.")
+                    }
+                    try await HelixChatExport.save(step.string("thread"), as: format, attachments: step.flag("attachments"),
+                                                   to: URL(fileURLWithPath: step.string("path")), transport: session.transport)
                 case "schedule.create", "schedule.update", "schedule.pause", "schedule.resume", "schedule.run_now", "schedule.delete",
                      "schedule.history", "schedule.cancel", "schedule.get", "schedule.list":
                     if command == "schedule.create" {

@@ -14,7 +14,7 @@ use std::{cell::OnceCell, path::Path};
 
 use anyhow::{Result, bail, ensure};
 pub use archive::{
-    FileSlot, PreparedFile, ReadPlan, ReadResult, VideoPlan, collect, delete_project,
+    CopyPlan, FileSlot, PreparedFile, ReadPlan, ReadResult, VideoPlan, collect, delete_project,
     delete_thread, reassign_thread, ripgrep,
 };
 pub use context::{Checkout, Fit, Oversize, request_budget};

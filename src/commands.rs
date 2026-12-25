@@ -55,6 +55,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         "tip.today" => return tips::command(app, "today", a).await,
         "history.before" => return history::before(&app.db.lock(), a),
         "prompt.list" | "prompt.save" | "prompt.delete" => return prompts::command(app, cmd, a),
+        "chat.export" => return export::chat(app, a).await,
         "memory.history" => return sources::memory_history(app, a),
         "activity.transcript" => return activity::transcript(&app.db.lock(), a),
         "job.control" => {
@@ -863,7 +864,7 @@ fn control(
                 cancel_tree(db, s(&child), cancel)?;
             }
             let (names, paths) = uploads::listed(&files);
-            let mut data = json!({"correction":true,"files":names,"paths":paths});
+            let mut data = json!({"correction":true,"source":source,"files":names,"paths":paths});
             let mut message = json!({"text":text});
             if !selected.is_empty() {
                 data["context"] = json!(selected);

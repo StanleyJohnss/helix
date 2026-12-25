@@ -31,6 +31,7 @@ mod config;
 mod connections;
 mod copies;
 mod documents;
+mod export;
 mod fit;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;

@@ -91,6 +91,7 @@ pub async fn monitor(app: App) {
         let result = tokio::task::spawn_blocking(move || -> Result<()> {
             let _activity = service.updates.activity()?;
             if !service.updates.draining() && !service.shutdown.is_cancelled() {
+                crate::export::sweep(&service.root.join("exports"));
                 let workspace = crate::workspace::collect(&service, now());
                 collect(&service.db, &service.home, &service.root, now(), |id| {
                     service.active.lock().contains_key(id)
