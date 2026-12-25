@@ -53,7 +53,12 @@ struct PromptsPanel: View {
             await load()
             if let id = session.requested, let prompt = store.prompts.first(where: { $0.id == id }) {
                 session.requested = nil
-                open(prompt)
+                // An edit left here earlier has no other copy.
+                if session.changed, session.editing?.id != id {
+                    session.failure = "Save or discard this prompt before you open “\(prompt.name)”."
+                } else if !session.changed {
+                    open(prompt)
+                }
             }
         }
     }
