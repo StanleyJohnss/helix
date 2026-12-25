@@ -179,7 +179,7 @@ impl<'a> Parser<'a, '_> {
     fn number(&mut self) -> Result<f64> {
         let start = self.at;
         self.word(|c| c.is_ascii_digit() || c == '.');
-        let rest = self.source[self.at..].as_bytes();
+        let rest = &self.source.as_bytes()[self.at..];
         if matches!(rest.first(), Some(b'e' | b'E')) {
             let sign = usize::from(matches!(rest.get(1), Some(b'+' | b'-')));
             if rest.get(1 + sign).is_some_and(u8::is_ascii_digit) {

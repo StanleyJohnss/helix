@@ -106,7 +106,7 @@ pub fn torus(name: &str, major: f64, minor: f64, tolerance: f64) -> Result<Body>
 fn cover(loops: &[Vec<u32>], at: &dyn Fn(usize, usize) -> P) -> Result<Vec<[u32; 3]>> {
     let count: usize = loops.iter().map(Vec::len).sum();
     let mut order = Vec::with_capacity(count);
-    let polygons = loops
+    let polygons: Vec<Vec<PolyVert>> = loops
         .iter()
         .enumerate()
         .map(|(l, ring)| {
@@ -123,9 +123,19 @@ fn cover(loops: &[Vec<u32>], at: &dyn Fn(usize, usize) -> P) -> Result<Vec<[u32;
                 .collect()
         })
         .collect();
+    let pieces = polygons
+        .iter()
+        .filter(|p| {
+            let twice = |i: usize| {
+                let (a, b) = (p[i].pos, p[(i + 1) % p.len()].pos);
+                a.x * b.y - a.y * b.x
+            };
+            (0..p.len()).map(twice).sum::<f64>() > 0.0
+        })
+        .count();
     let out = triangulate_idx(&polygons, -1.0, true);
     ensure!(
-        out.len() + 2 >= count,
+        out.len() + 2 * pieces >= count,
         "The outline crosses itself and cannot be filled."
     );
     Ok(out

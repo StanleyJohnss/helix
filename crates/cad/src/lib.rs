@@ -2,6 +2,7 @@
 //! exports, load and motion estimates, and pictures. The crate turns text
 //! into geometry; the only files it reads are fonts.
 pub mod blend;
+pub mod eval;
 pub mod expr;
 pub mod features;
 pub mod fields;
@@ -12,5 +13,6 @@ pub mod sketch;
 pub mod solid;
 pub mod text;
 
+pub use eval::{Built, Cache};
 pub use mesh::{Mesh, Pose};
 pub use model::Model;

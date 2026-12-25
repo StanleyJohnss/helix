@@ -417,7 +417,7 @@ pub fn apply(body: &Body, how: &Blend, tolerance: f64) -> Result<Body> {
         "The {word} would change {} edges at once. The most is {EDGES}.",
         list.len()
     );
-    let spec = plan(&brep, &all, &list, how)?;
+    let spec = plan(&brep, &list, how)?;
     fits(&spec, &list, &mesh, &brep, word)?;
     let n = |sweep: f64| {
         let turn = sketch::segments(how.size, tolerance) as f64;
@@ -490,7 +490,7 @@ fn refuse(e: BlendError, list: &[&Edge], how: &Blend, word: &str) -> anyhow::Err
     }
 }
 
-fn plan(brep: &Brep, all: &[Edge], list: &[&Edge], how: &Blend) -> Result<BlendSpec> {
+fn plan(brep: &Brep, list: &[&Edge], how: &Blend) -> Result<BlendSpec> {
     let mut out = vec![];
     let mut corners: Vec<(u32, Corner)> = vec![];
     // The faces that meet at each vertex.
@@ -675,7 +675,6 @@ fn plan(brep: &Brep, all: &[Edge], list: &[&Edge], how: &Blend) -> Result<BlendS
             margin: None,
         });
     }
-    let _ = all;
     Ok(BlendSpec {
         profile: if how.chamfer {
             Profile::Chamfer
@@ -758,7 +757,7 @@ fn fits(spec: &BlendSpec, list: &[&Edge], mesh: &Mesh, brep: &Brep, word: &str) 
                 }
                 _ => add(start, sub(e.points[12], e.points[0])),
             };
-            let slack = 0.02 * size + mesh_error(&brep.faces[f].surface, brep, f);
+            let slack = 0.02 * size + mesh_error(&brep.faces[f].surface);
             let near = brep.report.face_triangles[f]
                 .iter()
                 .map(|&t| off_triangle(p, mesh.corners(t as usize)))
@@ -795,7 +794,7 @@ fn fits(spec: &BlendSpec, list: &[&Edge], mesh: &Mesh, brep: &Brep, word: &str) 
 }
 
 /// How far a face's triangles may lie from its surface.
-fn mesh_error(surface: &Surface, _: &Brep, _: usize) -> f64 {
+fn mesh_error(surface: &Surface) -> f64 {
     match surface {
         Surface::Plane { .. } => 1e-6,
         _ => 0.1,

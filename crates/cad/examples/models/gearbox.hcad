@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "units": "mm",
+  "title": "Two-stage gearbox",
+  "description": "A hand crank turns a pinion that drives a wheel through a compound gear.",
+  "params": {
+    "module": {"value": 2, "min": 1, "max": 3, "step": 0.25, "unit": "mm", "label": "Module", "group": "Gears"},
+    "z1": {"value": 14, "min": 12, "max": 24, "step": 1, "label": "Pinion teeth", "group": "Gears"},
+    "z2": {"value": 36, "min": 24, "max": 60, "step": 1, "label": "Wheel teeth", "group": "Gears"},
+    "backlash": {"value": 0.15, "min": 0, "max": 0.4, "step": 0.05, "unit": "mm", "label": "Backlash", "group": "Gears"},
+    "thick": {"value": 8, "min": 4, "max": 16, "step": 1, "unit": "mm", "label": "Gear width", "group": "Gears"},
+    "shaft": {"value": 6, "min": 4, "max": 10, "step": 0.5, "unit": "mm", "label": "Shaft diameter", "group": "Frame"},
+    "play": {"value": 0.3, "min": 0.1, "max": 0.6, "step": 0.05, "unit": "mm", "label": "Bearing clearance", "group": "Frame"},
+    "turn": {"value": 0, "min": 0, "max": 360, "step": 1, "unit": "°", "label": "Crank angle", "group": "Motion"},
+    "apart": "module * (z1 + z2) / 2",
+    "floor": 5
+  },
+  "shapes": {
+    "bore": {"op": "cylinder", "name": "bore", "d": "shaft + play", "h": 100, "at": [0, 0, -50]},
+    "wheel": {"op": "gear", "module": "module", "teeth": "z2", "h": "thick", "backlash": "backlash"}
+  },
+  "parts": [
+    {
+      "id": "frame", "name": "Frame", "material": "pla", "fixed": true,
+      "shape": {"op": "union", "of": [
+        {"op": "hole", "name": "bolt", "size": "M4", "direction": [0, 0, -1],
+         "points": [["-apart / 2 - 4", 12, "floor"], ["-apart / 2 - 4", -12, "floor"], ["2.5 * apart + 4", 12, "floor"], ["2.5 * apart + 4", -12, "floor"]],
+         "of": {"op": "fillet", "r": 4, "edges": "vertical", "of":
+          {"op": "box", "name": "plate", "size": ["3 * apart + 24", 40, "floor"], "at": ["apart", 0, 0]}}},
+        {"op": "repeat", "count": 3, "of": {"op": "union", "at": ["i * apart", 0, "floor - 0.5"], "of": [
+          {"op": "cylinder", "name": "seat", "d": "shaft + 4", "h": 1.5},
+          {"op": "cylinder", "name": "pin", "d": "shaft", "h": "2 * thick + 6"}
+        ]}}
+      ]}
+    },
+    {
+      "id": "crank", "name": "Crank pinion", "material": "petg", "at": [0, 0, "floor + 1.2"], "explode": [0, 0, 30],
+      "shape": {"op": "difference", "of": [
+        {"op": "union", "of": [
+          {"op": "gear", "name": "pinion", "module": "module", "teeth": "z1", "h": "thick", "backlash": "backlash"},
+          {"op": "cylinder", "name": "neck", "d": "shaft + 5", "h": "thick + 2", "at": [0, 0, "thick - 0.5"]},
+          {"op": "extrude", "name": "arm", "h": 5, "at": [0, 0, "2 * thick + 1"], "sketch": {"op": "slot", "length": 40, "width": 14, "at": [-13, 0]}},
+          {"op": "cylinder", "name": "knob", "r": 5, "h": 16, "at": [-26, 0, "2 * thick + 5"]}
+        ]},
+        {"op": "use", "shape": "bore"}
+      ]}
+    },
+    {
+      "id": "idler", "name": "Compound gear", "material": "pla", "at": ["apart", 0, "floor + 1.2"], "explode": [0, 0, 60],
+      "shape": {"op": "difference", "of": [
+        {"op": "union", "of": [
+          {"op": "use", "shape": "wheel", "rotate": [0, 0, "180 + if(z2 % 2 == 0, 180 / z2, 0)"]},
+          {"op": "gear", "name": "second", "module": "module", "teeth": "z1", "h": "thick + 0.5", "backlash": "backlash", "at": [0, 0, "thick - 0.5"]}
+        ]},
+        {"op": "use", "shape": "bore"}
+      ]}
+    },
+    {
+      "id": "output", "name": "Output wheel", "material": "petg", "at": ["2 * apart", 0, "floor + 1.2 + thick + 0.5"], "explode": [0, 0, 90],
+      "shape": {"op": "difference", "of": [
+        {"op": "union", "of": [
+          {"op": "use", "shape": "wheel", "rotate": [0, 0, "180 + if(z2 % 2 == 0, 180 / z2, 0)"]},
+          {"op": "cylinder", "name": "sleeve", "d": "shaft + 5", "h": "thick", "at": [0, 0, "0.5 - thick"]}
+        ]},
+        {"op": "use", "shape": "bore"}
+      ]}
+    }
+  ],
+  "joints": [
+    {"id": "crank", "type": "revolute", "parent": "frame", "child": "crank", "axis": [0, 0, 1], "value": "turn", "speed": 90},
+    {"id": "idler", "type": "revolute", "parent": "frame", "child": "idler", "axis": [0, 0, 1], "follows": "crank", "ratio": "-z1 / z2"},
+    {"id": "output", "type": "revolute", "parent": "frame", "child": "output", "axis": [0, 0, 1], "follows": "idler", "ratio": "-z1 / z2"}
+  ]
+}

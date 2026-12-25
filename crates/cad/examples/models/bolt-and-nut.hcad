@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "units": "mm",
+  "title": "M10 bolt and nut",
+  "description": "A printable M10 pair with an ISO thread and an adjustable clearance.",
+  "params": {
+    "length": {"value": 40, "min": 16, "max": 100, "step": 1, "unit": "mm", "label": "Bolt length", "group": "Bolt"},
+    "thread": {"value": 26, "min": 10, "max": 90, "step": 1, "unit": "mm", "label": "Thread length", "group": "Bolt"},
+    "play": {"value": 0.4, "min": 0, "max": 0.8, "step": 0.05, "unit": "mm", "label": "Thread clearance", "group": "Fit"},
+    "run": "min(thread, length - 3)",
+    "d": 10,
+    "pitch": 1.5,
+    "flats": 16,
+    "turns": {"value": 0, "min": 0, "max": 6, "step": 0.05, "label": "Turn the nut", "group": "Fit"}
+  },
+  "parts": [
+    {
+      "id": "bolt", "name": "Bolt M10", "material": "steel", "fixed": true,
+      "shape": {"op": "union", "of": [
+        {"op": "intersection", "of": [
+          {"op": "extrude", "name": "head", "h": 6.4, "sketch": {"op": "polygon", "sides": 6, "flats": "flats"}},
+          {"op": "cone", "name": "bevel", "r1": 8.2, "r2": 20.7, "h": 12.5}]},
+        {"op": "cylinder", "name": "shank", "d": "d - play / 2", "h": "length - run + 0.5", "at": [0, 0, 6.3]},
+        {"op": "thread", "d": "d", "pitch": "pitch", "length": "run", "clearance": "play / 2", "at": [0, 0, "6.4 + length - run"]}
+      ]}
+    },
+    {
+      "id": "nut", "name": "Nut M10", "material": "steel", "at": [0, 0, "6.4 + length - 12"], "explode": [0, 0, 30],
+      "shape": {"op": "difference", "of": [
+        {"op": "extrude", "name": "nut", "h": 8.4, "sketch": {"op": "polygon", "sides": 6, "flats": "flats"}},
+        {"op": "thread", "name": "bore", "d": "d", "pitch": "pitch", "length": 8.4, "internal": true, "clearance": "play / 2",
+         "rotate": [0, 0, "360 * (run - 12) / pitch"]}
+      ]}
+    }
+  ]
+}

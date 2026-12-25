@@ -32,6 +32,67 @@ pub struct Body {
     tags: Arc<BTreeMap<u32, Arc<Vec<Tag>>>>,
 }
 
+/// Triangles with the placed surface each one lies on.
+struct Tagged {
+    positions: Vec<V>,
+    triangles: Vec<[u32; 3]>,
+    /// By triangle, into `table`.
+    names: Vec<u32>,
+    table: Vec<(Arc<str>, Surface)>,
+}
+
+impl Tagged {
+    /// Two cuts that should meet in a point can miss by 1e-7 mm. The edge
+    /// between is no edge for STEP and vanishes in the floats of an STL.
+    fn weld(&mut self) {
+        const SHORT: f64 = 1e-6;
+        let short = |t: &[u32; 3], i: usize| {
+            let (a, b) = (t[i], t[(i + 1) % 3]);
+            let d = sub(self.positions[a as usize], self.positions[b as usize]);
+            (dot(d, d) < SHORT * SHORT).then_some((a, b))
+        };
+        let pairs: Vec<_> = (self.triangles.iter())
+            .flat_map(|t| (0..3).filter_map(move |i| short(t, i)))
+            .collect();
+        if pairs.is_empty() {
+            return;
+        }
+        let mut to: Vec<u32> = (0..self.positions.len() as u32).collect();
+        let root = |to: &[u32], mut v: u32| {
+            while to[v as usize] != v {
+                v = to[v as usize];
+            }
+            v
+        };
+        for (a, b) in pairs {
+            let (a, b) = (root(&to, a), root(&to, b));
+            to[a.max(b) as usize] = a.min(b);
+        }
+        let mut index = vec![u32::MAX; to.len()];
+        let mut out = Mesh::default();
+        let mut names = vec![];
+        for (t, name) in self.triangles.iter().zip(&self.names) {
+            let t = t.map(|v| root(&to, v));
+            if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
+                continue;
+            }
+            out.triangles.push(t.map(|v| {
+                let i = &mut index[v as usize];
+                if *i == u32::MAX {
+                    *i = out.positions.len() as u32;
+                    out.positions.push(self.positions[v as usize]);
+                }
+                *i
+            }));
+            names.push(*name);
+        }
+        // Closed comes first: a weld that would open the mesh is not made.
+        if out.open_edges() == 0 {
+            (self.positions, self.triangles, self.names) = (out.positions, out.triangles, names);
+        }
+    }
+}
+
 /// Collects the triangles of one primitive.
 #[derive(Default)]
 pub struct Builder {
@@ -469,14 +530,17 @@ impl Body {
     fn untagged(solid: Manifold, label: &str) -> Result<Self> {
         let gl = solid.get_mesh_gl64(-1);
         let stride = gl.num_prop as usize;
-        let mut b = Builder::default();
-        b.positions = gl
+        let positions = gl
             .vert_properties
             .chunks_exact(stride.max(3))
             .map(|c| [c[0], c[1], c[2]])
             .collect();
+        let mut b = Builder {
+            positions,
+            ..Builder::default()
+        };
         let tag = b.tag(label, Surface::Faceted);
-        for t in gl.tri_verts.chunks_exact(3) {
+        for t in gl.tri_verts.as_chunks::<3>().0 {
             let t = [t[0] as u32, t[1] as u32, t[2] as u32];
             b.triangle(t[0], t[1], t[2], tag);
         }
@@ -492,8 +556,7 @@ impl Body {
         self.solid.min_gap(&other.solid, reach)
     }
 
-    /// For each triangle its corners and the placed tag it lies on.
-    fn tagged(&self) -> Result<(MeshGL64, Vec<(Arc<str>, Surface)>, Vec<u32>)> {
+    fn tagged(&self) -> Result<Tagged> {
         let gl = self.solid.get_mesh_gl64(-1);
         let mut table = vec![];
         let mut known: HashMap<(usize, u64), u32> = HashMap::new();
@@ -530,23 +593,32 @@ impl Body {
             names.len() * 3 == gl.tri_verts.len(),
             "Some faces have no surface."
         );
-        Ok((gl, table, names))
+        let mut out = Tagged {
+            positions: gl
+                .vert_properties
+                .chunks_exact((gl.num_prop as usize).max(3))
+                .map(|c| [c[0], c[1], c[2]])
+                .collect(),
+            triangles: (gl.tri_verts.as_chunks::<3>().0.iter())
+                .map(|t| t.map(|v| v as u32))
+                .collect(),
+            names,
+            table,
+        };
+        out.weld();
+        Ok(out)
     }
 
     pub fn mesh(&self) -> Result<Mesh> {
-        let (gl, table, names) = self.tagged()?;
-        let stride = (gl.num_prop as usize).max(3);
+        let Tagged {
+            positions,
+            triangles,
+            names,
+            table,
+        } = self.tagged()?;
         let mut mesh = Mesh {
-            positions: gl
-                .vert_properties
-                .chunks_exact(stride)
-                .map(|c| [c[0], c[1], c[2]])
-                .collect(),
-            triangles: gl
-                .tri_verts
-                .chunks_exact(3)
-                .map(|t| [t[0] as u32, t[1] as u32, t[2] as u32])
-                .collect(),
+            positions,
+            triangles,
             ..Mesh::default()
         };
         // Pieces of one surface under one label are one face.
@@ -589,21 +661,12 @@ impl Body {
 
     /// The input of `meshbrep`: exact surfaces where they are known.
     pub fn exact(&self) -> Result<TaggedMesh> {
-        let (gl, table, names) = self.tagged()?;
-        let stride = (gl.num_prop as usize).max(3);
+        let t = self.tagged()?;
         Ok(TaggedMesh {
-            positions: gl
-                .vert_properties
-                .chunks_exact(stride)
-                .map(|c| [c[0], c[1], c[2]])
-                .collect(),
-            triangles: gl
-                .tri_verts
-                .chunks_exact(3)
-                .map(|t| [t[0] as u32, t[1] as u32, t[2] as u32])
-                .collect(),
-            triangle_surface: names,
-            surfaces: table.into_iter().map(|(_, s)| s).collect(),
+            positions: t.positions,
+            triangles: t.triangles,
+            triangle_surface: t.names,
+            surfaces: t.table.into_iter().map(|(_, s)| s).collect(),
         })
     }
 }

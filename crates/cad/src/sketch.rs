@@ -12,6 +12,9 @@ pub type P = [f64; 2];
 pub const POINTS: usize = 20_000;
 /// Clipper rounds to 1e-8 mm; two crossings can add up to a little more.
 const SNAP: f64 = 4e-8;
+/// Rounding leaves edges this short where a line meets an arc; no STEP reader
+/// takes them for edges.
+const SHORT: f64 = 1e-6;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Curve {
@@ -262,7 +265,7 @@ impl Sketch {
             let mut i = 0;
             while l.points.len() > 1 && i < l.points.len() {
                 let next = l.next(i);
-                if distance(l.points[i], l.points[next]) < 1e-7 {
+                if distance(l.points[i], l.points[next]) < SHORT {
                     // Keep the point the following curve starts from.
                     l.points.remove(i);
                     l.curves.remove(i);

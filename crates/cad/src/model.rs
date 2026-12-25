@@ -171,6 +171,7 @@ pub struct Model {
 }
 
 pub fn materials() -> BTreeMap<&'static str, Material> {
+    #[allow(clippy::type_complexity)]
     let table: [(&str, &str, [f64; 3], f64, f64, f64, f64, f64, f64); 10] = [
         (
             "pla",
@@ -770,10 +771,6 @@ fn assembly(
             .iter()
             .position(|j| j.id == leader)
             .with_context(|| format!("{path}.follows: there is no joint \"{leader}\"."))?;
-        ensure!(
-            list[at].0.get("follows").is_none() && at != i,
-            "{path}.follows: \"{leader}\" follows another joint itself."
-        );
         for j in [&joints[i], &joints[at]] {
             ensure!(
                 matches!(j.kind, JointKind::Revolute | JointKind::Prismatic),
@@ -782,8 +779,23 @@ fn assembly(
             );
         }
         let ratio = f.num_or("ratio", 1.0)?;
-        joints[i].value += joints[at].value * ratio;
         joints[i].follows = Some((at, ratio));
+    }
+    // A train of gears: each one follows the first, by the product of ratios.
+    let own: Vec<_> = joints.iter().map(|j| (j.value, j.follows)).collect();
+    for (i, (_, path)) in list.iter().enumerate() {
+        let (mut at, mut ratio, mut value) = (i, 1.0, own[i].0);
+        for _ in 0..=own.len() {
+            let Some((next, by)) = own[at].1 else { break };
+            (at, ratio) = (next, ratio * by);
+            value += own[at].0 * ratio;
+        }
+        ensure!(
+            own[at].1.is_none(),
+            "{path}.follows: these joints follow each other in a circle."
+        );
+        joints[i].value = value;
+        joints[i].follows = own[i].1.map(|_| (at, ratio));
     }
     for (i, joint) in joints.iter().enumerate() {
         if joint.kind == JointKind::Free {
