@@ -3072,3 +3072,5 @@ async fn linked_folder_edits_are_atomic_and_keep_the_original_project_and_files(
     assert!(folders::paths(&app.db.lock(), &run.project)?.is_empty());
     Ok(())
 }
+
+mod fuzz;

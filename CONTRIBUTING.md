@@ -39,6 +39,7 @@ The preview uses the fetched commit even if another worktree updates `origin/mai
 ## Check your work
 
 - For Rust changes, start with `cargo fmt --all -- --check` and run the relevant tests from the [verification log](docs/progress.md#reproduce).
+- When you change a parser of mail, documents, service messages or replies, run `scripts/fuzz.sh`. It is seeded: a failure names the case to replay.
 - For the desktop app, use `scripts/build.sh --fixture --release` and the matching [isolated checks](desktop/README.md#isolated-checks). Use sample accounts and disposable data for tests that could change mail, files, credentials or schedules.
 - For documentation, check the rendered page, links and commands. Describe what you actually verified and where you used fixtures.
 

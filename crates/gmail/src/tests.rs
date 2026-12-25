@@ -672,3 +672,5 @@ async fn a_failed_intent_stops_the_request_before_transport() {
     assert_eq!(write_outcome(&result), WriteOutcome::NotStarted);
     assert_eq!(result.unwrap_err().to_string(), "Revision changed");
 }
+
+mod fuzz;
