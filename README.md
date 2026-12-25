@@ -40,7 +40,7 @@ The engine is written in Rust and the interface in SwiftUI and AppKit. There is 
 | --- | --- |
 | Engine, idle | **7 MB** of memory and 0% CPU |
 | Engine, interface and wake helper, idle | **94 MB** of memory |
-| Instructions and tool definitions in a short request | **About 8 KB**. Astra looks up the rest when it needs it |
+| Instructions and tool definitions in a short request | **About 9 KB**. Astra looks up the rest when it needs it |
 | MCP reply with a 200-row table | **58% smaller**, from 23.4 to 9.7 KB, because repeated data is sent once |
 | Next request in an ordinary chat | Starts with the whole previous request, so the provider can reuse its cache |
 

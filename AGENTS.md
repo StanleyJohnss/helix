@@ -33,8 +33,8 @@ Use a task branch. Preserve other work, check status and stage by name. Keep loc
 
 ## Release signing
 
-Sign every release. If a required signing identity is unavailable or verification fails, stop before publication or installation and tell the owner. Never fall back to an unsigned tag or an ad hoc release build.
+If a required signing identity is unavailable or verification fails, stop before publication or installation and tell the owner. Never use ad hoc signing for a release build.
 
-- **GitHub releases, including source-only releases.** Create a signed annotated tag on the approved commit with `git tag -s`. Verify the signer with `git verify-tag` and check that the tag resolves to that commit. Push the tag and verify that the remote tag object matches the signed local tag. Publish with `gh release create --verify-tag` so GitHub cannot create a lightweight tag. A verified commit alone does not sign the tag.
+- **GitHub releases.** For a source-only release, create an annotated tag on the approved commit with `git tag -a`. A Git signature is optional for source-only releases. For a release that includes binaries, use `git tag -s` and verify the signer with `git verify-tag`. In both cases, check that the tag resolves to the approved commit, push the tag and verify the remote tag object and commit against the local ones. Publish with `gh release create --verify-tag` so GitHub cannot create a lightweight tag.
 - **Mac releases.** For personal builds, use Apple Development and preserve the installed signing identity and update channel. For direct distribution, use Developer ID Application and follow the [distribution checks](CONTRIBUTING.md#before-the-first-public-release). Check the signer and run `codesign --verify --deep --strict` on the finished app.
 - **App updates.** Use the [signed update channel](crates/updater/README.md#local-channel). Let the updater verify the Ed25519 manifest and the app signature before installation. After restart, verify the installed version, build and signature.

@@ -46,7 +46,9 @@ The wire sorts JSON keys, so `input` comes first there. The comparison uses prom
 
 ### One short request
 
-About 8.3 KB: instructions 2,143 bytes, tool definitions 5,788, envelope 307, and the message itself.
+The original audit measured about 8.3 KB, including 2,143 bytes of instructions and 5,788 bytes of tool definitions.
+
+With the [updated behavior instructions](../src/behavior.md), the first request in the `short_chat` fixture measured 9,771 bytes. Instructions used 3,590 bytes, tool definitions 5,826, the envelope 305 and the message 50. This follow-up measures the serialized request only. It does not measure how often Astra finishes a task or how well it responds to corrections.
 
 ## Fixed here
 
