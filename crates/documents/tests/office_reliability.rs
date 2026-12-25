@@ -1,5 +1,5 @@
 //! Regressions for edits and reverts that must not lose or damage content.
-use helix_documents::{Change, compare, create, edit, read, search};
+use helix_documents::{Change, compare, create, edit, open, read, search};
 use serde_json::json;
 use std::{
     io::{Cursor, Read, Write},
@@ -1275,4 +1275,67 @@ fn compare_sees_text_that_only_leaves_a_field() {
     let simple = |text: &str, after: &str| line(&format!("{}{}{after}", run("Page "), field(text)));
     assert_eq!(honest(&simple(&run("7"), ""), &simple("", &run("7"))), 0);
     assert_eq!(honest(&complex(&run("7"), ""), &complex("", &run("7"))), 0);
+}
+
+#[test]
+fn fewer_paragraphs_keep_a_comment() {
+    let comment = "<w:commentRangeStart w:id=\"4\"/><w:r><w:t>noted</w:t></w:r><w:commentRangeEnd w:id=\"4\"/><w:r><w:commentReference w:id=\"4\"/></w:r>";
+    let plain = "<w:p><w:pPr><w:jc w:val=\"left\"/></w:pPr><w:r><w:t>kept</w:t></w:r></w:p>";
+    let noted = format!("<w:p>{comment}</w:p>");
+    let moved = "<w:commentRangeStart w:id=\"4\"/><w:commentRangeEnd w:id=\"4\"/><w:r><w:commentReference w:id=\"4\"/></w:r>";
+    for (body, expected) in [
+        (
+            format!("{plain}{noted}"),
+            format!("kept</w:t></w:r>{moved}</w:p>"),
+        ),
+        (
+            format!("{noted}{plain}"),
+            format!("</w:pPr>{moved}<w:r><w:t>kept"),
+        ),
+    ] {
+        let xml = part(&set(&word(&body), "p=1-2", "kept"), "word/document.xml");
+        assert!(xml.contains(&expected), "{xml}");
+        assert_eq!(xml.matches("w:id=\"4\"").count(), 3, "{xml}");
+        assert!(!xml.contains("noted"), "{xml}");
+    }
+}
+
+#[test]
+fn an_added_section_break_has_no_undo() {
+    let p = |text: &str, inner: &str| format!("<w:p>{inner}<w:r><w:t>{text}</w:t></w:r></w:p>");
+    let before = word(&format!("{}{}", p("first", ""), p("last", "")));
+    let section = "<w:pPr><w:sectPr/></w:pPr>";
+    let after = word(&format!(
+        "{}{}{}{}",
+        p("first", ""),
+        p("plain", ""),
+        p("break", section),
+        p("last", "")
+    ));
+    let undo: Vec<_> = compare(docx(), &before, &after)
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.after, d.revert.is_some()))
+        .collect();
+    assert_eq!(
+        undo,
+        [
+            (Some("plain".to_owned()), true),
+            (Some("break".to_owned()), false)
+        ]
+    );
+}
+
+#[test]
+fn a_slide_listed_repeatedly_counts_once() {
+    let deck = slides(2);
+    let name = "ppt/presentation.xml";
+    let list = part(&deck, name);
+    let start = list.find("<p:sldId ").unwrap();
+    let end = start + list[start..].find("/>").unwrap() + 2;
+    let mut repeated = list.clone();
+    repeated.insert_str(end, &list[start..end].repeat(2000));
+    let damaged = with(&deck, &[(name, &repeated)]);
+    let model = open(Path::new("a.pptx"), &damaged).unwrap().model;
+    assert_eq!(model["slides"].as_array().unwrap().len(), 2);
 }

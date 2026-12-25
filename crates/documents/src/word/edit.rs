@@ -21,7 +21,7 @@ fn record<'a>(edits: &mut Edits<'a>, para: Para<'a>, new: Vec<(std::ops::Range<u
     }
 }
 
-fn has_section(node: &Node) -> bool {
+pub(super) fn has_section(node: &Node) -> bool {
     node.path(&["w:pPr", "w:sectPr"]).is_some()
 }
 
@@ -437,6 +437,12 @@ fn replace<'a>(
     let mut removed = 0;
     let mut inserted = 0;
     let mut paras: Vec<Option<Para>> = paras.into_iter().map(Some).collect();
+    let mut stays = vec![true; group.len()];
+    for step in &steps {
+        if let Step::Delete(i) = step {
+            stays[*i] = false;
+        }
+    }
     for step in steps {
         match step {
             Step::Replace(i, text) => {
@@ -462,7 +468,29 @@ fn replace<'a>(
                 );
                 whole_fields(&[node])?;
                 removed += 1;
-                splices.push(removal(&doc.xml, node));
+                let (span, mut keep) = removal(&doc.xml, node);
+                let mut comments = Vec::new();
+                node.collect("w:commentReference", &mut comments);
+                if !comments.is_empty() {
+                    // A comment moves to the nearest paragraph that stays.
+                    let open = |k: &usize| stays[*k] && group[*k].inner.end < group[*k].span.end;
+                    let point = if let Some(k) = (0..i).rev().find(open) {
+                        group[k].inner.end
+                    } else {
+                        let k = (i..group.len()).find(open).context(
+                            "That would delete a comment. Change those paragraphs one at a time.",
+                        )?;
+                        (group[k].child("w:pPr")).map_or(group[k].inner.start, |p| p.span.end)
+                    };
+                    for comment in comments {
+                        keep.push_str(&doc.xml.adapt("<w:r>".into()));
+                        keep.push_str(doc.xml.raw(comment));
+                        keep.push_str(&doc.xml.adapt("</w:r>".into()));
+                    }
+                    splices.push((point..point, keep));
+                    keep = String::new();
+                }
+                splices.push((span, keep));
             }
         }
     }

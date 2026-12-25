@@ -36,17 +36,20 @@ impl<'a> Deck<'a> {
             "This isn't a PowerPoint presentation."
         );
         let rels = pkg.rels(&part)?;
+        let mut seen = BTreeSet::new();
         let slides = xml
             .root
             .child("p:sldIdLst")
             .map(|list| {
                 list.all("p:sldId")
                     .filter_map(|s| {
+                        let id = s.attr("id")?;
                         let rid = s.attr("r:id")?;
                         let rel = rels.iter().find(|r| r.id == rid)?;
-                        Some(SlideRef {
+                        // A damaged list can name one slide thousands of times.
+                        seen.insert(id).then(|| SlideRef {
                             part: rel.target.clone(),
-                            id: s.attr("id")?.to_owned(),
+                            id: id.to_owned(),
                             rid: rid.to_owned(),
                         })
                     })
