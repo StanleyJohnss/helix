@@ -523,11 +523,21 @@ fn read_side(
     let sides = side::all(doc)?;
     let side = side::find(&sides, part, number)?;
     let xml = doc.pkg.xml(&side.name)?;
-    let total = side.blocks(&xml).len();
+    let blocks = side.blocks(&xml);
+    let total = blocks.len();
     ensure!(block <= total, "That {} has {total} blocks.", part.name());
+    // A merged cell is read by any of its places, as in the body.
+    let only = match cell {
+        Some((row, column)) => {
+            let table = block.checked_sub(1).and_then(|b| blocks.get(b));
+            let table = table.context("Say which table, such as p=1.")?;
+            Some(cell_at(table, row, column)?)
+        }
+        None => None,
+    };
     let mut text = String::new();
     for unit in side.units(&xml) {
-        if block > 0 && unit.block != block || cell.is_some() && unit.cell != cell {
+        if block > 0 && unit.block != block || only.is_some_and(|c| !std::ptr::eq(c, unit.node)) {
             continue;
         }
         let at = Location::from(side.place(unit.block, unit.cell));

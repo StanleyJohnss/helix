@@ -338,3 +338,63 @@ fn a_damaged_footer_leaves_the_rest_searchable() {
         .is_err()
     );
 }
+
+#[test]
+fn a_cell_needs_its_table_and_has_to_exist() {
+    assert!(Location::parse("header=1&cell=1,2").is_err());
+    let bytes = plain();
+    for at in ["header=1&p=3&cell=9,9", "header=1&p=1&cell=1,1"] {
+        let at = Location::parse(at).unwrap();
+        assert!(read(path(), &bytes, Some(&at), 1000).is_err(), "{at}");
+    }
+    assert!(shown(&bytes, "header=1&p=3&cell=1,2").contains("Nina"));
+}
+
+#[test]
+fn damaged_relationships_of_a_header_do_not_stop_a_comparison() {
+    let broken = |bytes: Vec<u8>| {
+        let mut zip = zip::ZipWriter::new_append(Cursor::new(bytes)).unwrap();
+        zip.start_file(
+            "word/_rels/header1.xml.rels",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"<Relationships").unwrap();
+        zip.finish().unwrap().into_inner()
+    };
+    let before = broken(plain());
+    let after = broken(sample("Annual accounts", "Restated in May", false));
+    let differences = compare(path(), &before, &after).unwrap();
+    let at: Vec<_> = differences.iter().map(|d| d.at.as_str()).collect();
+    assert_eq!(at, ["header=1&p=1"]);
+}
+
+#[test]
+fn many_notes_are_searched_and_compared_in_linear_time() {
+    const NOTES: u32 = 40_000;
+    let many = |last: &str| {
+        let notes: String = (1..=NOTES)
+            .map(|id| note("footnote", id, if id == NOTES { last } else { "n" }))
+            .collect();
+        let marks: String = (1..=NOTES)
+            .map(|id| format!(r#"<w:r><w:footnoteReference w:id="{id}"/></w:r>"#))
+            .collect();
+        let bytes = with_part(&plain(), "word/footnotes.xml", |_| {
+            format!(r#"<w:footnotes xmlns:w="{W}">{notes}</w:footnotes>"#)
+        });
+        with_part(&bytes, "word/document.xml", |xml| {
+            xml.replacen("<w:body>", &format!("<w:body><w:p>{marks}</w:p>"), 1)
+        })
+    };
+    let (before, after) = (many("needle"), many("thread"));
+    let started = std::time::Instant::now();
+    assert_eq!(found(&before, "needle"), [format!("note={NOTES}&p=1")]);
+    let searched = started.elapsed();
+    assert_eq!(compare(path(), &before, &after).unwrap().len(), 1);
+    eprintln!("searched in {searched:?}, both in {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+}

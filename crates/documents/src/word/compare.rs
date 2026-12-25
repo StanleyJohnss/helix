@@ -675,11 +675,17 @@ fn lines(doc: &Doc, part: Part) -> Result<Vec<Line>> {
     let parts = side::load(doc, &sides);
     let mut targets = Targets::new(doc)?;
     let mut out = Vec::new();
+    let mut loaded = "";
     for found in sides.iter().filter(|s| s.part == part) {
         let Some(xml) = parts.get(&found.name) else {
             continue;
         };
-        targets.rels = doc.pkg.rels(&found.name)?;
+        // Notes share a part. Damaged relationships only cost its links and
+        // pictures, so the words are still compared.
+        if loaded != found.name {
+            targets.rels = doc.pkg.rels(&found.name).unwrap_or_default();
+            loaded = &found.name;
+        }
         for unit in found.units(xml) {
             let side = targets.side(unit.node);
             // Empty paragraphs are layout.

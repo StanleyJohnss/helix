@@ -13,8 +13,8 @@ pub struct Side {
     pub number: usize,
     /// The package part that holds it.
     pub name: String,
-    /// For a note, its element and ID inside that part.
-    note: Option<(&'static str, String)>,
+    /// For a note, where it stands among the elements of that part.
+    note: Option<usize>,
 }
 
 /// A paragraph or a cell of one of these, with its place.
@@ -26,12 +26,8 @@ pub struct Unit<'x> {
 
 impl Side {
     pub fn blocks<'x>(&self, xml: &'x Xml) -> Vec<&'x Node> {
-        match &self.note {
-            Some((tag, id)) => xml
-                .root
-                .all(tag)
-                .find(|n| n.attr("w:id") == Some(id))
-                .map_or_else(Vec::new, cell_blocks),
+        match self.note {
+            Some(index) => xml.root.kids.get(index).map_or_else(Vec::new, cell_blocks),
             None => cell_blocks(&xml.root),
         }
     }
@@ -105,7 +101,10 @@ pub fn all(doc: &Doc) -> Result<Vec<Side>> {
         let Ok(xml) = doc.pkg.xml(&name) else {
             continue;
         };
-        for note in xml.root.all(tag) {
+        for (index, note) in xml.root.kids.iter().enumerate() {
+            if note.tag != tag {
+                continue;
+            }
             let Some(id) = note.attr("w:id") else {
                 continue;
             };
@@ -117,7 +116,7 @@ pub fn all(doc: &Doc) -> Result<Vec<Side>> {
                         part: Part::Note,
                         number,
                         name: name.clone(),
-                        note: Some((tag, id.to_owned())),
+                        note: Some(index),
                     },
                 );
             }

@@ -126,7 +126,7 @@ impl Location {
         };
         let place = match (side, place) {
             (None, place) => place,
-            (Some((part, n)), Place::Whole) => Place::Part(part, n, 0, None),
+            (Some((part, n)), Place::Whole) if cell.is_none() => Place::Part(part, n, 0, None),
             (Some((part, n)), Place::Block(a, b, cell)) if a == b => Place::Part(part, n, a, cell),
             _ => anyhow::bail!("Use a place such as header=1&p=2 or note=3."),
         };
