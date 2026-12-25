@@ -185,15 +185,8 @@ private struct MarkdownSection: View, Equatable {
         self.type = type
         self.commentary = commentary
         self.drawn = drawn
-        guard let previous else { gap = 0; continuedQuotes = 0; return }
-        let quotes = zip(block.nesting.quoteIDs.reversed(), previous.nesting.quoteIDs.reversed())
-        continuedQuotes = quotes.prefix(while: { $0 == $1 }).count
-        if case .heading = block.kind { gap = (type.size * 1.4).rounded() }
-        else if case .heading = previous.kind { gap = type.leading + 2 }
-        else if block.nesting.listDepth > 0, previous.nesting.listDepth > 0 {
-            gap = type.leading + (block.nesting.listDepth < previous.nesting.listDepth ? 3 : 0)
-        } else if continuedQuotes > 0 { gap = type.leading + 2 }
-        else { gap = (type.size * 0.9).rounded() }
+        gap = block.gap(after: previous, type: type)
+        continuedQuotes = block.continuedQuotes(from: previous)
     }
 
     var body: some View {

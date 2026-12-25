@@ -62,6 +62,20 @@ struct HelixTypography: Hashable {
         return NSFont(descriptor: descriptor, size: points) ?? base
     }
 
+    /// The same faces for text that AppKit draws.
+    func native(_ points: CGFloat, strong: Bool = false, italic: Bool = false) -> NSFont {
+        readingFont(points, strong: strong, italic: italic)
+    }
+
+    func nativeHeading(_ points: CGFloat) -> NSFont {
+        if !system, let head, let font = familyFont(head, points * headScale, strong: true, italic: false) { return font }
+        return readingFont(points, strong: true)
+    }
+
+    func nativeCode(_ points: CGFloat) -> NSFont {
+        mono.flatMap { NSFont(name: $0, size: points) } ?? .monospacedSystemFont(ofSize: points, weight: .regular)
+    }
+
     var editor: NSFont { readingFont(size) }
     var body: Font { Font(editor) }
     var leading: CGFloat { (size * 0.4).rounded() }
