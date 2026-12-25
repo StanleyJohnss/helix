@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Keys and clicks sent only to the fixture window. See ../README.md#checks."""
+import argparse
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+import load
+from load import call, launch, wait_for
+
+WIDE = {"cmd": "capture", "name": "window", "width": 1280, "height": 820, "dark": False, "sidebar": True}
+LOOK = {"cmd": "keys", "keys": []}
+
+
+def keys(*names):
+    return {"cmd": "keys", "keys": list(names)}
+
+
+def click(x, y):
+    """A point of the window size above, from its top left corner."""
+    return {"cmd": "click", "x": x, "y": y}
+
+
+def interface(home, *steps):
+    script = home / "smoke.json"
+    script.write_text(json.dumps([*steps, {"cmd": "quit"}]))
+    ui = launch(home, "Helix", HELIX_UI_SMOKE=str(script))
+    try:
+        status = ui.wait(timeout=60)
+    finally:
+        if ui.poll() is None:
+            ui.terminate()
+            ui.wait(timeout=10)
+    report = json.loads((home / "smoke-results.json").read_bytes())
+    if status:
+        raise RuntimeError(f"UI stopped at command {len(report)}: {report[-1]}")
+    return report[:len(steps)]
+
+
+def chat(home, title):
+    return call(home, "thread.create", title=title)["id"]
+
+
+def asking(home, title="Ask"):
+    thread = chat(home, title)
+    call(home, "send", thread=thread, text="Morning briefing", mode="local")
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "waiting", "No question", 20)
+    return thread
+
+
+def expect(state, **wanted):
+    found = {key: state.get(key) for key in wanted}
+    assert found == wanted, f"expected {wanted}, found {found}"
+
+
+def quick_open(home):
+    """Shift-Tab stays in Quick Open. The fixture is inactive, so this asks the key monitor itself."""
+    expect(interface(home, WIDE, {"cmd": "newChat"}, keys("cmd+shift+K", "x", "shift+tab", "y", "tab", "z"))[-1],
+           draft="", text="xyz")
+
+
+def prompt_fields(home):
+    """The name of a prompt survives a visit to another chat."""
+    first, other = chat(home, "First"), chat(home, "Other")
+    show = {"cmd": "show", "thread": first}
+    state = interface(home, show, WIDE, {"cmd": "editor", "text": "Text\n", "keepCaret": True, "focus": True},
+                      keys("/", "s", "a", "v", "e", "return", "n", "a", "m"), {"cmd": "show", "thread": other}, show, LOOK)[-1]
+    expect(state["fields"], name="nam")
+
+
+def prompt_text(home):
+    """A prompt is saved with the text on screen."""
+    interface(home, {"cmd": "show", "thread": chat(home, "First")}, WIDE,
+              {"cmd": "editor", "text": "Old text\n", "keepCaret": True, "focus": True},
+              keys("/", "s", "a", "v", "e", "return", "n", "a", "m", "e"),
+              {"cmd": "editor", "text": "New text", "keepCaret": True}, keys("return"), WIDE, WIDE, LOOK)
+    expect(call(home, "prompt.list")["prompts"][0], name="name", body="New text")
+
+
+def prompt_sent(home):
+    """A prompt left open while its message is sent is not saved with the next message."""
+    interface(home, {"cmd": "show", "thread": chat(home, "First")}, WIDE,
+              {"cmd": "editor", "text": "Long prompt\n", "keepCaret": True, "focus": True},
+              keys("/", "s", "a", "v", "e", "return", "n", "a", "m", "e"), {"cmd": "compose", "text": "Long prompt"},
+              {"cmd": "compose", "text": "thanks", "draft": True}, WIDE, WIDE, click(1081, 673), WIDE, WIDE)
+    expect(call(home, "prompt.list")["prompts"][0], name="name", body="Long prompt")
+
+
+def prompt_edit(home):
+    """Quick Open does not replace a prompt with unsaved changes."""
+    for name in ("alpha", "beta"):
+        call(home, "prompt.save", name=name, description="", body="Body")
+    state = interface(home, {"cmd": "show", "page": "settings", "pane": "prompts"}, WIDE, click(468, 192),
+                      keys("tab", "x", "cmd+shift+K", "b", "e", "t", "a", "cmd+return"), WIDE, LOOK)[-1]
+    expect(state, prompt="x")
+    assert "beta" in state["problem"], state
+
+
+def schedule_sheet(home):
+    """Command-N does not throw away a schedule that is being written."""
+    expect(interface(home, {"cmd": "show", "page": "scheduled"}, WIDE, click(772, 467), keys("a", "b", "cmd+n"))[-1],
+           window="sheet", page="scheduled", text="ab")
+
+
+def question_escape(home):
+    """Esc folds a question that Answer question has opened."""
+    *_, folded, opened, last = interface(home, {"cmd": "show", "thread": asking(home)}, WIDE,
+                                         click(1103, 577), click(504, 688), keys("escape"))
+    expect(folded, folded=1)
+    expect(opened, folded=0)
+    expect(last, folded=1)
+
+
+def question_search(home):
+    """An answered question brings the editor back without taking the keyboard from the search field."""
+    expect(interface(home, {"cmd": "show", "thread": asking(home)}, WIDE, {"cmd": "shortcut", "key": "f"}, keys("a"),
+                     {"cmd": "answerFirst", "answers": {"range": "Last 7 days", "focus": "Counts"}},
+                     WIDE, WIDE, WIDE, keys("b"))[-1],
+           draft="", text="ab")
+
+
+def question_write(home):
+    """Asking about a place moves the keyboard to the editor, even from another text."""
+    expect(interface(home, {"cmd": "show", "thread": asking(home)}, WIDE, {"cmd": "shortcut", "key": "f"}, keys("a"),
+                     {"cmd": "compose", "text": "Why? ", "draft": True, "focus": True}, WIDE, WIDE, keys("b"))[-1],
+           draft="Why? b")
+
+
+def narrow_sidebar(home):
+    """Choosing the open chat uncovers it in a narrow window."""
+    thread = chat(home, "Open chat")
+    *_, opened, last = interface(home, {"cmd": "show", "thread": thread},
+                                 dict(WIDE, width=640, height=560, sidebar=False), keys("cmd+b"), click(75, 218))
+    expect(opened, sidebar=True)
+    expect(last, sidebar=False, page=f'chat("{thread}")')
+
+
+CHECKS = {item.__name__: item for item in (quick_open, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
+                                          question_escape, question_search, question_write, narrow_sidebar)}
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__)
+    options.add_argument("checks", nargs="*", metavar="check", help=", ".join(CHECKS))
+    options.add_argument("--app", type=Path, help="Fixture bundle")
+    args = options.parse_args()
+    if args.app:
+        load.BUNDLE = args.app.resolve()
+    failed = 0
+    for name in args.checks or CHECKS:
+        with tempfile.TemporaryDirectory(prefix="helix-keys-", dir="/tmp") as directory:
+            home = Path(directory).resolve()
+            service = launch(home, "helix-service")
+            try:
+                wait_for(lambda: (home / "control.sock").exists(), "Service did not start")
+                if call(home, "snapshot").get("fixture") is not True:
+                    raise RuntimeError("Missing isolated test provider.")
+                CHECKS[name](home)
+                print("ok", name, flush=True)
+            except AssertionError as error:
+                failed += 1
+                print("FAILED", name, error, flush=True)
+            finally:
+                if service.poll() is None:
+                    service.terminate()
+                    service.wait(timeout=10)
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())
