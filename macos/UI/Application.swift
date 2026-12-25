@@ -57,6 +57,9 @@ enum HelixRestartError: LocalizedError {
     private var appearanceChanges: AnyCancellable?
     private var iconChanges: AnyCancellable?
     private var themeChanges: AnyCancellable?
+    /// A link that starts the app arrives before the window is set up.
+    private var linked: String?
+    private var launched = false
     var exitCode: Int32 = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -160,6 +163,7 @@ enum HelixRestartError: LocalizedError {
         main.center()
         #if HELIX_UI_TESTING
         if ProcessInfo.processInfo.environment["HELIX_UI_SMOKE"] != nil {
+            launched = true
             Task {
                 exitCode = await HelixSmoke.run(session, window: main)
                 NSApp.stop(nil)
@@ -181,7 +185,9 @@ enum HelixRestartError: LocalizedError {
             HelixNotices.shared.refresh()
         }
         session.start()
+        launched = true
         showMain()
+        if let linked { openChat(linked) }
         if CommandLine.arguments.contains("--reopen-mac-controls") { session.openSettings("browser") }
     }
 
@@ -230,6 +236,19 @@ enum HelixRestartError: LocalizedError {
             session.openSettings("browser")
             throw error
         }
+    }
+
+    /// `helix://chat/<id>`, as sent by `helix open`. A link only shows a chat.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.last, url.scheme == "helix", url.host == "chat",
+              let id = UUID(uuidString: url.lastPathComponent)?.uuidString.lowercased() else { return }
+        if launched { openChat(id) } else { linked = id }
+    }
+
+    private func openChat(_ id: String) {
+        linked = nil
+        showMain()
+        session.show(.chat(id))
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

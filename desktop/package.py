@@ -395,6 +395,8 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
     if fixture:
         info.update(CFBundleIdentifier="org.helix.desktop.fixture", CFBundleName="Helix Fixture",
                     CFBundleDisplayName="Helix Fixture", HelixFixture=True, LSUIElement=True)
+        # A test copy must never answer links meant for the owner's app.
+        info.pop("CFBundleURLTypes", None)
     elif address := feed_url():
         if installed_copy:
             raise ValueError("Unset HELIX_UPDATE_FEED to update the installed local copy.")

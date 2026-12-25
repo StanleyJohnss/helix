@@ -34,6 +34,35 @@ When Helix is already installed, a fresh checkout without an installation record
 
 To reverse the move, stop the service, quit the interface and run `scripts/install.sh --undo`. This returns the currently installed build to an unused `dist/Helix.app` path and restores checkout-local builds. It preserves application data, update files and the signing key. A rollback to an older version is a [separate operation](#manual-replacement-and-rollback).
 
+## The helix command
+
+**Settings → Background → Copy Install Command** copies a command that links `/usr/local/bin/helix` to the installed app. It needs an administrator password once. App updates keep the link working.
+
+```sh
+helix "find out why the tests fail"       # work in this folder, print the answer
+git diff | helix "review this change"     # add piped text to the task
+helix -b -f report.pdf "check the totals" # print the chat ID and return
+helix -c 3f2a91c0 "now fix it"            # continue a chat
+helix status                              # active chats
+helix wait 3f2a91c0                       # wait for a task and print its answer
+helix open 3f2a91c0                       # show the chat in the app
+```
+
+The command is the `Helix` program itself, started under another name. It talks to the same [service](../docs/ipc.md) as the window and starts the service when needed. Tasks appear in the app as ordinary chats with your usual model, tools and permissions. The first task in a folder adds a project at the root of its Git repository, or at the folder itself. Use `--no-folder` for a chat without a project.
+
+As in the app, tasks edit a [working copy](../macos/UI/README.md#working-copies-and-changes) until you trust the project. The command says so when it starts. Apply the changes in the app.
+
+- Ctrl-C or a closed terminal stops waiting. The task goes on.
+- A message to a running chat joins that task, as a message sent from the app does.
+- Continuing a chat keeps its model, effort and speed unless you pass others.
+- Started below the project folder, the command names the subfolder in the task. It refuses to start in another repository or worktree nested in a project, because the task would run in the outer one.
+- Text on standard input must start arriving within three seconds when the task also has words. In a `while read` loop add `</dev/null`, or the first task takes the rest of the list.
+- `helix wait` never starts a stopped service. It carries on through a restart or update of Helix for up to a minute.
+- Exit code 0 means finished, 1 failed or stopped, 2 wrong usage and 3 that the task is paused or waits for your answer. Answer in the app: questions and approvals stay with a person.
+- `--json` prints the fields of `thread.result`.
+- Terminal control characters are removed from printed answers.
+- Inside a Helix task the command can read chats but not start tasks. Astra has the `agent` tool for that.
+
 ## One-click updates
 
 To prepare an update without replacing even an inactive app, run

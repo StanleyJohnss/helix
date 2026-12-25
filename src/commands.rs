@@ -70,6 +70,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         "rewind.preview" | "rewind.apply" | "rewind.undo" => {
             return rewind::command(app, cmd, a).await;
         }
+        "thread.result" => return chats::result(&app.db.lock(), required(a, "thread")?),
         "run.thread" => {
             return one(
                 &app.db.lock(),

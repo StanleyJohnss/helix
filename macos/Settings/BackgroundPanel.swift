@@ -122,6 +122,27 @@ final class BackgroundControls: ObservableObject {
     }
 }
 
+/// Installing the link needs an administrator, so the owner runs the command.
+private struct CommandLineRow: View {
+    @State private var copied = false
+
+    var body: some View {
+        SettingsRow("The helix command",
+                    detail: "Start tasks and read answers in Terminal. Paste the copied command there once to install it. It asks for your Mac password.") {
+            Button(copied ? "Copied" : "Copy Install Command") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(Self.command(for: Bundle.main.bundlePath), forType: .string)
+                copied = true
+            }
+        }
+    }
+
+    static func command(for bundle: String) -> String {
+        let program = (bundle + "/Contents/MacOS/Helix").replacingOccurrences(of: "'", with: "'\\''")
+        return "sudo mkdir -p /usr/local/bin && sudo ln -sfn '\(program)' /usr/local/bin/helix"
+    }
+}
+
 @MainActor
 struct BackgroundPanel: View {
     private typealias Feature = BackgroundControls.Feature
@@ -147,6 +168,9 @@ struct BackgroundPanel: View {
             if let onStop {
                 SettingsGroup("Helix service") { sessionStatus(onStop) }
                 SettingsGroup("Scheduled tasks") { services }
+                #if !HELIX_UI_TESTING
+                SettingsGroup("Terminal") { CommandLineRow() }
+                #endif
             } else {
                 services
             }
