@@ -192,7 +192,9 @@ struct HelixPDFContainer: NSViewRepresentable {
             if !saved.selection.isEmpty {
                 let selection = PDFSelection(document: document)
                 for part in saved.selection {
-                    if let found = document.page(at: part.page)?.selection(for: part.range) { selection.add(found) }
+                    // The file may have changed meanwhile.
+                    guard let page = document.page(at: part.page), NSMaxRange(part.range) <= page.numberOfCharacters else { continue }
+                    if let found = page.selection(for: part.range) { selection.add(found) }
                 }
                 view.setCurrentSelection(selection, animate: false)
             }

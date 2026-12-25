@@ -188,7 +188,7 @@ const V = {
     V.comments = options.comments ?? (again ? V.comments : [])
     if (!again) V.differences = []
     V.mark()
-    if (saved) V.restore(saved)
+    if (saved) V.restore(saved, options.at)
     if (options.at) V.show(options.at)
     else if (kept && !V.view.keep) V.stage.scrollTo({ top: kept.top, left: kept.left, behavior: 'instant' })
     focus?.()
@@ -248,9 +248,10 @@ const V = {
     return out
   },
 
-  restore(saved) {
+  /// `asked` is a place to show instead of the saved scroll.
+  restore(saved, asked) {
     const at = steps => steps.reduce((node, i) => node?.childNodes[i], V.stage)
-    let moved = false
+    let moved = !!asked
     const stop = () => { moved = true }
     for (const name of ['wheel', 'pointerdown', 'keydown']) document.addEventListener(name, stop, { once: true, capture: true })
     // Again once pictures have their size, unless the reader has moved on.

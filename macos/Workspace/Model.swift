@@ -141,7 +141,7 @@ struct HelixReview: Equatable {
     @Published private(set) var held: [[String: Any]]?
     @Published var openComment: String?
     @Published private(set) var draft: HelixCommentDraft?
-    @Published var finding = false
+    @Published var finding = false { didSet { if !finding { query = "" } } }
     @Published private(set) var found = ""
     @Published var source = false
     @Published var thumbnails = false

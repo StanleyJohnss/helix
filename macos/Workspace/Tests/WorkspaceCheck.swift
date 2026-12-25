@@ -1403,6 +1403,16 @@ private struct Failure: LocalizedError {
         workspace.select(form)
         try require(try await run(filled, "return document.getElementById('name').value") as? String == "Anna", "the form was emptied")
         try require(refused.heldText == "kept words", "held words")
+
+        // A place asked for while the view is gone wins over where the reader was.
+        for index in 1...HelixWorkspace.liveLimit { _ = try await page(try await open("later\(index).txt")) }
+        try await wait("not evicted again") { read.page == nil }
+        read.go(to: "line=5")
+        workspace.select(read)
+        view = try await page(read)
+        try await Task.sleep(for: .milliseconds(400))
+        let place = try await run(view, "return V.stage.scrollTop") as? Double ?? -1
+        try require(place < 300, "the asked line was scrolled away: \(place)")
     }
 
     /// Notes and pictures stay whole while the words around them are edited, and are sent by their marks.

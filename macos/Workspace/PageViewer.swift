@@ -283,7 +283,7 @@ struct HelixPageContainer: NSViewRepresentable {
                 options["source"] = false
             }
             call("workspace.load(model, options)", ["model": model, "options": options])
-            let restored = restoring != nil
+            let restored = options["saved"] != nil
             restoring = nil
             loaded = true
             sent = theme as NSDictionary
