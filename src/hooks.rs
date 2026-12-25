@@ -573,7 +573,7 @@ mod tests {
         let script = json!([
             [bash("echo first")],
             [bash("touch forbidden")],
-            [{"name":"workspace","args":{"op":"code","script":"r = await bash('echo first')\nprint('nested', r.get('hook'))\ntry:\n    await bash('touch forbidden')\nexcept Exception as e:\n    print('refused', e)"}}],
+            [{"name":"workspace","args":{"op":"code","script":"const r = await bash('echo first')\nprint('nested ' + r.hook)\ntry { await bash('touch forbidden') } catch (e) { print('refused ' + e) }"}}],
             ["Done."]
         ]);
         let (run, input) = play(&app, script).await?;
