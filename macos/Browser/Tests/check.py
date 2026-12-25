@@ -20,7 +20,17 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_header("Location", self.server.other + "/arrived")
             self.end_headers()
             return
+        if self.path == "/dropped":
+            self.close_connection = True
+            return
         self.send_response(200)
+        if self.path == "/attachment":
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", "attachment; filename=report.pdf")
+            self.send_header("Content-Length", "6")
+            self.end_headers()
+            self.wfile.write(b"report")
+            return
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         if self.path == "/login":

@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
+import Network
 
 struct HelixBrowserError: LocalizedError {
     let message: String
@@ -41,6 +42,12 @@ enum HelixBrowserSafety {
         if !host.contains(where: \.isWhitespace),
            host.contains(".") || host.contains(":") || host.contains("@") ||
            host.lowercased() == "localhost" || (input.contains("/") && !input.contains(where: \.isWhitespace)) {
+            // Development servers on this Mac rarely have a certificate. macOS
+            // blocks plain HTTP for names such as app.localhost.
+            if let local = webURL("http://" + input), let name = local.host?.lowercased(),
+               name == "localhost" || name == "::1" || name.hasPrefix("127.") && IPv4Address(name) != nil {
+                return local
+            }
             return webURL("https://" + input)
         }
         var parts = URLComponents()

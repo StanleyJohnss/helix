@@ -45,6 +45,11 @@ struct BrowserChecks {
                     HelixBrowserSafety.destination(for: "example.invalid/a b")?.path == "/a b" &&
                     HelixBrowserSafety.destination(for: "person@example.invalid") == nil,
                     "The address bar searched for a URL")
+        for (entry, scheme) in [("localhost:8080", "http"), ("127.0.0.1:3000/a", "http"), ("[::1]:80", "http"),
+                                ("app.localhost", "https"), ("https://localhost", "https"),
+                                ("localhost.example.invalid", "https"), ("127.example.invalid", "https")] {
+            try require(HelixBrowserSafety.destination(for: entry)?.scheme == scheme, "Wrong scheme for " + entry)
+        }
 
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -242,6 +247,33 @@ struct BrowserChecks {
                   let id = elements.first(where: { $0["label"] as? String == title })?["id"] as? String
                 else { throw HelixBrowserError("No control for \(title)") }
             return id
+        }
+        if mode == "login" {
+            func settle() async throws {
+                for _ in 0..<240 {
+                    try await Task.sleep(for: .milliseconds(50))
+                    if !tab.loading && (tab.failure != nil || tab.downloaded || tab.origin == root) { return }
+                }
+            }
+            tab.load(URL(string: root + "/attachment")!)
+            try await settle()
+            try await Task.sleep(for: .milliseconds(200))
+            try require(tab.downloaded && tab.failure == nil && tab.address == root + "/" + mode,
+                        "A download replaced the page: " + (tab.failure ?? tab.address))
+            try require(!tab.pdf, "The page took the type of the download")
+            _ = try await action("read")
+            let closed = root + "/dropped"
+            tab.load(URL(string: closed)!)
+            try await settle()
+            try require(tab.failure != nil && tab.shown == closed, "A failed address was forgotten")
+            tab.reload()
+            try require(tab.failure == nil && tab.failed == nil, "Reload kept the old failure")
+            try await settle()
+            try require(tab.shown == closed, "Reload opened another page")
+            tab.load(URL(string: root + "/" + mode)!)
+            try await settle()
+            try await Task.sleep(for: .milliseconds(200))
+            try require(tab.failure == nil && tab.shown == root + "/" + mode, "The page did not return")
         }
         let initial = try await action("read")
         let text = initial["text"] as? String ?? ""

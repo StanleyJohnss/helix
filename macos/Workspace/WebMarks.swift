@@ -95,7 +95,8 @@ import WebKit
         apply()
     }
 
-    private func apply() { call("globalThis.helixMarks?.set(list)", ["list": shown]) }
+    /// Places the comments again, for a page that stayed after `reset`.
+    func apply() { call("globalThis.helixMarks?.set(list)", ["list": shown]) }
 
     func reveal(_ quote: String) { call("globalThis.helixMarks?.reveal(quote)", ["quote": quote]) }
 
