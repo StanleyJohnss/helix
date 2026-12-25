@@ -65,7 +65,7 @@ Report only defects you can explain with a concrete case. Do not edit files.
 
 Ask for a type by name, such as “have a reviewer check this”, or let Astra choose. The agent’s page shows its type. A trusted project can keep its own types in `.helix/agents`, and they replace yours with the same name. Types in other projects are ignored. Helix reads the file when an agent starts, so an edit applies to the next one.
 
-The names are part of each request in a chat’s lead agent, and descriptions are read only when Astra asks for help on agents. Without type files nothing is added. Each folder can hold 32 types of up to 64 KiB. Names follow the rules for saved prompts. If a file cannot be used, Astra sees the reason in the same help.
+The names are part of each request in a chat’s lead agent, and descriptions are read only when Astra asks for help on agents. Without type files nothing is added. Each folder can hold 32 types of up to 64 KiB. Names follow the rules for saved prompts. If a file cannot be used, Astra sees the reason in the same help, so ask it for “help on agents” when a type is missing. A project file that cannot be used also hides your type of the same name. Adding, renaming or removing a type during a task changes the request, so the next step reads the chat without the provider’s cache.
 
 ## Work and waits
 

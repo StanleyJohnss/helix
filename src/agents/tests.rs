@@ -174,5 +174,24 @@ async fn project_types_need_trust() -> Result<()> {
     assert_eq!(names()?, json!(["local", "tester"]));
     let help = call(&app, &run, "help", json!({"name":"agent"})).await?;
     assert_eq!(help["types"][1]["description"], "Theirs");
+
+    // A broken project file does not start the owner's type of that name.
+    write(&local, "tester.md", "Theirs.\n")?;
+    assert_eq!(names()?, json!(["local"]));
+    let error = call(&app, &run, "agent", json!({"task":"Read.","type":"tester"})).await;
+    assert!(error.unwrap_err().to_string().contains("Add a description"));
+
+    // Mac apps store some letters as two characters; the name is one.
+    write(
+        &local,
+        "крити\u{306}.md",
+        "---\ndescription: Split\n---\nSplit.\n",
+    )?;
+    assert_eq!(names()?, json!(["local", "крит\u{439}"]));
+    let args = json!({"task":"Read.","type":"крит\u{439}"});
+    assert_eq!(
+        call(&app, &run, "agent", args).await?["type"],
+        "крит\u{439}"
+    );
     Ok(())
 }

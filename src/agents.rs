@@ -2,6 +2,7 @@
 //! owner keeps them in `~/.helix/agents`, a trusted project in
 //! `.helix/agents`. Without such files no request changes.
 use crate::*;
+use icu_normalizer::ComposingNormalizerBorrowed;
 use std::{collections::BTreeMap, fs, io::ErrorKind};
 
 const LISTED: usize = 32;
@@ -26,12 +27,20 @@ impl Kind {
     }
 }
 
+/// The file name as it is typed. Finder and TextEdit store `й` and `é` as a
+/// letter and a separate mark.
+fn stem(path: &Path) -> Option<String> {
+    let name = path.file_stem()?.to_str()?;
+    Some(
+        ComposingNormalizerBorrowed::new_nfc()
+            .normalize(name)
+            .into_owned(),
+    )
+}
+
 fn load(path: &Path, source: &'static str) -> Result<Kind> {
-    let name = path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .context("Invalid name")
-        .and_then(prompts::checked)?;
+    let name = stem(path).context("Invalid name")?;
+    prompts::checked(&name)?;
     let bytes = prompts::read(path)?.context("The file is unavailable")?;
     let text = std::str::from_utf8(&bytes).context("Expected UTF-8 text")?;
     let (header, body) = prompts::split(text);
@@ -45,7 +54,7 @@ fn load(path: &Path, source: &'static str) -> Result<Kind> {
         .map(|value| prompts::unquote(value.trim()))
         .filter(|value| !value.is_empty());
     Ok(Kind {
-        name: name.to_owned(),
+        name,
         description,
         effort,
         source,
@@ -84,6 +93,10 @@ fn scan(
                 kinds.insert(kind.name.clone(), kind);
             }
             Err(e) => {
+                // A broken project file must not start the owner's type instead.
+                if let Some(name) = stem(&path) {
+                    kinds.remove(&name);
+                }
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 issues.push(format!("{source}/{name}: {e:#}"));
             }
