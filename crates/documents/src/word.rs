@@ -590,9 +590,12 @@ pub fn search(bytes: &[u8], query: &str, limit: usize) -> Result<Vec<Match>> {
         }
     }
     let sides = side::all(&doc)?;
-    let parts = side::load(&doc, &sides)?;
+    let parts = side::load(&doc, &sides);
     for side in &sides {
-        for unit in side.units(&parts[&side.name]) {
+        let Some(xml) = parts.get(&side.name) else {
+            continue;
+        };
+        for unit in side.units(xml) {
             if out.len() >= limit {
                 return Ok(out);
             }

@@ -5,7 +5,7 @@ use super::para::{Dialect, Para};
 use super::{Doc, cell_blocks, related, rows};
 use crate::address::{Part, Place};
 use crate::package::{Node, Xml};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 
 pub struct Side {
@@ -101,7 +101,10 @@ pub fn all(doc: &Doc) -> Result<Vec<Side>> {
         let Some(name) = related(&doc.pkg, &doc.part, kind)? else {
             continue;
         };
-        let xml = doc.pkg.xml(&name)?;
+        // A damaged part leaves the rest of the document usable.
+        let Ok(xml) = doc.pkg.xml(&name) else {
+            continue;
+        };
         for note in xml.root.all(tag) {
             let Some(id) = note.attr("w:id") else {
                 continue;
@@ -125,26 +128,25 @@ pub fn all(doc: &Doc) -> Result<Vec<Side>> {
 }
 
 /// The one named, or how many there are of its kind.
-pub fn find<'s>(sides: &'s [Side], part: Part, number: usize) -> Result<&'s Side> {
-    let found = sides.iter().find(|s| s.part == part && s.number == number);
+pub fn find(sides: &[Side], part: Part, number: usize) -> Result<&Side> {
     let count = sides.iter().filter(|s| s.part == part).count();
-    ensure!(
-        found.is_some(),
-        "The document has {count} {}s.",
-        part.name()
-    );
-    found.ok_or_else(|| anyhow::anyhow!("No such {}.", part.name()))
+    sides
+        .iter()
+        .find(|s| s.part == part && s.number == number)
+        .with_context(|| format!("The document has {count} {}s.", part.name()))
 }
 
-/// Each package part named, read once.
-pub fn load(doc: &Doc, sides: &[Side]) -> Result<BTreeMap<String, Xml>> {
+/// Each package part named, read once. Damaged ones are left out.
+pub fn load(doc: &Doc, sides: &[Side]) -> BTreeMap<String, Xml> {
     let mut out = BTreeMap::new();
     for side in sides {
-        if !out.contains_key(&side.name) {
-            out.insert(side.name.clone(), doc.pkg.xml(&side.name)?);
+        if !out.contains_key(&side.name)
+            && let Ok(xml) = doc.pkg.xml(&side.name)
+        {
+            out.insert(side.name.clone(), xml);
         }
     }
-    Ok(out)
+    out
 }
 
 impl Doc<'_> {
@@ -159,9 +161,12 @@ impl Doc<'_> {
 /// A place outside the body whose words hold `find`, to point a refusal at.
 pub fn holding(doc: &Doc, find: &str) -> Result<Option<Place>> {
     let sides = all(doc)?;
-    let parts = load(doc, &sides)?;
+    let parts = load(doc, &sides);
     for side in &sides {
-        for unit in side.units(&parts[&side.name]) {
+        let Some(xml) = parts.get(&side.name) else {
+            continue;
+        };
+        for unit in side.units(xml) {
             let found = super::paragraphs(unit.node)
                 .iter()
                 .any(|p| Para::read(p, Dialect::Word).text.contains(find));

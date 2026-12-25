@@ -294,3 +294,47 @@ fn other_changes_outside_the_body_are_refused_with_a_way_out() {
     .to_string();
     assert!(error.contains("0 notes"), "{error}");
 }
+
+fn with_part(bytes: &[u8], name: &str, change: impl Fn(String) -> String) -> Vec<u8> {
+    let mut old = zip::ZipArchive::new(Cursor::new(bytes.to_vec())).unwrap();
+    let mut new = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..old.len() {
+        let file = old.by_index(i).unwrap();
+        let path = file.name().to_owned();
+        let mut content = std::io::read_to_string(file).unwrap();
+        if path == name {
+            content = change(content);
+        }
+        new.start_file(path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        new.write_all(content.as_bytes()).unwrap();
+    }
+    new.finish().unwrap().into_inner()
+}
+
+#[test]
+fn a_restyled_header_is_a_change() {
+    let before = plain();
+    let after = with_part(&before, "word/footer1.xml", |xml| {
+        xml.replace("<w:r>", "<w:r><w:rPr><w:b/></w:rPr>")
+    });
+    let differences = compare(path(), &before, &after).unwrap();
+    assert_eq!(differences.len(), 1, "{differences:?}");
+    assert_eq!(differences[0].at, "footer=1&p=1");
+    assert_eq!(differences[0].label, "Footer 1 · formatting");
+}
+
+#[test]
+fn a_damaged_footer_leaves_the_rest_searchable() {
+    let bytes = with_part(&plain(), "word/footer1.xml", |_| "<w:ftr".into());
+    assert_eq!(found(&bytes, "revenue"), ["p=1"]);
+    assert_eq!(found(&bytes, "smith"), ["note=1&p=1"]);
+    assert!(
+        edit(
+            path(),
+            &bytes,
+            &[change(serde_json::json!({"at":"footer=1&p=1","text":"x"}))]
+        )
+        .is_err()
+    );
+}

@@ -4,7 +4,7 @@ use super::markdown::{self, Block, Span, escape};
 use super::model::Numbering;
 use super::para::{Dialect, Kind, Para};
 use super::{Doc, label_marker, paragraphs, rows, side};
-use crate::package::{Node, Rel, diff_deadline, diff_ops};
+use crate::package::{Node, Rel, Xml, diff_deadline, diff_ops};
 use crate::{Change, Difference, Location, address::Part, address::Place};
 use anyhow::Result;
 use similar::{DiffOp, TextDiff};
@@ -215,14 +215,14 @@ impl<'a, 'd> Targets<'a, 'd> {
     }
 }
 
-fn format(targets: &Targets, node: &Node) -> String {
-    let doc = targets.doc;
+/// `xml` is the part that holds `node`.
+fn format(targets: &Targets, xml: &Xml, node: &Node) -> String {
     let mut out = String::new();
     for paragraph in paragraphs(node) {
         if let Some(ppr) = paragraph.child("w:pPr") {
             for kid in &ppr.kids {
                 if !matches!(kid.tag.as_str(), "" | "w:rPr" | "w:sectPr" | "w:pPrChange") {
-                    out.push_str(doc.xml.raw(kid));
+                    out.push_str(xml.raw(kid));
                 }
             }
         }
@@ -232,7 +232,7 @@ fn format(targets: &Targets, node: &Node) -> String {
             let rpr = atom
                 .run
                 .and_then(|r| r.child("w:rPr"))
-                .map_or("", |p| doc.xml.raw(p));
+                .map_or("", |p| xml.raw(p));
             let mut link = atom.link.map_or_else(String::new, |l| targets.link(l));
             if atom.bound.is_some() {
                 link.push_str(" inside");
@@ -489,7 +489,7 @@ fn entries(doc: &Doc) -> Result<Vec<Entry>> {
                 side: targets.side(node),
                 cells,
                 boxed: node.find("w:txbxContent").is_some(),
-                format: format(&targets, node),
+                format: format(&targets, &doc.xml, node),
                 source: source(doc, &targets.rels, &mut numbering, node),
             })
         })
@@ -667,16 +667,20 @@ struct Line {
     /// The only paragraph at its place, which a text change can restore.
     single: bool,
     key: String,
+    format: String,
 }
 
 fn lines(doc: &Doc, part: Part) -> Result<Vec<Line>> {
     let sides = side::all(doc)?;
-    let parts = side::load(doc, &sides)?;
+    let parts = side::load(doc, &sides);
     let mut targets = Targets::new(doc)?;
     let mut out = Vec::new();
     for found in sides.iter().filter(|s| s.part == part) {
+        let Some(xml) = parts.get(&found.name) else {
+            continue;
+        };
         targets.rels = doc.pkg.rels(&found.name)?;
-        for unit in found.units(&parts[&found.name]) {
+        for unit in found.units(xml) {
             let side = targets.side(unit.node);
             // Empty paragraphs are layout.
             if side.text.trim().is_empty() && side.objects.is_empty() {
@@ -688,6 +692,7 @@ fn lines(doc: &Doc, part: Part) -> Result<Vec<Line>> {
                 single: side.lengths.len() == 1,
                 side,
                 key,
+                format: format(&targets, xml, unit.node),
             });
         }
     }
@@ -735,10 +740,18 @@ fn outside_the_body(old: &Doc, new: &Doc) -> Result<Vec<Difference>> {
             }
         };
         for op in diff_ops(similar::Algorithm::Myers, &keys(&before), &keys(&after)) {
+            let (a, b) = (op.old_range(), op.new_range());
             if matches!(op, DiffOp::Equal { .. }) {
+                for (i, n) in a.zip(b) {
+                    if before[i].format != after[n].format {
+                        let mut found = difference("changed", Some(&before[i]), Some(&after[n]), 0);
+                        found.label.push_str(" · formatting");
+                        found.revert = None;
+                        out.push(found);
+                    }
+                }
                 continue;
             }
-            let (a, b) = (op.old_range(), op.new_range());
             let paired = a.len().min(b.len());
             for i in 0..paired {
                 let (was, is) = (&before[a.start + i], &after[b.start + i]);

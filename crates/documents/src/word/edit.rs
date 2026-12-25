@@ -690,11 +690,13 @@ fn outside_the_body(doc: &Doc, changes: &[Outside]) -> Result<Vec<(String, Strin
         return Ok(Vec::new());
     }
     let sides = side::all(doc)?;
-    let parts = side::load(doc, &sides)?;
+    let parts = side::load(doc, &sides);
     let mut edits: BTreeMap<&str, (Edits, Vec<Splice>)> = BTreeMap::new();
     for &(part, number, block, cell, text) in changes {
         let side = side::find(&sides, part, number)?;
-        let xml = &parts[&side.name];
+        let xml = parts
+            .get(&side.name)
+            .with_context(|| format!("That {} is damaged.", part.name()))?;
         let blocks = side.blocks(xml);
         let kind = part.name();
         let block = match block {
