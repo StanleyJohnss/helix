@@ -273,13 +273,16 @@ impl Http {
             ));
             return Ok(());
         }
-        if status == StatusCode::NOT_FOUND && self.session.is_some() {
-            return Err(SessionLost.into());
-        }
         if !status.is_success() {
-            if let Ok(body) = response.json::<Value>().await
-                && let Some(error) = body.get("error")
-            {
+            let body = response.json::<Value>().await.unwrap_or_default();
+            let error = body.get("error");
+            // A JSON-RPC error that names this request is its answer. Any
+            // other 404 to a session means that the session ended.
+            let answered = is_request && error.is_some() && body["id"] == message["id"];
+            if status == StatusCode::NOT_FOUND && self.session.is_some() && !answered {
+                return Err(SessionLost.into());
+            }
+            if let Some(error) = error {
                 bail!(
                     "MCP HTTP request failed ({status}): {}",
                     crate::wire::fault(error)

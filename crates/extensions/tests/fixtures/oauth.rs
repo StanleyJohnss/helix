@@ -355,7 +355,7 @@ impl Server {
                 json!({"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}})
             }
             "tools/list" => {
-                json!({"tools":[{"name":"save","inputSchema":{"type":"object"}}]})
+                json!({"ttlMs":60_000,"tools":[{"name":"save","inputSchema":{"type":"object"}}]})
             }
             "tools/call" => {
                 let (hold, drop, scope) = {

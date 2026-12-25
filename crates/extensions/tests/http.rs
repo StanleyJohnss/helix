@@ -75,7 +75,12 @@ async fn round_trip(legacy: bool, persistent: bool) -> Result<()> {
         if legacy {
             steps.extend(["initialize", "notifications/initialized"]);
         }
-        steps.extend(["tools/list", "tools/call"]);
+        steps.push("tools/list");
+        if !legacy {
+            // Without `ttlMs` a 2026-07-28 list is read again for the call.
+            steps.push("tools/list");
+        }
+        steps.push("tools/call");
         if legacy {
             steps.push("delete");
         }

@@ -124,6 +124,14 @@ impl Wire {
         self.reusable
     }
 
+    pub fn modern(&self) -> bool {
+        self.protocol == Some(MODERN)
+    }
+
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
     pub fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
     }

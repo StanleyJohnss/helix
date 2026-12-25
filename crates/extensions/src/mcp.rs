@@ -87,13 +87,16 @@ impl Drop for ServerProcess {
     }
 }
 
+/// A tool list, and until when it may be used without asking again.
+type Listed = (Arc<BTreeMap<String, Value>>, Option<Instant>);
+
 pub(super) struct Session {
     configuration: String,
     // Cancelled when the owner signs out or changes the account.
     signed_out: Option<CancellationToken>,
     schemas: Option<String>,
     // The tool list, until something suggests that it changed.
-    tools: Option<Arc<BTreeMap<String, Value>>>,
+    tools: Option<Listed>,
     pub(super) idle_until: Option<Instant>,
     wire: Wire,
     identity: Value,
@@ -212,20 +215,26 @@ pub(super) async fn run(
             session.tools = None;
             session.schemas = None;
         }
-        let kept = session.tools.clone().filter(|_| !refresh);
+        let kept = session
+            .tools
+            .as_ref()
+            .filter(|(_, until)| !refresh && until.is_none_or(|until| Instant::now() < until))
+            .map(|(tools, _)| tools.clone());
         let cached = kept.is_some();
         let tools = match kept {
             Some(tools) => tools,
             None => {
-                let tools = match list(&mut session.wire).await {
-                    Ok(tools) => Arc::new(tools),
+                let (tools, fresh_until) = match list(&mut session.wire).await {
+                    Ok((tools, fresh_until)) => (Arc::new(tools), fresh_until),
                     Err(error) if saved && error.is::<SessionLost>() && !cancel.is_cancelled() => {
                         session.close(false).await?;
                         continue;
                     }
                     Err(error) => break (session, Err(error)),
                 };
-                if persistent {
+                // A change announced while the list was being read is not a
+                // silent one. It stays noted and the list is read again.
+                if persistent && !session.wire.changed() {
                     let schemas: Vec<_> = tools
                         .iter()
                         .map(|(name, tool)| (name, &tool["inputSchema"], &tool["outputSchema"]))
@@ -242,7 +251,7 @@ pub(super) async fn run(
                     session.schemas = Some(fingerprint);
                 }
                 // A list read without the owner's sign-in may be a partial one.
-                session.tools = (!session.wire.unread()).then(|| tools.clone());
+                session.tools = (!session.wire.unread()).then(|| (tools.clone(), fresh_until));
                 tools
             }
         };
@@ -252,6 +261,7 @@ pub(super) async fn run(
             previous = Some(session);
             continue;
         }
+        let mut outdated = false;
         let result = dispatch(
             &mut session.wire,
             &configuration,
@@ -259,6 +269,7 @@ pub(super) async fn run(
             &session.identity,
             &tools,
             cached,
+            &mut outdated,
         )
         .await;
         match &result {
@@ -267,7 +278,7 @@ pub(super) async fn run(
                 continue;
             }
             // The server may have refused the call because the tool changed.
-            Ok(value) if value["ok"] != false => {}
+            Ok(value) if value["ok"] != false && !outdated => {}
             _ => session.tools = None,
         }
         break (session, result);
@@ -490,6 +501,8 @@ async fn dispatch(
     identity: &Value,
     tools: &BTreeMap<String, Value>,
     cached: bool,
+    // Set when the saved list turns out to be out of date.
+    outdated: &mut bool,
 ) -> Result<Value> {
     let summary = |tool: &Value| -> Result<Value> {
         let version = version(configuration, identity, tool)?;
@@ -545,9 +558,12 @@ async fn dispatch(
         let structured = result.get("structuredContent");
         let mut valid = structured.is_some_and(|value| validator.is_valid(value));
         // A saved schema may be out of date. Reading the list runs nothing.
+        if !valid && cached {
+            *outdated = true;
+        }
         if !valid
             && cached
-            && let Ok(current) = list(wire).await
+            && let Ok((current, _)) = list(wire).await
             && let Some(tool) = current.get(tool_name)
         {
             valid = match tool.get("outputSchema") {
@@ -589,12 +605,22 @@ async fn dispatch(
     Ok(selected)
 }
 
-async fn list(wire: &mut Wire) -> Result<BTreeMap<String, Value>> {
+/// The server's tools, and until when they stay fresh. Legacy servers announce
+/// changes. Protocol 2026-07-28 does so only on a subscription, which Helix does
+/// not open, so its list lasts for the shortest `ttlMs` of its pages.
+async fn list(wire: &mut Wire) -> Result<(BTreeMap<String, Value>, Option<Instant>)> {
     let mut tools = BTreeMap::new();
+    let mut fresh_until: Option<Instant> = None;
     let mut cursors = HashSet::new();
     let mut params = json!({});
     loop {
         let page = wire.rpc("tools/list", params).await?;
+        if wire.modern() {
+            let ttl = Duration::from_millis(page["ttlMs"].as_u64().unwrap_or(0));
+            if let Some(expires) = Instant::now().checked_add(ttl) {
+                fresh_until = Some(fresh_until.map_or(expires, |until| until.min(expires)));
+            }
+        }
         for tool in page["tools"].as_array().context("Invalid MCP tool list")? {
             let name = tool["name"].as_str().context("Missing MCP tool name")?;
             if wire.valid_tool(tool) {
@@ -605,7 +631,7 @@ async fn list(wire: &mut Wire) -> Result<BTreeMap<String, Value>> {
             }
         }
         let Some(cursor) = page.get("nextCursor").filter(|v| !v.is_null()) else {
-            return Ok(tools);
+            return Ok((tools, fresh_until));
         };
         let cursor = cursor.as_str().context("Invalid MCP cursor")?;
         ensure!(cursors.insert(cursor.to_owned()), "Repeated MCP cursor");

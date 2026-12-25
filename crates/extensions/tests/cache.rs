@@ -31,6 +31,12 @@ struct Behavior {
     /// The ID of the legacy session, if the server keeps one.
     session: Option<usize>,
     output_schema: Option<Value>,
+    /// `ttlMs` of the tool list, if the server states one.
+    ttl_ms: Option<u64>,
+    /// Add an empty second page of the tool list with this `ttlMs`.
+    second_page_ttl_ms: Option<u64>,
+    /// Answer the next call with 404 and a JSON-RPC error for that request.
+    call_not_found: bool,
 }
 
 struct Server {
@@ -52,6 +58,8 @@ impl Server {
         let behavior = Arc::new(Mutex::new(Behavior {
             tool: "save".into(),
             session: legacy.then_some(1),
+            // A 2026-07-28 list is reused only for as long as this says.
+            ttl_ms: (!legacy).then_some(3_600_000),
             ..Default::default()
         }));
         let shared = behavior.clone();
@@ -133,10 +141,27 @@ fn respond(headers: &str, message: &Value, b: &mut Behavior) -> String {
             if let Some(schema) = &b.output_schema {
                 tool["outputSchema"] = schema.clone();
             }
-            Ok(json!({"tools":[tool]}))
+            let second = !message["params"]["cursor"].is_null();
+            let mut page = json!({"tools": if second { vec![] } else { vec![tool] }});
+            let ttl = match b.second_page_ttl_ms {
+                Some(ttl) if second => Some(ttl),
+                _ => b.ttl_ms,
+            };
+            if let Some(ttl) = ttl {
+                page["ttlMs"] = ttl.into();
+            }
+            if !second && b.second_page_ttl_ms.is_some() {
+                page["nextCursor"] = "2".into();
+            }
+            Ok(page)
         }
         "tools/call" => {
             b.seen.push(method.into());
+            if std::mem::take(&mut b.call_not_found) {
+                let error = json!({"jsonrpc":"2.0","id":message["id"],
+                    "error":{"code":-32601,"message":"No such endpoint"}});
+                return http("404 Not Found", "", "application/json", error.to_string());
+            }
             if let Some(next) = b.change_during_call.take() {
                 b.tool = next.into();
                 notice = true;
@@ -318,24 +343,113 @@ async fn a_lost_http_session_is_replaced_and_its_list_read_again() -> Result<()>
     Ok(())
 }
 
-/// A stdio server that records each tool list request.
+/// A 2026-07-28 server that sends no change notices and states no `ttlMs`, or
+/// zero, is asked for its tools before each call.
+#[tokio::test]
+async fn a_list_without_a_ttl_is_read_before_each_call() -> Result<()> {
+    for ttl in [None, Some(0)] {
+        let server = Server::start(false).await?;
+        server.change(|b| b.ttl_ms = ttl);
+        let mut project = http(&server)?;
+        project.call("save").await?;
+        project.call("save").await?;
+        assert_eq!(server.seen(), [LIST, CALL, LIST, CALL], "{ttl:?}");
+        // The old name is refused here, before a call leaves.
+        server.change(|b| b.tool = "store".into());
+        let error = project.call("save").await.unwrap_err().to_string();
+        assert!(error.contains("no longer available"), "{error}");
+        assert_eq!(server.seen(), [LIST], "{ttl:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_list_is_reused_only_while_its_ttl_lasts() -> Result<()> {
+    let server = Server::start(false).await?;
+    server.change(|b| b.ttl_ms = Some(2_000));
+    let mut project = http(&server)?;
+    project.call("save").await?;
+    project.call("save").await?;
+    assert_eq!(server.seen(), [LIST, CALL, CALL]);
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    project.call("save").await?;
+    assert_eq!(server.seen(), [LIST, CALL]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_smallest_ttl_of_all_pages_applies() -> Result<()> {
+    let server = Server::start(false).await?;
+    server.change(|b| b.second_page_ttl_ms = Some(0));
+    let mut project = http(&server)?;
+    project.call("save").await?;
+    project.call("save").await?;
+    assert_eq!(server.seen(), [LIST, LIST, CALL, LIST, LIST, CALL]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_output_schema_found_out_of_date_is_not_kept() -> Result<()> {
+    let server = Server::start(false).await?;
+    server.change(|b| b.output_schema = Some(json!({"type":"object","required":["other"]})));
+    let mut project = http(&server)?;
+    project
+        .request(json!({"op":"tools","server":"test"}))
+        .await?;
+    server.change(|b| b.output_schema = None);
+    server.seen();
+    project.call("save").await?;
+    assert_eq!(server.seen(), [CALL, LIST]);
+    project.call("save").await?;
+    assert_eq!(server.seen(), [LIST, CALL]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_404_that_answers_the_request_is_not_sent_again() -> Result<()> {
+    let server = Server::start(true).await?;
+    let mut project = http(&server)?;
+    project.call("save").await?;
+    server.seen();
+    server.change(|b| b.call_not_found = true);
+    let error = project.call("save").await.unwrap_err().to_string();
+    assert!(error.contains("No such endpoint"), "{error}");
+    assert_eq!(server.seen(), [CALL]);
+    assert_eq!(server.change(|b| b.executed), 1);
+    Ok(())
+}
+
+/// A legacy stdio server, which may announce changes at any time. It records
+/// each start and each tool list request.
 const STDIO: &str = r#"#!/bin/sh
 tool=save
+echo start >> starts.txt
+notice() {
+    printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n'
+}
 while IFS= read -r line; do
     id=${line#*\"id\":}
     id=${id%%,*}
     case "$line" in
         *'"method":"server/discover"'*)
-            result='{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}}}' ;;
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
+            continue ;;
+        *'"method":"initialize"'*)
+            result='{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}}}' ;;
         *'"method":"tools/list"'*)
             echo list >> lists.txt
+            if [ -f change_in_list ]; then
+                rm change_in_list
+                tool=store
+                notice
+            fi
             result='{"tools":[{"name":"'$tool'","inputSchema":{"type":"object"}}]}' ;;
         *'"method":"tools/call"'*)
             printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"Saved"}]}}\n' "$id"
             if [ -f change ]; then
                 rm change
                 tool=store
-                printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n'
+                notice
                 echo changed > changed
             fi
             continue ;;
@@ -345,24 +459,31 @@ while IFS= read -r line; do
 done
 "#;
 
+fn stdio(persistent: bool) -> Result<Project> {
+    let project = Project::new(json!({"command":"/bin/sh"}))?;
+    let script = project.root.join("server");
+    fs::write(&script, STDIO)?;
+    fs::write(
+        project.root.join("extensions/mcp.json"),
+        json!({"mcpServers":{"test":{
+            "command":"/bin/sh","args":[script],"persistent":persistent
+        }}})
+        .to_string(),
+    )?;
+    Ok(project)
+}
+
+fn lines(project: &Project, name: &str) -> Result<usize> {
+    Ok(fs::read_to_string(project.cwd.join(name))?.lines().count())
+}
+
 #[tokio::test]
 async fn a_change_notice_between_calls_is_read_before_the_next() -> Result<()> {
     for persistent in [false, true] {
-        let mut project = Project::new(json!({"command":"/bin/sh","persistent":persistent}))?;
-        let script = project.root.join("server");
-        fs::write(&script, STDIO)?;
-        fs::write(
-            project.root.join("extensions/mcp.json"),
-            json!({"mcpServers":{"test":{
-                "command":"/bin/sh","args":[script],"persistent":persistent
-            }}})
-            .to_string(),
-        )?;
-        let lists = project.cwd.join("lists.txt");
-        let count = || fs::read_to_string(&lists).map(|s| s.lines().count());
+        let mut project = stdio(persistent)?;
         project.call("save").await?;
         project.call("save").await?;
-        assert_eq!(count()?, 1);
+        assert_eq!(lines(&project, "lists.txt")?, 1);
         fs::write(project.cwd.join("change"), "")?;
         project.call("save").await?;
         // The notice follows the answer, while nothing is being read.
@@ -375,10 +496,27 @@ async fn a_change_notice_between_calls_is_read_before_the_next() -> Result<()> {
         // A change that the server announced does not restart it, which
         // would bring the old tools back.
         project.call("store").await?;
-        assert_eq!(count()?, 2);
+        assert_eq!(lines(&project, "lists.txt")?, 2);
         let error = project.call("save").await.unwrap_err().to_string();
         assert!(error.contains("no longer available"), "{error}");
         project.pool.shutdown().await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_notice_during_a_list_does_not_restart_the_server() -> Result<()> {
+    let mut project = stdio(true)?;
+    project.call("save").await?;
+    fs::write(project.cwd.join("change_in_list"), "")?;
+    let listed = project
+        .request(json!({"op":"tools","server":"test"}))
+        .await?;
+    assert_eq!(listed["tools"][0]["name"], "store");
+    project.call("store").await?;
+    assert_eq!(lines(&project, "starts.txt")?, 1);
+    // The notice may have followed the pages already read.
+    assert_eq!(lines(&project, "lists.txt")?, 3);
+    project.pool.shutdown().await;
     Ok(())
 }
