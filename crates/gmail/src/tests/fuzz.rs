@@ -1,6 +1,10 @@
 //! Seeded fuzzing of what arrives from Gmail: message JSON, raw MIME and batch
 //! replies. A panic prints its seed; `scripts/fuzz.sh` explains how to replay it.
 use super::*;
+use std::{
+    os::unix::fs::FileExt,
+    sync::atomic::{AtomicU64, Ordering::SeqCst},
+};
 
 struct Rng(u64);
 impl Rng {
@@ -218,6 +222,44 @@ async fn call(access: Access, args: Value, responses: Vec<(u16, Value)>) -> Resu
 }
 
 /// Prints the seed of a case that panics.
+/// Names the case that is running. A stack overflow or an abort ends the
+/// process without a message, so the seed goes to a file before each case. A
+/// case that never returns cannot fail the test, so a thread stops the process.
+struct Watch {
+    began: std::time::Instant,
+    file: Option<std::fs::File>,
+}
+
+impl Watch {
+    fn new() -> Self {
+        let began = std::time::Instant::now();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if began.elapsed().as_secs() > SINCE.load(SeqCst) + 60 {
+                    eprintln!("hang: HELIX_FUZZ_START={}", CURRENT.load(SeqCst));
+                    std::process::exit(3);
+                }
+            }
+        });
+        let file = std::env::var_os("HELIX_FUZZ_SEED_FILE")
+            .map(|path| std::fs::File::create(path).expect("seed file"));
+        Self { began, file }
+    }
+
+    fn case(&self, seed: u64) {
+        CURRENT.store(seed, SeqCst);
+        SINCE.store(self.began.elapsed().as_secs(), SeqCst);
+        if let Some(file) = &self.file {
+            file.write_all_at(format!("{seed:<20}\n").as_bytes(), 0)
+                .expect("seed file");
+        }
+    }
+}
+
+static CURRENT: AtomicU64 = AtomicU64::new(0);
+static SINCE: AtomicU64 = AtomicU64::new(0);
+
 struct Seed(u64);
 impl Drop for Seed {
     fn drop(&mut self) {
@@ -243,7 +285,9 @@ async fn fuzz_mime_and_replies() {
     let started = std::time::Instant::now();
     let (mut read, mut refused, mut slowest) = (0_u64, 0_u64, (0, 0));
     let mut per = [0_u64; 8];
+    let watch = Watch::new();
     for seed in start..start.saturating_add(count) {
+        watch.case(seed);
         let _seed = Seed(seed);
         let rng = &mut Rng(seed);
         let case = std::time::Instant::now();

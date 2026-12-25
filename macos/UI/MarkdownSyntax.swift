@@ -76,7 +76,7 @@ enum MarkdownSyntax {
         ])
         add("css scss less", [
             (.comment, block), (.string, quote), (.keyword, #"@[\w-]+|![\w-]+"#), (.name, #"(?<![\w-])[\w-]+(?=\s*:[^:])|--[\w-]+"#),
-            (.literal, #"#[0-9a-fA-F]{3,8}\b|\b[0-9.]+(?:%|[a-z]+)?\b"#)
+            (.literal, #"#[0-9a-fA-F]{3,8}(?![\w-])|\b[0-9.]+(?:%|[a-z]+)?\b"#)
         ])
         add("rb ruby", [
             (.comment, "#.*"), (.string, quote), (.literal, value + #"|:\w+"#),

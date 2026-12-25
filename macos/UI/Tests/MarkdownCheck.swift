@@ -339,7 +339,22 @@ import SwiftUI
             guard !HelixMarkdown.parse(text, sources: cited).isEmpty else { fail("A lazy line lost the reply.") }
         }
         // Source positions are asked for by task markers, citations and streams.
-        guard HelixMarkdown.parse("a\0b", sources: [MarkdownSource((0, ["url": "https://example.invalid/a", "end_index": 3]))!]).first?.text.hasPrefix("a\u{FFFD}b") == true else { fail("A NUL byte was not replaced.") }
+        guard HelixMarkdown.parse("a\0b\n", sources: cited).first?.text.hasSuffix("[1]") == true else { fail("A NUL byte lost a citation.") }
+        // Every unclosed opener searched the rest of the paragraph again.
+        for open in ["\\(a ", "\\[a "] {
+            let began = Date()
+            _ = MarkdownMath.extract(String(repeating: open, count: 60_000 / open.utf8.count), streaming: false)
+            guard Date().timeIntervalSince(began) < 1 else { fail("Unclosed formulas took \(Date().timeIntervalSince(began)) s.") }
+        }
+        // A failed search says nothing about the text after a blank line or a code span.
+        guard MarkdownMath.extract("\\( a\n\n\\(x\\) \\( b `c` \\(y\\)", streaming: false).spans.map(\.source) == ["x", "y"] else {
+            fail("A formula after an unclosed one was lost.")
+        }
+        // An id is not a colour because its first letters are hex digits.
+        let selector = MarkdownSyntax.highlight("#add-button:hover { }", language: "css")
+        guard let suffix = selector.range(of: "-button"), selector[suffix].runs.allSatisfy({ $0.foregroundColor == HelixStyle.current.colors.syntaxName }) else {
+            fail("A CSS id was read as a colour.")
+        }
         // Found by fuzz-markdown.sh: a quoted name that is missing, and runs that
         // made the arrow pattern take quadratic time.
         _ = MarkdownDiagram.parse("stateDiagram\nstate as x\nA --> B")

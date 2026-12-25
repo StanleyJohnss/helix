@@ -6,9 +6,10 @@ use serde_json::{Value, json};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     io::{Cursor, Read, Write},
+    os::unix::fs::FileExt,
     path::Path,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// Counts what is allocated, to catch a small input that needs a lot of memory.
@@ -358,6 +359,44 @@ fn exercise(name: &str, original: &[u8], damaged: &[u8]) {
     }
 }
 
+/// Names the case that is running. A stack overflow or an abort ends the
+/// process without a message, so the seed goes to a file before each case. A
+/// case that never returns cannot fail the test, so a thread stops the process.
+struct Watch {
+    began: std::time::Instant,
+    file: Option<std::fs::File>,
+}
+
+impl Watch {
+    fn new() -> Self {
+        let began = std::time::Instant::now();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if began.elapsed().as_secs() > SINCE.load(SeqCst) + 60 {
+                    eprintln!("hang: HELIX_FUZZ_START={}", CURRENT.load(SeqCst));
+                    std::process::exit(3);
+                }
+            }
+        });
+        let file = std::env::var_os("HELIX_FUZZ_SEED_FILE")
+            .map(|path| std::fs::File::create(path).expect("seed file"));
+        Self { began, file }
+    }
+
+    fn case(&self, seed: u64) {
+        CURRENT.store(seed, SeqCst);
+        SINCE.store(self.began.elapsed().as_secs(), SeqCst);
+        if let Some(file) = &self.file {
+            file.write_all_at(format!("{seed:<20}\n").as_bytes(), 0)
+                .expect("seed file");
+        }
+    }
+}
+
+static CURRENT: AtomicU64 = AtomicU64::new(0);
+static SINCE: AtomicU64 = AtomicU64::new(0);
+
 #[test]
 #[ignore = "seeded fuzzing, run by scripts/fuzz.sh"]
 fn fuzz_documents() {
@@ -372,24 +411,11 @@ fn fuzz_documents() {
         number("HELIX_FUZZ_SEEDS", 500),
     );
     let corpus = corpus();
-    static CURRENT: AtomicU64 = AtomicU64::new(0);
-    static SINCE: AtomicU64 = AtomicU64::new(0);
+    let watch = Watch::new();
     let began = Instant::now();
-    CURRENT.store(start, SeqCst);
-    // A case that never returns cannot fail the test, so stop the process.
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-            if began.elapsed().as_secs() > SINCE.load(SeqCst) + 60 {
-                eprintln!("hang: HELIX_FUZZ_START={}", CURRENT.load(SeqCst));
-                std::process::exit(3);
-            }
-        }
-    });
     let (mut failed, mut slowest, mut largest) = (vec![], (0, 0), (0, 0));
     for seed in start..start.saturating_add(count) {
-        CURRENT.store(seed, SeqCst);
-        SINCE.store(began.elapsed().as_secs(), SeqCst);
+        watch.case(seed);
         let rng = &mut Rng(seed);
         let (name, source) = &corpus[rng.below(corpus.len())];
         let damaged = damage(rng, name, source);

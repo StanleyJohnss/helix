@@ -39,13 +39,18 @@ indirect enum MarkdownMath: Equatable {
             guard index + count <= input.count else { return false }
             return text.withUTF8Buffer { bytes in (0..<count).allSatisfy { input[index + $0].value == UInt32(bytes[$0]) } }
         }
+        // Where the last search for each closer gave up. A later one that starts
+        // before that point cannot succeed, and repeating it is quadratic.
+        var gaveUp: [String: Int] = [:]
         func close(_ mark: StaticString, from start: Int, lines: Bool) -> Int? {
+            if let end = gaveUp[mark.description], start <= end { return nil }
             var j = start
             while j < input.count {
                 if has(mark, at: j) { return j }
-                if input[j] == "`" || (!lines && input[j] == "\n" && j + 1 < input.count && input[j + 1] == "\n") { return nil }
+                if input[j] == "`" || (!lines && input[j] == "\n" && j + 1 < input.count && input[j + 1] == "\n") { break }
                 j += input[j] == "\\" && !has(mark, at: j) ? 2 : 1
             }
+            gaveUp[mark.description] = j
             return nil
         }
         func take(_ start: Int, _ body: Range<Int>, _ end: Int, display: Bool) {

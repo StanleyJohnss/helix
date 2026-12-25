@@ -140,6 +140,11 @@ private final class FakeService: @unchecked Sendable {
             guard n > 0 else { return }
             request.append(contentsOf: chunk.prefix(n))
         }
+        if request.range(of: Data("\"regression.valid\"".utf8)) != nil {
+            let bytes = Array("{\"ok\":true,\"data\":{}}\n".utf8)
+            _ = write(fd, bytes, bytes.count)
+            return
+        }
         if request.range(of: Data("\"regression.deep\"".utf8)) != nil {
             let deep = String(repeating: "{\"a\":", count: 500) + "1" + String(repeating: "}", count: 500)
             let bytes = Array("{\"ok\":true,\"data\":\(deep)}\n".utf8)
@@ -178,10 +183,21 @@ private final class FakeService: @unchecked Sendable {
         let service = FakeService(path: String(cString: resolved) + "/control.sock")
         let transport = Transport()
         var read = 0, refused: [String: Int] = [:]
+        // Without this a harness that cannot reach its service would pass.
+        do { _ = try await transport.send("regression.valid") } catch {
+            print("transport: a valid reply was refused: \(error.localizedDescription)")
+            exit(3)
+        }
         // Found by this fuzzer: deep nesting overflowed the decoding thread's stack.
-        if (try? await transport.send("regression.deep")) != nil {
+        do {
+            _ = try await transport.send("regression.deep")
             print("transport: a reply nested 500 deep was accepted")
             exit(3)
+        } catch {
+            guard error.localizedDescription == "Helix couldn’t read the local service message." else {
+                print("transport: a reply nested 500 deep failed differently: \(error.localizedDescription)")
+                exit(3)
+            }
         }
         let began = Date()
         for seed in start..<(start + count) {
@@ -202,5 +218,9 @@ private final class FakeService: @unchecked Sendable {
         print("transport: \(count) seeds from \(start) in \(Int(Date().timeIntervalSince(began))) s, \(read) read, "
               + "\(refused.values.reduce(0, +)) refused \(refused), \(HelixBrowserBroker.shared.executed) browser requests")
         transport.suspend()
+        if count >= 100, read == 0 || HelixBrowserBroker.shared.executed == 0 {
+            print("transport: nothing was decoded")
+            exit(3)
+        }
     }
 }

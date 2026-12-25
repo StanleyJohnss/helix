@@ -1,9 +1,48 @@
 //! Seeded fuzzing of the local IPC decoder and the commands behind it: damaged
 //! frames, wrong types and stale identifiers. See `scripts/fuzz.sh`.
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+
+/// Names the case that is running. A stack overflow or an abort ends the
+/// process without a message, so the seed goes to a file before each case. A
+/// case that never returns cannot fail the test, so a thread stops the process.
+struct Watch {
+    began: std::time::Instant,
+    file: Option<std::fs::File>,
+}
+
+impl Watch {
+    fn new() -> Self {
+        let began = std::time::Instant::now();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if began.elapsed().as_secs() > SINCE.load(SeqCst) + 60 {
+                    eprintln!("hang: HELIX_FUZZ_START={}", CURRENT.load(SeqCst));
+                    std::process::exit(3);
+                }
+            }
+        });
+        let file = std::env::var_os("HELIX_FUZZ_SEED_FILE")
+            .map(|path| std::fs::File::create(path).expect("seed file"));
+        Self { began, file }
+    }
+
+    fn case(&self, seed: u64) {
+        CURRENT.store(seed, SeqCst);
+        SINCE.store(self.began.elapsed().as_secs(), SeqCst);
+        if let Some(file) = &self.file {
+            file.write_all_at(format!("{seed:<20}\n").as_bytes(), 0)
+                .expect("seed file");
+        }
+    }
+}
+
+static CURRENT: AtomicU64 = AtomicU64::new(0);
+static SINCE: AtomicU64 = AtomicU64::new(0);
 
 struct Rng(u64);
 impl Rng {
@@ -446,7 +485,9 @@ async fn fuzz_ipc_requests() -> Result<()> {
         known: Default::default(),
         folder: folder.to_string_lossy().into_owned(),
     };
+    let watch = Watch::new();
     for seed in start_seed..start_seed.saturating_add(count) {
+        watch.case(seed);
         if service.is_none() || seed % BLOCK == 0 {
             service = Some(start(&folder).await?);
             case.seen.clear();
