@@ -2071,17 +2071,30 @@ async fn project_folders_run_in_a_working_copy_until_changes_are_applied() -> Re
     );
     let trusted = start("Work in place").await?;
     assert_eq!(trusted.cwd, original);
+    // Trust stays visible while its tasks cannot be stopped.
+    let untrust = json!({"project":id,"trusted":false});
+    app.db.lock().execute_batch(
+        "CREATE TEMP TRIGGER refuse BEFORE UPDATE ON runs
+         BEGIN SELECT RAISE(ABORT,'refused'); END",
+    )?;
+    let refused = commands::handle(&app, "project.trust", &untrust, &uuid()).await;
+    assert!(refused.is_err());
+    assert!(copies::trusted(&app, &id));
+    app.db.lock().execute_batch("DROP TRIGGER refuse")?;
     // Without trust, nothing keeps working in the original.
-    commands::handle(
-        &app,
-        "project.trust",
-        &json!({"project":id,"trusted":false}),
-        &uuid(),
-    )
-    .await?;
+    commands::handle(&app, "project.trust", &untrust, &uuid()).await?;
     let stopped = app.transaction(|db| Run::get(db, &trusted.id))?;
     assert_eq!(stopped.status, "cancelled");
-    assert_ne!(start("Back to the copy").await?.cwd, original);
+    let copy = start("Back to the copy").await?;
+    assert_ne!(copy.cwd, original);
+    // Discarding replaces a broken link left in place of the copy.
+    commands::handle(&app, "cancel", &json!({"run":copy.id}), &uuid()).await?;
+    std::fs::remove_dir_all(&copy.cwd)?;
+    std::os::unix::fs::symlink("missing", &copy.cwd)?;
+    let error = start("Broken copy").await.unwrap_err().to_string();
+    assert!(error.contains("Discard its changes"), "{error}");
+    commands::handle(&app, "project.discard", &json!({"project":id}), &uuid()).await?;
+    assert_eq!(start("New copy").await?.cwd, copy.cwd);
     Ok(())
 }
 

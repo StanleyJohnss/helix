@@ -68,15 +68,21 @@ pub fn folder_cwd(
     let layout = layout(app, key, path);
     let lock = project_lock(id);
     let _guard = lock.lock();
-    if !layout.work.exists() {
-        copy::create(&layout).context("Cannot create the project's working copy")?;
-    } else if !active(db, id)? {
-        // A copy too large to compare is used as it is.
-        if copy::changes(&layout).is_ok_and(|(files, _)| files.is_empty())
-            && let Err(error) = copy::refresh(&layout)
-        {
-            eprintln!("Unable to refresh a working copy: {error:#}");
+    match layout.work.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            copy::create(&layout).context("Cannot create the project's working copy")?;
         }
+        // Any other failure must not replace a copy that may hold changes.
+        Err(error) => return Err(error).context("Cannot open the project's working copy"),
+        // A copy too large to compare is used as it is.
+        Ok(meta) if meta.is_dir() && !active(db, id)? => {
+            if copy::changes(&layout).is_ok_and(|(files, _)| files.is_empty())
+                && let Err(error) = copy::refresh(&layout)
+            {
+                eprintln!("Unable to refresh a working copy: {error:#}");
+            }
+        }
+        Ok(_) => {}
     }
     // A task of an older version could put a link here.
     ensure!(
@@ -155,8 +161,7 @@ async fn retire_copy(app: &Service, id: &str, layout: &Layout, discard: bool) ->
                     copy::reset(layout)?;
                 } else if copy::changes(layout).is_ok_and(|(files, _)| files.is_empty()) {
                     // A copy without changes would only go stale.
-                    let _ = fs::remove_dir_all(&layout.work);
-                    let _ = fs::remove_dir_all(&layout.base);
+                    let _ = copy::remove(layout);
                 }
                 return Ok(());
             };
@@ -271,6 +276,7 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                 .as_bool()
                 .context("Expected trusted as a boolean")?;
             let marker = project_dir(app, &id).join("trusted");
+            let before = marker.exists();
             if on {
                 fs::create_dir_all(project_dir(app, &id))?;
                 fs::write(&marker, b"")?;
@@ -279,13 +285,13 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                         retire_copy(app, &id, folder, false).await?;
                     }
                 }
-            } else if marker.exists() {
+            } else if before {
                 fs::remove_file(&marker)?;
             }
             // The marker is already changed, so a task that starts now gets
             // the right folder. Without trust, stop tasks in the original.
             let mut cancel = vec![];
-            app.transaction(|db| {
+            let stopped = app.transaction(|db| {
                 approvals::revoke_project(db, &id)?;
                 if !on {
                     for run in rows(
@@ -300,7 +306,14 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                     }
                 }
                 Ok(())
-            })?;
+            });
+            if let Err(error) = stopped {
+                // Tasks still work in the original, so keep saying so.
+                if !on && before {
+                    fs::write(&marker, b"")?;
+                }
+                return Err(error);
+            }
             for run in cancel {
                 app.cancel_tasks(&run);
             }

@@ -739,7 +739,9 @@ impl PreparedFile {
             return Err(err.into());
         }
         if !memory.db.is_autocommit() {
-            ticket.keep()?;
+            // A process being started can hold a copy of this descriptor, so
+            // closing it would not release the lock for the collector.
+            ticket.keep()?.0.unlock()?;
         }
         Ok(id)
     }
@@ -1486,4 +1488,29 @@ fn revoke(db: &Connection, root: &Path, project: &str, thread: Option<&str>) -> 
         collect(db, root)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_ticket_descriptor_does_not_delay_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Connection::open_in_memory()?;
+        crate::init(&db)?;
+        let memory = Memory::new(&db, dir.path(), "project", "chat", "run");
+        let spool = dir.path().join("spool");
+        fs::write(&spool, b"snapshot\n")?;
+        let staged = memory.reserve_file()?.copy(&spool)?;
+        // A process started at this moment holds the same open file until exec.
+        let inherited = staged.slot.ticket.as_file().try_clone()?;
+        db.execute_batch("BEGIN")?;
+        staged.finish(&memory, "attach", "demo.txt", false)?;
+        db.execute_batch("ROLLBACK")?;
+        collect(&db, dir.path())?;
+        assert_eq!(fs::read_dir(dir.path().join("evidence"))?.count(), 0);
+        drop(inherited);
+        Ok(())
+    }
 }
