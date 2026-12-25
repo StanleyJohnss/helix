@@ -145,8 +145,9 @@ final class HelixQuickPanel: NSPanel {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         // The keys go to Helix while another app is in front. Command-Q must not quit Helix unseen.
+        // `characters` holds "q" on a Russian layout too, as the menu sees it.
         if !NSApp.isActive, event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
-           event.charactersIgnoringModifiers?.lowercased() == "q" {
+           event.characters?.lowercased() == "q" {
             dismiss()
             return true
         }
