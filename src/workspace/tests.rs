@@ -585,7 +585,13 @@ async fn restore_works_on_external_volumes() -> Result<()> {
         let _volume = Volume(mount.to_path_buf());
         fs::create_dir(&r.cwd)?;
         fs::write(r.cwd.join("edited"), "first")?;
-        fs::write(r.cwd.join("deleted"), "keep")?;
+        let deleted_path = r.cwd.join("deleted");
+        fs::write(&deleted_path, "keep")?;
+        let status = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "org.helix.fixture", "keep"])
+            .arg(&deleted_path)
+            .status()?;
+        ensure!(status.success(), "Could not prepare test file metadata");
         let version = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
         fs::write(r.cwd.join("edited"), "second")?;
         fs::remove_file(r.cwd.join("deleted"))?;
@@ -606,7 +612,15 @@ async fn restore_works_on_external_volumes() -> Result<()> {
             assert_eq!(result["errors"], json!([]), "{kind}: {result}");
             assert_eq!(result["conflicts"], json!([]), "{kind}: {result}");
             assert_eq!(fs::read_to_string(r.cwd.join("edited"))?, edited, "{kind}");
-            assert_eq!(r.cwd.join("deleted").exists(), deleted, "{kind}");
+            assert_eq!(deleted_path.exists(), deleted, "{kind}");
+            // HFS+ keeps attributes in the file system, outside versions.
+            if deleted && kind != "HFS+" {
+                let attr = std::process::Command::new("/usr/bin/xattr")
+                    .args(["-p", "org.helix.fixture"])
+                    .arg(&deleted_path)
+                    .output()?;
+                assert_eq!(attr.stdout, b"keep\n", "{kind}");
+            }
             assert_eq!(r.cwd.join("added").exists(), added, "{kind}");
             assert_eq!(r.cwd.join("+page").exists(), added, "{kind}");
         }

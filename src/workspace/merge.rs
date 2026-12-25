@@ -634,6 +634,17 @@ fn install(path: &Path, before: Option<&Content>, next: Option<&Content>) -> Res
         }
     }
     if before.is_none() {
+        // FAT moves "._source" along with "source" over the "._x" that was
+        // just restored, so it has to hold the same attributes.
+        let sidecar = |path: &Path| {
+            let mut name = OsStr::new("._").to_owned();
+            name.push(path.file_name().unwrap());
+            path.with_file_name(name)
+        };
+        let attributes = sidecar(path);
+        if attributes.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            fs::write(sidecar(&staged), fs::read(attributes)?)?;
+        }
         return match place(&staged, path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
