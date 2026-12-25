@@ -37,7 +37,7 @@ A task can start on an event instead of a time. Pass `trigger` to `create` or `u
 
 ```json
 {"trigger": {"type": "mail", "query": "from:billing has:attachment", "daily_limit": 20}}
-{"trigger": {"type": "folder", "path": "/Users/me/Scans", "daily_limit": 20}}
+{"trigger": {"type": "folder", "path": "/Volumes/Data/Scans", "daily_limit": 20}}
 ```
 
 - An omitted `trigger` in `update` keeps the current one. `null` removes it and needs a new date and time. `daily_limit` is 1 to 200 automatic runs a day and defaults to 20. **Run Now** does not count. A mail trigger needs the task's bound Gmail address.
