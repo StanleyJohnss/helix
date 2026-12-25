@@ -32,9 +32,14 @@ pub fn command(app: &App, db: &Connection, cmd: &str, args: &Value) -> Result<Va
 /// change that would replace them before the model has read them.
 pub fn seen(app: &Service, db: &Connection, r: &Run) -> Result<()> {
     // Later requests do not change what a background script was written from.
+    // The same goes for the jobs that it starts, so look for the first one.
     let read: Option<i64> = db.query_row(
-        "SELECT max(started_ms)/1000 FROM requests WHERE run=?1 AND kind='model'
-         AND started_ms/1000<=coalesce((SELECT started FROM jobs WHERE id=?2),started_ms/1000)",
+        "WITH RECURSIVE origin(id) AS (
+           SELECT ?2 UNION
+           SELECT substr(c.turn,6) FROM calls c JOIN origin USING(id) WHERE c.turn GLOB 'code:*')
+         SELECT max(started_ms)/1000 FROM requests WHERE run=?1 AND kind='model'
+           AND started_ms/1000<=coalesce(
+             (SELECT min(started) FROM jobs JOIN origin USING(id)),started_ms/1000)",
         params![r.id, r.job],
         |row| row.get(0),
     )?;
@@ -174,6 +179,7 @@ mod tests {
         let late = json!({"op":"edit","note":"late"});
         let result = tools::execute(&app, &script, &uuid(), "memory", late, &token).await;
         assert!(result.unwrap_err().to_string().contains("edited"));
+        assert_eq!(note()?, "owner");
         shell(r#"grep -q owner "$HELIX_CONTEXT_DIR/memory.md" && printf written > "$HELIX_CONTEXT_DIR/memory.md""#).await?;
         assert_eq!(note()?, "written");
         memory(json!({"op":"edit","note":"informed"})).await?;
@@ -201,6 +207,71 @@ mod tests {
         let token = CancellationToken::new();
         let result = tools::execute(&app, &run, &uuid(), "memory", late, &token).await;
         assert!(result.unwrap_err().to_string().contains("edited"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_job_that_a_background_script_starts_has_not_read_a_later_edit() -> Result<()> {
+        let (_tmp, app, run) = crate::tests::setup().await?;
+        let token = CancellationToken::new();
+        let request = |started: i64| -> Result<()> {
+            app.db.lock().execute(
+                "INSERT INTO requests(id,run,revision,kind,started_ms,status)
+                 VALUES(?,?,1,'model',?,'completed')",
+                params![uuid(), run.id, started * 1000],
+            )?;
+            Ok(())
+        };
+        request(now() - 60)?;
+        // One job starts the next directly, the other through a script of its own.
+        let late = "return tool('memory',{op:'edit',note:'late'})";
+        let nested = format!(
+            "return tool('workspace',{{op:'code',background:true,script:{}}})",
+            json!(late)
+        );
+        let deeper = format!(
+            "return tool('workspace',{{op:'code',script:{}}})",
+            json!(nested)
+        );
+        for (index, script) in [nested, deeper].into_iter().enumerate() {
+            let script = format!(
+                "while(!tool('workspace',{{op:'bash',command:'test -e go{index} && echo yes || sleep 0.05'}}).preview?.includes('yes')){{}} {script}"
+            );
+            let args = json!({"op":"code","background":true,"script":script});
+            let job = uuid();
+            tools::execute(&app, &run, &job, "workspace", args, &token).await?;
+            app.db
+                .lock()
+                .execute("UPDATE jobs SET started=started-30 WHERE id=?", [&job])?;
+            if index == 0 {
+                let args = json!({"thread":run.thread,"run":run.id,"base":"","note":"owner"});
+                commands::handle(&app, "memory.edit", &args, &uuid()).await?;
+                app.db
+                    .lock()
+                    .execute("UPDATE memory_revisions SET changed=changed-20", [])?;
+                request(now() - 10)?;
+            }
+            std::fs::write(run.cwd.join(format!("go{index}")), "")?;
+            let jobs = 2 * (index + 1);
+            let results = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let done = rows(
+                        &app.db.lock(),
+                        "SELECT result FROM jobs WHERE status IN ('completed','failed')",
+                        [],
+                    )?;
+                    if done.len() == jobs {
+                        return Ok::<_, anyhow::Error>(json!(done).to_string());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await??;
+            let memory = run.history(&app.db.lock(), &app.root).input()?;
+            assert!(json!(memory).to_string().contains("owner"), "{results}");
+            let refused = results.matches("has just edited").count();
+            assert_eq!(refused, index + 1, "{results}");
+        }
         Ok(())
     }
 }
