@@ -65,6 +65,24 @@ On rejection, Astra gets the HTTP status, Google's reason code and a brief messa
 
 Use `next_offset` to continue an attachment read. Gmail returns the [attachment body](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages.attachments/get) in one request. Helix keeps up to four recently paged attachments in memory for the connected session, up to 16 MiB each. Sign-out discards the cache. Helix never executes an attachment or loads remote HTML. Body offsets count characters. Attachment offsets count bytes. A read accepts up to 50 IDs. A response is capped at 48 MiB.
 
+### New mail for schedules
+
+`new_mail(account, query, cursor, now, cancel)` finds messages that arrived since `cursor` and match a Gmail search. It reads only. The first call records the mailbox's current [history](https://developers.google.com/workspace/gmail/api/guides/sync) position and reports nothing. The [schedule triggers](../calendar/README.md#triggers) call it about once a minute per trigger.
+
+| Step | When | [Quota units](https://developers.google.com/workspace/gmail/api/reference/quota) |
+| --- | --- | --- |
+| `history.list` | Every check | 2 |
+| `messages.list` with the search | After any new message, and in checks during the next 5 minutes if it did not match | 5 per page, up to 2 pages |
+| `messages.get`, sender and subject only | For each of the first 50 matches in a check | 20 |
+| `getProfile` | On the first check and after an expired position | 1 |
+
+An idle mailbox uses about 2,900 units a day per trigger. Google allows 6,000 units per minute for each user. No check makes a model request.
+
+- Drafts and mail sent from the account do not count, unless it also lands in the inbox.
+- Search can lag behind history, so an unmatched new message is searched again for 5 minutes. A message that starts to match later, for example after you add a label, does not start a run.
+- If Google has dropped the history position, usually after a week or more, the check goes through the newest 200 matches received since 10 minutes before the last check. It skips messages it reported before. Mail beyond that is not reported.
+- The search reads the newest 1,000 matches. A new message with more than that many newer matches above it is missed, for example one imported with an old date or one from a large backlog.
+
 ### Draft and send
 
 ```json

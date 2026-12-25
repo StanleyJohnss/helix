@@ -104,7 +104,7 @@ private struct PlannerRunEntry: View {
                     .accessibilityHint("Open the conversation for this run")
             }
             if run.manual == true {
-                Text("Manual run").font(.callout).foregroundStyle(Color.helixOutput)
+                Text(run.trigger == nil ? "Manual run" : "Manual run · \(run.delay)").font(.callout).foregroundStyle(Color.helixOutput)
             } else if !run.delay.isEmpty {
                 Text(run.delay).font(.callout).foregroundStyle(Color.helixOutput)
             }
@@ -117,9 +117,9 @@ private struct PlannerRunEntry: View {
             DisclosureGroup("Timing and usage") {
                 VStack(alignment: .leading, spacing: 5) {
                     if run.count > 1 {
-                        Text("First missed · \(plannerStamp(run.firstDue, zone: run.zone))")
+                        Text("\(run.trigger == nil ? "First missed" : "First arrival") · \(plannerStamp(run.firstDue, zone: run.zone))")
                     }
-                    if run.manual != true {
+                    if run.manual != true && run.trigger == nil {
                         Text("Due · \(plannerStamp(run.latestDue, zone: run.zone))")
                     }
                     Text("Started · \(plannerStamp(run.actual, zone: run.zone, seconds: true))")

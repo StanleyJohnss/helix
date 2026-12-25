@@ -91,6 +91,15 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     {
         return account(app, kind, op, a).await;
     }
+    // Disk access stays outside the transaction. Its error waits until a retried
+    // command had the chance to return its receipt.
+    let mut task = Value::Null;
+    let resolved = if matches!(cmd, "schedule.create" | "schedule.update") {
+        task = a.clone();
+        triggers::resolve(app, &mut task).await
+    } else {
+        Ok(())
+    };
     let mut cancel = vec![];
     let mut retired = vec![];
     let files = if matches!(cmd, "send" | "chat.start" | "steer" | "followup.queue") {
@@ -168,10 +177,11 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             }
             _ if cmd.starts_with("schedule.") => {
                 let op = &cmd[9..];
-                let mut task;
-                let a = if op == "create" && a["project"].is_null() {
-                    task = a.clone();
-                    task["project"] = json!(calendar::TASK_FOLDER);
+                let a = if matches!(op, "create" | "update") {
+                    resolved?;
+                    if op == "create" && a["project"].is_null() {
+                        task["project"] = json!(calendar::TASK_FOLDER);
+                    }
                     &task
                 } else {
                     a
@@ -275,6 +285,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         || matches!(cmd, "project.delete" | "cancel" | "resume" | "wake")
     {
         app.schedule.notify_one();
+        app.triggers.notify();
     }
     app.dispatch.notify_one();
     Ok(value)
@@ -380,6 +391,10 @@ async fn account(app: &App, kind: &str, op: &str, a: &Value) -> Result<Value> {
     };
     app.changed();
     app.schedule.notify_one();
+    app.triggers.notify();
+    if (kind, op) == ("gmail", "login") {
+        app.triggers.signed_in();
+    }
     result
 }
 

@@ -4,9 +4,12 @@ mod api;
 mod auth;
 mod compose;
 mod mail;
+mod watch;
 mod write;
 
+pub use auth::SignInRequired;
 pub use compose::delivery_key;
+pub use watch::NewMail;
 pub use write::{WriteOutcome, unknown_write, write_outcome};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -265,6 +268,32 @@ impl Gmail {
         )
     }
 
+    /// Check one mailbox for new mail matching a Gmail search. Without a
+    /// cursor this only records the current position. Signing out or changing
+    /// access stops the check, and an error leaves the caller's cursor valid.
+    pub async fn new_mail(
+        &self,
+        account: &str,
+        query: &str,
+        cursor: Option<&Value>,
+        now: i64,
+        cancel: &CancellationToken,
+    ) -> Result<NewMail> {
+        let owner = self.state().await?.generation.clone();
+        let session = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Gmail operation cancelled."),
+            _ = owner.cancelled() => bail!("Gmail disconnected."),
+            session = self.session(account, &owner) => session?,
+        };
+        let read_only = || bail!("A mailbox check never writes.");
+        let intent = write::WriteIntent::new(&read_only);
+        Api::new(&self.http, &session.token)
+            .guarded(&owner, cancel, &intent, Arc::default())
+            .watch(&session.account, query, cursor, now)
+            .await
+    }
+
     pub fn is_mutation(args: &Value) -> bool {
         is_mutation(args)
     }
@@ -272,6 +301,14 @@ impl Gmail {
     pub fn help() -> Value {
         help()
     }
+}
+
+/// Whether an error means that the owner has to connect Gmail again.
+pub fn sign_in_required(error: &anyhow::Error) -> bool {
+    error.is::<SignInRequired>()
+        || error
+            .downcast_ref::<api::Rejected>()
+            .is_some_and(|rejected| rejected.status == reqwest::StatusCode::UNAUTHORIZED)
 }
 
 fn access_for(action: &str) -> Result<Access> {

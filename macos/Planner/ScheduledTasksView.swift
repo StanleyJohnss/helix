@@ -309,7 +309,8 @@ struct ScheduledTasksView: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityAddTraits(.isHeader)
                             .textSelection(.enabled)
-                        Label("\(task.timing) · \(task.zone)", systemImage: "calendar")
+                        Label(task.trigger == nil ? "\(task.timing) · \(task.zone)" : task.timing,
+                              systemImage: task.trigger?.symbol ?? "calendar")
                             .foregroundStyle(Color.helixOutput)
                         if let next = task.nextDue {
                             Text("Next run · \(plannerStamp(next, zone: task.zone))")
@@ -353,7 +354,8 @@ struct ScheduledTasksView: View {
                 }
             }
         } else if task.status == "paused" {
-            Text(task.repeat == "once" ? "If the time has passed, resuming starts this task as soon as possible." :
+            Text(task.trigger != nil ? "Resuming watches from that moment. Anything that arrived while paused doesn’t start a run." :
+                task.repeat == "once" ? "If the time has passed, resuming starts this task as soon as possible." :
                 "Resuming skips dates missed while paused.")
                 .foregroundStyle(Color.helixOutput)
         }
@@ -365,6 +367,10 @@ struct ScheduledTasksView: View {
                 let count = pending.count > 1 ? " · \(pending.count) runs combined" : ""
                 field("Pending", plannerStamp(pending.latestDue, zone: task.zone) + count)
             }
+            if let trigger = task.trigger {
+                if trigger.waiting > 0 { field("Waiting", trigger.waiting.formatted() + " new since the last run") }
+                field("Runs today", "\(trigger.usedToday) of \(trigger.dailyLimit)")
+            }
             if !split { field("Workspace", context.projectName(task.project)) }
             if task.project == PlannerContext.taskFolder, let folder = HelixLocalFolder.task(task.id) {
                 GridRow {
@@ -375,8 +381,8 @@ struct ScheduledTasksView: View {
             field("ChatGPT", context.profileName(task.account))
             field("Mode", task.mode == "persistent" ? "Persistent" : "Local continuation")
             if let gmail = task.gmail { field("Gmail", context.mailLabel(gmail)) }
-            if !task.ended { field("Mac wake", wakeDescription(task)) }
-            if task.nextDue == nil || task.repeat != "once" {
+            if !task.ended && task.trigger == nil { field("Mac wake", wakeDescription(task)) }
+            if task.trigger == nil && (task.nextDue == nil || task.repeat != "once") {
                 field(task.repeat == "once" ? "Scheduled for" : "Start date", task.startDate)
             }
         }

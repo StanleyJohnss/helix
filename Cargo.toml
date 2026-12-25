@@ -51,6 +51,7 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 sha2 = "0.10"
 diffy = "0.4.2"
 tempfile = "3"
+core-foundation = "0.10"
 
 [features]
 fixture = ["helix-provider/fixture"]

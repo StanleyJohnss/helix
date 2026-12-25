@@ -16,6 +16,22 @@ If macOS needs your approval, choose **Open Login Items…** and allow Helix. Ch
 
 To schedule a task with another model, choose it in the chat composer and ask Helix to schedule the work. Give it the time and the instructions for each run. The schedule keeps that chat’s model and effort. A missing model or unsupported effort blocks the run until available again. Open **Scheduled Tasks** to review or edit it.
 
+### Start on new mail or a folder change
+
+Under **Start**, choose **New mail** or **Folder change** instead of **At a time**.
+
+- **New mail** takes a [Gmail search](https://support.google.com/mail/answer/7190), such as `from:billing has:attachment`, and uses the Gmail account bound to the task. Helix checks about once a minute while the service runs. This uses no ChatGPT plan until a message matches.
+- **Folder change** watches a folder and its subfolders for added, changed, renamed and removed files. A run starts a few seconds after the changes stop. macOS may ask you to allow access to folders such as Documents.
+- Mail and files that are already there do not start a run. The task shows **Watching** once Helix has recorded the starting point.
+- Each run gets your instructions and a list of up to 50 new messages (ID, sender and subject) or changed paths. Helix marks the list as external data.
+- Anything that arrives during a run waits for one follow-up run. **Runs per day, at most** is 20 unless you change it. Later arrivals wait until the next day.
+- Save the task's output in another folder. Helix cannot tell its own changes from yours, so a task that writes to the watched folder starts itself again until it reaches the daily limit.
+- Pausing forgets what was waiting. After **Resume**, only new arrivals count. **Run Now** also takes whatever is waiting and does not count toward the limit.
+- Triggers do not wake the Mac. New mail and changes from that time are found when it is awake. If Gmail is signed out or another account is connected, the task waits for its own account.
+- In Protected Mode these tasks keep running like other schedules. The list of new messages is still included, but the run itself has no Gmail access.
+
+In chat, ask Helix to run a task when mail arrives or a folder changes.
+
 ## Review tasks and results
 
 Search titles, instructions and project names. The filter menu can show just active, paused or past tasks and sort them by next run or task name. Select a row to see the instructions, next deadline, time zone, accounts and any reason the task is waiting. In a wide window you can switch tasks without closing the details. Use **All tasks** to return in a narrow window.

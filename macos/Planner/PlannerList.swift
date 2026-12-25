@@ -76,7 +76,7 @@ struct PlannerList<Create: View>: View {
             if tasks.isEmpty {
                 VStack(spacing: 6) {
                     Text("No scheduled tasks").font(type.medium(15)).foregroundStyle(Color.helixConversation)
-                    Text("Schedule a one-time task or repeat it daily, on weekdays or weekly.")
+                    Text("Schedule a one-time task or repeat it daily, on weekdays or weekly, or start it on new mail or a folder change.")
                         .font(type.regular(13)).foregroundStyle(Color.helixMuted)
                         .multilineTextAlignment(.center)
                     create().padding(.top, 10)
@@ -196,7 +196,10 @@ private struct PlannerRow: View {
 
     private var issue: String? { task.status == "active" ? context.planIssue(for: task) : nil }
     private var off: Bool { task.ended || task.status == "paused" }
-    private var icon: HelixIcon { task.gmail != nil ? .inbox : task.wake ? .moon : .clock }
+    private var icon: HelixIcon {
+        if let trigger = task.trigger { return trigger.isMail ? .inbox : .folder }
+        return task.gmail != nil ? .inbox : task.wake ? .moon : .clock
+    }
 
     private var next: String {
         if task.activeRun != nil { return task.last?.status.capitalized ?? "In progress" }
@@ -209,7 +212,7 @@ private struct PlannerRow: View {
 
     var body: some View {
         let warning = issue ?? task.blocked
-        let timing = [task.timing + (task.zone == TimeZone.current.identifier ? "" : ", " + task.zone),
+        let timing = [task.timing + (task.trigger != nil || task.zone == TimeZone.current.identifier ? "" : ", " + task.zone),
                       task.wake ? "asks the Mac to wake" : nil,
                       context.projects.isEmpty ? nil : context.projectName(task.project)]
             .compactMap { $0 }.joined(separator: ", ")

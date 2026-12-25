@@ -58,6 +58,7 @@ mod store;
 mod tips;
 mod titles;
 mod tools;
+mod triggers;
 mod updates;
 mod uploads;
 mod usage;
@@ -123,6 +124,7 @@ struct Service {
     tips: tips::Tips,
     documents: documents::Documents,
     schedule: Notify,
+    triggers: triggers::Changes,
     dispatch: Notify,
     job_events: waits::Listeners,
     models: Semaphore,
@@ -199,6 +201,7 @@ impl Service {
             tips: tips::Tips::default(),
             documents: documents::Documents::default(),
             schedule: Notify::new(),
+            triggers: triggers::Changes::default(),
             dispatch: Notify::new(),
             job_events: waits::Listeners::default(),
             models: Semaphore::new(5),
@@ -226,6 +229,7 @@ impl Service {
                         profiles["gmail"] = status;
                         service.changed();
                         service.schedule.notify_one();
+                        service.triggers.notify();
                     }
                 }
             });
@@ -312,6 +316,7 @@ async fn main() -> Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let calendar = tokio::spawn(calendar::run(app.clone()));
+    tokio::spawn(triggers::run(app.clone()));
     tokio::spawn(updates::monitor(app.clone()));
     tokio::spawn(scratch::monitor(app.clone()));
     tokio::spawn(hooks::monitor(app.clone()));
