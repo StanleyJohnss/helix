@@ -84,7 +84,7 @@ struct HelixComposer: View {
         })
     }
     private var hasMessage: Bool {
-        !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.files.isEmpty || !draft.context.isEmpty
+        draft.hasMessage
     }
     private var canSend: Bool {
         !draft.sending && draft.pendingPaste == 0 && !session.assigningProject && session.connected
@@ -175,7 +175,7 @@ struct HelixComposer: View {
             if !answering {
                 if let step = draft.step {
                     HelixPromptStepView(slash: slash, draft: draft, step: step, transport: session.transport,
-                                        project: session.project)
+                                        project: session.project, send: { submit() })
                         .id(step.id)
                 } else if focused {
                     HelixSlashPanel(slash: slash, maxHeight: max(96, min(320, availableHeight * 0.42)))
@@ -325,6 +325,10 @@ struct HelixComposer: View {
         if active == nil && !session.otherAccount {
             entries.append(command("model", "Model and Effort", modelSummary))
         }
+        // The owner's saved prompt of this name takes its place.
+        if session.project != nil, !prompts.effective.contains(where: { $0.name.lowercased() == "review" }) {
+            entries.append(command("review", "Review Changes", "A new agent looks for defects"))
+        }
         if draft.text.trimmingCharacters(in: .whitespacesAndNewlines) != "/" + (slash.state.query?.query ?? "") {
             entries.append(command("save", "Save Draft as Prompt", "Keep this text to use again"))
         }
@@ -366,6 +370,9 @@ struct HelixComposer: View {
         case "model": showModel = true
         case "prompts": session.openSettings("prompts")
         case "settings": session.openSettings()
+        case "review":
+            draft.stepValues = [:]
+            draft.step = .review(folder: nil, at: query.range.location, text: draft.text)
         case "save":
             let body = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !body.isEmpty { draft.step = .save(body: body) }

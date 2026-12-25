@@ -7,7 +7,8 @@ import AppKit
         keyboard()
         markedText()
         prompts()
-        print("Passed the slash list: parsing, order, keys, Esc, marked text and prompt arguments")
+        review()
+        print("Passed the slash list: parsing, order, keys, Esc, marked text, prompt arguments and the review request")
     }
 
     static func parsing() {
@@ -112,6 +113,25 @@ import AppKit
         precondition(!view.hasMarkedText())
         update()
         precondition(state.query?.query == "rev" && state.selected == 0)
+    }
+
+    static func review() {
+        for good in ["", "main", "origin/feat/é_1", "v1.2.0", "HEAD~2", "a1b2c3d^"] {
+            precondition(HelixReview.validRevision(good), good)
+        }
+        for bad in ["-x", "--output=a", "a b", "a;b", "$(a)", "`a`", "a|b", "a\nb", "a'b"] {
+            precondition(!HelixReview.validRevision(bad), bad)
+        }
+        func quoted(_ text: String) -> [String] { text.split(separator: "\n").filter { $0.hasPrefix("> ") }.map(String.init) }
+        let plain = HelixReview.text(.uncommitted)
+        precondition(plain.contains("git diff HEAD") && quoted(plain).count == 2)
+        precondition(HelixReview.text(.branch).contains("the repository’s default branch"))
+        precondition(HelixReview.text(.branch, revision: "dev").contains("`git diff dev...HEAD`"))
+        precondition(HelixReview.text(.commit).contains("`git show HEAD`"))
+        // The agent sees only the quoted task, so it has to name everything.
+        let task = quoted(HelixReview.text(.commit, revision: "a1b2", folder: "/tmp/api", focus: " locks "))
+        precondition(task.count == 3 && task[0].contains("`git show a1b2`") && task[0].contains("`/tmp/api`"))
+        precondition(task[2].hasSuffix(": locks"))
     }
 
     static func prompts() {

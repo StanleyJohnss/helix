@@ -68,6 +68,9 @@ enum HelixDialog: Identifiable {
     @Published var speedReset = false
     fileprivate var selectionLoaded = false
     var mode: String { effort == "persistent" ? "persistent" : "local" }
+    var hasMessage: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty || !context.isEmpty
+    }
     @Published var sending = false
     @Published var focus = 0
     /// A saved prompt that Quick Open sent to the composer.

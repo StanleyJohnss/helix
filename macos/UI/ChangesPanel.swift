@@ -219,6 +219,12 @@ import SwiftUI
             }
             Spacer(minLength: 0)
             if model.loading { ProgressView().controlSize(.small) }
+            Button("Review…") {
+                let main = projectRecord?.string("path") == model.folder
+                session.startReview(project: model.project, folder: main ? nil : model.folder)
+            }
+            .buttonStyle(.helixSoft).disabled(!session.connected)
+            .help("Have a new agent look for defects in the changes")
             if !model.stored {
                 HelixIconButton("arrow.clockwise", "Refresh", size: 25) { Task { await model.refresh() } }
                     .disabled(model.loading || !session.connected)

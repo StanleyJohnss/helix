@@ -6,9 +6,12 @@ enum HelixPromptStep: Equatable {
     /// `text` is the draft at the time, to tell whether `at` still holds.
     case fill(HelixPrompt, at: Int, text: String)
     case save(body: String)
+    /// `folder` is a linked folder, nil the project's main one.
+    case review(folder: String?, at: Int, text: String)
 
     var id: String {
         if case .fill(let prompt, _, _) = self { return "fill-" + prompt.id }
+        if case .review(let folder, _, _) = self { return "review-" + (folder ?? "") }
         return "save"
     }
 }
@@ -152,6 +155,7 @@ struct HelixPromptStepView: View {
     let step: HelixPromptStep
     let transport: Transport
     let project: HelixObject?
+    let send: () -> Void
     @StateObject private var prompts = HelixPrompts()
     @State private var name = ""
     @State private var summary = ""
@@ -186,6 +190,8 @@ struct HelixPromptStepView: View {
                     Spacer()
                     Button("Insert") { insert(prompt) }.buttonStyle(.helixPrimary)
                 }
+            case .review(let folder, _, _):
+                HelixReviewFields(draft: draft, insert: review, folder: folder)
             case .save(let body):
                 field("name", "Name", $name).onSubmit { save(body) }
                 field("summary", "Description (optional)", $summary).onSubmit { save(body) }
@@ -210,13 +216,17 @@ struct HelixPromptStepView: View {
         .onExitCommand { cancel() }
         .task {
             await Task.yield()
-            if case .fill(let prompt, _, _) = step { focused = prompt.arguments.first }
-            else { focused = "name" }
+            switch step {
+            case .fill(let prompt, _, _): focused = prompt.arguments.first
+            case .save: focused = "name"
+            case .review: break
+            }
         }
     }
 
     private var title: String {
         if case .fill(let prompt, _, _) = step { return "/" + prompt.name }
+        if case .review = step { return "Review changes" }
         return "Save draft as prompt"
     }
 
@@ -243,6 +253,15 @@ struct HelixPromptStepView: View {
         let filled = HelixPromptText.fill(prompt.body, draft.stepValues.filter { !$0.value.isEmpty })
         draft.place(filled, at: draft.text == text ? location : nil, through: slash)
         cancel()
+    }
+
+    /// Sent at once when the composer is empty, otherwise added to the draft.
+    private func review(_ request: String) {
+        guard case .review(_, let location, let text) = step, !draft.sending else { return }
+        let alone = !draft.hasMessage
+        draft.place(request, at: draft.text == text ? location : nil, through: slash)
+        cancel()
+        if alone { send() }
     }
 
     private func cancel() {
