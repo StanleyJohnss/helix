@@ -34,6 +34,9 @@ struct UsageTests {
         precondition(readings.current(at: start + 60).map(\.remaining) == [68, 84.5])
         precondition(readings.current(at: start + 900).map(\.remaining) == [13])
         precondition(readings.current(at: start + 960).isEmpty)
+        // A schedule that runs out makes SwiftUI redraw every frame.
+        precondition(readings.ticks.last == .distantFuture)
+        precondition(UsageReadings(provider: [:], website: nil).ticks.last == .distantFuture)
         for change: Object in [["account": "B"], ["pending_removal": true], ["connected": false]] {
             let other = UsageReadings(provider: provider.merging(change) { _, new in new }, website: page)
             precondition(other.current(at: start + 60).isEmpty)

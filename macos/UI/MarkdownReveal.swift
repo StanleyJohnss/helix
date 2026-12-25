@@ -78,7 +78,8 @@ final class MarkdownFlow {
 }
 
 /// Keep the full selectable layout from frame one. Only the ink changes.
-/// A finite schedule leaves no display timer running during pauses.
+/// A last date that never comes keeps SwiftUI from redrawing every frame once
+/// the fades are over: it does that when an explicit schedule runs out.
 struct MarkdownInk: View {
     let content: AttributedString
     let ink: Color
@@ -87,7 +88,7 @@ struct MarkdownInk: View {
     var body: some View {
         if let first = reveals.first, let last = reveals.last {
             let duration = last.start.timeIntervalSince(first.start) + MarkdownReveal.duration
-            let frames = (0...Int(ceil(duration * 60))).map { first.start.addingTimeInterval(Double($0) / 60) }
+            let frames = (0...Int(ceil(duration * 60))).map { first.start.addingTimeInterval(Double($0) / 60) } + [.distantFuture]
             if #available(macOS 15.0, *) {
                 let text = markedText()
                 TimelineView(.explicit(frames)) { frame in
