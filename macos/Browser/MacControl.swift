@@ -522,6 +522,10 @@ final class HelixMacControl {
     }
 
     func run(_ action: String, request: [String: Any], active: () -> Bool) async throws -> [String: Any] {
+        // A refused or unconfirmed click must not look like the previous one.
+        // Keep the panel in place if the next click can replace the marker.
+        let previous = action == "click" ? pointer?.revision : nil
+        defer { if let previous, pointer?.revision == previous { pointer?.dismiss() } }
         if action == "status" {
             var status = access.status()
             #if !HELIX_UI_TESTING

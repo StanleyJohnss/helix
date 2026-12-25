@@ -784,6 +784,8 @@ struct BrowserChecks {
               !marker.collectionBehavior.contains(.canJoinAllSpaces) else {
             throw HelixBrowserError("The click marker is missing or could interrupt the user")
         }
+        let rejected = try await run("click", ["element": "expired"])
+        try require(rejected["ok"] as? Bool == false && !marker.isVisible, "A rejected click left the old marker visible")
         try await Task.sleep(for: .milliseconds(100))
         let focused = try await run("read")["elements"] as? [[String: Any]]
         try require(focused?.contains(where: { $0["value"] as? String == "Replace me" &&
@@ -797,6 +799,8 @@ struct BrowserChecks {
         try require(updated?.contains(where: { $0["value"] as? String == "Résumé · 日本語" &&
             $0["focused"] as? Bool == true }) == true, "Events did not type into the intended field")
         print("Verified live — window-relative click, Command-A and Unicode keyboard input")
+        let repeated = try await run("click", ["x": x, "y": y])
+        try require(repeated["posted"] as? Bool == true && marker.isVisible, "The next click did not restore feedback")
         broker.handoff()
         try require(!marker.isVisible, "The click marker survived handoff")
         let paused = try await run("read")

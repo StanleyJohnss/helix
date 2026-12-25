@@ -220,6 +220,7 @@ import Carbon.HIToolbox
 final class HelixMacPointerPanel: NSPanel {
     private let pointer = HelixAgentPointer(frame: NSRect(x: 0, y: 0, width: 56, height: 56))
     private var expiry: Task<Void, Never>?
+    private(set) var revision: UInt = 0
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
@@ -247,6 +248,7 @@ final class HelixMacPointerPanel: NSPanel {
 
     func show(at point: CGPoint) {
         guard let display = NSScreen.screens.first(where: { $0.frame.contains(point) })?.frame else { return }
+        revision &+= 1
         // At an edge, keep the marker on this display. The arrow turns inward.
         let x = min(max(point.x - frame.width / 2, display.minX), display.maxX - frame.width)
         let y = min(max(point.y - frame.height / 2, display.minY), display.maxY - frame.height)
