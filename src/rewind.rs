@@ -72,6 +72,36 @@ pub fn prune(app: &Service) -> Result<()> {
                 std::fs::remove_file(app.root.join("rewinds").join(format!("{}.json", record.id)));
         }
     }
+    // The chat is gone already. Its snapshots can wait for the next release.
+    if let Err(error) = release(app, &db) {
+        eprintln!("Unable to release rewind snapshots: {error:#}");
+    }
+    Ok(())
+}
+
+/// Snapshots that no rewind can restore any more follow the normal retention.
+/// An unreadable record keeps every pin.
+fn release(app: &Service, db: &Connection) -> Result<()> {
+    let mut needed = vec![];
+    match std::fs::read_dir(app.root.join("rewinds")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        entries => {
+            for entry in entries? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    let record: Record = serde_json::from_slice(&std::fs::read(path)?)?;
+                    if !record.undone {
+                        needed.extend([record.safety, record.target].into_iter().flatten());
+                    }
+                }
+            }
+        }
+    }
+    db.execute(
+        "UPDATE workspace_snapshots SET pinned=0
+         WHERE pinned=2 AND id NOT IN (SELECT value FROM json_each(?))",
+        [json!(needed).to_string()],
+    )?;
     Ok(())
 }
 
@@ -379,8 +409,8 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
     if let Some(snapshot) = snapshot.filter(|_| !record.paths.is_empty()) {
         let paths = record.paths.clone();
         let (service, mut saved, folder) = (app.clone(), record.clone(), found.run.clone());
-        let before = move |safety: &str| {
-            folder_idle(&service.db.lock(), &folder)?;
+        let before = move |db: &Connection, safety: &str| {
+            folder_idle(db, &folder)?;
             saved.safety = Some(safety.to_owned());
             save(&service, &saved)
         };
@@ -417,6 +447,9 @@ fn complete(app: &Service, record: &mut Record) {
     record.undone = true;
     if let Err(error) = save(app, record) {
         eprintln!("Unable to update a rewind record: {error:#}");
+    }
+    if let Err(error) = release(app, &app.db.lock()) {
+        eprintln!("Unable to release rewind snapshots: {error:#}");
     }
 }
 
@@ -473,8 +506,8 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
             safety.clone(),
             record.paths.clone(),
             {
-                let (service, folder) = (app.clone(), run.id.clone());
-                move |_: &str| folder_idle(&service.db.lock(), &folder)
+                let folder = run.id.clone();
+                move |db: &Connection, _: &str| folder_idle(db, &folder)
             },
         )
         .await?;

@@ -1384,7 +1384,11 @@ pub fn collect(db: &Connection, root: &Path) -> Result<()> {
         if !exists.query_row([&id], |row| row.get::<_, bool>(0))? {
             unlink(root, &id)?;
         }
-        fs::remove_file(entry.path())?;
+        // A writer that gave up may have removed its own ticket meanwhile.
+        match fs::remove_file(entry.path()) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => (),
+        }
     }
     let ids = db
         .prepare("SELECT id FROM memory_unlink")?

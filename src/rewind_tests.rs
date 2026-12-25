@@ -266,3 +266,36 @@ async fn an_undo_noted_late_leaves_turns_and_files_that_moved_on() -> Result<()>
     assert_eq!(read(&first, "a"), "later\n");
     Ok(())
 }
+
+#[tokio::test]
+async fn snapshots_are_pinned_only_while_a_rewind_can_be_undone() -> Result<()> {
+    let (chat, _first, second) = two_turns().await?;
+    let pins = |value: i64| -> Result<i64> {
+        let sql = "SELECT count(*) FROM workspace_snapshots WHERE pinned=?";
+        Ok(chat.app.db.lock().query_row(sql, [value], |r| r.get(0))?)
+    };
+    let args = json!({"thread":chat.thread,"event":chat.event_id(&second.id)?,"files":true});
+    let done = chat.command("rewind.apply", args.clone()).await?;
+    assert_eq!(pins(2)?, 2);
+    chat.command("rewind.undo", json!({"id":done["id"]}))
+        .await?;
+    assert_eq!(pins(2)?, 0);
+
+    // A pin set by hand stays, also after the chat is gone.
+    chat.app.db.lock().execute(
+        "UPDATE workspace_snapshots SET pinned=1 WHERE run=? AND kind='baseline'",
+        [&second.id],
+    )?;
+    chat.command("rewind.apply", args).await?;
+    assert_eq!((pins(1)?, pins(2)?), (1, 1));
+    // A damaged record keeps the pins and does not fail the deletion.
+    let damaged = chat.app.root.join("rewinds/damaged.json");
+    std::fs::write(&damaged, "{")?;
+    chat.command("thread.delete", json!({"thread":chat.thread}))
+        .await?;
+    assert_eq!((pins(1)?, pins(2)?), (1, 1));
+    std::fs::remove_file(damaged)?;
+    crate::rewind::prune(&chat.app)?;
+    assert_eq!((pins(1)?, pins(2)?), (1, 0));
+    Ok(())
+}
