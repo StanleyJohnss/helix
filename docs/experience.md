@@ -95,7 +95,7 @@ Approval requests, the open question and the wake control appear above the compo
 
 Click the indicator for details and **Wake**. **Wake & Send** resumes the same task with a new message. Background commands keep running. The wake reason stays in the history.
 
-A single status line at the end of the conversation shows elapsed time. **Thinking** covers request preparation and waiting for the model. **Working** covers a tool call, search, command or subagent. Click the status to see details and open a background task. The line disappears while text streams in. Reduce Motion stops the rotating strand and pulsing icons.
+A single status line at the start of the turn shows elapsed time and stays there until the turn ends. **Thinking** covers request preparation, waiting for the model and its reasoning, also while something runs in the background. **Working** covers a tool call, search, command or subagent. **Writing a reply** and **Writing an update** cover streaming text. The turn’s steps start closed under the line. Click it to open them. Before there are any steps, a click shows the task status; afterwards, use the line’s shortcut menu. Reduce Motion stops the rotating strand and pulsing icons.
 
 Progress updates use a softer text color than the final reply. If the provider returns a public reasoning summary, it appears as it arrives. Click the heading to read it. Private reasoning never reaches the interface.
 
@@ -103,7 +103,7 @@ Body text defaults to 14-point Inter. Choose the system font in **Settings → A
 
 Main and child conversations render Markdown headings, lists, tables, quotes, links and code blocks. Wide tables scroll independently. Code supports highlighting and line wrapping. A documentation lookup appears as one line with a file icon and topic name. Click it to read the saved text.
 
-After a task finishes, expand a row such as **Worked for 2m 14s** above the final reply to inspect the steps. If you are already reading a step, the view keeps your position. A simple reply with no actions appears directly. The timestamp below a completed reply uses your Mac’s time zone. Hover for the date and seconds. Elapsed time measures wall-clock time, so overlapping steps count only once.
+When the task finishes, the same line reads **Worked for 2m 14s**, and your choice to show or hide the steps stays. A reply with no actions shows the time without anything to expand. The timestamp below a completed reply uses your Mac’s time zone. Hover for the date and seconds. Elapsed time measures wall-clock time, so overlapping steps count only once.
 
 Show a result as soon as it is ready, even when monitoring continues. Keep pending requests, errors and ongoing work visible. Unread notifications open the relevant chat. Hide email details on the lock screen by default.
 

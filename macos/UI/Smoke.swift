@@ -519,6 +519,29 @@ import WebKit
                     outcome = try await HelixSmokeProbe(session, window).run(step)
                 case "history":
                     outcome = try history(session, step)
+                case "turnStatus":
+                    // Wait for the live line of the latest turn to say this. Stages can be short.
+                    let finish = ContinuousClock.now.advanced(by: .seconds(20))
+                    var seen = ""
+                    repeat {
+                        try await Task.sleep(for: .milliseconds(40))
+                        await session.refresh()
+                        let draft = session.threadID.map { session.draft($0) }
+                        let rows = HelixRow.make(session, expanded: draft?.expanded ?? [:])
+                        let line = rows.last { row in
+                            switch row.kind {
+                            case .header, .tail: true
+                            default: false
+                            }
+                        }
+                        if let line, case .tail = line.kind { seen = HelixRunStatus(line.record, in: session).progress.label }
+                        else { seen = line == nil ? "" : "header" }
+                        if seen == step.string("label") { break }
+                    } while ContinuousClock.now < finish
+                    guard seen == step.string("label") else {
+                        throw Failure("Expected the status \(step.string("label")). Last was \(seen).")
+                    }
+                    outcome = ["turn_status": seen]
                 case "earlier":
                     guard session.hasEarlier else { throw Failure("Expected an earlier page.") }
                     await session.prependActivity()
@@ -658,7 +681,7 @@ import WebKit
                 default:
                     throw Failure("Unknown fixture command.")
                 }
-                if command != "stop" && !["measure", "capture", "probe"].contains(command) {
+                if command != "stop" && !["measure", "capture", "probe", "turnStatus"].contains(command) {
                     await settle(session)
                 }
                 report.append(outcome)
@@ -684,7 +707,7 @@ import WebKit
         let level = step.string("level", "turn")
         let rows = HelixRow.make(session, expanded: draft.expanded).filter { row in
             switch (level, row.kind) {
-            case ("turn", .header), ("group", .group), ("command", .command), ("step", .step), ("note", .note): return true
+            case ("turn", .header), ("turn", .tail(disclosure: true)), ("group", .group), ("command", .command), ("step", .step), ("note", .note): return true
             default: return false
             }
         }
@@ -709,6 +732,11 @@ import WebKit
         default: break
         }
         return response
+    }
+
+    private static func kind(_ row: HelixRow) -> String {
+        let name = String(describing: row.kind)
+        return String(name.prefix { $0 != "(" })
     }
 
     private static func views(_ view: NSView) -> [NSView] {
@@ -908,6 +936,7 @@ import WebKit
             default: return nil
             }
         }
+        report["row_kinds"] = rows.map(kind)
         report["inline_details"] = rows.compactMap { row -> String? in
             guard case .step = row.kind, draft?.expanded[row.id] == true else { return nil }
             return row.id

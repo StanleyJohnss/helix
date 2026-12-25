@@ -3,8 +3,10 @@ import SwiftUI
 
 struct HelixRow: Identifiable {
     enum Kind {
-        case user, said, step, asked, note, summary, answer, research, question, artifact, error, wake, halt, tail
-        case header(disclosure: Bool)
+        case user, said, step, asked, note, summary, answer, research, question, artifact, error, wake, halt
+        /// The line at the start of a turn: `tail` while it is live, `header` once
+        /// it has ended. Both share one row ID, so the line stays where it is.
+        case header(disclosure: Bool), tail(disclosure: Bool)
         case agent(HelixActivityItem)
         case returned(HelixActivityItem)
         case group(HelixOperationGroup)
@@ -28,7 +30,7 @@ struct HelixRow: Identifiable {
     func toggle(session: HelixSession, draft: HelixDraft, open: Bool? = nil) {
         let newState: Bool
         switch kind {
-        case .header:
+        case .header, .tail:
             newState = open ?? (draft.expanded[owner] != true)
             draft.expanded[owner] = newState
         case .group(let group):
@@ -185,8 +187,9 @@ struct HelixRow: Identifiable {
             let run = runs[index]
             let id = run.recordID
             if passage || session.hasEarlier && !run.isActive, events[id] == nil && artifacts[id] == nil { continue }
-            // A live wait leaves the work in place until the same run resumes.
-            let visible = run.isActive || expanded[id] == true
+            // Steps stay under the turn's line until the reader opens them,
+            // while it works and after it ends.
+            let visible = expanded[id] == true
             let history = activity(events[id] ?? [])
             // A page can begin inside a task. A follow-up or a correction in it
             // is not the message that began the task.
@@ -309,18 +312,9 @@ struct HelixRow: Identifiable {
             }
             if run.isActive {
                 if passage { continue }
-                // Streaming text and the editor's decision or wait control already show progress.
-                let streaming = run.string("stage") == "streaming" && history.reversed().contains {
-                    $0.string("run") == id && ["commentary", "assistant"].contains($0.string("kind"))
-                        && $0.object("data").flag("streaming") && !$0.string("text").isEmpty
-                }
-                let asking = run.string("status") == "waiting" && HelixWait(run).forAnswer && session.selectedQuestion != nil
-                if !session.connected || (!streaming && !asking && !HelixWait.showsCountdown(run, in: session)) {
-                    add(.tail, "tail-" + id, run)
-                }
-            } else if disclosure || ["failed", "cancelled"].contains(run.string("status")) {
-                let header = HelixRow(id: "run-" + id, kind: .header(disclosure: disclosure), record: run, owner: id)
-                rows.insert(header, at: start)
+                rows.insert(HelixRow(id: "run-" + id, kind: .tail(disclosure: disclosure), record: run, owner: id), at: start)
+            } else if disclosure || !history.isEmpty || ["failed", "cancelled"].contains(run.string("status")) {
+                rows.insert(HelixRow(id: "run-" + id, kind: .header(disclosure: disclosure), record: run, owner: id), at: start)
             }
         }
         return rows
@@ -597,10 +591,6 @@ struct HelixRowSpot {
                         proxy.frame(in: .named("chat")).maxY > height + 60
                     }, action: { scrolled in
                         away = scrolled
-                        // A small nudge should not keep the entire activity
-                        // history expanded after the run finishes.
-                        if scrolled, !draft.pinned, session.threadID == threadID, let active = session.active?.recordID,
-                           draft.expanded[active] == nil { draft.expanded[active] = true }
                     })
                 }
                 .helixCleanScroll()
@@ -786,7 +776,10 @@ struct HelixRowSpot {
     }
 
     private func arrives(_ row: HelixRow) -> Bool {
-        if case .header = row.kind { return false }
+        switch row.kind {
+        case .header, .tail: return false
+        default: break
+        }
         return Date.now.timeIntervalSince(unfolded) < 0.4
             || abs(Date.now.timeIntervalSince1970 - Double(row.record.number("at"))) < 2.5
     }
@@ -821,8 +814,9 @@ struct HelixRowSpot {
             } else {
                 HelixRunHeader(run: item)
             }
-        case .tail:
-            HelixWorkingStatus(session: session, run: item)
+        case .tail(let disclosure):
+            HelixWorkingStatus(session: session, run: item,
+                               open: disclosure ? expanded[row.owner] == true : nil) { toggle(row) }
         case .halt:
             let cut = session.runs.lazy.filter { $0.string("parent") == item.recordID && $0.string("status") == "cancelled" }.count
             HelixStepLine(icon: .stop, title: "Run stopped",

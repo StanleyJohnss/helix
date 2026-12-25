@@ -272,6 +272,8 @@ def scenario(home):
         {"cmd": "editor", "expect": draft},
         {"cmd": "pressQuestion", "control": "expand"},
         {"cmd": "inspect"},
+        # The waiting turn has its steps closed. Open them to read through them.
+        {"cmd": "history", "level": "turn", "align": False},
         {"cmd": "scrollTranscript", "distance": 600},
         {"cmd": "scrollTranscript", "distance": 0},
         {"cmd": "history", "level": "note", "index": 125},
@@ -323,6 +325,7 @@ def scenario(home):
     print("Passed small and large scrolls through a long answer")
     stop_during_question(home)
     tool_history(home, first[0])
+    turn_line(home, first[0])
     job_history(home, first[0])
     agent_history(home, first[0])
 
@@ -359,6 +362,7 @@ def tool_history(home, project):
     live = interface(home, [show, {"cmd": "inspect"}])[1]
     (Path(project["path"]) / "inspected").touch()
     assert live["run_status"] == ["Working"], "Show one status in the transcript"
+    assert live["row_kinds"] == ["user", "tail"], "Steps of a running turn start closed, under its line"
     result = interface(home, [
         show, {"cmd": "wait", "status": "completed"}, {"cmd": "inspect"},
         {"cmd": "history", "level": "turn", "align": False},
@@ -370,6 +374,57 @@ def tool_history(home, project):
     assert detail["id"] in chat["inline_details"] and not chat["inspector"]
     assert "timeout_secs" in detail["output"]
     print("Passed one live status and nested tool details above the completed reply")
+
+
+def turn_line(home, project):
+    """The line at the top of a turn names each stage, with its steps closed until asked."""
+    def thought(title):
+        return {"type": "reasoning", "summary": [
+            {"type": "summary_text", "text": f"**{title}**\n\n" + "Checking the sample again. " * 80}]}
+
+    def command(text, **more):
+        return {"name": "workspace", "args": dict(op="bash", command=text, timeout_secs=60, **more)}
+
+    # The first command leaves one running in the background while the model
+    # thinks. The second ends it.
+    script = [
+        [thought("Reading the sample"),
+         command("while test ! -f release; do sleep 0.1; done", background=True), command("sleep 2")],
+        [thought("Comparing the runs"), command("touch release; sleep 2")],
+        ["The median of the sample is 659 ms. " * 40],
+    ]
+
+    def status(label):
+        return {"cmd": "turnStatus", "label": label}
+
+    for opened in [False, True]:
+        (Path(project["path"]) / "release").unlink(missing_ok=True)
+        thread = call(home, "thread.create", project=project["id"], title=f"Turn line {opened}")["id"]
+        view = {"cmd": "inspect"}
+        steps = [{"cmd": "show", "thread": thread}, {"cmd": "compose", "text": "fixture:" + json.dumps(script)},
+                 status("Thinking"), view, status("Working")]
+        if opened:
+            steps.append({"cmd": "history", "level": "turn", "align": False})
+        # Reading further up while it works must not open its steps.
+        steps += [view, {"cmd": "scrollTranscript", "distance": 300}, {"cmd": "inspect"},
+                  {"cmd": "scrollTranscript", "distance": 0},
+                  status("Thinking"), view, status("Working"), view, status("Writing a reply"), view,
+                  status("header"), view]
+        report = interface(home, steps)
+        views = [row for row in report if "row_kinds" in row]
+        away = next(row for row in report if "gap" in row)
+        assert away["gap"] > 60 and not away["pinned"], away
+        thinking, working, scrolled, again, _, writing, done = views
+        assert thinking["row_kinds"][:2] == ["user", "tail"], thinking["row_kinds"]
+        assert again["background"], "A command should still run behind the second thought"
+        for seen in views:
+            kinds = seen["row_kinds"]
+            assert kinds[:2] in (["user", "tail"], ["user", "header"]), kinds
+            steps_shown = {"summary", "command", "group"} & set(kinds)
+            assert bool(steps_shown) == (opened and seen is not thinking), (opened, kinds)
+        assert "answer" in writing["row_kinds"] and "answer" in done["row_kinds"]
+        assert done["run_status"] == ["header"]
+    print("Passed Thinking, Working, Writing a reply and Worked for on one line, with steps kept closed or open")
 
 
 def agent_history(home, project):
@@ -417,7 +472,10 @@ def job_history(home, project):
     show = {"cmd": "show", "thread": thread}
     group = {"cmd": "history", "level": "group"}
     operation = {"cmd": "history", "level": "command", "index": 1}
-    pending = interface(home, [show, {"cmd": "wait", "status": "waiting"}, group, operation])
+    turn = {"cmd": "history", "level": "turn", "align": False}
+    pending = interface(home, [show, {"cmd": "wait", "status": "waiting"}, {"cmd": "inspect"}, turn, group, operation])
+    closed = next(row for row in pending if "row_kinds" in row)
+    assert closed["row_kinds"] == ["user", "tail"], closed["row_kinds"]
     assert pending[-3]["summary"] == "Checking the job history"
     assert pending[-2]["status"] == "running"
     assert not pending[-2]["time"], "The launch receipt must not replace the live clock"
