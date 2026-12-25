@@ -411,6 +411,15 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
     )
 }
 
+/// Called once the turns are back. The database already holds the outcome, so a
+/// record that cannot be written only leaves an Undo that finds nothing to do.
+fn complete(app: &Service, record: &mut Record) {
+    record.undone = true;
+    if let Err(error) = save(app, record) {
+        eprintln!("Unable to update a rewind record: {error:#}");
+    }
+}
+
 async fn undo(app: &App, a: &Value) -> Result<Value> {
     let id = required(a, "id")?;
     let mut record = records(app)
@@ -418,6 +427,19 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
         .find(|r| r.id == id && !r.undone)
         .context("This rewind can no longer be undone.")?;
     let _hold = Hold::new(app, vec![record.thread.clone(), record.branch.clone()])?;
+    // A later rewind can move some of the turns, so look at every one.
+    let chats = {
+        let db = app.db.lock();
+        (record.roots.iter())
+            .map(|id| find(&db, "SELECT thread FROM runs WHERE id=?", [id]))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let all_in = |chat: &str| chats.iter().all(|c| c.as_deref() == Some(chat));
+    if !chats.is_empty() && all_in(&record.thread) {
+        // An earlier Undo finished, but the service stopped before noting it.
+        complete(app, &mut record);
+        return Ok(json!({"thread":record.thread,"conflicts":[],"kept":null}));
+    }
     let run = {
         let db = app.db.lock();
         idle(app, &db, &record.thread)?;
@@ -425,7 +447,7 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
         let run = Run::get(&db, record.roots.first().context("Empty rewind")?)
             .context("The rewound turns were deleted.")?;
         ensure!(
-            run.thread == record.branch,
+            all_in(&record.branch),
             "The rewound turns have moved. Undo is no longer possible."
         );
         ensure!(
@@ -487,9 +509,9 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
             [&record.branch],
         )?;
         moved(app);
-        record.undone = true;
-        save(app, &record)
+        Ok(())
     })?;
+    complete(app, &mut record);
     app.dispatch.notify_one();
     Ok(json!({"thread":record.thread,"conflicts":conflicts,"kept":kept}))
 }

@@ -476,19 +476,30 @@ pub async fn execute_with_preview(
             }
             let mut data = result
                 .unwrap_or_else(|e| json!({"error":clip(&e.to_string(),2048),"operation_id":id}));
-            if path.metadata()?.len() > 0 {
+            let archived = async {
+                if path.metadata()?.len() == 0 {
+                    return Ok(None);
+                }
                 let slot = r.history(&app.db.lock(), &app.root).reserve_file()?;
                 let stderr = path.clone();
                 let copy = tokio::task::spawn_blocking(move || slot.copy(&stderr)).await??;
-                let source = app.transaction(|db| {
+                app.transaction(|db| {
                     copy.finish(
                         &Run::get(db, &r.id)?.history(db, &app.root),
                         id,
                         "MCP stderr",
                         false,
                     )
-                })?;
-                data["source_id"] = json!(source);
+                })
+                .map(Some)
+            };
+            // The call has ended. Losing its log must not hide its result.
+            match archived.await {
+                Ok(None) => {}
+                Ok(Some(source)) => data["source_id"] = json!(source),
+                Err::<_, anyhow::Error>(error) => {
+                    data["stderr_error"] = json!(clip(&error.to_string(), 2048));
+                }
             }
             let _ = fs::remove_file(path);
             Ok(data)
@@ -724,18 +735,19 @@ fn spawn_job(app: &App, selection: workspace::Selection, id: &str, auth: Authori
         data["job"] = json!(job);
         data["fork"] = json!(run.fork);
         data["duration_ms"] = json!(start.elapsed().as_millis());
-        let done = app.transaction(|db| {
+        // The outcome is what was true when the work ended, not when a full
+        // disk finally let it be stored.
+        let (stopping, stopped) = (app.shutdown.is_cancelled(), token.is_cancelled());
+        let done = runtime::settle(&app, |db| {
+            let mut data = data.clone();
             let state = Run::get(db, &run.id)?;
             // A service stop interrupts a job, but its owner still needs that event on restart.
-            let interrupted = app.shutdown.is_cancelled() && state.status != "cancelled";
+            let interrupted = stopping && state.status != "cancelled";
             let status = if interrupted {
                 data["error"] =
                     json!("Interrupted by service shutdown. Inspect results before retrying.");
                 "interrupted"
-            } else if token.is_cancelled()
-                || state.revision != run.revision
-                || state.status == "cancelled"
-            {
+            } else if stopped || state.revision != run.revision || state.status == "cancelled" {
                 "cancelled"
             } else if data["ok"] == true {
                 "completed"
@@ -771,15 +783,16 @@ fn spawn_job(app: &App, selection: workspace::Selection, id: &str, auth: Authori
                     state.status.as_str(),
                     "running" | "waiting" | "paused" | "ready"
                 )
-                && (!token.is_cancelled() || interrupted)
+                && (!stopped || interrupted)
             {
                 if status == "completed" && !selected.is_empty() {
-                    sources::select_preview(&mut data, selected);
+                    sources::select_preview(&mut data, selected.clone());
                 }
                 notify(db, &run.id, &format!("job:{job}"), "job", &data)?;
             }
             Ok(())
-        });
+        })
+        .await;
         if done.is_err() {
             eprintln!("Unable to record a background result");
         }
@@ -977,7 +990,8 @@ fn delivery_key(account: &str, mut args: Value) -> String {
     helix_gmail::delivery_key(&args)
 }
 
-// Block duplicate deliveries across recovery, including display-name changes.
+// Block duplicate deliveries across recovery and between a task and its agents,
+// including display-name changes.
 // A label, draft or message can change again in another mail client. Its old
 // outcome stays in history without locking future edits to that mailbox.
 fn blocked_mail(db: &Connection, r: &Run, account: &str, args: &Value) -> Result<Option<Value>> {
@@ -986,10 +1000,11 @@ fn blocked_mail(db: &Connection, r: &Run, account: &str, args: &Value) -> Result
     let key = delivery.then(|| delivery_key(account, args.clone()));
     let mut statement = db.prepare_cached(
         "SELECT id,status,run,request FROM effects WHERE account=?1 COLLATE NOCASE
-           AND (status='executing' OR (?2 AND (status='unknown' OR (run=?3 AND status='confirmed'))))
-           AND json_extract(request,'$.action')=?4 ORDER BY rowid DESC"
+           AND (status='executing' OR (?2 AND (status='unknown' OR (status='confirmed'
+             AND run IN (SELECT id FROM runs WHERE root_run=?3)))))
+           AND json_extract(request,'$.action')=?4 ORDER BY rowid DESC",
     )?;
-    let mut rows = statement.query(params![account, delivery, r.id, action])?;
+    let mut rows = statement.query(params![account, delivery, r.root_run, action])?;
     while let Some(row) = rows.next()? {
         let previous: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
         let same = match &key {

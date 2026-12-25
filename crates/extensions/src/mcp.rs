@@ -205,10 +205,10 @@ pub(super) async fn run(
         .await;
         break (session, result);
     };
-    let result = if cancel.is_cancelled() {
-        Err(anyhow!("MCP request cancelled"))
-    } else {
-        result
+    // An answer that arrived before the cancellation is still what happened.
+    let result = match result {
+        Err(_) if cancel.is_cancelled() => Err(anyhow!("MCP request cancelled")),
+        result => result,
     };
     if let Some(slot) = slot
         && session.wire.reusable()
@@ -222,9 +222,13 @@ pub(super) async fn run(
         *slot = Some(session);
         return result;
     }
-    session
+    // The call has ended. Failing to close its server does not undo it.
+    if let Err(error) = session
         .close(result.is_ok() && !cancel.is_cancelled())
-        .await?;
+        .await
+    {
+        eprintln!("Unable to close an MCP session: {error}");
+    }
     attach_diagnostics(&mut diagnostics, spool, result).await
 }
 
@@ -321,6 +325,8 @@ impl Diagnostics {
     }
 }
 
+/// Add the server's new stderr to the result. The call may have changed
+/// something outside, so a problem with its log is reported beside the result.
 async fn attach_diagnostics(
     diagnostics: &mut Option<Diagnostics>,
     spool: Option<File>,
@@ -329,16 +335,42 @@ async fn attach_diagnostics(
     let Some(diagnostics) = diagnostics else {
         return result;
     };
+    let limit = if result.is_ok() { 8192 } else { 1500 };
+    let mut tail = vec![];
+    let archived = archive_diagnostics(diagnostics, spool, limit, &mut tail).await;
+    let text = String::from_utf8_lossy(&tail);
+    let mut value = match result {
+        Ok(value) => value,
+        Err(error) if tail.is_empty() => return Err(error),
+        Err(error) => bail!("{error}\n{text}"),
+    };
+    match archived {
+        Ok(0) => return Ok(value),
+        Ok(length) => value["stderr_bytes"] = json!(length),
+        Err(error) => value["stderr_error"] = json!(error.to_string()),
+    }
+    value["stderr"] = json!(text);
+    Ok(value)
+}
+
+/// Returns the number of new bytes, after reading their end into `tail`.
+async fn archive_diagnostics(
+    diagnostics: &mut Diagnostics,
+    spool: Option<File>,
+    limit: u64,
+    tail: &mut Vec<u8>,
+) -> Result<u64> {
     let metadata = diagnostics.file.metadata()?;
     let end = metadata.len();
     let start = std::mem::replace(&mut diagnostics.offset, end);
     let length = end.saturating_sub(start);
     if length == 0 {
-        return result;
+        return Ok(0);
     }
-    let size = length.min(if result.is_ok() { 8192 } else { 1500 });
-    let mut tail = vec![0; size as usize];
-    diagnostics.file.read_exact_at(&mut tail, end - size)?;
+    let size = length.min(limit);
+    let mut last = vec![0; size as usize];
+    diagnostics.file.read_exact_at(&mut last, end - size)?;
+    *tail = last;
     if let Some(mut spool) = spool {
         let file = diagnostics.file.try_clone()?;
         tokio::task::spawn_blocking(move || {
@@ -371,11 +403,7 @@ async fn attach_diagnostics(
         })
         .await??;
     }
-    let text = String::from_utf8_lossy(&tail);
-    let mut value = result.map_err(|e| anyhow!("{e}\n{text}"))?;
-    value["stderr"] = json!(text);
-    value["stderr_bytes"] = json!(length);
-    Ok(value)
+    Ok(length)
 }
 
 async fn dispatch(
@@ -521,6 +549,29 @@ mod tests {
         .err()
         .unwrap();
         assert!(error.to_string().contains("timed out"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_completed_call_keeps_its_result_when_stderr_cannot_be_saved() -> Result<()> {
+        let mut diagnostics = Some(Diagnostics::new()?);
+        diagnostics
+            .as_ref()
+            .unwrap()
+            .file
+            .try_clone()?
+            .write_all(b"warning")?;
+        let temp = tempfile::NamedTempFile::new()?;
+        let refuses_writes = File::open(temp.path())?;
+        let result = attach_diagnostics(
+            &mut diagnostics,
+            Some(refuses_writes),
+            Ok(json!({"content":"sent"})),
+        )
+        .await?;
+        assert_eq!(result["content"], "sent");
+        assert_eq!(result["stderr"], "warning");
+        assert!(result["stderr_error"].is_string(), "{result}");
         Ok(())
     }
 

@@ -269,6 +269,21 @@ impl Service {
     }
 }
 
+/// Too many open files or connections, or a client that left early.
+fn passing(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::ECONNABORTED
+                | libc::EINTR
+        )
+    )
+}
+
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
     // Keep service data private. User commands set their own creation mask on launch.
@@ -295,7 +310,17 @@ async fn main() -> Result<()> {
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
             next = listener.accept() => {
-                let (stream, _) = next?;
+                let stream = match next {
+                    Ok((stream, _)) => stream,
+                    // These pass, and running tasks go on. After any other
+                    // error launchd starts the service again.
+                    Err(error) if passing(&error) => {
+                        eprintln!("Unable to accept a connection: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 if !ipc::authorized(&stream, app.fixture) {
                     continue;
                 }

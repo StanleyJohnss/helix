@@ -676,7 +676,7 @@ impl Failure {
     fn guidance(&self) -> &'static str {
         match &*self.code {
             EXCEEDED => LIMIT,
-            _ if self.temporary() && self.status == 429 => {
+            _ if self.temporary() && self.status == 429 || self.code == "rate_limit_exceeded" => {
                 "ChatGPT is receiving too many requests. Try again shortly."
             }
             _ if self.temporary() => "ChatGPT is temporarily unavailable. Try again later.",
@@ -757,7 +757,7 @@ pub fn interruption(error: &anyhow::Error) -> Option<Interruption> {
         || !error.quota()
             && matches!(
                 error.code.as_str(),
-                "server_error" | "temporarily_unavailable"
+                "server_error" | "rate_limit_exceeded" | "temporarily_unavailable"
             );
     busy.then_some(if error.before_work {
         Interruption::BeforeWork

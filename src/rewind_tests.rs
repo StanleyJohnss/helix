@@ -215,3 +215,54 @@ async fn rewind_is_refused_while_work_is_active() -> Result<()> {
     chat.stopped(&third.id).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn an_undo_that_was_not_saved_can_be_tried_again() -> Result<()> {
+    let (chat, _first, second) = two_turns().await?;
+    let event = chat.event_id(&second.id)?;
+    let args = json!({"thread":chat.thread,"event":event});
+    let done = chat.command("rewind.apply", args).await?;
+    let undo = json!({"id":done["id"]});
+    // The transaction fails after the turns have moved and before its commit.
+    chat.app.db.lock().execute_batch(
+        "CREATE TEMP TRIGGER refuse BEFORE UPDATE OF cursor ON run_edits WHEN OLD.cursor=-1 AND NEW.cursor>0 BEGIN SELECT RAISE(ABORT,'refused'); END",
+    )?;
+    assert!(chat.command("rewind.undo", undo.clone()).await.is_err());
+    chat.app
+        .db
+        .lock()
+        .execute_batch("DROP TRIGGER temp.refuse")?;
+    chat.command("rewind.undo", undo.clone()).await?;
+    let runs = "SELECT count(*) FROM runs WHERE thread=?";
+    assert_eq!(chat.count(runs, &chat.thread)?, 2);
+    assert!(chat.command("rewind.undo", undo).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_undo_noted_late_leaves_turns_and_files_that_moved_on() -> Result<()> {
+    let (chat, first, second) = two_turns().await?;
+    let args = json!({"thread":chat.thread,"event":chat.event_id(&first.id)?});
+    let done = chat.command("rewind.apply", args).await?;
+    let undo = json!({"id":done["id"]});
+    let file = chat
+        .app
+        .root
+        .join("rewinds")
+        .join(format!("{}.json", s(&done["id"])));
+    let before = std::fs::read(&file)?;
+    chat.command("rewind.undo", undo.clone()).await?;
+    // The service stopped before the record was saved. Later another rewind
+    // took the second turn away and the file changed.
+    std::fs::write(&file, before)?;
+    let other = chat.command("thread.create", json!({})).await?;
+    chat.app.db.lock().execute(
+        "UPDATE runs SET thread=? WHERE id=?",
+        params![s(&other["id"]), second.id],
+    )?;
+    std::fs::write(first.cwd.join("a"), "later\n")?;
+    let error = chat.command("rewind.undo", undo).await.unwrap_err();
+    assert!(error.to_string().contains("have moved"), "{error}");
+    assert_eq!(read(&first, "a"), "later\n");
+    Ok(())
+}

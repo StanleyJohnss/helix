@@ -1339,6 +1339,25 @@ async fn gmail_preflight_refusal_and_reversible_changes_do_not_poison_delivery()
     }
     let retry = tools::execute(&app, &r, &uuid(), "gmail", draft, &token).await?;
     assert_eq!(retry["ok"], true);
+    // An agent of this task already sent the same message.
+    let agent = uuid();
+    app.db.lock().execute_batch(&format!(
+        "CREATE TEMP TABLE copy AS SELECT * FROM runs WHERE id='{0}';
+         UPDATE copy SET id='{agent}',parent='{0}';
+         INSERT INTO runs SELECT * FROM copy;
+         DROP TABLE copy;",
+        r.id
+    ))?;
+    let sent = uuid();
+    app.db.lock().execute(
+        "INSERT INTO effects VALUES(?,?,1,'test@example.invalid',?,'confirmed',NULL)",
+        params![sent, agent, send.to_string()],
+    )?;
+    let repeated = tools::execute(&app, &r, &uuid(), "gmail", send.clone(), &token).await?;
+    assert_eq!(repeated["state"], "confirmed", "{repeated}");
+    app.db
+        .lock()
+        .execute("DELETE FROM effects WHERE id=?", [&sent])?;
     // A rejected request is safe to try. This fixture loses that new response.
     let lost = tools::execute(&app, &r, &uuid(), "gmail", send, &token).await;
     assert!(lost.unwrap_err().to_string().contains("Outcome unknown"));
@@ -2420,6 +2439,88 @@ async fn play(script: Value) -> Result<(tempfile::TempDir, App, Run)> {
     .context("The task did not stop")??;
     dispatch.abort();
     Ok((tmp, app, run))
+}
+
+/// Let `work` reach its end while the database refuses writes, as on a full disk.
+async fn finish_without_writes(app: &App, go: PathBuf, settled: impl Fn() -> bool) -> Result<()> {
+    app.db.lock().pragma_update(None, "query_only", true)?;
+    std::fs::write(go, b"")?;
+    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+        while !settled() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    app.db.lock().pragma_update(None, "query_only", false)?;
+    Ok(())
+}
+
+const HELD: &str = "touch started; while [ ! -e go ]; do sleep 0.05; done; echo done";
+
+async fn exists(path: PathBuf) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("The command did not start")
+}
+
+#[tokio::test]
+async fn a_run_settles_once_the_database_accepts_writes_again() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let script = json!([[{"name":"workspace","args":{"op":"bash","command":HELD}}]]);
+    let args = json!({"thread":uuid(),"text":format!("fixture:{script}")});
+    let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
+    let run = Run::get(&app.db.lock(), required(&started, "run")?)?;
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    exists(run.cwd.join("started")).await?;
+    let service = app.clone();
+    finish_without_writes(&app, run.cwd.join("go"), move || {
+        service.active.lock().is_empty()
+    })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while Run::get(&app.db.lock(), &run.id).unwrap().status == "running" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("The run kept its slot without a driver")?;
+    assert_eq!(Run::get(&app.db.lock(), &run.id)?.status, "failed");
+    dispatch.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_background_result_is_stored_once_the_database_accepts_writes_again() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let receipt = workspace(
+        &app,
+        &r,
+        json!({"op":"bash","command":HELD,"background":true}),
+    )
+    .await?;
+    exists(r.cwd.join("started")).await?;
+    let (service, start) = (app.clone(), std::time::Instant::now());
+    finish_without_writes(&app, r.cwd.join("go"), move || {
+        let jobs = service.jobs.lock();
+        // Stopping jobs long after this one ended does not change its outcome.
+        if start.elapsed() > Duration::from_secs(1) {
+            jobs.values().for_each(|job| job.cancel());
+        }
+        jobs.is_empty()
+    })
+    .await?;
+    // Its output could not be saved, but whoever waits for it is told.
+    let (status, result) = job_done(&app, &receipt).await;
+    assert_eq!(status, "failed", "{result}");
+    let told = "SELECT count(*) FROM inbox WHERE run=? AND kind='job'";
+    let told: i64 = app.db.lock().query_row(told, [&r.id], |row| row.get(0))?;
+    assert_eq!(told, 1);
+    Ok(())
 }
 
 #[tokio::test]
