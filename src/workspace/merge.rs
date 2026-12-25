@@ -2,7 +2,7 @@
 //! Conflicts leave the owner's file in place. Match the live preimage again
 //! immediately before installation: an editor may have saved since safety.
 use super::*;
-use shadow::Reader;
+use shadow::{Reader, folded, ignore_case};
 use snapshots::{Snapshot, Version};
 use std::{
     collections::HashSet,
@@ -31,6 +31,7 @@ struct Input<'a> {
     head: &'a Option<String>,
     skipped: &'a [String],
     ignored: &'a [String],
+    rescue: Rescue,
 }
 
 #[derive(Default)]
@@ -88,6 +89,70 @@ impl Workspace<'_> {
         }))
     }
 
+    /// Call this before a transfer writes anything. It can create an
+    /// unreadable path again that a command has moved.
+    pub(super) fn rescue(
+        &self,
+        root: &Path,
+        target: &Snapshot,
+        base: Option<&Snapshot>,
+        remember: bool,
+    ) -> Result<Rescue> {
+        let fold = ignore_case(root)?;
+        // A later baseline can have missed files that the target never held.
+        let ids = rows(
+            &self.app.db.lock(),
+            "SELECT json_quote(id) FROM workspace_snapshots
+             WHERE project=?1 AND fork IS NULL AND kind='baseline'
+               AND metadata->'$.unreadable' IS NOT NULL
+               AND rowid>=(SELECT min(rowid) FROM workspace_snapshots WHERE id IN (?2,?3))",
+            params![self.project, target.id, base.map(|base| &base.id)],
+        )?;
+        let mut gaps: BTreeMap<String, Missed> = BTreeMap::new();
+        for id in &ids {
+            let version = self.snapshot(s(id))?;
+            let Some(gap) = version.gap else {
+                continue;
+            };
+            let moved = self.moved(root, &version.id, &gap, remember)?;
+            if let Some(known) = gaps.get_mut(&version.tree) {
+                known.at = known.at.max(gap.at);
+                known.moved |= moved;
+                continue;
+            }
+            // Only files that the target lacks can be deleted.
+            let held = self.git.added(&target.tree, &version.tree)?;
+            let held = held.iter().map(|name| folded(name, fold)).collect();
+            let lacks = if fold {
+                let names = self.git.added(&version.tree, &target.tree)?;
+                names.iter().map(|name| folded(name, fold)).collect()
+            } else {
+                HashSet::new()
+            };
+            gaps.insert(
+                version.tree,
+                Missed {
+                    at: gap.at,
+                    moved,
+                    held,
+                    lacks,
+                },
+            );
+        }
+        // With another spelling, a name of the target can be asked for.
+        let target = if fold && !gaps.is_empty() {
+            let names = self.git.entries(&target.tree)?;
+            names.keys().map(|name| folded(name, fold)).collect()
+        } else {
+            HashSet::new()
+        };
+        Ok(Rescue {
+            fold,
+            target,
+            gaps: gaps.into_values().collect(),
+        })
+    }
+
     pub(super) fn apply(&self, a: &Value) -> Result<Value> {
         let id = self.fork_id(a)?;
         let fork = self.fork(id)?;
@@ -99,6 +164,8 @@ impl Workspace<'_> {
             head: &base.head,
             skipped: &image.skipped_large_files,
             ignored: &ignored,
+            // A deletion in the fork is of a file that its base holds.
+            rescue: Rescue::default(),
         };
         let mut result = self.integrate(&base, incoming, None, &files(a)?)?;
         result["fork"] = json!(id);
@@ -116,6 +183,7 @@ impl Workspace<'_> {
             head: &target.head,
             skipped: &target.skipped,
             ignored: &target.ignored,
+            rescue: self.rescue(self.main(), &target, Some(&base), true)?,
         };
         let mut result = self.integrate(&base, incoming, Some(id), &files(a)?)?;
         result["id"] = json!(id);
@@ -227,6 +295,7 @@ impl Workspace<'_> {
             head: &target.head,
             skipped: &target.skipped,
             ignored: &target.ignored,
+            rescue: self.rescue(root, target, None, false)?,
         };
         let changed = self.transfer(root, &current, &current, &target_files, &incoming, None)?;
         ensure!(
@@ -252,6 +321,7 @@ impl Workspace<'_> {
             head: &snapshot.head,
             skipped: &snapshot.skipped,
             ignored: &snapshot.ignored,
+            rescue: self.rescue(root, snapshot, None, true)?,
         };
         let changes = self.transfer(root, base, current, target, &incoming, None)?;
         Ok((
@@ -282,11 +352,12 @@ impl Workspace<'_> {
         let mut reader = self.git.reader()?;
         // Presence behind an ignore rule or a size threshold must never
         // look like an intentional deletion, even for a historical snapshot.
+        let fold = ignore_case(root)?;
         let excluded: HashSet<_> = incoming
             .ignored
             .iter()
             .chain(incoming.skipped)
-            .map(PathBuf::from)
+            .map(|name| folded(Path::new(name), fold))
             .collect();
         let additions: Vec<_> = delta
             .iter()
@@ -353,7 +424,12 @@ impl Workspace<'_> {
             if old == new {
                 continue;
             }
-            if new.is_none() && name.ancestors().any(|p| excluded.contains(p)) {
+            if new.is_none()
+                && (folded(&name, fold)
+                    .ancestors()
+                    .any(|p| excluded.contains(p))
+                    || (old.is_some() && incoming.rescue.covers(root, &name)))
+            {
                 changes.excluded.push(name);
                 continue;
             }
@@ -425,6 +501,52 @@ impl Workspace<'_> {
             }
         }
         Ok(changes)
+    }
+}
+
+/// What a partial baseline did not see.
+struct Missed {
+    /// When it was made, in milliseconds.
+    at: i64,
+    /// One of its unreadable paths was missing since.
+    moved: bool,
+    /// The files that it saw and the target lacks.
+    held: HashSet<PathBuf>,
+    /// The files that the target holds and it did not see. Empty if the
+    /// folder tells names apart by case.
+    lacks: HashSet<PathBuf>,
+}
+
+/// Files that may have come out of a path that a baseline could not read.
+/// Deleting one could lose the owner's only copy.
+#[derive(Default)]
+pub(super) struct Rescue {
+    fold: bool,
+    target: HashSet<PathBuf>,
+    gaps: Vec<Missed>,
+}
+
+impl Rescue {
+    pub(super) fn covers(&self, root: &Path, name: &Path) -> bool {
+        if self.gaps.is_empty() {
+            return false;
+        }
+        // A move keeps the time of creation. An edit or a copy may not, but
+        // then the unreadable path itself is often gone.
+        let created = root
+            .join(name)
+            .symlink_metadata()
+            .and_then(|meta| meta.created())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_millis() as i64);
+        let name = folded(name, self.fold);
+        // A new spelling of a file that the baseline saw is no other file.
+        let shared = self.target.contains(&name);
+        self.gaps.iter().any(|gap| {
+            let seen = gap.held.contains(&name) || (shared && !gap.lacks.contains(&name));
+            (gap.moved || created < gap.at) && !seen
+        })
     }
 }
 

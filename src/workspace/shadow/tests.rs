@@ -241,7 +241,7 @@ fn nested_ignores_literal_paths_and_retained_trees_survive_gc() -> Result<()> {
 
     fs::write(project.join(literal), "end\nnew\n")?;
     fs::remove_file(nested.join("keep.log"))?;
-    let recorded = shadow.record(&project, &[literal.into()])?;
+    let recorded = shadow.record(&project, &[literal.into()], &mut Gaps::new())?;
     let next = shadow.capture(&project)?;
     assert_eq!(
         recorded[Path::new(literal)],
@@ -344,4 +344,72 @@ fn unreadable_directories_never_look_like_deletions() -> Result<()> {
     assert_eq!(entries[Path::new(".gitignore")].mode, 0o120000);
     assert!(entries.contains_key(Path::new("src/original.rs")));
     Ok(())
+}
+
+#[test]
+fn a_file_that_vanishes_during_a_scan_is_skipped() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::write(root.join("here"), "text")?;
+    let shadow = Shadow::open(&root.join("shadow.git"))?;
+    let entries = shadow.record(
+        &root,
+        &["here".into(), "gone".into(), "here/gone".into()],
+        &mut Gaps::new(),
+    )?;
+    assert_eq!(entries.keys().collect::<Vec<_>>(), [Path::new("here")]);
+    Ok(())
+}
+
+#[test]
+fn a_file_that_is_replaced_during_a_scan_never_looks_deleted() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let project = root.join("project");
+    files(&project, 2000)?;
+    let mut names: Vec<_> = (0..2000)
+        .map(|i| PathBuf::from(format!("d{}/f{i}.txt", i % 7)))
+        .collect();
+    names.push("z".into());
+    let file = project.join("z");
+    let shadow = Shadow::open(&root.join("shadow.git"))?;
+    // Git takes this lock after the scan has found the file missing.
+    let lock = shadow.dir.join("staging/index.lock");
+    for _ in 0..20 {
+        let _ = fs::remove_file(&file);
+        let entries = std::thread::scope(|scope| {
+            let scan = scope.spawn(|| shadow.record(&project, &names, &mut Gaps::new()));
+            while !scan.is_finished() && !lock.exists() {
+                std::thread::yield_now();
+            }
+            fs::write(&file, "owner")?;
+            scan.join().unwrap()
+        })?;
+        // On a busy Mac the file can come back too late for this scan.
+        if entries.contains_key(Path::new("z")) {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("The file that came back was never staged")
+}
+
+#[test]
+fn files_deleted_one_after_another_never_stop_a_scan() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let project = root.join("project");
+    files(&project, 3000)?;
+    let shadow = Shadow::open(&root.join("shadow.git"))?;
+    std::thread::scope(|scope| {
+        let cleanup = scope.spawn(|| {
+            for i in 0..3000 {
+                fs::remove_file(project.join(format!("d{}/f{i}.txt", i % 7))).unwrap();
+                std::thread::sleep(std::time::Duration::from_micros(300));
+            }
+        });
+        while !cleanup.is_finished() {
+            shadow.capture(&project)?;
+        }
+        Ok(())
+    })
 }

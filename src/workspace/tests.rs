@@ -810,3 +810,503 @@ fn a_text_merge_keeps_adjacent_edits_but_never_guesses_where_moved_lines_went() 
     assert_eq!(merge("a\nb", "A\nb", "a\nb\n").as_deref(), Some("A\nb\n"));
     assert_eq!(merge("a\nb\n", "a\nb", "A\nb\n").as_deref(), Some("A\nb"));
 }
+
+async fn follow(app: &App, r: &Run) -> Result<Run> {
+    app.transaction(|db| store::finish(db, &r.id, "completed", None))?;
+    let thread = find(
+        &app.db.lock(),
+        "SELECT thread FROM runs WHERE id=?",
+        [&r.id],
+    )?;
+    let message = json!({"thread":thread,"text":"Continue."});
+    let sent = commands::handle(app, "send", &message, &uuid()).await?;
+    app.transaction(|db| {
+        db.execute(
+            "UPDATE runs SET status='running' WHERE id=?",
+            [s(&sent["run"])],
+        )?;
+        Run::get(db, s(&sent["run"]))
+    })
+}
+
+fn mode(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(fs::set_permissions(path, PermissionsExt::from_mode(mode))?)
+}
+
+async fn bash(app: &App, r: &Run, command: &str) -> Result<Value> {
+    let result = call(app, r, json!({"op":"bash","command":command})).await?;
+    assert_eq!(result["exit_code"], 0, "{result}");
+    Ok(result)
+}
+
+async fn back(app: &App, r: &Run) -> Result<(Vec<(String, &'static str)>, Value)> {
+    let id = baseline_id(&app.db.lock(), &r.id)?.unwrap();
+    let listed = differences(app, r, id.clone()).await?;
+    let restored = call(app, r, json!({"op":"snapshot","action":"restore","id":id})).await?;
+    assert_eq!(restored["ok"], true, "{restored}");
+    Ok((
+        listed.into_iter().map(|d| (d.path, d.change)).collect(),
+        restored,
+    ))
+}
+
+#[tokio::test]
+async fn unreadable_entries_never_stop_a_command_or_look_like_deletions() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = r.cwd.clone();
+    let mode = |name: &str, bits| mode(&root.join(name), bits);
+    let bash = |run: Run, command: &'static str| {
+        let app = app.clone();
+        async move { bash(&app, &run, command).await }
+    };
+    for dir in ["locked", "rules"] {
+        fs::create_dir(root.join(dir))?;
+        fs::write(root.join(dir).join("file"), "owner")?;
+    }
+    fs::write(root.join("rules/.gitignore"), "file\n")?;
+    fs::write(root.join("secret"), "owner")?;
+    fs::write(root.join("plain"), "owner")?;
+    for name in ["locked", "secret", "rules/.gitignore"] {
+        mode(name, 0o000)?;
+    }
+
+    // The first command of the run needs both a baseline and an observation.
+    let first = bash(r.clone(), "echo agent > plain").await?;
+    assert_eq!(first["exit_code"], 0, "{first}");
+    let note = s(&first["workspace_error"]);
+    for name in ["locked", "rules", "secret"] {
+        assert!(note.contains(name), "{first}");
+    }
+    let id = baseline_id(&app.db.lock(), &r.id)?.unwrap();
+    // A file whose ignore rules are unknown must not enter a snapshot.
+    let git = Shadow::open(&repository(&app, root.to_str().unwrap()))?;
+    let tree = one(
+        &app.db.lock(),
+        "SELECT json_quote(tree) FROM workspace_snapshots WHERE id=?",
+        [&id],
+    )?;
+    assert_eq!(
+        git.entries(s(&tree))?.into_keys().collect::<Vec<_>>(),
+        [PathBuf::from("plain")]
+    );
+    // A nested call in Code Mode ends one observation and starts another.
+    let nested = call(
+        &app,
+        &r,
+        json!({"op":"code","script":"bash('true'); tool('workspace', {op: 'snapshot', action: 'list'}); return 'nested ok'"}),
+    )
+    .await?;
+    assert!(nested.to_string().contains("nested ok"), "{nested}");
+    assert!(s(&nested["workspace_error"]).contains("locked"), "{nested}");
+    // Explicit versions still need every file.
+    let explicit = call(&app, &r, json!({"op":"snapshot","action":"create"})).await;
+    assert!(explicit.is_err_and(|e| e.to_string().contains("locked")));
+
+    // The command that repairs the folder runs too.
+    let second = bash(
+        r.clone(),
+        "chmod 700 locked && chmod 600 secret rules/.gitignore && echo agent > locked/new",
+    )
+    .await?;
+    assert_eq!(second["exit_code"], 0, "{second}");
+    let third = bash(r.clone(), "echo agent > last").await?;
+    assert_eq!(third["workspace_error"], Value::Null, "{third}");
+
+    // The preview and the restore leave what the baseline could not read.
+    let listed: Vec<_> = differences(&app, &r, id.clone())
+        .await?
+        .into_iter()
+        .map(|d| (d.path, d.change))
+        .collect();
+    assert_eq!(
+        listed,
+        [("last".into(), "deleted"), ("plain".into(), "modified")]
+    );
+    let back = call(
+        &app,
+        &r,
+        json!({"op":"snapshot","action":"restore","id":id}),
+    )
+    .await?;
+    assert_eq!(back["ok"], true, "{back}");
+    for name in ["locked/file", "secret", "rules/file", "plain"] {
+        assert_eq!(
+            fs::read_to_string(root.join(name))?.trim(),
+            "owner",
+            "{name}"
+        );
+    }
+    assert!(root.join("locked/new").exists() && !root.join("last").exists());
+
+    // A later run whose parent snapshot still has these files.
+    call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+    mode("locked", 0o000)?;
+    mode("secret", 0o000)?;
+    let next = follow(&app, &r).await?;
+    let result = bash(next.clone(), "echo agent > plain").await;
+    mode("locked", 0o700)?;
+    mode("secret", 0o600)?;
+    assert_eq!(result?["exit_code"], 0);
+    let id = baseline_id(&app.db.lock(), &next.id)?.unwrap();
+    let back = call(
+        &app,
+        &next,
+        json!({"op":"snapshot","action":"restore","id":id}),
+    )
+    .await?;
+    assert_eq!(back["ok"], true, "{back}");
+    for name in ["locked/file", "locked/new", "secret"] {
+        assert!(root.join(name).exists(), "{name}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restore_keeps_owner_files_that_a_command_moved_out_of_a_gap() -> Result<()> {
+    let open = "chmod 700 locked && chmod 600 secret";
+    for (steps, kept) in [
+        (
+            vec![format!("{open} && mv locked open && mv secret public")],
+            "owner",
+        ),
+        // The second command sees the files before it moves them.
+        (
+            vec![open.into(), "mv locked open && mv secret public".into()],
+            "owner",
+        ),
+        // The files get new inodes.
+        (
+            vec![format!(
+                "{open} && cp -R locked open && rm -rf locked && sed s/owner/agent/ secret > public && rm secret"
+            )],
+            "agent",
+        ),
+    ] {
+        let (_tmp, app, r) = setup().await?;
+        let root = &r.cwd;
+        fs::create_dir(root.join("locked"))?;
+        fs::write(root.join("locked/file"), "owner folder")?;
+        // The same content exists in a file that stays.
+        fs::write(root.join("locked/empty"), "")?;
+        fs::write(root.join("empty"), "")?;
+        fs::write(root.join("secret"), "owner")?;
+        mode(&root.join("locked"), 0)?;
+        mode(&root.join("secret"), 0)?;
+        for step in &steps {
+            bash(&app, &r, step).await?;
+        }
+        // A label must not remove the record of the gap.
+        let id = baseline_id(&app.db.lock(), &r.id)?.unwrap();
+        let label =
+            |value: Value| json!({"op":"snapshot","action":"metadata","id":id,"metadata":value});
+        call(&app, &r, label(json!({"unreadable":1,"note":"first"}))).await?;
+        assert!(call(&app, &r, label(json!("note"))).await.is_err());
+        let (listed, restored) = back(&app, &r).await?;
+        assert_eq!(listed, []);
+        assert_eq!(restored["files"], json!([]), "{restored}");
+        assert!(root.join("open/empty").exists());
+        assert_eq!(fs::read_to_string(root.join("open/file"))?, "owner folder");
+        assert_eq!(fs::read_to_string(root.join("public"))?.trim(), kept);
+    }
+
+    // The baseline is complete. The folder is locked only between commands.
+    let (_tmp, app, r) = setup().await?;
+    fs::create_dir(r.cwd.join("locked"))?;
+    fs::write(r.cwd.join("locked/file"), "owner")?;
+    bash(&app, &r, "chmod 000 locked").await?;
+    bash(&app, &r, "chmod 700 locked && mv locked open").await?;
+    back(&app, &r).await?;
+    assert_eq!(fs::read_to_string(r.cwd.join("open/file"))?, "owner");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gap_does_not_stop_the_deletion_of_files_that_a_snapshot_holds() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = &r.cwd;
+    fs::write(root.join("plain"), "owner")?;
+    let first = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+    fs::write(root.join("made"), "agent")?;
+    fs::write(root.join("secret"), "owner")?;
+    mode(&root.join("secret"), 0)?;
+    let next = follow(&app, &r).await?;
+    bash(&app, &next, "chmod 600 secret").await?;
+    let id = baseline_id(&app.db.lock(), &next.id)?.unwrap();
+    let fork = call(
+        &app,
+        &next,
+        json!({"op":"snapshot","action":"restore","mode":"fork","id":id}),
+    )
+    .await?;
+    fs::remove_file(Path::new(s(&fork["path"])).join("plain"))?;
+    let applied = call(
+        &app,
+        &next,
+        json!({"op":"fork","action":"apply","fork":fork["fork"],"files":["plain"]}),
+    )
+    .await?;
+    assert_eq!(applied["files"], json!(["plain"]), "{applied}");
+    let restored = call(
+        &app,
+        &next,
+        json!({"op":"snapshot","action":"restore","id":first["id"]}),
+    )
+    .await?;
+    assert!(!root.join("made").exists(), "{restored}");
+    assert_eq!(fs::read_to_string(root.join("secret"))?, "owner");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_ignored_folder_that_cannot_be_read_never_stops_a_command() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = &r.cwd;
+    fs::create_dir(root.join("private"))?;
+    fs::write(root.join("private/key"), "owner")?;
+    fs::write(root.join("plain"), "owner")?;
+    // The command hides the folder. Its other edits must still be recorded.
+    let result = bash(
+        &app,
+        &r,
+        "echo private/ > .gitignore; chmod 000 private; echo agent > plain",
+    )
+    .await?;
+    assert!(
+        s(&result["workspace_error"]).contains("private"),
+        "{result}"
+    );
+    mode(&root.join("private"), 0o700)?;
+    back(&app, &r).await?;
+    assert_eq!(fs::read_to_string(root.join("plain"))?, "owner");
+
+    // The parent snapshot has a file that the next baseline cannot look at.
+    call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+    fs::write(root.join(".gitignore"), "private/\n")?;
+    mode(&root.join("private"), 0)?;
+    let next = follow(&app, &r).await?;
+    let result = bash(&app, &next, "true").await;
+    mode(&root.join("private"), 0o700)?;
+    result?;
+    back(&app, &next).await?;
+    assert_eq!(fs::read_to_string(root.join("private/key"))?, "owner");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unusual_unreadable_entries_never_stop_a_command() -> Result<()> {
+    // Git prints a control character as a question mark and splits its
+    // warning at a line break.
+    for name in ["a\u{1}b", "n\nl", "dir/a\u{1}b"] {
+        let (_tmp, app, r) = setup().await?;
+        let folder = r.cwd.join(name);
+        fs::create_dir_all(&folder)?;
+        fs::create_dir_all(r.cwd.join("a?b"))?;
+        fs::write(folder.join("file"), "owner")?;
+        mode(&folder, 0)?;
+        let result = bash(&app, &r, "true").await;
+        mode(&folder, 0o700)?;
+        assert!(result?["workspace_error"].is_string());
+        assert_eq!(back(&app, &r).await?.0, []);
+        assert_eq!(fs::read_to_string(folder.join("file"))?, "owner");
+    }
+
+    let (_tmp, app, r) = setup().await?;
+    symlink("x", r.cwd.join("link"))?;
+    let status = std::process::Command::new("/bin/chmod")
+        .args(["-h", "000"])
+        .arg(r.cwd.join("link"))
+        .status()?;
+    assert!(status.success());
+    // An old file is not opened by the observation, only by the baseline.
+    fs::write(r.cwd.join("secret"), "owner")?;
+    mode(&r.cwd.join("secret"), 0)?;
+    app.db.lock().execute(
+        "UPDATE runs SET started=started+1000 WHERE id=?",
+        [&r.root_run],
+    )?;
+    let result = bash(&app, &r, "true").await?;
+    assert!(s(&result["workspace_error"]).contains("secret"), "{result}");
+
+    let (_tmp, app, r) = setup().await?;
+    fs::write(r.cwd.join("file"), "owner")?;
+    mode(&r.cwd, 0o311)?;
+    let result = bash(&app, &r, "chmod 755 .").await;
+    mode(&r.cwd, 0o755)?;
+    result?;
+    assert_eq!(back(&app, &r).await?.0, []);
+    assert_eq!(fs::read_to_string(r.cwd.join("file"))?, "owner");
+    Ok(())
+}
+
+async fn restore(app: &App, r: &Run, id: &Value) -> Result<Value> {
+    let result = call(app, r, json!({"op":"snapshot","action":"restore","id":id})).await?;
+    assert_eq!(result["ok"], true, "{result}");
+    Ok(result)
+}
+
+async fn rewind(app: &App, r: &Run, id: &Value) -> Result<Vec<String>> {
+    let id = s(id).to_owned();
+    let paths: Vec<_> = differences(app, r, id.clone())
+        .await?
+        .into_iter()
+        .map(|d| d.path)
+        .collect();
+    revert(app, r, None, id, paths.clone(), |_| Ok(())).await?;
+    Ok(paths)
+}
+
+#[tokio::test]
+async fn an_older_version_keeps_files_that_left_a_later_gap() -> Result<()> {
+    let create = json!({"op":"snapshot","action":"create"});
+    let leave = "chmod 700 locked && cp -R locked open && rm -rf locked";
+    for (rewinds, again) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (_tmp, app, r) = setup().await?;
+        let root = &r.cwd;
+        fs::create_dir(root.join("locked"))?;
+        fs::write(root.join("locked/file"), "early")?;
+        let early = call(&app, &r, create.clone()).await?;
+        fs::write(root.join("locked/file"), "first")?;
+        let complete = call(&app, &r, create.clone()).await?;
+        fs::write(root.join("locked/file"), "owner")?;
+        fs::write(root.join("locked/new"), "owner")?;
+        mode(&root.join("locked"), 0)?;
+        let next = follow(&app, &r).await?;
+        bash(&app, &next, leave).await?;
+        if again {
+            // The folder is back before the first restore.
+            bash(&app, &next, "mkdir locked && echo agent > locked/other").await?;
+        }
+        let partial = json!(baseline_id(&app.db.lock(), &next.id)?);
+        // Each step can create the folder again, which must not end the
+        // protection for the next one.
+        for id in [&complete["id"], &early["id"], &complete["id"], &partial] {
+            if rewinds {
+                let paths = rewind(&app, &next, id).await?;
+                assert!(!paths.iter().any(|p| p.starts_with("open")), "{paths:?}");
+            } else {
+                restore(&app, &next, id).await?;
+            }
+            for name in ["open/file", "open/new"] {
+                assert_eq!(fs::read_to_string(root.join(name))?, "owner", "{name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn equal_content_elsewhere_never_exposes_a_file_that_left_a_gap() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = &r.cwd;
+    for dir in ["pkg", "locked"] {
+        fs::create_dir(root.join(dir))?;
+        fs::write(root.join(dir).join("__init__.py"), "")?;
+    }
+    mode(&root.join("locked"), 0)?;
+    bash(
+        &app,
+        &r,
+        "chmod 700 locked && mv locked open && rm pkg/__init__.py",
+    )
+    .await?;
+    let (listed, _) = back(&app, &r).await?;
+    assert_eq!(listed, [("pkg/__init__.py".into(), "recreated")]);
+    assert!(root.join("open/__init__.py").exists() && root.join("pkg/__init__.py").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gap_covers_its_folder_after_a_change_of_case() -> Result<()> {
+    let command = "chmod 700 locked && mv locked Locked && sed -i '' s/owner/agent/ Locked/file";
+    // The baseline has the gap, or only the observation of the second command.
+    for early in [true, false] {
+        let (_tmp, app, r) = setup().await?;
+        let folder = r.cwd.join("locked");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("file"), "owner")?;
+        if !early {
+            baseline(&app, &r, &app.shutdown).await?;
+        }
+        mode(&folder, 0)?;
+        bash(&app, &r, command).await?;
+        if early {
+            assert_eq!(back(&app, &r).await?.0, []);
+        } else {
+            let id = baseline_id(&app.db.lock(), &r.id)?;
+            restore(&app, &r, &json!(id)).await?;
+        }
+        assert!(r.cwd.join("Locked/file").exists(), "{early}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn custom_metadata_of_another_shape_never_blocks_a_project() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    fs::write(r.cwd.join("file"), "owner")?;
+    baseline(&app, &r, &app.shutdown).await?;
+    let id = baseline_id(&app.db.lock(), &r.id)?;
+    for value in [
+        json!("text"),
+        json!({"paths":[1],"at":2}),
+        json!({"paths":"x","at":"y"}),
+    ] {
+        app.db.lock().execute(
+            "UPDATE workspace_snapshots SET metadata=? WHERE id=?",
+            params![json!({"unreadable":value}).to_string(), id],
+        )?;
+        restore(&app, &r, &json!(id)).await?;
+        let label = json!({"op":"snapshot","action":"metadata","id":id,"metadata":"note"});
+        call(&app, &r, label).await?;
+    }
+    app.db.lock().execute(
+        "UPDATE workspace_snapshots SET metadata=? WHERE id=?",
+        params![json!({"unreadable":"text"}).to_string(), id],
+    )?;
+    let next = follow(&app, &r).await?;
+    bash(&app, &next, "true").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_folder_that_another_writer_brings_back_does_not_end_the_protection() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = &r.cwd;
+    fs::create_dir(root.join("locked"))?;
+    fs::write(root.join("locked/file"), "owner")?;
+    mode(&root.join("locked"), 0)?;
+    bash(
+        &app,
+        &r,
+        "chmod 700 locked && cp -R locked open && rm -rf locked",
+    )
+    .await?;
+    // A fork apply, the owner or a background job, with no command between.
+    fs::create_dir(root.join("locked"))?;
+    back(&app, &r).await?;
+    assert_eq!(fs::read_to_string(root.join("open/file"))?, "owner");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_selected_restore_keeps_a_file_after_a_change_of_case() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = &r.cwd;
+    fs::create_dir(root.join("locked"))?;
+    fs::write(root.join("locked/file"), "first")?;
+    let complete = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+    fs::write(root.join("locked/file"), "owner")?;
+    mode(&root.join("locked"), 0)?;
+    let next = follow(&app, &r).await?;
+    bash(&app, &next, "chmod 700 locked").await?;
+    bash(&app, &next, "mv locked Locked").await?;
+    let args = json!({"op":"snapshot","action":"restore","id":complete["id"],"files":["Locked"]});
+    let result = call(&app, &next, args).await?;
+    assert_eq!(
+        fs::read_to_string(root.join("Locked/file"))?,
+        "owner",
+        "{result}"
+    );
+    Ok(())
+}

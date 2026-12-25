@@ -6,6 +6,19 @@ pub(super) struct Snapshot {
     pub head: Option<String>,
     pub skipped: Vec<String>,
     pub ignored: Vec<String>,
+    /// Only a baseline can leave out paths that Helix could not read.
+    pub gap: Option<Gap>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Gap {
+    pub paths: Vec<PathBuf>,
+    /// When the baseline was made, in milliseconds.
+    pub at: i64,
+    /// One of the paths was missing at some time since. A restore or a
+    /// command can create it again without the files that left it.
+    #[serde(default)]
+    pub moved: bool,
 }
 
 pub(super) struct Version<'a> {
@@ -20,7 +33,7 @@ impl Workspace<'_> {
     pub(super) fn snapshot(&self, id: &str) -> Result<Snapshot> {
         let row = one(
             &self.app.db.lock(),
-            "SELECT json_array(tree,head,json(skipped),json(ignored)) FROM workspace_snapshots WHERE id=? AND project=?",
+            "SELECT json_array(tree,head,json(skipped),json(ignored),json(iif(kind='baseline',metadata->'$.unreadable',NULL))) FROM workspace_snapshots WHERE id=? AND project=?",
             params![id, self.project],
         ).context("Unknown snapshot in this project")?;
         Ok(Snapshot {
@@ -29,7 +42,33 @@ impl Workspace<'_> {
             head: row[1].as_str().map(str::to_owned),
             skipped: serde_json::from_value(row[2].clone())?,
             ignored: serde_json::from_value(row[3].clone())?,
+            // The model may have used this key for something else.
+            gap: serde_json::from_value(row[4].clone()).ok(),
         })
+    }
+
+    /// Whether files may have left the unreadable paths of a baseline.
+    /// `remember` keeps the answer, only for the project folder itself.
+    pub(super) fn moved(&self, root: &Path, id: &str, gap: &Gap, remember: bool) -> Result<bool> {
+        if gap.moved {
+            return Ok(true);
+        }
+        let moved = gap.paths.iter().any(|path| {
+            root.join(path).symlink_metadata().is_err_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                )
+            })
+        });
+        if moved && remember {
+            self.app.db.lock().execute(
+                "UPDATE workspace_snapshots
+                 SET metadata=json_set(metadata,'$.unreadable.moved',json('true')) WHERE id=?",
+                [id],
+            )?;
+        }
+        Ok(moved)
     }
 
     pub(super) fn latest(&self, fork: Option<&str>) -> Result<Option<String>> {
@@ -117,8 +156,17 @@ impl Workspace<'_> {
         if let Some(id) = fork {
             self.fork(id)?;
         }
-        let image = self.git.capture(&owner.cwd)?;
+        // The command that follows may be the one that repairs access.
+        let image = self.git.capture_readable(&owner.cwd)?;
         let parent = self.latest(fork)?;
+        let gaps = image.gaps.iter().flatten().map(|p| p.to_string_lossy());
+        let gaps: Vec<_> = gaps.collect();
+        let metadata = if gaps.is_empty() {
+            Value::Null
+        } else {
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            json!({"unreadable":{"paths":gaps,"at":at.as_millis() as i64}})
+        };
         self.save(
             &image,
             Version {
@@ -126,7 +174,7 @@ impl Workspace<'_> {
                 fork,
                 parent: parent.as_deref(),
                 label: None,
-                metadata: &Value::Null,
+                metadata: &metadata,
             },
         )?;
         Ok(())
@@ -217,6 +265,12 @@ impl Workspace<'_> {
                 params![id, self.project],
             )
             .context("Unknown snapshot in this project")?;
+            let baseline = find(
+                db,
+                "SELECT id FROM workspace_snapshots WHERE id=? AND kind='baseline'",
+                [id],
+            )?
+            .is_some();
             if a["action"] == "pin" {
                 let pinned = a["pinned"]
                     .as_bool()
@@ -228,10 +282,22 @@ impl Workspace<'_> {
                 return Ok(json!({"id":id,"pinned":pinned}));
             }
             let value = a.get("metadata").context("Missing metadata")?;
+            // Restores depend on this record.
+            let gap = metadata
+                .get("unreadable")
+                .filter(|gap| baseline && serde_json::from_value::<Gap>((*gap).clone()).is_ok())
+                .cloned();
+            ensure!(
+                gap.is_none() || value.is_object(),
+                "Use an object. This baseline records unreadable paths."
+            );
             if let (Some(old), Some(new)) = (metadata.as_object_mut(), value.as_object()) {
                 old.extend(new.clone());
             } else {
                 metadata = value.clone();
+            }
+            if let Some(gap) = gap {
+                metadata["unreadable"] = gap;
             }
             db.execute(
                 "UPDATE workspace_snapshots SET metadata=? WHERE id=?",

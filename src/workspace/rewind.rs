@@ -2,6 +2,7 @@
 //! lists every path that differs, a safety snapshot precedes the write, and
 //! undo merges that safety version back three ways.
 use super::*;
+use shadow::{folded, ignore_case};
 use snapshots::Version;
 
 /// One path that differs from the target version.
@@ -18,15 +19,25 @@ impl Workspace<'_> {
         let target = self.snapshot(target)?;
         let current = self.git.entries(&live.tree)?;
         let wanted = self.git.entries(&target.tree)?;
-        let mut omitted: BTreeSet<PathBuf> = target.ignored.iter().map(PathBuf::from).collect();
-        omitted.extend(target.skipped.iter().map(PathBuf::from));
+        let fold = ignore_case(self.main())?;
+        let mut omitted: BTreeSet<PathBuf> = target
+            .ignored
+            .iter()
+            .map(|p| folded(Path::new(p), fold))
+            .collect();
+        omitted.extend(target.skipped.iter().map(|p| folded(Path::new(p), fold)));
+        let rescue = self.rescue(self.main(), &target, None, false)?;
         Ok(current
             .keys()
             .chain(wanted.keys())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(|p| current.get(*p) != wanted.get(*p))
-            .filter(|p| wanted.contains_key(*p) || !omitted.contains(*p))
+            .filter(|p| {
+                wanted.contains_key(*p)
+                    || !folded(p, fold).ancestors().any(|dir| omitted.contains(dir))
+            })
+            .filter(|p| wanted.contains_key(*p) || !rescue.covers(self.main(), p))
             .map(|p| Difference {
                 path: p.to_string_lossy().into_owned(),
                 change: match (current.contains_key(p), wanted.contains_key(p)) {
