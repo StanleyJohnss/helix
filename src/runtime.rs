@@ -902,6 +902,68 @@ fn stop_repeating(
     )
 }
 
+// Keep the original call for replay. Stop copying at the card budget, counting
+// escaped strings, keys and JSON delimiters even in nested arguments.
+fn card_details(value: &Value, input: bool) -> Value {
+    fn charge(left: &mut usize, bytes: usize) -> Option<()> {
+        *left = left.saturating_sub(bytes);
+        (*left > 0).then_some(())
+    }
+
+    fn copy(value: &Value, left: &mut usize, limit: usize, skip_status: bool) -> Option<Value> {
+        match value {
+            Value::Object(fields) => {
+                charge(left, 3)?; // braces and a separator
+                let entries = fields.iter().filter(|(key, field)| {
+                    !(skip_status && *key == "status"
+                        || *key == "base64"
+                        || key.ends_with("_base64")
+                        || (matches!(key.as_str(), "image_url" | "audio_url")
+                            && s(field).starts_with("data:")))
+                });
+                Some(Value::Object(
+                    entries
+                        .map_while(|(key, field)| {
+                            if key.len() > *left {
+                                *left = 0;
+                                return None;
+                            }
+                            charge(left, serde_json::to_string(key).ok()?.len() + 1)?;
+                            Some((key.clone(), copy(field, left, limit, false)?))
+                        })
+                        .collect(),
+                ))
+            }
+            Value::Array(items) => {
+                charge(left, 3)?;
+                Some(Value::Array(
+                    items
+                        .iter()
+                        .map_while(|item| copy(item, left, limit, false))
+                        .collect(),
+                ))
+            }
+            _ => {
+                let item = match value {
+                    Value::String(text) => Value::String(clip(text, limit)),
+                    _ => value.clone(),
+                };
+                charge(left, item.to_string().len() + 1)?;
+                Some(item)
+            }
+        }
+    }
+
+    // Leave room for the omission marker. Results are clipped as text below.
+    let mut left = if input { 8192 - 16 } else { 32768 };
+    let mut detail =
+        copy(value, &mut left, if input { 2048 } else { 16384 }, input).unwrap_or_default();
+    if left == 0 && detail.is_object() {
+        detail["…"] = json!("…");
+    }
+    detail
+}
+
 // Model calls and Code Mode callbacks share the same timeline records.
 pub(crate) fn tool_started(
     db: &Connection,
@@ -926,16 +988,14 @@ pub(crate) fn tool_started(
         None
     };
     let summary = command.map(|v| clip(v, 16384));
-    event(
-        db,
-        &r.id,
-        "tool",
-        tools::title(name, parsed),
-        json!({"tool":name,"command":summary,"command_source":command_ref,"operation_id":id,
-            "title":tools::status(parsed),"op":parsed["op"],"activity":activity(name,parsed),"status":"running",
-            "surface":parsed["surface"].as_str().filter(|_| name == "screen"),
-            "action":parsed["action"].as_str().filter(|_| matches!(name, "screen" | "gmail"))}),
-    )
+    let mut data = json!({"tool":name,"command":summary,"command_source":command_ref,"operation_id":id,
+        "title":tools::status(parsed),"op":parsed["op"],"activity":activity(name,parsed),"status":"running",
+        "surface":parsed["surface"].as_str().filter(|_| name == "screen"),
+        "action":parsed["action"].as_str().filter(|_| matches!(name, "screen" | "gmail"))});
+    if command.is_none() && parsed.is_object() {
+        data["args"] = card_details(parsed, true);
+    }
+    event(db, &r.id, "tool", tools::title(name, parsed), data)
 }
 
 pub(crate) fn tool_finished(
@@ -948,22 +1008,13 @@ pub(crate) fn tool_finished(
     cancelled: bool,
 ) -> Result<()> {
     let failed = data.get("error").is_some();
-    // Help returns built-in documentation. Keep just the recognized topic
-    // and the displayed text when transient call payloads are cleared.
+    // Only recognized topics are used to title documentation cards.
     let topic = (name == "help").then(|| match s(&parsed["name"]) {
         topic @ ("workspace" | "memory" | "gmail" | "schedule" | "artifact" | "screen"
         | "extensions" | "config" | "agent" | "wait" | "jobs" | "ask" | "research"
         | "document") => topic.to_owned(),
         _ => "tools".to_owned(),
     });
-    let preview = if (topic.is_some() || name == "extensions") && !failed {
-        Some(clip(&serde_json::to_string_pretty(&data)?, 16384))
-    } else {
-        data["preview"]
-            .as_str()
-            .or(data["error"].as_str())
-            .map(|v| clip(v, 16384))
-    };
     let label = if failed {
         "Tool error"
     } else if data["ok"] == false {
@@ -979,6 +1030,18 @@ pub(crate) fn tool_finished(
         "running"
     } else {
         "success"
+    };
+    let preview = if (topic.is_some() || name == "extensions") && !failed {
+        Some(clip(
+            &serde_json::to_string_pretty(&card_details(data, false))?,
+            16384,
+        ))
+    } else if let Some(text) = data["preview"].as_str().or(data["error"].as_str()) {
+        Some(clip(text, 16384))
+    } else if outcome == "success" {
+        Some(clip(&card_details(data, false).to_string(), 16384))
+    } else {
+        None
     };
     let mut receipt = json!({
         "tool":name, "status":outcome, "error":data["error"],
@@ -1036,6 +1099,57 @@ fn activity(tool: &str, args: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn tool_card(name: &str, args: Value, result: Value) -> Result<(Value, Value)> {
+        let (_tmp, app, r) = crate::tests::setup().await?;
+        let db = app.db.lock();
+        tool_started(&db, &r, &app.root, "call", name, &args)?;
+        tool_finished(&db, &r, "call", (name, &args), &result, 6, false)?;
+        let read = |kind: &str| {
+            one(
+                &db,
+                "SELECT data FROM events WHERE run=? AND kind=?",
+                [r.id.as_str(), kind],
+            )
+        };
+        Ok((read("tool")?, read("result")?))
+    }
+
+    #[tokio::test]
+    async fn tool_card_shows_config_changes_and_applied_limits() -> Result<()> {
+        let args = json!({"op":"set","context_window":400000,"status":"Changing Helix limits"});
+        let limits = json!({"context_window":400000,"max_subagents":4});
+        let (start, finish) = tool_card("config", args, limits.clone()).await?;
+        assert_eq!(start["args"], json!({"op":"set","context_window":400000}));
+        assert_eq!(finish["output"], limits.to_string());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_card_keeps_one_copy_of_a_command_and_its_preview() -> Result<()> {
+        let args = json!({"op":"bash","command":"echo done"});
+        let (start, finish) = tool_card("workspace", args, json!({"preview":"done"})).await?;
+        assert_eq!(start["command"], "echo done");
+        assert!(start.get("args").is_none());
+        assert_eq!(finish["output"], "done");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_card_bounds_details_and_skips_encoded_media() -> Result<()> {
+        let args = json!({"attachments":[{"data_base64":"AQ==","filename":"a.txt"}],
+            "body":"🦀".repeat(5000), "values":vec!["a".repeat(1000); 30]});
+        let result = json!({"image_base64":"Ag==","source_id":"image","text":"a".repeat(20000)});
+        let (start, finish) = tool_card("gmail", args, result).await?;
+        let args = &start["args"];
+        assert_eq!(args["attachments"][0], json!({"filename":"a.txt"}));
+        assert!(s(&args["body"]).ends_with('…'));
+        assert!(args.to_string().len() <= 8192);
+        let output = s(&finish["output"]);
+        assert!(!output.contains("image_base64") && output.contains("source_id"));
+        assert!(output.ends_with('…') && output.len() <= 16384 + '…'.len_utf8());
+        Ok(())
+    }
 
     #[test]
     fn browser_actions_read_differently_in_the_timeline() {
