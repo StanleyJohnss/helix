@@ -74,6 +74,8 @@ import UniformTypeIdentifiers
             view.edgeInsets = NSEdgeInsets(top: 12, left: 20, bottom: 12, right: 20)
             view.addArrangedSubview(row)
             view.addArrangedSubview(files)
+            // The panel takes the size of the view as it is.
+            view.setFrameSize(view.fittingSize)
             changed()
         }
 
