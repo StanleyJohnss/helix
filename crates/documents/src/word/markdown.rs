@@ -215,6 +215,14 @@ fn push(out: &mut Vec<Span>, style: &Span, text: &mut String) {
     }
 }
 
+/// `&#32;` at the start: the character and length.
+fn reference(source: &str) -> Option<(char, usize)> {
+    let digits = source.strip_prefix("&#")?;
+    let end = digits.bytes().take(8).position(|b| b == b';')?;
+    let c = char::from_u32(digits[..end].parse().ok()?)?;
+    (c == '#' || c.is_whitespace()).then_some((c, end + 3))
+}
+
 /// `[label](url)` at the start: label, url and length.
 fn link(source: &str) -> Option<(&str, &str, usize)> {
     let mut depth = 0;
@@ -249,6 +257,13 @@ fn spans(source: &str, style: &Span, out: &mut Vec<Span>, depth: usize) {
         {
             text.push(next);
             rest = &rest[1 + next.len_utf8()..];
+            continue;
+        }
+        if c == '&'
+            && let Some((found, length)) = reference(rest)
+        {
+            text.push(found);
+            rest = &rest[length..];
             continue;
         }
         if c == '`'
@@ -335,7 +350,7 @@ fn spans(source: &str, style: &Span, out: &mut Vec<Span>, depth: usize) {
 pub fn escape(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
-        if "\\`*_[]~|".contains(c) {
+        if "\\`*_[]~|&".contains(c) {
             out.push('\\');
         }
         out.push(c);

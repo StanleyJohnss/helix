@@ -40,7 +40,8 @@ V.views.word = {
           total && el('colgroup', {}, item.widths.map(width => el('col', { style: { width: `${width / total * 100}%` } }))),
           el('tbody', {}, item.rows.map((row, r) => el('tr', {}, row.map((cell, c) =>
             el('td', {
-              colspan: cell.colspan, rowspan: cell.rowspan, 'data-cell': `${r + 1},${c + 1}`,
+              colspan: cell.colspan, rowspan: cell.rowspan, // Merged cells before this one leave gaps in the count of columns.
+              'data-cell': `${r + 1},${cell.col ?? c + 1}`,
               style: { backgroundColor: V.color(cell.fill, 'fill') }
             }, cell.blocks.map(child => this.block(child)))))))))
     }
@@ -74,10 +75,26 @@ V.views.word = {
     const line = event.target.closest('.line')
     const top = event.target.closest('.body > [data-i]')
     if (!line || !top) return
-    const cell = event.target.closest('td')
+    const cell = this.cell(event.target)
     if (cell && cell.querySelectorAll('.line').length !== 1) return
     const at = `p=${top.dataset.i}` + (cell ? `&cell=${cell.dataset.cell}` : '')
-    V.edit(line, { at, text: line.textContent })
+    // Notes, pictures and equations with where each one's mark is in the text.
+    const objects = []
+    let text = ''
+    for (const node of line.childNodes) {
+      const mark = node.dataset?.mark
+      if (mark) objects.push([node, text.length])
+      text += mark ?? node.textContent
+    }
+    V.edit(line, { at, text, objects })
+  },
+
+  /// The cell of the block's own table. A table inside a cell has no addresses.
+  cell(node) {
+    const element = node.nodeType === 1 ? node : node.parentElement
+    let cell = element?.closest('td')
+    for (let outer; (outer = cell?.parentElement.closest('td'));) cell = outer
+    return cell
   },
 
   /// A click takes a picture, the way it takes an object on a slide.
@@ -92,7 +109,7 @@ V.views.word = {
   cleared() {
     const image = this.picked
     if (!image?.isConnected || V.editor) return V.select(null)
-    const top = image.closest('.body > [data-i]'), cell = image.closest('td')
+    const top = image.closest('.body > [data-i]'), cell = this.cell(image)
     V.select({
       at: `p=${top.dataset.i}` + (cell ? `&cell=${cell.dataset.cell}` : ''),
       text: image.alt ? `Picture: ${image.alt}` : 'Picture', rect: V.rect(image.getBoundingClientRect())
@@ -123,9 +140,8 @@ V.views.word = {
     if (!first) return null
     const [a, b] = [Number(first.dataset.i), Number(last.dataset.i)]
     if (a !== b) return `p=${Math.min(a, b)}-${Math.max(a, b)}`
-    const cell = node => (node.nodeType === 1 ? node : node.parentElement).closest('td')
-    const one = cell(range.startContainer)
-    return `p=${a}` + (one && one === cell(range.endContainer) ? `&cell=${one.dataset.cell}` : '')
+    const one = this.cell(range.startContainer)
+    return `p=${a}` + (one && one === this.cell(range.endContainer) ? `&cell=${one.dataset.cell}` : '')
   },
 
   position() {

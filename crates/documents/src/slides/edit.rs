@@ -5,7 +5,7 @@ use super::{
     table_text, text_paragraphs, tree,
 };
 use crate::address::Place;
-use crate::package::{Node, Splice, Xml, escape, splice};
+use crate::package::{Node, Package, Splice, Xml, escape, splice};
 use crate::word::markdown;
 use crate::word::para::{Dialect, Para, Step, diff, plan, rewrite};
 use crate::{Change, Difference, Location};
@@ -120,6 +120,7 @@ fn replace<'a>(
     let Some(first) = group.first() else {
         ensure!(node.tag == "p:sp", "That shape holds no text.");
         let body: String = text
+            .replace("\r\n", "\n")
             .split('\n')
             .map(|line| format!("<a:p><a:r><a:t>{}</a:t></a:r></a:p>", escape(line)))
             .collect();
@@ -330,6 +331,90 @@ pub fn apply(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
     deck.pkg.save()
 }
 
+/// Drops what view properties and the like say about deleted slides. A link
+/// that would be left without its target refuses the deletion.
+fn unlink(pkg: &mut Package, gone: &[String], presentation: &str) -> Result<()> {
+    let sources: Vec<String> = pkg
+        .names()
+        .filter_map(|name| {
+            let (dir, file) = name.strip_suffix(".rels")?.rsplit_once("_rels/")?;
+            Some(format!("{dir}{file}"))
+        })
+        .collect();
+    fn uses(node: &Node, ids: &[String]) -> bool {
+        node.kids.iter().any(|kid| {
+            let listed = kid.tag == "p:sld";
+            let used = kid
+                .attrs
+                .iter()
+                .any(|(name, value)| name.starts_with("r:") && ids.contains(value));
+            !listed && (used || uses(kid, ids))
+        })
+    }
+    for source in sources {
+        if source == presentation || gone.contains(&source) || !pkg.has(&source) {
+            continue;
+        }
+        let ids: Vec<String> = pkg
+            .rels(&source)?
+            .into_iter()
+            .filter(|r| !r.external && gone.contains(&r.target))
+            .map(|r| r.id)
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let xml = pkg.xml(&source)?;
+        ensure!(
+            !uses(&xml.root, &ids),
+            "`{source}` links to a slide being deleted. Remove that link first."
+        );
+        let mut found = Vec::new();
+        xml.root.collect("p:sld", &mut found);
+        let edits: Vec<Splice> = found
+            .into_iter()
+            .filter(|n| n.attr("r:id").is_some_and(|r| ids.iter().any(|i| i == r)))
+            .map(|n| (n.span.clone(), String::new()))
+            .collect();
+        if !edits.is_empty() {
+            let out = splice(&xml.src, edits)?;
+            pkg.put(&source, out);
+        }
+        for id in ids {
+            pkg.unrelate(&source, &id)?;
+        }
+    }
+    Ok(())
+}
+
+fn section_entry<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
+    node.kids.iter().find_map(|kid| {
+        let listed =
+            kid.tag.ends_with(":sldId") && !kid.tag.starts_with("p:") && kid.attr("id") == Some(id);
+        if listed {
+            Some(kid)
+        } else {
+            section_entry(kid, id)
+        }
+    })
+}
+
+/// The highest slide ID that a section lists, which may belong to no slide.
+fn last_section_id(node: &Node) -> u64 {
+    node.kids
+        .iter()
+        .map(|kid| {
+            let listed = kid.tag.ends_with(":sldId") && !kid.tag.starts_with("p:");
+            let own = kid
+                .attr("id")
+                .filter(|_| listed)
+                .and_then(|i| i.parse().ok());
+            own.unwrap_or(0).max(last_section_id(kid))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// Removes and adds slides in the slide list of the presentation.
 fn reorder(
     deck: &mut Deck,
@@ -353,7 +438,8 @@ fn reorder(
         .iter()
         .filter_map(|s| s.id.parse::<u64>().ok())
         .max()
-        .unwrap_or(255);
+        .unwrap_or(255)
+        .max(last_section_id(&deck.xml.root));
     for (slide, after, text) in added {
         let node = entry(*slide)?;
         let like = deck.slides[slide - 1].part.clone();
@@ -368,6 +454,15 @@ fn reorder(
             node.span.start
         };
         edits.push((at..at, deck.xml.adapt(xml)));
+        // A deck with sections lists every slide in one of them.
+        if let Some(entry) = section_entry(&deck.xml.root, &deck.slides[slide - 1].id) {
+            let at = if *after {
+                entry.span.end
+            } else {
+                entry.span.start
+            };
+            edits.push((at..at, format!("<{} id=\"{next_id}\"/>", entry.tag)));
+        }
     }
     let mut ids = BTreeSet::new();
     let mut rids = BTreeSet::new();
@@ -418,6 +513,11 @@ fn reorder(
             "Another slide links to a slide being deleted. Remove that link first."
         );
     }
+    let mut leaving = gone.clone();
+    for slide in &gone {
+        leaving.extend(deck.linked(slide, "notesSlide")?);
+    }
+    unlink(&mut deck.pkg, &leaving, &deck.part)?;
     for &slide in removed {
         let gone = &deck.slides[slide - 1];
         let notes = deck.linked(&gone.part, "notesSlide")?;

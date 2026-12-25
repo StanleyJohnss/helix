@@ -268,10 +268,15 @@ fn delimited(book: &Book, input: &Input, delimiter: u8) -> Vec<u8> {
                     }
                 }
                 (_, Value::String(s)) => s.strip_prefix('\'').unwrap_or(s).to_owned(),
+                // General would round long numbers.
+                (Some(cell), Value::Number(n)) => match cell.val {
+                    Val::Num(x) if n.is_f64() => super::eval::plain_number(x),
+                    _ => n.to_string(),
+                },
                 (Some(cell), _) => book.display(cell),
                 (None, _) => String::new(),
             };
-            out.push_str(&csv::field(&text, delimiter, false));
+            out.push_str(&csv::field(&text, delimiter, false, delimiter != b'\t'));
         }
         out.push('\n');
     }
@@ -284,6 +289,15 @@ fn delimited(book: &Book, input: &Input, delimiter: u8) -> Vec<u8> {
 
 pub fn create(path: &Path, content: &Value) -> Result<Vec<u8>> {
     let (book, inputs) = book(content)?;
+    if matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("csv" | "tsv")
+    ) {
+        ensure!(
+            inputs.len() == 1,
+            "A CSV or TSV file holds one sheet. Use .xlsx for several."
+        );
+    }
     match path.extension().and_then(|e| e.to_str()) {
         Some("csv") => Ok(delimited(&book, &inputs[0], b',')),
         Some("tsv") => Ok(delimited(&book, &inputs[0], b'\t')),

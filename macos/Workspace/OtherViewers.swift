@@ -169,7 +169,7 @@ struct HelixSourceView: NSViewRepresentable {
     static func lines(of range: NSRange, in text: String) -> ClosedRange<Int> {
         let string = text as NSString
         func line(_ index: Int) -> Int {
-            string.substring(to: min(index, string.length)).reduce(1) { $0 + ($1.isNewline ? 1 : 0) }
+            string.substring(to: min(index, string.length)).utf16.reduce(1) { $0 + ($1 == 10 ? 1 : 0) }
         }
         let first = line(range.location)
         return first...max(first, line(max(range.location, NSMaxRange(range) - 1)))

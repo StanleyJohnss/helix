@@ -63,11 +63,17 @@ impl Stamp {
     }
 }
 
+#[cfg(test)]
+pub type Hook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct Documents {
     locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     pub max_versions: std::sync::atomic::AtomicUsize,
     pub max_bytes: std::sync::atomic::AtomicU64,
     pub helper: Mutex<Option<PathBuf>>,
+    /// Lets a test act at an exact point, where another program could.
+    #[cfg(test)]
+    pub hook: Mutex<Option<Hook>>,
     /// What each chat last read of a file: (thread, path) to digest.
     read: Mutex<HashMap<(String, PathBuf), String>>,
 }
@@ -79,12 +85,24 @@ impl Default for Documents {
             max_versions: MAX_VERSIONS.into(),
             max_bytes: MAX_BYTES.into(),
             helper: Mutex::default(),
+            #[cfg(test)]
+            hook: Mutex::default(),
             read: Mutex::default(),
         }
     }
 }
 
 impl Documents {
+    pub fn reach(&self, _point: &str) {
+        #[cfg(test)]
+        {
+            let hook = self.hook.lock().clone();
+            if let Some(hook) = hook {
+                hook(_point);
+            }
+        }
+    }
+
     /// Remember what a chat has seen. True when it saw something else before.
     pub fn saw(&self, thread: &str, path: &Path, digest: &str) -> bool {
         let mut read = self.read.lock();
@@ -188,8 +206,26 @@ impl Doc {
     }
 
     pub fn bytes(&self, version: &str) -> Result<Vec<u8>> {
-        fs::read(self.blob(&self.version(version)?.digest))
-            .context("The contents of this version are missing.")
+        let wanted = &self.version(version)?.digest;
+        let bytes =
+            fs::read(self.blob(wanted)).context("The contents of this version are missing.")?;
+        // These bytes may replace the user's file.
+        ensure!(
+            digest(&bytes) == *wanted,
+            "The saved contents of this version are damaged."
+        );
+        Ok(bytes)
+    }
+
+    /// Store contents, unless they are stored and whole.
+    fn keep(&self, wanted: &str, bytes: &[u8]) -> Result<()> {
+        let blob = self.blob(wanted);
+        let whole = fs::metadata(&blob).is_ok_and(|m| m.len() == bytes.len() as u64)
+            && fs::read(&blob).is_ok_and(|kept| digest(kept) == wanted);
+        if !whole {
+            write_private(&blob, bytes)?;
+        }
+        Ok(())
     }
 
     /// Append `bytes` unless they already are the current version.
@@ -198,10 +234,7 @@ impl Doc {
         if self.current().is_some_and(|v| v.digest == digest) {
             return Ok(false);
         }
-        let blob = self.blob(&digest);
-        if !blob.is_file() {
-            write_private(&blob, bytes)?;
-        }
+        self.keep(&digest, bytes)?;
         self.state.next += 1;
         self.state.versions.push(Version {
             id: format!("v{}", self.state.next),
@@ -216,9 +249,9 @@ impl Doc {
         Ok(true)
     }
 
-    /// Drop the oldest versions beyond the limits, keeping the current and the
-    /// last reviewed one, then the blobs nothing refers to.
-    fn prune(&mut self, documents: &Documents) -> Vec<String> {
+    /// Drop the oldest versions beyond the limits, keeping the current one, the
+    /// last reviewed one and `keep`, then the blobs nothing refers to.
+    fn prune(&mut self, documents: &Documents, keep: Option<&str>) -> Vec<String> {
         let max = documents.max_versions.load(Ordering::Relaxed);
         let budget = documents.max_bytes.load(Ordering::Relaxed);
         let mut dropped = Vec::new();
@@ -236,7 +269,7 @@ impl Doc {
             let reviewed = self.state.reviewed.as_deref();
             let Some(oldest) = versions[..versions.len() - 1]
                 .iter()
-                .position(|v| Some(v.id.as_str()) != reviewed)
+                .position(|v| ![reviewed, keep].contains(&Some(v.id.as_str())))
             else {
                 break;
             };
@@ -282,7 +315,7 @@ impl Doc {
             changed = true;
         }
         if self.push(bytes, stamp)? {
-            let dropped = self.prune(documents);
+            let dropped = self.prune(documents, None);
             self.save()?;
             self.discard(&dropped);
             return Ok(true);
@@ -306,6 +339,11 @@ impl Doc {
         let previous = self.current().context("No version to replace")?.clone();
         let mode = fs::metadata(path)?.permissions().mode();
         ensure!(mode & 0o222 != 0, "This file is read-only.");
+        // The file may be the only good copy of what is about to go.
+        let present = fs::read(path)?;
+        ensure!(digest(&present) == previous.digest, SAVED_ELSEWHERE);
+        self.keep(&previous.digest, &present)?;
+        drop(present);
         let reviewed = self.state.reviewed.clone();
         let astra = stamp.author == "astra";
         if !self.push(bytes, stamp)? {
@@ -321,12 +359,10 @@ impl Doc {
         }
         self.state.writing = true;
         self.save()?;
-        let written = write_user(path, bytes, Some(path), &|| {
+        let written = write_user(path, bytes, Some(&previous.digest), &|| {
             check()?;
-            ensure!(
-                digest(fs::read(path)?) == previous.digest,
-                "document changed: it was saved elsewhere just now. Read it again."
-            );
+            ensure!(digest(fs::read(path)?) == previous.digest, SAVED_ELSEWHERE);
+            documents.reach("rename");
             Ok(())
         });
         self.state.writing = false;
@@ -341,8 +377,9 @@ impl Doc {
             self.discard(&failed);
             return Err(error);
         }
-        // Old versions go only once the new one is in place.
-        let dropped = self.prune(documents);
+        // Old versions go only once the new one is in place. The contents just
+        // replaced stay, even over the size budget.
+        let dropped = self.prune(documents, Some(&previous.id));
         self.save()?;
         self.discard(&dropped);
         Ok(())
@@ -357,30 +394,33 @@ impl Doc {
         stamp: Stamp,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        self.push(bytes, stamp)?;
+        let pushed = self.push(bytes, stamp)?;
         self.state.seen = now();
         self.save()?;
         if let Err(error) = write_user(path, bytes, None, check) {
-            if self.current().is_some_and(|v| v.digest == digest(bytes)) {
+            if pushed {
                 self.state.versions.pop();
                 self.save()?;
             }
             return Err(error);
         }
-        let dropped = self.prune(documents);
+        let dropped = self.prune(documents, None);
         self.save()?;
         self.discard(&dropped);
         Ok(())
     }
 }
 
-/// Write beside the target and rename over it. `original` lends its permissions,
-/// access list and extended attributes; without it the file must be new.
-/// `check` runs right before the rename, after the slow part.
+const SAVED_ELSEWHERE: &str = "document changed: it was saved elsewhere just now. Read it again.";
+
+/// Write beside the target and rename over it. `replaces` is the digest of the
+/// contents expected there, whose permissions, access list and extended
+/// attributes are kept; without it the file must be new. `check` runs right
+/// before the rename, after the slow part.
 fn write_user(
     path: &Path,
     bytes: &[u8],
-    original: Option<&Path>,
+    replaces: Option<&str>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     let parent = path.parent().context("Missing folder")?;
@@ -390,20 +430,113 @@ fn write_user(
         .tempfile_in(parent)
         .context("Helix can't write in this folder.")?;
     temp.write_all(bytes)?;
-    if let Some(original) = original {
-        copy_attributes(original, temp.path())?;
-        let mode = fs::metadata(original)?.permissions();
+    if replaces.is_some() {
+        copy_attributes(path, temp.path())?;
+        let mode = fs::metadata(path)?.permissions();
         temp.as_file().set_permissions(mode)?;
     }
     temp.as_file().sync_all()?;
     check()?;
-    if original.is_some() {
+    let Some(expected) = replaces else {
+        return place_new(temp, path);
+    };
+    if !swaps(parent) {
+        // The check above is all such a volume gets.
         temp.persist(path)?;
-    } else {
-        temp.persist_noclobber(path)
-            .context("A file with this name already exists.")?;
+        return Ok(());
+    }
+    // Exchange the two names in one step, then look at what came out. Another
+    // program may have saved, moved or deleted the file since `check`.
+    match swap(temp.path(), path) {
+        Ok(()) => {}
+        // Some volumes can't exchange names. The check above is all they get.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) => {
+            temp.persist(path)?;
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(SAVED_ELSEWHERE),
+        Err(e) => return Err(e.into()),
+    }
+    let holds = |file: &Path, expected: &str| {
+        fs::symlink_metadata(file).is_ok_and(|m| m.is_file())
+            && fs::read(file).is_ok_and(|found| digest(found) == expected)
+    };
+    if holds(temp.path(), expected) {
+        // Dropping `temp` removes the replaced contents, kept as a version.
+        return Ok(());
+    }
+    if swap(temp.path(), path).is_err() || !holds(temp.path(), &digest(bytes)) {
+        // Saved, moved or deleted again in between. Leave that copy rather than lose it.
+        let kept = temp.into_temp_path().keep()?;
+        bail!("{SAVED_ELSEWHERE} A copy is at {}.", kept.display());
+    }
+    bail!(SAVED_ELSEWHERE)
+}
+
+/// Give a finished file its name if no other file has it.
+fn place_new(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    let taken = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            anyhow::Error::new(e).context("A file with this name already exists.")
+        }
+        _ => anyhow::Error::new(e).context("Helix can't create this file."),
+    };
+    let temp = match temp.persist_noclobber(path) {
+        Ok(_) => return Ok(()),
+        // exFAT can't rename without replacing. An empty file takes the name first.
+        Err(e) if e.error.raw_os_error() == Some(libc::ENOTSUP) => e.file,
+        Err(e) => return Err(taken(e.error)),
+    };
+    fs::File::create_new(path).map_err(taken)?;
+    if let Err(e) = temp.persist(path) {
+        if fs::metadata(path).is_ok_and(|m| m.len() == 0) {
+            let _ = fs::remove_file(path);
+        }
+        return Err(taken(e.error));
     }
     Ok(())
+}
+
+/// Whether the volume says it can exchange two names. FAT32 can't, yet an
+/// exchange there reports success and replaces the file.
+fn swaps(folder: &Path) -> bool {
+    #[repr(C, packed(4))]
+    struct Reply {
+        length: u32,
+        volume: libc::vol_capabilities_attr_t,
+    }
+    let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: both are plain numbers, for which zero is a value.
+    let (mut wanted, mut reply): (libc::attrlist, Reply) = unsafe { std::mem::zeroed() };
+    wanted.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    wanted.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_CAPABILITIES;
+    // SAFETY: the pointers live through the call and the size is the reply's.
+    let done = unsafe {
+        libc::getattrlist(
+            folder.as_ptr(),
+            (&raw mut wanted).cast(),
+            (&raw mut reply).cast(),
+            size_of::<Reply>(),
+            0,
+        )
+    };
+    let volume = reply.volume;
+    let set = |set: libc::vol_capabilities_set_t| {
+        set[libc::VOL_CAPABILITIES_INTERFACES] & libc::VOL_CAP_INT_RENAME_SWAP != 0
+    };
+    done == 0 && set(volume.valid) && set(volume.capabilities)
+}
+
+fn swap(a: &Path, b: &Path) -> std::io::Result<()> {
+    let a = std::ffi::CString::new(a.as_os_str().as_bytes())?;
+    let b = std::ffi::CString::new(b.as_os_str().as_bytes())?;
+    // SAFETY: both strings are NUL terminated and live through the call.
+    match unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 fn copy_attributes(from: &Path, to: &Path) -> Result<()> {

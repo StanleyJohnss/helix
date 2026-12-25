@@ -51,6 +51,13 @@ pdf("scan.pdf", [:], 1) { context, _ in context.draw(image, in: CGRect(x: 0, y: 
 pdf("locked.pdf", [kCGPDFContextUserPassword: "secret", kCGPDFContextOwnerPassword: "owner"], 1) { context, _ in
     draw("Secret contents here", context, CGPoint(x: 72, y: 700), 18)
 }
+// A camera frame stored on its side: 4000 x 3000 pixels, shown 3000 x 4000.
+let frame = CGContext(data: nil, width: 4000, height: 3000, bitsPerComponent: 8, bytesPerRow: 0,
+                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+let side = CGImageDestinationCreateWithURL(URL(fileURLWithPath: out + "/side.jpg") as CFURL,
+                                           "public.jpeg" as CFString, 1, nil)!
+CGImageDestinationAddImage(side, frame.makeImage()!, [kCGImagePropertyOrientation: 6] as CFDictionary)
+guard CGImageDestinationFinalize(side) else { fatalError("side.jpg") }
 let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!
 try! png.write(to: URL(fileURLWithPath: out + "/scan.png"))
 '''
@@ -123,6 +130,8 @@ def main():
         assert png_size(out) == (850, 1100), png_size(out)
         run("image", scratch / "scan.png", 1, scratch / "photo.jpg")
         assert (scratch / "photo.jpg").read_bytes()[:3] == b"\xff\xd8\xff"
+        run("image", scratch / "side.jpg", 1, out, "0,0,1,0.1")
+        assert png_size(out) == (2000, 267), png_size(out)
         run("image", scratch / "text.pdf", 7, out, fails="3 pages")
         print("helix-document: text, OCR, find, image and refusals passed.")
 

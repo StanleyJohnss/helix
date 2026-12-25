@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import PDFKit
 import SwiftUI
 import WebKit
@@ -40,6 +41,12 @@ private struct Failure: LocalizedError {
                     .appendingPathComponent("helix-workspace-" + UUID().uuidString)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 defer { try? FileManager.default.removeItem(at: folder) }
+                // The newest group alone, while working on it.
+                if ProcessInfo.processInfo.environment["HELIX_CHECK"] == "reliability" {
+                    try await reliability(folder)
+                    print("Reliability checks passed")
+                    exit(0)
+                }
                 try addresses()
                 try rules()
                 try await model(folder)
@@ -52,6 +59,7 @@ private struct Failure: LocalizedError {
                 try entries(folder)
                 try await interface(folder)
                 try await saving(folder)
+                try await reliability(folder)
                 if CommandLine.arguments.count > 1 { try await render(folder, into: CommandLine.arguments[1]) }
                 print("Workspace checks passed")
                 exit(0)
@@ -201,7 +209,9 @@ private struct Failure: LocalizedError {
             case "document.edit":
                 if args["base"] as? String != current { throw Failure(errorDescription: "document changed") }
                 advance("user")
-            case "document.restore": advance("user")
+            case "document.restore":
+                if args["base"] as? String != current { throw Failure(errorDescription: "document changed since") }
+                advance("user")
             case "document.review": reviewed = args["version"] as! String
             case "document.compare": return ["differences": [["at": "line=1", "change": "changed", "label": "Line 1",
                                                               "revert": ["at": "line=1", "text": "one"]]]]
@@ -234,6 +244,14 @@ private struct Failure: LocalizedError {
         await tab.redo()
         try require(service.calls.last { $0.cmd == "document.restore" }?.args["version"] as? String == "3"
                     && tab.redoStack.isEmpty && tab.undoStack.count == 2, "redo")
+
+        // Undo never restores over something Astra wrote a moment ago.
+        advance("astra")
+        let written = current
+        await tab.undo()
+        try require(current == written && tab.version == written && tab.notice?.contains("nothing was restored") == true,
+                    "undo over a newer version \(tab.notice ?? "")")
+        tab.notice = nil
 
         // Astra writes while the user is typing: the edit keeps its old base and the words are kept.
         final class Typing: HelixDocumentViewer {
@@ -1054,6 +1072,590 @@ private struct Failure: LocalizedError {
         }
     }
 
+    // MARK: Places, races and values that once went wrong
+
+    /// Collects every failure, so one run shows them all.
+    fileprivate static func reliability(_ folder: URL) async throws {
+        var failures: [String] = []
+        let cases: [(String, () async throws -> Void)] = [
+            ("tables", { try await tables(folder) }), ("untouched", { try await untouched(folder) }),
+            ("objects", { try await objects(folder) }),
+            ("comparing", { try await comparing(folder) }), ("keeping", { try await keeping(folder) }),
+            ("late reading", { try await lateReading(folder) }), ("watching", { try await watching(folder) }),
+            ("places", { try await places(folder) }), ("rows", { try await lateRows(folder) }),
+            ("cells", { try await cellValues(folder) }), ("blocks", { try await copiedCells(folder) }),
+            ("pdf", { try await changedPDF(folder) }), ("image", { try await changedImage(folder) }),
+            ("comments", { try await refusedComment(folder) }), ("closing", { try await closing(folder) }),
+            ("released", { try await released(folder) })
+        ]
+        for (name, check) in cases {
+            do { try await check() } catch { failures.append(name + ": " + error.localizedDescription) }
+        }
+        if !failures.isEmpty { throw Failure(errorDescription: failures.joined(separator: "\n")) }
+    }
+
+    /// Quitting right after closing a tab waits for its last edit, and keeps it if the service never answers.
+    fileprivate static func closing(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("closing.txt"), state = folder.appendingPathComponent("closing")
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        try Data("one".utf8).write(to: file)
+        // A file of the same name elsewhere is another document.
+        let twin = state.appendingPathComponent("closing.txt")
+        try Data("other".utf8).write(to: twin)
+        let service = Gated()
+        service.reply = { cmd, _ in
+            ["document": ["id": "d", "version": cmd == "document.edit" ? "2" : "1", "editable": true],
+             "model": ["kind": "text", "text": "one"]]
+        }
+        let workspace = HelixWorkspace()
+        workspace.service = service
+        workspace.restore(from: state)
+        let other = workspace.open(HelixDocumentAddress(path: twin.path))
+        let tab = workspace.open(HelixDocumentAddress(path: file.path))
+        try require(other !== tab && workspace.documents.count == 2, "same names share a tab")
+        await other.settled()
+        await tab.settled()
+        service.holding = ["document.edit"]
+        tab.edit([["at": "line=1", "text": "last words"]])
+        workspace.close(tab, web: [])
+        try await wait("the edit was not sent") { service.waiting.count == 1 }
+        try require(workspace.hasPages, "quitting would not wait for the closed tab")
+        workspace.flush()
+        let relaunched = HelixWorkspace()
+        relaunched.restore(from: state)
+        try require(relaunched.documents.first { $0.path == file.path }?.heldText == "last words", "the last edit is lost")
+        service.letGo()
+        await workspace.commit()
+        try await wait("still waiting for the closed tab") { !workspace.hasPages }
+        workspace.flush()
+        let clean = HelixWorkspace()
+        clean.restore(from: state)
+        try require(clean.documents.map(\.path) == [twin.path], "a saved tab came back \(clean.documents.map(\.path))")
+        other.stop()
+    }
+
+    /// A closed tab leaves no document, web page or subscription behind.
+    fileprivate static func released(_ folder: URL) async throws {
+        final class Held { weak var value: AnyObject?; init(_ value: AnyObject) { self.value = value } }
+        let workspace = HelixWorkspace(), service = Service()
+        service.reply = { _, _ in
+            ["document": ["id": "d", "version": "1", "editable": true], "model": ["kind": "text", "text": "x"]]
+        }
+        workspace.service = service
+        let window = host(EmptyView())
+        defer { window.close() }
+        var tabs: [Held] = [], pages: [Held] = [], subscriptions: [Held] = []
+        let count = Int(ProcessInfo.processInfo.environment["HELIX_TABS"] ?? "") ?? 6
+        for index in 0..<count {
+            let file = folder.appendingPathComponent("closed\(index)." + ["txt", "pdf", "html"][index % 3])
+            if index % 3 == 1 { pdf(file) } else { try Data("<p>x</p>".utf8).write(to: file) }
+            let tab = workspace.open(HelixDocumentAddress(path: file.path))
+            await tab.settled()
+            window.contentView = NSHostingView(rootView: HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
+            if index % 3 != 1 {
+                try await wait("no page for \(file.lastPathComponent)") { find(WKWebView.self, in: window.contentView!) != nil }
+                pages.append(Held(find(WKWebView.self, in: window.contentView!)!))
+            }
+            try await Task.sleep(for: .milliseconds(40))
+            tabs.append(Held(tab))
+            subscriptions += tab.watching.map(Held.init)
+            window.contentView = NSView()
+            workspace.close(tab, web: [])
+        }
+        func left() -> (tabs: Int, pages: Int, subscriptions: Int) {
+            func alive(_ list: [Held]) -> Int { list.filter { $0.value != nil }.count }
+            return (alive(tabs), alive(pages), alive(subscriptions))
+        }
+        for _ in 0..<80 where left().tabs + left().pages > 0 { try await Task.sleep(for: .milliseconds(50)) }
+        if count > 6 { print("after \(count) closed tabs:", left()) }
+        try require(subscriptions.count == 2 * count && left() == (0, 0, 0), "after \(count) closed tabs \(left())")
+    }
+
+    /// Notes and pictures stay whole while the words around them are edited, and are sent by their marks.
+    fileprivate static func objects(_ folder: URL) async throws {
+        let (tab, service, window, web) = try await page(folder, "objects.docx",
+            ["kind": "docx", "page": [String: Any](), "blocks": [
+                ["i": 1, "type": "h", "runs": [["t": "Title"]]],
+                ["i": 2, "type": "p", "runs": [["t": "Sales in [^1] 202"], ["t": "1", "sup": true, "mark": "[^1]"], ["t": " and "],
+                                               ["img": ["src": "x.png"], "mark": "[image: Chart]"], ["t": " end"]]]]])
+        defer { window.close(); tab.stop() }
+        let open = "document.querySelector('[data-i=\"2\"] .line').dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));"
+        try await run(web, open)
+        await tab.commit()
+        try require(service.changes.isEmpty, "looking rewrote \(service.changes)")
+        let kept = try await run(web, open + """
+            const line = document.querySelector('.editing'), first = line.firstChild
+            const marks = [...line.querySelectorAll('[data-mark]')]
+            const kept = [marks.length, line.querySelectorAll('img').length, marks.every(node => !node.isContentEditable)].join()
+            getSelection().collapse(first, first.length)
+            document.execCommand('insertText', false, '6')
+            getSelection().collapse(line.lastChild, 0)
+            document.execCommand('insertText', false, '!')
+            return kept
+            """) as? String
+        try require(kept == "2,1,true", "objects while editing \(kept ?? "")")
+        await tab.commit()
+        try await wait("the edit") { !service.changes.isEmpty }
+        let sent = service.changes.first?["text"] as? String
+        try require(sent == "Sales in [^1] 2026[^1] and [image: Chart]! end", "sent \(sent ?? "")")
+    }
+
+    /// Lets a check decide when each reply arrives.
+    private final class Gated: HelixDocumentService {
+        var reply: (String, [String: Any]) throws -> Any = { _, _ in [String: Any]() }
+        /// The commands to hold back, and those waiting now.
+        var holding: Set<String> = []
+        private(set) var waiting: [(cmd: String, resume: CheckedContinuation<Void, Never>)] = []
+
+        /// The answer is made when the command arrives and delivered when it is let go.
+        func send(_ cmd: String, _ args: [String: Any]) async throws -> Any {
+            let answer = Result { try reply(cmd, args) }
+            if holding.contains(cmd) { await withCheckedContinuation { waiting.append((cmd, $0)) } }
+            return try answer.get()
+        }
+        func letGo(_ index: Int = 0) { waiting.remove(at: index).resume.resume() }
+    }
+
+    /// A cell is addressed by its own table and by its column in the grid.
+    fileprivate static func tables(_ folder: URL) async throws {
+        func text(_ words: String) -> [String: Any] { ["type": "p", "runs": [["t": words]]] }
+        let inner: [String: Any] = ["type": "table", "rows": [[["blocks": [text("inner")]]]]]
+        let title: [String: Any] = ["i": 2, "type": "h", "level": 1, "runs": [["t": "Title"]]]
+        let rows: [[[String: Any]]] = [
+            [["blocks": [text("wide")], "colspan": 2], ["blocks": [text("after")], "col": 3]],
+            [["blocks": [text("left")]], ["blocks": [text("words"), inner]], ["blocks": [text("right")]]]
+        ]
+        let (tab, service, window, web) = try await page(folder, "tables.docx",
+            ["kind": "docx", "page": [String: Any](), "blocks": [title, ["i": 1, "type": "table", "rows": rows]]])
+        defer { window.close(); tab.stop() }
+        func edit(_ words: String) async throws {
+            try await run(web, """
+                const line = [...document.querySelectorAll('.line')].find(node => node.textContent === '\(words)');
+                line.dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));
+                if (V.editor) line.textContent = '\(words) changed';
+                """)
+            await tab.commit()
+        }
+        try await edit("after")
+        try require(service.changes.last?["at"] as? String == "p=1&cell=1,3", "after a wide cell: \(service.changes)")
+        let count = service.changes.count
+        try await Task.sleep(for: .milliseconds(200))
+        try await edit("inner")
+        try require(service.changes.count == count, "a nested cell was written to \(service.changes.last?["at"] ?? "")")
+        try await run(web, """
+            const line = [...document.querySelectorAll('.line')].find(node => node.textContent === 'inner');
+            getSelection().selectAllChildren(line);
+            document.dispatchEvent(new Event('selectionchange'))
+            """)
+        try await wait("nested selection \(String(describing: tab.selection?.at))") { tab.selection?.at == "p=1&cell=2,2" }
+    }
+
+    /// Opening text that ends in a line break and leaving it changes nothing.
+    fileprivate static func untouched(_ folder: URL) async throws {
+        let (tab, service, window, web) = try await page(folder, "breaks.docx",
+            ["kind": "docx", "page": [String: Any](), "blocks": [["i": 3, "type": "h", "runs": [["t": "Title"]]], ["i": 1, "type": "p", "runs": [["t": "ends here\n"]]],
+                                                                 ["i": 2, "type": "p", "runs": [["t": "a\tb  c\nd"]]]]])
+        defer { window.close(); tab.stop() }
+        for index in 1...2 {
+            try await run(web, """
+                document.querySelector('[data-i="\(index)"] .line').dispatchEvent(new MouseEvent('dblclick', {bubbles: true}))
+                """)
+            await tab.commit()
+            try require(service.changes.isEmpty, "paragraph \(index) was rewritten \(service.changes)")
+        }
+    }
+
+    /// Taking back one difference moves the places of the others.
+    fileprivate static func comparing(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("compare.txt")
+        try Data("x".utf8).write(to: file)
+        let service = Gated()
+        var current = 2, edits: [[String: Any]] = []
+        service.reply = { cmd, args in
+            if cmd == "document.edit" {
+                guard args["base"] as? String == String(current) else { throw Failure(errorDescription: "document changed") }
+                edits += args["changes"] as? [[String: Any]] ?? []
+                current += 1
+            }
+            if cmd == "document.compare" {
+                let last: [String: Any] = ["at": "line=\(current + 8)", "label": "Line", "revert": ["at": "line=\(current + 8)", "text": "old"]]
+                let first: [String: Any] = ["at": "line=3", "label": "Line", "revert": ["at": "line=3", "insert": "before", "text": "gone"]]
+                return ["differences": current == 2 ? [first, last] : [last], "from": "1", "to": String(current)]
+            }
+            return ["document": ["id": "d", "version": String(current), "reviewed": String(current), "editable": true],
+                    "model": ["kind": "text", "text": "one"], "versions": (1...current).map { version(String($0), "user") }]
+        }
+        let tab = HelixDocumentTab(path: file.path)
+        tab.service = service
+        await tab.settled()
+        defer { tab.stop() }
+        await tab.compare(from: "1")
+        try require(tab.review?.differences.count == 2, "comparison")
+        await tab.revertChange()
+        await tab.settled()
+        try require(edits.count == 1 && tab.review?.comparing == true && tab.review?.places == ["line=11"],
+                    "places after taking one back: \(tab.review?.places ?? [])")
+        // The file moves on before the comparison is read again: nothing is written to an old place.
+        current += 1
+        service.holding = ["document.compare"]
+        let reading = Task { await tab.read() }
+        try await wait("no comparison") { !service.waiting.isEmpty }
+        await tab.revertChange()
+        await tab.settled()
+        try require(edits.count == 1, "an old place was written \(edits)")
+        service.holding = []
+        service.letGo()
+        await reading.value
+    }
+
+    /// Keep covers what the bar showed, not what Astra wrote meanwhile.
+    fileprivate static func keeping(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("keep.txt")
+        try Data("x".utf8).write(to: file)
+        let service = Gated()
+        var history = [version("1", "user"), version("2", "astra")], reviewed = "1"
+        service.reply = { cmd, args in
+            if cmd == "document.review" { reviewed = args["version"] as! String }
+            if cmd == "document.compare" { return ["differences": [["at": "line=1", "label": "Line 1"]], "to": history.last!["id"]!] }
+            return ["document": ["id": "d", "version": history.last!["id"]!, "reviewed": reviewed, "editable": true],
+                    "model": ["kind": "text", "text": "one"], "versions": history]
+        }
+        let tab = HelixDocumentTab(path: file.path)
+        tab.service = service
+        await tab.settled()
+        defer { tab.stop() }
+        try require(tab.review != nil, "no review")
+        service.holding = ["document.review"]
+        let keep = Task { await tab.keep() }
+        try await wait("keep was not sent") { !service.waiting.isEmpty }
+        history.append(version("3", "astra"))
+        await tab.diskChanged()
+        service.letGo()
+        await keep.value
+        try require(reviewed == "2" && tab.review != nil && tab.info["reviewed"] as? String == "2",
+                    "unseen work counted as kept: \(tab.info["reviewed"] ?? "")")
+    }
+
+    /// A slow answer about an older state does not replace a newer one.
+    fileprivate static func lateReading(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("late.txt")
+        try Data("x".utf8).write(to: file)
+        let service = Gated()
+        var current = 1
+        service.reply = { _, _ in
+            ["document": ["id": "d", "version": String(current), "editable": true],
+             "model": ["kind": "text", "text": "text \(current)"], "versions": (1...current).map { version(String($0), "user") }]
+        }
+        let tab = HelixDocumentTab(path: file.path)
+        tab.service = service
+        await tab.settled()
+        defer { tab.stop() }
+        service.holding = ["document.open"]
+        let old = Task { await tab.read() }
+        try await wait("first reading") { service.waiting.count == 1 }
+        current = 2
+        let new = Task { await tab.read() }
+        try await wait("second reading") { service.waiting.count == 2 }
+        service.letGo(1)
+        await new.value
+        service.letGo()
+        await old.value
+        try require(tab.version == "2" && tab.model?["text"] as? String == "text 2",
+                    "went back to version \(tab.version)")
+
+        // The second notice of one save is answered before the contents arrive.
+        current = 3
+        let first = Task { await tab.diskChanged() }
+        try await wait("contents") { service.waiting.count == 1 }
+        await tab.diskChanged()
+        service.letGo()
+        await first.value
+        try require(tab.model?["text"] as? String == "text 3", "stays on \(tab.model?["text"] ?? "")")
+    }
+
+    /// A branch switch can remove the whole folder and bring it back.
+    fileprivate static func watching(_ folder: URL) async throws {
+        let parent = folder.appendingPathComponent("branch/deep"), file = parent.appendingPathComponent("a.txt")
+        func make(_ text: String) throws {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: file)
+        }
+        try make("one")
+        let service = Service()
+        service.reply = { _, _ in
+            ["document": ["id": "d", "version": (try? String(contentsOf: file, encoding: .utf8)) ?? "", "editable": true],
+             "model": ["kind": "text", "text": "x"]]
+        }
+        let tab = HelixDocumentTab(path: file.path)
+        tab.service = service
+        await tab.settled()
+        defer { tab.stop() }
+        try await Task.sleep(for: .milliseconds(100))
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("branch"))
+        try await wait("missing file") { tab.load == .missing }
+        try await Task.sleep(for: .milliseconds(400))
+        try make("two")
+        try await wait("the file came back unseen") { tab.load == .ready && tab.version == "two" }
+        try Data("three".utf8).write(to: file, options: .atomic)
+        try await wait("no longer watched") { tab.version == "three" }
+    }
+
+    /// Names and quotes with reserved characters lead to the same place everywhere.
+    fileprivate static func places(_ folder: URL) async throws {
+        let encoded = HelixLocation("cells=R%26D%20%D0%9B!B2&text=50%25%20%26%20more")
+        try require(encoded.values["cells"] == "R&D Л!B2" && encoded.text == "50% & more", "encoded place \(encoded.values)")
+        let link = HelixDocumentAddress(path: "/a.xlsx", location: "cells=R%26D!B2").url
+        try require(link.fragment(percentEncoded: true) == "cells=R%26D!B2", "copied link \(link)")
+        try require(HelixLocation("page=1&text=50% more").text == "50% more", "plain percent sign")
+        let words = HelixDocumentAddress(url: URL(string: "helix-doc:///a.md#text=a%2520b%20at%2050%25")!)!
+        try require(HelixLocation(words.location).text == "a%20b at 50%"
+                    && HelixDocumentAddress(url: words.url) == words, "words decoded twice: \(words.location)")
+        let named = folder.appendingPathComponent("C# notes")
+        try FileManager.default.createDirectory(at: named, withIntermediateDirectories: true)
+        let file = named.appendingPathComponent("a.md")
+        try Data("x".utf8).write(to: file)
+        try require(HelixDocumentAddress(text: file.path) == HelixDocumentAddress(path: file.path)
+                    && HelixDocumentAddress(text: file.path + ":3") == HelixDocumentAddress(path: file.path, location: "line=3")
+                    && HelixDocumentAddress(text: file.path + "#line=3") == HelixDocumentAddress(path: file.path, location: "line=3"),
+                    "a number sign in a folder name")
+        try require(HelixSourceView.lines(of: NSRange(location: 6, length: 1), in: "a\u{2028}b\r\nc") == 2...2, "source lines")
+
+        let (tab, _, window, web) = try await page(folder, "places.docx",
+            ["kind": "docx", "page": [String: Any](), "blocks": [["i": 1, "type": "h", "runs": [["t": "Rent"]]],
+                                                                 ["i": 2, "type": "p", "runs": [["t": "R&D is 50% & up"]]]]])
+        defer { window.close(); tab.stop() }
+        for at in ["text=R&D is 50% & up", "text=R%26D%20is%2050%25%20%26%20up", "p=2&text=R&D is"] {
+            let found = try await run(web, """
+                workspace.show('\(at)');
+                return [...(CSS.highlights.get('place') ?? [])].map(range => range.toString()).join('|')
+                """) as? String ?? ""
+            try require(found.hasPrefix("R&D is"), "\(at) showed \(found.debugDescription)")
+        }
+        // The same words stand twice, and lines above them pushed the wanted ones away.
+        let same = ["Total due", "a", "b", "c", "d", "Total due", "e"].enumerated().map { index, words -> [String: Any] in
+            ["i": index + 1, "type": index == 0 ? "h" : "p", "runs": [["t": words]]]
+        }
+        let (moved, _, second, shifted) = try await page(folder, "moved.docx", ["kind": "docx", "page": [String: Any](), "blocks": same])
+        defer { second.close(); moved.stop() }
+        for (at, block) in [("p=5&text=Total due", "6"), ("p=7&text=Total due", "6"), ("p=2&text=Total due", "1"),
+                            ("p=6&text=Total due", "6"), ("p=1&text=Total due", "1"), ("text=Total due", "1"), ("p=12&text=Total due", "6")] {
+            let found = try await run(shifted, """
+                workspace.show('\(at)');
+                return [...CSS.highlights.get('place')][0].startContainer.parentElement.closest('[data-i]').dataset.i
+                """) as? String
+            try require(found == block, "\(at) went to paragraph \(found ?? "none")")
+        }
+        let (source, _, fourth, lines) = try await page(folder, "moved.log",
+            ["kind": "text", "language": "plaintext", "text": "Total due\na\nb\nTotal due\nc"])
+        defer { fourth.close(); source.stop() }
+        let row = try await run(lines, """
+            workspace.show('line=40&text=Total due');
+            const row = [...CSS.highlights.get('place')][0].startContainer.parentElement.closest('.row');
+            return [...row.parentElement.children].indexOf(row) + 1
+            """) as? Int
+        try require(row == 4, "words past the end of a text went to line \(row ?? 0)")
+        let paper = folder.appendingPathComponent("moved.pdf")
+        pdf(paper, titles: ["Total due", "a", "b", "c", "Total due"])
+        // Page 9 is from a longer version of the file.
+        for page in [4, 9] {
+            let printed = HelixWorkspace().open(HelixDocumentAddress(path: paper.path, location: "page=\(page)&text=Total due"))
+            await printed.settled()
+            let third = host(HelixDocumentView(tab: printed, workspace: HelixWorkspace(), openLink: { _ in }))
+            defer { third.close(); printed.stop() }
+            try await wait("words moved from page \(page) in a PDF") { printed.position == "Page 5 of 5" }
+        }
+
+        let sheet = try await run(web, "return ['cells=R&D!B2', 'cells=R%26D!B2'].map(at => V.parse(at).sheet + V.parse(at).area?.r1).join()") as? String
+        try require(sheet == "R&D2,R&D2", "sheet name \(sheet ?? "")")
+    }
+
+    /// Rows read for the sheet as it was do not enter the sheet as it is.
+    fileprivate static func lateRows(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("rows.xlsx")
+        try Data("x".utf8).write(to: file)
+        let service = Gated()
+        var current = 1
+        service.reply = { cmd, args in
+            if cmd == "document.cells" {
+                return ["window": [args["from"]!, args["to"]!], "cells": ["A500": ["v": "v\(current)", "t": "s", "text": "v\(current)"]]]
+            }
+            return ["document": ["id": "d", "version": String(current), "editable": true],
+                    "model": ["kind": "xlsx", "styles": [[String: Any]](), "sheets": [["name": "Data", "rows": 900, "cols": 1,
+                        "window": [1, 400], "cells": ["A1": ["v": current, "t": "n", "text": "\(current)"]]]]]]
+        }
+        let workspace = HelixWorkspace()
+        workspace.service = service
+        let tab = workspace.open(HelixDocumentAddress(path: file.path))
+        await tab.settled()
+        let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
+        defer { window.close(); tab.stop() }
+        try await wait("sheet") { !tab.position.isEmpty }
+        let web = find(WKWebView.self, in: window.contentView!)!
+        service.holding = ["document.cells"]
+        try await run(web, "V.view.need(500, 500)")
+        try await wait("rows were not asked for") { !service.waiting.isEmpty }
+        current = 2
+        await tab.read()
+        try await wait("new version") { (try? await run(web, "return V.view.sheet.cells.A1.v")) as? Int == 2 }
+        service.letGo()
+        try await Task.sleep(for: .milliseconds(200))
+        let old = try await run(web, "return V.view.sheet.cells.A500?.v ?? 'none'") as? String
+        try require(old == "none", "row 500 shows \(old ?? "") of an older version")
+        try await run(web, "V.view.need(500, 500)")
+        try await wait("rows are not asked for again") { !service.waiting.isEmpty }
+        service.letGo()
+        try await wait("new rows") { (try? await run(web, "return V.view.sheet.cells.A500?.v")) as? String == "v2" }
+    }
+
+    /// Typed values keep their meaning, and merged cells are read and written at their first cell.
+    fileprivate static func cellValues(_ folder: URL) async throws {
+        var (tab, service, window, web) = try await page(folder, "values.xlsx",
+            ["kind": "xlsx", "styles": [[String: Any]](), "sheets": [["name": "Data", "rows": 3, "cols": 3, "merges": ["A1:B2"],
+                "cells": ["A1": ["v": "merged", "t": "s", "text": "merged"]]]]])
+        let read = try await run(web, """
+            return ['0.30000000000000004', '1234.5678901234567', '1234567890123456', '007', '12.5%']
+                .map(text => typeof V.view.value(text.replace('.', V.view.decimal)).value).join()
+            """) as? String
+        try require(read == "number,number,string,string,number", "typed values \(read ?? "")")
+        let bar = try await run(web, """
+            Object.assign(V.view.sheet.state, { from: { r: 2, c: 2 }, to: { r: 2, c: 2 } });
+            V.view.span();
+            V.view.selected();
+            const input = document.querySelector('.formula input'), before = input.value;
+            input.focus();
+            input.value = 'new';
+            input.blur();
+            return before
+            """) as? String
+        await tab.commit()
+        try await wait("formula bar") { !service.changes.isEmpty }
+        try require(bar == "merged" && service.changes.first?["at"] as? String == "cells=Data!A1",
+                    "merged cell showed \(bar ?? "") and wrote \(service.changes)")
+        window.close()
+        tab.stop()
+
+        // A delimited file holds text: what was typed is what is saved.
+        (tab, service, window, web) = try await page(folder, "values.csv",
+            ["kind": "csv", "styles": [[String: Any]](), "sheets": [["name": "values", "rows": 1, "cols": 1, "cells": [String: Any]()]]])
+        defer { window.close(); tab.stop() }
+        let typed = ["1.50", "1,234", "12%", "TRUE", " x ", "1e5"]
+        let kept = try await run(web, "return \(typed).map(text => V.view.value(text).value)") as? [Any]
+        try require(kept as? [String] == typed, "delimited values \(kept ?? [])")
+        // The service takes one leading apostrophe off.
+        let quoted = try await run(web, "return V.view.value(`'05`).value") as? String
+        try require(quoted == "''05", "leading apostrophe \(quoted ?? "")")
+        let source = try await run(web, "V.view.decimal = ','; return V.view.source({ v: 1.5, t: 'n', text: '1.5' })") as? String
+        try require(source == "1.5", "delimited source \(source ?? "")")
+    }
+
+    /// Cells with line breaks stay one cell through copy and paste.
+    fileprivate static func copiedCells(_ folder: URL) async throws {
+        let (tab, service, window, web) = try await page(folder, "blocks.xlsx",
+            ["kind": "xlsx", "styles": [[String: Any]](), "sheets": [["name": "Data", "rows": 2, "cols": 2, "cells": [
+                "A1": ["v": "a\nb", "t": "s", "text": "a\nb"], "B1": ["v": "say \"hi\"", "t": "s", "text": "say \"hi\""]]]]])
+        defer { window.close(); tab.stop() }
+        let copied = try await run(web, """
+            const grid = document.querySelector('.grid');
+            grid.focus();
+            const send = (type, text) => {
+                const data = new DataTransfer();
+                if (text !== undefined) data.setData('text/plain', text);
+                V.view.clipboard({ type, clipboardData: data, preventDefault() {} });
+                return data.getData('text/plain')
+            };
+            V.view.move(1, 1);
+            V.view.move(1, 2, true);
+            const text = send('copy');
+            V.view.move(5, 1);
+            send('paste', text);
+            return text
+            """) as? String ?? ""
+        try await wait("paste") { !service.changes.isEmpty }
+        let values = service.changes[0]["values"] as? [[String]]
+        try require(values == [["a\nb", "say \"hi\""]], "\(copied.debugDescription) was pasted as \(service.changes[0])")
+        // A quotation mark inside plain words is not a quoted cell.
+        let plain = try await run(web, "return JSON.stringify(V.view.pasted('5\" pipe\\tb\\n\"open\\tc'))") as? String
+        try require(plain == #"[["5\" pipe","b"],["\"open","c"]]"#, "plain quotes \(plain ?? "")")
+        // A mark that never closes belongs to its words, however long the rest is.
+        let long = try await run(web, """
+            const rows = V.view.pasted('"open\\tb\\n' + 'x\\n'.repeat(1500000))
+            return [rows[0].join('|'), rows.length > 1500000].join()
+            """) as? String
+        try require(long == "\"open|b,true", "long paste \(long ?? "")")
+    }
+
+    /// A PDF written again keeps the reader's page, wherever a link led before.
+    fileprivate static func changedPDF(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("rebuilt.pdf")
+        pdf(file)
+        let service = Service()
+        service.reply = { _, _ in ["document": ["id": "d", "version": "1"]] }
+        let workspace = HelixWorkspace()
+        workspace.service = service
+        let tab = workspace.open(HelixDocumentAddress(path: file.path, location: "page=1"))
+        await tab.settled()
+        let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
+        defer { window.close(); tab.stop() }
+        try await wait("PDF position") { tab.position == "Page 1 of 3" }
+        try await wait("PDF view") { find(PDFView.self, in: window.contentView!)?.document != nil }
+        let view = find(PDFView.self, in: window.contentView!)!
+        view.go(to: view.document!.page(at: 2)!)
+        try await wait("last page") { tab.position == "Page 3 of 3" }
+        let old = view.document
+        await tab.read()
+        try await wait("PDF reload") { view.document !== old }
+        try await Task.sleep(for: .milliseconds(300))
+        try require(tab.position == "Page 3 of 3", "a rebuilt PDF moved to \(tab.position)")
+    }
+
+    /// A picture written again is shown and cut from its new contents.
+    fileprivate static func changedImage(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("chart.png")
+        func write(_ size: Int) throws {
+            let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size, bitsPerSample: 8,
+                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            try bitmap.representation(using: .png, properties: [:])!.write(to: file)
+        }
+        try write(40)
+        let workspace = HelixWorkspace(), tab = workspace.open(HelixDocumentAddress(path: file.path))
+        await tab.settled()
+        let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
+        defer { window.close(); tab.stop() }
+        func width() async -> Int? {
+            guard let web = find(WKWebView.self, in: window.contentView!) else { return nil }
+            return (try? await run(web, "return document.querySelector('.picture img')?.naturalWidth")) as? Int
+        }
+        try await wait("image") { await width() == 40 }
+        let area: [String: Any] = ["type": "selection", "at": "rect=0,0,0.5,0.5", "text": "", "rect": ["x": 0, "y": 0, "w": 9, "h": 9]]
+        let viewer = tab.page as! HelixPageViewer
+        viewer.receive(area)
+        try require(tab.selection?.image.flatMap { NSBitmapImageRep(data: $0) }?.pixelsWide == 20, "first cut")
+        try write(80)
+        await tab.read()
+        viewer.receive(area)
+        try require(tab.selection?.image.flatMap { NSBitmapImageRep(data: $0) }?.pixelsWide == 40, "cut from the old picture")
+        try await wait("the old picture is still shown") { await width() == 80 }
+    }
+
+    /// A comment the service refuses is still there to send again.
+    fileprivate static func refusedComment(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("refused.txt")
+        try Data("x".utf8).write(to: file)
+        let service = Service()
+        service.reply = { cmd, _ in
+            if cmd == "document.comment" { throw Failure(errorDescription: "The service is restarting.") }
+            return ["document": ["id": "d", "version": "1"], "model": ["kind": "text", "text": "x"]]
+        }
+        let tab = HelixDocumentTab(path: file.path)
+        tab.service = service
+        await tab.settled()
+        defer { tab.stop() }
+        let selection = HelixSelection(at: "line=1", text: "x", rect: .zero)
+        tab.compose(selection)
+        await tab.saveComment("Long thought", on: selection)
+        try require(tab.draft?.text == "Long thought" && tab.notice != nil, "the words were lost")
+    }
+
     static func paged(_ folder: URL) async throws {
         let file = folder.appendingPathComponent("paged.pdf")
         pdf(file)
@@ -1107,14 +1709,14 @@ private struct Failure: LocalizedError {
 
     // MARK: Renders
 
-    static func pdf(_ url: URL) {
+    static func pdf(_ url: URL, titles: [String] = (1...3).map { "Quarterly report, page \($0)" }) {
         let data = NSMutableData()
         var box = CGRect(x: 0, y: 0, width: 612, height: 792)
         let context = CGContext(consumer: CGDataConsumer(data: data)!, mediaBox: &box, nil)!
-        for page in 1...3 {
+        for title in titles {
             context.beginPDFPage(nil)
             NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
-            ("Quarterly report, page \(page)" as NSString).draw(
+            (title as NSString).draw(
                 at: CGPoint(x: 72, y: 700), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 24)])
             for line in 0..<14 {
                 ("Revenue grew by twelve percent while costs stayed flat in the period." as NSString).draw(

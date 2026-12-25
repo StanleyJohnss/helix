@@ -156,6 +156,8 @@ pub struct Writer<'a> {
     /// Twips between the margins.
     width: f64,
     images: Option<&'a Images<'a>>,
+    /// Goes on elements with `r:id` if the root doesn't declare `r`.
+    declare: &'static str,
 }
 
 impl<'a> Writer<'a> {
@@ -218,6 +220,14 @@ impl<'a> Writer<'a> {
                 .min(1_000_000),
             width: width.clamp(1440.0, 30000.0),
             images: None,
+            declare: if doc.xml.root.attrs.iter().any(|(name, uri)| {
+                name.starts_with("xmlns:") && uri.ends_with("officeDocument/2006/relationships")
+                    || name.starts_with("xmlns:") && uri.ends_with("officeDocument/relationships")
+            }) {
+                ""
+            } else {
+                " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+            },
         })
     }
 
@@ -352,7 +362,8 @@ impl<'a> Writer<'a> {
                 Some(url) => {
                     let id = self.relate("hyperlink", url, true);
                     out.push_str(&format!(
-                        "<w:hyperlink r:id=\"{id}\">{content}</w:hyperlink>"
+                        "<w:hyperlink{} r:id=\"{id}\">{content}</w:hyperlink>",
+                        self.declare
                     ));
                 }
                 None => out.push_str(&content),
@@ -541,15 +552,28 @@ fn render(node: &Node) -> String {
     format!("<{0}{attrs}>{kids}</{0}>", node.tag)
 }
 
+/// Character data for a `w:t`, closed and reopened around tabs and breaks.
+pub fn body(text: &str) -> String {
+    let line = |line: &str| {
+        line.split('\t')
+            .map(escape)
+            .collect::<Vec<_>>()
+            .join("</w:t><w:tab/><w:t xml:space=\"preserve\">")
+    };
+    text.replace("\r\n", "\n")
+        .split('\n')
+        .map(line)
+        .collect::<Vec<_>>()
+        .join("</w:t><w:br/><w:t xml:space=\"preserve\">")
+}
+
 fn run(text: &str, rpr: &str) -> String {
     let rpr = if rpr.is_empty() {
         String::new()
     } else {
         format!("<w:rPr>{rpr}</w:rPr>")
     };
-    let body = escape(text)
-        .replace('\t', "</w:t><w:tab/><w:t xml:space=\"preserve\">")
-        .replace('\n', "</w:t><w:br/><w:t xml:space=\"preserve\">");
+    let body = body(text);
     format!("<w:r>{rpr}<w:t xml:space=\"preserve\">{body}</w:t></w:r>")
 }
 

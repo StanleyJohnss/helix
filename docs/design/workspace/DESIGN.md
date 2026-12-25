@@ -17,7 +17,7 @@ The right pane of Helix is a shared desk. The user and Astra open the same web p
 | Format | Location |
 | --- | --- |
 | PDF, scan | `page=3`, `page=3&rect=0.1,0.2,0.5,0.1` (fractions of the page, origin top left) |
-| Word | `p=12`, `p=12-15`. Counts body blocks from 1. A table is one block. `p=12&cell=2,3` is row 2, column 3 |
+| Word | `p=12`, `p=12-15`. Counts body blocks from 1. A table is one block. `p=12&cell=2,3` is row 2, column 3 of the grid, so a merged cell counts every column it covers. A table inside a cell belongs to that cell |
 | Excel, CSV | `cells=Sheet1!B2`, `cells=Sheet1!B2:D5` |
 | PowerPoint | `slide=3`, `slide=3&shape=5` (the shape ID in the file) |
 | Text, code, Markdown, HTML source | `line=10`, `line=10-20` |
@@ -28,13 +28,14 @@ Any location may add `&text=…`, the quoted words to highlight inside it. If a 
 
 ## Models
 
-`crates/documents` turns bytes into a JSON model for the viewer and into plain text with locations for Astra. Sizes are points, colors `#rrggbb`, indices in locations are 1-based. Absent fields mean the default. Image `src` is the name of a file in the document's `media` folder.
+`crates/documents` turns bytes into a JSON model for the viewer and into plain text with locations for Astra. Sizes are points, colors `#rrggbb`, indices in locations are 1-based. Absent fields mean the default. Image `src` is the name of a file in the document's `media` folder. A table cell has `col`, its grid column, when that differs from its position in the row.
 
 ```text
-run   = {t, b?, i?, u?, s?, code?, color?, hl?, size?, font?, link?, sup?, sub?, img?:{src,w,h,alt?}}
+run   = {t, b?, i?, u?, s?, code?, color?, hl?, size?, font?, link?, sup?, sub?, img?:{src,w,h,alt?}, mark?}
+        mark is what `read` prints for a note, picture, equation or labelled drawing; the viewer keeps such a run whole and sends mark in its place
 docx  = {kind:"docx", page:{w,h,top,right,bottom,left}, blocks:[block], header?:[block], footer?:[block], notes?:[{n,runs}], approximate?:[text]}
 block = {i, type:"p"|"h"|"li"|"table"|"break", level?, marker?, align?, indent?, before?, after?, fill?, runs?,
-         widths?:[pt], rows?:[[{blocks:[block], colspan?, rowspan?, fill?}]]}
+         widths?:[pt], rows?:[[{blocks:[block], col?, colspan?, rowspan?, fill?}]]}
 pptx  = {kind:"pptx", w, h, slides:[{n, hidden?, title?, fill?, src?, notes?, shapes:[shape]}], approximate?:[text]}
 shape = {id, name, type:"text"|"image"|"table"|"chart"|"other", x,y,w,h, rot?, geom?, fill?, line?:{color,w}, src?, valign?:"t"|"ctr"|"b",
          paragraphs?:[{align?, level?, marker?, runs}], rows?, inherited?, chart?}
@@ -68,7 +69,7 @@ After a cell edit, dependent formulas are recalculated for the functions Helix k
 
 State lives in `documents/<id>/` of the data directory, where `id` is a digest of the canonical path. `state.json` holds the path, versions and comments. `blobs/<sha256>` holds contents once. There is no database migration.
 
-`version = {id, at, author:"user"|"astra"|"outside", note?, run?, thread?, digest, bytes}`. Opening records the current contents. An edit first records an outside change it finds. Up to 100 versions and 512 MiB per file are kept. The last version the user has reviewed is never dropped.
+`version = {id, at, author:"user"|"astra"|"outside", note?, run?, thread?, digest, bytes}`. Opening records the current contents. An edit first records an outside change it finds. Up to 100 versions and 512 MiB per file are kept. The last version the user has reviewed and the contents Helix has just replaced are never dropped, even over the limit.
 
 `comment = {id, at_place, quote?, text, author:"user"|"astra", at, state:"draft"|"sent"|"resolved", replies:[{author,text,at}], thread?}`
 
@@ -80,7 +81,7 @@ State lives in `documents/<id>/` of the data directory, where `id` is a digest o
 | `document.edit` | `{path, base, changes, thread?}` → `{document, versions}`. A `base` that is not the current version fails with `document changed`. |
 | `document.compare` | `{path, from, to?}` → `{differences, from, to}` |
 | `document.review` | `{path, version}` marks changes as kept. |
-| `document.restore` | `{path, version}` writes an earlier version as a new one. |
+| `document.restore` | `{path, version, base?}` writes an earlier version as a new one. A `base` that is not the current version fails with `document changed`. |
 | `document.comment` | `{path or url, title?, op:"add"|"edit"|"delete"|"resolve"|"reopen"|"sent", id?, ids?, at?, quote?, text?, thread?}` → `{comments}` |
 | `document.comments` | `{path or url}` → `{comments}` |
 | `document.search` | `{path, query, limit?}` → `{matches:[{at,text}]}` |

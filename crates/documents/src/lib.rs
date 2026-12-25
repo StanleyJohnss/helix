@@ -138,12 +138,14 @@ pub fn kind(path: &Path, bytes: &[u8]) -> Kind {
     let packed = [
         "docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "pptx", "pptm", "potx", "pdf",
     ];
-    if packed.contains(&extension.as_str()) || text::decode(bytes).is_none() {
+    if packed.contains(&extension.as_str()) {
         return Kind::Other;
     }
     match extension.as_str() {
-        "csv" | "tsv" => Kind::Csv,
-        _ => Kind::Text,
+        "csv" | "tsv" if text::delimited(bytes) => Kind::Csv,
+        "csv" | "tsv" => Kind::Other,
+        _ if text::decode(bytes).is_some() => Kind::Text,
+        _ => Kind::Other,
     }
 }
 

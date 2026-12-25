@@ -1,6 +1,9 @@
 #!/bin/sh
 # The viewer page against the real document service, on a private data folder.
-# Build the service with `cargo build --features fixture`.
+# Build the service with `scripts/build.sh --fixture --release`, then write the files
+# (standard library only, same bytes every run) and check:
+#   /usr/bin/python3 -B macos/Workspace/Tests/service-fixtures.py <folder>
+#   macos/Workspace/Tests/check-service.sh "$PWD/dist/.fixture.noindex/Helix Fixture.app/Contents/MacOS/helix-service" <folder>
 #   check-service.sh <helix-service> <folder with memo.docx, deck.pptx, notes.md, main.rs,
 #   budget.xlsx (sheet Data with 1500 numbered rows and a total) and people.csv> [render folder]
 set -eu

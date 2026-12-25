@@ -278,14 +278,20 @@ fn edit(
     })
 }
 
+/// A `base` must name the current version.
 fn restore(
     app: &Service,
     path: &Path,
+    base: Option<&str>,
     version: &str,
     mut stamp: Stamp,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Value> {
     locked(app, path, |doc, _| {
+        ensure!(
+            base.is_none_or(|base| doc.current().is_some_and(|v| v.id == base)),
+            "document changed since it was opened. Reload it and try again."
+        );
         let bytes = doc.bytes(version)?;
         stamp.note.get_or_insert(format!("Restored {version}"));
         let user = stamp.author == "user";
@@ -655,7 +661,9 @@ fn run(app: &Service, op: &str, args: &Value) -> Result<Value> {
                 author: "user",
                 ..Stamp::default()
             };
-            restore(app, &path, required(args, "version")?, stamp, &|| Ok(()))
+            let base = args["base"].as_str();
+            let version = required(args, "version")?;
+            restore(app, &path, base, version, stamp, &|| Ok(()))
         }
         "comment" => comment(app, args),
         "comments" => comments(app, None, args),

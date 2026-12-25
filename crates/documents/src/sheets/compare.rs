@@ -2,7 +2,7 @@
 use super::{
     book::{Book, Cell, Formula, Rect, Sheet, Val},
     changes,
-    model::{blank, describe, formula_of, place, value_json},
+    model::{blank, describe, place, value_json},
 };
 use crate::{Change, Difference};
 use serde_json::{Value, json};
@@ -85,8 +85,11 @@ fn differ(books: (&Book, &Book), sheets: (&Sheet, &Sheet)) -> Vec<Cellwise> {
         let text = |book: &Book, sheet: &Sheet, cell: Option<&Cell>| {
             cell.map(|c| describe(book, sheet, row, col, c))
         };
-        let formula =
-            |sheet: &Sheet, cell: Option<&Cell>| cell.and_then(|c| formula_of(sheet, row, col, c));
+        // As the file holds it, so that writing it back loses no prefix.
+        let formula = |sheet: &Sheet, cell: Option<&Cell>| {
+            let text = cell.and_then(|c| sheet.text_formula(row, col, c))?;
+            Some(format!("={text}"))
+        };
         let (old_text, new_text) = (text(before, sheets.0, old), text(after, sheets.1, new));
         let (old_f, new_f) = (formula(sheets.0, old), formula(sheets.1, new));
         let val = |c: Option<&Cell>| c.map(|c| (c.val.clone(), c.raw.clone()));

@@ -107,7 +107,8 @@ final class HelixCommentDraft {
 
     private var file: URL?
     private var saving: Task<Void, Never>?
-    private var watching: [AnyCancellable] = []
+    /// Closed tabs whose last edit is still being saved.
+    private var leaving: [HelixDocumentTab] = []
 
     static let recentLimit = 12
 
@@ -138,9 +139,9 @@ final class HelixCommentDraft {
         tab.mediaRoot = mediaRoot
         tab.thread = { [weak self] in self?.thread() }
         // Refused text is written down at once.
-        watching.append(tab.$held.dropFirst().sink { [weak self] _ in Task { self?.save() } })
+        tab.watching.append(tab.$held.dropFirst().sink { [weak self] _ in Task { self?.save() } })
         // A mint dot marks a background tab Astra changed.
-        watching.append(tab.$review.dropFirst().sink { [weak self, weak tab] review in
+        tab.watching.append(tab.$review.dropFirst().sink { [weak self, weak tab] review in
             guard let self, let tab, review?.comparing == false, self.selected !== tab else { return }
             self.fresh.insert(tab.id)
         })
@@ -212,9 +213,14 @@ final class HelixCommentDraft {
         let ids = strip(web)
         let next = HelixTabStrip.neighbor(ids, closing: tab.id)
         let index = ids.firstIndex(of: tab.id) ?? ids.count
+        leaving.append(tab)
         Task {
             await tab.commit()
-            guard tab.held != nil else { return tab.stop() }
+            leaving.removeAll { $0 === tab }
+            guard tab.held != nil else {
+                tab.stop()
+                return save()
+            }
             // The last edit was refused after the tab left the strip.
             if let other = document(at: tab.path) {
                 other.recover(tab.unsaved)
@@ -269,11 +275,11 @@ final class HelixCommentDraft {
         for tab in documents where tab.load == .ready && tab.kind != .artifact { Task { await tab.refreshComments() } }
     }
 
-    var hasPages: Bool { documents.contains { $0.page != nil } }
+    var hasPages: Bool { !leaving.isEmpty || documents.contains { $0.page != nil } }
 
     /// Saves what is being typed in any open document.
     func commit() async {
-        for tab in documents { await tab.commit() }
+        for tab in documents + leaving { await tab.commit() }
     }
 
     /// Restores the open documents and saves later changes under `root`.
@@ -305,8 +311,10 @@ final class HelixCommentDraft {
 
     func flush() {
         guard let file else { return }
-        let tabs = documents.filter { $0.kind != .artifact }.map { tab in
-            HelixWorkspaceState.Tab(path: tab.path, index: order.firstIndex(of: tab.id) ?? 0, location: tab.location,
+        // A closed tab comes back only with words that were not saved.
+        let kept = documents + leaving.filter { tab in tab.unsaved != nil && document(at: tab.path) == nil }
+        let tabs = kept.filter { $0.kind != .artifact }.map { tab in
+            HelixWorkspaceState.Tab(path: tab.path, index: order.firstIndex(of: tab.id) ?? order.count, location: tab.location,
                                     unsaved: tab.unsaved)
         }
         let state = HelixWorkspaceState(tabs: tabs, selected: selected?.kind == .artifact ? nil : selected?.path, recents: recents)

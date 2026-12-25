@@ -99,7 +99,11 @@ impl Call {
             out["at"] = json!(at.to_string());
         }
         let documents = &self.app.documents;
-        if documents.saw(&self.run.thread, &path, &digest(&bytes)) {
+        let digest = digest(&bytes);
+        if documents
+            .seen(&self.run.thread, &path)
+            .is_some_and(|seen| seen != digest)
+        {
             out["changed"] = json!(
                 "This file changed since you last read it. Locations you noted before may have moved."
             );
@@ -116,6 +120,8 @@ impl Call {
                 }
             }
         }
+        // Only what was returned counts as read.
+        documents.saw(&self.run.thread, &path, &digest);
         Ok(out)
     }
 
@@ -233,7 +239,8 @@ impl Call {
             .as_u64()
             .unwrap_or(MATCHES as u64)
             .clamp(1, 100) as usize;
-        let single = args["path"].is_string();
+        // `folder` and `paths` go before a path given with them.
+        let single = !args["folder"].is_string() && !args["paths"].is_array();
         let (files, mut skipped, mut partial) = if let Some(folder) = args["folder"].as_str() {
             let folder = resolve(&self.app, Some(&self.run.cwd), folder)?;
             ensure!(folder.is_dir(), "No folder at {}", folder.display());
@@ -268,16 +275,19 @@ impl Call {
                                 break;
                             };
                             let result = super::read(path).and_then(|bytes| {
-                                let documents = &self.app.documents;
-                                if documents.seen(&self.run.thread, path).is_none() {
-                                    documents.saw(&self.run.thread, path, &digest(&bytes));
-                                }
                                 // Folder searches pass over pictures and binaries.
                                 let kind = helix_documents::kind(path, &bytes);
                                 if !single && matches!(kind, Kind::Image | Kind::Other) {
                                     return Ok((Vec::new(), usize::MAX));
                                 }
-                                search_file(&self.app, path, &bytes, query, limit, &stop)
+                                let found =
+                                    search_file(&self.app, path, &bytes, query, limit, &stop)?;
+                                // Matches give Astra places it may edit by.
+                                let documents = &self.app.documents;
+                                if found.1 > 0 && documents.seen(&self.run.thread, path).is_none() {
+                                    documents.saw(&self.run.thread, path, &digest(&bytes));
+                                }
+                                Ok(found)
                             });
                             found.lock().push((index, result));
                         }
@@ -354,7 +364,6 @@ impl Call {
             !placed || seen.is_some(),
             "Read this document first, so the locations you use are current."
         );
-        let known = seen.is_none() || seen == super::read(&path).ok().map(|b| digest(&b));
         let reply = edit(
             &self.app,
             &path,
@@ -364,9 +373,16 @@ impl Call {
             self.stamp(note),
             &|| self.current(),
         )?;
-        // An unread change from outside stays unread.
-        if known {
-            self.saw(&path);
+        self.app.documents.reach("edited");
+        // An unread change from outside stays unread, also one made before or
+        // after this edit: judge by the versions, not by the file now.
+        let mut versions = reply["versions"].as_array().into_iter().flatten().rev();
+        let (written, edited) = (versions.next(), versions.next());
+        if let (Some(seen), Some(written), Some(edited)) = (seen, written, edited)
+            && edited["digest"] == seen.as_str()
+        {
+            let documents = &self.app.documents;
+            documents.saw(&self.run.thread, &path, s(&written["digest"]));
         }
         Ok(self.written(&path, &reply, changes.iter().find_map(|c| c.at.clone())))
     }
@@ -573,11 +589,12 @@ impl Call {
                 let reply = restore(
                     &self.app,
                     &path,
+                    None,
                     required(args, "version")?,
                     self.stamp(None),
                     &|| self.current(),
                 )?;
-                self.saw(&path);
+                // The restored text has not been read, so places need a read.
                 Ok(self.written(&path, &reply, None))
             }
             _ => bail!("Unknown document operation. See help for document."),

@@ -195,7 +195,6 @@ struct HelixPDFContainer: NSViewRepresentable {
             } else if let saved = HelixLocation(tab.location).page, let page = document.page(at: saved - 1) {
                 view.go(to: page)
             }
-            token = 0
             DispatchQueue.main.async { [weak self] in self?.pageChanged() }
         }
 
@@ -208,12 +207,17 @@ struct HelixPDFContainer: NSViewRepresentable {
         }
 
         /// Looks on the named page first: a search of a whole long document stops the window.
-        private func text(_ quote: String, on page: PDFPage?) -> PDFSelection? {
+        /// Words that moved are taken from the page closest to it.
+        private func text(_ quote: String, near location: HelixLocation) -> PDFSelection? {
             guard let document = view.document, !quote.isEmpty else { return nil }
-            let key = "\(page.map(document.index(for:)) ?? -1) \(quote)"
+            let page = page(of: location)
+            // The file may have had more pages.
+            let near = min(max(0, (location.page ?? 1) - 1), max(0, document.pageCount - 1))
+            let key = "\(page == nil ? -1 : 0) \(near) \(quote)"
             if let known = located[key] { return known }
+            func away(_ found: PDFSelection) -> Int { found.pages.first.map { abs(document.index(for: $0) - near) } ?? .max }
             let found = page.flatMap { Self.quote(quote, on: $0) }
-                ?? document.findString(String(quote.prefix(200)), withOptions: [.caseInsensitive]).first
+                ?? document.findString(String(quote.prefix(200)), withOptions: [.caseInsensitive]).min { away($0) < away($1) }
             located[key] = .some(found)
             return found
         }
@@ -239,7 +243,7 @@ struct HelixPDFContainer: NSViewRepresentable {
                 let page = page(of: location)
                 if let page, let rect = rect(of: location, on: page) {
                     add(page, rect, .square, Color.helixAmber, comment.id)
-                } else if let selection = text(comment.quote, on: page), let found = selection.pages.first {
+                } else if let selection = text(comment.quote, near: location), let found = selection.pages.first {
                     add(found, selection.bounds(for: found), .highlight, Color.helixAmber, comment.id)
                 }
             }
@@ -265,7 +269,7 @@ struct HelixPDFContainer: NSViewRepresentable {
             flash = []
             let location = HelixLocation(at)
             let page = page(of: location)
-            if let quote = location.text, let selection = text(quote, on: page) {
+            if let quote = location.text, let selection = text(quote, near: location) {
                 view.highlightedSelections = [selection]
                 view.go(to: selection)
                 return
