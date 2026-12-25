@@ -109,6 +109,8 @@ When Astra has changed an open file since the user last reviewed it, a bar says 
 
 If the user is busy in the panel, `show` adds the tab with a mint dot instead of switching to it.
 
+The six tabs used last keep their views, so switching between them redraws nothing. An older tab drops its view and keeps its place, zoom, sheet, selection and search for the next one. Typed words are saved first. A tab keeps its view while it holds words the file doesn't have, a PDF whose form was clicked or password entered, or a live page that was typed into.
+
 ## Viewer
 
 Word, Excel, PowerPoint, text, code, Markdown and images are drawn by one local page in `macos/Workspace/Viewer` without network access. PDF uses PDFKit. Live HTML files run in their own page with access to their folder. Other formats use Quick Look.

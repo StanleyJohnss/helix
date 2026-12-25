@@ -5,12 +5,16 @@ import SwiftUI
 final class HelixPDFView: PDFView {
     var picked: ((PDFPage, CGRect) -> Void)?
     var used: (() -> Void)?
+    /// A form field was clicked, so the document may hold what only it has.
+    var filled = false
     private var origin: (page: PDFPage, point: CGPoint)?
     private let band = CAShapeLayer()
 
     override func mouseDown(with event: NSEvent) {
         used?()
         let point = convert(event.locationInWindow, from: nil)
+        if let page = page(for: point, nearest: false),
+           page.annotation(at: convert(point, to: page))?.type == "Widget" { filled = true }
         guard event.modifierFlags.contains(.option), let page = page(for: point, nearest: false) else {
             super.mouseDown(with: event)
             return
@@ -64,42 +68,35 @@ final class HelixPDFView: PDFView {
 struct HelixPDFContainer: NSViewRepresentable {
     @ObservedObject var tab: HelixDocumentTab
 
-    func makeCoordinator() -> Coordinator { Coordinator(tab) }
+    func makeNSView(context: Context) -> HelixViewerHost { HelixViewerHost() }
 
-    func makeNSView(context: Context) -> NSStackView {
-        let coordinator = context.coordinator
-        let view = coordinator.view
-        view.autoScales = true
-        view.displayMode = .singlePageContinuous
-        view.displaysPageBreaks = true
-        view.backgroundColor = NSColor(Color.helixSidebar)
-        // Dropped files belong to the panel, not to PDFKit.
-        view.unregisterDraggedTypes()
-        let thumbnails = coordinator.thumbnails
-        thumbnails.pdfView = view
-        thumbnails.thumbnailSize = CGSize(width: 56, height: 74)
-        thumbnails.backgroundColor = NSColor(Color.helixSidebar)
-        thumbnails.widthAnchor.constraint(equalToConstant: 80).isActive = true
-        thumbnails.isHidden = true
-        let stack = NSStackView(views: [thumbnails, view])
-        stack.spacing = 0
-        stack.distribution = .fill
-        coordinator.watch()
-        coordinator.update()
-        return stack
+    func updateNSView(_ host: HelixViewerHost, context: Context) {
+        let viewer = tab.retained { Viewer(tab) }
+        host.show(viewer.content) { [weak viewer] in viewer?.restore() }
+        viewer.view.backgroundColor = NSColor(Color.helixSidebar)
+        viewer.update()
     }
 
-    func updateNSView(_ view: NSStackView, context: Context) {
-        context.coordinator.view.backgroundColor = NSColor(Color.helixSidebar)
-        context.coordinator.update()
-    }
+    static func dismantleNSView(_ host: HelixViewerHost, coordinator: ()) { host.clear() }
 
-    static func dismantleNSView(_ view: NSStackView, coordinator: Coordinator) { coordinator.close() }
+    @MainActor final class Viewer: NSObject, HelixRetainedViewer {
+        /// What an evicted viewer showed.
+        private struct Saved {
+            var place: (page: Int, point: CGPoint)?
+            /// The exact scroll, which holds while the view keeps its size.
+            var scroll: (origin: CGPoint, size: CGSize)?
+            var scale: CGFloat?
+            var selection: [(page: Int, range: NSRange)]
+            var query: String
+            var match: Int
+            var token: Int
+        }
 
-    @MainActor final class Coordinator: NSObject, HelixDocumentViewer {
         let tab: HelixDocumentTab
         let view = HelixPDFView()
         let thumbnails = PDFThumbnailView()
+        let content: NSView
+        private var restoring: Saved?
         private var observers: [NSObjectProtocol] = []
         private var revision = -1
         private var token = 0
@@ -114,14 +111,91 @@ struct HelixPDFContainer: NSViewRepresentable {
 
         init(_ tab: HelixDocumentTab) {
             self.tab = tab
+            view.autoScales = true
+            view.displayMode = .singlePageContinuous
+            view.displaysPageBreaks = true
+            view.backgroundColor = NSColor(Color.helixSidebar)
+            // Dropped files belong to the panel, not to PDFKit.
+            view.unregisterDraggedTypes()
+            thumbnails.pdfView = view
+            thumbnails.thumbnailSize = CGSize(width: 56, height: 74)
+            thumbnails.backgroundColor = NSColor(Color.helixSidebar)
+            thumbnails.widthAnchor.constraint(equalToConstant: 80).isActive = true
+            thumbnails.isHidden = true
+            let stack = NSStackView(views: [thumbnails, view])
+            stack.spacing = 0
+            stack.distribution = .fill
+            stack.frame = NSRect(x: 0, y: 0, width: 400, height: 500)
+            content = stack
             super.init()
+            restoring = tab.kept as? Saved
+            token = restoring?.token ?? 0
+            watch()
         }
+
+        private var clip: NSClipView? { view.documentView?.enclosingScrollView?.contentView }
+
+        func save() async -> Any? {
+            // An unlocked document would ask for its password again, and typed
+            // fields exist only here.
+            if view.filled || view.document?.isEncrypted == true && view.document?.isLocked == false { return nil }
+            // A viewer that never got its size has not shown the earlier one.
+            if let restoring { return restoring }
+            var place: (Int, CGPoint)?
+            if let document = view.document, let destination = view.currentDestination, let page = destination.page {
+                place = (document.index(for: page), destination.point)
+            }
+            var selection: [(Int, NSRange)] = []
+            if let document = view.document, let current = view.currentSelection {
+                for page in current.pages {
+                    for index in 0..<current.numberOfTextRanges(on: page) {
+                        selection.append((document.index(for: page), current.range(at: index, on: page)))
+                    }
+                }
+            }
+            return Saved(place: place, scroll: clip.map { ($0.bounds.origin, view.bounds.size) }, scale: view.autoScales ? nil : view.scaleFactor, selection: selection,
+                         query: query, match: match, token: token)
+        }
+
+        /// Puts back what an earlier viewer of this tab showed, once there is room for it.
+        func restore() {
+            guard let saved = restoring, let document = view.document, !document.isLocked else { return }
+            restoring = nil
+            if let scale = saved.scale {
+                view.autoScales = false
+                view.scaleFactor = scale
+            }
+            view.layoutDocumentView()
+            if let place = saved.place, let page = document.page(at: place.page) {
+                view.go(to: PDFDestination(page: page, at: place.point))
+            }
+            if let scroll = saved.scroll, scroll.size == view.bounds.size, let clip {
+                clip.scroll(to: scroll.origin)
+                clip.enclosingScrollView?.reflectScrolledClipView(clip)
+            }
+            if !saved.selection.isEmpty {
+                let selection = PDFSelection(document: document)
+                for part in saved.selection {
+                    if let found = document.page(at: part.page)?.selection(for: part.range) { selection.add(found) }
+                }
+                view.setCurrentSelection(selection, animate: false)
+            }
+            guard !saved.query.isEmpty else { return }
+            Task {
+                let found = await Self.search(document, saved.query)
+                guard view.document === document, query.isEmpty, tab.finding else { return }
+                (query, matches, match) = (saved.query, found, min(saved.match, max(0, found.count - 1)))
+                view.highlightedSelections = found.isEmpty ? nil : found
+            }
+        }
+
+        func commit() async {}
 
         func watch() {
             tab.viewer = self
             view.picked = { [weak self] page, rect in self?.picked(page, rect) }
             let center = NotificationCenter.default
-            func on(_ name: Notification.Name, _ action: @escaping @MainActor (Coordinator, Notification) -> Void) {
+            func on(_ name: Notification.Name, _ action: @escaping @MainActor (Viewer, Notification) -> Void) {
                 observers.append(center.addObserver(forName: name, object: view, queue: .main) { [weak self] note in
                     MainActor.assumeIsolated { if let self { action(self, note) } }
                 })
@@ -159,6 +233,8 @@ struct HelixPDFContainer: NSViewRepresentable {
             observers.forEach(NotificationCenter.default.removeObserver)
             observers = []
             if tab.viewer === self { tab.viewer = nil }
+            thumbnails.pdfView = nil
+            content.removeFromSuperview()
         }
 
         func update() {
@@ -168,6 +244,9 @@ struct HelixPDFContainer: NSViewRepresentable {
             if comments != marked || (tab.review?.places ?? []) != changes { mark(comments) }
             if let reveal = tab.reveal, reveal.token != token, view.document?.isLocked == false {
                 token = reveal.token
+                // A place asked for now comes before the one to restore.
+                restoring?.place = nil
+                restoring?.scroll = nil
                 show(reveal.at)
             }
         }
@@ -183,6 +262,7 @@ struct HelixPDFContainer: NSViewRepresentable {
             }
             view.document?.cancelFindString()
             view.document = document
+            view.filled = false
             marked = []
             changes = []
             notes = []

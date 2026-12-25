@@ -162,7 +162,11 @@ const V = {
     V.commit()
     V.later = null
     const focus = again ? V.focused() : null
-    const kept = again && !options.at ? V.view.keep?.() ?? { top: V.stage.scrollTop, left: V.stage.scrollLeft } : null
+    // What an evicted page of this tab showed.
+    const saved = options.saved
+    if (options.scale) V.scale = options.scale === 1 ? null : options.scale
+    const kept = saved ? saved.view ?? null
+      : again && !options.at ? V.view.keep?.() ?? { top: V.stage.scrollTop, left: V.stage.scrollLeft } : null
     V.editor?.cancel()
     V.view?.close?.()
     V.model = model
@@ -184,6 +188,7 @@ const V = {
     V.comments = options.comments ?? (again ? V.comments : [])
     if (!again) V.differences = []
     V.mark()
+    if (saved) V.restore(saved)
     if (options.at) V.show(options.at)
     else if (kept && !V.view.keep) V.stage.scrollTo({ top: kept.top, left: kept.left, behavior: 'instant' })
     focus?.()
@@ -206,6 +211,98 @@ const V = {
   commit() {
     V.editor?.commit()
     V.view?.commit?.()
+  },
+
+  // MARK: Eviction
+
+  /// Saves typed words and describes what is on screen, for a later page of
+  /// the same tab. Null while something here can't be described.
+  snapshot() {
+    V.commit()
+    if (V.editor || V.view?.editing || V.view?.waiters?.length) return null
+    if (!V.view) return {}
+    const path = node => {
+      const steps = []
+      for (let at = node; at !== V.stage; at = at.parentNode) steps.unshift(Array.prototype.indexOf.call(at.parentNode.childNodes, at))
+      return steps
+    }
+    const found = V.view.found ?? V.found
+    const out = {
+      view: V.view.keep?.(), top: V.stage.scrollTop, left: V.stage.scrollLeft, selected: !!V.selected,
+      found: found && { query: found.query, index: found.index }
+    }
+    // The first thing at the top edge: heights above it may be estimates.
+    const stage = V.stage.getBoundingClientRect()
+    const first = document.elementFromPoint(stage.left + stage.width / 2, stage.top + 8)
+    if (first && first !== V.stage && V.stage.contains(first) && !first.closest('.grid')) {
+      out.anchor = { path: path(first), offset: first.getBoundingClientRect().top - stage.top }
+    }
+    const range = getSelection()
+    if (range.rangeCount && !range.isCollapsed && V.stage.contains(range.anchorNode) && V.stage.contains(range.focusNode)) {
+      out.range = [path(range.anchorNode), range.anchorOffset, path(range.focusNode), range.focusOffset]
+    }
+    const field = V.view.field
+    if (field && field === document.activeElement) out.field = [field.selectionStart, field.selectionEnd]
+    if (V.view.picked?.isConnected) out.picked = path(V.view.picked)
+    if (V.view.area) out.area = V.view.area
+    return out
+  },
+
+  restore(saved) {
+    const at = steps => steps.reduce((node, i) => node?.childNodes[i], V.stage)
+    let moved = false
+    const stop = () => { moved = true }
+    for (const name of ['wheel', 'pointerdown', 'keydown']) document.addEventListener(name, stop, { once: true, capture: true })
+    // Again once pictures have their size, unless the reader has moved on.
+    const scroll = () => {
+      if (moved) return
+      V.stage.scrollTo({ top: saved.top, left: saved.left, behavior: 'instant' })
+      const node = saved.anchor && at(saved.anchor.path)
+      if (node?.getBoundingClientRect) {
+        V.stage.scrollTop += node.getBoundingClientRect().top - V.stage.getBoundingClientRect().top - saved.anchor.offset
+      }
+    }
+    const area = () => {
+      if (!saved.area) return
+      V.view.area = saved.area
+      V.view.draw()
+      if (saved.selected) V.view.cleared()
+    }
+    if (saved.found && V.view.refind) V.view.refind(saved.found.query, saved.found.index)
+    else if (saved.found?.query) {
+      const ranges = V.matches(saved.found.query)
+      V.found = { query: saved.found.query, ranges, index: Math.min(saved.found.index, ranges.length - 1) }
+      if (ranges.length) {
+        CSS.highlights.set('found', new Highlight(...ranges))
+        if (V.found.index >= 0) CSS.highlights.set('current', Object.assign(new Highlight(ranges[V.found.index]), { priority: 1 }))
+      }
+    }
+    if (saved.field && V.view.field) {
+      V.view.field.focus({ preventScroll: true })
+      V.view.field.setSelectionRange(...saved.field)
+      if (saved.selected) V.view.cleared?.()
+    }
+    if (saved.range) {
+      const [a, from, b, to] = saved.range
+      const start = at(a), end = at(b)
+      if (start && end) {
+        try { getSelection().setBaseAndExtent(start, from, end, to) } catch { /* The words have changed. */ }
+      }
+    }
+    const picked = saved.picked && at(saved.picked)
+    if (picked) {
+      V.view.picked = picked
+      picked.classList.add('picked')
+      if (saved.selected) V.view.cleared()
+    }
+    scroll()
+    area()
+    for (const image of V.stage.querySelectorAll('img')) {
+      if (!image.complete) image.addEventListener('load', () => { scroll(); area() }, { once: true })
+    }
+    setTimeout(scroll, 60)
+    // A sheet names its cell again, also when the bar had been closed.
+    if (!saved.selected) V.select(null)
   },
 
   /// Runs a load that waited for an editor to close.
@@ -602,7 +699,8 @@ window.workspace = {
   find: (query, step) => V.find(query, step),
   zoom: scale => V.zoom(scale),
   cells: (sheet, payload) => V.view?.cells?.(sheet, payload),
-  commit: () => V.commit()
+  commit: () => V.commit(),
+  snapshot: () => V.snapshot()
 }
 
 document.addEventListener('focusin', () => V.editingChanged())

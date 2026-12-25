@@ -53,10 +53,16 @@ struct HelixVersionList: View {
 
 private struct HelixFindBar: View {
     @ObservedObject var tab: HelixDocumentTab
-    @State private var query = ""
+    @State private var query: String
     @FocusState private var focused: Bool
 
+    init(tab: HelixDocumentTab) {
+        self.tab = tab
+        _query = State(initialValue: tab.query)
+    }
+
     private func close() {
+        tab.query = ""
         tab.find("", step: 1)
         tab.finding = false
     }
@@ -66,7 +72,10 @@ private struct HelixFindBar: View {
             TextField("Find in document", text: $query)
                 .textFieldStyle(.plain).focused($focused)
                 .onSubmit { tab.find(query, step: NSApp.currentEvent?.modifierFlags.contains(.shift) == true ? -1 : 1) }
-                .onChange(of: query) { tab.find(query, step: 1) }
+                .onChange(of: query) {
+                    tab.query = query
+                    tab.find(query, step: 1)
+                }
                 .onExitCommand(perform: close)
             Text(tab.found).font(.system(size: 11)).foregroundStyle(Color.helixMuted)
             HelixIconButton("chevron.up", "Previous match", size: 24) { tab.find(query, step: -1) }
@@ -283,7 +292,7 @@ struct HelixDocumentView: View {
         case .html:
             if tab.source { HelixSourceView(tab: tab).id(tab.id) }
             else { HelixLiveHTML(tab: tab, openLink: openLink).id(tab.id) }
-        case .other: HelixQuickLook(url: tab.url, revision: tab.revision).id(tab.id)
+        case .other: HelixQuickLook(tab: tab).id(tab.id)
         case .artifact: EmptyView()
         }
     }

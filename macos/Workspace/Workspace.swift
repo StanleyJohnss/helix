@@ -111,6 +111,11 @@ final class HelixCommentDraft {
     private var leaving: [HelixDocumentTab] = []
 
     static let recentLimit = 12
+    /// How many tabs keep their views. Each web view is a process of its own.
+    static let liveLimit = 6
+    /// Tabs by last use, oldest first.
+    private var used: [HelixDocumentTab] = []
+    private var trimming = false
 
     // MARK: Tabs
 
@@ -138,6 +143,11 @@ final class HelixCommentDraft {
         tab.service = service
         tab.mediaRoot = mediaRoot
         tab.thread = { [weak self] in self?.thread() }
+        tab.opened = { [weak self, weak tab] in
+            guard let self, let tab, self.documents.contains(where: { $0 === tab }) else { return }
+            if !self.used.contains(where: { $0 === tab }) { self.used.append(tab) }
+            Task { await self.trim() }
+        }
         // Refused text is written down at once.
         tab.watching.append(tab.$held.dropFirst().sink { [weak self] _ in Task { self?.save() } })
         // A mint dot marks a background tab Astra changed.
@@ -177,11 +187,30 @@ final class HelixCommentDraft {
             if let tab, tab.load == .ready, tab.kind != .artifact { Task { await tab.refreshComments() } }
         }
         if let tab {
+            touch(tab)
             fresh.remove(tab.id)
             tab.start()
             if let at = waiting.removeValue(forKey: tab.id) { tab.go(to: at) }
         }
         save()
+    }
+
+    private func touch(_ tab: HelixDocumentTab) {
+        used.removeAll { $0 === tab }
+        used.append(tab)
+    }
+
+    /// Evicts the views of the tabs used longest ago. One that holds what can't
+    /// be saved stays, however many there are.
+    private func trim() async {
+        guard !trimming else { return }
+        trimming = true
+        defer { trimming = false }
+        var pinned: Set<String> = []
+        while used.filter({ $0.page != nil }).count > Self.liveLimit,
+              let tab = used.first(where: { $0.page != nil && $0 !== selected && !pinned.contains($0.id) }) {
+            if await !tab.park(while: { self.selected !== tab }) { pinned.insert(tab.id) }
+        }
     }
 
     /// Web tabs take their place in the strip as they open.
@@ -233,11 +262,13 @@ final class HelixCommentDraft {
         }
         if tab.kind != .artifact { note(tab.path) }
         documents.removeAll { $0 === tab }
+        used.removeAll { $0 === tab }
         order = ids.filter { $0 != tab.id }
         fresh.remove(tab.id)
         waiting[tab.id] = nil
         if selected === tab {
             selected = documents.first { $0.id == next }
+            selected.map(touch)
             selected?.start()
         }
         save()
@@ -275,7 +306,7 @@ final class HelixCommentDraft {
         for tab in documents where tab.load == .ready && tab.kind != .artifact { Task { await tab.refreshComments() } }
     }
 
-    var hasPages: Bool { !leaving.isEmpty || documents.contains { $0.page != nil } }
+    var hasPages: Bool { !leaving.isEmpty || documents.contains { $0.page is HelixPageViewer } }
 
     /// Saves what is being typed in any open document.
     func commit() async {

@@ -1086,7 +1086,8 @@ private struct Failure: LocalizedError {
             ("cells", { try await cellValues(folder) }), ("blocks", { try await copiedCells(folder) }),
             ("pdf", { try await changedPDF(folder) }), ("image", { try await changedImage(folder) }),
             ("comments", { try await refusedComment(folder) }), ("closing", { try await closing(folder) }),
-            ("released", { try await released(folder) })
+            ("released", { try await released(folder) }), ("switching", { try await switching(folder) }),
+            ("eviction", { try await eviction(folder) })
         ]
         for (name, check) in cases {
             do { try await check() } catch { failures.append(name + ": " + error.localizedDescription) }
@@ -1169,6 +1170,232 @@ private struct Failure: LocalizedError {
         for _ in 0..<80 where left().tabs + left().pages > 0 { try await Task.sleep(for: .milliseconds(50)) }
         if count > 6 { print("after \(count) closed tabs:", left()) }
         try require(subscriptions.count == 2 * count && left() == (0, 0, 0), "after \(count) closed tabs \(left())")
+    }
+
+    /// What the panel shows: the selected tab, made anew by SwiftUI on every switch.
+    struct Desk: View {
+        @ObservedObject var workspace: HelixWorkspace
+        var body: some View {
+            VStack(spacing: 0) {
+                if let tab = workspace.selected {
+                    HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }).id(tab.id)
+                }
+            }
+        }
+    }
+
+    /// Going back to a tab shows the view it had, with what only that view holds.
+    fileprivate static func switching(_ folder: URL) async throws {
+        let text = folder.appendingPathComponent("kept.txt"), paper = folder.appendingPathComponent("kept.pdf")
+        let live = folder.appendingPathComponent("kept.html")
+        try Data("x".utf8).write(to: text)
+        pdf(paper)
+        try Data("<p>Counter</p>".utf8).write(to: live)
+        let service = Service()
+        service.reply = { _, _ in
+            ["document": ["id": "d", "version": "1", "editable": true],
+             "model": ["kind": "text", "language": "plaintext", "text": "one"]]
+        }
+        let workspace = HelixWorkspace()
+        workspace.service = service
+        let window = host(Desk(workspace: workspace))
+        var tabs: [HelixDocumentTab] = []
+        defer { window.close(); tabs.forEach { $0.stop() } }
+        func shown() -> NSView? {
+            find(PDFView.self, in: window.contentView!) ?? find(WKWebView.self, in: window.contentView!)
+        }
+        var views: [NSView] = []
+        for file in [text, paper, live] {
+            let tab = workspace.open(HelixDocumentAddress(path: file.path))
+            tabs.append(tab)
+            await tab.settled()
+            try await wait("no view for \(tab.name)") {
+                guard let view = shown() else { return false }
+                if let view = view as? PDFView { return view.document != nil }
+                return (view as! WKWebView).accessibilityLabel() == tab.name && !(view as! WKWebView).isLoading
+            }
+            views.append(shown()!)
+        }
+        try await run(views[2] as! WKWebView, "window.count = 7")
+        let paged = views[1] as! PDFView
+        paged.go(to: paged.document!.page(at: 2)!)
+        paged.setCurrentSelection(paged.document!.page(at: 2)!.selection(for: NSRange(location: 0, length: 9)), animate: false)
+        for (index, tab) in tabs.enumerated() {
+            workspace.select(tab)
+            try await wait("\(tab.name) did not come back") { shown()?.window != nil && (index != 1 || shown() is PDFView) }
+            try await Task.sleep(for: .milliseconds(100))
+            try require(shown() === views[index], "\(tab.name) was built again")
+        }
+        try require(try await run(views[2] as! WKWebView, "return window.count") as? Int == 7, "the live page was loaded again")
+        try require(tabs[1].position == "Page 3 of 3", "the PDF moved to \(tabs[1].position)")
+        try require(paged.currentSelection?.string?.isEmpty == false && tabs[1].selection != nil, "the PDF selection went")
+    }
+
+    /// Views of tabs used longest ago are dropped. They come back as they were,
+    /// and a tab that would lose something keeps its view.
+    fileprivate static func eviction(_ folder: URL) async throws {
+        final class Held { weak var value: AnyObject?; init(_ value: AnyObject) { self.value = value } }
+        let lines = (1...400).map { "line \($0) of the report" }.joined(separator: "\n")
+        let cells = ["A1": ["v": "first", "t": "s", "text": "first"], "B7": ["v": "seven", "t": "s", "text": "seven"]]
+        let models: [String: [String: Any]] = [
+            "read.txt": ["kind": "text", "language": "plaintext", "text": lines],
+            "typed.txt": ["kind": "text", "language": "plaintext", "text": "one\ntwo"],
+            "refused.txt": ["kind": "text", "language": "plaintext", "text": "one"],
+            "book.xlsx": ["kind": "xlsx", "styles": [[String: Any]](), "sheets": [
+                ["name": "First", "rows": 3, "cols": 2, "cells": [String: Any]()],
+                ["name": "Data", "rows": 300, "cols": 4, "cells": cells]]]
+        ]
+        let service = Service()
+        service.reply = { cmd, args in
+            let path = args["path"] as? String ?? ""
+            let name = (path as NSString).lastPathComponent
+            if cmd == "document.edit" && name == "refused.txt" { throw Failure(errorDescription: "disk is full") }
+            return ["document": ["id": "d", "version": cmd == "document.edit" ? "2" : "1", "editable": true],
+                    "model": models[name] ?? ["kind": "text", "language": "plaintext", "text": "filler"]]
+        }
+        let workspace = HelixWorkspace()
+        workspace.service = service
+        let window = host(Desk(workspace: workspace))
+        var tabs: [HelixDocumentTab] = []
+        defer { window.close(); tabs.forEach { $0.stop() } }
+        func web() -> WKWebView? { find(WKWebView.self, in: window.contentView!) }
+        func open(_ name: String, _ body: String? = "x") async throws -> HelixDocumentTab {
+            let file = folder.appendingPathComponent(name)
+            if let body { try Data(body.utf8).write(to: file) } else { pdf(file) }
+            let tab = workspace.open(HelixDocumentAddress(path: file.path))
+            tabs.append(tab)
+            await tab.settled()
+            return tab
+        }
+        func page(_ tab: HelixDocumentTab) async throws -> WKWebView {
+            try await wait("\(tab.name) has no page") {
+                web()?.accessibilityLabel() == tab.name && web()?.isLoading == false
+            }
+            if tab.kind == .page {
+                try await wait("\(tab.name) stayed empty") { !tab.position.isEmpty }
+                try await Task.sleep(for: .milliseconds(150))
+            }
+            return web()!
+        }
+
+        // A file read halfway, searched and zoomed.
+        let read = try await open("read.txt")
+        var view = try await page(read)
+        read.viewer?.zoom(1)
+        read.finding = true
+        read.query = "of the"
+        read.find("of the", step: 1)
+        try await wait("find") { !read.found.isEmpty }
+        try await Task.sleep(for: .milliseconds(300))
+        try await run(view, """
+            const field = V.view.field, start = field.value.indexOf('line 120 ')
+            field.focus({ preventScroll: true })
+            field.setSelectionRange(start, start + 8)
+            V.stage.scrollTop = 2000
+            """)
+        let top = try await run(view, "return V.stage.scrollTop") as? Double ?? 0
+        try require(top > 1000, "did not scroll: \(top)")
+        try await wait("selected \(String(describing: read.selection))") { read.selection?.text == "line 120" }
+        let found = read.found
+        var gone = [Held(view)]
+
+        // Words still in the field.
+        let typed = try await open("typed.txt")
+        view = try await page(typed)
+        try await run(view, """
+            const field = document.querySelector('textarea')
+            field.focus()
+            field.value = 'one\\nunsaved words'
+            field.dispatchEvent(new Event('input'))
+            """)
+        gone.append(Held(view))
+
+        // A second sheet with a cell chosen.
+        let book = try await open("book.xlsx")
+        view = try await page(book)
+        book.go(to: "cells=Data!B7")
+        try await wait("sheet \(book.position)") { book.position == "Data · B7" }
+        gone.append(Held(view))
+
+        // A PDF on its last page, zoomed, with words picked.
+        let paper = try await open("read.pdf", nil)
+        try await wait("PDF view") { find(PDFView.self, in: window.contentView!)?.document != nil }
+        var sheet: PDFView! = find(PDFView.self, in: window.contentView!)
+        sheet.autoScales = false
+        sheet.scaleFactor = 1.5
+        sheet.go(to: sheet.document!.page(at: 2)!)
+        try await wait("last page") { paper.position == "Page 3 of 3" }
+        sheet.setCurrentSelection(sheet.document!.page(at: 2)!.selection(for: NSRange(location: 0, length: 9)), animate: false)
+        let picked = sheet.currentSelection?.string
+        let point = sheet.currentDestination!.point
+        let documents = [Held(sheet), Held(sheet.document!)]
+        sheet = nil
+
+        // A live page scrolled down, and one with words typed into it.
+        let long = try await open("long.html", "<div style='height:3000px'>top</div>")
+        view = try await page(long)
+        try await run(view, "scrollTo(0, 900)")
+        gone.append(Held(view))
+        let form = try await open("form.html", "<input id=name>")
+        view = try await page(form)
+        try await run(view, """
+            const input = document.getElementById('name')
+            input.value = 'Anna'
+            input.dispatchEvent(new Event('input', { bubbles: true }))
+            """)
+        let filled = view
+
+        // A refused edit is only here.
+        let refused = try await open("refused.txt")
+        _ = try await page(refused)
+        refused.edit([["at": "line=1", "text": "kept words"]])
+        try await wait("refused") { refused.held != nil }
+
+        for index in 1...HelixWorkspace.liveLimit { _ = try await page(try await open("more\(index).txt")) }
+        let evicted = [read, typed, book, paper, long]
+        try await wait("views stayed: \(tabs.filter { $0.page != nil }.map(\.name))") { evicted.allSatisfy { $0.page == nil } }
+        try require(form.page != nil && refused.page != nil, "a tab with words of its own was evicted")
+        try require(tabs.filter { $0.page != nil }.count == HelixWorkspace.liveLimit, "kept \(tabs.filter { $0.page != nil }.count)")
+        try await wait("views were not released \(gone.map { $0.value != nil }) \(documents.map { $0.value != nil })") {
+            (gone + documents).allSatisfy { $0.value == nil }
+        }
+        try require(service.changes.contains { "\($0)".contains("unsaved words") },
+                    "typed words were lost: \(service.changes)")
+
+        workspace.select(read)
+        view = try await page(read)
+        try await Task.sleep(for: .milliseconds(400))
+        let state = try await run(view, """
+            const field = V.view.field
+            return [V.stage.scrollTop, V.scale, field.value.slice(field.selectionStart, field.selectionEnd),
+                CSS.highlights.get('found')?.size ?? 0]
+            """) as? [Any] ?? []
+        try require(state.count == 4 && abs((state[0] as? Double ?? 0) - top) < 2, "scroll \(state) wanted \(top)")
+        try require(abs((state[1] as? Double ?? 0) - 1.1) < 0.01, "zoom \(state)")
+        try require(state[2] as? String == "line 120" && read.selection?.text == "line 120", "selection \(state) \(String(describing: read.selection))")
+        try require(state[3] as? Int == 400 && read.found == found && read.query == "of the" && read.finding,
+                    "search \(state) \(read.found) was \(found)")
+
+        workspace.select(book)
+        _ = try await page(book)
+        try await wait("sheet came back at \(book.position)") { book.position == "Data · B7" }
+
+        workspace.select(paper)
+        try await wait("PDF came back") { find(PDFView.self, in: window.contentView!)?.document != nil }
+        sheet = find(PDFView.self, in: window.contentView!)!
+        try await wait("PDF place \(paper.position) \(sheet.scaleFactor)") {
+            paper.position == "Page 3 of 3" && abs(sheet.scaleFactor - 1.5) < 0.01
+        }
+        try await wait("PDF selection") { sheet.currentSelection?.string == picked && paper.selection?.text.isEmpty == false }
+        try require(abs(sheet.currentDestination!.point.y - point.y) < 2, "PDF point \(sheet.currentDestination!.point) was \(point)")
+
+        workspace.select(long)
+        view = try await page(long)
+        try await wait("live page came back at the top") { (try? await run(view, "return scrollY")) as? Double == 900 }
+
+        workspace.select(form)
+        try require(try await run(filled, "return document.getElementById('name').value") as? String == "Anna", "the form was emptied")
+        try require(refused.heldText == "kept words", "held words")
     }
 
     /// Notes and pictures stay whole while the words around them are edited, and are sent by their marks.

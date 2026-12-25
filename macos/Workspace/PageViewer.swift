@@ -117,16 +117,18 @@ struct HelixPageContainer: NSViewRepresentable {
                                 reduceMotion: reduceMotion, size: type.size)
     }
 
-    func makeNSView(context: Context) -> NSView { NSView() }
+    func makeNSView(context: Context) -> HelixViewerHost { HelixViewerHost() }
 
-    func updateNSView(_ host: NSView, context: Context) {
-        let page = tab.page as? HelixPageViewer ?? HelixPageViewer(tab)
+    func updateNSView(_ host: HelixViewerHost, context: Context) {
+        let page = tab.retained { HelixPageViewer(tab) }
         page.workspace = workspace
         page.openLink = openLink
         page.comment = comment
-        page.attach(to: host)
+        host.show(page.content)
         page.update(theme)
     }
+
+    static func dismantleNSView(_ host: HelixViewerHost, coordinator: ()) { host.clear() }
 
     /// No request may leave the Mac. Only the two scheme hosts load.
     static let rules = """
@@ -139,7 +141,17 @@ struct HelixPageContainer: NSViewRepresentable {
 
 /// One web view per tab. It outlives the SwiftUI views so the page keeps its
 /// scroll, sheet, selection and half typed edit while another tab is shown.
-@MainActor final class HelixPageViewer: NSObject, WKNavigationDelegate, HelixDocumentViewer {
+@MainActor final class HelixPageViewer: NSObject, WKNavigationDelegate, HelixRetainedViewer {
+    /// What an evicted page showed, as the page itself describes it.
+    private struct Saved {
+        var page: [String: Any]
+        var scale: Double
+        var token: Int
+    }
+
+    let content: NSView = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 500))
+    /// What an earlier page of this tab showed, until this one has it.
+    private var restoring: Saved?
     var workspace: HelixWorkspace?
     var openLink: (URL) -> Void = { _ in }
     var comment: (HelixSelection) -> Void = { _ in }
@@ -161,16 +173,14 @@ struct HelixPageContainer: NSViewRepresentable {
     init(_ tab: HelixDocumentTab) {
         self.tab = tab
         super.init()
-        web = make()
-        tab.page = self
-        tab.viewer = self
-    }
-
-    func attach(to host: NSView) {
-        guard let web, web.superview !== host else { return }
-        web.frame = host.bounds
+        restoring = tab.kept as? Saved
+        if let restoring { (scale, token) = (restoring.scale, restoring.token) }
+        let web = make()
+        web.frame = content.bounds
         web.autoresizingMask = [.width, .height]
-        host.addSubview(web)
+        content.addSubview(web)
+        self.web = web
+        tab.viewer = self
     }
 
     private func make() -> WKWebView {
@@ -214,21 +224,34 @@ struct HelixPageContainer: NSViewRepresentable {
     /// Applies a pending edit and returns once it has arrived. A page that is
     /// stuck must not hold up closing a tab or quitting.
     func commit() async {
-        guard ready, let web else { return }
-        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            var waiting: CheckedContinuation<Void, Never>? = done
-            let finish = { @MainActor in
-                waiting?.resume()
+        guard ready else { return }
+        _ = await ask("workspace.commit()")
+    }
+
+    /// The script's answer, or nil when the page gives none in time.
+    private func ask(_ source: String) async -> Any? {
+        guard let web else { return nil }
+        return await withCheckedContinuation { (done: CheckedContinuation<Any?, Never>) in
+            var waiting: CheckedContinuation<Any?, Never>? = done
+            let finish: @MainActor (Any?) -> Void = { answer in
+                waiting?.resume(returning: answer)
                 waiting = nil
             }
-            web.callAsyncJavaScript("workspace.commit()", arguments: [:], in: nil, in: .page) { _ in
-                MainActor.assumeIsolated { finish() }
+            web.callAsyncJavaScript(source, arguments: [:], in: nil, in: .page) { result in
+                MainActor.assumeIsolated { finish(try? result.get()) }
             }
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(2))
-                finish()
+                finish(nil)
             }
         }
+    }
+
+    func save() async -> Any? {
+        // A page that has shown nothing yet has nothing to lose.
+        guard loaded else { return restoring ?? Saved(page: [:], scale: scale, token: token) }
+        guard let page = await ask("return workspace.snapshot()") as? [String: Any] else { return nil }
+        return Saved(page: page, scale: scale, token: token)
     }
 
     private func call(_ source: String, _ arguments: [String: Any]) {
@@ -248,14 +271,20 @@ struct HelixPageContainer: NSViewRepresentable {
                 redrawn = tab.failures
                 options["reset"] = true
             }
+            if let restoring, !restoring.page.isEmpty {
+                options["saved"] = restoring.page
+                options["scale"] = restoring.scale
+            }
             if let reveal = tab.reveal, reveal.token != token {
                 options["at"] = reveal.at
-            } else if !loaded && !tab.location.isEmpty {
+            } else if !loaded && options["saved"] == nil && !tab.location.isEmpty {
                 // A restored position is where the reader was, not a request for the source.
                 options["at"] = tab.location
                 options["source"] = false
             }
             call("workspace.load(model, options)", ["model": model, "options": options])
+            let restored = restoring != nil
+            restoring = nil
             loaded = true
             sent = theme as NSDictionary
             comments = tab.comments
@@ -265,7 +294,7 @@ struct HelixPageContainer: NSViewRepresentable {
                 changes = review.places
                 call("workspace.changes(list)", ["list": review.differences])
             }
-            if scale != 1 { call("workspace.zoom(scale)", ["scale": scale]) }
+            if scale != 1 && !restored { call("workspace.zoom(scale)", ["scale": scale]) }
             return
         }
         if sent != theme as NSDictionary {

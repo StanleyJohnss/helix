@@ -147,8 +147,14 @@ struct HelixReview: Equatable {
     @Published var thumbnails = false
 
     weak var viewer: HelixDocumentViewer?
-    /// The viewer page, kept while the tab is open.
+    /// The tab's viewer, kept while another tab is shown.
     var page: HelixDocumentViewer?
+    /// What an evicted viewer showed, for the next one.
+    var kept: Any?
+    /// Words in the find field.
+    var query = ""
+    /// A new viewer was made.
+    var opened: () -> Void = {}
     /// The version of `model`, which the viewer page sends back with its edits.
     private(set) var shown = ""
     /// What the user's own edits made of a version the page may still show.
@@ -326,6 +332,8 @@ struct HelixReview: Equatable {
         selection = nil
         await read(own: own)
     }
+
+    func settledEdits() async { await edits?.value }
 
     /// Applies what is being typed and waits until it is saved.
     func commit() async {

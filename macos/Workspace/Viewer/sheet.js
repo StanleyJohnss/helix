@@ -959,18 +959,32 @@ V.views.sheet = {
     V.post({ type: 'found', count: hits.length, index: Math.min(this.found.index + 1, hits.length) })
   },
 
+  /// The rest of a long sheet joins the results as it arrives.
+  reach() {
+    for (const sheet of this.sheets) {
+      for (let row = 1; row <= Math.min(sheet.rows, 40000); row += 400) {
+        if (!sheet.loaded.some(([a, b]) => row >= a && row <= b)) this.ask(sheet, row, Math.min(row + 399, sheet.rows))
+      }
+    }
+  },
+
+  /// Words still being looked for when the page was evicted. Nothing moves.
+  refind(query, index) {
+    this.found = { query, hits: [], index }
+    this.search()
+    const hit = this.found.hits[index]
+    if (hit) this.found.current = `${hit.cell.r},${hit.cell.c}`
+    this.reach()
+    this.draw()
+  },
+
   find(query, step) {
     if (!query) { this.found = null; this.draw(); return { count: 0, index: 0 } }
     if (this.found?.query !== query) {
       this.found = { query, hits: [], index: -1 }
       this.search()
       step = step || 1
-      // The rest of a long sheet joins the results as it arrives.
-      for (const sheet of this.sheets) {
-        for (let row = 1; row <= Math.min(sheet.rows, 40000); row += 400) {
-          if (!sheet.loaded.some(([a, b]) => row >= a && row <= b)) this.ask(sheet, row, Math.min(row + 399, sheet.rows))
-        }
-      }
+      this.reach()
     }
     const { hits } = this.found
     if (!hits.length) return { count: 0, index: 0 }
