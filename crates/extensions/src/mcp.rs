@@ -155,6 +155,7 @@ pub(super) async fn run(
     // Only the read-only tool list can trigger a reconnect. Never replay a
     // tools/call, even when the transport fails before producing a reply.
     let (mut session, result) = loop {
+        let saved = previous.is_some();
         let mut session = if let Some(mut session) = previous.take() {
             session.wire.begin(cancel.clone(), until);
             session
@@ -177,6 +178,16 @@ pub(super) async fn run(
         };
         let tools = match list(&mut session.wire).await {
             Ok(tools) => tools,
+            // The server may have restarted and forgotten the saved session.
+            Err(_)
+                if saved
+                    && !session.wire.reusable()
+                    && !cancel.is_cancelled()
+                    && until.is_none_or(|at| Instant::now() < at) =>
+            {
+                session.close(true).await?;
+                continue;
+            }
             Err(error) => break (session, Err(error)),
         };
         if persistent {
