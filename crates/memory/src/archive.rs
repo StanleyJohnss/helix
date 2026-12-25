@@ -176,6 +176,20 @@ impl VideoPlan {
     }
 }
 
+/// The archived bytes of one file from this conversation, for the user to keep.
+pub struct CopyPlan {
+    root: PathBuf,
+    block: Block,
+}
+
+impl CopyPlan {
+    /// Run on a blocking worker after releasing the database lock.
+    pub fn write(self, out: impl Write, cancelled: impl Fn() -> bool) -> Result<()> {
+        self.block.verify(&self.root, &cancelled, out)?;
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 struct Recall {
     query: Option<String>,
@@ -801,6 +815,18 @@ impl Memory<'_> {
             "Unknown video attachment."
         );
         Ok(VideoPlan {
+            root: self.root.to_owned(),
+            block,
+        })
+    }
+
+    pub fn prepare_copy(&self, id: &str) -> Result<CopyPlan> {
+        let block = self.block(id)?;
+        ensure!(
+            block.kind == "file" && block.thread == self.thread,
+            "Unknown attachment."
+        );
+        Ok(CopyPlan {
             root: self.root.to_owned(),
             block,
         })

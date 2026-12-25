@@ -881,6 +881,8 @@ private struct HelixMoreRow: View {
             renaming = true
         }
         .disabled(!presentation.connected)
+        Button("Export Chat…", systemImage: "square.and.arrow.up") { HelixChatExport.choose(thread, session: session) }
+            .disabled(!presentation.connected)
         if let folder = HelixLocalFolder.chat(thread) {
             Button("Show Chat Files") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
         }

@@ -29,6 +29,7 @@ mod commands;
 mod config;
 mod copies;
 mod documents;
+mod export;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;
 mod folders;
