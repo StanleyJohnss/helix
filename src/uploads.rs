@@ -214,7 +214,12 @@ fn read_all(
                     "Text and images must be at most 12 MiB each and 16 MiB together."
                 );
             }
-            if !video && let Some(copy) = &copy {
+            // A mesh has no text to quote.
+            let mesh = helix_documents::kind(&path, &head) == helix_documents::Kind::Mesh;
+            if !video
+                && !mesh
+                && let Some(copy) = &copy
+            {
                 head = copy.read(u64::MAX)?;
             }
             if document.is_some() {

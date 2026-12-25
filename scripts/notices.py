@@ -17,10 +17,14 @@ NAMES = ("licen", "copying", "copyright", "notice", "unlicense")
 CODE = {".rs", ".c", ".h", ".toml", ".json", ".py", ".sh", ".html", ".yml"}
 SKIPPED = {".github", "tests", "test", "benches", "examples", "fuzz", "contrib", "resources"}
 UPSTREAM = {
+    "dashu.txt": ("dashu-base", "dashu-ratio"),
+    "dimforge.txt": ("parry3d-f64", "rapier3d-f64"),
     "eventsource-stream.txt": ("eventsource-stream",),
     "jsonschema.txt": ("jsonschema-graph", "jsonschema-regex", "jsonschema-value"),
     "objc2.txt": ("dispatch2", "objc2", "objc2-app-kit", "objc2-core-foundation", "objc2-encode", "objc2-foundation"),
+    "profiling.txt": ("profiling", "profiling-procmacros"),
     "rquickjs.txt": ("rquickjs-core", "rquickjs-sys"),
+    "rstar.txt": ("rstar",),
     "simd.txt": ("uuid-simd", "vsimd"),
 }
 

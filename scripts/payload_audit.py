@@ -568,7 +568,9 @@ def thresholds(chats):
     def reading(tokens):
         return {"usage": {"input_tokens": tokens, "output_tokens": 10,
                           "input_tokens_details": {"cached_tokens": tokens // 2}}}
-    return [chats.ask(thread, *[[reading(n), bash(f"echo {n}")] for n in (100_000, 480_000, 485_000, 700_000)],
+    # These readings are larger than the default window, which would end the run.
+    first = chats.ask(thread, [tool("config", op="set", context_window=2_000_000)], ["Raised the limit."])
+    return [first, chats.ask(thread, *[[reading(n), bash(f"echo {n}")] for n in (100_000, 480_000, 485_000, 700_000)],
                       ["Done."])]
 
 

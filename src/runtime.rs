@@ -1071,7 +1071,8 @@ mod tests {
     #[test]
     fn replay_sends_structured_mcp_content_once() -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args);")?;
+        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args,id);")?;
+        hooks::init(&db)?;
         let data = json!({"rows":[{"step":"settleQueue","ms":8462}]});
         // Servers repeat structured content as text for older clients.
         let result = json!({"ok":true,"structuredContent":data,
@@ -1079,7 +1080,7 @@ mod tests {
         let replay = |name: &str, result: &Value| -> Result<Value> {
             db.execute("DELETE FROM calls", [])?;
             db.execute(
-                "INSERT INTO calls VALUES('t','call',?,?,'{}')",
+                "INSERT INTO calls VALUES('t','call',?,?,'{}','id')",
                 params![result.to_string(), name],
             )?;
             let turn = turn_results(&db, "t")?;

@@ -232,8 +232,9 @@ final class HelixCommentDraft {
         trimming = true
         defer { trimming = false }
         var pinned: Set<String> = []
-        while used.filter({ $0.page != nil }).count > limit,
-              let tab = used.first(where: { $0.page != nil && $0 !== selected && !pinned.contains($0.id) }) {
+        // A 3D model frees its drawing memory by itself and has no web page to give back.
+        while used.filter({ $0.page is HelixRetainedViewer }).count > limit,
+              let tab = used.first(where: { $0.page is HelixRetainedViewer && $0 !== selected && !pinned.contains($0.id) }) {
             if await !tab.park(while: { self.selected !== tab }) { pinned.insert(tab.id) }
         }
         spare()

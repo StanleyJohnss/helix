@@ -381,11 +381,11 @@ mod tests {
             std::fs::write(&path, body)?;
             sent.push(path);
         }
-        let files = uploads::capture(&app.root, &run.cwd, &json!({"files":sent[..2]}))?;
-        let (names, _) = uploads::listed(&files);
+        let mut files = uploads::capture(&app.root, &run.cwd, uploads::load(&json!(sent[..2])))?;
+        let names = json!(uploads::listed(&files).0);
         app.transaction(|db| {
             let text = "Compare [these]";
-            let source = uploads::record(&run, db, &app.root, "both", text, &files, &[])?;
+            let source = uploads::record(&run, db, &app.root, "both", text, &mut files, &[])?;
             let data = json!({"source_id":source,"files":names,"paths":sent[..2]});
             event(db, &run.id, "user", text, data)
         })?;

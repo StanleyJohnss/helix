@@ -1238,7 +1238,7 @@ async fn rewind(app: &App, r: &Run, id: &Value) -> Result<Vec<String>> {
         .into_iter()
         .map(|d| d.path)
         .collect();
-    revert(app, r, None, id, paths.clone(), |_| Ok(())).await?;
+    revert(app, r, None, id, paths.clone(), |_, _| Ok(())).await?;
     Ok(paths)
 }
 
@@ -1493,11 +1493,11 @@ async fn undoing_a_rewind_leaves_nothing_in_a_folder_with_another_case() -> Resu
         .into_iter()
         .map(|item| item.path)
         .collect();
-    let result = revert(&app, &r, None, id.clone(), paths, |_| Ok(())).await?;
+    let result = revert(&app, &r, None, id.clone(), paths, |_, _| Ok(())).await?;
     assert_eq!(files(root)?, [("dir/x".to_owned(), "x".to_owned())]);
     let safety = required(&result, "safety")?.to_owned();
     let paths = serde_json::from_value(result["files"].clone())?;
-    revert(&app, &r, Some(id), safety, paths, |_| Ok(())).await?;
+    revert(&app, &r, Some(id), safety, paths, |_, _| Ok(())).await?;
     assert_eq!(files(root)?, changed);
     Ok(())
 }

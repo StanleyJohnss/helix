@@ -818,7 +818,7 @@ impl PreparedFile {
         };
         if let Err(err) = memory.register_file(&held, key, &blob) {
             if fs::remove_file(path).is_err() {
-                ticket.keep()?.0.unlock()?;
+                ticket.keep()?;
             }
             return Err(err);
         }

@@ -801,6 +801,10 @@ extension Transport: HelixDocumentService {}
             part.artifacts += page.artifacts
             passage = part
             joinPassage()
+            // The live chat lays its rows out anew, so return to the place read.
+            if passage == nil, threadID == part.thread, let draft = drafts[part.thread], !draft.pinned {
+                locating = draft.visibleRow
+            }
             markViewed()
         } catch {
             if !Task.isCancelled, threadID == part.thread, !stopped, !restarting { failure = error.localizedDescription }

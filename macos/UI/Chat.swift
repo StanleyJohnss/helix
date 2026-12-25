@@ -751,7 +751,8 @@ struct HelixRowSpot {
                     guard aim.offset == 0 else { return }
                     // The heights below a row in a lazy stack are only known later.
                     DispatchQueue.main.asyncAfter(deadline: .now() + (lazy ? 0.45 : 0)) {
-                        guard session.threadID == threadID, !draft.pinned else { return }
+                        // The end of a passage is not the latest message.
+                        guard session.threadID == threadID, session.reading == nil, !draft.pinned else { return }
                         places.settle(on: target, in: draft)
                     }
                 }
