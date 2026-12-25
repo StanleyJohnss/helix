@@ -109,15 +109,22 @@ impl Shelf {
         };
         let rows = book.rows(&request.sheet, request.from, request.to)?;
         self.0.insert(0, (key, book));
-        let mut total = 0;
+        self.trim(BUDGET);
+        Ok(rows)
+    }
+
+    /// The first book is being scrolled and stays whatever its size. Without
+    /// it every step would read the whole file again.
+    fn trim(&mut self, budget: usize) {
         self.0.truncate(KEPT);
+        let mut total = 0;
+        let mut first = true;
         self.0.retain(|(_, book)| {
             let weight = book.weight();
-            let fits = total + weight <= BUDGET;
+            let fits = std::mem::take(&mut first) || total + weight <= budget;
             total += if fits { weight } else { 0 };
             fits
         });
-        Ok(rows)
     }
 }
 
@@ -179,5 +186,8 @@ mod tests {
         }
         assert_eq!(shelf.0.len(), KEPT);
         assert!(shelf.0[0].0.path.ends_with(format!("{}.csv", KEPT + 1)));
+        // Too large a book still stays while it is scrolled, but alone.
+        shelf.trim(0);
+        assert_eq!(shelf.0.len(), 1);
     }
 }

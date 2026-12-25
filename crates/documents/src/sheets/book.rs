@@ -698,7 +698,11 @@ pub fn scan_rows(
     book.sheets[index].cells.clear();
     if trail.reused {
         trail.reach = 0;
-        book.sheets[index].shared.clear();
+        let sheet = &mut book.sheets[index];
+        sheet.shared.clear();
+        sheet.arrays.clear();
+        sheet.merges.clear();
+        sheet.col_styles.clear();
     }
     let mut reader = Reader::from_reader(text);
     if start.0 > 0 {
