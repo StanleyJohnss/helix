@@ -1,6 +1,13 @@
 import AppKit
 import SwiftUI
 
+/// What scrolls the chat.
+@MainActor protocol HelixReader: AnyObject {
+    /// The part of the transcript in the window.
+    var reading: CGRect { get }
+    func scroll(to y: CGFloat)
+}
+
 /// The parts of long answers in one chat. SwiftUI walks everything it holds on
 /// each update, seen or not. So parts far from the window give way to an empty
 /// space of the same height, and a chat opens with only its end in place. The
@@ -27,7 +34,7 @@ import SwiftUI
     }
 
     private var parts: [Key: Part] = [:]
-    weak var monitor: HelixScrollMonitor.Monitor?
+    weak var monitor: (NSView & HelixReader)?
     /// After the page moved to keep its text still.
     var settled: (() -> Void)?
     /// Room left for parts at the end of a chat that is being opened.

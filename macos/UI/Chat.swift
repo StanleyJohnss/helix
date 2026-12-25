@@ -1223,7 +1223,7 @@ struct HelixScrollMonitor: NSViewRepresentable {
     var moved: (() -> Void)?
     let onScroll: (Bool) -> Void
 
-    final class Monitor: NSView {
+    final class Monitor: NSView, HelixReader {
         var bottomMargin: CGFloat = 60
         var expectedHeight: CGFloat?
         var onScroll: ((Bool) -> Void)?
