@@ -2706,6 +2706,42 @@ async fn an_ended_agent_returns_its_unused_requests_once() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_parent_can_open_the_rest_of_a_long_agent_answer() -> Result<()> {
+    let long = format!("{}\nThe cause is in settleQueue.", "x".repeat(9000));
+    let repeat = json!({"name":"workspace","args":{"op":"bash","command":"echo same"}});
+    // The last agent answers early, then stops for repeating the same call.
+    let mut stopped = vec![json!([repeat]); 12];
+    stopped[0] = json!([long, repeat]);
+    for (answer, whole, inner, status) in [
+        (long.as_str(), false, json!([[long]]), "completed"),
+        ("Short.", true, json!([["Short."]]), "completed"),
+        (long.as_str(), false, json!(stopped), "failed"),
+    ] {
+        let (_tmp, app, lead) = play(json!([
+            [{"name":"agent","args":{"task":format!("fixture:{inner}")}}, {"name":"wait","args":{"for":"child"}}],
+            ["Done."]
+        ]))
+        .await?;
+        assert_eq!(lead.status, "completed");
+        let db = app.db.lock();
+        let result = one(
+            &db,
+            "SELECT payload FROM inbox WHERE run=? AND kind='child'",
+            [&lead.id],
+        )?;
+        assert_eq!(result["status"], status);
+        assert_eq!(result["summary"] == answer, whole);
+        assert_eq!(result["source_id"].is_null(), whole);
+        if !whole {
+            let read = json!({"op":"read","id":result["source_id"],"start":2});
+            let rest = lead.context(&db, &app.root)?.command(read)?;
+            assert!(rest.to_string().contains("The cause is in settleQueue."));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_command_shows_an_error_hidden_in_the_middle_of_its_output() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     let cancel = CancellationToken::new();

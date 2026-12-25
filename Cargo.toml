@@ -52,7 +52,7 @@ diffy = "0.4.2"
 tempfile = "3"
 
 [features]
-fixture = []
+fixture = ["helix-provider/fixture"]
 
 [[bin]]
 name = "helix-service"

@@ -211,6 +211,17 @@ fn prepare(mut body: Value, model: &Model) -> Result<Value> {
     Ok(body)
 }
 
+/// The body that would be sent for this catalog entry, for the local payload
+/// audit. It needs no account and dispatches nothing.
+#[cfg(feature = "fixture")]
+pub fn wire(request: Value, catalog: &Value) -> Result<Vec<u8>> {
+    let [model] = models(&json!({"models":[catalog]}))?
+        .try_into()
+        .map_err(|_| anyhow!("Expected one catalog model."))?;
+    // Same serializer as RequestBuilder::json.
+    Ok(serde_json::to_vec(&prepare(request, &model)?)?)
+}
+
 fn cutoff(item: &Value) -> Result<DateTime<Utc>> {
     Ok(DateTime::parse_from_rfc3339(
         item["deadline"]

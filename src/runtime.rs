@@ -503,6 +503,7 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 "No usable output from ChatGPT"
             );
             inference::record(db, &r, &turn, &response, false)?;
+            keep_long_answer(db, &r, &app.root)?;
             db.execute(
                 "INSERT INTO turns VALUES(?,?,?,?)",
                 params![turn, id, r.revision, response["output"].to_string()],
@@ -710,10 +711,61 @@ async fn execute_turn(
     })
 }
 
+/// An agent's result carries the start of its last answer. Archive a longer one
+/// as a file, which its parent can read however the agent ends.
+fn keep_long_answer(db: &Connection, r: &Run, root: &Path) -> Result<()> {
+    if r.parent.is_some()
+        && let Some((answer, key)) = store::last_answer(db, &r.id)?
+        && answer.len() > store::SUMMARY
+    {
+        r.history(db, root)
+            .archive_bytes(&key, answer.as_bytes(), "answer", false)?;
+    }
+    Ok(())
+}
+
 struct TurnResults {
     results: Vec<Value>,
     observed: Vec<Observation>,
     wait_note: Option<String>,
+}
+
+/// Drop the whitespace between JSON tokens. Everything else stays as sent.
+fn minified(json: &str) -> String {
+    let (mut quoted, mut escaped) = (false, false);
+    json.chars()
+        .filter(|&c| {
+            if quoted {
+                quoted = escaped || c != '"';
+                escaped = !escaped && c == '\\';
+                return true;
+            }
+            quoted = c == '"';
+            !c.is_ascii_whitespace()
+        })
+        .collect()
+}
+
+/// MCP servers repeat structured content as text for older clients. Replay
+/// needs one copy. Keep the text: parsing has already sorted the keys of the
+/// other one and rounded its numbers. The timeline and scripts use the result
+/// before this.
+fn single_copy(result: &mut Value) {
+    const SAME: &str = "[Same as text]";
+    let data = &result["structuredContent"];
+    if data.is_null() || data.to_string().len() <= SAME.len() + 2 {
+        return;
+    }
+    let Some((index, text)) = result["text"].as_array().and_then(|parts| {
+        parts.iter().enumerate().find_map(|(index, part)| {
+            let copy: Value = serde_json::from_str(part.as_str()?).ok()?;
+            (copy == *data).then(|| (index, minified(s(part))))
+        })
+    }) else {
+        return;
+    };
+    result["text"][index] = text.into();
+    result["structuredContent"] = SAME.into();
 }
 
 fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
@@ -742,6 +794,9 @@ fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
             wait_note = result["wait_note"].as_str().map(str::to_owned);
         }
 
+        if name == "extensions" {
+            single_copy(&mut result);
+        }
         // Move large strings into their final slots. json! serializes its
         // arguments by reference, which would copy the image at each level.
         let mut item = json!({"type":"function_call_output","call_id":row.get_ref(0)?.as_str()?});
@@ -968,6 +1023,60 @@ mod tests {
         assert_eq!(meta, json!({"source_id":"one","mime_type":"image/png"}));
         assert_eq!(first.observed, capture("two", "AQ==")?.observed);
         assert_ne!(first.observed, capture("three", "Ag==")?.observed);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_sends_structured_mcp_content_once() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args);")?;
+        let data = json!({"rows":[{"step":"settleQueue","ms":8462}]});
+        // Servers repeat structured content as text for older clients.
+        let result = json!({"ok":true,"structuredContent":data,
+            "text":["Two notes.", serde_json::to_string_pretty(&data)?]});
+        let replay = |name: &str, result: &Value| -> Result<Value> {
+            db.execute("DELETE FROM calls", [])?;
+            db.execute(
+                "INSERT INTO calls VALUES('t','call',?,?,'{}')",
+                params![result.to_string(), name],
+            )?;
+            let turn = turn_results(&db, "t")?;
+            Ok(serde_json::from_str(s(&turn.results[0]["output"]))?)
+        };
+        let sent = replay("extensions", &result)?;
+        assert_eq!(sent["structuredContent"], "[Same as text]");
+        assert_eq!(sent["text"], json!(["Two notes.", data.to_string()]));
+        // Only layout goes. Parsing would lose the order, digits or keys here.
+        for (text, kept) in [
+            (
+                "{\"Paris\": 0.91,\n \"Berlin\": 0.72, \"Amsterdam\": 0.40}",
+                r#"{"Paris":0.91,"Berlin":0.72,"Amsterdam":0.40}"#,
+            ),
+            (
+                r#"[{"wei": 18446744073709551617}, {"a": 1, "a": 2}]"#,
+                r#"[{"wei":18446744073709551617},{"a":1,"a":2}]"#,
+            ),
+            (
+                r#"{"text": "a:  \"b  c\" \\", "name": "\u00e9  x"}"#,
+                r#"{"text":"a:  \"b  c\" \\","name":"\u00e9  x"}"#,
+            ),
+        ] {
+            let data: Value = serde_json::from_str(text)?;
+            let sent = replay(
+                "extensions",
+                &json!({"structuredContent":data,"text":[text]}),
+            )?;
+            assert_eq!(sent["structuredContent"], "[Same as text]", "{text}");
+            assert_eq!(sent["text"], json!([kept]));
+        }
+        // A marker would be longer than this copy.
+        let small = json!({"structuredContent":{"b":1},"text":["{\"b\": 1}"]});
+        assert_eq!(replay("extensions", &small)?, small);
+        // Text that says anything else stays, and so do other tools' results.
+        let mut other = result.clone();
+        other["text"][1] = json!("{\"rows\":[]}");
+        assert_eq!(replay("extensions", &other)?, other);
+        assert_eq!(replay("workspace", &result)?, result);
         Ok(())
     }
 

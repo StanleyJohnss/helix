@@ -61,6 +61,36 @@ pub fn mail(
     }
 }
 
+/// Save the exact request body when HELIX_PAYLOAD_DUMP names a folder.
+/// scripts/payload_audit.py compares consecutive bodies of the same run.
+#[cfg(feature = "fixture")]
+pub fn dump(run: &str, turn: i64, kind: &str, request: &Value) -> Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(folder) = std::env::var_os("HELIX_PAYLOAD_DUMP") else {
+        return Ok(());
+    };
+    let model = request["model"].as_str().unwrap_or("gpt-6.3-astra");
+    let tiers: Vec<Value> = ["priority", "ultrafast"]
+        .map(|id| json!({"id":id,"name":id}))
+        .into();
+    let catalog =
+        json!({"slug":model,"display_name":model,"visibility":"list","service_tiers":tiers});
+    let body = helix_provider::wire(request.clone(), &catalog)?;
+    let name = format!(
+        "{:015}-{:04}",
+        chrono::Utc::now().timestamp_millis(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let folder = Path::new(&folder);
+    std::fs::write(folder.join(format!("{name}.body")), body)?;
+    // Written last, so a reader never sees a half-written body.
+    std::fs::write(
+        folder.join(format!("{name}.json")),
+        json!({"run":run,"turn":turn,"kind":kind}).to_string(),
+    )?;
+    Ok(())
+}
+
 fn call(tool: &str, args: Value) -> Value {
     json!({"type":"function_call","namespace":"helix","call_id":uuid(),"name":tool,"arguments":args.to_string()})
 }
@@ -85,6 +115,13 @@ pub async fn response(
     public: bool,
     request: &Value,
 ) -> Result<Value> {
+    #[cfg(feature = "fixture")]
+    dump(
+        &r.id,
+        r.turns,
+        if public { "search" } else { "model" },
+        request,
+    )?;
     const SAMPLE: &str = "Check the five startup times with another agent.";
     const ASSIGNMENT: &str = "Verify the median startup time in the sample.";
     let prompt = find(
@@ -95,6 +132,8 @@ pub async fn response(
     )?
     .unwrap_or_default();
     let mut output = vec![];
+    let mut usage =
+        json!({"input_tokens":100,"output_tokens":22,"input_tokens_details":{"cached_tokens":40}});
     if public {
         let topic = required(&request["input"][0], "content")?;
         ensure!(
@@ -248,6 +287,8 @@ pub async fn response(
                     }
                     return Err(helix_provider::lost_connection(item["midway"] == true));
                 }
+            } else if let Some(reported) = item.get("usage") {
+                usage = reported.clone();
             } else if let Some(text) = item.as_str() {
                 output.push(message(text, "final_answer"));
             } else if matches!(s(&item["type"]), media::METADATA | media::READ) {
@@ -366,7 +407,5 @@ pub async fn response(
             .send(json!({"type":"response.output_item.done","output_index":i,"item":item}))
             .await?;
     }
-    Ok(
-        json!({"output":output,"usage":{"input_tokens":100,"output_tokens":22,"input_tokens_details":{"cached_tokens":40}}}),
-    )
+    Ok(json!({"output":output,"usage":usage}))
 }

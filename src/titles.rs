@@ -186,6 +186,8 @@ async fn generate(app: &App, job: &Job, attempts: helix_provider::Attempts) -> R
                 && request["reasoning"] == json!({"effort":"low"}),
             "Unexpected fixture title request"
         );
+        #[cfg(feature = "fixture")]
+        fixture::dump(&job.run, 0, "title", &request)?;
         return Ok(json!({"output":[{"type":"message","role":"assistant",
             "content":[{"type":"output_text","text":"Fixture chat title"}]}]}));
     }
