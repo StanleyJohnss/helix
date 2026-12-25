@@ -78,7 +78,11 @@ enum HelixDialog: Identifiable {
     @Published var questionID: String?
     @Published var questionFocus: UUID?
     var expanded: [String: Bool] = [:]
-    var visibleRow: String?
+    var visibleRow: String? {
+        didSet { if visibleRow != oldValue { visibleSpot = nil } }
+    }
+    /// The place inside that row.
+    var visibleSpot: HelixRowSpot?
     var pinned = true
 
     func attach(_ urls: [URL]) {
