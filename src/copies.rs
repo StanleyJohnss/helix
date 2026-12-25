@@ -277,9 +277,12 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                 .context("Expected trusted as a boolean")?;
             let marker = project_dir(app, &id).join("trusted");
             let before = marker.exists();
+            // The lists read this marker, which no database trigger sees.
+            let changed = || app.transaction(|db| history::touch(db, "project", &id));
             if on {
                 fs::create_dir_all(project_dir(app, &id))?;
                 fs::write(&marker, b"")?;
+                changed()?;
                 for folder in &layouts {
                     if folder.work.exists() {
                         retire_copy(app, &id, folder, false).await?;
@@ -287,6 +290,7 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                 }
             } else if before {
                 fs::remove_file(&marker)?;
+                changed()?;
             }
             // The marker is already changed, so a task that starts now gets
             // the right folder. Without trust, stop tasks in the original.
@@ -311,6 +315,7 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                 // Tasks still work in the original, so keep saying so.
                 if !on && before {
                     fs::write(&marker, b"")?;
+                    changed()?;
                 }
                 return Err(error);
             }

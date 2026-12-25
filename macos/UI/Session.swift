@@ -331,6 +331,8 @@ extension Transport: HelixDocumentService {}
     private var pendingStates: [String: HelixObject] = [:]
     private var savingStates = Set<String>()
     private var poller: Task<Void, Never>?
+    /// Ends when the service has something new. Cancel it to poll sooner.
+    private var idleWait: Task<Void, Error>?
     private var generation = 0
     private var fetched = false
     private var pollInFlight = false
@@ -338,6 +340,9 @@ extension Transport: HelixDocumentService {}
     private var knownQuestions: Set<String> = []
     private var knownApprovals: Set<String> = []
     private var cursor: Int64?
+    /// The snapshot that `projects` and `threads` reflect. Unlike `cursor`, it
+    /// stays valid when another chat is opened.
+    private var listCursor: Int64?
     private var selectionFile: URL { Transport.root.appendingPathComponent("selected-thread") }
 
     var provider: HelixObject { snapshot.object("provider") }
@@ -467,17 +472,37 @@ extension Transport: HelixDocumentService {}
     func start() {
         connectWorkspace()
         cursor = nil
+        listCursor = nil
         updateHealthy = false
         stopped = false
         offline = nil
         transport.start()
         poller?.cancel()
+        idleWait?.cancel()
         poller = Task { [weak self] in
             while let self, !Task.isCancelled && !self.stopped {
+                // Bounds the rate when an idle service reports many changes.
+                let earliest = ContinuousClock.now.advanced(by: .milliseconds(300))
                 await self.refresh()
                 let updating = ["checking", "downloading", "deferred"].contains(self.update.string("status"))
-                let ms = (self.hasActiveWork || updating) && self.offline == nil ? 300 : 2_000
-                try? await Task.sleep(for: .milliseconds(ms))
+                if self.offline != nil {
+                    try? await Task.sleep(for: .seconds(2))
+                } else if !self.hasActiveWork, !updating, let cursor = self.cursor {
+                    // Nothing is running, so the service says when to look again.
+                    let wait = Task { [transport = self.transport] in
+                        _ = try await transport.send("snapshot.wait", ["cursor": cursor])
+                    }
+                    self.idleWait = wait
+                    do {
+                        try await wait.value
+                        try? await Task.sleep(for: .milliseconds(50))
+                        try? await Task.sleep(until: earliest)
+                    } catch {
+                        try? await Task.sleep(for: .seconds(2))
+                    }
+                } else {
+                    try? await Task.sleep(for: .milliseconds(300))
+                }
             }
         }
     }
@@ -504,6 +529,12 @@ extension Transport: HelixDocumentService {}
         var args: HelixObject = ["windowed": true]
         if let id = threadID { args["thread"] = id }
         if composingNewChat { args["draft"] = true }
+        if !fetched, args["thread"] == nil,
+           let saved = try? String(contentsOf: selectionFile, encoding: .utf8) {
+            // Launch opens the last chat, so ask for it at once.
+            args["thread"] = saved
+        }
+        if !force, let listCursor { args["lists_after"] = listCursor }
         if !force, let cursor {
             args["cursor"] = cursor
             if current, !composingNewChat, let last = events.last {
@@ -521,6 +552,17 @@ extension Transport: HelixDocumentService {}
                   next["runs"] is [HelixObject], next["events"] is [HelixObject] else {
                 cursor = nil
                 throw CocoaError(.coderReadCorrupt)
+            }
+            if let since = (next["lists_after"] as? NSNumber)?.int64Value {
+                guard since == listCursor else {
+                    listCursor = nil
+                    reload()
+                    return
+                }
+                next["projects"] = HelixListMerge.projects(
+                    projects, changed: next.rows("projects"), removed: next.strings("projects_removed"))
+                next["threads"] = HelixListMerge.threads(
+                    threads, changed: next.rows("threads"), removed: next.strings("threads_removed"))
             }
             if let boundary = (next["events_after"] as? NSNumber)?.int64Value {
                 guard current, threadID == next.string("thread"), !force,
@@ -569,6 +611,7 @@ extension Transport: HelixDocumentService {}
                 }
                 next["runs"] = mergeRuns(next.rows("runs"))
             }
+            listCursor = next.number("cursor")
             apply(next)
             if !updateHealthy, next["update"] != nil {
                 _ = try await transport.send("update.healthy")
@@ -589,6 +632,9 @@ extension Transport: HelixDocumentService {}
         } catch {
             guard requestGeneration == generation, !stopped, !Task.isCancelled else { return }
             cursor = nil
+            listCursor = nil
+            // Another request failed while the poller was idle. Retry soon.
+            idleWait?.cancel()
             offline = error.localizedDescription
             refreshMenu()
         }
@@ -976,6 +1022,8 @@ extension Transport: HelixDocumentService {}
                updated.recordID == threadID, let index = self.threads.firstIndex(where: { $0.recordID == threadID }) {
                 var threads = self.threads
                 threads[index].merge(updated) { _, fresh in fresh }
+                // This reply can be older than the row it replaces.
+                self.listCursor = nil
                 self.snapshot["threads"] = threads
             }
         }

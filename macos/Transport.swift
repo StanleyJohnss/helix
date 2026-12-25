@@ -210,7 +210,7 @@ final class Transport {
                 guard let self else { return }
                 do {
                     // The service waits for work or the next heartbeat. Re-arm immediately.
-                    let value = try await self.exchange("broker.next", [:])
+                    let value = try await self.exchange("broker.next", ["hold_ms": 15_000])
                     try Task.checkCancellation()
                     if let message = value as? [String: Any], !message.isEmpty {
                         self.receive(message)
@@ -378,7 +378,7 @@ private final class LocalWire: @unchecked Sendable {
         case "service.status": 2
         case "provider.login", "gmail.login", "provider.probe": 600
         case "provider.models", "provider.limits", "provider.select", "provider.logout", "gmail.logout": 150
-        case "broker.next": 10
+        case "broker.next": 25
         default: 45
         }
         var timeout = timeval(tv_sec: seconds, tv_usec: 0)

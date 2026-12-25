@@ -663,7 +663,7 @@ async fn show_reaches_a_connected_interface_and_succeeds_without_one() -> Result
         let app = app.clone();
         tokio::spawn(async move {
             loop {
-                let next = app.broker.next(&app).await;
+                let next = app.broker.next(&app, None).await;
                 if next["request"].is_object() {
                     app.broker
                         .reply(json!({"id":next["id"],"result":{"ok":true}}))?;
@@ -692,7 +692,7 @@ async fn show_reaches_a_connected_interface_and_succeeds_without_one() -> Result
     let silent = ask(&app, &r, json!({"op":"show","url":"https://example.org"})).await?;
     assert_eq!(silent["shown"], false);
     assert!(started.elapsed() < Duration::from_secs(10));
-    assert_eq!(app.broker.next(&app).await, json!({}));
+    assert_eq!(app.broker.next(&app, None).await, json!({}));
     Ok(())
 }
 

@@ -31,6 +31,9 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         }
         return snapshot(app, a);
     }
+    if cmd == "snapshot.wait" {
+        return wait_for_change(app, a).await;
+    }
     let _activity = if cmd == "broker.next" {
         None
     } else {
@@ -39,7 +42,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     match cmd {
         "broker.next" => {
             app.broker.arrived(app)?;
-            return Ok(app.broker.next(app).await);
+            return Ok(app.broker.next(app, a["hold_ms"].as_u64()).await);
         }
         "broker.reply" => return app.broker.reply(args),
         "wake.refresh" => return calendar::refresh(app).await,
@@ -857,28 +860,83 @@ fn control(
     Ok(json!({}))
 }
 
+/// Answer once a snapshot would differ from the one at `cursor`. An idle
+/// interface then has no reason to poll, and sees a change at once.
+async fn wait_for_change(app: &App, a: &Value) -> Result<Value> {
+    let seen = a["cursor"].as_i64().context("Missing cursor")?;
+    // The timeout stops while the Mac sleeps. A wake or a clock change ends
+    // the wait instead, so an expired approval or limit shows at once.
+    let mut clock = app.power.subscribe();
+    // Reading a snapshot also expires approvals and usage limits.
+    let expires: Option<i64> = app.db.lock().query_row(
+        "SELECT min(expires) FROM approvals WHERE status='pending'",
+        [],
+        |row| row.get(0),
+    )?;
+    let due = [expires, availability::next_reset(app)]
+        .into_iter()
+        .flatten()
+        .map(|at| at.saturating_sub(now()).max(2) as u64)
+        .min()
+        .unwrap_or(u64::MAX);
+    let timeout = tokio::time::sleep(Duration::from_secs(due.min(25)));
+    tokio::pin!(timeout);
+    loop {
+        // Register before the check, or a change in between is missed.
+        let moved = app.moved.notified();
+        tokio::pin!(moved);
+        moved.as_mut().enable();
+        if app.cursor.load(Ordering::Acquire) != seen {
+            break;
+        }
+        tokio::select! {
+            _ = &mut moved => {}
+            _ = &mut timeout => break,
+            _ = clock.changed() => break,
+            _ = app.shutdown.cancelled() => break,
+        }
+    }
+    Ok(json!({}))
+}
+
 fn snapshot(app: &App, a: &Value) -> Result<Value> {
     let db = app.db.lock();
     let cursor = app.cursor.load(Ordering::Acquire);
     if a["cursor"] == cursor {
         return Ok(json!({"cursor":cursor,"unchanged":true}));
     }
+    // The interface already has both lists as of `lists_after`, whichever chat
+    // it shows. Send the rows that changed and the IDs that are gone.
+    let lists_after = a["lists_after"]
+        .as_i64()
+        .filter(|after| (app.instance..=cursor).contains(after));
     let mut projects = rows(
         &db,
-        "SELECT json_object('id',id,'name',name,'path',path,'created',created,
+        "SELECT json_object('id',id,'seq',rowid,'name',name,'path',path,'created',created,
                 'folders',json((SELECT json_group_array(path ORDER BY rowid) FROM project_folders WHERE project=projects.id)))
-         FROM projects ORDER BY created,rowid",
-        [],
+         FROM projects WHERE ?1 IS NULL OR id IN (SELECT id FROM list_edits WHERE kind='project' AND cursor>?1)
+         ORDER BY created,rowid",
+        [lists_after],
     )?;
     for project in &mut projects {
         copies::describe(app, project);
     }
-    let threads = chats::list(&db, None)?;
-    let thread = threads
-        .iter()
-        .find(|t| t["id"] == a["thread"])
-        .or_else(|| (a["draft"] != true).then(|| threads.first()).flatten())
-        .map(|t| s(&t["id"]));
+    let threads = match lists_after {
+        Some(previous) => chats::changed(&db, previous)?,
+        None => chats::list(&db, None)?,
+    };
+    let mut thread = match a["thread"].as_str() {
+        Some(id) => find(&db, "SELECT id FROM threads WHERE id=?", [id])?,
+        None => None,
+    };
+    if thread.is_none() && a["draft"] != true {
+        thread = find(
+            &db,
+            "SELECT id FROM threads ORDER BY updated DESC,rowid DESC LIMIT 1",
+            [],
+        )?;
+    }
+    let thread = thread.as_deref();
     let previous = a["cursor"].as_i64().unwrap_or_default();
     // Rewinding removes rows, which a delta cannot express.
     let mut after = a["after_event"].as_i64().filter(|n| {
@@ -979,11 +1037,15 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
             .sum::<i64>();
     let profiles = app.profiles.lock();
     let mut reply = json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,
-        "runs_after":runs_after,"page_events":history::MAX_EVENTS,"has_earlier":after.is_none().then_some(page.earlier),
+        "runs_after":runs_after,"lists_after":lists_after,"page_events":history::MAX_EVENTS,"has_earlier":after.is_none().then_some(page.earlier),
         "thread":thread,"wake":*app.wake.lock(),"provider":profiles["provider"],
         "gmail":profiles["gmail"],"bytes":bytes,"fixture":app.fixture});
     // Move large arrays into the reply. json! on an existing Value tree
     // serializes every string and map into a second allocation.
+    if let Some(previous) = lists_after {
+        reply["projects_removed"] = Value::Array(history::removed(&db, "project", previous)?);
+        reply["threads_removed"] = Value::Array(history::removed(&db, "thread", previous)?);
+    }
     reply["projects"] = Value::Array(projects);
     reply["rewind"] = thread.map_or(Value::Null, |id| rewind::latest(app, id));
     reply["threads"] = Value::Array(threads);
