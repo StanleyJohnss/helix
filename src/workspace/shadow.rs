@@ -63,6 +63,10 @@ pub(super) fn git(cwd: &Path) -> Command {
             "core.attributesFile=/dev/null",
             "-c",
             "core.precomposeUnicode=false",
+            // Patches name files as they are, so that the patch tool can
+            // apply them.
+            "-c",
+            "core.quotePath=false",
             "-c",
             "gc.auto=0",
         ]);

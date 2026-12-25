@@ -222,6 +222,15 @@ async fn independent_forks_transfer_only_selected_sources_and_preserve_owner_edi
         fs::read_to_string(Path::new(required(&nested, "path")?).join("two"))?,
         "fork\n"
     );
+    fs::write(path.join("Отчёт.txt"), "итог\n")?;
+    let named = call(
+        &app,
+        &r,
+        json!({"op":"fork","action":"diff","fork":fork,"format":"patch","files":["Отчёт.txt"]}),
+    )
+    .await?;
+    assert!(s(&named["patch"]).contains("+++ b/Отчёт.txt"), "{named}");
+    fs::remove_file(path.join("Отчёт.txt"))?;
     let summary = call(&app, &r, json!({"op":"fork","action":"diff","fork":fork})).await?;
     assert_eq!(summary["files"], json!(["added", "one", "two"]));
     let patch=call(&app,&r,json!({"op":"fork","action":"diff","from":from["fork"],"to":fork,"format":"patch","files":["one"]})).await?;
