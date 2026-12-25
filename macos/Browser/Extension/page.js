@@ -1,14 +1,16 @@
-// This function is installed only in an isolated content world. Keep it self-contained
-// so Chromium can serialize it for scripting.executeScript.
+// This function is installed only in an isolated content world. Keep it
+// self-contained for Chrome's first scripting.executeScript per document.
 function helixPage(request) {
     "use strict";
     const fail = error => ({ok: false, error});
+    // Chrome checks the selected tab in its own window in worker.js. A
+    // covered window or another desktop can leave that same page hidden.
     if (!request || typeof request.origin !== "string" ||
         location.origin !== request.origin ||
-        !/^https?:$/.test(location.protocol) || window !== window.top ||
-        (request.kind === "request" && document.visibilityState !== "visible")) {
+        !/^https?:$/.test(location.protocol) || window !== window.top) {
         return fail("The selected page changed. Read this tab again.");
     }
+    if (request.kind === "request") globalThis.__helixAdapter = helixPage;
     // JSON for the app cannot carry half of a character, whether the limit cut
     // it here or the page already contained it.
     const cut = (text, limit) => text.slice(0, limit).replace(/\p{Surrogate}/gu, "");
@@ -41,39 +43,44 @@ function helixPage(request) {
         el.name, el.closest("a[href]")?.href,
         el.getAttribute("role"), name, el.getAttribute("aria-checked"), el.disabled, el.readOnly, el.checked,
         typeof value === "string" ? value : null]);
-    const identity = () => {
-        const bytes = crypto.getRandomValues(new Uint8Array(16));
-        return bytes.toHex ? bytes.toHex() : Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
-    };
     const state = globalThis.__helixBindings;
     const action = request.action;
     if (action === "scroll") {
         if (!Number.isFinite(request.dy)) return fail("Specify the scroll distance.");
         globalThis.__helixBindings = null;
+        globalThis.__helixPointer?.dismiss();
         window.scrollBy({top: Math.max(-8000, Math.min(8000, request.dy)), behavior: "instant"});
         return {ok: true, y: window.scrollY};
     }
     if (action === "read") {
         const handles = new Map();
         const elements = [];
+        const readableControls = new Set();
         globalThis.__helixBindings = {handles, href: location.href, lease: request.lease,
             created: performance.now()};
+        // Draw the same 16 random bytes per ID in one call per read.
+        const limit = 160;
+        const controls = document.querySelectorAll(selector);
+        const bytes = crypto.getRandomValues(new Uint8Array(Math.min(limit, controls.length) * 16));
+        const ids = bytes.toHex ? bytes.toHex() : Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
         let scanned = 0;
         let truncated = false;
-        for (const el of document.querySelectorAll(selector)) {
-            if (++scanned > 1200 || elements.length >= 160) { truncated = true; break; }
+        for (const el of controls) {
+            if (++scanned > 1200 || elements.length >= limit) { truncated = true; break; }
             const style = controlStyle(el);
             if (!style) continue;
             if (sensitive(el, style)) {
                 elements.push({role: "protected", label: "User input required"});
                 continue;
             }
+            readableControls.add(el);
             const value = el.value;
             const content = editor(el) ? el.innerText : null;
             const role = cut((el.getAttribute("role") || el.type || (content !== null ? "textbox" : el.tagName)).toLowerCase(), 40);
             const item = {role, label: label(el, content), disabled: disabled(el)};
-            if (el.matches("input[type=checkbox],input[type=radio]")) item.checked = !!el.checked;
-            if (el.matches("input:not([type=file]):not([type=submit]),select,textarea"))
+            const input = el.localName === "input";
+            if (input && (el.type === "checkbox" || el.type === "radio")) item.checked = !!el.checked;
+            if ((input && el.type !== "file" && el.type !== "submit") || el.localName === "select" || el.localName === "textarea")
                 item.value = cut(value, 1000);
             if (content !== null) item.value = cut(content, 1000);
             // Typing replaces all of the text, including the part not shown here.
@@ -82,7 +89,7 @@ function helixPage(request) {
                 item.truncated = true;
                 item.length = full.length;
             }
-            if (el.matches("a[href]")) {
+            if (el.localName === "a" && el.hasAttribute("href")) {
                 try {
                     const url = new URL(el.href);
                     if (/^https?:$/.test(url.protocol) && !url.username && !url.password)
@@ -92,14 +99,15 @@ function helixPage(request) {
             if (oversized(value)) {
                 item.truncated = true;
             } else if (!item.disabled) {
-                item.id = identity();
+                const offset = handles.size * 32;
+                item.id = ids.slice(offset, offset + 32);
                 handles.set(item.id, {el, signature: signature(el, item.label, content ?? value)});
             }
             elements.push(item);
         }
         const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
-        // Reuse only adjacent text and sibling ancestry checks in this synchronous read.
-        // Actions always inspect the target again, including after scrolling or focusing it.
+        // Reuse control visibility only for its own text in this synchronous
+        // read. Always check text exclusions and revalidate before input.
         let previousParent, readable, previousContainer, excluded;
         let text = "", node;
         scanned = 0;
@@ -115,8 +123,11 @@ function helixPage(request) {
                     previousContainer = container;
                     excluded = container?.closest(omitText);
                 }
-                const style = !excluded && !parent.matches(omitText) && visibleStyle(parent);
-                readable = style && !sensitive(parent, style);
+                readable = !excluded && !parent.matches(omitText);
+                if (readable && !readableControls.has(parent)) {
+                    const style = visibleStyle(parent);
+                    readable = style && !sensitive(parent, style);
+                }
                 previousParent = parent;
             }
             if (readable) text += chunk + "\n";
@@ -148,26 +159,45 @@ function helixPage(request) {
     // A wrapped link has multiple boxes and a sticky header can cover the
     // center. Only accept points whose topmost control is the saved element.
     const reachable = () => {
-        const hits = (x, y) => {
+        const hitPoint = (x, y) => {
             const hit = document.elementFromPoint(x, y);
-            return hit === el || hit?.closest(selector) === el;
+            return hit === el || hit?.closest(selector) === el ? {x, y} : null;
         };
         for (const box of el.getClientRects()) {
             const left = Math.max(box.left, 0), right = Math.min(box.right, innerWidth);
             const top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight);
             if (right <= left || bottom <= top) continue;
             const x = (left + right) / 2, y = (top + bottom) / 2;
-            if (hits(x, y)) return true;
-            if (bottom - top > 2 && (hits(x, top + 1) || hits(x, bottom - 1))) return true;
-            if (right - left > 2 && (hits(left + 1, y) || hits(right - 1, y))) return true;
+            const point = hitPoint(x, y) ||
+                (bottom - top > 2 && (hitPoint(x, top + 1) || hitPoint(x, bottom - 1))) ||
+                (right - left > 2 && (hitPoint(left + 1, y) || hitPoint(right - 1, y)));
+            if (point) return point;
         }
-        return false;
+        return null;
     };
-    if (!reachable() || !usable()) return fail("The control is covered or out of view.");
-    if (action === "key" && request.kind === "webkit") {
+    let point = reachable();
+    if (!point || !usable()) return fail("The control is covered or out of view.");
+    const success = data => {
+        const result = {ok: true, ...data};
+        if (request.kind === "webkit") result._pointer = point;
+        else if (request.kind === "request" && !document.hidden) {
+            // A marker failure must never turn a completed click into a retry.
+            try {
+                const pointer = globalThis.__helixPointer ??= makePointer();
+                pointer.show(point, action === "click");
+            } catch {}
+        }
+        return result;
+    };
+    const focus = () => {
         el.focus({preventScroll: true});
-        return document.activeElement === el && usable()
-            ? {ok: true} : fail("The control did not take focus. Read the tab again.");
+        if (document.activeElement !== el || !usable()) return false;
+        // A field can move when its focus styles take effect.
+        point = reachable() ?? point;
+        return true;
+    };
+    if (action === "key" && request.kind === "webkit") {
+        return focus() ? success() : fail("The control did not take focus. Read the tab again.");
     }
     if (action === "click") {
         if (el.matches("input[type=file]") || el.closest("label")?.control?.type === "file")
@@ -184,18 +214,18 @@ function helixPage(request) {
                 if (link && request.kind === "webkit") {
                     globalThis.__helixSelectedContact = link;
                     try { el.click(); } finally { globalThis.__helixSelectedContact = null; }
-                    return {ok: true, clicked: true};
+                    return success({clicked: true});
                 }
             } else if (url.protocol !== "javascript:" && !/^https?:$/.test(url.protocol)) {
                 return fail("Unsupported link.");
             }
         }
         el.click();
-        return {ok: true, clicked: true};
+        return success({clicked: true});
     }
     if (action === "upload" && el.matches("input[type=file]")) {
         el.click();
-        return {ok: true, pickerRequested: true};
+        return success({pickerRequested: true});
     }
     if (action === "type") {
         const text = request.text;
@@ -204,8 +234,7 @@ function helixPage(request) {
         if (typeof text !== "string" || text.length > 32000 || el.readOnly || (!field && !editor(el))) {
             return fail("Choose an editable text field or a selection.");
         }
-        el.focus({preventScroll:true});
-        if (document.activeElement !== el || !usable()) return fail("Focus changed. Read the tab again.");
+        if (!focus()) return fail("Focus changed. Read the tab again.");
         if (editor(el)) {
             // Let the engine deliver input events, preserve undo and insert text literally.
             const selection = window.getSelection();
@@ -216,7 +245,7 @@ function helixPage(request) {
             document.execCommand(text ? "insertText" : "delete", false, text);
             // WebKit ends the text with a line break of its own when the last line is a block.
             const typed = el.innerText;
-            return {ok: true, matches: el.isConnected && (typed === text || typed === text + "\n")};
+            return success({matches: el.isConnected && (typed === text || typed === text + "\n")});
         }
         if (el.matches("select") && !Array.from(el.options).some(option => !option.disabled && option.value === text))
             return fail("This option is unavailable.");
@@ -224,7 +253,60 @@ function helixPage(request) {
         el.dispatchEvent(new Event("input", {bubbles:true, composed:true}));
         if (el.isConnected && state.href === location.href)
             el.dispatchEvent(new Event("change", {bubbles:true}));
-        return {ok: true, matches: el.isConnected && el.value === text};
+        return success({matches: el.isConnected && el.value === text});
     }
     return fail("Unsupported action for this control.");
+
+    // Chrome has no native Helix view. Match HelixAgentPointer in a temporary
+    // shadow tree outside the page body, without taking focus or pointer input.
+    function makePointer() {
+        const host = document.createElement("div");
+        host.inert = true;
+        host.setAttribute("aria-hidden", "true");
+        host.style.cssText = `all:initial!important;position:fixed!important;pointer-events:none!important;
+            z-index:2147483647!important;left:0!important;top:0!important;transform-origin:0 0!important`;
+        const tree = host.attachShadow({mode: "closed"});
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("viewBox", "-30 -30 60 60");
+        svg.style.cssText = "position:absolute;left:-30px;top:-30px;width:60px;height:60px";
+        tree.append(svg);
+        const shape = (name, attributes) => {
+            const part = document.createElementNS(svg.namespaceURI, name);
+            for (const [key, value] of Object.entries(attributes)) part.setAttribute(key, value);
+            svg.append(part);
+            return part;
+        };
+        const mint = "#56E2BA", ink = "#082124";
+        const ring = shape("circle", {r: 15, fill: ink, "fill-opacity": .14, stroke: mint, "stroke-width": 2});
+        ring.style.cssText = "transform-box:fill-box;transform-origin:center";
+        for (const [stroke, width] of [["white", 4], [ink, 2]]) {
+            shape("path", {d: "M0 0 L2 21 L7 16 L12 25 L16 23 L11 14 L19 13 Z",
+                fill: mint, stroke, "stroke-width": width, "stroke-linejoin": "round"});
+        }
+        let timer, pulse, fade;
+        const dismiss = () => {
+            clearTimeout(timer);
+            document.removeEventListener("visibilitychange", dismiss);
+            window.removeEventListener("pagehide", dismiss);
+            host.remove();
+            globalThis.__helixPointer = null;
+        };
+        document.addEventListener("visibilitychange", dismiss);
+        window.addEventListener("pagehide", dismiss);
+        const show = ({x, y}, click) => {
+            clearTimeout(timer);
+            timer = setTimeout(dismiss, 1150);
+            const mirror = `scale(${x + 21 > innerWidth ? -1 : 1}, ${y + 27 > innerHeight ? -1 : 1})`;
+            host.style.setProperty("transform", `translate(${x}px, ${y}px) ${mirror}`, "important");
+            if (!host.isConnected) document.documentElement.append(host);
+            ring.style.display = click ? "" : "none";
+            pulse?.cancel();
+            if (click && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+                pulse = ring.animate([{transform: "scale(.35)"}, {transform: "scale(1)"}], {duration: 240, easing: "ease-out"});
+            }
+            fade?.cancel();
+            fade = svg.animate([{opacity: 1, offset: .7}, {opacity: 0}], {duration: 1150, fill: "forwards"});
+        };
+        return {show, dismiss};
+    }
 }
