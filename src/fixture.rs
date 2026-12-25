@@ -69,6 +69,27 @@ fn message(text: &str, phase: &str) -> Value {
     json!({"type":"message","role":"assistant","phase":phase,"content":[{"type":"output_text","text":text,"annotations":[]}]})
 }
 
+/// A local stand-in for one mailbox check. Tests and the fixture app list
+/// messages in `fixture-mail.json`, and `match` stands for the Gmail search.
+pub fn new_mail(app: &App, cursor: Option<&Value>, at: i64) -> Result<helix_gmail::NewMail> {
+    let messages: Vec<Value> = match std::fs::read(app.root.join("fixture-mail.json")) {
+        Ok(raw) => serde_json::from_slice(&raw)?,
+        Err(_) => vec![],
+    };
+    let seen = cursor.map_or(messages.len(), |c| c["at"].as_u64().unwrap_or(0) as usize);
+    let items: Vec<Value> = messages[seen.min(messages.len())..]
+        .iter()
+        .filter(|message| message["match"] != false)
+        .map(|m| json!({"id":m["id"],"from":m["from"],"subject":m["subject"],"received":at}))
+        .collect();
+    Ok(helix_gmail::NewMail {
+        cursor: json!({"at":messages.len()}),
+        moved: cursor.is_none() || seen != messages.len(),
+        count: items.len(),
+        items,
+    })
+}
+
 fn objects() -> Vec<Value> {
     let help = artifact::help();
     ["chart", "diagram", "simulation", "mockup"]

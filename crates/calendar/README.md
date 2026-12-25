@@ -31,6 +31,38 @@ The service passes the suffix of `schedule.*` to `command`, except for `schedule
 - `repeat` accepts `once`, `daily`, `weekdays` (Monday through Friday) and `weekly` (weekday of the start date). The first occurrence is at or after creation. A new one-time deadline must still be available. A paused recurring task skips dates while paused. An overdue paused one-time task runs once when resumed and eligible.
 - The selected IANA zone stays fixed across travel. Jiff reads local zoneinfo to match macOS calendar rules. Spring gaps move to the first valid instant. Autumn folds use the earlier occurrence. Updating the zone preserves the wall time. Each launch records its original zone.
 
+## Triggers
+
+A task can start on an event instead of a time. Pass `trigger` to `create` or `update` and omit `date`, `time` and `repeat`. `zone` defaults to the Mac's zone and decides when a day ends. Wake requests are off for these tasks.
+
+```json
+{"trigger": {"type": "mail", "query": "from:billing has:attachment", "daily_limit": 20}}
+{"trigger": {"type": "folder", "path": "/Users/me/Scans", "daily_limit": 20}}
+```
+
+- An omitted `trigger` in `update` keeps the current one. `null` removes it and needs a new date and time. `daily_limit` is 1 to 200 automatic runs a day and defaults to 20. **Run Now** does not count. A mail trigger needs the task's bound Gmail address.
+- Views of such a task add `trigger` with `used_today`, `watching` (the starting position is recorded) and `waiting` (arrivals not yet handed to a run). History rows add `trigger` with the type, and `count` is the number of arrivals. Tasks with a time have neither field.
+- `watched` lists active triggers with their stored position. The service checks the source and calls `observe` and then `reconcile` in one transaction, so the new position, the arrivals, the daily count and the run commit together. If the run cannot start, the position and arrivals are kept and `reconcile` tries again. `observe` rejects a result whose trigger was paused, changed or already advanced.
+- Turning a trigger on, resuming it or changing its search or folder records a new starting position. Nothing older starts a run. Other edits keep the position and waiting arrivals.
+- Arrivals during a run, over the daily limit or while the ChatGPT plan is unavailable wait and share one later run. They do not revoke the authority of the run in progress. The run gets up to 50 items or 16 KiB, and the count of all of them.
+- A run takes its arrivals when it is queued. If that run fails, or the owner cancels it by editing or pausing the task, they are not offered again. A missed deadline behaves the same way.
+
+The position, arrivals and file fingerprints live in `calendar_triggers`, `calendar_trigger_files` and `calendar_trigger_runs`. The task row itself reads as a one-time schedule at midnight on the day of creation, already consumed, with no next run. An older Helix therefore opens the database and lists the task but never starts it by itself. It may mark it finished after a run in progress. The next newer version continues from the stored position. If the owner gives the task a new time in the older version, it becomes an ordinary schedule in both.
+
+### New mail
+
+The [Gmail connector](../gmail/README.md#new-mail-for-schedules) checks each active mail trigger about every 60 seconds, only while the bound mailbox is connected. Another mailbox is never read, and the position is kept until the bound one returns. After an error the interval doubles from 60 seconds up to 15 minutes, and the third error in a row is shown on the task.
+
+### Folder changes
+
+macOS file events ([FSEvents](https://developer.apple.com/documentation/coreservices/file_system_events)) only tell the service when to look. It waits for 3 quiet seconds, or at most 60 seconds of continuous changes, then compares the size and modification time of every file with the stored ones. A save through a temporary file is one change, and a moved file is one rename.
+
+- The service compares the whole folder each time it starts, so it finds changes made while it was stopped and does not depend on a stored event position. It also compares every 15 minutes, which covers network volumes that send no events.
+- Subfolders are included. Links are not followed. `.git`, `.DS_Store` and Helix's own data are left out. The limit is 50,000 files.
+- A missing or unreadable folder shows a notice and is tried again every minute. Its files are not reported as deleted.
+- A change that keeps both size and modification time goes unnoticed. A file still being written after 60 seconds can be reported early and then again in the follow-up run. Several versions of one file between two checks are one change.
+- **A task that writes to the folder it watches starts itself again.** Helix cannot tell its own files from others. The single follow-up run and the daily limit bound such a loop. Save results in a different folder.
+
 ## Service contract
 
 1. Call `init` in the service migration. Reconcile on startup, deadlines, clock changes, wake, edits and resource recovery. A local retry can revisit a blocked task. No model request is needed to check the clock.
@@ -41,6 +73,6 @@ The service passes the suffix of `schedule.*` to `command`, except for `schedule
 
 ## Verification
 
-`cargo test -p helix-calendar -j 2` uses isolated SQLite databases, explicit times and local queue callbacks. On macOS it also compares a scheduled instant with the system's read-only date formatter. The tests never sign in, install a service, submit an IOKit request or wake a device.
+`tests/triggers.rs` covers the trigger rules with explicit times: rollback before commit, a run that cannot start, arrivals during a run, the daily limit across midnight, stale checks and the older format. `cargo test -p helix-calendar -j 2` uses isolated SQLite databases, explicit times and local queue callbacks. On macOS it also compares a scheduled instant with the system's read-only date formatter. The tests never sign in, install a service, submit an IOKit request or wake a device.
 
 `cargo test -p helix --bin helix-service calendar::tests` exercises the service with temporary folders and simulated provider, clock and account states. It checks manual dispatch, usage, restart, deletion and follow-up access to the same files. A blocked schedule waits up to a minute between checks unless an earlier timer or event arrives. Recovery combines missed periods once and preserves the original accounts.

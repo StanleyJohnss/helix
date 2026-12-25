@@ -78,9 +78,9 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
         tool("schedule", if r.standalone() {
-            "Schedule fresh chats sharing a new folder. Use help for timing."
+            "Schedule fresh chats sharing a new folder. Use help for triggers."
         } else {
-            "Schedule fresh chats in this project. Use help for timing."
+            "Schedule fresh chats in this project. Use help for triggers."
         }, json!({"title":text,"prompt":text})),
     ]);
     list
@@ -330,6 +330,7 @@ pub async fn execute_with_preview(
             "document" => documents::tool::help(),
             "schedule" => {
                 json!({"fields":"{title,prompt,date:YYYY-MM-DD,time:HH:MM,zone:IANA,repeat:once|daily|weekdays|weekly,wake?:bool}. Uses the current account, model and effort. Each run starts in a new chat. Set wake only if the owner wants the Mac to wake up.",
+                       "trigger":"Start on an event instead: {title,prompt,trigger:{type:'mail',query:Gmail search}} or {type:'folder',path:absolute folder}, daily_limit? in trigger (default 20 runs). Omit date, time and repeat. The run gets a list of the new messages or changed files. Only events after creation count. Save output outside the watched folder, or the task starts itself again.",
                        "local_time":chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
                        "local_zone":helix_calendar::local_zone(),
                        "workspace":if r.standalone() { "A separate task folder shared by this schedule's runs. Include all instructions needed for a fresh start." } else { "The current project folder." }})
@@ -1168,19 +1169,38 @@ fn schedule(app: &App, r: &Run, id: &str, auth: Authorized) -> Result<Value> {
     let args = auth.into_args();
     let result = app.transaction(|db| {
         r.check_effect(db)?;
-        let request = json!({
-            "title":required(&args,"title")?,"prompt":required(&args,"prompt")?,"zone":required(&args,"zone")?,
-            "time":required(&args,"time")?,"date":required(&args,"date")?,"repeat":required(&args,"repeat")?,
+        let mut request = json!({
+            "title":required(&args,"title")?,"prompt":required(&args,"prompt")?,
             "wake":args["wake"]==true,"mode":r.mode,"model":r.model,"effort":r.effort,
             "project":if r.standalone() { calendar::TASK_FOLDER } else { &r.project },
             "account":r.account,"gmail":r.gmail
         });
+        if args["trigger"].is_null() {
+            for key in ["zone", "time", "date", "repeat"] {
+                request[key] = json!(required(&args, key)?);
+            }
+        } else {
+            request["trigger"] = args["trigger"].clone();
+            if r.gmail.is_none() {
+                request["gmail"] = json!(triggers::mailbox(app));
+            }
+            triggers::resolve(&mut request)?;
+        }
         calendar::check_mode(app, db, "create", &request)?;
         intent(db, r, id, &r.account, &request)?;
         let task = helix_calendar::command(db, "create", request, now())?;
-        db.execute("UPDATE effects SET status='confirmed',confirmation=? WHERE id=?", params![json!({"schedule":task["id"]}).to_string(), id])?;
-        Ok(json!({"schedule":task["id"],"next_due":task["next_due"],"zone":task["zone"]}))
+        db.execute(
+            "UPDATE effects SET status='confirmed',confirmation=? WHERE id=?",
+            params![json!({"schedule":task["id"]}).to_string(), id],
+        )?;
+        let mut receipt =
+            json!({"schedule":task["id"],"next_due":task["next_due"],"zone":task["zone"]});
+        if !task["trigger"].is_null() {
+            receipt["trigger"] = task["trigger"].clone();
+        }
+        Ok(receipt)
     })?;
     app.schedule.notify_one();
+    app.triggers.notify();
     Ok(result)
 }

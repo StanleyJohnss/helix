@@ -980,6 +980,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "core-foundation",
  "diffy",
  "helix-calendar",
  "helix-documents",

@@ -156,9 +156,12 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             _ if cmd.starts_with("schedule.") => {
                 let op = &cmd[9..];
                 let mut task;
-                let a = if op == "create" && a["project"].is_null() {
+                let a = if matches!(op, "create" | "update") {
                     task = a.clone();
-                    task["project"] = json!(calendar::TASK_FOLDER);
+                    if op == "create" && a["project"].is_null() {
+                        task["project"] = json!(calendar::TASK_FOLDER);
+                    }
+                    triggers::resolve(&mut task)?;
                     &task
                 } else {
                     a
@@ -262,6 +265,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         || matches!(cmd, "project.delete" | "cancel" | "resume" | "wake")
     {
         app.schedule.notify_one();
+        app.triggers.notify();
     }
     app.dispatch.notify_one();
     Ok(value)
@@ -367,6 +371,7 @@ async fn account(app: &App, kind: &str, op: &str, a: &Value) -> Result<Value> {
     };
     app.changed();
     app.schedule.notify_one();
+    app.triggers.notify();
     result
 }
 

@@ -79,8 +79,18 @@ fn retire_at(db: &Connection, cancel: &mut Vec<String>, at: i64) -> Result<()> {
 // The provider request uses the Mac’s configured network route. A separate
 // reachability check can falsely reject a working VPN or proxy.
 pub(super) fn tick_at(app: &App, at: i64) -> Result<()> {
+    tick_with(app, at, |_| Ok(()))
+}
+
+/// A trigger's new position, its arrivals and the run they start commit together.
+pub(super) fn tick_with(
+    app: &App,
+    at: i64,
+    observe: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
     let mut cancel = vec![];
     let launched = app.transaction(|db| {
+        observe(db)?;
         retire_at(db, &mut cancel, at)?;
         for row in rows(
             db,
@@ -133,6 +143,9 @@ fn enqueue(app: &App, db: &Connection, task: &Value) -> Result<Option<String>> {
         let reason = "Check this task’s ChatGPT profile, plan usage and model availability.";
         return Err(err.context(calendar::Blocked(reason)));
     }
+    if task["arrived"]["type"] == "mail" && !triggers::connected(app, task["gmail"].as_str()) {
+        bail!(calendar::Blocked(triggers::RECONNECT));
+    }
     let project = required(task, "project")?;
     let mut args = task.clone();
     let title = required(task, "title")?;
@@ -167,16 +180,21 @@ fn enqueue(app: &App, db: &Connection, task: &Value) -> Result<Option<String>> {
         }
     };
     let id = required(&run, "run")?;
-    let meta = json!({
+    let mut meta = json!({
         "schedule": task["id"], "revision": task["revision"], "first_due": task["first_due"],
         "latest_due": task["latest_due"], "actual": task["actual"], "late_by": task["late_by"],
         "count": task["count"], "zone": task["zone"], "manual": task["manual"]
     });
+    if !task["arrived"].is_null() {
+        meta["arrived"] = triggers::evidence(&task["arrived"]);
+    }
     Run::get(db, id)?
         .history(db, &app.root)
         .signal("schedule", &meta)?;
     let label = if task["manual"] == true {
         "Started manually".to_owned()
+    } else if !task["arrived"].is_null() {
+        triggers::label(&task["arrived"])
     } else {
         format!(
             "Scheduled run · {} occurrence(s) · {}s late",

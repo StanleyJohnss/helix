@@ -672,3 +672,215 @@ async fn a_failed_intent_stops_the_request_before_transport() {
     assert_eq!(write_outcome(&result), WriteOutcome::NotStarted);
     assert_eq!(result.unwrap_err().to_string(), "Revision changed");
 }
+
+/// One check against scripted replies, in the order the requests are sent.
+async fn check(
+    cursor: Option<&Value>,
+    now: i64,
+    responses: Vec<(u16, Value)>,
+) -> (Result<NewMail>, Vec<String>) {
+    let fixture = Fixture {
+        calls: Default::default(),
+        responses: SyncMutex::new(responses.into()),
+    };
+    let http = Client::new();
+    let mut api = Api::new(&http, "fixture");
+    api.fixture = Some(&fixture);
+    let result = api
+        .watch(ACCOUNT, "from:billing OR has:attachment", cursor, now)
+        .await;
+    assert!(
+        fixture.responses.into_inner().unwrap().is_empty(),
+        "{result:?}"
+    );
+    let calls = fixture.calls.into_inner().unwrap();
+    (result, calls.into_iter().map(|(route, _)| route).collect())
+}
+
+fn profile(history: &str) -> (u16, Value) {
+    (200, json!({"emailAddress":ACCOUNT,"historyId":history}))
+}
+
+fn history(next: &str, ids: &[&str]) -> (u16, Value) {
+    let added: Vec<_> = ids
+        .iter()
+        .map(|id| json!({"message":{"id":id,"threadId":"t"}}))
+        .collect();
+    (
+        200,
+        json!({"historyId":next,"history":[{"id":next,"messagesAdded":added}]}),
+    )
+}
+
+fn listed(ids: &[&str]) -> (u16, Value) {
+    let messages: Vec<_> = ids
+        .iter()
+        .map(|id| json!({"id":id,"threadId":"t"}))
+        .collect();
+    (200, json!({"messages":messages}))
+}
+
+fn metadata(id: &str, at: i64, labels: &[&str]) -> (u16, Value) {
+    (
+        200,
+        json!({"id":id,"threadId":"t","labelIds":labels,"internalDate":(at * 1000).to_string(),
+        "payload":{"headers":[{"name":"From","value":"Billing <billing@example.invalid>"},
+            {"name":"Subject","value":format!("Invoice {id}\r\nInjected")}]}}),
+    )
+}
+
+const GONE: u16 = 404;
+
+#[tokio::test]
+async fn turning_a_mail_trigger_on_skips_old_mail_and_later_checks_report_each_match_once() {
+    let (first, calls) = check(None, 1_000, vec![profile("10")]).await;
+    let first = first.unwrap();
+    assert_eq!((first.count, calls.len()), (0, 1));
+    assert!(calls[0].starts_with("GET /profile "));
+
+    // An idle mailbox costs one history request and no search.
+    let idle = (200, json!({"historyId":"11"}));
+    let (quiet, calls) = check(Some(&first.cursor), 1_060, vec![idle]).await;
+    let quiet = quiet.unwrap();
+    assert_eq!((quiet.count, calls.len()), (0, 1));
+    assert!(
+        calls[0].contains("startHistoryId=10") && calls[0].contains("historyTypes=messageAdded")
+    );
+
+    // The search decides what matches. The owner's sent mail and drafts do not count.
+    let (found, calls) = check(
+        Some(&quiet.cursor),
+        1_120,
+        vec![
+            history("12", &["other", "sent", "draft", "self", "new"]),
+            listed(&["new", "self", "draft", "sent", "old"]),
+            metadata("sent", 1_100, &["SENT"]),
+            metadata("draft", 1_101, &["DRAFT"]),
+            metadata("self", 1_102, &["SENT", "INBOX"]),
+            metadata("new", 1_103, &["INBOX", "UNREAD"]),
+        ],
+    )
+    .await;
+    let found = found.unwrap();
+    assert!(calls[1].contains("q=from%3Abilling+OR+has%3Aattachment"));
+    assert!(calls[2].contains("format=metadata"));
+    assert_eq!(found.count, 2);
+    assert_eq!(found.items[0]["id"], "self");
+    assert_eq!(
+        found.items[1],
+        json!({"id":"new","thread":"t","received":1_103,
+        "from":"Billing <billing@example.invalid>","subject":"Invoice new  Injected"})
+    );
+
+    // The unmatched message is searched again while the index may lag behind.
+    let (late, _) = check(
+        Some(&found.cursor),
+        1_180,
+        vec![
+            history("13", &["new"]),
+            listed(&["new", "other"]),
+            metadata("other", 1_103, &["INBOX"]),
+        ],
+    )
+    .await;
+    let late = late.unwrap();
+    assert_eq!((late.count, &late.items[0]["id"]), (1, &json!("other")));
+}
+
+#[tokio::test]
+async fn unmatched_mail_is_dropped_after_five_minutes() {
+    let (first, _) = check(None, 0, vec![profile("1")]).await;
+    let (seen, _) = check(
+        Some(&first.unwrap().cursor),
+        60,
+        vec![history("2", &["spam"]), listed(&["old"])],
+    )
+    .await;
+    let quiet = || (200, json!({"historyId":"2"}));
+    let (last, calls) = check(
+        Some(&seen.unwrap().cursor),
+        360,
+        vec![quiet(), listed(&["old"])],
+    )
+    .await;
+    assert_eq!(calls.len(), 2);
+    let (settled, calls) = check(Some(&last.unwrap().cursor), 420, vec![quiet()]).await;
+    assert_eq!((settled.unwrap().count, calls.len()), (0, 1));
+}
+
+#[tokio::test]
+async fn an_expired_cursor_resyncs_without_repeating_or_reaching_before_the_trigger() {
+    let (first, _) = check(None, 1_000, vec![profile("1")]).await;
+    let (found, _) = check(
+        Some(&first.unwrap().cursor),
+        1_100,
+        vec![
+            history("2", &["a"]),
+            listed(&["a"]),
+            metadata("a", 1_090, &["INBOX"]),
+        ],
+    )
+    .await;
+    let expired = || {
+        (
+            GONE,
+            json!({"error":{"code":404,"message":"Requested entity was not found."}}),
+        )
+    };
+    let (after, calls) = check(
+        Some(&found.unwrap().cursor),
+        900_000,
+        vec![
+            expired(),
+            profile("90"),
+            listed(&["c", "gone", "b", "a", "before", "older"]),
+            metadata("c", 800_000, &["INBOX"]),
+            expired(),
+            metadata("b", 700_000, &["INBOX"]),
+            metadata("before", 999, &["INBOX"]),
+        ],
+    )
+    .await;
+    let after = after.unwrap();
+    assert!(calls[1].starts_with("GET /profile "));
+    let ids: Vec<_> = after
+        .items
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!((after.count, ids), (2, vec!["b", "c"]));
+    // Mail that reached both the resync and the next history page stays one report.
+    let (next, calls) = check(Some(&after.cursor), 900_060, vec![history("91", &["c"])]).await;
+    assert!(calls[0].contains("startHistoryId=90"));
+    assert_eq!(next.unwrap().count, 0);
+}
+
+#[tokio::test]
+async fn a_failed_check_and_a_different_mailbox_report_nothing() {
+    let other = (
+        200,
+        json!({"emailAddress":"other@example.invalid","historyId":"1"}),
+    );
+    assert!(check(None, 0, vec![other]).await.0.is_err());
+    let (first, _) = check(None, 0, vec![profile("1")]).await;
+    let cursor = first.unwrap().cursor;
+    let (lost, _) = check(
+        Some(&cursor),
+        60,
+        vec![history("2", &["a"]), (503, json!({}))],
+    )
+    .await;
+    assert!(lost.is_err());
+    // The same cursor finds the message on the next check.
+    let (again, _) = check(
+        Some(&cursor),
+        120,
+        vec![
+            history("2", &["a"]),
+            listed(&["a"]),
+            metadata("a", 50, &["INBOX"]),
+        ],
+    )
+    .await;
+    assert_eq!(again.unwrap().count, 1);
+}

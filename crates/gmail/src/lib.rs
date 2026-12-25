@@ -4,9 +4,11 @@ mod api;
 mod auth;
 mod compose;
 mod mail;
+mod watch;
 mod write;
 
 pub use compose::delivery_key;
+pub use watch::NewMail;
 pub use write::{WriteOutcome, unknown_write, write_outcome};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -263,6 +265,32 @@ impl Gmail {
             api.perform(&session.account, session.access, operation_id, &args)
                 .await,
         )
+    }
+
+    /// Check one mailbox for new mail matching a Gmail search. Without a
+    /// cursor this only records the current position. Signing out or changing
+    /// access stops the check, and an error leaves the caller's cursor valid.
+    pub async fn new_mail(
+        &self,
+        account: &str,
+        query: &str,
+        cursor: Option<&Value>,
+        now: i64,
+        cancel: &CancellationToken,
+    ) -> Result<NewMail> {
+        let owner = self.state().await?.generation.clone();
+        let session = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Gmail operation cancelled."),
+            _ = owner.cancelled() => bail!("Gmail disconnected."),
+            session = self.session(account, &owner) => session?,
+        };
+        let read_only = || bail!("A mailbox check never writes.");
+        let intent = write::WriteIntent::new(&read_only);
+        Api::new(&self.http, &session.token)
+            .guarded(&owner, cancel, &intent, Arc::default())
+            .watch(&session.account, query, cursor, now)
+            .await
     }
 
     pub fn is_mutation(args: &Value) -> bool {

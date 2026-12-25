@@ -22,14 +22,32 @@ struct PlannerSchedule: Identifiable, Decodable {
     let pending: Pending?
     let blocked: String?
     let last: PlannerRun?
+    let trigger: Trigger?
 
     struct Pending: Decodable {
         let latestDue: Int64
         let count: Int
     }
 
+    /// What starts the task instead of a time. Older schedules have none.
+    struct Trigger: Decodable {
+        let type: String
+        let query: String?
+        let path: String?
+        let dailyLimit: Int
+        let usedToday: Int
+        let watching: Bool
+        let waiting: Int
+
+        var isMail: Bool { type == "mail" }
+        var label: String {
+            isMail ? "New mail matching “\(query ?? "")”" : "Changes in \(((path ?? "") as NSString).abbreviatingWithTildeInPath)"
+        }
+        var symbol: String { isMail ? "envelope" : "folder" }
+    }
+
     var ended: Bool { status == "finished" || status == "cancelled" }
-    var canEdit: Bool { !ended && !(activeRun != nil && `repeat` == "once") }
+    var canEdit: Bool { !ended && !(activeRun != nil && `repeat` == "once" && trigger == nil) }
     var canRunNow: Bool { status != "cancelled" && activeRun == nil }
     var canDelete: Bool { ended && activeRun == nil }
     private var wallDay: Date? { try? Date.ISO8601FormatStyle().year().month().day().parse(date) }
@@ -41,6 +59,7 @@ struct PlannerSchedule: Identifiable, Decodable {
     }
 
     var timing: String {
+        if let trigger { return trigger.label }
         let prefix: String
         switch `repeat` {
         case "once": prefix = "Once"
@@ -59,6 +78,7 @@ struct PlannerSchedule: Identifiable, Decodable {
 
     /// Keep relative dates in the task’s zone, including while travelling.
     func nextLabel(at now: Date) -> String {
+        if let trigger { return trigger.watching ? "Watching" : "Starting" }
         guard let nextDue else { return pending == nil ? "No next run" : "Pending" }
         let date = Date(timeIntervalSince1970: TimeInterval(nextDue))
         var calendar = Calendar(identifier: .gregorian)
@@ -84,6 +104,7 @@ struct PlannerRun: Identifiable, Decodable {
     let count: Int
     let lateBy: Int64
     let manual: Bool?
+    let trigger: String?
     let usage: Usage?
 
     struct Usage: Decodable {
@@ -93,7 +114,10 @@ struct PlannerRun: Identifiable, Decodable {
     var id: String { runId }
     var delay: String {
         var parts: [String] = []
-        if count > 1 { parts.append("\(count) runs combined") }
+        if let trigger {
+            let noun = trigger == "mail" ? "new message" : "changed file"
+            parts.append("\(count) \(noun)\(count == 1 ? "" : "s")")
+        } else if count > 1 { parts.append("\(count) runs combined") }
         if lateBy > 0 {
             let days = lateBy / 86400
             let hours = lateBy / 3600 % 24
@@ -204,10 +228,16 @@ struct PlannerDraft: Identifiable {
     var prompt: String
     var wallTime: Date
     var frequency: String
+    var start: Start
+    var query: String
+    var folder: String
+    var dailyLimit: Int
     var zone: String
     var wake: Bool
     let gmail: String?
     var mode: String
+
+    enum Start: String { case time, mail, folder }
 
     // Preserve wall-clock fields, even during a DST gap. The Rust calendar alone
     // resolves them in the selected zone and owns every change to the next due time.
@@ -227,11 +257,16 @@ struct PlannerDraft: Identifiable {
         zone = source?.zone ?? TimeZone.current.identifier
         frequency = source?.repeat ?? "once"
         wake = source?.wake ?? false
+        start = source?.trigger.map { $0.isMail ? .mail : .folder } ?? .time
+        query = source?.trigger?.query ?? ""
+        folder = source?.trigger?.path ?? ""
+        dailyLimit = source?.trigger?.dailyLimit ?? 20
         // Editing a schedule must not silently bind a different mailbox.
         gmail = source == nil ? context.gmail : source?.gmail
         mode = source?.mode ?? "local"
         let calendar = Self.wallCalendar
-        if let source {
+        // A trigger has no time of its own to offer when switching to a schedule.
+        if let source, source.trigger == nil {
             let date = source.date.split(separator: "-").compactMap { Int($0) }
             let time = source.time.split(separator: ":").compactMap { Int($0) }
             if date.count == 3 && time.count == 2,
@@ -256,6 +291,17 @@ struct PlannerDraft: Identifiable {
             "prompt": prompt, "date": date, "time": time, "zone": zone, "repeat": frequency,
             "wake": wake, "mode": mode
         ]
+        switch start {
+        case .time:
+            // Only an edit that removes a trigger has to say so.
+            if source?.trigger != nil { fields["trigger"] = NSNull() }
+        case .mail:
+            fields["trigger"] = ["type": "mail", "daily_limit": dailyLimit,
+                                 "query": query.trimmingCharacters(in: .whitespacesAndNewlines)] as [String: Any]
+        case .folder:
+            fields["trigger"] = ["type": "folder", "path": folder, "daily_limit": dailyLimit] as [String: Any]
+        }
+        if start != .time { fields["wake"] = false }
         if let source {
             fields["id"] = source.id
             fields["revision"] = source.revision
@@ -302,6 +348,11 @@ struct PlannerDraft: Identifiable {
         if mode == "persistent", source?.mode != "persistent", let issue = persistentIssue(in: context) {
             return issue
         }
+        if start == .mail, gmail == nil {
+            return source == nil ? "Connect Gmail in Settings to start on new mail."
+                : "This task has no Gmail account. Create another task to start on new mail."
+        }
+        if start == .mail, query.unicodeScalars.count > 500 { return "Use up to 500 characters for the Gmail search." }
         if title.unicodeScalars.count > 120 { return "Use up to 120 characters for the title." }
         if prompt.utf8.count > 256 * 1024 { return "Use up to 256 KiB of task instructions." }
         return nil
@@ -310,6 +361,8 @@ struct PlannerDraft: Identifiable {
     func ready(in context: PlannerContext) -> Bool {
         !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        (start != .mail || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
+        (start != .folder || !folder.isEmpty) &&
         issue(in: context) == nil
     }
 }

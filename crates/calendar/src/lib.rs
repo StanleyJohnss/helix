@@ -2,8 +2,10 @@
 //! The service owns account bindings, the device clock, runs and physical wake requests.
 
 mod rule;
+mod trigger;
 
 pub use rule::next_local;
+pub use trigger::{Found, Source, Stamp, Watched, files, observe, trouble, watched};
 
 /// Provide the local IANA zone to the schedule tool without guessing from
 /// today's numeric offset, which can change with daylight saving time.
@@ -19,6 +21,7 @@ use rule::{Repeat, Rule};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use trigger::{Spec, Watch};
 use uuid::Uuid;
 
 /// Only fixed, user-facing reasons may cross from launch errors into task state.
@@ -64,6 +67,7 @@ pub fn init(db: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS calendar_runs ON calendar_history(schedule_id);",
     )?;
+    trigger::init(db)?;
     atomic(db, |db| {
         let has_manual: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('calendar_history') WHERE name='manual')",
@@ -177,6 +181,30 @@ impl Config {
         );
         Ok(config)
     }
+
+    /// A trigger replaces the date, time and wake request.
+    fn with_trigger(mut args: Value, spec: Option<&Spec>, now: i64) -> Result<Self> {
+        if spec.is_some() {
+            let zone = match args["zone"].as_str() {
+                Some(zone) => zone.to_owned(),
+                None => local_zone().context("Choose a valid IANA time zone.")?,
+            };
+            for (key, value) in serde_json::to_value(Rule::spent(&zone, now)?)?
+                .as_object()
+                .context("Invalid task data.")?
+            {
+                args[key] = value.clone();
+            }
+            args["wake"] = json!(false);
+        }
+        let config = Self::parse(args)?;
+        ensure!(
+            config.gmail.is_some()
+                || !spec.is_some_and(|spec| matches!(spec.source, Source::Mail { .. })),
+            "Connect Gmail before starting a task on new mail."
+        );
+        Ok(config)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,21 +240,28 @@ struct Task {
 }
 
 impl Task {
-    fn new(args: Value, now: i64) -> Result<Self> {
-        let config = Config::parse(args)?;
+    fn new(args: Value, now: i64) -> Result<(Self, Option<Watch>)> {
+        let spec = Spec::requested(&args)?;
+        let config = Config::with_trigger(args, spec.as_ref(), now)?;
         let due = config.rule.first(now)?;
-        ensure!(due >= now, "Choose a future time for a one-time task.");
-        Ok(Self {
+        ensure!(
+            due >= now || spec.is_some(),
+            "Choose a future time for a one-time task."
+        );
+        let watch = spec.map(|spec| Watch::new(spec, config.rule.clone()));
+        let task = Self {
             id: Uuid::new_v4().to_string(),
             revision: 1,
             status: Status::Active,
             config,
-            next_due: Some(due),
-            consumed_through: None,
+            next_due: watch.is_none().then_some(due),
+            // An older Helix must not run a trigger when resuming it.
+            consumed_through: watch.is_some().then_some(due),
             active_run: None,
             pending: None,
             blocked: None,
-        })
+        };
+        Ok((task, watch))
     }
 
     fn load(db: &Connection, args: &Value) -> Result<Self> {
@@ -262,9 +297,12 @@ impl Task {
         Ok(())
     }
 
-    fn view(&self, db: &Connection) -> Result<Value> {
+    fn view(&self, db: &Connection, now: i64) -> Result<Value> {
         let mut view = serde_json::to_value(self)?;
         view["last"] = history(db, &self.id, 1, 0)?.pop().unwrap_or_default();
+        if let Some(watch) = Watch::load(db, self)? {
+            watch.view(&mut view, now)?;
+        }
         Ok(view)
     }
 
@@ -276,14 +314,23 @@ impl Task {
         Ok(())
     }
 
-    fn change(&mut self, cmd: &str, args: Value, now: i64) -> Result<()> {
+    fn change(
+        &mut self,
+        cmd: &str,
+        args: Value,
+        now: i64,
+        watch: &mut Option<Watch>,
+    ) -> Result<()> {
         self.check_revision(&args)?;
         ensure!(
             matches!(self.status, Status::Active | Status::Paused),
             "This task is no longer active."
         );
         ensure!(
-            cmd == "cancel" || self.active_run.is_none() || self.config.rule.repeat != Repeat::Once,
+            cmd == "cancel"
+                || self.active_run.is_none()
+                || self.config.rule.repeat != Repeat::Once
+                || watch.is_some(),
             "This one-time task is already running. You can cancel it."
         );
         let mut reset = false;
@@ -295,15 +342,46 @@ impl Task {
                         *value = v.clone();
                     }
                 }
-                let config = Config::parse(fields)?;
+                let spec = match args.get("trigger") {
+                    Some(_) => Spec::requested(&args)?,
+                    None => watch.as_ref().map(|watch| watch.spec.clone()),
+                };
+                let mut config = Config::with_trigger(fields, spec.as_ref(), now)?;
+                if let Some(watch) = watch.as_ref().filter(|_| spec.is_some())
+                    && watch.rule.zone == config.rule.zone
+                {
+                    // Keep the original spent date, so an unrelated edit is not a change.
+                    config.rule = watch.rule.clone();
+                }
                 ensure!(
                     self.config.gmail.is_none() || self.config.gmail == config.gmail,
                     "This task belongs to a different Gmail account."
                 );
-                if config == self.config {
+                if config == self.config && spec.as_ref() == watch.as_ref().map(|w| &w.spec) {
                     return Ok(());
                 }
-                if self.config.rule != config.rule {
+                if let Some(spec) = spec {
+                    let spent = config.rule.first(now)?;
+                    self.consumed_through =
+                        Some(self.consumed_through.map_or(spent, |last| last.max(spent)));
+                    self.next_due = None;
+                    self.pending = None;
+                    self.blocked = None;
+                    match watch {
+                        Some(watch) if watch.spec.source == spec.source => watch.spec = spec,
+                        _ => {
+                            // A new search or folder keeps today's count.
+                            let mut next = Watch::new(spec, config.rule.clone());
+                            if let Some(old) = watch {
+                                next.inherit(old);
+                            }
+                            *watch = Some(next);
+                        }
+                    }
+                    if let Some(watch) = watch {
+                        watch.rule = config.rule.clone();
+                    }
+                } else if watch.take().is_some() || self.config.rule != config.rule {
                     ensure!(
                         config.rule.first(now)? >= now,
                         "Choose a future time for a one-time task."
@@ -315,12 +393,17 @@ impl Task {
             "pause" if self.status == Status::Active => self.status = Status::Paused,
             "resume" if self.status == Status::Paused => {
                 self.status = Status::Active;
-                reset = true;
+                reset = watch.is_none();
             }
             "cancel" => self.status = Status::Cancelled,
             _ => bail!("This scheduled task cannot be changed that way."),
         }
         self.revision += 1;
+        if let Some(watch) = watch
+            && cmd != "update"
+        {
+            watch.rearm();
+        }
         if self.status != Status::Active {
             self.pending = None;
             self.next_due = None;
@@ -358,13 +441,14 @@ impl Task {
 
 fn history(db: &Connection, id: &str, limit: i64, offset: i64) -> Result<Vec<Value>> {
     let mut statement = db.prepare_cached(
-        "SELECT run_id, status, revision, first_due, latest_due, count, actual, zone, manual
-         FROM calendar_history WHERE schedule_id = ?1 ORDER BY rowid DESC LIMIT ?2 OFFSET ?3",
+        "SELECT run_id, status, revision, first_due, latest_due, count, actual, zone, manual,
+                (SELECT type FROM calendar_trigger_runs t WHERE t.run_id=h.run_id)
+         FROM calendar_history h WHERE schedule_id = ?1 ORDER BY rowid DESC LIMIT ?2 OFFSET ?3",
     )?;
     let rows = statement.query_map(params![id, limit, offset], |row| {
         let latest_due: i64 = row.get(4)?;
         let actual: i64 = row.get(6)?;
-        Ok(json!({
+        let mut run = json!({
             "run_id": row.get::<_, String>(0)?,
             "status": row.get::<_, String>(1)?,
             "revision": row.get::<_, i64>(2)?,
@@ -375,7 +459,11 @@ fn history(db: &Connection, id: &str, limit: i64, offset: i64) -> Result<Vec<Val
             "late_by": actual - latest_due,
             "zone": row.get::<_, String>(7)?,
             "manual": row.get::<_, bool>(8)?,
-        }))
+        });
+        if let Some(kind) = row.get::<_, Option<String>>(9)? {
+            run["trigger"] = json!(kind);
+        }
+        Ok(run)
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -405,21 +493,22 @@ pub fn command(db: &Connection, cmd: &str, args: Value, now: i64) -> Result<Valu
                 r.get::<_, String>(0)
             })?;
             for row in rows {
-                result.push(serde_json::from_str::<Task>(&row?)?.view(db)?);
+                result.push(serde_json::from_str::<Task>(&row?)?.view(db, now)?);
             }
             return Ok(Value::Array(result));
         }
-        let task = if cmd == "create" {
+        let (task, watch) = if cmd == "create" {
             Task::new(args, now)?
         } else {
             let mut task = Task::load(db, &args)?;
+            let mut watch = Watch::load(db, &task)?;
             match cmd {
                 "history" => {
                     let limit = args["limit"].as_i64().unwrap_or(100).clamp(1, 1000);
                     let offset = args["offset"].as_i64().unwrap_or(0).max(0);
                     return Ok(Value::Array(history(db, &task.id, limit, offset)?));
                 }
-                "get" => return task.view(db),
+                "get" => return task.view(db, now),
                 "delete" => {
                     task.check_revision(&args)?;
                     ensure!(
@@ -434,12 +523,21 @@ pub fn command(db: &Connection, cmd: &str, args: Value, now: i64) -> Result<Valu
                     db.execute("DELETE FROM calendar_tasks WHERE id=?1", [&task.id])?;
                     return Ok(json!({"id":task.id}));
                 }
-                _ => task.change(cmd, args, now)?,
+                _ => task.change(cmd, args, now, &mut watch)?,
             }
-            task
+            (task, watch)
         };
         task.save(db)?;
-        task.view(db)
+        match &watch {
+            Some(watch) => watch.save(db, &task.id)?,
+            None => {
+                db.execute(
+                    "DELETE FROM calendar_triggers WHERE schedule_id=?1",
+                    [&task.id],
+                )?;
+            }
+        }
+        task.view(db, now)
     })
 }
 
@@ -479,11 +577,22 @@ pub fn wake_plan(db: &Connection, now: i64) -> Result<Option<Wake>> {
         .optional()?)
 }
 
+/// Why a run starts now.
+enum Start<'a> {
+    Due(Period),
+    Manual(Option<&'a Watch>),
+    Arrived(&'a Watch),
+}
+
 impl Task {
-    fn release_run(&mut self) {
+    fn release_run(&mut self, watch: Option<&Watch>) {
         self.active_run = None;
         self.blocked = None;
-        if self.status == Status::Active && self.next_due.is_none() && self.pending.is_none() {
+        if watch.is_none()
+            && self.status == Status::Active
+            && self.next_due.is_none()
+            && self.pending.is_none()
+        {
             self.status = Status::Finished;
         }
     }
@@ -491,6 +600,7 @@ impl Task {
     fn refresh_run(
         &mut self,
         db: &Connection,
+        watch: Option<&Watch>,
         status: &mut impl FnMut(&Connection, &str) -> Result<String>,
     ) -> Result<()> {
         let Some(run) = self.active_run.as_deref() else {
@@ -504,7 +614,7 @@ impl Task {
         // An unrecognized state, including an unresolved external effect, is not
         // permission to execute another copy.
         if matches!(latest.as_str(), "completed" | "failed" | "cancelled") {
-            self.release_run();
+            self.release_run(watch);
         }
         Ok(())
     }
@@ -528,9 +638,56 @@ impl Task {
             return Ok(None);
         }
 
-        // Keep the pending period outside this savepoint for the next retry.
+        self.attempt(db, now, Start::Due(period), launch)
+    }
+
+    /// Start one run for everything that arrived since the last one.
+    fn enqueue_arrivals(
+        &mut self,
+        db: &Connection,
+        now: i64,
+        watch: &mut Watch,
+        launch: &mut impl FnMut(&Connection, &Value) -> Result<Option<String>>,
+    ) -> Result<Option<String>> {
+        let allowed = watch.allowed(now)?;
+        self.blocked = if !watch.waiting() {
+            None
+        } else if self.active_run.is_some() {
+            Some("Waiting for the previous run to finish.".into())
+        } else if !allowed {
+            Some(trigger::LIMIT_REACHED.into())
+        } else {
+            // History allows one run per second and revision. Wait for the next check.
+            if self.ran_at(db, now)? {
+                return Ok(None);
+            }
+            let run = self.attempt(db, now, Start::Arrived(watch), launch)?;
+            if run.is_some() {
+                watch.consume(true);
+            }
+            return Ok(run);
+        };
+        Ok(None)
+    }
+
+    fn ran_at(&self, db: &Connection, now: i64) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM calendar_history WHERE schedule_id=?1 AND actual=?2)",
+            params![self.id, now],
+            |row| row.get(0),
+        )?)
+    }
+
+    // Keep what the run is for outside this savepoint for the next retry.
+    fn attempt(
+        &mut self,
+        db: &Connection,
+        now: i64,
+        start: Start,
+        launch: &mut impl FnMut(&Connection, &Value) -> Result<Option<String>>,
+    ) -> Result<Option<String>> {
         db.execute_batch("SAVEPOINT calendar_launch")?;
-        match self.launch(db, now, Some(period), launch) {
+        match self.launch(db, now, start, launch) {
             Ok(run) => {
                 db.execute_batch("RELEASE calendar_launch")?;
                 Ok(Some(run))
@@ -554,16 +711,31 @@ impl Task {
         &mut self,
         db: &Connection,
         now: i64,
-        due: Option<Period>,
+        start: Start,
         launch: &mut impl FnMut(&Connection, &Value) -> Result<Option<String>>,
     ) -> Result<String> {
-        let period = due.unwrap_or(Period {
-            first_due: now,
-            latest_due: now,
-            count: 1,
-        });
+        let (watch, manual) = match &start {
+            Start::Due(_) => (None, false),
+            Start::Manual(watch) => (*watch, true),
+            Start::Arrived(watch) => (Some(*watch), false),
+        };
+        let period = match &start {
+            Start::Due(period) => *period,
+            _ => {
+                let (first_due, count) = watch.and_then(Watch::span).unwrap_or((now, 1));
+                Period {
+                    first_due,
+                    latest_due: now,
+                    count,
+                }
+            }
+        };
         let mut job = serde_json::to_value(&self)?;
-        job["manual"] = json!(due.is_none());
+        job["manual"] = json!(manual);
+        let arrived = watch.map(Watch::arrived).transpose()?.flatten();
+        if let Some(arrived) = &arrived {
+            job["arrived"] = arrived.clone();
+        }
         for (key, value) in [
             ("first_due", period.first_due),
             ("latest_due", period.latest_due),
@@ -580,10 +752,16 @@ impl Task {
                 schedule_id, revision, first_due, latest_due, count, actual, zone, run_id, status, manual
             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'ready',?9)",
             params![self.id, self.revision, period.first_due, period.latest_due,
-                    period.count, now, self.config.rule.zone, run, due.is_none()],
+                    period.count, now, self.config.rule.zone, run, manual],
         )?;
+        if let (Some(watch), Some(_)) = (watch, arrived) {
+            db.execute(
+                "INSERT INTO calendar_trigger_runs(run_id,type) VALUES(?1,?2)",
+                params![run, watch.spec.source.kind()],
+            )?;
+        }
         self.active_run = Some(run.clone());
-        if due.is_some() {
+        if matches!(start, Start::Due(_)) {
             self.consumed_through = Some(period.latest_due);
             self.pending = None;
         }
@@ -612,14 +790,22 @@ pub fn run_now(
             task.pending.is_none_or(|period| period.latest_due <= now),
             "The clock changed. Wait for the scheduled time."
         );
-        let started: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM calendar_history WHERE schedule_id=?1 AND actual=?2)",
-            params![task.id, now],
-            |row| row.get(0),
-        )?;
-        ensure!(!started, "This task just ran. Check its run history.");
-        let run = task.launch(db, now, task.pending, &mut launch)?;
+        ensure!(
+            !task.ran_at(db, now)?,
+            "This task just ran. Check its run history."
+        );
+        let mut watch = Watch::load(db, &task)?;
+        let start = match task.pending {
+            Some(period) => Start::Due(period),
+            None => Start::Manual(watch.as_ref()),
+        };
+        let run = task.launch(db, now, start, &mut launch)?;
         task.save(db)?;
+        if let Some(watch) = &mut watch {
+            // This run already covers whatever was waiting.
+            watch.consume(false);
+            watch.save(db, &task.id)?;
+        }
         Ok(run)
     })
 }
@@ -638,6 +824,7 @@ pub fn reconcile(
         let mut query = db.prepare_cached(
             "SELECT task FROM calendar_tasks WHERE active_run IS NOT NULL OR
              (status = 'active' AND (next_due <= ?1 OR pending IS NOT NULL))
+             OR id IN (SELECT schedule_id FROM calendar_triggers)
              ORDER BY next_due, id",
         )?;
         // End the read before changing the indexed columns used to find work.
@@ -647,11 +834,20 @@ pub fn reconcile(
         let mut launched = Vec::new();
         for raw in tasks {
             let mut task: Task = serde_json::from_str(&raw)?;
-            task.refresh_run(db, &mut status)?;
-            if task.status == Status::Active
-                && let Some(run) = task.enqueue(db, now, &mut launch)?
-            {
-                launched.push(run);
+            let mut watch = Watch::load(db, &task)?;
+            if watch.is_some() && task.status == Status::Finished {
+                // An older Helix marks a trigger finished after its current run.
+                task.status = Status::Active;
+            }
+            task.refresh_run(db, watch.as_ref(), &mut status)?;
+            if task.status == Status::Active {
+                launched.extend(match &mut watch {
+                    Some(watch) => task.enqueue_arrivals(db, now, watch, &mut launch)?,
+                    None => task.enqueue(db, now, &mut launch)?,
+                });
+            }
+            if let Some(watch) = &watch {
+                watch.save(db, &task.id)?;
             }
             if serde_json::to_string(&task)? != raw {
                 task.save(db)?;
@@ -702,7 +898,8 @@ pub fn delete_run(db: &Connection, run_id: &str) -> Result<()> {
             .optional()?;
         if let Some(raw) = active {
             let mut task: Task = serde_json::from_str(&raw)?;
-            task.release_run();
+            let watch = Watch::load(db, &task)?;
+            task.release_run(watch.as_ref());
             task.save(db)?;
         }
         db.execute("DELETE FROM calendar_history WHERE run_id = ?1", [run_id])?;
