@@ -35,7 +35,7 @@ import WebKit
                 output = root.appendingPathComponent("smoke-before.json")
             }
             window.alphaValue = 0
-            if steps.contains(where: { ["pressQuestion", "shortcut", "escape", "controls", "keys", "click"].contains($0.string("cmd")) }) {
+            if steps.contains(where: { ["pressQuestion", "shortcut", "escape", "controls", "quickOpen", "keys", "click"].contains($0.string("cmd")) }) {
                 // AppKit routes local mouse events only after the window has a number.
                 window.orderBack(nil)
             }
@@ -326,6 +326,42 @@ import WebKit
                         context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)
                     else { throw Failure("No Escape event.") }
                     window.sendEvent(event)
+                case "quickOpen":
+                    // Type and choose as a person would: through the field.
+                    let quick = HelixQuickOpenState.shared
+                    if !quick.presented { quick.toggle() }
+                    try await Task.sleep(for: .milliseconds(300))
+                    guard let field = window.firstResponder as? NSTextView, field.isFieldEditor else {
+                        throw Failure("Quick Open did not take the keyboard.")
+                    }
+                    if let text = step["text"] as? String {
+                        field.insertText(text, replacementRange: NSRange(location: 0, length: field.string.utf16.count))
+                        try await Task.sleep(for: .milliseconds(step["wait"] == nil ? 600 : Int(step.number("wait"))))
+                    }
+                    let keys: [String: (UInt16, String)] = ["down": (125, "\u{F701}"), "up": (126, "\u{F700}"), "return": (36, "\r")]
+                    for key in step.strings("press") {
+                        guard let (code, text) = keys[key],
+                              let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
+                        else { throw Failure("Unknown key.") }
+                        window.sendEvent(event)
+                        try await Task.sleep(for: .milliseconds(60))
+                    }
+                    if step.strings("press").contains("return") { try await Task.sleep(for: .milliseconds(900)) }
+                case "passage":
+                    for _ in 0..<step.number("later") { await session.loadLater() }
+                    if let view = session.shownArtifacts.first {
+                        // One change by hand, one that only a regular update brings.
+                        if let state = step["save"] as? HelixObject { session.saveArtifact(view, state: state) }
+                        if let state = step["change"] as? HelixObject {
+                            _ = try await session.transport.send("artifact_state", [
+                                "artifact_id": view.string("artifact_id"), "revision": view.number("revision"), "state": state])
+                            await session.refresh()
+                        }
+                    }
+                    if step.flag("leave") { session.leavePassage() }
+                    try await Task.sleep(for: .milliseconds(400))
                 case "shortcut":
                     let key = step.string("key")
                     let codes: [String: UInt16] = ["f": 3, "k": 40, ",": 43, "1": 18, "3": 20, "w": 13, ".": 47]
@@ -783,6 +819,11 @@ import WebKit
             "healthy_ms": session.healthyAt, "observed_ms": Int64(Date.now.timeIntervalSince1970 * 1000),
             "labels": labels, "menus": menus, "notices": HelixNotices.shared.recorded, "editor": editor != nil,
                                    "row": draft?.visibleRow ?? "", "pinned": draft?.pinned ?? false]
+        report["reading"] = session.reading != nil
+        report["prompts"] = rows.filter { $0.id.hasPrefix("prompt-") }.map { $0.record.number("id") }
+        report["corrections"] = rows.filter { $0.record.object("data").flag("correction") }.map(\.id)
+        report["states"] = session.shownArtifacts.map { $0.object("state") }
+        report["shown"] = [session.shownEvents.first?.number("id") ?? 0, session.shownEvents.last?.number("id") ?? 0]
         report["unread"] = session.threads.filter(session.hasUnreadResult).map(\.recordID)
         report["sidebar_needs"] = sidebar.needs.map(\.recordID)
         report["sidebar_pins"] = sidebar.pinned.map(\.recordID)

@@ -32,6 +32,7 @@ mod connections;
 mod copies;
 mod documents;
 mod export;
+mod find;
 mod fit;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;
@@ -126,6 +127,7 @@ struct Service {
     unconfined: Mutex<HashMap<String, CancellationToken>>,
     tips: tips::Tips,
     documents: documents::Documents,
+    searches: find::Searches,
     schedule: Notify,
     triggers: triggers::Changes,
     dispatch: Notify,
@@ -212,6 +214,7 @@ impl Service {
             unconfined: Mutex::default(),
             tips: tips::Tips::default(),
             documents: documents::Documents::default(),
+            searches: find::Searches::default(),
             schedule: Notify::new(),
             triggers: triggers::Changes::default(),
             dispatch: Notify::new(),

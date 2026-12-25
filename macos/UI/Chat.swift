@@ -110,7 +110,7 @@ struct HelixRow: Identifiable {
         // a parent receipt can be visible without the original assignment.
         var referenced = Set<String>()
         var assignments: [String: HelixObject] = [:]
-        for event in session.events {
+        for event in session.shownEvents {
             let id = event.string("run")
             referenced.insert(id)
             switch event.string("kind") {
@@ -159,7 +159,7 @@ struct HelixRow: Identifiable {
         // still needs normal receipt matching to find its first visible row.
         var assigned = Set<String>()
         var events: [String: [HelixObject]] = [:]
-        for event in session.events {
+        for event in session.shownEvents {
             let run = event.string("run")
             if assigned.contains(run) {
                 switch event.string("kind") {
@@ -176,16 +176,25 @@ struct HelixRow: Identifiable {
         let questions = Dictionary(grouping: session.snapshot.rows("questions").filter {
             $0.string("status") != "open"
         }) { root($0.string("run")) }
-        let artifacts = Dictionary(grouping: session.snapshot.rows("artifacts")) { root($0.string("run")) }
+        let artifacts = Dictionary(grouping: session.shownArtifacts) { root($0.string("run")) }
+        // A passage ends before the latest activity, so its last task may go on.
+        let passage = session.reading != nil
+        let unfinished = session.reading?.events.last.map { root($0.string("run")) }
         var rows: [HelixRow] = []
         for index in session.rootPositions {
             let run = runs[index]
             let id = run.recordID
-            if session.hasEarlier && !run.isActive && events[id] == nil && artifacts[id] == nil { continue }
+            if passage || session.hasEarlier && !run.isActive, events[id] == nil && artifacts[id] == nil { continue }
             // A live wait leaves the work in place until the same run resumes.
             let visible = run.isActive || expanded[id] == true
             let history = activity(events[id] ?? [])
-            let first = history.first { $0.string("kind") == "user" && $0.string("run") == id }
+            // A page can begin inside a task. A follow-up or a correction in it
+            // is not the message that began the task.
+            let first = history.first {
+                guard $0.string("kind") == "user", $0.string("run") == id else { return false }
+                let data = $0.object("data")
+                return data["followup_id"] == nil && !data.flag("correction")
+            }
             if let first {
                 rows.append(HelixRow(id: "prompt-" + id, kind: .user, record: first, owner: id))
             }
@@ -288,17 +297,18 @@ struct HelixRow: Identifiable {
                 }
             }
             flushActions()
-            if !session.hasEarlier {
+            if !passage && !session.hasEarlier {
                 for item in answers {
                     add(.question, "question-" + item.recordID, item, detail: item.string("status") == "answered")
                 }
             }
-            if run.string("status") == "cancelled" && disclosure { add(.halt, "halt-" + id, run, detail: true) }
+            if run.string("status") == "cancelled" && disclosure && id != unfinished { add(.halt, "halt-" + id, run, detail: true) }
             for item in objects { add(.artifact, "artifact-" + item.string("artifact_id"), item) }
-            if !run.string("error").isEmpty && !history.contains(where: { $0.string("kind") == "error" && $0.string("run") == id }) {
+            if !run.string("error").isEmpty && id != unfinished && !history.contains(where: { $0.string("kind") == "error" && $0.string("run") == id }) {
                 add(.error, "failure-" + id, ["text": run.string("error")])
             }
             if run.isActive {
+                if passage { continue }
                 // Streaming text and the editor's decision or wait control already show progress.
                 let streaming = run.string("stage") == "streaming" && history.reversed().contains {
                     $0.string("run") == id && ["commentary", "assistant"].contains($0.string("kind"))
@@ -524,30 +534,18 @@ struct HelixRowSpot {
         // A single tall answer can dwarf its prompt. Re-estimating the prompt
         // as it leaves a lazy stack changes the scroll range mid-gesture.
         // Keep large histories and offscreen interactive pages lazy.
-        let lazy = rows.count > 64 || session.hasEarlier || !session.snapshot.rows("artifacts").isEmpty
+        let lazy = rows.count > 64 || session.showsEarlier || session.reading != nil || !session.shownArtifacts.isEmpty
         return GeometryReader { size in
             let height = size.size.height
             ScrollViewReader { proxy in
                 ScrollView {
                     transcriptStack(lazy: lazy) {
-                        if session.hasEarlier {
-                            Button {
+                        if session.showsEarlier {
+                            pageButton("earlier", "chevron.up", loading: session.loadingEarlier) {
                                 // A page shorter than the window has never been scrolled.
                                 places.record(in: draft)
-                                Task { await session.prependActivity() }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    if session.loadingEarlier { ProgressView().controlSize(.mini) }
-                                    else { Image(systemName: "chevron.up") }
-                                    Text(session.loadingEarlier ? "Loading earlier activity…" : "Show earlier activity")
-                                }
-                                .font(.callout)
-                                .padding(.horizontal, 12).padding(.vertical, 6)
-                                .background(Color.helixTint, in: Capsule())
+                                await session.prependActivity()
                             }
-                            .buttonStyle(.plain)
-                            .disabled(session.loadingEarlier || !session.connected)
-                            .frame(maxWidth: .infinity)
                         }
                         ForEach(rows) { row in
                             render(row)
@@ -566,6 +564,9 @@ struct HelixRowSpot {
                                 }
                                 .onDisappear { places.frames[row.id] = nil }
                         }
+                        if session.reading != nil {
+                            pageButton("later", "chevron.down", loading: session.loadingLater) { await session.loadLater() }
+                        }
                         Color.clear.frame(height: 6).id("tail")
                     }
                     .frame(maxWidth: 744)
@@ -575,8 +576,9 @@ struct HelixRowSpot {
                     .coordinateSpace(name: "transcript")
                     .background(HelixScrollMonitor(expectedHeight: height, places: places, moved: { [weak draft = draft, places] in
                         if let draft { places.record(in: draft) }
-                    }) { [weak draft = draft] pinned in
-                        draft?.pinned = pinned
+                    }) { [weak draft = draft, weak session = session] pinned in
+                        // The end of a passage is not the latest message.
+                        draft?.pinned = pinned && session?.reading == nil
                     })
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { _ in
                         if draft.pinned && session.threadID == threadID { proxy.scrollTo("tail", anchor: .bottom) }
@@ -614,7 +616,7 @@ struct HelixRowSpot {
                     // Old schedule links and a restored reading position can
                     // point behind the initial page. Never page for an Ask.
                     while !Task.isCancelled, session.threadID == threadID, !draft.pinned,
-                          session.hasEarlier, await session.loadEarlier() {
+                          session.showsEarlier, await session.loadEarlier() {
                         if targetRow(target, in: transcript.current(session, expanded: expanded)) != nil {
                             session.locating = target
                             break
@@ -622,16 +624,23 @@ struct HelixRowSpot {
                     }
                     if !Task.isCancelled { seeking = nil }
                 }
+                .onChange(of: session.reading == nil) {
+                    // Let the latest rows replace the passage first.
+                    DispatchQueue.main.async {
+                        if draft.pinned, session.locating == nil, session.threadID == threadID { proxy.scrollTo("tail", anchor: .bottom) }
+                    }
+                }
                 .onChange(of: size.size) {
                     if draft.pinned { proxy.scrollTo("tail", anchor: .bottom) }
                 }
                 .overlay(alignment: .bottomTrailing) {
-                    if away && height >= 104 {
+                    if (away || session.reading != nil) && height >= 104 {
                         // Use the existing margin. Neither cover the text nor resize the viewport.
                         let margin = max(28, (size.size.width - 744) / 2)
                         let side: CGFloat = margin >= 44 ? 30 : 24
                         HelixIconButton("arrow.down", "Jump to latest", size: side, circular: true) {
                             seeking = nil
+                            session.leavePassage()
                             draft.pinned = true
                             proxy.scrollTo("tail", anchor: .bottom)
                         }
@@ -655,8 +664,31 @@ struct HelixRowSpot {
         }
     }
 
+    private func pageButton(_ side: String, _ symbol: String, loading: Bool, load: @escaping () async -> Void) -> some View {
+        Button {
+            Task { await load() }
+        } label: {
+            HStack(spacing: 6) {
+                if loading { ProgressView().controlSize(.mini) }
+                else { Image(systemName: symbol) }
+                Text(loading ? "Loading \(side) activity…" : "Show \(side) activity")
+            }
+            .font(.callout)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(Color.helixTint, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(loading || !session.connected)
+        .frame(maxWidth: .infinity)
+    }
+
     private func targetRow(_ target: String, in rows: [HelixRow]) -> String? {
         if rows.contains(where: { $0.id == target }) { return target }
+        if target.hasPrefix("message-"), let event = Int64(target.dropFirst(8)) {
+            // The first message of a task is a row of its own kind.
+            return (rows.first { $0.record.number("id") == event }
+                ?? rows.last { (1..<event).contains($0.record.number("id")) })?.id
+        }
         // A plain answer has no disclosure. A scheduled-task link can still
         // land on its prompt without requesting every earlier page.
         guard target.hasPrefix("run-") else { return nil }
@@ -684,17 +716,20 @@ struct HelixRowSpot {
                 // miss. It is neither the reader's nor a reason to follow.
                 places.hold(aim, in: target)
                 if place == nil || places.frames[target] == nil { proxy.scrollTo(target, anchor: place?.anchor ?? .top) }
+                // The first layout may have reported the top of the page as the place.
+                draft.visibleRow = target
+                draft.visibleSpot = place
                 DispatchQueue.main.async {
                     guard session.threadID == threadID, !draft.pinned else { return }
                     draft.visibleSpot = places.restore(aim, in: target) ?? aim
                 }
             }
-        } else if session.hasEarlier && !row.hasPrefix("question-") {
+        } else if session.showsEarlier && !row.hasPrefix("question-") && !row.hasPrefix("message-") {
             // Hidden or regrouped activities inside the loaded range cannot
             // be restored by requesting older pages.
             if row.hasPrefix("event-") || row.hasPrefix("operation-") || row.hasPrefix("group-operation-"),
                let suffix = row.split(separator: "-").last, let id = Int64(suffix),
-               let first = session.events.first, id >= first.number("id") { return }
+               let first = session.shownEvents.first, id >= first.number("id") { return }
             seeking = row
         }
     }

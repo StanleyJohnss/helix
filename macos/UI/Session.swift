@@ -162,6 +162,14 @@ extension Transport: HelixDocumentService {}
     @Published private(set) var offline: String?
     @Published private(set) var stopped = false
     @Published private(set) var loadingEarlier = false
+    @Published private(set) var loadingLater = false
+    @Published private var passage: HelixPassage? {
+        didSet {
+            snapshotVersion &+= 1
+            // The place in a passage means nothing among the latest activity.
+            if let old = oldValue?.thread, old != passage?.thread { drafts[old]?.pinned = true }
+        }
+    }
     @Published var failure: String?
     /// Counts every choice of a page, including the one already open.
     @Published private(set) var visits = 0
@@ -396,6 +404,11 @@ extension Transport: HelixDocumentService {}
     var current: Bool { composingNewChat || threadID != nil && snapshot.string("thread") == threadID }
     var hasEarlier: Bool { current && !composingNewChat && snapshot.flag("has_earlier") }
     var runs: [HelixObject] { current && !composingNewChat ? currentRuns : [] }
+    /// What the transcript shows: a passage while one is open, else the latest activity.
+    var reading: HelixPassage? { current && passage?.thread == threadID ? passage : nil }
+    var shownEvents: [HelixObject] { reading?.events ?? events }
+    var shownArtifacts: [HelixObject] { reading?.artifacts ?? snapshot.rows("artifacts") }
+    var showsEarlier: Bool { reading?.earlier ?? hasEarlier }
     var followups: [HelixObject] { current && !composingNewChat ? snapshot.rows("followups") : [] }
     var active: HelixObject? {
         guard current, !composingNewChat, let index = rootPositions.last(where: { currentRuns[$0].isActive }) else { return nil }
@@ -571,6 +584,8 @@ extension Transport: HelixDocumentService {}
                 cursor = nil
                 throw CocoaError(.coderReadCorrupt)
             }
+            // The window below leaves out changes to events it does not hold.
+            revisePassage(next)
             if let since = (next["lists_after"] as? NSNumber)?.int64Value {
                 guard since == listCursor else {
                     listCursor = nil
@@ -716,34 +731,126 @@ extension Transport: HelixDocumentService {}
     /// Always join against the current head, never a saved snapshot.
     @discardableResult
     func loadEarlier() async -> Bool {
-        guard let id = threadID, connected, hasEarlier, !loadingEarlier, !restarting,
-              let before = self.events.first?.number("id") else { return false }
+        guard let id = threadID, connected, showsEarlier, !loadingEarlier, !restarting,
+              let before = shownEvents.first?.number("id") else { return false }
         loadingEarlier = true
         defer { loadingEarlier = false }
         do {
             let response = try await transport.send("history.before", ["thread": id, "before": before])
             guard !Task.isCancelled, current, threadID == id, !stopped, !restarting,
-                  self.events.first?.number("id") == before else { return false }
-            guard let page = response as? HelixObject, page.string("thread") == id,
-                  let events = page["events"] as? [HelixObject], page["artifacts"] is [HelixObject],
-                  let earlier = page["has_earlier"] as? Bool, !earlier || !events.isEmpty
-            else { throw CocoaError(.coderReadCorrupt) }
-            var last: Int64 = 0
-            for event in events {
-                let number = event.number("id")
-                guard number > last, number < before else { throw CocoaError(.coderReadCorrupt) }
-                last = number
+                  shownEvents.first?.number("id") == before else { return false }
+            let page = try HelixPassage.page(response, of: id, before: before, flag: "has_earlier")
+            if var part = reading {
+                part.events = page.events + part.events
+                part.artifacts = page.artifacts + part.artifacts
+                part.earlier = page.more
+                passage = part
+                return true
             }
             var next = snapshot
-            next["events"] = events + self.events
-            next["artifacts"] = artifacts(page, adding: snapshot)
-            next["has_earlier"] = earlier
+            next["events"] = page.events + self.events
+            next["artifacts"] = artifacts(["artifacts": page.artifacts], adding: snapshot)
+            next["has_earlier"] = page.more
             snapshot = next
             return true
         } catch {
             if !Task.isCancelled, threadID == id, !stopped, !restarting { failure = error.localizedDescription }
             return false
         }
+    }
+
+    /// Open a message found by a search, however far back it is.
+    func openMessage(_ event: Int64, in thread: String) async {
+        let row = "message-\(event)"
+        let from = page
+        func holds(_ events: [HelixObject]) -> Bool { events.contains { $0.number("id") == event } }
+        if threadID != thread || !current || !holds(shownEvents) {
+            if threadID == thread, current, holds(events) {
+                passage = nil
+            } else {
+                do {
+                    let response = try await transport.send("history.around", ["thread": thread, "event": event])
+                    // The user may have gone elsewhere in the meantime.
+                    guard page == from, !stopped, !restarting else { return }
+                    let part = try HelixPassage.page(response, of: thread, flag: "has_earlier")
+                    guard holds(part.events) else { throw CocoaError(.coderReadCorrupt) }
+                    passage = HelixPassage(thread: thread, events: part.events, artifacts: part.artifacts, earlier: part.more)
+                    joinPassage()
+                } catch {
+                    if page == from { failure = error.localizedDescription }
+                    return
+                }
+            }
+        }
+        draft(thread).pinned = false
+        show(.chat(thread), row: row)
+    }
+
+    func loadLater() async {
+        guard let part = reading, connected, !loadingLater, !restarting,
+              let after = part.events.last?.number("id") else { return }
+        loadingLater = true
+        defer { loadingLater = false }
+        do {
+            let response = try await transport.send("history.after", ["thread": part.thread, "after": after])
+            guard !Task.isCancelled, !stopped, !restarting, var part = reading,
+                  part.events.last?.number("id") == after else { return }
+            let page = try HelixPassage.page(response, of: part.thread, after: after, flag: "has_later")
+            part.events += page.events
+            part.artifacts += page.artifacts
+            passage = part
+            joinPassage()
+            markViewed()
+        } catch {
+            if !Task.isCancelled, threadID == part.thread, !stopped, !restarting { failure = error.localizedDescription }
+        }
+    }
+
+    func leavePassage() {
+        passage = nil
+        markViewed()
+    }
+
+    /// Take over changes to loaded events and views. New events stay out: they
+    /// may not follow the last one here.
+    private func revisePassage(_ fresh: HelixObject) {
+        guard var part = passage, part.thread == fresh.string("thread") else { return }
+        let events = Dictionary(fresh.rows("events").map { ($0.number("id"), $0) }) { $1 }
+        let views = Dictionary(fresh.rows("artifacts").map { ($0.string("artifact_id"), $0) }) { $1 }
+        var changed = false
+        for index in part.events.indices {
+            guard let event = events[part.events[index].number("id")] else { continue }
+            part.events[index] = event
+            changed = true
+        }
+        for index in part.artifacts.indices {
+            guard let view = views[part.artifacts[index].string("artifact_id")] else { continue }
+            part.artifacts[index] = view
+            changed = true
+        }
+        if changed { passage = part }
+    }
+
+    /// Pages are continuous, so a shared event leaves no hole between them.
+    private func joinPassage() {
+        guard let part = reading else { return }
+        // Its turns may have been moved out of the chat by a rewind.
+        guard part.events.contains(where: { runPositions[$0.string("run")] != nil }) else {
+            passage = nil
+            return
+        }
+        guard let first = events.first?.number("id"), let last = part.events.last?.number("id"), last >= first else { return }
+        let older = part.events.filter { $0.number("id") < first }
+        if !older.isEmpty {
+            var next = snapshot
+            next["events"] = older + events
+            next["artifacts"] = artifacts(["artifacts": part.artifacts], adding: snapshot)
+            next["has_earlier"] = part.earlier
+            snapshot = next
+        }
+        let pinned = drafts[part.thread]?.pinned ?? true
+        passage = nil
+        drafts[part.thread]?.pinned = pinned
     }
 
     // Compare immutable root run IDs. Title changes, pinning and a second
@@ -754,7 +861,8 @@ extension Transport: HelixDocumentService {}
     }
 
     func markViewed() {
-        guard readingWindow(), !settingsOpen, current, let thread, hasUnreadResult(thread) else { return }
+        // An old page does not show the latest result.
+        guard readingWindow(), !settingsOpen, current, reading == nil, let thread, hasUnreadResult(thread) else { return }
         viewedResults[thread.recordID] = thread.string("last_run")
         saveViewedResults()
     }
@@ -783,6 +891,7 @@ extension Transport: HelixDocumentService {}
         let ended = fetched ? HelixNotices.ended(threads, new.rows("threads"), since: listed) : []
         listed = .now
         snapshot = new
+        joinPassage()
         let active = provider.flag("connected") && !provider.flag("pending_removal") && provider.flag("plan_enabled")
         UsageWebsite.shared.select(active ? provider["account"] as? String : nil)
         let stored = Set(threads.map(\.recordID))
@@ -876,6 +985,12 @@ extension Transport: HelixDocumentService {}
 
     func showChat() {
         if let id = lastThread ?? latestChat {
+            // Coming back from Settings returns to the page they covered.
+            if settingsOpen, reading?.thread == id {
+                closeSettings()
+                openWindow()
+                return
+            }
             show(.chat(id))
         } else {
             show(.home)
@@ -921,6 +1036,8 @@ extension Transport: HelixDocumentService {}
             activityRequested = false
             if activityPanel != nil { activityPanel = .activityList }
         }
+        // Opening a chat means its latest activity, unless it is for a message.
+        if let passage, target != .chat(passage.thread) || row?.hasPrefix("message-") != true { self.passage = nil }
         locating = row
         if case .chat(let id) = target {
             if let draft = drafts[id], target != page || covered, row == nil, !draft.pinned {
@@ -1212,6 +1329,7 @@ extension Transport: HelixDocumentService {}
             draft.focus += 1
         }
         draft.pinned = true
+        if passage?.thread == id { passage = nil }
         reload()
         return true
     }
@@ -1407,6 +1525,9 @@ extension Transport: HelixDocumentService {}
                     _ = try await transport.send("artifact_state", [
                         "artifact_id": id, "revision": revision, "state": next
                     ])
+                    if let index = passage?.artifacts.firstIndex(where: {
+                        $0.string("artifact_id") == id && $0.number("revision") == revision
+                    }) { passage?.artifacts[index]["state"] = next }
                 } catch {
                     failure = error.localizedDescription
                     break
@@ -1561,7 +1682,7 @@ extension HelixSession {
         for (id, draft) in drafts {
             saved[id] = HelixRestartState.Draft(
                 text: draft.text, files: draft.files, mode: draft.mode,
-                row: draft.pinned ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
+                row: draft.pinned || passage?.thread == id ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
                 effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String,
                 model: draft.selectionLoaded ? draft.model : nil, speed: draft.speed,
                 context: draft.context.isEmpty ? nil : draft.context

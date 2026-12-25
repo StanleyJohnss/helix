@@ -72,6 +72,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
         tx.execute_batch(include_str!("migration_006_archive.sql"))?;
     }
     helix_calendar::init(&tx)?;
+    find::init(&tx)?;
     folders::init(&tx)?;
     fit::init(&tx)?;
     uploads::init(&tx)?;

@@ -46,6 +46,7 @@ helix-calendar = { path = "crates/calendar" }
 helix-extensions = { path = "crates/extensions" }
 helix-documents = { path = "crates/documents" }
 parking_lot = "0.12"
+regex = "1"
 url = "2"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 sha2 = "0.10"

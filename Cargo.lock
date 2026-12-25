@@ -993,6 +993,7 @@ dependencies = [
  "icu_normalizer",
  "libc",
  "parking_lot",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

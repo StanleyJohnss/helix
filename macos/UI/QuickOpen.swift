@@ -51,6 +51,8 @@ private struct HelixQuickItem: Identifiable {
     var hint = ""
     var icon = HelixIcon.chat
     var strand: (state: HelixState, hue: HelixHue)?
+    /// The words around a match, on a line of their own.
+    var excerpt: AttributedString?
     let action: () -> Void
 
     /// Prefix, then the start of a word, then anywhere.
@@ -76,10 +78,19 @@ private struct HelixQuickItem: Identifiable {
     @State private var query = ""
     @State private var index = 0
     @FocusState private var focused: Bool
+    @State private var found: [HelixFoundMessage] = []
+    /// The text `found` answers. Until it matches the field, the messages on
+    /// screen belong to an earlier query and cannot be opened.
+    @State private var answered = ""
+    @State private var note = ""
     @StateObject private var prompts = HelixPrompts()
     @Environment(\.colorScheme) private var scheme
 
     private var state: HelixQuickOpenState { .shared }
+
+    private struct Search: Equatable { let text: String, connected: Bool }
+
+    private var text: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var commands: [HelixQuickItem] {
         var items: [HelixQuickItem] = []
@@ -151,15 +162,60 @@ private struct HelixQuickItem: Identifiable {
         }
     }
 
-    private func edit(_ items: [HelixQuickItem], _ selected: Int) -> KeyPress.Result {
-        guard items.indices.contains(selected), items[selected].id.hasPrefix("prompt-") else { return .ignored }
-        session.settings.prompts.requested = String(items[selected].id.dropFirst("prompt-".count))
+    /// Messages of every chat, newest first. Titles come from the lists above.
+    private var messages: [HelixQuickItem] {
+        let away = Set(HelixArchive.shared.chats(in: session.threads).map(\.recordID))
+        return found.map { message in
+            HelixQuickItem(id: "message-\(message.id)", section: "Messages", title: message.title,
+                           detail: (away.contains(message.thread) ? "Archived · " : "") + message.date,
+                           excerpt: message.excerpt) {
+                Task { await session.openMessage(message.id, in: message.thread) }
+            }
+        }
+    }
+
+    private func search(_ text: String) async {
+        // One letter matches nearly everything.
+        guard text.count > 1, session.connected else {
+            found = []
+            answered = text
+            note = text.count > 1 ? "Connecting to Helix to search messages…" : ""
+            return
+        }
+        note = "Searching messages…"
+        do {
+            try await Task.sleep(for: .milliseconds(150))
+            guard let reply = try await session.transport.send("chat.search", ["query": text]) as? HelixObject else {
+                throw CocoaError(.coderReadCorrupt)
+            }
+            try Task.checkCancellation()
+            found = reply.rows("results").map(HelixFoundMessage.init)
+            answered = text
+            note = reply.flag("more") ? "Only the newest \(found.count) messages are listed" : ""
+        } catch {
+            guard !Task.isCancelled else { return }
+            found = []
+            answered = text
+            note = "Couldn’t search messages. " + error.localizedDescription
+        }
+    }
+
+    /// The field keeps its key actions when only the results change, so they
+    /// must look up the chosen row themselves.
+    private var chosen: HelixQuickItem? {
+        let items = results
+        return items.isEmpty ? nil : items[min(index, items.count - 1)]
+    }
+
+    private func edit() -> KeyPress.Result {
+        guard let item = chosen, item.id.hasPrefix("prompt-") else { return .ignored }
+        session.settings.prompts.requested = String(item.id.dropFirst("prompt-".count))
         state.close { session.openSettings("prompts") }
         return .handled
     }
 
     private var results: [HelixQuickItem] {
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = text
         // Before anything is typed, the likeliest step is back to a recent chat.
         if text.isEmpty {
             // The service lists chats by their last change; the sidebar does not.
@@ -177,7 +233,7 @@ private struct HelixQuickItem: Identifiable {
             section.enumerated().compactMap { offset, item in item.rank(text).map { (rank: $0, offset: offset, item: item) } }
                 .sorted { ($0.rank, $0.offset) < ($1.rank, $1.offset) }
                 .map(\.item)
-        }
+        } + (answered == text ? messages : [])
     }
 
     var body: some View {
@@ -189,7 +245,7 @@ private struct HelixQuickItem: Identifiable {
                 .onTapGesture { state.close() }
                 .accessibilityHidden(true)
             VStack(spacing: 0) {
-                field(items, selected)
+                field
                 Color.helixLine.frame(height: 1)
                 list(items, selected, height: max(96, min(340, size.height - top - 72)))
             }
@@ -211,37 +267,43 @@ private struct HelixQuickItem: Identifiable {
             if session.connected { await prompts.load(session.transport, project: session.project?.recordID) }
         }
         .onChange(of: query) { index = 0 }
+        .task(id: Search(text: text, connected: session.connected)) { await search(text) }
     }
 
-    private func field(_ items: [HelixQuickItem], _ selected: Int) -> some View {
+    private var field: some View {
         HStack(spacing: 10) {
             HelixGlyph(.search, size: 17).foregroundStyle(Color.helixMuted)
-            TextField("Search chats and commands…", text: $query)
+            TextField("Search chats, messages and commands…", text: $query)
                 .textFieldStyle(.plain)
                 .font(.system(size: 16))
                 .focused($focused)
-                .accessibilityLabel("Search chats and commands")
-                .onSubmit { if items.indices.contains(selected) { run(items[selected]) } }
+                .accessibilityLabel("Search chats, messages and commands")
+                .onSubmit { if let chosen { run(chosen) } }
                 .onKeyPress(keys: [.return]) { press in
-                    press.modifiers.contains(.command) ? edit(items, selected) : .ignored
+                    press.modifiers.contains(.command) ? edit() : .ignored
                 }
                 .onExitCommand { state.close() }
-                .onKeyPress(.downArrow) { move(1, items, selected) }
-                .onKeyPress(.upArrow) { move(-1, items, selected) }
+                .onKeyPress(.downArrow) { move(1) }
+                .onKeyPress(.upArrow) { move(-1) }
         }
         .padding(.horizontal, 16)
         .frame(height: 48)
     }
 
     private func list(_ items: [HelixQuickItem], _ selected: Int, height: CGFloat) -> some View {
-        ScrollViewReader { proxy in
+        // Keep the earlier messages in place, dimmed, while a search runs.
+        let shown = items + (answered != text && text.count > 1 ? messages : [])
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    if items.isEmpty { heading("No matches") }
-                    ForEach(Array(items.enumerated()), id: \.element.id) { offset, item in
-                        if offset == 0 || items[offset - 1].section != item.section { heading(item.section) }
-                        row(item, selected: offset == selected)
+                    if shown.isEmpty && note.isEmpty && answered == text { heading("No matches") }
+                    ForEach(Array(shown.enumerated()), id: \.element.id) { offset, item in
+                        if offset == 0 || shown[offset - 1].section != item.section { heading(item.section) }
+                        row(item, selected: offset == selected && offset < items.count)
+                            .disabled(offset >= items.count)
+                            .opacity(offset < items.count ? 1 : 0.5)
                     }
+                    if !note.isEmpty { heading(note) }
                 }
                 .padding(6)
             }
@@ -267,7 +329,12 @@ private struct HelixQuickItem: Identifiable {
                     else { HelixGlyph(item.icon, size: 15).foregroundStyle(Color.helixMuted) }
                 }
                 .frame(width: 18)
-                Text(verbatim: item.title).lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: item.title).lineLimit(1)
+                    if let excerpt = item.excerpt {
+                        Text(excerpt).font(.system(size: 11.5)).foregroundStyle(Color.helixMuted).lineLimit(1)
+                    }
+                }
                 Spacer(minLength: 8)
                 if !item.detail.isEmpty {
                     Text(verbatim: item.detail).font(.system(size: 11.5)).foregroundStyle(Color.helixMuted).lineLimit(1)
@@ -277,7 +344,7 @@ private struct HelixQuickItem: Identifiable {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 32)
+            .frame(height: item.excerpt == nil ? 32 : 46)
             .background(selected ? Color.helixSelection : .clear, in: HelixShape(8, .continuous))
             .contentShape(Rectangle())
         }
@@ -285,13 +352,14 @@ private struct HelixQuickItem: Identifiable {
         .focusable(false)
         .id(item.id)
         .accessibilityLabel(item.title)
-        .accessibilityValue(item.detail)
+        .accessibilityValue([item.detail, item.excerpt.map { String($0.characters) } ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func move(_ step: Int, _ items: [HelixQuickItem], _ selected: Int) -> KeyPress.Result {
+    private func move(_ step: Int) -> KeyPress.Result {
+        let items = results
         guard !items.isEmpty else { return .handled }
-        index = (selected + step + items.count) % items.count
+        index = (min(index, items.count - 1) + step + items.count) % items.count
         // Focus stays in the field, so say which row is chosen.
         if let window = NSApp.mainWindow {
             NSAccessibility.post(element: window, notification: .announcementRequested, userInfo: [
