@@ -4,38 +4,56 @@ import SwiftUI
 /// Git in a project folder: files, commit, push and the pull request. The
 /// service runs the owner's `git` and `gh`; this view only asks it to.
 @MainActor final class HelixGitModel: ObservableObject {
-    /// Unsent text survives closing the panel.
-    private static var messages: [String: String] = [:]
+    /// One per folder, so unsent text and a running commit survive closing the panel.
+    private static var models: [String: HelixGitModel] = [:]
     #if HELIX_UI_TESTING
     static weak var shown: HelixGitModel?
     #endif
+
+    static func of(_ session: HelixSession, project: String, folder: String) -> HelixGitModel {
+        let key = project + "\n" + folder
+        let model = models[key] ?? HelixGitModel(session: session, project: project, folder: folder)
+        models[key] = model
+        #if HELIX_UI_TESTING
+        shown = model
+        #endif
+        return model
+    }
+
+    /// A pull request being written.
+    struct Request: Equatable {
+        var title = ""
+        var details = ""
+        var base = ""
+        var draft = false
+        var open = false
+    }
 
     @Published var state: HelixObject?
     @Published var hub: HelixObject?
     @Published var busy: String?
     @Published var readingHub = false
+    @Published private var requests: [String: Request] = [:]
     @Published var error: String?
     @Published var notice: String?
-    @Published var message: String { didSet { Self.messages[folder] = message } }
-    @Published var composing = false
-    @Published var title = ""
-    @Published var details = ""
-    @Published var base = ""
-    @Published var draft = false
+    @Published var message = ""
 
     let project: String
     let folder: String
     private let session: HelixSession
     private var turn = 0
+    private var hubTurn = 0
 
-    init(session: HelixSession, project: String, folder: String) {
+    private init(session: HelixSession, project: String, folder: String) {
         self.session = session
         self.project = project
         self.folder = folder
-        message = Self.messages[folder] ?? ""
-        #if HELIX_UI_TESTING
-        Self.shown = self
-        #endif
+    }
+
+    /// Kept by branch, so a checkout never mixes two pull requests.
+    var request: Request {
+        get { requests[branch] ?? Request() }
+        set { requests[branch] = newValue }
     }
 
     var root: String { state?.string("root") ?? folder }
@@ -82,17 +100,16 @@ import SwiftUI
     }
 
     func refreshHub() async {
-        guard !readingHub, state?.flag("repo") == true, push != nil else { return }
+        guard state?.flag("repo") == true, push != nil else { return }
+        // Only the latest question counts: an older answer may predate a push.
+        hubTurn += 1
+        let asked = hubTurn, on = branch
         readingHub = true
-        defer { readingHub = false }
-        let asked = branch
-        do {
-            let next = try await ask("pr")
-            guard asked == branch else { hub = nil; return }
-            hub = next
-        } catch {
-            hub = ["installed": true, "error": error.localizedDescription]
-        }
+        let next: HelixObject
+        do { next = try await ask("pr") } catch { next = ["installed": true, "error": error.localizedDescription] }
+        guard asked == hubTurn else { return }
+        readingHub = false
+        if on == branch { hub = next } else { await refreshHub() }
     }
 
     @discardableResult
@@ -127,9 +144,10 @@ import SwiftUI
 
     func commit() async {
         guard canCommit, let state else { return }
-        if let next = await act("commit", ["message": message, "index": state.string("index")]) {
+        let sent = message
+        if let next = await act("commit", ["message": sent, "index": state.string("index")]) {
             show(next)
-            message = ""
+            if message == sent { message = "" }
             notice = "Committed: \(next.string("subject"))"
         }
     }
@@ -146,22 +164,24 @@ import SwiftUI
     }
 
     func compose() {
-        if title.isEmpty { title = state?.string("subject") ?? "" }
-        if base.isEmpty { base = hub?.object("repo").string("default") ?? "" }
-        composing = true
+        var next = request
+        if next.title.isEmpty { next.title = state?.string("subject") ?? "" }
+        if next.base.isEmpty { next.base = hub?.object("repo").string("default") ?? "" }
+        next.open = true
+        request = next
     }
 
     func create() async {
         guard let hub else { return }
-        let args: HelixObject = ["title": title, "body": details, "base": base, "draft": draft,
+        let sent = request, on = branch
+        let args: HelixObject = ["title": sent.title, "body": sent.details, "base": sent.base, "draft": sent.draft,
                                  "head": hub.string("head"), "repo": hub.object("repo").string("id")]
         if await act("pr_create", args) != nil {
-            composing = false
-            title = ""
-            details = ""
-            base = ""
-            draft = false
+            if requests[on] == sent { requests[on] = nil }
             notice = "Pull request opened."
+            await refreshHub()
+        } else {
+            // The answer can be lost after GitHub made it. Look before a retry.
             await refreshHub()
         }
     }
@@ -169,7 +189,11 @@ import SwiftUI
     /// Other people's words go as a quote, never as the owner's comment.
     func send(comment: HelixObject) async {
         let author = comment.string("author", "Someone")
-        let quote = "\(author) in a review: \(comment.string("body"))"
+        var quote = "\(author) in a review: \(comment.string("body"))"
+        if quote.count > HelixContext.quoteLimit {
+            let rest = "\n… (cut, the rest is at \(link(comment)))"
+            quote = String(quote.prefix(HelixContext.quoteLimit - rest.count)) + rest
+        }
         let path = comment.string("path")
         let line = comment.number("line")
         let place = path.isEmpty
@@ -192,11 +216,11 @@ import SwiftUI
 
 @MainActor struct HelixGitPanel: View {
     @ObservedObject var session: HelixSession
-    @StateObject private var model: HelixGitModel
+    @ObservedObject private var model: HelixGitModel
 
     init(session: HelixSession, project: String, folder: String) {
         self.session = session
-        _model = StateObject(wrappedValue: HelixGitModel(session: session, project: project, folder: folder))
+        model = .of(session, project: project, folder: folder)
     }
 
     var body: some View {
@@ -226,6 +250,9 @@ import SwiftUI
                                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                             } else if let notice = model.notice {
                                 Text(verbatim: notice).font(.callout).foregroundStyle(.secondary)
+                            }
+                            if session.projects.first(where: { $0.recordID == model.project })?.flag("copy") == true {
+                                note("This is the original folder. Tasks edit a working copy: apply their changes in Review first.")
                             }
                             files("Staged", model.staged, count: state.number("staged_count"), staged: true)
                             files("Not staged", model.unstaged, count: state.number("unstaged_count"), staged: false)
@@ -260,10 +287,10 @@ import SwiftUI
             }
             Spacer(minLength: 0)
             if !state.string("upstream").isEmpty {
-                let ahead = state.number("ahead"), behind = state.number("behind")
-                Text(verbatim: "↑\(ahead) ↓\(behind)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    .help("\(ahead) ahead of and \(behind) behind \(state.string("upstream")), as of the last fetch")
-                    .accessibilityLabel("\(ahead) ahead, \(behind) behind \(state.string("upstream"))")
+                let ahead = state.number("ahead"), behind = state.number("behind"), gone = state["ahead"] is NSNull
+                Text(verbatim: gone ? "Upstream gone" : "↑\(ahead) ↓\(behind)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .help(gone ? "\(state.string("upstream")) no longer exists" : "\(ahead) ahead of and \(behind) behind \(state.string("upstream")), as of the last fetch")
+                    .accessibilityLabel(gone ? "Upstream gone" : "\(ahead) ahead, \(behind) behind \(state.string("upstream"))")
             }
             if model.busy != nil || model.readingHub { ProgressView().controlSize(.small) }
             HelixIconButton("arrow.clockwise", "Refresh", size: 25) { Task { await model.refreshAll() } }
@@ -375,6 +402,8 @@ import SwiftUI
                     note(ahead == 0 ? "Everything is pushed." : "\(ahead) \(ahead == 1 ? "commit" : "commits") to push.")
                 }
             }
+        } else if !state.string("elsewhere").isEmpty {
+            note("This branch pushes to \(state.string("elsewhere")), which is not a named remote. Add it as a remote to push from here.")
         } else {
             note("Add a remote to push.")
         }
@@ -409,22 +438,22 @@ import SwiftUI
 
     @ViewBuilder private func creation(_ hub: HelixObject) -> some View {
         let repo = hub.object("repo"), head = hub.string("head")
-        if model.composing {
+        if model.request.open {
             VStack(alignment: .leading, spacing: 8) {
                 heading("New pull request")
-                field("Title", $model.title)
-                field("Description", $model.details, lines: 3...10)
-                field("Base branch", $model.base)
-                Toggle("Draft", isOn: $model.draft).toggleStyle(.checkbox).font(.callout)
-                Text(verbatim: "\(head) → \(repo.string("name")) \(model.base)").font(.callout)
+                field("Title", $model.request.title)
+                field("Description", $model.request.details, lines: 3...10)
+                field("Base branch", $model.request.base)
+                Toggle("Draft", isOn: $model.request.draft).toggleStyle(.checkbox).font(.callout)
+                Text(verbatim: "\(head) → \(repo.string("name")) \(model.request.base)").font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    Button("Cancel") { model.composing = false }.buttonStyle(.helixSoft)
+                    Button("Cancel") { model.request.open = false }.buttonStyle(.helixSoft)
                     Spacer()
                     Button(model.busy == "pr_create" ? "Creating…" : "Create Pull Request") { Task { await model.create() } }
                         .buttonStyle(.helixPrimary)
-                        .disabled(locked || model.title.trimmingCharacters(in: .whitespaces).isEmpty
-                                  || model.base.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(locked || model.request.title.trimmingCharacters(in: .whitespaces).isEmpty
+                                  || model.request.base.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
         } else if head == repo.string("default") {

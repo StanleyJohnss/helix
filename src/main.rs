@@ -313,7 +313,7 @@ async fn main() -> Result<()> {
     drop(listener);
     let _ = tokio::time::timeout(Duration::from_secs(7), async {
         let _ = tokio::join!(calendar, runtime);
-        while !app.active.lock().is_empty() || !app.jobs.lock().is_empty() {
+        while !app.active.lock().is_empty() || !app.jobs.lock().is_empty() || git::writing() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let extensions = std::mem::take(&mut *app.extensions.lock());

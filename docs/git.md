@@ -1,6 +1,6 @@
 # Git panel
 
-Open **Changes** in the side panel and choose **Git**. It works on the project’s own folder, including the folder behind a working copy, and shows the whole repository that contains it.
+Open **Changes** in the side panel and choose **Git**. It works on the project’s original folder, whose path is at the top, and shows the whole repository that contains it. Tasks in a project with a working copy edit the copy, so apply their changes in **Review** before you commit.
 
 - **Files.** Staged and unstaged files with buttons to move one or all of them. Double-click a file to open it.
 - **Commit.** Commits the staged files with your message. If a task stages something else or commits before you click, Helix refuses and shows the new list.
@@ -15,6 +15,8 @@ Helix runs your own `git` and `gh` with their configuration, hooks and sign-in. 
 - `git` and `gh` cannot ask questions here. A push over HTTPS needs a credential helper, an SSH key with a passphrase needs an agent, and commit signing needs a graphical PIN prompt.
 - Pull requests, checks and comments need [GitHub CLI](https://cli.github.com) and `gh auth login`. Other hosts get everything up to the push.
 - `gh` decides which repository receives the pull request. With several remotes, run `gh repo set-default` once.
+- `gh` cannot open a pull request from a fork that belongs to an organization. Use GitHub for that.
+- A branch from `gh pr checkout` of a fork can be set to push to an address instead of a named remote. Helix shows the address and does not push there.
 - A branch counts as published when the repository has its remote-tracking branch. A custom fetch setting that skips it leaves **New Pull Request** disabled.
-- Each list shows the first 1,000 files. An untracked folder is one row. Comments show the first 200, and line comments come from the last 100 threads.
-- A commit or push stops after 9.5 minutes, including its hooks. Reads stop after 30 seconds.
+- Each list shows the first 1,000 files. An untracked folder is one row. **Send to Chat** cuts a comment at 4,000 characters and adds its link. Comments show the first 200, and line comments come from the last 100 threads.
+- A commit or push stops after 9.5 minutes, including its hooks. Reads stop after 30 seconds. Stopping the service ends a running commit or push.

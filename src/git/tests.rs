@@ -239,6 +239,16 @@ async fn a_hook_can_refuse_and_its_words_are_shown() -> Result<()> {
     let world = World::new().await?;
     let hook = world.dir().join(".git/hooks/pre-commit");
     fs::create_dir_all(hook.parent().unwrap())?;
+    world.put("bad.py", "x\n")?;
+    world.act("stage", json!({"paths":["bad.py"]})).await?;
+    // Patterns in a hook mean what they mean in a terminal.
+    fs::write(
+        &hook,
+        "#!/bin/sh\ntest -z \"$(git diff --cached --name-only -- '*.py')\" || { echo no python; exit 1; }\n",
+    )?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    let error = world.commit("First").await.unwrap_err();
+    assert!(error.to_string().contains("no python"), "{error}");
     // The hook also leaves a process behind that keeps the output open.
     fs::write(
         &hook,
@@ -359,6 +369,15 @@ async fn a_detached_head_has_nowhere_to_push() -> Result<()> {
         (&Value::Null, &Value::Null)
     );
     assert!(world.act("push", json!({})).await.is_err());
+
+    // `gh pr checkout` of a fork without a remote.
+    world.git(&["checkout", "-q", "-b", "patch"])?;
+    let fork = "https://me:token@github.com/someone/project.git";
+    world.git(&["config", "branch.patch.remote", fork])?;
+    world.git(&["config", "branch.patch.pushRemote", fork])?;
+    let shown = world.status().await?;
+    assert_eq!(shown["push"], Value::Null);
+    assert_eq!(shown["elsewhere"], "https://github.com/someone/project.git");
     Ok(())
 }
 
@@ -380,7 +399,8 @@ async fn pull_requests_need_gh_and_say_so() -> Result<()> {
 }
 
 const REPO: &str = r#"case "$1 $2" in
-"repo view") echo '{"nameWithOwner":"Team/project","url":"https://github.com/Team/project","defaultBranchRef":{"name":"main"}}'; exit;;
+"repo view") case "$3" in *Someone*) echo '{"nameWithOwner":"Renamed/project"}'; exit;; esac
+echo '{"nameWithOwner":"Team/project","url":"https://github.com/Team/project","defaultBranchRef":{"name":"main"}}'; exit;;
 esac
 "#;
 
@@ -394,7 +414,7 @@ async fn a_pull_request_is_created_as_shown() -> Result<()> {
     world.push().await?;
     let log = world.fake_gh(&format!(
         r#"{REPO}case "$1 $2" in
-"pr view") echo 'no pull requests found for branch "feature/x"' >&2; exit 1;;
+"pr list") echo '[{{"number":3,"state":"OPEN","headRepositoryOwner":{{"login":"stranger"}}}}]';;
 "pr create") cat >> "$LOG"; echo https://github.com/Team/project/pull/7;;
 esac"#
     ))?;
@@ -427,7 +447,7 @@ esac"#
     ])?;
     assert_eq!(
         world.act("pr", json!({})).await?["head"],
-        "Someone:feature/x"
+        "Renamed:feature/x"
     );
     Ok(())
 }
@@ -439,7 +459,8 @@ async fn checks_and_open_comments_are_listed() -> Result<()> {
     world.commit("First").await?;
     let script = format!(
         r#"{REPO}case "$1 $2" in
-"pr view") cat <<'J'
+"pr list") echo '[{{"number":9,"state":"CLOSED","headRepositoryOwner":{{"login":"team"}}}},{{"number":7,"state":"OPEN","headRepositoryOwner":{{"login":"Team"}}}}]';;
+"pr view") [ "$3" = 7 ] || exit 1; cat <<'J'
 {{"number":7,"title":"Add x","url":"https://github.com/Team/project/pull/7","state":"OPEN","isDraft":false,
 "baseRefName":"main","reviewDecision":"CHANGES_REQUESTED",
 "statusCheckRollup":[
@@ -498,6 +519,29 @@ J"#;
     let shown = world.act("pr", json!({})).await?;
     assert_eq!(shown["pr"]["comments"].as_array().unwrap().len(), 2);
     assert!(s(&shown["note"]).contains("HTTP 502"), "{shown}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopping_the_service_ends_git_cleanly() -> Result<()> {
+    let world = World::new().await?;
+    let hook = world.dir().join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap())?;
+    fs::write(&hook, "#!/bin/sh\ntouch started\nsleep 30\n")?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    world.put("a.txt", "one\n")?;
+    let shown = world.act("stage", json!({"all":true})).await?;
+    let stop = async {
+        while !world.dir().join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(writing());
+        world.tools.stop.cancel();
+    };
+    let args = json!({"message":"First","index":shown["index"]});
+    let (done, ()) = tokio::join!(world.act("commit", args), stop);
+    assert!(done.unwrap_err().to_string().contains("stopped"));
+    assert!(!world.dir().join(".git/index.lock").exists());
     Ok(())
 }
 

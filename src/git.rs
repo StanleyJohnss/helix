@@ -3,7 +3,11 @@
 //! Reading takes no index lock. Nothing here forces a push or merges.
 
 use crate::*;
-use std::{path::PathBuf, process::Stdio};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -12,12 +16,37 @@ use tokio::{
 const READ: Duration = Duration::from_secs(30);
 /// Commits run hooks and pushes send data. The interface waits as long.
 const WRITE: Duration = Duration::from_secs(570);
+const CREATE: Duration = Duration::from_secs(100);
 const OUTPUT: usize = 16 * 1024 * 1024;
 const LISTED: usize = 1000;
+
+/// Commands that change something and must not be cut off by a normal exit.
+static WRITING: AtomicUsize = AtomicUsize::new(0);
+
+pub fn writing() -> bool {
+    WRITING.load(Ordering::Relaxed) > 0
+}
+
+struct Writing;
+
+impl Writing {
+    fn start() -> Self {
+        WRITING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 struct Tools {
     git: PathBuf,
     gh: PathBuf,
+    /// Ends running commands when the service stops.
+    stop: CancellationToken,
 }
 
 impl Default for Tools {
@@ -25,6 +54,7 @@ impl Default for Tools {
         Self {
             git: "git".into(),
             gh: "gh".into(),
+            stop: CancellationToken::new(),
         }
     }
 }
@@ -38,7 +68,11 @@ pub async fn command(app: &App, op: &str, a: &Value) -> Result<Value> {
         ensure!(op == "status", "Git is off in Protected Mode");
         return Ok(json!({"protected":true}));
     }
-    act(&Tools::default(), op, &folder, a).await
+    let tools = Tools {
+        stop: app.shutdown.clone(),
+        ..Default::default()
+    };
+    act(&tools, op, &folder, a).await
 }
 
 /// Only folders the owner added to the project.
@@ -130,7 +164,12 @@ fn collect(mut pipe: impl AsyncRead + Unpin + Send + 'static) -> (Arc<Mutex<Vec<
 
 type Task = tokio::task::JoinHandle<()>;
 
-async fn run(mut command: Command, input: Option<Vec<u8>>, limit: Duration) -> Result<Finished> {
+async fn run(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    limit: Duration,
+    stop: &CancellationToken,
+) -> Result<Finished> {
     command.stdin(if input.is_some() {
         Stdio::piped()
     } else {
@@ -144,9 +183,14 @@ async fn run(mut command: Command, input: Option<Vec<u8>>, limit: Duration) -> R
         // A command that stops early closes the pipe. Its status tells why.
         tokio::spawn(async move { stdin.write_all(&input).await });
     }
-    let status = match tokio::time::timeout(limit, child.wait()).await {
-        Ok(status) => status?,
-        Err(_) => {
+    let status = tokio::select! {
+        status = child.wait() => Some(status?),
+        _ = tokio::time::sleep(limit) => None,
+        _ = stop.cancelled() => None,
+    };
+    let status = match status {
+        Some(status) => status,
+        None => {
             // Let git remove its lock files before it is killed.
             // SAFETY: the child leads its own process group and is not reaped yet.
             unsafe { libc::kill(-group, libc::SIGTERM) };
@@ -158,6 +202,7 @@ async fn run(mut command: Command, input: Option<Vec<u8>>, limit: Duration) -> R
                 unsafe { libc::kill(-group, libc::SIGKILL) };
                 let _ = child.wait().await;
             }
+            ensure!(!stop.is_cancelled(), "Helix Service stopped");
             bail!(
                 "Stopped after {} seconds without finishing",
                 limit.as_secs()
@@ -213,6 +258,8 @@ struct State {
     unstaged: Vec<Value>,
     index: String,
     target: Option<Target>,
+    /// The branch is set to push to an address that is not a named remote.
+    elsewhere: Option<String>,
 }
 
 impl State {
@@ -227,7 +274,7 @@ impl State {
                "behind":self.counts.map(|c| c.1),"subject":self.subject,"index":self.index,
                "staged":list(&self.staged),"staged_count":self.staged.len(),
                "unstaged":list(&self.unstaged),"unstaged_count":self.unstaged.len(),
-               "push":push})
+               "push":push,"elsewhere":self.elsewhere})
     }
 }
 
@@ -344,14 +391,14 @@ impl<'a> Repo<'a> {
         };
         let mut command = repo.git(false, &["rev-parse", "--show-toplevel"]).await?;
         command.env("LC_ALL", "C");
-        let found = run(command, None, READ).await.map_err(|error| {
-            match error.downcast_ref::<std::io::Error>() {
+        let found = run(command, None, READ, &tools.stop)
+            .await
+            .map_err(|error| match error.downcast_ref::<std::io::Error>() {
                 Some(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     anyhow::anyhow!("Git is not installed")
                 }
                 _ => error,
-            }
-        })?;
+            })?;
         if !found.ok && String::from_utf8_lossy(&found.err).contains("not a git repository") {
             return Ok(None);
         }
@@ -368,8 +415,7 @@ impl<'a> Repo<'a> {
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("NO_COLOR", "1")
-            .env("CLICOLOR_FORCE", "0")
-            .env("GIT_LITERAL_PATHSPECS", "1");
+            .env("CLICOLOR_FORCE", "0");
         for name in [
             "GIT_DIR",
             "GIT_WORK_TREE",
@@ -394,11 +440,16 @@ impl<'a> Repo<'a> {
     }
 
     async fn read(&self, args: &[&str]) -> Result<Finished> {
-        run(self.git(false, args).await?, None, READ).await
+        run(self.git(false, args).await?, None, READ, &self.tools.stop).await
     }
 
     async fn write(&self, args: &[&str], input: Option<Vec<u8>>) -> Result<()> {
-        run(self.git(true, args).await?, input, WRITE)
+        self.change(self.git(true, args).await?, input).await
+    }
+
+    async fn change(&self, command: Command, input: Option<Vec<u8>>) -> Result<()> {
+        let _writing = Writing::start();
+        run(command, input, WRITE, &self.tools.stop)
             .await?
             .check()?;
         Ok(())
@@ -420,14 +471,17 @@ impl<'a> Repo<'a> {
             state.subject = self.read(&["log", "-1", "--format=%s"]).await?.text();
         }
         if let (Some(branch), Some(_)) = (&state.branch, &state.head) {
-            state.target = self.target(branch).await?;
+            match self.target(branch).await? {
+                Ok(target) => state.target = target,
+                Err(address) => state.elsewhere = Some(address),
+            }
         }
         Ok(state)
     }
 
     /// Always the branch of the same name, so a branch made from
     /// `origin/main` is never pushed to `main`.
-    async fn target(&self, branch: &str) -> Result<Option<Target>> {
+    async fn target(&self, branch: &str) -> Result<Result<Option<Target>, String>> {
         let remotes = self.read(&["remote"]).await?.check()?.text();
         let remotes: Vec<&str> = remotes.lines().collect();
         let configured = self
@@ -438,12 +492,19 @@ impl<'a> Repo<'a> {
             ])
             .await?
             .text();
+        // `gh pr checkout` sets an address for a fork without a remote. Another
+        // remote would be the wrong place.
+        if !matches!(configured.as_str(), "" | "." | "origin")
+            && !remotes.contains(&configured.as_str())
+        {
+            return Ok(Err(shown(&configured)));
+        }
         let Some(remote) = [configured.as_str(), "origin"]
             .into_iter()
             .find(|name| remotes.contains(name))
             .or_else(|| remotes.first().copied().filter(|_| remotes.len() == 1))
         else {
-            return Ok(None);
+            return Ok(Ok(None));
         };
         let urls = self
             .read(&["remote", "get-url", "--push", "--all", remote])
@@ -458,7 +519,7 @@ impl<'a> Repo<'a> {
                 "--",
             ])
             .await?;
-        Ok(Some(Target {
+        Ok(Ok(Some(Target {
             remote: remote.to_owned(),
             urls: urls.text().lines().map(shown).collect(),
             counts: counts
@@ -466,7 +527,7 @@ impl<'a> Repo<'a> {
                 .split_once('\t')
                 .and_then(|(ahead, behind)| Some((ahead.parse().ok()?, behind.parse().ok()?)))
                 .filter(|_| counts.ok),
-        }))
+        })))
     }
 
     async fn stage(&self, add: bool, a: &Value) -> Result<()> {
@@ -496,7 +557,11 @@ impl<'a> Repo<'a> {
             vec!["reset", "-q"]
         };
         args.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
-        self.write(&args, Some(paths.join("\0").into_bytes())).await
+        let mut command = self.git(true, &args).await?;
+        // Names, not patterns. Only here: hooks would inherit it.
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+        self.change(command, Some(paths.join("\0").into_bytes()))
+            .await
     }
 
     /// Commits the index the owner saw. `index` changes when a task stages
@@ -543,7 +608,17 @@ impl<'a> Repo<'a> {
     }
 
     async fn gh(&self, args: &[&str], input: Option<Vec<u8>>) -> Result<Finished> {
-        run(self.tool(&self.tools.gh, args).await?, input, READ).await
+        self.gh_within(READ, args, input).await
+    }
+
+    async fn gh_within(
+        &self,
+        limit: Duration,
+        args: &[&str],
+        input: Option<Vec<u8>>,
+    ) -> Result<Finished> {
+        let command = self.tool(&self.tools.gh, args).await?;
+        run(command, input, limit, &self.tools.stop).await
     }
 
     /// The repository `gh` opens pull requests in, and this branch's name there.
@@ -572,23 +647,28 @@ impl<'a> Repo<'a> {
             .and_then(|url| url.host_str().map(str::to_owned))
             .context("Unexpected answer from gh")?;
         // From a fork, GitHub needs the account that holds the branch.
-        let holder = state
-            .target
-            .as_ref()
-            .and_then(|target| owner(target.urls.first()?));
-        let head = match holder {
-            Some(holder)
-                if !name
-                    .to_lowercase()
-                    .starts_with(&format!("{}/", holder.to_lowercase())) =>
-            {
-                format!("{holder}:{branch}")
-            }
-            _ => branch.to_owned(),
+        let home = name.split('/').next().unwrap_or_default();
+        let mut holder = home.to_owned();
+        if let Some(address) = state.target.as_ref().and_then(|t| t.urls.first())
+            && let Some(account) = owner(address).filter(|a| !a.eq_ignore_ascii_case(home))
+        {
+            // The address may still carry the name from before a transfer.
+            let args = ["repo", "view", address, "--json", "nameWithOwner"];
+            let found = self.gh(&args, None).await?;
+            let current = serde_json::from_slice::<Value>(&found.out).unwrap_or_default();
+            holder = s(&current["nameWithOwner"])
+                .split_once('/')
+                .map_or(account, |(account, _)| account)
+                .to_owned();
+        }
+        let head = if holder.eq_ignore_ascii_case(home) {
+            branch.to_owned()
+        } else {
+            format!("{holder}:{branch}")
         };
         Ok((
             json!({"name":name,"host":host,"id":format!("{host}/{name}"),
-                   "default":found["defaultBranchRef"]["name"]}),
+                   "default":found["defaultBranchRef"]["name"],"holder":holder}),
             head,
         ))
     }
@@ -613,13 +693,53 @@ impl<'a> Repo<'a> {
     async fn read_pull_request(&self, state: &State) -> Result<Value> {
         let (repo, head) = self.base(state).await?;
         let id = s(&repo["id"]);
+        // A number given to `gh pr view` is always a pull request, so a branch
+        // named `123` has to be looked up by its name.
+        let branch = head
+            .rsplit_once(':')
+            .map_or(head.as_str(), |(_, branch)| branch);
+        let listed = self
+            .gh(
+                &[
+                    "pr",
+                    "list",
+                    "--repo",
+                    id,
+                    "--head",
+                    branch,
+                    "--state",
+                    "all",
+                    "--json",
+                    "number,state,headRepositoryOwner",
+                ],
+                None,
+            )
+            .await?
+            .check()?;
+        let listed: Vec<Value> =
+            serde_json::from_slice(&listed.out).context("Unexpected answer from gh")?;
+        let own: Vec<&Value> = listed
+            .iter()
+            .filter(|pr| {
+                s(&pr["headRepositoryOwner"]["login"]).eq_ignore_ascii_case(s(&repo["holder"]))
+            })
+            .collect();
+        // The open one, else the newest.
+        let Some(number) = own
+            .iter()
+            .find(|pr| pr["state"] == "OPEN")
+            .or(own.first())
+            .map(|pr| pr["number"].to_string())
+        else {
+            return Ok(json!({"installed":true,"repo":repo,"head":head,"pr":null}));
+        };
         let fields = "number,title,url,state,isDraft,baseRefName,reviewDecision,statusCheckRollup,reviews,comments";
         let found = self
-            .gh(&["pr", "view", &head, "--repo", id, "--json", fields], None)
+            .gh(
+                &["pr", "view", &number, "--repo", id, "--json", fields],
+                None,
+            )
             .await?;
-        if !found.ok && String::from_utf8_lossy(&found.err).contains("no pull requests found") {
-            return Ok(json!({"installed":true,"repo":repo,"head":head,"pr":null}));
-        }
         let pr: Value =
             serde_json::from_slice(&found.check()?.out).context("Unexpected answer from gh")?;
         let mut comments = vec![];
@@ -730,7 +850,13 @@ impl<'a> Repo<'a> {
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let body = a["body"].as_str().unwrap_or_default();
-        let made = self.gh(&args, Some(body.into())).await?.check()?.text();
+        let made = {
+            let _writing = Writing::start();
+            self.gh_within(CREATE, &args, Some(body.into()))
+                .await?
+                .check()?
+                .text()
+        };
         Ok(json!({"url":made.lines().last()}))
     }
 }
