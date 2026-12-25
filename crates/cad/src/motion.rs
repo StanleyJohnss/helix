@@ -36,8 +36,14 @@ const OVERLAP: f64 = 0.05;
 /// How far a touching surface may be from the true one, mm.
 const COARSE: f64 = 0.05;
 /// A contact between the two sides of a joint counts when at least this share
-/// of its direction can move the joint.
+/// of its direction can move the joint. A slide keeps the smaller share, so
+/// that a slim taper stops in its seat.
 const CARRIED: f64 = 0.3;
+const TAPER: f64 = 0.05;
+/// Extra rounds of the solver for joints that carry each other. With one round
+/// a motor under a second joint does not get up to its speed. The heavier the
+/// upper part is than the lower one, the more rounds it takes.
+const ROUNDS: usize = 255;
 /// How much smaller a joined part is for its contacts, mm: along its motion,
 /// and across it, where the joint leads it anyway. Faces that coincide have
 /// contacts in every direction, and those along the motion would block it.
@@ -198,13 +204,18 @@ impl PhysicsHooks for Touch<'_> {
                         && other.iter().all(|&p| n.dot(p - own[0]) > -SLACK)
                 })
             };
+            let share = if link.kind == JointKind::Revolute {
+                CARRIED
+            } else {
+                TAPER
+            };
             m.solver_contacts.retain(|c| {
                 let moves = if link.kind == JointKind::Revolute {
                     along.cross(c.anchor1 - frame.translation)
                 } else {
                     along
                 };
-                moves.dot(normal).abs() > CARRIED * moves.length()
+                moves.dot(normal).abs() > share * moves.length()
                     && (near == 0.0 || moves.length() > near)
                     && !slides(moves)
             });
@@ -763,7 +774,8 @@ impl World {
         let bodies: Vec<RigidBodyHandle> = plan
             .bodies
             .iter()
-            .map(|b| {
+            .enumerate()
+            .map(|(at, b)| {
                 let i = b.inertia;
                 let inertia = Matrix::from_cols(
                     vector([i[0][0], i[1][0], i[2][0]]),
@@ -777,8 +789,18 @@ impl World {
                         MassProperties::with_inertia_matrix(vector(b.center), b.mass, inertia);
                     RigidBodyBuilder::dynamic().additional_mass_properties(mass)
                 };
+                let ends = plan
+                    .links
+                    .iter()
+                    .filter(|l| l.parent == at || l.child == at);
+                let chained = !b.fixed && ends.count() > 1;
+                let geared = plan
+                    .gears
+                    .iter()
+                    .any(|g| plan.links[g.follower].child == at);
                 world.insert_body(
                     body.can_sleep(false)
+                        .additional_pgs_iterations(if chained || geared { ROUNDS } else { 0 })
                         .ccd_enabled(true)
                         .soft_ccd_prediction(plan.size / 10.0),
                 )
@@ -821,7 +843,7 @@ impl World {
                 joint.set_limits(free, limits);
             }
             if let Some(speed) = l.speed {
-                joint.set_motor_velocity(free, speed, 1e5);
+                joint.set_motor_velocity(free, speed, 1e7);
                 let arm = if l.kind == JointKind::Revolute {
                     plan.size
                 } else {
@@ -1899,6 +1921,116 @@ mod tests {
         for v in runs(parts, joints, &[1.5, 3.0]) {
             assert!((v[0] - 17.0).abs() < 0.1 && (v[1] + 17.0).abs() < 0.1);
         }
+    }
+
+    #[test]
+    fn motors_that_carry_each_other_keep_their_speed() {
+        let block = |id: &str, at: &str| {
+            format!(
+                r#"{{"id": "{id}", "at": [{at}], "shape": {{"op": "box", "size": [20, 20, 10]}}}}"#
+            )
+        };
+        let base = r#"{"id": "base", "fixed": true, "shape": {"op": "box", "size": [20, 20, 5]}}"#;
+        let lift = |id: &str, parent: &str, child: &str, rest: &str| {
+            format!(
+                r#"{{"id": "{id}", "type": "prismatic", "parent": "{parent}", "child": "{child}",
+                    "axis": [0, 0, 1], {rest}}}"#
+            )
+        };
+        let stack = [base, &block("m", "0, 0, 40"), &block("i", "0, 0, 80")].join(",");
+        let beside = [base, &block("m", "0, 0, 40"), &block("i", "60, 0, 40")].join(",");
+        let first = lift("a", "base", "m", r#""speed": 10"#);
+        let follows = r#""follows": "a", "ratio": 1"#;
+        let arm = [
+            base,
+            r#"{"id": "m", "at": [0, 0, 60], "shape": {"op": "box", "size": [60, 6, 6], "at": [30, 0, 0]}}"#,
+            r#"{"id": "i", "at": [60, 8, 60], "shape": {"op": "box", "size": [60, 6, 6], "at": [30, 0, 0]}}"#,
+        ]
+        .join(",");
+        let turns = r#"{"id": "a", "type": "revolute", "parent": "base", "child": "m",
+                "axis": [0, 1, 0], "origin": [0, 0, 60], "speed": -30},
+            {"id": "b", "type": "revolute", "parent": "m", "child": "i",
+                "axis": [0, 1, 0], "origin": [60, 0, 60], "speed": -30}"#;
+        let round = r#"{"id": "base", "fixed": true, "shape": {"op": "difference", "of": [
+                {"op": "cylinder", "r": 15, "h": 60}, {"op": "cylinder", "r": 13, "h": 60, "at": [0, 0, 2]}]}},
+            {"id": "m", "at": [0, 0, 2], "shape": {"op": "difference", "of": [
+                {"op": "cylinder", "r": 13, "h": 60}, {"op": "cylinder", "r": 11, "h": 60, "at": [0, 0, 2]}]}},
+            {"id": "i", "at": [0, 0, 4], "shape": {"op": "cylinder", "r": 11, "h": 58}}"#;
+        for (name, parts, joints, end) in [
+            (
+                "two motors",
+                &stack[..],
+                [&first[..], &lift("b", "m", "i", r#""speed": 10"#)].join(","),
+                [10.0, 10.0],
+            ),
+            (
+                "a follower on top",
+                &stack,
+                [&first[..], &lift("b", "m", "i", follows)].join(","),
+                [10.0, 10.0],
+            ),
+            (
+                "a follower beside it",
+                &beside,
+                [&first[..], &lift("b", "base", "i", follows)].join(","),
+                [10.0, 10.0],
+            ),
+            (
+                "a load on its limit",
+                &stack,
+                [&first[..], &lift("b", "m", "i", r#""limits": [0, 5]"#)].join(","),
+                [10.0, 0.0],
+            ),
+            ("an arm", &arm, turns.to_owned(), [-30.0, -30.0]),
+            (
+                "a round telescope without a gap",
+                round,
+                [&first[..], &lift("b", "m", "i", follows)].join(","),
+                [10.0, 10.0],
+            ),
+        ] {
+            let v = &runs(parts, &joints, &[1.0])[0];
+            for (v, end) in v.iter().zip(end) {
+                assert!((v - end).abs() < 0.2, "{name}: {v} for {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_slim_taper_stops_a_slide() {
+        let tan = |degrees: f64| degrees.to_radians().tan();
+        for angle in [5.0, 10.0] {
+            // The plug hangs 10 mm above its seat.
+            let t = tan(angle);
+            let parts = format!(
+                r#"{{"id": "seat", "fixed": true, "shape": {{"op": "difference", "of": [
+                    {{"op": "box", "size": [60, 60, 40]}},
+                    {{"op": "cone", "r1": 10, "r2": {}, "h": 50}}]}}}},
+                {{"id": "plug", "at": [0, 0, 20],
+                    "shape": {{"op": "cone", "r1": {}, "r2": {}, "h": 20}}}}"#,
+                10.0 + 50.0 * t,
+                10.0 + 10.0 * t,
+                10.0 + 30.0 * t
+            );
+            let joint = r#"{"id": "s", "type": "prismatic", "parent": "seat", "child": "plug",
+                "axis": [0, 0, 1]}"#;
+            // The play of the slide lets it sink a little deeper.
+            let deeper = PLAY / t;
+            let v = runs(&parts, joint, &[2.0])[0][0];
+            assert!((v + 10.0).abs() < deeper + 0.1, "{angle}°: {v}");
+        }
+        let parts = format!(
+            r#"{{"id": "base", "fixed": true, "shape": {{"op": "union", "of": [
+                {{"op": "box", "size": [200, 60, 5], "at": [0, 0, -5]}},
+                {{"op": "extrude", "h": 40, "rotate": [90, 0, 0], "at": [40, 20, 0], "sketch":
+                    {{"op": "polygon", "points": [[0, 0], [20, 0], [20, {}]]}}}}]}}}},
+            {{"id": "slider", "at": [-20, 0, 0], "shape": {{"op": "box", "size": [20, 10, 10]}}}}"#,
+            20.0 * tan(10.0)
+        );
+        let joint = r#"{"id": "s", "type": "prismatic", "parent": "base", "child": "slider",
+            "axis": [1, 0, 0], "speed": 40}"#;
+        let v = runs(&parts, joint, &[2.0])[0][0];
+        assert!((v - 50.0).abs() < 0.5, "ramp: {v}");
     }
 
     #[test]
