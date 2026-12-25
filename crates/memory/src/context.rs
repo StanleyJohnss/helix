@@ -393,7 +393,7 @@ impl Memory<'_> {
         };
         // The note and sources are as before, so an excerpt that is gone by
         // now must not stand in the way.
-        self.save(&base, "auto", base.number, None, &state)?;
+        self.save_revision(&base, "auto", base.number, None, &state)?;
         Ok(Fit::Compacted {
             revision: base.number + 1,
             previous: base.number,
@@ -415,10 +415,10 @@ impl Memory<'_> {
             "Only exchanges, tool results, job output and upload bodies in this thread can be hidden."
         );
         self.material(&state, true)?;
-        self.save(base, operation, parent, restored_from, &state)
+        self.save_revision(base, operation, parent, restored_from, &state)
     }
 
-    fn save(
+    fn save_revision(
         &self,
         base: &Revision,
         operation: &str,
