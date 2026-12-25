@@ -10,11 +10,11 @@ V.views.word = {
     this.model = model
     const block = (item, top) => this.block(item, top)
     this.page = el('article', { class: 'paper' },
-      model.header?.length && el('header', {}, model.header.map(item => block(item))),
+      model.header?.length && el('header', {}, model.header.map(item => this.aside(item))),
       el('section', { class: 'body' }, model.blocks.map(item => block(item, true))),
       model.notes?.length && el('section', { class: 'notes' },
-        model.notes.map(note => el('p', {}, el('sup', {}, String(note.n)), ' ', V.runs(note.runs)))),
-      model.footer?.length && el('footer', {}, model.footer.map(item => block(item))))
+        model.notes.map(note => el('p', { 'data-note': note.n }, el('sup', {}, String(note.n)), ' ', V.runs(note.runs)))),
+      model.footer?.length && el('footer', {}, model.footer.map(item => this.aside(item))))
     if (!model.blocks.length) this.page.append(el('p', { class: 'empty', 'data-skip': true }, 'This document is empty.'))
     V.stage.append(this.page)
     this.items = new Map([...this.page.querySelectorAll('.body > [data-i]')].map(node => [Number(node.dataset.i), node]))
@@ -27,6 +27,25 @@ V.views.word = {
       event.preventDefault()
       this.start(event)
     })
+  },
+
+  /// A block of the header or footer, numbered apart from the body's.
+  aside(item) {
+    const node = this.block(item)
+    node.dataset.b = item.i
+    return node
+  },
+
+  /// `header=1&p=2`, `footer=1&p=1` or `note=3` for text outside the body.
+  outside(node) {
+    const element = node?.nodeType === 1 ? node : node?.parentElement
+    const note = element?.closest('.notes [data-note]')
+    if (note) return `note=${note.dataset.note}`
+    const block = element?.closest('header > [data-b], footer > [data-b]')
+    if (!block) return null
+    const part = block.parentElement.localName
+    const cell = this.cell(element)
+    return `${part}=${this.model[part + 'Part']}&p=${block.dataset.b}` + (cell ? `&cell=${cell.dataset.cell}` : '')
   },
 
   block(item, top) {
@@ -119,6 +138,16 @@ V.views.word = {
   blocks() { return this.page.querySelectorAll('.line, .notes p') },
 
   locate(place) {
+    if (place.note) return [...this.page.querySelectorAll(`.notes [data-note="${place.note}"]`)]
+    const part = place.header ? 'header' : place.footer ? 'footer' : null
+    if (part) {
+      // Only the header and footer the page shows can be pointed at.
+      if (place[part] !== this.model[part + 'Part']) return []
+      const blocks = [...this.page.querySelectorAll(`${part} > [data-b]`)]
+      const block = blocks.filter(node => !place.p || Number(node.dataset.b) === place.p[0])
+      const cell = place.cell && block[0]?.querySelector(`td[data-cell="${place.cell.join(',')}"]`)
+      return cell ? [cell] : block
+    }
     if (!place.p) return []
     const nodes = []
     for (let i = place.p[0]; i <= Math.min(place.p[1], place.p[0] + 500); i++) if (this.items.has(i)) nodes.push(this.items.get(i))
@@ -137,7 +166,7 @@ V.views.word = {
       return (element.nodeType === 1 ? element : element.parentElement)?.closest('.body > [data-i]')
     }
     const first = find(range.startContainer), last = find(range.endContainer, true) ?? first
-    if (!first) return null
+    if (!first) return this.outside(range.startContainer)
     const [a, b] = [Number(first.dataset.i), Number(last.dataset.i)]
     if (a !== b) return `p=${Math.min(a, b)}-${Math.max(a, b)}`
     const one = this.cell(range.startContainer)

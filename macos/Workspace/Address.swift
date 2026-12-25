@@ -117,7 +117,7 @@ struct HelixDocumentAddress: Equatable {
 struct HelixLocation: Equatable {
     var values: [String: String] = [:]
 
-    private static let keys = ["page", "rect", "p", "cell", "cells", "slide", "shape", "line", "text"]
+    private static let keys = ["page", "rect", "header", "footer", "note", "p", "cell", "cells", "slide", "shape", "line", "text"]
 
     init(_ string: String) {
         var rest = Substring(string)
@@ -177,6 +177,9 @@ struct HelixLocation: Equatable {
         if let page { return "Page \(page)" }
         if let slide { return "Slide \(slide)" }
         if let cells = values["cells"] { return cells.replacingOccurrences(of: "!", with: " · ") }
+        if values["header"] != nil { return "Header" }
+        if values["footer"] != nil { return "Footer" }
+        if let note = values["note"] { return "Note \(note)" }
         if let p = values["p"] { return "¶ \(p)" }
         if let line = values["line"] { return line.contains("-") ? "Lines \(line)" : "Line \(line)" }
         if values["rect"] != nil { return "Area" }

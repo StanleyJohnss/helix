@@ -62,7 +62,7 @@ const V = {
     const [, rest, quote] = /^#?(.*?)(?:(?:^|&|(?<=^#))text=(.*))?$/s.exec(String(at ?? ''))
     let last = null
     for (const part of rest.split('&')) {
-      const [, key, value] = /^(page|rect|p|cells?|slide|shape|line)=(.*)$/s.exec(part) ?? []
+      const [, key, value] = /^(page|rect|p|cells?|slide|shape|line|header|footer|note)=(.*)$/s.exec(part) ?? []
       if (key) place[last = key] = value
       else if (last) place[last] += '&' + part
     }
@@ -76,6 +76,7 @@ const V = {
       return a > 0 && b > 0 ? [Math.min(a, b), Math.max(a, b)] : null
     }
     for (const key of ['p', 'line', 'slide', 'page']) if (place[key]) place[key] = range(place[key])
+    for (const key of ['header', 'footer', 'note']) if (place[key]) place[key] = Number(place[key])
     if (place.cell) place.cell = place.cell.split(',').map(Number)
     if (place.rect) {
       const [x, y, w, h] = place.rect.split(',').map(Number)

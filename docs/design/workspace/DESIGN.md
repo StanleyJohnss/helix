@@ -18,6 +18,7 @@ The right pane of Helix is a shared desk. The user and Astra open the same web p
 | --- | --- |
 | PDF, scan | `page=3`, `page=3&rect=0.1,0.2,0.5,0.1` (fractions of the page, origin top left) |
 | Word | `p=12`, `p=12-15`. Counts body blocks from 1. A table is one block. `p=12&cell=2,3` is row 2, column 3 of the grid, so a merged cell counts every column it covers. A table inside a cell belongs to that cell |
+| Word, outside the body | `header=1&p=2`, `footer=1&p=1`, `note=3`, with `cell=` as above. Headers and footers count in the order the sections name them. `note=3` is the note the body marks `[^3]`, footnote or endnote. `read`, `search` and `compare` cover them. `edit` replaces their text with `{at, text}` and refuses inserts, deletes and `find`. The viewer shows only the last section's default header and footer, so places in other ones open the file without a highlight |
 | Excel, CSV | `cells=Sheet1!B2`, `cells=Sheet1!B2:D5` |
 | PowerPoint | `slide=3`, `slide=3&shape=5` (the shape ID in the file) |
 | Text, code, Markdown, HTML source | `line=10`, `line=10-20` |
@@ -33,7 +34,7 @@ Any location may add `&text=…`, the quoted words to highlight inside it. If a 
 ```text
 run   = {t, b?, i?, u?, s?, code?, color?, hl?, size?, font?, link?, sup?, sub?, img?:{src,w,h,alt?}, mark?}
         mark is what `read` prints for a note, picture, equation or labelled drawing; the viewer keeps such a run whole and sends mark in its place
-docx  = {kind:"docx", page:{w,h,top,right,bottom,left}, blocks:[block], header?:[block], footer?:[block], notes?:[{n,runs}], approximate?:[text]}
+docx  = {kind:"docx", page:{w,h,top,right,bottom,left}, blocks:[block], header?:[block], headerPart?, footer?:[block], footerPart?, notes?:[{n,runs}], approximate?:[text]}
 block = {i, type:"p"|"h"|"li"|"table"|"break", level?, marker?, align?, indent?, before?, after?, fill?, runs?,
          widths?:[pt], rows?:[[{blocks:[block], col?, colspan?, rowspan?, fill?}]]}
 pptx  = {kind:"pptx", w, h, slides:[{n, hidden?, title?, fill?, src?, notes?, shapes:[shape]}], approximate?:[text]}
@@ -69,7 +70,9 @@ After a cell edit, dependent formulas are recalculated for the functions Helix k
 
 State lives in `documents/<id>/` of the data directory, where `id` is a digest of the canonical path. `state.json` holds the path, versions and comments. `blobs/<sha256>` holds contents once. There is no database migration.
 
-`version = {id, at, author:"user"|"astra"|"outside", note?, run?, thread?, digest, bytes}`. Opening records the current contents. An edit first records an outside change it finds. Up to 100 versions and 512 MiB per file are kept. The last version the user has reviewed and the contents Helix has just replaced are never dropped, even over the limit.
+A `state.json` whose JSON or version list is unusable is copied to `state.json.corrupt` (then `.corrupt.2` and on) and replaced by one rebuilt from the blobs that still match their digest. Rebuilt versions have `author:"recovered"` and `at:0`, because nothing proves when, by whom or in what order they were made. The file on disk names the current one. They are never pruned and don't count toward the limits. Comments, title, address and path are carried over when they still parse; review marks are not. A whole file with any other field this build can't read is refused and left as it is, and an unknown `kind` is read again from the file. Recovered ids are `r-` and the start of the digest. `document.open` then carries `document.notice` once.
+
+`version = {id, at, author:"user"|"astra"|"outside"|"recovered", note?, run?, thread?, digest, bytes}`. Opening records the current contents. An edit first records an outside change it finds. Up to 100 versions and 512 MiB per file are kept. The last version the user has reviewed and the contents Helix has just replaced are never dropped, even over the limit.
 
 `comment = {id, at_place, quote?, text, author:"user"|"astra", at, state:"draft"|"sent"|"resolved", replies:[{author,text,at}], thread?}`
 
@@ -93,7 +96,7 @@ State lives in `documents/<id>/` of the data directory, where `id` is a digest o
 
 `document` is one tool with a short description. Details are in `help`.
 
-`read {path, at?}`, `search {path|paths|folder, query}`, `show {path|url, at?, note?}`, `edit {path, changes, note?}`, `create {path, content}`, `image {path, at?}` (see the page itself), `comments {path}`, `reply {path, id, text, resolve?}`, `versions {path}`, `restore {path, version}`. Results carry `link` values that Astra puts in its answer beside a claim. Scanned pages are recognized with Apple Vision and marked `ocr`.
+`read {path, at?}`, `search {path|paths|folder, query}`, `show {path|url, at?, note?}`, `edit {path, changes, note?}`, `create {path, content}`, `image {path, at?}` (see the page itself), `comments {path}`, `reply {path, id, text, resolve?}`, `versions {path}`, `restore {path, version}`. Results carry `link` values that Astra puts in its answer beside a claim. Scanned pages are recognized with Apple Vision and marked `ocr`. The recognizing helper runs in a process group that ends with its request, so Stop and a service shutdown leave nothing behind, and the helper exits by itself if the service is killed.
 
 `create` takes Markdown for Word and Markdown or text files, `{sheets:[{name, rows:[[…]], widths?}]}` for Excel, where a string that starts with `=` is a formula, and `{slides:[{title, body?, notes?, table?, image?}]}` for PowerPoint. `body` is Markdown.
 

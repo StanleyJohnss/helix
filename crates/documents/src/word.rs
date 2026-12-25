@@ -11,9 +11,10 @@ mod edit;
 pub(crate) mod markdown;
 pub(crate) mod model;
 pub(crate) mod para;
+mod side;
 mod write;
 
-use crate::address::Place;
+use crate::address::{Part, Place};
 use model::{Builder, Numbering, Styles, Theme};
 use para::{Dialect, Para};
 
@@ -317,6 +318,7 @@ pub fn open(bytes: &[u8]) -> Result<Opened> {
     });
     let mut model = json!({"kind": "docx", "page": page, "blocks": blocks});
 
+    let sides = side::all(&doc)?;
     let mut sections = Vec::new();
     body.collect("w:sectPr", &mut sections);
     if sections.len() > 1 {
@@ -357,10 +359,14 @@ pub fn open(bytes: &[u8]) -> Result<Opened> {
         let xml = doc.pkg.xml(&part)?;
         builder.rels = doc.pkg.rels(&part)?;
         let mut out = Vec::new();
-        for node in cell_blocks(&xml.root) {
-            builder.block(node, None, &mut out);
+        for (n, node) in cell_blocks(&xml.root).into_iter().enumerate() {
+            builder.block(node, Some(n + 1), &mut out);
         }
         model[key] = out.into();
+        // Which header this is, for places such as `header=2&p=1`.
+        if let Some(side) = sides.iter().find(|s| s.name == part) {
+            model[format!("{key}Part")] = side.number.into();
+        }
     }
 
     let mut notes: Vec<(usize, Value)> = Vec::new();
@@ -409,7 +415,7 @@ pub type Range = (usize, usize, Option<(usize, usize)>);
 
 pub fn place(at: &Location, total: usize) -> Result<Range> {
     let Place::Block(from, to, cell) = at.place else {
-        bail!("Word places look like p=12, p=12-15 or p=12&cell=2,3.");
+        bail!("Word places look like p=12, p=12-15, p=12&cell=2,3, header=1&p=1 or note=3.");
     };
     ensure!(from <= total, "The document has {total} blocks.");
     Ok((from, to.min(total), cell))
@@ -417,6 +423,9 @@ pub fn place(at: &Location, total: usize) -> Result<Range> {
 
 pub fn read(bytes: &[u8], at: Option<&Location>, limit: usize) -> Result<Excerpt> {
     let doc = Doc::load(bytes)?;
+    if let Some(Place::Part(part, number, block, cell)) = at.map(|at| &at.place) {
+        return read_side(&doc, *part, *number, *block, *cell, limit);
+    }
     let blocks = doc.blocks()?;
     let total = blocks.len();
     let (from, to, only) = match at {
@@ -502,6 +511,55 @@ pub fn read(bytes: &[u8], at: Option<&Location>, limit: usize) -> Result<Excerpt
     Ok(Excerpt { text, next, total })
 }
 
+/// One header, footer or note, or a paragraph or cell of it.
+fn read_side(
+    doc: &Doc,
+    part: Part,
+    number: usize,
+    block: usize,
+    cell: Option<(usize, usize)>,
+    limit: usize,
+) -> Result<Excerpt> {
+    let sides = side::all(doc)?;
+    let side = side::find(&sides, part, number)?;
+    let xml = doc.pkg.xml(&side.name)?;
+    let blocks = side.blocks(&xml);
+    let total = blocks.len();
+    ensure!(block <= total, "That {} has {total} blocks.", part.name());
+    // A merged cell is read by any of its places, as in the body.
+    let only = match cell {
+        Some((row, column)) => {
+            let table = block.checked_sub(1).and_then(|b| blocks.get(b));
+            let table = table.context("Say which table, such as p=1.")?;
+            Some(cell_at(table, row, column)?)
+        }
+        None => None,
+    };
+    let mut text = String::new();
+    for unit in side.units(&xml) {
+        if block > 0 && unit.block != block || only.is_some_and(|c| !std::ptr::eq(c, unit.node)) {
+            continue;
+        }
+        let at = Location::from(side.place(unit.block, unit.cell));
+        let line = format!("[{at}] {}\n", doc.unit_text(unit.node).trim());
+        if text.len() + line.len() > limit {
+            let mut end = (limit - text.len()).min(line.len());
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.push_str(&line[..end]);
+            text.push_str("\n[cut]\n");
+            break;
+        }
+        text.push_str(&line);
+    }
+    Ok(Excerpt {
+        text,
+        next: None,
+        total,
+    })
+}
+
 /// The text around the first case-insensitive match.
 pub(crate) fn snippet(text: &str, query: &str) -> Option<String> {
     let lower = text.to_lowercase();
@@ -536,6 +594,24 @@ pub fn search(bytes: &[u8], query: &str, limit: usize) -> Result<Vec<Match>> {
             if let Some(text) = snippet(&text, query) {
                 out.push(Match {
                     at: Location::from(place).to_string(),
+                    text,
+                });
+            }
+        }
+    }
+    let sides = side::all(&doc)?;
+    let parts = side::load(&doc, &sides);
+    for side in &sides {
+        let Some(xml) = parts.get(&side.name) else {
+            continue;
+        };
+        for unit in side.units(xml) {
+            if out.len() >= limit {
+                return Ok(out);
+            }
+            if let Some(text) = snippet(doc.unit_text(unit.node).trim(), query) {
+                out.push(Match {
+                    at: Location::from(side.place(unit.block, unit.cell)).to_string(),
                     text,
                 });
             }

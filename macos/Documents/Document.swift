@@ -239,6 +239,13 @@ private func run(_ arguments: [String]) throws {
 @main
 private struct Document {
     static func main() {
+        // A service that was killed cannot stop its helper, so the helper watches it.
+        let parent = getppid()
+        let orphaned = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .global())
+        orphaned.setEventHandler { _exit(3) }
+        orphaned.resume()
+        // It may have gone before the watch began, or before this read its id.
+        if parent == 1 || getppid() != parent { _exit(3) }
         // The service also enforces this, but the helper must not outlive it.
         DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(seconds)) {
             FileHandle.standardError.write(Data("Reading this file took too long.\n".utf8))

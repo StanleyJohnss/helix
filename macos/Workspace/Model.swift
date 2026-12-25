@@ -23,7 +23,15 @@ struct HelixVersion: Equatable, Identifiable {
         digest = value.string("digest")
     }
 
-    var authorName: String { author == "astra" ? "Astra" : author == "user" ? "You" : "Another app" }
+    var authorName: String {
+        switch author {
+        case "astra": "Astra"
+        case "user": "You"
+        // Rebuilt from a kept copy after the history was lost.
+        case "recovered": "Recovered"
+        default: "Another app"
+        }
+    }
 }
 
 struct HelixComment: Equatable, Identifiable {
@@ -137,6 +145,8 @@ struct HelixReview: Equatable {
     /// Where the reader is, restored after a reload or a restart.
     var location = ""
     @Published var notice: String?
+    /// What the service says about a history it had to rebuild. It says so once.
+    @Published var recovery: String?
     /// Edits the service refused because the file had moved on.
     @Published private(set) var held: [[String: Any]]?
     @Published var openComment: String?
@@ -255,6 +265,8 @@ struct HelixReview: Equatable {
             do {
                 guard let reply = try await service.send("document.open", ["path": path]) as? [String: Any]
                 else { throw CocoaError(.coderReadCorrupt) }
+                // Kept even if the rest of this answer is dropped below.
+                if let told = (reply["document"] as? [String: Any])?["notice"] as? String { recovery = told }
                 // Words sent while this was read are missing from it. Their own saving reads again.
                 if saved && queued.count > 1 { return }
                 // A later request has already been answered.

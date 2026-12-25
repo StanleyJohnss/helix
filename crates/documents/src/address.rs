@@ -35,11 +35,31 @@ pub struct Rect {
     pub h: f64,
 }
 
+/// Word text outside the body. See `word::side` for how each is numbered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Header,
+    Footer,
+    Note,
+}
+
+impl Part {
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::Header => "header",
+            Part::Footer => "footer",
+            Part::Note => "note",
+        }
+    }
+}
+
 /// Every index counts from 1. Ranges include both ends.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Place {
     Page(usize, Option<Rect>),
     Block(usize, usize, Option<(usize, usize)>),
+    /// Which part, its number, a block in it (0 is all of it) and a cell.
+    Part(Part, usize, usize, Option<(usize, usize)>),
     /// Sheet name and first and last corner as (row, column).
     Cells(String, (usize, usize), (usize, usize)),
     Slide(usize, Option<u32>),
@@ -63,6 +83,7 @@ impl Location {
     pub fn parse(source: &str) -> Result<Self> {
         let mut place = None;
         let (mut rect, mut cell, mut shape, mut text) = (None, None, None, None);
+        let mut side = None;
         for part in source
             .trim()
             .trim_start_matches('#')
@@ -77,6 +98,9 @@ impl Location {
                     let (a, b) = range(&value)?;
                     place = Some(Place::Block(a, b, None));
                 }
+                "header" => side = Some((Part::Header, index(&value)?)),
+                "footer" => side = Some((Part::Footer, index(&value)?)),
+                "note" => side = Some((Part::Note, index(&value)?)),
                 "slide" => place = Some(Place::Slide(range(&value)?.0, None)),
                 "line" => {
                     let (a, b) = range(&value)?;
@@ -99,6 +123,12 @@ impl Location {
             Some(Place::Slide(slide, _)) => Place::Slide(slide, shape),
             Some(other) => other,
             None => rect.map_or(Place::Whole, Place::Area),
+        };
+        let place = match (side, place) {
+            (None, place) => place,
+            (Some((part, n)), Place::Whole) if cell.is_none() => Place::Part(part, n, 0, None),
+            (Some((part, n)), Place::Block(a, b, cell)) if a == b => Place::Part(part, n, a, cell),
+            _ => anyhow::bail!("Use a place such as header=1&p=2 or note=3."),
         };
         ensure!(place != Place::Whole || text.is_some(), EXPECTED);
         Ok(Self { place, text })
@@ -140,6 +170,15 @@ impl fmt::Display for Location {
             Place::Block(a, b, None) => write!(f, "p={}", span(a, b))?,
             Place::Block(a, b, Some((row, column))) => {
                 write!(f, "p={}&cell={row},{column}", span(a, b))?
+            }
+            Place::Part(part, n, block, cell) => {
+                write!(f, "{}={n}", part.name())?;
+                if *block > 0 {
+                    write!(f, "&p={block}")?;
+                }
+                if let Some((row, column)) = cell {
+                    write!(f, "&cell={row},{column}")?;
+                }
             }
             Place::Cells(sheet, a, b) => {
                 let sheet = utf8_percent_encode(sheet, PART);
@@ -300,6 +339,8 @@ mod tests {
             "p=12&cell=2,3",
             "cells=Q1%20plan!B2:AB5",
             "slide=3&shape=5",
+            "header=1&p=2&cell=1,2",
+            "note=3",
             "line=10-20",
             "rect=0,0,1,0.5",
             "page=2&text=a%26b",

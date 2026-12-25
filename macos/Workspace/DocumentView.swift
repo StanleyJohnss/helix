@@ -7,7 +7,7 @@ struct HelixVersionList: View {
     let restore: (HelixVersion) -> Void
 
     static func time(_ stamp: Int64) -> String {
-        Date(timeIntervalSince1970: TimeInterval(stamp)).formatted(date: .abbreviated, time: .shortened)
+        stamp == 0 ? "Unknown time" : Date(timeIntervalSince1970: TimeInterval(stamp)).formatted(date: .abbreviated, time: .shortened)
     }
 
     var body: some View {
@@ -213,6 +213,12 @@ struct HelixDocumentView: View {
             HelixBar(text: reason) { EmptyView() }
         }
         if let review = tab.review { reviewBar(review) }
+        if let recovery = tab.recovery {
+            HelixBar(text: recovery, warning: true) {
+                Button("Dismiss") { tab.recovery = nil }
+            }
+            .help(recovery)
+        }
         if let notice = tab.notice {
             HelixBar(text: notice, warning: true) {
                 if tab.held != nil {

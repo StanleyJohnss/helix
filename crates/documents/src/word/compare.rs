@@ -3,9 +3,9 @@ use super::edit::has_section;
 use super::markdown::{self, Block, Span, escape};
 use super::model::Numbering;
 use super::para::{Dialect, Kind, Para};
-use super::{Doc, label_marker, paragraphs, related, rows};
-use crate::package::{Node, Rel, diff_deadline, diff_ops};
-use crate::{Change, Difference, Location, address::Place};
+use super::{Doc, label_marker, paragraphs, rows, side};
+use crate::package::{Node, Rel, Xml, diff_deadline, diff_ops};
+use crate::{Change, Difference, Location, address::Part, address::Place};
 use anyhow::Result;
 use similar::{DiffOp, TextDiff};
 use std::collections::{BTreeMap, hash_map::DefaultHasher};
@@ -88,38 +88,14 @@ struct Entry {
 struct Targets<'a, 'd> {
     doc: &'d Doc<'a>,
     rels: Vec<Rel>,
-    /// The text of each footnote and endnote, by reference tag and ID.
-    notes: BTreeMap<(String, String), String>,
     parts: BTreeMap<String, u64>,
 }
 
 impl<'a, 'd> Targets<'a, 'd> {
     fn new(doc: &'d Doc<'a>) -> Result<Self> {
-        let mut notes = BTreeMap::new();
-        for (kind, note, reference) in [
-            ("footnotes", "w:footnote", "w:footnoteReference"),
-            ("endnotes", "w:endnote", "w:endnoteReference"),
-        ] {
-            let Some(part) = related(&doc.pkg, &doc.part, kind)? else {
-                continue;
-            };
-            for node in doc
-                .pkg
-                .xml(&part)?
-                .root
-                .kids
-                .iter()
-                .flat_map(|r| r.all(note))
-            {
-                if let Some(id) = node.attr("w:id") {
-                    notes.insert((reference.to_owned(), id.to_owned()), node.content());
-                }
-            }
-        }
         Ok(Targets {
             doc,
             rels: doc.pkg.rels(&doc.part)?,
-            notes,
             parts: BTreeMap::new(),
         })
     }
@@ -223,11 +199,8 @@ impl<'a, 'd> Targets<'a, 'd> {
                 } else if let Some(last) = side.stretches.last_mut() {
                     last.push(UNMARKED);
                 }
-                let note = atom
-                    .node
-                    .attr("w:id")
-                    .and_then(|id| self.notes.get(&(atom.node.tag.clone(), id.to_owned())));
-                let content = note.cloned().unwrap_or_else(|| atom.node.content());
+                // What a note says is compared as a place of its own.
+                let content = atom.node.content();
                 side.objects.push_str(&format!(
                     "{}{}{}{content}",
                     atom.node.tag,
@@ -242,14 +215,14 @@ impl<'a, 'd> Targets<'a, 'd> {
     }
 }
 
-fn format(targets: &Targets, node: &Node) -> String {
-    let doc = targets.doc;
+/// `xml` is the part that holds `node`.
+fn format(targets: &Targets, xml: &Xml, node: &Node) -> String {
     let mut out = String::new();
     for paragraph in paragraphs(node) {
         if let Some(ppr) = paragraph.child("w:pPr") {
             for kid in &ppr.kids {
                 if !matches!(kid.tag.as_str(), "" | "w:rPr" | "w:sectPr" | "w:pPrChange") {
-                    out.push_str(doc.xml.raw(kid));
+                    out.push_str(xml.raw(kid));
                 }
             }
         }
@@ -259,7 +232,7 @@ fn format(targets: &Targets, node: &Node) -> String {
             let rpr = atom
                 .run
                 .and_then(|r| r.child("w:rPr"))
-                .map_or("", |p| doc.xml.raw(p));
+                .map_or("", |p| xml.raw(p));
             let mut link = atom.link.map_or_else(String::new, |l| targets.link(l));
             if atom.bound.is_some() {
                 link.push_str(" inside");
@@ -516,7 +489,7 @@ fn entries(doc: &Doc) -> Result<Vec<Entry>> {
                 side: targets.side(node),
                 cells,
                 boxed: node.find("w:txbxContent").is_some(),
-                format: format(&targets, node),
+                format: format(&targets, &doc.xml, node),
                 source: source(doc, &targets.rels, &mut numbering, node),
             })
         })
@@ -687,6 +660,120 @@ fn changed<'e>(
     push(None, label, &old.side, &new.side, restores);
 }
 
+/// A paragraph or cell of a header, footer or note.
+struct Line {
+    place: Place,
+    side: Side,
+    /// The only paragraph at its place, which a text change can restore.
+    single: bool,
+    key: String,
+    format: String,
+}
+
+fn lines(doc: &Doc, part: Part) -> Result<Vec<Line>> {
+    let sides = side::all(doc)?;
+    let parts = side::load(doc, &sides);
+    let mut targets = Targets::new(doc)?;
+    let mut out = Vec::new();
+    let mut loaded = "";
+    for found in sides.iter().filter(|s| s.part == part) {
+        let Some(xml) = parts.get(&found.name) else {
+            continue;
+        };
+        // Notes share a part. Damaged relationships only cost its links and
+        // pictures, so the words are still compared.
+        if loaded != found.name {
+            targets.rels = doc.pkg.rels(&found.name).unwrap_or_default();
+            loaded = &found.name;
+        }
+        for unit in found.units(xml) {
+            let side = targets.side(unit.node);
+            // Empty paragraphs are layout.
+            if side.text.trim().is_empty() && side.objects.is_empty() {
+                continue;
+            }
+            let key = format!("{}:{}", side.stretches.join("\u{0}"), side.objects);
+            out.push(Line {
+                place: found.place(unit.block, unit.cell),
+                single: side.lengths.len() == 1,
+                side,
+                key,
+                format: format(&targets, xml, unit.node),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// What differs in headers, footers and notes. Each kind is one run of lines,
+/// so a note added early doesn't make every later one look changed.
+fn outside_the_body(old: &Doc, new: &Doc) -> Result<Vec<Difference>> {
+    let mut out = Vec::new();
+    for part in [Part::Header, Part::Footer, Part::Note] {
+        let (before, after) = (lines(old, part)?, lines(new, part)?);
+        let keys = |l: &[Line]| l.iter().map(|l| l.key.clone()).collect::<Vec<_>>();
+        let mut name = part.name().to_owned();
+        name[..1].make_ascii_uppercase();
+        let difference = |change, was: Option<&Line>, is: Option<&Line>, near: usize| {
+            // Something removed points at what is there now, or at the body
+            // if nothing of its kind is left.
+            let place = is
+                .or_else(|| after.get(near.min(after.len().saturating_sub(1))))
+                .map_or(Place::Block(1, 1, None), |l| l.place.clone());
+            let number = match is.or(was).map(|l| &l.place) {
+                Some(Place::Part(_, n, ..)) => *n,
+                _ => 1,
+            };
+            let revert = was.zip(is).and_then(|(was, is)| {
+                let safe = was.single
+                    && is.single
+                    && was.side.restores(&is.side)
+                    && !was.side.unsure(&is.side);
+                safe.then(|| {
+                    text_change(
+                        Location::from(is.place.clone()).to_string(),
+                        &was.side.typed(&is.side),
+                    )
+                })
+            });
+            Difference {
+                at: Location::from(place).to_string(),
+                change,
+                before: was.map(|l| l.side.text.trim().to_owned()),
+                after: is.map(|l| l.side.text.trim().to_owned()),
+                label: format!("{name} {number}"),
+                revert,
+            }
+        };
+        for op in diff_ops(similar::Algorithm::Myers, &keys(&before), &keys(&after)) {
+            let (a, b) = (op.old_range(), op.new_range());
+            if matches!(op, DiffOp::Equal { .. }) {
+                for (i, n) in a.zip(b) {
+                    if before[i].format != after[n].format {
+                        let mut found = difference("changed", Some(&before[i]), Some(&after[n]), 0);
+                        found.label.push_str(" · formatting");
+                        found.revert = None;
+                        out.push(found);
+                    }
+                }
+                continue;
+            }
+            let paired = a.len().min(b.len());
+            for i in 0..paired {
+                let (was, is) = (&before[a.start + i], &after[b.start + i]);
+                out.push(difference("changed", Some(was), Some(is), 0));
+            }
+            for was in &before[a.start + paired..a.end] {
+                out.push(difference("removed", Some(was), None, b.end));
+            }
+            for is in &after[b.start + paired..b.end] {
+                out.push(difference("added", None, Some(is), 0));
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
     let old_doc = Doc::load(before)?;
     let new_doc = Doc::load(after)?;
@@ -787,5 +874,6 @@ pub fn differences(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
         }
     }
     try_out(after, &trials, &mut out);
+    out.extend(outside_the_body(&old_doc, &new_doc)?);
     Ok(out)
 }

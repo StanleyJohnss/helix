@@ -229,6 +229,11 @@ fn open(app: &Service, args: &Value) -> Result<Value> {
                 }
             }
         }
+        // Told only by a reply that reaches the interface, so this comes last.
+        if let Some(notice) = doc.state.notice.take() {
+            document["notice"] = json!(notice);
+            doc.save()?;
+        }
         out["document"] = document;
         Ok(out)
     })
