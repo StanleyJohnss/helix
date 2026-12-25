@@ -41,7 +41,7 @@ fi
 
 - Any other failure of a hook, a timeout included, appears in the chat and never blocks the call. A broken `hooks.json` turns the hooks off and is reported once per task.
 - Hooks for the same event run one after another, except for `run_finished` and `needs_you`. Stopping the task ends a tool hook and what it started.
-- Subagents and tool calls inside Code Mode run tool hooks too. For a command in the background, `after_tool` runs when it starts and gets the job ID. Native video reads get no text from `after_tool`.
+- Subagents and tool calls inside Code Mode run tool hooks too. `bash()` and `patch()` in a script run only `before_tool`, and `after_tool` follows once for the whole script. For a command in the background, `after_tool` runs when it starts and gets the job ID. Native video reads get no text from `after_tool`.
 - `run_finished` and `needs_you` run in the service, so they also work with the window closed. They skip subagents and anything older than the last change to the file.
 - Each hook runs at most once per event. If Helix stops in the middle, the outcome is shown as unknown. A hook never causes a tool call to repeat.
 - Helix keeps up to 16 KB of stdout and shows up to 1 KB of stderr.

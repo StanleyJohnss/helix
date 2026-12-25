@@ -560,7 +560,7 @@ mod tests {
         let (tmp, app) = service().await?;
         let log = tmp.path().join("log");
         let guard = format!(
-            "input=$(cat); case $input in *'\"touch forbidden\"'*) echo 'Not on Friday' >&2; exit 2;; esac; echo \"$input\" >> '{}'",
+            "input=$(cat); case $input in *'\"touch forbidden\"'*) echo 'Not on Friday' >&2; exit 2;; esac; printf '%s\\n' \"$input\" >> '{}'",
             log.display()
         );
         set(
@@ -573,7 +573,7 @@ mod tests {
         let script = json!([
             [bash("echo first")],
             [bash("touch forbidden")],
-            [{"name":"workspace","args":{"op":"code","script":"const r = await bash('echo first')\nprint('nested ' + r.hook)\ntry { await bash('touch forbidden') } catch (e) { print('refused ' + e) }"}}],
+            [{"name":"workspace","args":{"op":"code","script":"print('nested ' + tool('workspace', {op:'bash',command:'echo first'}).hook)\ntry { bash('touch forbidden') } catch (e) { print('refused ' + e) }"}}],
             ["Done."]
         ]);
         let (run, input) = play(&app, script).await?;
@@ -585,7 +585,7 @@ mod tests {
             "{input}"
         );
         assert!(
-            input.contains("nested Formatted") && input.contains("refused"),
+            input.contains("nested Formatted") && input.contains("refused Error: A hook"),
             "{input}"
         );
         let seen: Vec<Value> = fs::read_to_string(&log)?

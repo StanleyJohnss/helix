@@ -212,9 +212,21 @@ impl<'a> Job<'a> {
 impl helix_worker::CodeTools for Job<'_> {
     fn before_local<'a>(
         &'a mut self,
+        name: &'a str,
+        input: &'a str,
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.observe(cancel))
+        Box::pin(async move {
+            self.observe(cancel).await?;
+            let mut run = self.run.clone();
+            if self.background {
+                run.job = Some(self.id.to_owned());
+            }
+            // The worker runs these itself, so they have no call of their own.
+            let field = if name == "bash" { "command" } else { name };
+            let args = json!({"op":name,field:input});
+            hooks::before(self.app, &run, &uuid(), "workspace", &args, cancel).await
+        })
     }
 
     fn call<'a>(
