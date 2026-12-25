@@ -407,7 +407,10 @@ import WebKit
                     try await Task.sleep(for: .milliseconds(200))
                     if step.flag("submit") {
                         guard let view = window.contentView, let field = views(view).compactMap({ $0 as? NSTextField })
-                            .last(where: { $0.isEditable && $0.accessibilityLabel()?.hasPrefix("What to look at") == true }),
+                            .last(where: { field in
+                                field.isEditable && [field.placeholderString, field.placeholderAttributedString?.string,
+                                                     field.accessibilityLabel()].contains { $0?.hasPrefix("What to look at") == true }
+                            }),
                               window.makeFirstResponder(field), let editor = field.currentEditor()
                         else { throw Failure("The review step has no field.") }
                         editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
