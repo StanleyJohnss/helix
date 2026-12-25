@@ -991,6 +991,7 @@ dependencies = [
  "helix-worker",
  "libc",
  "parking_lot",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

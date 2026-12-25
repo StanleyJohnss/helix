@@ -29,6 +29,7 @@ mod commands;
 mod config;
 mod copies;
 mod documents;
+mod find;
 #[cfg(any(feature = "fixture", test))]
 mod fixture;
 mod folders;
@@ -115,6 +116,7 @@ struct Service {
     unconfined: Mutex<HashMap<String, CancellationToken>>,
     tips: tips::Tips,
     documents: documents::Documents,
+    searches: find::Searches,
     schedule: Notify,
     dispatch: Notify,
     job_events: waits::Listeners,
@@ -190,6 +192,7 @@ impl Service {
             unconfined: Mutex::default(),
             tips: tips::Tips::default(),
             documents: documents::Documents::default(),
+            searches: find::Searches::default(),
             schedule: Notify::new(),
             dispatch: Notify::new(),
             job_events: waits::Listeners::default(),

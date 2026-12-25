@@ -46,6 +46,7 @@ helix-calendar = { path = "crates/calendar" }
 helix-extensions = { path = "crates/extensions" }
 helix-documents = { path = "crates/documents" }
 parking_lot = "0.12"
+regex = "1"
 url = "2"
 sha2 = "0.10"
 diffy = "0.4.2"
