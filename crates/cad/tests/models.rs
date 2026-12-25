@@ -1,6 +1,6 @@
 //! The reference models hold together over the whole range of every slider:
 //! each part stays closed, in one piece, and exact enough for STEP.
-use helix_cad::{Cache, Model};
+use helix_cad::{Cache, Model, analyze};
 use std::collections::BTreeMap;
 
 fn sweep(source: &str) {
@@ -21,7 +21,7 @@ fn sweep(source: &str) {
             let what = format!("{} {set:?}", part.id);
             assert_eq!(b.mesh.open_edges(), 0, "{what}");
             assert_eq!(b.mesh.pieces().1, 1, "{what}");
-            let exact = b.body.exact().unwrap();
+            let exact = b.body.as_ref().unwrap().exact().unwrap();
             let brep = meshbrep::reconstruct(&exact, &Default::default())
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
             let report = meshbrep::validate(&brep, 1e-6);
@@ -104,5 +104,17 @@ fn exports_keep_parts_and_volume() {
                 "{name} {ours:?}"
             );
         }
+    }
+}
+
+#[test]
+fn the_guide_shows_a_model_that_prints() {
+    let start = helix_cad::GUIDE.find("\n{\"schema_version\"").unwrap() + 1;
+    let end = start + helix_cad::GUIDE[start..].find("\n\n").unwrap();
+    let model = Model::parse(&helix_cad::GUIDE[start..end]).unwrap();
+    let built = model.build(&Cache::default()).unwrap();
+    let limits = analyze::Limits::default();
+    for pair in analyze::clearance(&model, &built, &model.poses(), &limits).unwrap() {
+        assert!(pair.warning.is_none(), "{pair:?}");
     }
 }

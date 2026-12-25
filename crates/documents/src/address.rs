@@ -65,7 +65,19 @@ pub enum Place {
     Slide(usize, Option<u32>),
     Line(usize, usize),
     Area(Rect),
+    Solid(Solid),
     Whole,
+}
+
+/// A place in a 3D model. At least one field is set.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Solid {
+    pub part: Option<String>,
+    /// A face of `part`, such as `lid.top`.
+    pub face: Option<String>,
+    pub param: Option<String>,
+    /// A named view, or `az,el` in degrees, for looking at it.
+    pub view: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +96,7 @@ impl Location {
         let mut place = None;
         let (mut rect, mut cell, mut shape, mut text) = (None, None, None, None);
         let mut side = None;
+        let mut solid = Solid::default();
         for part in source
             .trim()
             .trim_start_matches('#')
@@ -113,6 +126,16 @@ impl Location {
                     cell = Some((index(r)?, index(c)?));
                 }
                 "shape" => shape = Some(value.trim().parse().context("Use shape=ID.")?),
+                "part" => solid.part = Some(named(value)?),
+                "face" => solid.face = Some(named(value)?),
+                "param" => solid.param = Some(named(value)?),
+                "view" => {
+                    let value = value.trim().to_ascii_lowercase();
+                    helix_cad::picture::Camera::parse(&value).context(
+                        "Use view=iso, front, right, back, left, top, bottom or az,el in degrees.",
+                    )?;
+                    solid.view = Some(value);
+                }
                 "text" => text = Some(value),
                 _ => anyhow::bail!(EXPECTED),
             }
@@ -122,6 +145,13 @@ impl Location {
             Some(Place::Block(a, b, _)) => Place::Block(a, b, cell),
             Some(Place::Slide(slide, _)) => Place::Slide(slide, shape),
             Some(other) => other,
+            None if solid != Solid::default() => {
+                ensure!(
+                    solid.face.is_none() || solid.part.is_some(),
+                    "Name the part of this face: part=lid&face=lid.top."
+                );
+                Place::Solid(solid)
+            }
             None => rect.map_or(Place::Whole, Place::Area),
         };
         let place = match (side, place) {
@@ -135,8 +165,7 @@ impl Location {
     }
 }
 
-const EXPECTED: &str =
-    "Expected a location such as page=3, p=12, cells=Sheet1!B2:D5, slide=2 or line=10-20.";
+const EXPECTED: &str = "Expected a location such as page=3, p=12, cells=Sheet1!B2:D5, slide=2, line=10-20, part=lid or param=wall.";
 
 impl From<Place> for Location {
     fn from(place: Place) -> Self {
@@ -191,6 +220,19 @@ impl fmt::Display for Location {
             Place::Slide(slide, Some(shape)) => write!(f, "slide={slide}&shape={shape}")?,
             Place::Line(a, b) => write!(f, "line={}", span(a, b))?,
             Place::Area(r) => write!(f, "rect={}", rect(r))?,
+            Place::Solid(solid) => {
+                let fields = [
+                    ("part", &solid.part),
+                    ("face", &solid.face),
+                    ("param", &solid.param),
+                    ("view", &solid.view),
+                ];
+                let set = fields.iter().filter_map(|(k, v)| Some((k, v.as_ref()?)));
+                for (i, (key, value)) in set.enumerate() {
+                    let joint = if i == 0 { "" } else { "&" };
+                    write!(f, "{joint}{key}={}", utf8_percent_encode(value, PART))?;
+                }
+            }
             Place::Whole => joint = "",
         }
         if let Some(text) = &self.text {
@@ -265,6 +307,11 @@ pub fn cell(name: &str) -> Option<(usize, usize)> {
 fn index(value: &str) -> Result<usize> {
     let value: usize = value.trim().parse().context(EXPECTED)?;
     ensure!(value > 0, "Places are counted from 1.");
+    Ok(value)
+}
+
+fn named(value: String) -> Result<String> {
+    ensure!(!value.trim().is_empty(), EXPECTED);
     Ok(value)
 }
 
@@ -343,6 +390,9 @@ mod tests {
             "note=3",
             "line=10-20",
             "rect=0,0,1,0.5",
+            "part=lid&face=lid.top~2",
+            "param=wall",
+            "part=lid&view=30,20",
             "page=2&text=a%26b",
             "text=only%20words",
         ] {
@@ -359,6 +409,9 @@ mod tests {
             "cells=Sheet1!",
             "rect=0,0,2,1",
             "foo=1",
+            "face=lid.top",
+            "part=",
+            "view=side",
         ] {
             assert!(Location::parse(bad).is_err(), "{bad}");
         }

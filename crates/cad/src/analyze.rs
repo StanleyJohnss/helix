@@ -298,7 +298,8 @@ pub struct Pair {
 /// Gaps beyond this are not measured.
 pub const FAR: f64 = 5.0;
 
-/// Every pair of parts at the poses given, the closest first.
+/// Every pair of parts at the poses given, the closest first. Imported parts
+/// have no solid to intersect: where they touch, they count as touching.
 pub fn clearance(
     model: &Model,
     built: &[Built],
@@ -308,15 +309,17 @@ pub fn clearance(
     let placed = built
         .iter()
         .zip(poses)
-        .map(|(b, p)| b.body.placed(p))
+        .map(|(b, p)| b.body.as_ref().map(|b| b.placed(p)).transpose())
         .collect::<Result<Vec<_>>>()?;
-    let trees: Vec<_> = (built.iter().zip(poses))
-        .map(|(b, p)| Rays::new(&b.mesh.moved(p)))
+    let moved: Vec<_> = (built.iter().zip(poses))
+        .map(|(b, p)| b.mesh.moved(p))
         .collect();
+    let bounds: Vec<_> = moved.iter().map(Mesh::bounds).collect();
+    let trees: Vec<_> = moved.iter().map(Rays::new).collect();
     let mut out = vec![];
     for i in 0..placed.len() {
         for j in i + 1..placed.len() {
-            let (p, q) = (placed[i].bounds(), placed[j].bounds());
+            let (p, q) = (bounds[i], bounds[j]);
             let far = (0..3).any(|k| p.min[k] > q.max[k] + FAR || q.min[k] > p.max[k] + FAR);
             let (a, b) = (&model.parts[i], &model.parts[j]);
             let mut pair = Pair {
@@ -328,7 +331,10 @@ pub fn clearance(
                 warning: None,
             };
             if !far {
-                let shared = placed[i].intersection(&placed[j])?.volume();
+                let shared = match (&placed[i], &placed[j]) {
+                    (Some(p), Some(q)) => p.intersection(q)?.volume(),
+                    _ => 0.0,
+                };
                 let gap = if shared > 1e-6 {
                     0.0
                 } else {

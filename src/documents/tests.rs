@@ -847,7 +847,8 @@ async fn attached_documents_send_their_start_and_stay_where_they_are() -> Result
     ));
     fs::write(&report, helix_documents::create(&report, &content, &none)?)?;
     let scan = file(&folder, "scan.pdf", "%PDF-1.4\nnot parsed here");
-    let args = json!({"thread":uuid(),"text":"Check","files":[report, scan]});
+    let tray = file(&folder, "tray.hcad", TRAY);
+    let args = json!({"thread":uuid(),"text":"Check","files":[report, scan, tray]});
     let created = call(&app, "chat.start", args).await?;
     let db = app.db.lock();
     let r = Run::get(&db, required(&created, "run")?)?;
@@ -860,17 +861,220 @@ async fn attached_documents_send_their_start_and_stay_where_they_are() -> Result
         .iter()
         .map(|p| s(&p["text"]))
         .collect();
-    assert_eq!(texts.len(), 3);
+    assert_eq!(texts.len(), 4);
     assert!(texts[1].contains("Word document at") && texts[1].contains(report.to_str().unwrap()));
     assert!(texts[1].contains("Total is 42.") && texts[1].len() < 20 * 1024);
     assert!(texts[2].contains("a PDF at") && !texts[2].contains("not parsed here"));
+    assert!(texts[3].contains("a parametric 3D model at") && texts[3].contains("loose"));
     let sent = rows(
         &db,
         "SELECT data FROM events WHERE run=? AND kind='user'",
         [&r.id],
     )?;
-    assert_eq!(sent[0]["files"], json!(["report.docx", "scan.pdf"]));
-    assert_eq!(sent[0]["paths"], json!([report, scan]));
+    assert_eq!(
+        sent[0]["files"],
+        json!(["report.docx", "scan.pdf", "tray.hcad"])
+    );
+    assert_eq!(sent[0]["paths"], json!([report, scan, tray]));
+    Ok(())
+}
+
+const TRAY: &str = r#"{"schema_version": 1, "title": "Tray",
+ "params": {"wall": {"value": 2, "min": 1, "max": 6}, "loose": {"value": 0.4, "min": 0.1, "max": 1}},
+ "parts": [
+  {"id": "tray", "shape": {"op": "shell", "wall": "wall", "open": "top", "of": {"op": "box", "size": [40, 30, 12]}}},
+  {"id": "peg", "at": [0, 0, "wall + loose"], "shape": {"op": "cylinder", "d": 6, "h": 20}}]}"#;
+
+#[tokio::test]
+async fn astra_builds_checks_sees_and_exports_a_model() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let path = r.cwd.join("tray.hcad");
+    ask(&app, &r, json!({"op":"create","path":path,"content":TRAY})).await?;
+    ask(&app, &r, json!({"op":"read","path":path})).await?;
+    let edited = json!({"op":"edit","path":path,"changes":[{"at":"param=wall","value":3}]});
+    let edited = ask(&app, &r, edited).await?;
+    assert_eq!(edited["changes"][0]["at"], "param=wall");
+
+    let check = ask(&app, &r, json!({"op":"check","path":path})).await?;
+    assert_eq!(check["params"]["wall"], 3.0);
+    assert_eq!(check["fits"][0]["gap_mm"], 0.4);
+    let tight = json!({"op":"check","path":path,"set":{"loose":0.1}});
+    let tight = ask(&app, &r, tight).await?;
+    assert!(tight["warnings"].to_string().contains("0.10 mm apart"));
+
+    for at in [Value::Null, json!("part=tray"), json!("view=top")] {
+        let mut picture = json!({"op":"image","path":path});
+        picture["at"] = at;
+        let picture = ask(&app, &r, picture).await?;
+        assert_eq!(picture["mime_type"], "image/png");
+    }
+    let wrong = json!({"op":"image","path":path,"views":["inside"]});
+    let wrong = ask(&app, &r, wrong).await.unwrap_err().to_string();
+    assert!(wrong.contains("section x=5"), "{wrong}");
+
+    for name in ["tray.stl", "tray.3mf", "tray.glb", "tray.step"] {
+        let export = json!({"op":"export","path":path,"to":name});
+        let made = ask(&app, &r, export.clone()).await?;
+        // Exports open and measure like any other 3D file.
+        let back = ask(&app, &r, json!({"op":"check","path":made["path"]})).await?;
+        assert!(
+            back["bill"]["mass_g"].as_f64().unwrap() > 1.0,
+            "{name}: {back}"
+        );
+        assert!(ask(&app, &r, export).await.is_err(), "{name} was replaced");
+    }
+    Ok(())
+}
+
+/// A shelf bolted to the wall with 5 kg on it, and a flap that falls shut.
+const SHELF: &str = r#"{"schema_version": 1, "title": "Shelf",
+ "params": {"thick": {"value": 6, "min": 2, "max": 12}},
+ "parts": [
+  {"id": "shelf", "fixed": true, "material": "steel", "shape": {"op": "box", "name": "shelf", "size": [100, 40, "thick"]}},
+  {"id": "flap", "at": [0, -30, 0], "material": "steel", "shape": {"op": "box", "size": [80, 10, 30]}}],
+ "joints": [{"id": "hinge", "type": "revolute", "parent": "shelf", "child": "flap", "axis": [1, 0, 0], "limits": [-90, 90], "value": 0}],
+ "simulation": {
+  "stress": [{"name": "books", "part": "shelf", "fixed": [{"face": "shelf.left"}], "loads": [{"at": {"face": "shelf.right"}, "force": [0, 0, -50]}]}],
+  "motion": {"seconds": 0.5, "ground": false, "pushes": [{"part": "flap", "at": [0, -30, 30], "impulse": [0, -0.02, 0]}]}}}"#;
+
+#[tokio::test]
+async fn a_model_is_loaded_and_moved() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let path = r.cwd.join("shelf.hcad");
+    ask(&app, &r, json!({"op":"create","path":path,"content":SHELF})).await?;
+
+    // Astra's summary, with a value tried and not written.
+    let thick = ask(&app, &r, json!({"op":"simulate","path":path})).await?;
+    let thin = json!({"op":"simulate","path":path,"case":"books","set":{"thick":3}});
+    let thin = ask(&app, &r, thin).await?;
+    let bends = |v: &Value| v["stress"][0]["deflection"].as_f64().unwrap();
+    assert!(bends(&thin) > 5.0 * bends(&thick), "{thin} {thick}");
+    assert!(thin.get("motion").is_none());
+    assert!(thick["stability"]["mass_kg"].as_f64().unwrap() > 0.3);
+    let hinge = thick["motion"]["joints"]["hinge"].as_f64().unwrap();
+    assert!((5.0..90.5).contains(&hinge.abs()), "{thick}");
+    let seen = json!({"op":"image","path":path,"views":["stress books"]});
+    assert_eq!(ask(&app, &r, seen).await?["mime_type"], "image/png");
+    let other = json!({"op":"image","path":path,"at":"part=flap","views":["stress books"]});
+    let other = ask(&app, &r, other).await.unwrap_err().to_string();
+    assert!(other.contains("part=shelf"), "{other}");
+    let wrong = json!({"op":"simulate","path":path,"case":"snow"});
+    let wrong = ask(&app, &r, wrong).await.unwrap_err().to_string();
+    assert!(wrong.contains("books"), "{wrong}");
+
+    // The viewer's own commands.
+    let found = call(&app, "document.stress", json!({"path":path,"case":0})).await?;
+    assert_eq!(found["part"], "shelf");
+    assert!(found["safety"].as_f64().unwrap() > 1.0);
+    let mesh = PathBuf::from(s(&found["folder"])).join(s(&found["file"]));
+    assert_eq!(&fs::read(mesh)?[..4], b"HXM1");
+
+    let motion = async |mut args: Value| {
+        args["path"] = json!(path);
+        call(&app, "document.motion", args).await
+    };
+    assert!(motion(json!({"op":"step","seconds":0.02})).await.is_err());
+    // Of two starts at once the later one counts, and at least one works.
+    let (a, b) = tokio::join!(motion(json!({"op":"start"})), motion(json!({"op":"start"})));
+    assert!(a.is_ok() || b.is_ok());
+    let start = motion(json!({"op":"start"})).await?;
+    let mut last = start.clone();
+    for _ in 0..10 {
+        last = motion(json!({"op":"step","seconds":0.05})).await?;
+    }
+    assert_eq!(last["poses"][0], start["poses"][0], "the shelf is fixed");
+    assert_ne!(last["poses"][1], start["poses"][1], "the flap falls");
+    motion(json!({"op":"push","part":1,"at":[0,-30,10],"direction":[0,1,0]})).await?;
+    motion(json!({"op":"grab","part":1,"at":[0,-30,10]})).await?;
+    motion(json!({"op":"step","seconds":0.05,"to":[0,-60,10]})).await?;
+    motion(json!({"op":"release"})).await?;
+    assert!(
+        motion(json!({"op":"push","part":9,"at":[0,0,0],"direction":[0,1,0]}))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_viewer_gets_each_mesh_once_and_old_ones_go() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let path = file(&r.cwd, "tray.hcad", TRAY);
+    let first = call(&app, "document.solid", json!({"path":path})).await?;
+    let folder = PathBuf::from(s(&first["folder"]));
+    let bytes = fs::read(folder.join(s(&first["parts"][0]["file"])))?;
+    let count = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[..4], b"HXM1");
+    assert_eq!(
+        bytes.len(),
+        20 + count(4) * 28 + count(8) * 16 + count(12) * 24 + count(16) * 16
+    );
+    for wall in 1..=5 {
+        let moved = json!({"path":path,"set":{"wall":wall}});
+        let moved = call(&app, "document.solid", moved).await?;
+        assert_ne!(moved["parts"][0]["pose"], json!(null));
+        assert_eq!(moved["params"][0]["value"], wall as f64);
+        assert_eq!(moved["params"][0]["saved"], 2.0);
+        // The peg only moves, so there is nothing to load for it.
+        assert_eq!(moved["parts"][1]["file"], first["parts"][1]["file"]);
+    }
+    assert!(fs::read_dir(&folder)?.count() <= 4);
+    assert_eq!(fs::read_to_string(&path)?, TRAY);
+    let checked = call(&app, "document.check", json!({"path":path})).await?;
+    let marks = fs::read(folder.join(s(&checked["marks"]["tray"])))?;
+    assert_eq!(marks.len(), count(8));
+    let broken = json!({"path":path,"set":{"wall":50}});
+    let error = call(&app, "document.solid", broken).await.unwrap_err();
+    assert!(error.to_string().contains("wall"), "{error}");
+
+    // A name the save panel has not asked about does not replace a file.
+    let taken = r.cwd.join("taken.stl");
+    fs::write(&taken, "mine")?;
+    let mut export = json!({"path":path,"to":taken,"replace":false});
+    let error = call(&app, "document.export", export.clone())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error}");
+    assert_eq!(fs::read_to_string(&taken)?, "mine");
+    export["replace"] = json!(true);
+    call(&app, "document.export", export).await?;
+
+    // What cannot be built says why, not only where.
+    let peg = r#"{"op": "cylinder", "d": 6, "h": 20}"#;
+    let bad = TRAY.replace(peg, &format!(r#"{{"op": "fillet", "r": 9, "of": {peg}}}"#));
+    ensure!(bad != TRAY);
+    fs::write(&path, bad)?;
+    let error = call(&app, "document.solid", json!({"path":path}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("parts[1]") && error.to_string().len() > 60,
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn requests_at_once_keep_each_others_meshes() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let path = file(&r.cwd, "tray.hcad", TRAY);
+    let ask = async |i: usize| -> Result<()> {
+        let args = json!({"path":path,"set":{"wall":1.0 + 0.25 * i as f64}});
+        let found = call(&app, "document.solid", args).await?;
+        let folder = PathBuf::from(s(&found["folder"]));
+        // The newest replies are kept, and three run here at a time.
+        for part in found["parts"].as_array().unwrap() {
+            ensure!(
+                folder.join(s(&part["file"])).exists(),
+                "a mesh of {i} is gone"
+            );
+        }
+        Ok(())
+    };
+    for round in 0..4 {
+        let (a, b, c) = tokio::join!(ask(round), ask(round + 4), ask(round + 8));
+        a.and(b).and(c)?;
+    }
     Ok(())
 }
 

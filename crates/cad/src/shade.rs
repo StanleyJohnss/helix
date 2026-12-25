@@ -115,6 +115,46 @@ impl Shaded {
     }
 }
 
+/// What a point of the surface carries beside its shape: a stress and how far
+/// it moves.
+pub type Extra = [f32; 4];
+
+impl Shaded {
+    /// The bytes the viewer loads into one buffer, little endian:
+    /// `HXM1`, the counts of vertices, triangles, edges and extras, then
+    /// vertices (position, normal, source), triangles, the face of each
+    /// triangle, edges as two positions and the extra of each vertex.
+    pub fn pack(&self, mesh: &Mesh, extra: Option<&[Extra]>) -> Vec<u8> {
+        let vertices = self.positions.len();
+        let size = 20 + vertices * 44 + self.triangles.len() * 16 + self.edges.len() * 24;
+        let mut out = Vec::with_capacity(size);
+        out.extend(b"HXM1");
+        let extras = extra.map_or(0, |_| vertices);
+        for n in [vertices, self.triangles.len(), self.edges.len(), extras] {
+            out.extend((n as u32).to_le_bytes());
+        }
+        let floats =
+            |out: &mut Vec<u8>, v: &[f32]| v.iter().for_each(|x| out.extend(x.to_le_bytes()));
+        for i in 0..vertices {
+            floats(&mut out, &self.positions[i]);
+            floats(&mut out, &self.normals[i]);
+            out.extend(self.source[i].to_le_bytes());
+        }
+        for v in self.triangles.iter().flatten().chain(&self.face) {
+            out.extend(v.to_le_bytes());
+        }
+        for v in self.edges.iter().flatten() {
+            floats(&mut out, &mesh.positions[*v as usize].map(|c| c as f32));
+        }
+        if let Some(extra) = extra {
+            for v in &self.source {
+                floats(&mut out, &extra[*v as usize]);
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

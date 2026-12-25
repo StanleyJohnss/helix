@@ -54,6 +54,7 @@ helix-worker = { path = "crates/worker" }
 helix-memory = { path = "crates/memory" }
 helix-calendar = { path = "crates/calendar" }
 helix-extensions = { path = "crates/extensions" }
+helix-cad = { path = "crates/cad" }
 helix-documents = { path = "crates/documents" }
 parking_lot = "0.12"
 regex = "1"

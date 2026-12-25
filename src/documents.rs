@@ -7,6 +7,7 @@ use std::{fs, os::unix::fs::PermissionsExt};
 
 pub mod context;
 mod pdf;
+mod solid;
 mod store;
 pub mod tool;
 mod windows;
@@ -99,7 +100,7 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 fn has_model(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Docx | Kind::Xlsx | Kind::Csv | Kind::Pptx | Kind::Text
+        Kind::Docx | Kind::Xlsx | Kind::Csv | Kind::Pptx | Kind::Text | Kind::Model
     )
 }
 
@@ -672,6 +673,11 @@ fn run(app: &Service, op: &str, args: &Value) -> Result<Value> {
         "comment" => comment(app, args),
         "comments" => comments(app, None, args),
         "search" => search(app, args),
+        "solid" => solid::show(app, args),
+        "check" => solid::check(app, args),
+        "export" => solid::save(app, args),
+        "stress" => solid::strain(app, args),
+        "motion" => solid::motion(app, args),
         "recent" => recent(app),
         _ => bail!("Unknown service command"),
     }

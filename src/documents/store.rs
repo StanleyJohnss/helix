@@ -94,6 +94,7 @@ pub struct Documents {
     /// Lets a test act at an exact point, where another program could.
     #[cfg(test)]
     pub hook: Mutex<Option<Hook>>,
+    pub solids: super::solid::Solids,
     /// What each chat last read of a file: (thread, path) to digest.
     read: Mutex<HashMap<(String, PathBuf), String>>,
 }
@@ -107,6 +108,7 @@ impl Default for Documents {
             helper: Mutex::default(),
             #[cfg(test)]
             hook: Mutex::default(),
+            solids: Default::default(),
             read: Mutex::default(),
         }
     }

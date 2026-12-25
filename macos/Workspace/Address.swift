@@ -117,7 +117,8 @@ struct HelixDocumentAddress: Equatable {
 struct HelixLocation: Equatable {
     var values: [String: String] = [:]
 
-    private static let keys = ["page", "rect", "header", "footer", "note", "p", "cell", "cells", "slide", "shape", "line", "text"]
+    private static let keys = ["page", "rect", "header", "footer", "note", "p", "cell", "cells", "slide", "shape", "line", "text",
+                               "part", "face", "param", "view"]
 
     init(_ string: String) {
         var rest = Substring(string)
@@ -182,6 +183,9 @@ struct HelixLocation: Equatable {
         if let note = values["note"] { return "Note \(note)" }
         if let p = values["p"] { return "¶ \(p)" }
         if let line = values["line"] { return line.contains("-") ? "Lines \(line)" : "Line \(line)" }
+        if let part = values["part"] { return values["face"].map { part + " · " + $0 } ?? part }
+        if let param = values["param"] { return param }
+        if let view = values["view"] { return view.contains(",") ? "View" : view.capitalized + " view" }
         if values["rect"] != nil { return "Area" }
         return ""
     }
@@ -220,7 +224,7 @@ enum HelixPageMath {
 
 /// Which viewer draws a file.
 enum HelixDocumentKind: String {
-    case pdf, page, image, html, other, artifact
+    case pdf, page, image, html, solid, other, artifact
 
     static let pageTypes: Set<String> = [
         "docx", "xlsx", "xlsm", "pptx", "csv", "tsv", "md", "markdown", "txt", "text", "log", "json", "jsonl",
@@ -229,6 +233,7 @@ enum HelixDocumentKind: String {
         "zsh", "bash", "sql", "css", "scss", "less", "r", "scala", "cs", "dart", "ex", "exs", "clj", "hs", "tex",
         "diff", "patch", "env", "gitignore", "lock", "vue", "svelte"
     ]
+    static let solidTypes: Set<String> = ["hcad", "stl", "3mf", "obj", "glb", "gltf", "step", "stp"]
     static let imageTypes: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tif", "tiff", "bmp", "svg"]
 
     init(path: String) {
@@ -237,6 +242,7 @@ enum HelixDocumentKind: String {
         if type == "pdf" { self = .pdf }
         else if type == "html" || type == "htm" { self = .html }
         else if Self.imageTypes.contains(type) { self = .image }
+        else if Self.solidTypes.contains(type) { self = .solid }
         else if Self.pageTypes.contains(type)
                     || ["Makefile", "Dockerfile", "LICENSE", "README", ".gitignore", ".env"].contains(url.lastPathComponent) {
             self = .page
@@ -252,6 +258,7 @@ enum HelixDocumentKind: String {
         case "html", "htm": return "globe"
         case "md", "markdown", "txt", "log": return "text.alignleft"
         case let type where imageTypes.contains(type): return "photo"
+        case let type where solidTypes.contains(type): return "cube"
         case let type where pageTypes.contains(type): return "chevron.left.forwardslash.chevron.right"
         default: return "doc"
         }

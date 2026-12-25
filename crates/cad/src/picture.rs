@@ -99,6 +99,27 @@ impl Shot {
         }
     }
 
+    /// A camera, `exploded` or a cut such as `section y=0`, which goes through
+    /// `middle` when it does not say where.
+    pub fn parse(s: &str, middle: V) -> Option<Self> {
+        let s = s.trim();
+        if s == "exploded" {
+            let mut shot = Self::new(s, Camera::parse("iso")?);
+            shot.explode = 1.0;
+            return Some(shot);
+        }
+        if let Some(cut) = s.strip_prefix("section") {
+            let (axis, at) = cut.split_once('=').unwrap_or((cut, ""));
+            let axis = ["x", "y", "z"].iter().position(|a| *a == axis.trim())?;
+            let at = match at.trim() {
+                "" => middle[axis],
+                at => at.parse().ok().filter(|v: &f64| v.is_finite())?,
+            };
+            return Some(Self::section(axis, at));
+        }
+        Camera::parse(s).map(|camera| Self::new(s, camera))
+    }
+
     /// Looks straight at a cut across the axis.
     pub fn section(axis: usize, at: f64) -> Self {
         let view = ["right", "front", "top"][axis.min(2)];
