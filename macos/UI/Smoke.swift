@@ -73,7 +73,7 @@ import WebKit
                     try await Task.sleep(for: .milliseconds(350))
                     let output = root.appendingPathComponent(name + ".png")
                     let surface = step.string("surface")
-                    if ["usage", "context", "activity", "effort", "setup", "account", "section", "tabs"].contains(surface) {
+                    if ["usage", "context", "activity", "effort", "setup", "account", "section", "tabs", "usageDetails"].contains(surface) {
                         let view = Group {
                             if surface == "setup" {
                                 HelixSetupView(transport: session.transport,
@@ -83,6 +83,11 @@ import WebKit
                                 HelixAccountMenu(session: session) {}
                             } else if surface == "tabs" {
                                 HelixTabEditor(session: session)
+                            } else if surface == "usageDetails" {
+                                VStack(alignment: .leading, spacing: 16) {
+                                    HelixUsageDetails(session: session, height: CGFloat(step.number("height")))
+                                }
+                                .padding(24).frame(width: 430)
                             } else if surface == "section" {
                                 HelixSectionStyle(id: HelixSections.shared.all.first?.id ?? "")
                             } else if surface == "effort" {
@@ -104,7 +109,7 @@ import WebKit
                                             styleMask: .borderless, backing: .buffered, defer: false)
                         panel.appearance = window.appearance
                         panel.contentView = host
-                        try await Task.sleep(for: .milliseconds(150))
+                        try await Task.sleep(for: .milliseconds(surface == "usageDetails" ? 900 : 150))
                         if surface == "activity", step.number("scrollBack") > 0 {
                             let distance = CGFloat(step.number("scrollBack"))
                             guard let scroll = views(host).compactMap({ $0 as? NSScrollView }).first(where: {

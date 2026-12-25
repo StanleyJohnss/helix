@@ -54,6 +54,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         "tip.set" => return tips::command(app, "set", a).await,
         "tip.today" => return tips::command(app, "today", a).await,
         "history.before" => return history::before(&app.db.lock(), a),
+        "usage.breakdown" => return usage::breakdown(app).await,
         "prompt.list" | "prompt.save" | "prompt.delete" => return prompts::command(app, cmd, a),
         "chat.export" => return export::chat(app, a).await,
         "memory.history" => return sources::memory_history(app, a),
