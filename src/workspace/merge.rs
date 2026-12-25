@@ -2,7 +2,7 @@
 //! Conflicts leave the owner's file in place. Match the live preimage again
 //! immediately before installation: an editor may have saved since safety.
 use super::*;
-use shadow::{Reader, folded, ignore_case};
+use shadow::{Names, Reader, folded, ignore_case};
 use snapshots::{Snapshot, Version};
 use std::{
     collections::HashSet,
@@ -14,6 +14,9 @@ use std::{
 };
 
 type Tree = BTreeMap<PathBuf, Entry>;
+
+/// Git's ID of an empty file. Losing such a copy loses nothing.
+const EMPTY: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
 
 pub(super) fn validate(name: &Path) -> Result<()> {
     ensure!(
@@ -32,6 +35,8 @@ struct Input<'a> {
     skipped: &'a [String],
     ignored: &'a [String],
     rescue: Rescue,
+    /// Target paths that `align` gave another spelling.
+    respelled: HashSet<PathBuf>,
 }
 
 #[derive(Default)]
@@ -53,6 +58,56 @@ fn names(paths: &[PathBuf]) -> Vec<String> {
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect()
+}
+
+/// Whether a selected file or folder covers this path. On a volume that ignores
+/// case, a rename has two names for one file and needs both.
+fn selected(selection: &[String], path: &Path, fold: bool) -> bool {
+    selection.is_empty()
+        || selection
+            .iter()
+            .any(|name| folded(path, fold).starts_with(folded(Path::new(name), fold)))
+}
+
+/// Give the folders in `tree` the spelling that they have in `current`. Without
+/// this, a new spelling of a folder makes all its files look deleted and added.
+pub(super) fn align(tree: Tree, current: &Tree, fold: bool) -> Tree {
+    if !fold {
+        return tree;
+    }
+    let mut dirs = HashMap::new();
+    for dir in current.keys().filter_map(|name| name.parent()) {
+        for dir in dir.ancestors() {
+            dirs.entry(folded(dir, fold)).or_insert(dir);
+        }
+    }
+    let spelled = |name: &Path| {
+        // A deeper folder can be missing in `current`.
+        name.ancestors().skip(1).find_map(|dir| {
+            let known = dirs.get(&folded(dir, fold))?;
+            Some(known.join(name.strip_prefix(dir).ok()?))
+        })
+    };
+    let mut aligned = Tree::new();
+    let mut other = Vec::new();
+    for (name, entry) in tree {
+        match spelled(&name) {
+            Some(new) if new != name => other.push((new, entry)),
+            _ => {
+                aligned.insert(name, entry);
+            }
+        }
+    }
+    for (name, entry) in other {
+        aligned.entry(name).or_insert(entry);
+    }
+    aligned
+}
+
+/// The names in an aligned tree that the original does not have.
+fn respelled(original: &Tree, aligned: &Tree) -> HashSet<PathBuf> {
+    let names = aligned.keys().filter(|name| !original.contains_key(*name));
+    names.cloned().collect()
 }
 
 impl Workspace<'_> {
@@ -166,6 +221,7 @@ impl Workspace<'_> {
             ignored: &ignored,
             // A deletion in the fork is of a file that its base holds.
             rescue: Rescue::default(),
+            respelled: HashSet::new(),
         };
         let mut result = self.integrate(&base, incoming, None, &files(a)?)?;
         result["fork"] = json!(id);
@@ -184,6 +240,7 @@ impl Workspace<'_> {
             skipped: &target.skipped,
             ignored: &target.ignored,
             rescue: self.rescue(self.main(), &target, Some(&base), true)?,
+            respelled: HashSet::new(),
         };
         let mut result = self.integrate(&base, incoming, Some(id), &files(a)?)?;
         result["id"] = json!(id);
@@ -193,7 +250,7 @@ impl Workspace<'_> {
     fn integrate(
         &self,
         base: &Snapshot,
-        incoming: Input<'_>,
+        mut incoming: Input<'_>,
         restore: Option<&str>,
         selection: &[String],
     ) -> Result<Value> {
@@ -231,6 +288,11 @@ impl Workspace<'_> {
         )?;
         let safety_id = required(&safety, "id")?;
         let current = self.git.entries(&live.tree)?;
+        let fold = ignore_case(self.main())?;
+        let ancestor = align(ancestor, &current, fold);
+        let original = target.clone();
+        let target = align(target, &current, fold);
+        incoming.respelled = respelled(&original, &target);
         // A background job or an editor can add changes for which there
         // is no recorded foreground edit. They stay on the live side.
         let mut preserved = BTreeSet::new();
@@ -238,7 +300,7 @@ impl Workspace<'_> {
             for path in current.keys().chain(ancestor.keys()) {
                 if ancestor.get(path) == target.get(path)
                     && current.get(path) != target.get(path)
-                    && (selection.is_empty() || selection.iter().any(|p| path.starts_with(p)))
+                    && selected(selection, path, fold)
                 {
                     preserved.insert(path.to_string_lossy());
                 }
@@ -296,6 +358,7 @@ impl Workspace<'_> {
             skipped: &target.skipped,
             ignored: &target.ignored,
             rescue: self.rescue(root, target, None, false)?,
+            respelled: HashSet::new(),
         };
         let changed = self.transfer(root, &current, &current, &target_files, &incoming, None)?;
         ensure!(
@@ -316,14 +379,18 @@ impl Workspace<'_> {
         target: &Tree,
         snapshot: &Snapshot,
     ) -> Result<(Vec<String>, Vec<String>, Vec<Value>)> {
+        let fold = ignore_case(root)?;
+        let base = align(base.clone(), current, fold);
+        let aligned = align(target.clone(), current, fold);
         let incoming = Input {
             tree: &snapshot.tree,
             head: &snapshot.head,
             skipped: &snapshot.skipped,
             ignored: &snapshot.ignored,
             rescue: self.rescue(root, snapshot, None, true)?,
+            respelled: respelled(target, &aligned),
         };
-        let changes = self.transfer(root, base, current, target, &incoming, None)?;
+        let changes = self.transfer(root, &base, current, &aligned, &incoming, None)?;
         Ok((
             names(&changes.applied),
             names(&changes.conflicts),
@@ -342,17 +409,17 @@ impl Workspace<'_> {
     ) -> Result<Changes> {
         let selection = transfer.map_or(&[][..], |(_, files)| files);
         let mut changes = Changes::default();
+        let fold = ignore_case(root)?;
         let delta: BTreeSet<_> = base
             .keys()
             .chain(target.keys())
             .filter(|p| base.get(*p) != target.get(*p))
-            .filter(|p| selection.is_empty() || selection.iter().any(|s| p.starts_with(s)))
+            .filter(|p| selected(selection, p, fold))
             .cloned()
             .collect();
         let mut reader = self.git.reader()?;
         // Presence behind an ignore rule or a size threshold must never
         // look like an intentional deletion, even for a historical snapshot.
-        let fold = ignore_case(root)?;
         let excluded: HashSet<_> = incoming
             .ignored
             .iter()
@@ -369,29 +436,104 @@ impl Workspace<'_> {
         // Install additions before deletions. Two logical paths may name
         // the very same APFS entry after a case-only rename.
         let mut blocked = HashSet::new();
-        let mut removed = HashMap::new();
-        let mut removed_content = HashMap::new();
+        let mut stuck = Vec::new();
+        let mut removed: HashMap<_, Vec<&PathBuf>> = HashMap::new();
+        // The files that lose each content. If a path does not get its content
+        // back, one of them can be the only copy.
+        let mut losing: HashMap<_, Vec<&PathBuf>> = HashMap::new();
+        // Content that some file still has afterwards.
+        let mut safe: HashSet<&str> = current
+            .iter()
+            .filter(|(name, entry)| !delta.contains(*name) || target.get(*name) == Some(*entry))
+            .map(|(_, entry)| entry.oid.as_str())
+            .collect();
+        safe.insert(EMPTY);
         for name in &delta {
             validate(name)?;
             for parent in name.ancestors().skip(1) {
                 if base.contains_key(parent) || target.contains_key(parent) {
                     // A directory/file exchange must not lose the directory's
                     // contents when a local config or an ignored file blocks it.
-                    blocked.insert(name.clone());
-                    blocked.insert(parent.to_owned());
+                    stuck.push(name.clone());
+                    stuck.push(parent.to_owned());
                 }
             }
-            if !target.contains_key(name)
-                && let Some(old) = current.get(name)
+            if let Some(old) = current.get(name)
+                && target.get(name) != Some(old)
             {
-                if let Ok(meta) = root.join(name).symlink_metadata() {
-                    removed.insert((meta.dev(), meta.ino()), name.clone());
+                losing.entry(old.oid.as_str()).or_default().push(name);
+                // A new spelling of its folder can put a file that a baseline
+                // could not read in the place of another version.
+                if target.contains_key(name)
+                    && base.get(name) == Some(old)
+                    && incoming.respelled.contains(name)
+                    && incoming.rescue.covers(root, name)
+                {
+                    stuck.push(name.clone());
                 }
-                removed_content
-                    .entry(&old.oid)
-                    .or_insert_with(Vec::new)
-                    .push(name);
+                if !target.contains_key(name)
+                    && let Ok(meta) = root.join(name).symlink_metadata()
+                {
+                    let file = (meta.dev(), meta.ino());
+                    removed.entry(file).or_default().push(name);
+                }
             }
+        }
+        // The deleted name of a file that a new name already opens.
+        let mut renames = HashMap::new();
+        let mut listed = Names::new(root);
+        for name in &additions {
+            let Ok(meta) = root.join(name).symlink_metadata() else {
+                continue;
+            };
+            let Some(files) = removed.get(&(meta.dev(), meta.ino())) else {
+                continue;
+            };
+            let same = |file: &&&PathBuf| folded(file, fold) == folded(name, fold);
+            match (files.iter().find(same), &files[..]) {
+                (Some(file), _) | (None, [file]) => {
+                    // Find out before anything is written. A hard link has its
+                    // own name and is another file.
+                    if local.contains(name)
+                        || base.get(*file) != current.get(*file)
+                        || incoming.rescue.covers(root, file)
+                        || listed.exists(name).unwrap_or(true)
+                    {
+                        stuck.push(name.clone());
+                        stuck.push((*file).clone());
+                    }
+                    renames.insert(name.clone(), (*file).clone());
+                }
+                // Hard links do not say which name is the same.
+                _ => {
+                    stuck.push(name.clone());
+                    stuck.extend(files.iter().map(|file| (*file).clone()));
+                }
+            }
+        }
+        // A path that stays as it is does not get its own content back.
+        let mut keep = |blocked: &mut HashSet<PathBuf>,
+                        done: &HashSet<PathBuf>,
+                        safe: &HashSet<&str>,
+                        path: PathBuf| {
+            let mut pending = vec![path];
+            while let Some(name) = pending.pop() {
+                if done.contains(&name) || blocked.contains(&name) {
+                    continue;
+                }
+                if let Some(new) = target.get(&name)
+                    && current.get(&name) != Some(new)
+                    && !safe.contains(new.oid.as_str())
+                    && let Some(copies) = losing.remove(new.oid.as_str())
+                {
+                    pending.extend(copies.into_iter().cloned());
+                }
+                blocked.insert(name);
+            }
+        };
+        let mut done = HashSet::new();
+        for name in stuck {
+            keep(&mut blocked, &done, &safe, name);
         }
         if let Some((safety, _)) = transfer {
             // Commit the intended paths first. Never replay on restart. If we
@@ -407,34 +549,44 @@ impl Workspace<'_> {
                 self.record_edits(db, safety, &plan)
             })?;
         }
-        let mut moved = HashSet::new();
         let mut ordered: Vec<_> = delta.iter().collect();
-        // FAT keeps the attributes of "x" in "._x" and moves both together,
-        // so "._x" goes first.
+        // First what can fail and overwrites nothing, so that a failure can
+        // still keep the copies. Deletions come last. FAT keeps the attributes
+        // of "x" in "._x" and moves both together, so "._x" goes first.
         ordered.sort_by_key(|p| {
+            let rank = match (current.get(*p), target.get(*p)) {
+                (_, None) => 3,
+                (None, new) => match renames.get(*p) {
+                    Some(previous) if current.get(previous) != new => 2,
+                    _ => 0,
+                },
+                (old, _) if old != base.get(*p) => 1,
+                _ => 2,
+            };
             let name = p.file_name().unwrap_or_default().as_bytes();
-            (!target.contains_key(*p), !name.starts_with(b"._"))
+            (rank == 3, !name.starts_with(b"._"), rank)
         });
         for path in ordered {
             let name = path.clone();
-            if moved.contains(&name) {
-                continue;
-            }
-            if blocked.contains(&name) {
-                changes.conflicts.push(name);
+            if done.contains(&name) {
                 continue;
             }
             let old = current.get(&name);
             let new = target.get(&name);
+            if blocked.contains(&name) {
+                changes.conflicts.push(name);
+                continue;
+            }
             if old == new {
                 continue;
             }
-            if new.is_none()
-                && (folded(&name, fold)
-                    .ancestors()
-                    .any(|p| excluded.contains(p))
-                    || (old.is_some() && incoming.rescue.covers(root, &name)))
-            {
+            // A new spelling of its folder can put such a file in the place of
+            // another version, so replacing it needs the same care.
+            let omitted = || {
+                let name = folded(&name, fold);
+                name.ancestors().any(|p| excluded.contains(p))
+            };
+            if new.is_none() && (incoming.rescue.covers(root, &name) || omitted()) {
                 changes.excluded.push(name);
                 continue;
             }
@@ -450,24 +602,27 @@ impl Workspace<'_> {
                 if local.contains(&name) || !prepare_parents(root, &name)? {
                     return Ok(false);
                 }
-                if old.is_none()
-                    && new.is_some()
-                    && let Ok(meta) = path.symlink_metadata()
-                    && let Some(previous) = removed.get(&(meta.dev(), meta.ino()))
-                {
-                    blocked.insert(previous.clone());
-                    if base.get(previous) != new
-                        || current.get(previous) != new
-                        || previous.parent() != name.parent()
-                    {
+                if let Some(previous) = renames.get(&name) {
+                    let old = current.get(previous);
+                    // A hard link has its own name and is another file.
+                    if blocked.contains(previous) {
                         return Ok(false);
                     }
-                    let before = content(&mut reader, new)?;
+                    let before = content(&mut reader, old)?;
                     if !matches_file(&path, before.as_ref())? {
                         return Ok(false);
                     }
-                    fs::rename(root.join(previous), &path)?;
-                    moved.insert(previous.clone());
+                    let previous_path = root.join(previous);
+                    fs::rename(&previous_path, &path)?;
+                    if old != new {
+                        let next = content(&mut reader, new)?;
+                        let result = install(&path, before.as_ref(), next.as_ref());
+                        if !matches!(result, Ok(true)) {
+                            let _ = fs::rename(&path, &previous_path);
+                            return result;
+                        }
+                    }
+                    done.insert(previous.clone());
                     changes.applied.push(previous.clone());
                     return Ok(true);
                 }
@@ -490,12 +645,19 @@ impl Workspace<'_> {
                 install(&path, before.as_ref(), replacement.as_ref())
             };
             let result = write();
-            if !matches!(result, Ok(true))
-                && base.get(&name).is_none()
-                && let Some(new) = new
-                && let Some(sources) = removed_content.get(&new.oid)
-            {
-                blocked.extend(sources.iter().copied().cloned());
+            if matches!(result, Ok(true)) {
+                done.insert(name.clone());
+                // A merge can have other content than the target.
+                if let Some(new) = new
+                    && (old.is_none() || old == base.get(&name))
+                {
+                    safe.insert(new.oid.as_str());
+                }
+            } else {
+                keep(&mut blocked, &done, &safe, name.clone());
+                if let Some(previous) = renames.get(&name) {
+                    keep(&mut blocked, &done, &safe, previous.clone());
+                }
             }
             match result {
                 Ok(true) => changes.applied.push(name),

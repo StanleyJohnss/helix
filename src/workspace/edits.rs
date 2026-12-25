@@ -4,8 +4,8 @@
 //! history row or ref. A later save by the owner stays on the live side of
 //! the three-way merge. Code Mode suspends observation during service calls.
 use super::*;
-use shadow::{Gaps, covers, folded, ignore_case, readable};
-use std::{ffi::OsStr, os::unix::fs::MetadataExt};
+use shadow::{Gaps, Names, covers, folded, ignore_case, readable};
+use std::{collections::HashSet, ffi::OsStr, os::unix::fs::MetadataExt};
 
 #[derive(PartialEq)]
 struct Stamp {
@@ -149,20 +149,16 @@ impl Observation {
                     .collect();
             let mut delta = BTreeMap::new();
             let mut hidden = Gaps::new();
+            let mut names = Names::new(ws.main());
             for old in self
                 .stamps
                 .keys()
                 .filter(|p| !current.contains_key(*p) && known(p))
             {
                 // A changed .gitignore can hide a file that still exists.
-                match ws.main().join(old).symlink_metadata() {
-                    Ok(_) => (),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) =>
-                    {
+                match names.exists(old) {
+                    Ok(true) => (),
+                    Ok(false) => {
                         delta.insert(old.clone(), None);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -180,14 +176,34 @@ impl Observation {
                         .map(|(p, e)| (p, Some(e))),
                 );
             }
-            if delta.keys().any(|path| self.recent.contains_key(path)) {
+            // The versions can spell a path in another way than the folder.
+            let recent: HashMap<_, _> = self
+                .recent
+                .iter()
+                .map(|(path, entry)| (folded(path, fold), entry))
+                .collect();
+            if delta.keys().any(|p| recent.contains_key(&folded(p, fold))) {
                 let id = ws.latest(None)?.context("Missing project baseline")?;
-                let known = ws.expected(&ws.snapshot(&id)?.tree, "")?;
+                let known: HashMap<_, _> = ws
+                    .expected(&ws.snapshot(&id)?.tree, "")?
+                    .into_iter()
+                    .map(|(path, entry)| (folded(&path, fold), entry))
+                    .collect();
+                let present: HashSet<_> = delta
+                    .iter()
+                    .filter(|(_, result)| result.is_some())
+                    .map(|(path, _)| folded(path, fold))
+                    .collect();
                 for (path, result) in &mut delta {
-                    if let Some(prior) = self.recent.get(path)
-                        && Some(prior) != known.get(path)
+                    let path = folded(path, fold);
+                    // The new spelling of a renamed file has the edit.
+                    if result.is_none() && present.contains(&path) {
+                        continue;
+                    }
+                    if let Some(prior) = recent.get(&path)
+                        && Some(*prior) != known.get(&path)
                     {
-                        *result = ws.project_edit(prior, known.get(path), result.as_ref())?;
+                        *result = ws.project_edit(prior, known.get(&path), result.as_ref())?;
                     }
                 }
             }
@@ -231,6 +247,23 @@ impl Workspace<'_> {
         {
             return Ok(());
         }
+        // Older rows can have another spelling of the same path.
+        if ignore_case(self.main())? {
+            let paths: HashSet<_> = delta.keys().map(|path| folded(path, true)).collect();
+            let mut rows =
+                db.prepare("SELECT path FROM workspace_edits WHERE owner=? AND safety=?")?;
+            let known = rows
+                .query_map(params![self.run.root_run, safety], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<Vec<u8>>>>()?;
+            for path in known {
+                if paths.contains(&folded(Path::new(OsStr::from_bytes(&path)), true)) {
+                    db.execute(
+                        "DELETE FROM workspace_edits WHERE owner=? AND safety=? AND path=?",
+                        params![self.run.root_run, safety, path],
+                    )?;
+                }
+            }
+        }
         let mut statement = db.prepare(
             "INSERT OR REPLACE INTO workspace_edits(owner,path,mode,oid,safety) VALUES(?,?,?,?,?)",
         )?;
@@ -248,13 +281,31 @@ impl Workspace<'_> {
 
     pub(super) fn expected(&self, tree: &str, undo: &str) -> Result<BTreeMap<PathBuf, Entry>> {
         let mut entries = self.git.entries(tree)?;
+        let fold = ignore_case(self.main())?;
+        let mut names: HashMap<_, _> = if fold {
+            let names = entries.keys();
+            names
+                .map(|name| (folded(name, fold), name.clone()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let db = self.app.db.lock();
-        let mut statement =
-            db.prepare("SELECT path,mode,oid FROM workspace_edits WHERE owner=? AND safety IN ('',?) ORDER BY safety")?;
+        // A rename that changes only the spelling removes and adds one file.
+        let mut statement = db.prepare(
+            "SELECT path,mode,oid FROM workspace_edits WHERE owner=? AND safety IN ('',?)
+             ORDER BY safety,oid IS NOT NULL",
+        )?;
         let mut rows = statement.query(params![self.run.root_run, undo])?;
         while let Some(row) = rows.next()? {
             let path = PathBuf::from(OsStr::from_bytes(row.get_ref(0)?.as_blob()?));
+            if fold && let Some(name) = names.remove(&folded(&path, fold)) {
+                entries.remove(&name);
+            }
             if let Some(oid) = row.get(2)? {
+                if fold {
+                    names.insert(folded(&path, fold), path.clone());
+                }
                 entries.insert(
                     path,
                     Entry {
