@@ -85,6 +85,14 @@ pub struct Checkout {
 }
 
 impl Checkout {
+    /// Whether the command wrote another note. `apply` reports unreadable files.
+    pub fn edits_note(&self) -> bool {
+        let mut note = Vec::new();
+        private_file(&self.path().join("memory.md"))
+            .and_then(|file| Ok(file.take(NOTE_BYTES as u64 + 1).read_to_end(&mut note)?))
+            .is_ok_and(|_| note != self.original.state.note.as_bytes())
+    }
+
     pub fn path(&self) -> &Path {
         self.temp.path()
     }
@@ -352,6 +360,48 @@ impl Memory<'_> {
         }))
     }
 
+    /// Save notes the user wrote over `from`. Compare the words, because a
+    /// version number returns after a rewind, and a newer version may only have
+    /// hidden sources. Other notes win, and the reply holds them instead.
+    pub fn write_note(&self, from: &str, note: &str) -> Result<Value> {
+        let current = self.current()?;
+        // Also a repeated save whose first reply was lost.
+        if note == current.state.note {
+            return Ok(json!({"changed":false,"revision":current.number}));
+        }
+        if from != current.state.note {
+            return Ok(json!({"conflict":current.state.note,"revision":current.number}));
+        }
+        let state = State {
+            note: note.into(),
+            ..current.state.clone()
+        };
+        self.commit(&current, "user", current.number, None, state)
+    }
+
+    /// Whether the user saved or took back an edit of the notes at this time, in
+    /// Unix seconds, or later.
+    pub fn edited_since(&self, time: i64) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_revisions m
+             WHERE project=?1 AND thread=?2 AND changed>=?3 AND (operation='user'
+               OR operation='undo' AND EXISTS(SELECT 1 FROM memory_revisions u
+                 WHERE u.project=m.project AND u.thread=m.thread
+                   AND u.revision=m.revision-1 AND u.operation='user')))",
+            params![self.project, self.thread, time],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Take back the user's latest edit while nothing has been saved after it.
+    pub fn undo_note(&self, base: i64) -> Result<Value> {
+        ensure!(
+            self.note(base)?.1 == "user",
+            "Only an edit you made can be undone here."
+        );
+        self.change(&json!({"op":"undo","base":base}))
+    }
+
     pub(super) fn history(&self, args: &Value) -> Result<Value> {
         if let Some(revision) = optional(args, "revision") {
             let r = self.version(Some(revision.as_i64().context("Invalid revision.")?))?;
@@ -383,13 +433,13 @@ impl Memory<'_> {
 
     /// The inspector only needs the note, even for revisions hiding thousands
     /// of exchanges. Do not load or transmit the selection or its excerpts.
-    pub fn note(&self, revision: i64) -> Result<String> {
+    pub fn note(&self, revision: i64) -> Result<(String, String)> {
         self.db
             .query_row(
-                "SELECT json_extract(state,'$.note') FROM memory_revisions
+                "SELECT json_extract(state,'$.note'),operation FROM memory_revisions
              WHERE project=? AND thread=? AND revision=?",
                 params![self.project, self.thread, revision],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .context("This memory version is no longer available.")

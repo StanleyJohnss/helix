@@ -299,3 +299,116 @@ async fn snapshots_are_pinned_only_while_a_rewind_can_be_undone() -> Result<()> 
     assert_eq!((pins(1)?, pins(2)?), (1, 0));
     Ok(())
 }
+
+#[tokio::test]
+async fn undo_keeps_notes_written_by_hand_after_the_rewind() -> Result<()> {
+    let (chat, first, second) = two_turns().await?;
+    let edit = async |run: &Run, base: &str, note: &str| {
+        let args = json!({"thread":chat.thread,"run":run.id,"base":base,"note":note});
+        chat.command("memory.edit", args).await
+    };
+    assert_eq!(edit(&second, "", "draft").await?["revision"], 1);
+    assert_eq!(edit(&second, "draft", "second turn").await?["revision"], 2);
+    let third = chat.start(json!([["Third."]])).await?;
+    chat.stopped(&third.id).await?;
+    let event = chat.event_id(&second.id)?;
+    let args = json!({"thread":chat.thread,"event":event,"files":true});
+    let done = chat.command("rewind.apply", args).await?;
+
+    // The rewound turn took its versions along, so the same number comes back.
+    assert_eq!(edit(&first, "second turn", "x").await?["conflict"], "");
+    assert_eq!(edit(&first, "", "after rewind").await?["revision"], 1);
+    chat.command("rewind.undo", json!({"id":done["id"]}))
+        .await?;
+
+    let args = json!({"thread":chat.thread,"run":second.id});
+    let history = chat.command("memory.history", args.clone()).await?;
+    let numbers: Vec<_> = history["revisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["revision"].as_i64().unwrap(),
+                r["parent"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(numbers, [(3, 2), (2, 0), (1, 0)]);
+    for (revision, note) in [(3, "second turn"), (2, "draft"), (1, "after rewind")] {
+        let mut args = args.clone();
+        args["revision"] = json!(revision);
+        assert_eq!(chat.command("memory.history", args).await?["note"], note);
+    }
+    let input = request_input(&chat, &second.id)?;
+    assert!(input.contains("second turn"));
+    // Earlier messages can name the old numbers.
+    assert_eq!(input.matches("note_revisions_renumbered").count(), 1);
+    assert!(input.contains("revision 1 is now 2"), "{input}");
+    let owner: String = chat.app.db.lock().query_row(
+        "SELECT run FROM memory_blocks WHERE items LIKE '%note_revisions_renumbered%'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(owner, second.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn undo_without_newer_notes_keeps_the_numbers_and_adds_nothing() -> Result<()> {
+    let (chat, _, second) = two_turns().await?;
+    let args = json!({"thread":chat.thread,"run":second.id,"base":"","note":"draft"});
+    chat.command("memory.edit", args).await?;
+    let before = request_input(&chat, &second.id)?;
+    let event = chat.event_id(&second.id)?;
+    let args = json!({"thread":chat.thread,"event":event});
+    let done = chat.command("rewind.apply", args).await?;
+    chat.command("rewind.undo", json!({"id":done["id"]}))
+        .await?;
+    assert_eq!(request_input(&chat, &second.id)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rewind_never_selects_a_source_that_a_project_move_retired() -> Result<()> {
+    let (chat, first, second) = two_turns().await?;
+    let source = {
+        let db = chat.app.db.lock();
+        let root = &chat.app.root;
+        let peer = helix_memory::Memory::new(&db, root, &second.project, "peer", "x");
+        let file = chat._tmp.path().join("log");
+        std::fs::write(&file, "retired text")?;
+        let source = peer.archive_file("log", &file, "bash", true)?;
+        let memory = second.history(&db, root);
+        memory.command(json!({"op":"edit","evidence":[{"id":source}]}))?;
+        // As after a move to another project and back.
+        db.execute(
+            "INSERT INTO memory_scope_limits(project,thread,through_revision) VALUES(?,?,1)",
+            [&second.project, &chat.thread],
+        )?;
+        memory.command(json!({"op":"edit","note":"second turn"}))?;
+        source
+    };
+    let event = chat.event_id(&second.id)?;
+    let args = json!({"thread":chat.thread,"event":event});
+    let done = chat.command("rewind.apply", args).await?;
+    {
+        // The same number is free again for a new selection.
+        let db = chat.app.db.lock();
+        let memory = first.history(&db, &chat.app.root);
+        memory.command(json!({"op":"edit","evidence":[{"id":source}]}))?;
+        assert!(json!(memory.input()?).to_string().contains("retired text"));
+    }
+    chat.command("rewind.undo", json!({"id":done["id"]}))
+        .await?;
+    let db = chat.app.db.lock();
+    let memory = second.history(&db, &chat.app.root);
+    let restored = memory.command(json!({"op":"history","revision":2}))?;
+    assert_eq!(restored["unavailable"][0]["id"], source, "{restored}");
+    memory.command(json!({"op":"restore","revision":2}))?;
+    assert!(!json!(memory.input()?).to_string().contains("retired text"));
+    // Later versions can select it again.
+    memory.command(json!({"op":"edit","evidence":[{"id":source}]}))?;
+    assert!(json!(memory.input()?).to_string().contains("retired text"));
+    Ok(())
+}

@@ -380,6 +380,15 @@ pub async fn execute_with_preview(
             if a["op"] == "plan" {
                 return inference::context_plan(db, r, &app.root, &a);
             }
+            let replaces = match s(&a["op"]) {
+                "edit" | "compact" => !a["note"].is_null(),
+                "undo" | "restore" => true,
+                _ => false,
+            };
+            // With `base`, the memory compares the version itself.
+            if replaces && a["base"].is_null() {
+                notes::seen(app, db, r)?;
+            }
             r.context(db, &app.root)?.command(a)
         }),
         "artifact" => app.transaction(|db| {
@@ -914,7 +923,12 @@ async fn work(
             && !cancel.is_cancelled()
             && state.revision == r.revision
         {
-            match history.apply(&notes) {
+            let read = if notes.edits_note() {
+                notes::seen(app, db, r)
+            } else {
+                Ok(())
+            };
+            match read.and_then(|()| history.apply(&notes)) {
                 Ok(change) => {
                     if change["changed"] == true {
                         data["memory"] = change;

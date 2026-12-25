@@ -241,8 +241,70 @@ fn effects(db: &Connection, runs: &[String]) -> Result<Vec<Value>> {
     Ok(list)
 }
 
+/// The chat may have saved notes under the numbers the moved versions carry.
+/// Put those after them, so both histories stay and the moved notes are current.
+/// Returns the first number that changed and by how much.
+fn renumber(
+    db: &Connection,
+    from: (&str, &str),
+    to: (&str, &str),
+    runs: &str,
+) -> Result<Option<(i64, i64)>> {
+    let first: Option<i64> = db.query_row(
+        "SELECT min(revision) FROM memory_revisions WHERE project=? AND thread=?
+         AND run IN (SELECT value FROM json_each(?))",
+        [from.0, from.1, runs],
+        |row| row.get(0),
+    )?;
+    let last: Option<i64> = db.query_row(
+        "SELECT max(revision) FROM memory_revisions WHERE project=? AND thread=?",
+        [to.0, to.1],
+        |row| row.get(0),
+    )?;
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let shift = last.map_or(0, |last| (last + 1 - first).max(0));
+    // Sources that a project move retired stay retired under the new numbers.
+    db.execute(
+        "INSERT INTO memory_scope_limits(project,thread,through_revision)
+         SELECT ?3,?4,max(revision)+?6 FROM memory_revisions JOIN memory_scope_limits
+           USING(project,thread)
+         WHERE project=?1 AND thread=?2 AND revision<=through_revision
+           AND run IN (SELECT value FROM json_each(?5))
+         HAVING count(*)>0
+         ON CONFLICT(project,thread) DO UPDATE SET
+           through_revision=max(through_revision,excluded.through_revision)",
+        params![from.0, from.1, to.0, to.1, runs, shift],
+    )?;
+    // The numbers above the versions that stay are free for new selections.
+    db.execute(
+        "UPDATE memory_scope_limits SET through_revision=min(through_revision,
+           (SELECT coalesce(max(revision),0) FROM memory_revisions WHERE project=?1
+            AND thread=?2 AND run NOT IN (SELECT value FROM json_each(?3))))
+         WHERE project=?1 AND thread=?2",
+        params![from.0, from.1, runs],
+    )?;
+    if shift > 0 {
+        // Negative first: a plain addition would meet the next row's number.
+        db.execute(
+            "UPDATE memory_revisions SET revision=-revision-?4,parent=parent+iif(parent>=?5,?4,0),
+             restored_from=restored_from+iif(restored_from>=?5,?4,0)
+             WHERE project=?1 AND thread=?2 AND run IN (SELECT value FROM json_each(?3))",
+            params![from.0, from.1, runs, shift, first],
+        )?;
+        db.execute(
+            "UPDATE memory_revisions SET revision=-revision
+             WHERE project=? AND thread=? AND revision<0",
+            [from.0, from.1],
+        )?;
+    }
+    Ok((shift > 0).then_some((first, shift)))
+}
+
 /// Move whole runs, with their memory, to another chat of the same project.
-fn transfer(db: &Connection, from: &str, to: &str, runs: &[String]) -> Result<()> {
+/// Returns the change of revision numbers from `renumber`.
+fn transfer(db: &Connection, from: &str, to: &str, runs: &[String]) -> Result<Option<(i64, i64)>> {
     let project = |thread: &str| {
         one(
             db,
@@ -255,6 +317,12 @@ fn transfer(db: &Connection, from: &str, to: &str, runs: &[String]) -> Result<()
     db.execute(
         "UPDATE runs SET thread=?1 WHERE thread=?2 AND id IN (SELECT value FROM json_each(?3))",
         params![to, from, ids],
+    )?;
+    let renumbered = renumber(
+        db,
+        (&chats::scope(from, &old), from),
+        (&chats::scope(to, &new), to),
+        &ids,
     )?;
     for table in ["memory_blocks", "memory_revisions"] {
         db.execute(
@@ -275,7 +343,7 @@ fn transfer(db: &Connection, from: &str, to: &str, runs: &[String]) -> Result<()
         "UPDATE threads SET updated=? WHERE id IN (?,?)",
         params![now(), from, to],
     )?;
-    Ok(())
+    Ok(renumbered)
 }
 
 fn branch(db: &Connection, thread: &str) -> Result<String> {
@@ -536,7 +604,19 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
             kept = Some(aside);
         }
         let runs = members(db, &record.branch, &record.roots)?;
-        transfer(db, &record.branch, &record.thread, &runs)?;
+        let renumbered = transfer(db, &record.branch, &record.thread, &runs)?;
+        if let Some((first, shift)) = renumbered {
+            // Results and events in the returned turns still name the old numbers.
+            // Under the first of them, so a later rewind moves both or none.
+            let owner = record.roots.first().context("Empty rewind")?;
+            Run::get(db, owner)?.history(db, &app.root).signal(
+                &format!("renumbered:{}", record.id),
+                &json!({
+                    "event":"note_revisions_renumbered","from":first,"added":shift,
+                    "note":format!("The user undid a rewind, so your memory revisions have new numbers: revision {first} is now {}. Add {shift} to every number from {first} up that appears above. memory history lists the present numbers.", first + shift)
+                }),
+            )?;
+        }
         db.execute(
             "DELETE FROM threads WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM runs WHERE thread=?1)",
             [&record.branch],

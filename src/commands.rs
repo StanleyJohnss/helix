@@ -143,6 +143,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             "project.delete" | "thread.delete" => remove(app, db, a, cmd == "project.delete", &mut retired)?,
             "send" => send(app, db, a, files, false)?,
             "context.compact" => compact_context(app, db, a)?,
+            "memory.edit" | "memory.undo" => notes::command(app, db, cmd, a)?,
             "followup.queue" => followups::queue(app, db, a, files, id)?,
             "followup.retract" => followups::retract(db, a)?,
             "answer" => {

@@ -40,6 +40,7 @@ mod history;
 mod inference;
 mod ipc;
 mod media;
+mod notes;
 mod policy;
 #[path = "../macos/System/power.rs"]
 mod power;
