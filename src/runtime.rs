@@ -960,7 +960,7 @@ mod tests {
     #[test]
     fn replay_keeps_image_bytes_while_repetition_tracks_content() -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args,id);")?;
+        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args);")?;
         let capture = |id: &str, bytes: &str| -> Result<TurnResults> {
             let result = json!({"image_base64":bytes,"mime_type":"image/png","source_id":id});
             db.execute(
@@ -982,7 +982,7 @@ mod tests {
     #[test]
     fn replay_sends_structured_mcp_content_once() -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args,id);")?;
+        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args);")?;
         let data = json!({"rows":[{"step":"settleQueue","ms":8462}]});
         // Servers repeat structured content as text for older clients.
         let result = json!({"ok":true,"structuredContent":data,
@@ -990,7 +990,7 @@ mod tests {
         let replay = |name: &str, result: &Value| -> Result<Value> {
             db.execute("DELETE FROM calls", [])?;
             db.execute(
-                "INSERT INTO calls VALUES('t','call',?,?,'{}','id')",
+                "INSERT INTO calls VALUES('t','call',?,?,'{}')",
                 params![result.to_string(), name],
             )?;
             let turn = turn_results(&db, "t")?;
