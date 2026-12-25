@@ -20,6 +20,10 @@ Reduce Motion stops the turning. The sidebar and side panel run edge to edge and
 
 The empty chat shows a daily card: a pad bound by the coil, with a fact, a number, a tip or a phrase to copy, each on its own paper. Every launch and every new chat opens a random page, and none repeats until you have seen them all. The arrow turns to the next one, **×** hides the pad and **View → Daily Card** brings it back. News from other chats stays above it, and a small window drops the card first. The cards ship with the app in `DailyCards.swift`, each fact and tip with the source it was checked against. They use no network or model requests. If you turn on **Settings → ChatGPT → Daily tip from your chats**, Astra adds one page a day about your recent work, and **Why this tip?** lists the chats behind it. A source opens in your browser when you click it. See the [design](../../docs/design/daily-card/DESIGN.md) for what the tip sends and for the proposed news.
 
+## Routine review
+
+After 20 chats have finished, or 50 Bash and Code Mode calls have returned at least 500,000 bytes, an empty chat shows a card above the message field with the number of new chats and the approximate tokens of tool output. **Review Routine** opens an ordinary chat: Astra gets a short local summary of repeated and noisy commands, proposes small scripts and skills, tries them on past inputs and asks before saving anything. **Later** hides the card for a week. **Usage Details** (⇧⌘U) starts the same review at any time. Turn the card off under **Settings → ChatGPT → Workflow Suggestions**. Counting stays on your Mac and uses no tokens, and nothing starts by itself. Work older than 30 days is not counted, and review chats are left out of the next count.
+
 ## First use
 
 1. Build with `scripts/build.sh --release`. Open `dist/Helix.app` or [install one copy](../../desktop/README.md#install-one-copy-for-your-user) under `~/Applications`. This starts the service in the current login session. **Set up Helix** offers optional access to Mac controls, Chrome, background services and Gmail. Review these options in **Settings → Overview**. First launch never registers a service.

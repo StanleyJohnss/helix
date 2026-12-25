@@ -4,6 +4,8 @@ import SwiftUI
 /// own records, so it is read once, when Usage Details opens.
 @MainActor struct HelixUsageBreakdown: View {
     let transport: Transport
+    let review: () -> Void
+    @ObservedObject private var workflow = HelixWorkflowModel.shared
     @State private var report: HelixObject?
     @State private var failure: String?
     @State private var full = Set<String>()
@@ -65,12 +67,27 @@ import SwiftUI
                 }
                 note("Tokens estimated from the length of the text. Each result counts once, though it can stay in the context for several requests. Images and sound are not counted.")
             }
+            routine
         } else if let failure {
             note("Could not read the usage history. \(failure)")
         } else {
             ProgressView().controlSize(.small)
                 .task { await load() }
         }
+    }
+
+    /// A review can be started at any time, whether or not the card is due.
+    private var routine: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            if let state = workflow.state {
+                note(state.reviewing ? "A routine review is in progress." : "\(state.newChats) \(state.period)")
+            }
+            Spacer(minLength: 0)
+            Button(workflow.state?.reviewing == true ? "Open Review" : "Review Routine…", action: review)
+                .disabled(workflow.starting)
+                .help("Start a chat that looks for repeated commands. It uses your ChatGPT plan.")
+        }
+        .task { await workflow.refresh(transport) }
     }
 
     private func load() async {

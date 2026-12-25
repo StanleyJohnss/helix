@@ -82,6 +82,7 @@ final class HelixSettingsModel: ObservableObject {
     let claude: ServiceSwitch
     let protection: ServiceSwitch
     let tip: ServiceSwitch
+    let workflow: ServiceSwitch
     let plan: SettingsSession<PlanStatus>
     let mail: SettingsSession<MailStatus>
     let servers: SettingsSession<ServersStatus>
@@ -102,6 +103,9 @@ final class HelixSettingsModel: ObservableObject {
         protection = ServiceSwitch("protected", transport)
         tip = ServiceSwitch("tip", transport) {
             NotificationCenter.default.post(name: .helixDailyTip, object: nil)
+        }
+        workflow = ServiceSwitch("workflow", transport) {
+            NotificationCenter.default.post(name: .helixWorkflow, object: nil)
         }
         plan = SettingsSession("provider", transport, onChange, initial: snapshot["provider"])
         mail = SettingsSession("gmail", transport, onChange, initial: snapshot["gmail"])
@@ -127,7 +131,7 @@ final class HelixSettingsModel: ObservableObject {
             instructions.load()
             claude.load()
         case .safety: protection.load()
-        case .chatgpt: plan.perform("status"); tip.load()
+        case .chatgpt: plan.perform("status"); tip.load(); workflow.load()
         case .gmail: mail.perform("status")
         case .appearance, .background, .browser, .prompts: break
         }
@@ -222,6 +226,15 @@ struct HelixSettings: View {
             service.startRow("Start it to manage your \(model.pane.title) account.")
         case .chatgpt:
             ConnectorPane(session: model.plan) { ChatGPTPanel(session: model.plan, status: $0, provider: provider) }
+            SettingsGroup("Suggestions") {
+                ServiceSwitchPanel(
+                    title: "Workflow Suggestions",
+                    detail: """
+                        Shows a card on an empty chat when enough work has piled up to look for repeated commands. \
+                        Counting happens on this Mac and uses no tokens. A review starts only when you click it.
+                        """,
+                    session: model.workflow)
+            }
             SettingsGroup("Daily card") {
                 ServiceSwitchPanel(
                     title: "Daily tip from your chats",

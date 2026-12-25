@@ -161,6 +161,9 @@ struct HelixComposer: View {
         let answerHeight = min(248, max(58, availableHeight - extra - 288))
         let editor = min(editorHeight, max(type.size + 8, availableHeight - extra - (question == nil ? 270 : 360)))
         VStack(spacing: 8) {
+            if session.composingNewChat || session.thread?.flag("empty") == true, draft.step == nil {
+                HelixWorkflowSlot(session: session, height: availableHeight)
+            }
             if !session.followups.isEmpty { queuedMessages }
             if session.otherAccount {
                 HStack {
