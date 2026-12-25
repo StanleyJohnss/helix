@@ -653,6 +653,7 @@ struct HelixRowSpot {
         guard let shelves else { return }
         let end = draft.pinned && session.locating == nil
         shelves.settled = { [weak draft, places] in if let draft { places.record(in: draft) } }
+        shelves.following = { [weak draft] in draft?.pinned == true }
         shelves.open(rows.reversed().compactMap { row in
             switch row.kind {
             case .answer, .note: (row.id, row.record.string("text"))

@@ -44,6 +44,8 @@ import SwiftUI
     weak var monitor: (NSView & HelixReader)?
     /// After the page moved to keep its text still.
     var settled: (() -> Void)?
+    /// Whether the chat stays at its end.
+    var following: (() -> Bool)?
     /// Room left for parts at the end of a chat that is being opened.
     /// Nothing is held back once it is on screen.
     private var room: [String: CGFloat]?
@@ -172,17 +174,33 @@ import SwiftUI
         part.shown = true
     }
 
+    /// SwiftUI can lose one of several scrolls to the end that follow each other
+    /// closely, and counts the next ones from the wrong place.
+    private func follow() {
+        guard following?() == true, let monitor, monitor.window != nil else { return }
+        let end = monitor.bounds.height - monitor.reading.height
+        if end - monitor.reading.minY > 0.5 { monitor.scroll(to: end) }
+    }
+
     /// Measure what the first frame left out, from the end up.
     private func fill() {
         guard filling == nil else { return }
         filling = Task { [weak self] in
+            var quiet = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(12))
                 guard let self, !Task.isCancelled else { return }
                 let next = self.parts.values.filter { !$0.measured && !$0.shown && $0.frame != nil }
                     .max { $0.frame!.maxY < $1.frame!.maxY }
-                guard let next else { self.filling = nil; return }
-                self.show(next)
+                if let next {
+                    quiet = 0
+                    self.show(next)
+                } else {
+                    // The last heights take a few frames to arrive.
+                    quiet += 1
+                    if quiet % 4 == 0 { self.follow() }
+                    if quiet == 8 { self.filling = nil; return }
+                }
             }
         }
     }
