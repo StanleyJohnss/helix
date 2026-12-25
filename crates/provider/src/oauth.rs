@@ -1,4 +1,6 @@
-use crate::net::{Http, ISSUER, RESOURCE, SHORT, backoff, decode, identifier, network_error};
+use crate::net::{
+    Http, ISSUER, NetworkError, RESOURCE, SHORT, backoff, decode, identifier, network_error,
+};
 use crate::state::{Account, Credentials};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -328,6 +330,12 @@ pub(crate) struct OAuthError {
 }
 
 impl OAuthError {
+    /// The authorization service was busy or down and may accept the same
+    /// request later.
+    pub fn temporary(&self) -> bool {
+        !self.expired() && matches!(self.status, 408 | 429 | 500..)
+    }
+
     pub fn expired(&self) -> bool {
         matches!(
             self.code.as_str(),
@@ -388,6 +396,17 @@ impl Credentials {
 
 impl Http {
     async fn token(&self, body: &[(&str, &str)]) -> Result<Tokens> {
+        self.token_response(body).await.map_err(|mut error| {
+            // Renewing a session does no work for the plan, even when the
+            // connection was lost after the request had been sent.
+            if let Some(error) = error.downcast_mut::<NetworkError>() {
+                error.sent = false;
+            }
+            error
+        })
+    }
+
+    async fn token_response(&self, body: &[(&str, &str)]) -> Result<Tokens> {
         let response = self
             .client
             .post(format!("{}/api/accounts/oauth/token", self.issuer))

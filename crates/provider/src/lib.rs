@@ -411,6 +411,11 @@ impl Provider {
                         .await?;
                     return Err(e.context("ChatGPT session expired. Sign in again."));
                 }
+                // The saved token works until it expires. The next request
+                // tries the renewal again.
+                Err(e) if now < old.expires_at && !rejected_here && interruption(&e).is_some() => {
+                    return Ok(old);
+                }
                 Err(e) => return Err(e),
             };
             let replacement = match provider.store(&account, new).await {

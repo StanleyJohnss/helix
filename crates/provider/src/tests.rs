@@ -542,6 +542,61 @@ async fn a_nonrenewable_session_expires_instead_of_looping_on_failed_refresh() -
 }
 
 #[tokio::test]
+async fn an_outage_of_the_authorization_service_does_not_end_a_run() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    let before_work = Some(crate::Interruption::BeforeWork);
+    // An early renewal is optional while the saved token still works.
+    let mut soon = credentials();
+    soon.expires_at = Utc::now().timestamp() + 30;
+    provider.store(&account, soon).await?;
+    server.push(503, json!({"error":"temporarily_unavailable"}));
+    assert!(provider.credentials(&account).await?.access_token == "test-access");
+    // ChatGPT rejected that token, so it cannot be used again.
+    server.push(429, json!({"error":"slow_down"}));
+    let mut rejected = credentials();
+    rejected.expires_at = 0;
+    let error = provider
+        .credentials_after(&account, Some(rejected))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(crate::interruption(&error), before_work);
+    let mut expired = credentials();
+    expired.expires_at = 0;
+    provider.store(&account, expired).await?;
+    server.push(503, "<html>");
+    let error = provider.credentials(&account).await.err().unwrap();
+    assert_eq!(crate::interruption(&error), before_work);
+    assert_eq!(provider.status()["connected"], true);
+    // A refused renewal is final.
+    server.push(400, json!({"error":"invalid_client"}));
+    let error = provider.credentials(&account).await.err().unwrap();
+    assert_eq!(crate::interruption(&error), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_renewal_after_a_rejected_token_keeps_its_cause() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    server.push(401, json!({"error":{"code":"invalid_token"}}));
+    server.push(503, json!({"error":"temporarily_unavailable"}));
+    let error = run(&provider, &account, json!({"input":[]}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        crate::interruption(&error),
+        Some(crate::Interruption::BeforeWork)
+    );
+    let error = error.to_string();
+    assert!(
+        error.contains("HTTP 401") && error.contains("HTTP 503"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejected_keychain_replacement_never_replays_the_used_refresh_token() -> Result<()> {
     let root = tempfile::tempdir()?;
     let server = Server::start().await;
