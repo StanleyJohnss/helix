@@ -47,7 +47,8 @@ import WebKit
             session.openWindow = {}
             session.readingWindow = { true }
             session.markViewed()
-            for step in steps {
+            var queue = steps[...]
+            while let step = queue.popFirst() {
                 let command = step.string("cmd")
                 var args = step.object("args")
                 if session.failure != nil { throw Failure(session.failure!) }
@@ -59,6 +60,42 @@ import WebKit
                     // The update helper verifies the live process as well as its receipt.
                     if restored && session.updateHealthy { try await Task.sleep(for: .milliseconds(1100)) }
                     return 0
+                case "next":
+                    // A long run arrives in parts, so the report does not grow with it.
+                    // AppKit empties its outer autorelease pool after an event, and no user gives one here.
+                    if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+                                                      windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
+                        NSApp.postEvent(event, atStart: false)
+                    }
+                    report = [["next": step.number("cycle")]]
+                    try save()
+                    let more = root.appendingPathComponent("smoke-next.json")
+                    let parent = getppid()
+                    while !FileManager.default.fileExists(atPath: more.path) {
+                        // Without the script nobody would end this window.
+                        if getppid() != parent { throw Failure("The script that gives the steps has ended.") }
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    guard let steps = try JSONSerialization.jsonObject(with: Data(contentsOf: more)) as? [HelixObject] else {
+                        throw Failure("Expected a command array.")
+                    }
+                    try FileManager.default.removeItem(at: more)
+                    queue += steps
+                    report = []
+                    continue
+                case "resize":
+                    window.setContentSize(.init(width: CGFloat(max(540, min(step.number("width"), 1920))),
+                                                height: CGFloat(max(460, min(step.number("height"), 1400)))))
+                case "quickOpen":
+                    HelixQuickOpenState.shared.toggle()
+                case "closePanels":
+                    let broker = HelixBrowserBroker.shared
+                    if step.flag("tabs") {
+                        for tab in broker.workspace.documents { broker.close(tab) }
+                        for tab in broker.tabs { broker.close(tab) }
+                    }
+                    broker.hideBrowser()
+                    session.inspector = nil
                 case "capture":
                     let name = step.string("name")
                     guard name.range(of: #"^[a-z0-9_-]{1,48}$"#, options: .regularExpression) != nil
