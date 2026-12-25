@@ -233,6 +233,7 @@ struct HelixSettings: View {
             ConnectorPane(session: model.mail) { GmailPanel(session: model.mail, status: $0) }
         case .background:
             BackgroundPanel(transport: model.transport, service: service, onChange: model.onChange, onStop: model.onStop)
+            SettingsGroup("Quick entry") { HelixQuickKeySettings() }
         case .browser:
             BrowserAccessView(service: service)
         }

@@ -521,22 +521,9 @@ struct HelixComposer: View {
     }
 
     private var fileBar: some View {
-        let images = draft.pendingPaste > 0 || draft.files.contains(where: HelixDraftAttachment.isImage)
-        let height: CGFloat = images ? (availableHeight < 520 ? 44 : 68) : 28
-        return ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 7) {
-                ForEach(draft.files, id: \.self) { path in
-                    HelixDraftAttachment(path: path, height: height) {
-                        session.removeAttachment(path, from: draft)
-                    }
-                }
-                if draft.pendingPaste > 0 {
-                    ProgressView().controlSize(.small).accessibilityLabel("Attaching image")
-                }
-            }
-            .padding(.horizontal, 4)
+        HelixDraftFiles(draft: draft, height: draft.showsImages ? (availableHeight < 520 ? 44 : 68) : 28) { path in
+            session.removeAttachment(path, from: draft)
         }
-        .frame(height: height)
     }
 
     private func submit(interrupting run: HelixObject? = nil) {
@@ -545,6 +532,32 @@ struct HelixComposer: View {
             do { try await session.submit(threadID, interrupting: run) }
             catch { session.failure = error.localizedDescription }
         }
+    }
+}
+
+extension HelixDraft {
+    var showsImages: Bool { pendingPaste > 0 || files.contains(where: HelixDraftAttachment.isImage) }
+}
+
+/// The files of an unsent message, in one row.
+struct HelixDraftFiles: View {
+    @ObservedObject var draft: HelixDraft
+    let height: CGFloat
+    let remove: (String) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 7) {
+                ForEach(draft.files, id: \.self) { path in
+                    HelixDraftAttachment(path: path, height: height) { remove(path) }
+                }
+                if draft.pendingPaste > 0 {
+                    ProgressView().controlSize(.small).accessibilityLabel("Attaching image")
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+        .frame(height: height)
     }
 }
 
@@ -644,7 +657,7 @@ private struct HelixDraftAttachment: View {
 
 /// Native marked text, undo and selection. A composing IME consumes Return
 /// before the editor receives the command to send.
-private struct HelixMessageEditor: NSViewRepresentable {
+struct HelixMessageEditor: NSViewRepresentable {
     @Environment(\.helixType) private var type
     @ObservedObject var draft: HelixDraft
     let slash: HelixSlashController

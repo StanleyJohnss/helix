@@ -327,6 +327,8 @@ extension Transport: HelixDocumentService {}
     var notifyApproval: (_ approval: HelixObject) -> Void = { _ in }
     var answerDrafts: [String: [String: HelixReply]] = [:]
     private var drafts: [String: HelixDraft] = [:]
+    let quick = HelixQuickEntryState()
+    private var openDrafts: [HelixDraft] { Array(drafts.values) + [quick.draft] }
     @Published private var pendingChats: [String: HelixObject] = [:]
     private var pendingStates: [String: HelixObject] = [:]
     private var savingStates = Set<String>()
@@ -1032,7 +1034,8 @@ extension Transport: HelixDocumentService {}
                 key: "control-" + run.recordID)
     }
 
-    func attachPaste(_ data: Data, to draft: HelixDraft) {
+    func attachPaste(_ data: Data, to draft: HelixDraft, failed: ((String) -> Void)? = nil) {
+        let failed = failed ?? { self.failure = $0 }
         guard !draft.sending, !restarting else { return }
         draft.pendingPaste += 1
         Task {
@@ -1041,17 +1044,17 @@ extension Transport: HelixDocumentService {}
                 let url = try await pastes.save(data)
                 draft.attach([url])
             } catch let error as CocoaError where error.code == .fileReadTooLarge {
-                failure = "Paste an image up to 12 MB."
+                failed("Paste an image up to 12 MB.")
             } catch {
-                failure = "Couldn’t paste the image. " + error.localizedDescription
+                failed("Couldn’t paste the image. " + error.localizedDescription)
             }
         }
     }
 
     private func collectPastes() {
         guard let queued = snapshot["pending_pastes"] as? [String],
-              working.isEmpty, !drafts.values.contains(where: { $0.pendingPaste > 0 || $0.sending }) else { return }
-        pastes.collect(keeping: Set(queued).union(drafts.values.flatMap(\.files)))
+              working.isEmpty, !openDrafts.contains(where: { $0.pendingPaste > 0 || $0.sending }) else { return }
+        pastes.collect(keeping: Set(queued).union(openDrafts.flatMap(\.files)))
     }
 
     func removeAttachment(_ path: String, from draft: HelixDraft) {
@@ -1139,6 +1142,71 @@ extension Transport: HelixDocumentService {}
             draft.focus += 1
         }
         draft.pinned = true
+        reload()
+        return true
+    }
+
+    // MARK: Quick entry
+
+    /// New chats start with this model until the owner picks another.
+    var quickEntryModel: HelixObject {
+        let slug = provider.string("model", "gpt-6.3-astra")
+        return provider.rows("models").first { $0.string("slug") == slug } ?? ["slug": slug, "unavailable": true]
+    }
+
+    /// Why a quick message can’t start now, in words for the panel.
+    var quickEntryBlocker: String? {
+        if stopped { return "The Helix service is stopped. Start it from the menu bar." }
+        if restarting || !connected { return "Helix is connecting…" }
+        if !provider.flag("connected") || !provider.flag("plan_enabled") { return "Connect ChatGPT in Settings to start a chat." }
+        if provider.flag("usage_limited") { return "Plan limit reached" }
+        if quickEntryModel.flag("unavailable") { return "Your default model isn’t available. Start the chat in Helix and choose another." }
+        return nil
+    }
+
+    /// Starts a chat without showing it. False keeps the message and explains why.
+    func startQuickEntry() async -> Bool {
+        let draft = quick.draft
+        guard !draft.sending, !quick.isEmpty, draft.pendingPaste == 0, quickEntryBlocker == nil else { return false }
+        if let id = quick.project, !projects.contains(where: { $0.recordID == id }) {
+            quick.project = nil
+            quick.error = "That project is gone. Choose where to start this chat."
+            return false
+        }
+        draft.sending = true
+        defer { draft.sending = false }
+        let message = quick.message
+        if quick.attempted != nil {
+            // The reply to the last try was lost. The chat may exist already.
+            guard let now = try? await transport.send("snapshot") as? HelixObject else {
+                quick.error = "Helix couldn’t reach its service. Your message is still here."
+                return false
+            }
+            if now.rows("threads").contains(where: { $0.recordID == quick.thread }) {
+                let same = quick.attempted == message
+                quick.attempted = nil
+                quick.thread = UUID().uuidString.lowercased()
+                if same {
+                    quick.clear()
+                    reload()
+                    return true
+                }
+            }
+        }
+        var args: HelixObject = [
+            "thread": quick.thread, "project": quick.project as Any? ?? NSNull(), "text": draft.text, "mode": "local",
+            "model": quickEntryModel.string("slug"), "files": draft.files, "auto_title": true
+        ]
+        if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
+        if let connectedMailbox { args["gmail"] = connectedMailbox }
+        quick.attempted = message
+        do {
+            _ = try await transport.send("chat.start", args)
+        } catch {
+            quick.error = error.localizedDescription
+            return false
+        }
+        quick.clear()
         reload()
         return true
     }
@@ -1378,7 +1446,7 @@ extension HelixSession {
     func prepareRestart(forUpdate: Bool) throws {
         if !forUpdate {
             guard connected, !restarting, working.isEmpty, savingStates.isEmpty,
-                  !drafts.values.contains(where: { $0.sending }), transport.canRelaunch,
+                  !openDrafts.contains(where: { $0.sending }), transport.canRelaunch,
                   !["deferred", "installing"].contains(update.string("status")) else {
                 throw HelixRestartError.busy
             }
@@ -1408,7 +1476,7 @@ extension HelixSession {
     }
 
     func checkpoint(preflight: Bool) throws {
-        guard !drafts.values.contains(where: { $0.pendingPaste > 0 || $0.sending }) else {
+        guard !openDrafts.contains(where: { $0.pendingPaste > 0 || $0.sending }) else {
             throw HelixRestartError.busy
         }
         var saved: [String: HelixRestartState.Draft] = [:]
@@ -1419,6 +1487,13 @@ extension HelixSession {
                 effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String,
                 model: draft.selectionLoaded ? draft.model : nil, speed: draft.speed,
                 context: draft.context.isEmpty ? nil : draft.context
+            )
+        }
+        if !quick.isEmpty {
+            // Quick entry has no chat yet. After the restart its text waits in a new one.
+            saved[quick.thread] = HelixRestartState.Draft(
+                text: quick.draft.text, files: quick.draft.files, mode: "local", row: nil, expanded: [:], question: nil,
+                effort: "", unsent: true, project: quick.project, model: nil, speed: "", context: nil
             )
         }
         let pending = Set(questions.map(\.recordID))

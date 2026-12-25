@@ -186,6 +186,32 @@ import WebKit
                 case "statusItem":
                     guard let delegate = NSApp.delegate as? HelixDelegate else { throw Failure("Missing UI delegate.") }
                     outcome = delegate.inspectMenuBar()
+                case "quickEntry":
+                    guard let entry = (NSApp.delegate as? HelixDelegate)?.quickEntry else { throw Failure("Missing UI delegate.") }
+                    let quick = session.quick
+                    if step.flag("close") { entry.close() } else { entry.open() }
+                    if let text = step["text"] as? String { quick.draft.text = text }
+                    if let path = step["file"] as? String { quick.draft.attach([URL(fileURLWithPath: path)]) }
+                    if step["project"] != nil { quick.project = step["project"] as? String }
+                    if let thread = step["lost"] as? String {
+                        // As after a send whose reply never came.
+                        quick.thread = thread
+                        quick.attempted = step["attempted"] as? String ?? quick.message
+                    }
+                    try await Task.sleep(for: .milliseconds(400))
+                    if let name = step["name"] as? String, let panel = entry.panel {
+                        panel.appearance = NSAppearance(named: step.flag("dark") ? .darkAqua : .aqua)
+                        try await Task.sleep(for: .milliseconds(250))
+                        try rasterize(panel, file: root.appendingPathComponent(name + ".png"))
+                    }
+                    let thread = quick.thread
+                    if step.flag("send") {
+                        entry.send()
+                        for _ in 0..<100 where entry.panel != nil && quick.error == nil { try await Task.sleep(for: .milliseconds(50)) }
+                    }
+                    outcome = ["open": entry.panel != nil, "text": quick.draft.text, "files": quick.draft.files.count,
+                               "project": quick.project ?? "", "error": quick.error ?? "", "blocker": session.quickEntryBlocker ?? "",
+                               "thread": thread, "selected": session.threadID ?? ""]
                 case "inspect":
                     outcome = try await inspect(session, window)
                 case "textStyle":
