@@ -16,6 +16,7 @@
     "axis_z": "wall + knuckle / 2 + 0.5",
     "ear": 12
   },
+  "materials": {"phone": {"base": "glass", "name": "Phone", "color": "#2b2f38", "density": 1.8}},
   "parts": [
     {
       "id": "foot", "name": "Foot", "material": "pla", "fixed": true,
@@ -54,11 +55,16 @@
     {
       "id": "pin", "name": "Pin", "material": "steel", "bought": true, "at": ["-width / 2 + 4", 0, "axis_z"], "explode": [-60, 0, 0],
       "shape": {"op": "chamfer", "size": 0.6, "edges": "all", "rotate": [0, 90, 0], "of": {"op": "cylinder", "d": "pin", "h": "width - 8"}}
+    },
+    {
+      "id": "phone", "name": "Phone", "material": "phone", "bought": true, "at": [0, "knuckle / 2 + wall + 2 + 75", "axis_z - knuckle / 2 + wall"], "explode": [0, 0, 90],
+      "shape": {"op": "fillet", "r": 9, "edges": "vertical", "of": {"op": "box", "name": "phone", "size": [75, 150, "phone"]}}
     }
   ],
   "joints": [
-    {"id": "tilt", "type": "revolute", "parent": "foot", "child": "rest", "axis": [1, 0, 0], "limits": [0, 90], "value": "tilt"},
-    {"id": "pin", "type": "fixed", "parent": "foot", "child": "pin"}
+    {"id": "tilt", "type": "revolute", "parent": "foot", "child": "rest", "axis": [1, 0, 0], "limits": [0, 90], "value": "tilt", "friction": 400},
+    {"id": "pin", "type": "fixed", "parent": "foot", "child": "pin"},
+    {"id": "phone", "type": "fixed", "parent": "rest", "child": "phone"}
   ],
   "simulation": {"motion": {"seconds": 3, "pushes": [{"part": "rest", "at": [0, 0, 60], "impulse": [0, 0.05, 0]}]}}
 }

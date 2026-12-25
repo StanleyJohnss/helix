@@ -31,6 +31,9 @@ const FRICTION: f64 = 0.5;
 const OVERLAP: f64 = 0.05;
 /// How far a touching surface may be from the true one, mm.
 const COARSE: f64 = 0.05;
+/// A contact between the two sides of a joint counts when at least this share
+/// of its direction can move the joint.
+const CARRIED: f64 = 0.3;
 /// Share of the volume that weighs something, at least.
 const LIGHTEST: f64 = 0.01;
 
@@ -53,8 +56,16 @@ struct Link {
     limits: Option<[f64; 2]>,
     /// Radians or millimetres per second.
     speed: Option<f64>,
+    /// N·mm or N.
+    friction: f64,
     /// Closes a loop of joints.
     closing: bool,
+}
+
+impl Link {
+    fn joins(&self, a: usize, b: usize) -> bool {
+        (self.parent, self.child) == (a, b) || (self.parent, self.child) == (b, a)
+    }
 }
 
 struct Gear {
@@ -101,13 +112,51 @@ pub struct World {
     pub notes: Vec<String>,
 }
 
-struct Apart<'a>(&'a HashSet<(usize, usize)>);
+struct Touch<'a>(&'a Plan);
 
-impl PhysicsHooks for Apart<'_> {
+impl PhysicsHooks for Touch<'_> {
     fn filter_contact_pair(&self, pair: &PairFilterContext) -> Option<SolverFlags> {
         let part = |c: ColliderHandle| pair.colliders[c].user_data as usize;
         let (a, b) = (part(pair.collider1), part(pair.collider2));
-        (!self.0.contains(&(a.min(b), a.max(b)))).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES)
+        (!self.0.apart.contains(&(a.min(b), a.max(b))))
+            .then_some(SolverFlags::COMPUTE_RIGID_IMPULSES)
+    }
+
+    /// Drops the contacts that a joint already carries, such as a pin in its
+    /// bore: they cannot turn the joint, and with an arm near zero the engine
+    /// answers them with huge impulses.
+    fn modify_solver_contacts(&self, pair: &mut ContactModificationContext) {
+        let body = |c: ColliderHandle| {
+            let part = pair.colliders[c].user_data as usize;
+            self.0.parts.get(part).map(|p| p.0)
+        };
+        let (Some(a), Some(b)) = (body(pair.collider1), body(pair.collider2)) else {
+            return;
+        };
+        let Some(link) = self.0.links.iter().find(|l| l.joins(a, b)) else {
+            return;
+        };
+        let parent = if link.parent == a {
+            pair.rigid_body1
+        } else {
+            pair.rigid_body2
+        };
+        let Some(parent) = parent.and_then(|h| pair.bodies.get(h)) else {
+            return;
+        };
+        let frame = *parent.position() * link.frame;
+        let along = frame.rotation * Vector::X;
+        if let ModifiableContacts::Rigid(m) = &mut pair.contacts {
+            let normal = *m.normal;
+            m.solver_contacts.retain(|c| {
+                let moves = if link.kind == JointKind::Revolute {
+                    along.cross(c.anchor1 - frame.translation)
+                } else {
+                    along
+                };
+                moves.dot(normal).abs() > CARRIED * moves.length()
+            });
+        }
     }
 }
 
@@ -498,6 +547,7 @@ fn mechanism(
                     ),
                     limits: j.limits.map(|l| l.map(|v| (v - j.value) * by)),
                     speed: j.speed.filter(|_| j.follows.is_none()).map(|s| s * by),
+                    friction: j.friction.unwrap_or(0.0),
                     closing: std::mem::replace(&mut reached[other], true),
                 });
                 if !links[links.len() - 1].closing {
@@ -598,17 +648,23 @@ impl World {
             })
             .collect();
         for (part, (body, _, shapes)) in plan.parts.iter().enumerate() {
-            let hooks = plan.apart.iter().any(|(a, b)| *a == part || *b == part);
+            let mut hooks = ActiveHooks::empty();
+            if plan.apart.iter().any(|(a, b)| *a == part || *b == part) {
+                hooks |= ActiveHooks::FILTER_CONTACT_PAIRS;
+            }
+            if plan
+                .links
+                .iter()
+                .any(|l| l.parent == *body || l.child == *body)
+            {
+                hooks |= ActiveHooks::MODIFY_SOLVER_CONTACTS;
+            }
             for shape in shapes {
                 let collider = ColliderBuilder::new(shape.clone())
                     .density(0.0)
                     .friction(FRICTION)
                     .user_data(part as u128)
-                    .active_hooks(if hooks {
-                        ActiveHooks::FILTER_CONTACT_PAIRS
-                    } else {
-                        ActiveHooks::empty()
-                    });
+                    .active_hooks(hooks);
                 world.insert_collider(collider, Some(bodies[*body]));
             }
         }
@@ -645,6 +701,10 @@ impl World {
                     .context("The joints of this model cannot be simulated together.")?;
                 if let Some((body, _)) = world.multibody_joints.get_mut(handle) {
                     body.damping_mut().fill(0.0);
+                    // The newest joint comes last.
+                    if let Some(friction) = body.frictions_mut().iter_mut().last() {
+                        *friction = l.friction * NEWTON;
+                    }
                 }
             }
         }
@@ -709,7 +769,7 @@ impl World {
             rb.add_force(vector(force), true);
             rb.add_torque(arm.cross(vector(force)), true);
         }
-        self.world.step_with_events(&Apart(&self.plan.apart), &());
+        self.world.step_with_events(&Touch(&self.plan), &());
         self.ticks += 1;
         if pushed {
             for (_, rb) in self.world.bodies.iter_mut() {
@@ -797,6 +857,13 @@ impl World {
             .context("There is no such part.")?
             .0;
         Ok(self.bodies[body])
+    }
+
+    /// Kilograms that move with the part, nothing when it is held.
+    pub fn mass(&self, part: usize) -> Result<f64> {
+        self.part(part)?;
+        let body = &self.plan.bodies[self.plan.parts[part].0];
+        Ok(if body.fixed { 0.0 } else { body.mass })
     }
 
     /// An impulse in N·s at a point, both in assembly coordinates.
@@ -1009,7 +1076,8 @@ pub fn stability(model: &Model, meshes: &[Mesh]) -> Result<Stability> {
 }
 
 /// Lets the assembly settle, pushes its center of mass from the side with an
-/// impulse in N·s and watches for three seconds. Motors stand still.
+/// impulse in N·s and watches for three seconds. Motors stand still and nothing
+/// is bolted down.
 pub fn shove(model: &Model, meshes: &[Mesh], toward: [f64; 2], impulse: f64) -> Result<Shove> {
     ensure!(impulse.is_finite(), "The push needs a finite number.");
     let mut notes = vec![];
@@ -1026,6 +1094,10 @@ pub fn shove(model: &Model, meshes: &[Mesh], toward: [f64; 2], impulse: f64) -> 
     ));
     for l in &mut plan.links {
         l.speed = l.speed.map(|_| 0.0);
+    }
+    // A fixed part is only held for the motion; here it stands on the table.
+    for b in &mut plan.bodies {
+        b.fixed = b.fixed && b.mass <= 0.0;
     }
     let loose: Vec<usize> = (0..plan.bodies.len())
         .filter(|&b| !plan.bodies[b].fixed)

@@ -15,7 +15,7 @@
   },
   "parts": [
     {
-      "id": "clip", "name": "Clip", "material": "petg", "infill": 0.4,
+      "id": "clip", "name": "Clip", "material": "petg", "infill": 40,
       "shape": {
         "op": "fillet", "r": "wall / 5", "edges": ["top", "bottom"], "name": "soft",
         "of": {
