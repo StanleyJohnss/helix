@@ -109,7 +109,7 @@ When Astra has changed an open file since the user last reviewed it, a bar says 
 
 If the user is busy in the panel, `show` adds the tab with a mint dot instead of switching to it.
 
-The six tabs used last keep their views, so switching between them redraws nothing. An older tab drops its view and keeps its place, zoom, sheet, selection and search for the next one. Typed words are saved first. A tab keeps its view while it holds words the file doesn't have, a PDF whose form was clicked or password entered, or a live page that was typed into.
+The twelve tabs used last keep their views, six while the Mac is short of memory, so switching between them redraws nothing. An older tab drops its view and keeps its place, zoom, sheet, selection and search for the next one. One or two empty viewer pages wait loaded, so an older page tab only sends its document. Typed words are saved first. A tab keeps its view while it holds words the file doesn't have, a PDF whose form was clicked or password entered, or a live page that was typed into.
 
 ## Viewer
 

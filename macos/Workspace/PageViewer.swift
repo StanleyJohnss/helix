@@ -8,9 +8,9 @@ final class HelixMediaScheme: NSObject, WKURLSchemeHandler {
     private let viewer: URL?
     private let media: () -> URL?
     /// An image document is served under its own name.
-    private let image: URL?
+    var image: URL?
 
-    init(viewer: URL?, image: URL?, media: @escaping () -> URL?) {
+    init(viewer: URL?, image: URL? = nil, media: @escaping () -> URL?) {
         self.viewer = viewer
         self.image = image
         self.media = media
@@ -94,11 +94,130 @@ final class HelixMediaScheme: NSObject, WKURLSchemeHandler {
 }
 
 private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
-    weak var owner: HelixPageViewer?
+    weak var owner: HelixViewerPage?
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         MainActor.assumeIsolated {
             if let body = message.body as? [String: Any] { owner?.receive(body) }
         }
+    }
+}
+
+/// A web view with the viewer in it. It shows one tab at a time, and can be
+/// emptied to show another without starting a new WebContent process.
+@MainActor final class HelixViewerPage: NSObject, WKNavigationDelegate {
+    let web: WKWebView
+    private let scheme: HelixMediaScheme
+    private weak var owner: HelixPageViewer?
+    /// The script has said it is there since the page was last loaded.
+    private(set) var ready = false
+
+    override init() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let messages = HelixViewerMessages()
+        config.userContentController.add(messages, name: "workspace")
+        weak var page: HelixViewerPage?
+        scheme = HelixMediaScheme(
+            viewer: Bundle.main.resourceURL?.appendingPathComponent("Viewer", isDirectory: true),
+            media: { MainActor.assumeIsolated { page?.owner?.mediaFolder } })
+        config.setURLSchemeHandler(scheme, forURLScheme: "helix-media")
+        web = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 500), configuration: config)
+        super.init()
+        page = self
+        messages.owner = self
+        web.navigationDelegate = self
+        web.setValue(false, forKey: "drawsBackground")
+        web.unregisterDraggedTypes()
+        // Load only once the block list is in place.
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "helix-viewer", encodedContentRuleList: HelixPageContainer.rules) { [weak self] list, _ in
+            guard let self else { return }
+            guard let list else {
+                self.owner?.failed()
+                return
+            }
+            self.web.configuration.userContentController.add(list)
+            self.web.load(URLRequest(url: URL(string: "helix-media://viewer/index.html")!))
+        }
+    }
+
+    func serve(_ owner: HelixPageViewer, label: String, image: URL?) {
+        self.owner = owner
+        scheme.image = image
+        web.underPageBackgroundColor = NSColor(Color.helixSidebar)
+        web.setAccessibilityLabel(label)
+    }
+
+    /// Takes the last tab's document out. Nothing the old page still says is heard.
+    func empty() {
+        owner = nil
+        scheme.image = nil
+        ready = false
+        web.removeFromSuperview()
+        web.setAccessibilityLabel(nil)
+        web.reload()
+    }
+
+    func close() {
+        owner = nil
+        web.configuration.userContentController.removeScriptMessageHandler(forName: "workspace")
+        web.stopLoading()
+        web.removeFromSuperview()
+    }
+
+    func receive(_ message: [String: Any]) {
+        if message.string("type") == "ready" { ready = true }
+        if ready { owner?.receive(message) }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let url = action.request.url
+        decisionHandler(url?.scheme == "helix-media" && url?.host == "viewer" ? .allow : .cancel)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        ready = false
+        owner?.lost()
+        webView.reload()
+    }
+}
+
+/// The page tabs' web views that are not in use, loaded and waiting, so that a
+/// tab opens by sending only its document. One is made ahead; a second stays
+/// when it comes free, because dropping another kind of tab brings none back.
+@MainActor final class HelixViewerPages {
+    private(set) var spares: [HelixViewerPage] = []
+    /// Off while the Mac is short of memory.
+    var keeps = true { didSet { if !keeps { drop() } } }
+    /// The size the last viewer had, so a page is laid out before it is shown.
+    var size = NSSize(width: 400, height: 500)
+    static let limit = 2
+
+    func take() -> HelixViewerPage {
+        guard let index = spares.firstIndex(where: \.ready) ?? spares.indices.last else { return HelixViewerPage() }
+        return spares.remove(at: index)
+    }
+
+    func give(_ page: HelixViewerPage) {
+        guard keeps, page.ready else { return page.close() }
+        // One that has not loaded yet makes way.
+        if spares.count == Self.limit, let index = spares.firstIndex(where: { !$0.ready }) { spares.remove(at: index).close() }
+        guard spares.count < Self.limit else { return page.close() }
+        page.empty()
+        spares.append(page)
+    }
+
+    func prepare() {
+        guard keeps, spares.isEmpty else { return }
+        let page = HelixViewerPage()
+        page.web.setFrameSize(size)
+        spares.append(page)
+    }
+
+    func drop() {
+        spares.forEach { $0.close() }
+        spares = []
     }
 }
 
@@ -120,7 +239,7 @@ struct HelixPageContainer: NSViewRepresentable {
     func makeNSView(context: Context) -> HelixViewerHost { HelixViewerHost() }
 
     func updateNSView(_ host: HelixViewerHost, context: Context) {
-        let page = tab.retained { HelixPageViewer(tab) }
+        let page = tab.retained { HelixPageViewer(tab, pages: workspace.pages) }
         page.workspace = workspace
         page.openLink = openLink
         page.comment = comment
@@ -139,11 +258,11 @@ struct HelixPageContainer: NSViewRepresentable {
     """
 }
 
-/// One web view per tab. It outlives the SwiftUI views so the page keeps its
+/// One viewer per tab. It outlives the SwiftUI views so the page keeps its
 /// scroll, sheet, selection and half typed edit while another tab is shown.
-@MainActor final class HelixPageViewer: NSObject, WKNavigationDelegate, HelixRetainedViewer {
+@MainActor final class HelixPageViewer: NSObject, HelixRetainedViewer {
     /// What an evicted page showed, as the page itself describes it.
-    private struct Saved {
+    struct Saved {
         var page: [String: Any]
         var scale: Double
         var token: Int
@@ -155,7 +274,10 @@ struct HelixPageContainer: NSViewRepresentable {
     var workspace: HelixWorkspace?
     var openLink: (URL) -> Void = { _ in }
     var comment: (HelixSelection) -> Void = { _ in }
-    private var web: WKWebView?
+    private var page: HelixViewerPage?
+    private var web: WKWebView? { page?.web }
+    private let pages: HelixViewerPages
+    var mediaFolder: URL? { tab.mediaFolder }
     private var loaded = false
     private var ready = false
     private var revision = -1
@@ -170,56 +292,40 @@ struct HelixPageContainer: NSViewRepresentable {
 
     private unowned let tab: HelixDocumentTab
 
-    init(_ tab: HelixDocumentTab) {
+    init(_ tab: HelixDocumentTab, pages: HelixViewerPages) {
         self.tab = tab
+        self.pages = pages
         super.init()
         restoring = tab.kept as? Saved
         if let restoring { (scale, token) = (restoring.scale, restoring.token) }
-        let web = make()
-        web.frame = content.bounds
-        web.autoresizingMask = [.width, .height]
-        content.addSubview(web)
-        self.web = web
+        let page = pages.take()
+        self.page = page
+        page.serve(self, label: tab.name, image: tab.kind == .image ? tab.url : nil)
+        content.setFrameSize(pages.size)
+        page.web.frame = content.bounds
+        page.web.autoresizingMask = [.width, .height]
+        content.addSubview(page.web)
         tab.viewer = self
-    }
-
-    private func make() -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        let messages = HelixViewerMessages()
-        messages.owner = self
-        config.userContentController.add(messages, name: "workspace")
-        let scheme = HelixMediaScheme(
-            viewer: Bundle.main.resourceURL?.appendingPathComponent("Viewer", isDirectory: true),
-            image: tab.kind == .image ? tab.url : nil,
-            media: { [weak tab] in MainActor.assumeIsolated { tab?.mediaFolder } })
-        config.setURLSchemeHandler(scheme, forURLScheme: "helix-media")
-        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 500), configuration: config)
-        view.navigationDelegate = self
-        view.underPageBackgroundColor = NSColor(Color.helixSidebar)
-        view.setValue(false, forKey: "drawsBackground")
-        view.unregisterDraggedTypes()
-        view.setAccessibilityLabel(tab.name)
-        // Load only once the block list is in place.
-        WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "helix-viewer", encodedContentRuleList: HelixPageContainer.rules) { [weak self] list, _ in
-            guard let self, let web = self.web else { return }
-            guard let list else {
-                self.tab.notice = "Helix couldn’t prepare the viewer."
-                return
-            }
-            web.configuration.userContentController.add(list)
-            web.load(URLRequest(url: URL(string: "helix-media://viewer/index.html")!))
-        }
-        return view
+        // A page that was waiting has already said so. Hear it once the views are in place.
+        if page.ready { DispatchQueue.main.async { [weak self] in self?.page?.receive(["type": "ready"]) } }
     }
 
     func close() {
-        web?.configuration.userContentController.removeScriptMessageHandler(forName: "workspace")
-        web?.stopLoading()
-        web?.removeFromSuperview()
-        web = nil
+        page?.close()
+        page = nil
     }
+
+    /// Leaves the web view for the next tab.
+    func recycle() {
+        guard let page else { return }
+        pages.size = content.frame.size
+        self.page = nil
+        ready = false
+        pages.give(page)
+    }
+
+    func failed() { tab.notice = "Helix couldn’t prepare the viewer." }
+    func lost() { ready = false }
 
     /// Applies a pending edit and returns once it has arrived. A page that is
     /// stuck must not hold up closing a tab or quitting.
@@ -427,17 +533,6 @@ struct HelixPageContainer: NSViewRepresentable {
     func clearSelection() {
         tab.selection = nil
         call("getSelection().removeAllRanges()", [:])
-    }
-
-    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        let url = action.request.url
-        decisionHandler(url?.scheme == "helix-media" && url?.host == "viewer" ? .allow : .cancel)
-    }
-
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        ready = false
-        webView.reload()
     }
 }
 

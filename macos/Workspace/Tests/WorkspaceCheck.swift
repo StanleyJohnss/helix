@@ -1364,13 +1364,23 @@ private struct Failure: LocalizedError {
         try require(form.page != nil && refused.page != nil, "a tab with words of its own was evicted")
         try require(tabs.filter { $0.page != nil }.count == HelixWorkspace.liveLimit, "kept \(tabs.filter { $0.page != nil }.count)")
         try await wait("views were not released \(gone.map { $0.value != nil }) \(documents.map { $0.value != nil })") {
-            (gone + documents).allSatisfy { $0.value == nil }
+            // A dropped web view is gone, or has been emptied for the next tab.
+            let dropped = Set(evicted.map(\.name))
+            return documents.allSatisfy { $0.value == nil }
+                && gone.allSatisfy { !dropped.contains(($0.value as? WKWebView)?.accessibilityLabel() ?? "") }
+        }
+        let waiting = workspace.pages.spares.map(\.web)
+        try require((1...HelixViewerPages.limit).contains(waiting.count) && waiting.allSatisfy { $0.window == nil },
+                    "\(waiting.count) pages wait")
+        for web in waiting {
+            try await wait("a waiting page kept a document") { (try? await run(web, "return !V.model && !V.view")) as? Bool == true }
         }
         try require(service.changes.contains { "\($0)".contains("unsaved words") },
                     "typed words were lost: \(service.changes)")
 
         workspace.select(read)
         view = try await page(read)
+        try require(waiting.contains(view), "a new web view was made for a returning tab")
         try await Task.sleep(for: .milliseconds(400))
         let state = try await run(view, """
             const field = V.view.field
@@ -1413,6 +1423,16 @@ private struct Failure: LocalizedError {
         try await Task.sleep(for: .milliseconds(400))
         let place = try await run(view, "return V.stage.scrollTop") as? Double ?? -1
         try require(place < 300, "the asked line was scrolled away: \(place)")
+
+        // Short of memory, fewer views stay and none waits.
+        workspace.short(true)
+        try await wait("kept \(tabs.filter { $0.page != nil }.count) while short") {
+            tabs.filter { $0.page != nil && $0 !== form && $0 !== refused }.count <= HelixWorkspace.shortLimit
+                && workspace.pages.spares.isEmpty
+        }
+        workspace.short(false)
+        try await wait("no page waits again") { !workspace.pages.spares.isEmpty }
+        for tab in tabs where tab !== refused { workspace.close(tab, web: []) }
     }
 
     /// Notes and pictures stay whole while the words around them are edited, and are sent by their marks.

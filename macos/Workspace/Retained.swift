@@ -7,6 +7,12 @@ import SwiftUI
     /// What a new viewer needs to look like this one. Nil when this one holds
     /// something that could not be brought back.
     func save() async -> Any?
+    /// Gives up what another tab can use, after `save` and before `close`.
+    func recycle()
+}
+
+extension HelixRetainedViewer {
+    func recycle() {}
 }
 
 /// The place of a tab's viewer in the window. SwiftUI makes a new one on every
@@ -75,6 +81,7 @@ extension HelixDocumentTab {
         await settledEdits()
         guard idle(), page === viewer, held == nil, unsaved == nil else { return false }
         kept = state
+        viewer.recycle()
         viewer.close()
         page = nil
         typing = false
