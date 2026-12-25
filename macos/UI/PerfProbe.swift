@@ -10,6 +10,9 @@ import AppKit
     /// Publishes a streamed delta to the whole window again, to compare.
     static let publishAll = ProcessInfo.processInfo.environment["HELIX_UI_PUBLISH_ALL"] == "1"
 
+    /// Keeps the SwiftUI text for a comparison.
+    nonisolated static let swiftUIText = ProcessInfo.processInfo.environment["HELIX_UI_SWIFTUI_TEXT"] == "1"
+
     struct Mark { let ms: Double, instructions: UInt64 }
     struct Total { var count = 0, ms = 0.0, instructions: UInt64 = 0, bytes = 0 }
 
@@ -99,6 +102,7 @@ import AppKit
     struct Mark {}
     static let emptyTranscript = false
     static let publishAll = false
+    nonisolated static let swiftUIText = false
     @inline(__always) static func mark() -> Mark { Mark() }
     @inline(__always) static func end(_ phase: String, _ mark: Mark, bytes: Int = 0) {}
     @inline(__always) static func time<T>(_ phase: String, bytes: Int = 0, _ work: () throws -> T) rethrows -> T { try work() }

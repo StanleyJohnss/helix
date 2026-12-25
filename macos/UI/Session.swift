@@ -1536,7 +1536,7 @@ struct HelixStreamed<Content: View>: View {
         workspace.thread = { [weak self] in self?.threadID }
         workspace.composing = { [weak self] in
             guard let self, let id = self.threadID, self.drafts[id]?.text.isEmpty == false,
-                  let window = NSApp.mainWindow, window.firstResponder is NSTextView else { return false }
+                  let window = NSApp.mainWindow, (window.firstResponder as? NSTextView)?.isEditable == true else { return false }
             return !workspace.hasFocus(in: window)
         }
         workspace.ask = { [weak self] place, image in Task { await self?.ask(place, image: image) } }

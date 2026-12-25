@@ -742,7 +742,7 @@ struct HelixMessageEditor: NSViewRepresentable {
         draft.focusSeen = draft.focus
         DispatchQueue.main.async {
             // An editor that comes back on its own leaves a search field its keyboard.
-            if needsFocus, !(returned && text.window?.firstResponder is NSTextView) { text.window?.makeFirstResponder(text) }
+            if needsFocus, !(returned && (text.window?.firstResponder as? NSTextView)?.isEditable == true) { text.window?.makeFirstResponder(text) }
             coordinator.measure(text)
         }
     }

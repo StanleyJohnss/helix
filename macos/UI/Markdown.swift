@@ -29,6 +29,8 @@ struct HelixMarkdown: View {
 private struct MarkdownAnswer: View, Equatable {
     @State private var stream = MarkdownStream()
     @State private var flow = MarkdownFlow()
+    @State private var memo = MarkdownNativeMemo()
+    @Environment(\.helixNativeText) private var nativeText
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.helixWindowVisible) private var visible
@@ -60,10 +62,16 @@ private struct MarkdownAnswer: View, Equatable {
                     let part = shelf.shelves.part(.init(row: shelf.row, part: group.id), content: group.content,
                                                   estimate: group.height, after: after[groups.count - 1 - index])
                     HelixShelfPart(shelves: shelf.shelves, part: part) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(group.sections.indices, id: \.self) { group.sections[$0].equatable() }
+                        if let native = group.native {
+                            MarkdownSegmentText(segment: native)
+                        } else {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(group.sections.indices, id: \.self) { group.sections[$0].equatable() }
+                            }
                         }
                     }
+                } else if let native = group.native {
+                    MarkdownSegmentText(segment: native)
                 } else if group.hosted {
                     MarkdownTextGroup(sections: group.sections)
                 } else {
@@ -87,10 +95,12 @@ private struct MarkdownAnswer: View, Equatable {
         let id: Int
         let hosted: Bool
         var sections: [MarkdownSection]
+        var native: MarkdownSegment?
 
-        var height: CGFloat { sections.reduce(0) { $0 + $1.block.height } }
+        var height: CGFloat { native?.height ?? sections.reduce(0) { $0 + $1.block.height } }
         /// The same text in the same type takes the same room.
         var content: Int {
+            if let native { return native.content }
             var hasher = Hasher()
             for section in sections { section.block.sum(into: &hasher) }
             hasher.combine(sections.first?.type)
@@ -103,6 +113,17 @@ private struct MarkdownAnswer: View, Equatable {
     // under the cursor. Keep the leading page and interactive blocks inline.
     // Only extend the last run so streaming preserves IDs and selections.
     private func groups(_ blocks: [MarkdownBlock]) -> [SectionGroup] {
+        // VoiceOver keeps the SwiftUI text, one element for each block.
+        if nativeText && !voiceOver {
+            return memo.segments(blocks, type: type, commentary: commentary).map { segment in
+                let index = segment.blocks.lowerBound
+                if segment.text != nil { return SectionGroup(id: index, hosted: false, sections: [], native: segment) }
+                let drawn = !streaming || index < blocks.count - 1
+                let section = MarkdownSection(block: blocks[index], previous: index > 0 ? blocks[index - 1] : nil,
+                                              type: type, commentary: commentary, drawn: drawn, reveals: [])
+                return SectionGroup(id: index, hosted: false, sections: [section])
+            }
+        }
         let animate = visible && !reduceMotion && !voiceOver
         let reveals = flow.update(blocks, streaming: streaming)
         var groups: [SectionGroup] = []
@@ -166,6 +187,28 @@ private struct MarkdownTextGroup: NSViewControllerRepresentable {
                       context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
         return host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
+    }
+}
+
+/// A native segment with the room above it, which its quote bars cross.
+private struct MarkdownSegmentText: View {
+    let segment: MarkdownSegment
+
+    var body: some View {
+        if let text = segment.text {
+            MarkdownNativeText(text: text)
+                .padding(.top, segment.gap)
+                .overlay(alignment: .topLeading) {
+                    if segment.continuedQuotes > 0 {
+                        HStack(spacing: 11) {
+                            ForEach(0..<segment.continuedQuotes, id: \.self) { _ in
+                                Rectangle().fill(Color.helixControl.opacity(0.55)).frame(width: 3, height: segment.gap)
+                            }
+                        }
+                        .accessibilityHidden(true)
+                    }
+                }
+        }
     }
 }
 
@@ -337,27 +380,24 @@ struct HelixCodeBlock: View {
     @Environment(\.helixType) private var type
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.helixShelfPart) private var part
+    @Environment(\.helixNativeText) private var nativeText
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var wrap = false
     let language: String
     let source: String
     let reveals: [MarkdownReveal]
 
     var body: some View {
-        let highlighted = contrast == .increased ? AttributedString(source) :
-            MarkdownSyntax.highlight(source, language: language)
-        let code = MarkdownInk(content: highlighted, ink: .helixConversation, reveals: reveals)
-            .font(type.code(type.monoSize))
-            .foregroundStyle(Color.helixConversation)
-            .lineSpacing(4)
-            .textSelection(.enabled)
-            .padding(.horizontal, 14).padding(.top, 2).padding(.bottom, 14)
+        // Highlight once for both ways of fitting.
+        let code = CodeText(language: language, source: source, reveals: reveals, type: type,
+                            highlighted: contrast != .increased, native: nativeText && !voiceOver)
         ViewThatFits(in: .horizontal) {
-            panel(overflow: false) { code.fixedSize() }
+            panel(overflow: false) { code.view(wraps: false).fixedSize() }
             panel(overflow: true) {
                 if wrap {
-                    code.fixedSize(horizontal: false, vertical: true)
+                    code.view(wraps: true).fixedSize(horizontal: false, vertical: true)
                 } else {
-                    ScrollView(.horizontal) { code.fixedSize() }
+                    ScrollView(.horizontal) { code.view(wraps: false).fixedSize() }
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -365,6 +405,37 @@ struct HelixCodeBlock: View {
         .background(Color.helixPanel, in: HelixShape(12))
         .overlay(HelixShape(12).strokeBorder(Color.helixFrame, lineWidth: HelixStyle.current.frame / 2))
         .overlay { HelixFrameMark() }
+    }
+
+    @MainActor private struct CodeText {
+        private let attributed: NSAttributedString?
+        private let ink: AttributedString
+        private let reveals: [MarkdownReveal]
+        private let type: HelixTypography
+
+        init(language: String, source: String, reveals: [MarkdownReveal], type: HelixTypography, highlighted: Bool,
+             native: Bool) {
+            attributed = native ? MarkdownNative.code(source, language: language, type: type, highlighted: highlighted) : nil
+            ink = native ? AttributedString() : highlighted ? MarkdownSyntax.highlight(source, language: language)
+                : AttributedString(source)
+            self.reveals = reveals
+            self.type = type
+        }
+
+        @ViewBuilder func view(wraps: Bool) -> some View {
+            Group {
+                if let attributed {
+                    MarkdownNativeText(text: attributed, wraps: wraps)
+                } else {
+                    MarkdownInk(content: ink, ink: .helixConversation, reveals: reveals)
+                        .font(type.code(type.monoSize))
+                        .foregroundStyle(Color.helixConversation)
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.horizontal, 14).padding(.top, 2).padding(.bottom, 14)
+        }
     }
 
     private func panel(overflow: Bool, @ViewBuilder code: () -> some View) -> some View {

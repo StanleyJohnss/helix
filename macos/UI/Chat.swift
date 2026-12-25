@@ -1461,7 +1461,7 @@ struct HelixScrollMonitor: NSViewRepresentable {
                 // Home, Page Up, End, Page Down, and Space and the arrows in the transcript.
                 if [115, 116, 119, 121].contains(event.keyCode) { return true }
                 guard [49, 125, 126].contains(event.keyCode), let scroll = enclosingScrollView,
-                      let focus = window?.firstResponder as? NSView, !(focus is NSText) else { return false }
+                      let focus = window?.firstResponder as? NSView, (focus as? NSText)?.isEditable != true else { return false }
                 return focus.isDescendant(of: scroll)
             case .leftMouseDown, .leftMouseDragged, .leftMouseUp, .periodic:
                 guard let bar = enclosingScrollView?.verticalScroller, let window else { return false }

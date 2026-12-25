@@ -1,9 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Prose and code as AppKit text (TextKit 2), laid out like the SwiftUI blocks.
-/// The app does not use this yet; `Tests/check-native-markdown.sh` compares it
-/// with the SwiftUI renderer.
+/// Prose and code as AppKit text (TextKit 2), laid out like the SwiftUI blocks,
+/// which VoiceOver still gets. `Tests/check-native-markdown.sh` compares them.
 extension MarkdownBlock {
     /// The room above a block that follows another.
     func gap(after previous: MarkdownBlock?, type: HelixTypography) -> CGFloat {
@@ -34,73 +33,89 @@ struct MarkdownNativeQuote: Hashable {
     let gap: CGFloat
 }
 
-/// One run of blocks that one view draws. The others stay SwiftUI.
+/// One run of blocks that one view draws, or one block that stays SwiftUI.
 struct MarkdownSegment {
-    enum Content {
-        case text(NSAttributedString)
-        case code(language: String, source: String)
-        case hosted
-    }
-
     /// Indices into the parsed blocks.
-    var blocks: Range<Int>
-    var content: Content
-    /// The room above, outside the segment's own view.
+    let blocks: Range<Int>
+    /// Nil for a hosted block.
+    let text: NSAttributedString?
+    /// The room above a native segment, outside its view.
     let gap: CGFloat
+    /// Quote bars that reach up through that room.
+    let continuedQuotes: Int
+    /// About how tall it is, before anything is laid out.
+    let height: CGFloat
+    /// The same text in the same type takes the same room.
+    let content: Int
 }
 
 @MainActor enum MarkdownNative {
     /// Short segments stay cheap to lay out again and still select across blocks.
     static let segmentBlocks = 6
 
-    static func draws(_ block: MarkdownBlock) -> Bool {
+    static func draws(_ block: MarkdownBlock, type: HelixTypography) -> Bool {
         guard block.nesting.callout == nil, block.nesting.marker != "☑", block.nesting.marker != "☐" else { return false }
         switch block.kind {
-        case .paragraph, .heading: return true
-        case .code(let language): return block.nesting.quoteIDs.isEmpty && block.nesting.listDepth == 0 &&
-            MarkdownFigure.diagram(language, block.text) == nil
-        case .divider, .table, .formula: return false
+        case .paragraph: return true
+        // TextKit cannot place a face that carries its own leading where SwiftUI does.
+        case .heading(let level):
+            return face(type, type.size + [6, 4, 2, 1, 0, 0][min(5, max(0, level - 1))], heading: true).leading == 0
+        case .code, .divider, .table, .formula: return false
         }
     }
 
-    static func segments(_ blocks: [MarkdownBlock], type: HelixTypography, commentary: Bool = false) -> [MarkdownSegment] {
-        var result: [MarkdownSegment] = []
-        var text: NSMutableAttributedString?
-        var first = 0
-        func finish(_ end: Int) {
-            guard let current = text else { return }
-            let previous = first > 0 ? blocks[first - 1] : nil
-            result.append(MarkdownSegment(blocks: first..<end, content: .text(current),
-                                          gap: blocks[first].gap(after: previous, type: type)))
-            text = nil
-        }
+    /// Which blocks share a view. A boundary depends only on the blocks before
+    /// it, so a growing answer keeps the views it has.
+    static func ranges(_ blocks: [MarkdownBlock], type: HelixTypography) -> [(blocks: Range<Int>, native: Bool)] {
+        var result: [(Range<Int>, Bool)] = []
+        var first: Int?
         for (index, block) in blocks.enumerated() {
-            let previous = index > 0 ? blocks[index - 1] : nil
-            guard draws(block) else {
-                finish(index)
-                result.append(MarkdownSegment(blocks: index..<index + 1, content: .hosted,
-                                              gap: block.gap(after: previous, type: type)))
-                continue
-            }
-            if case .code(let language) = block.kind {
-                finish(index)
-                result.append(MarkdownSegment(blocks: index..<index + 1, content: .code(language: language, source: block.text),
-                                              gap: block.gap(after: previous, type: type)))
+            guard draws(block, type: type) else {
+                if let start = first { result.append((start..<index, true)) }
+                first = nil
+                result.append((index..<index + 1, false))
                 continue
             }
             // A quote's bar is drawn by one view, so a segment ends outside a quote.
-            if text != nil, index - first >= segmentBlocks, block.continuedQuotes(from: previous) == 0 { finish(index) }
-            if let current = text {
-                current.append(NSAttributedString(string: "\n", attributes: current.attributes(at: current.length - 1, effectiveRange: nil)))
-                current.append(paragraph(block, previous: previous, gap: block.gap(after: previous, type: type),
-                                         type: type, commentary: commentary))
-            } else {
-                first = index
-                text = paragraph(block, previous: previous, gap: 0, type: type, commentary: commentary)
+            if let start = first, index - start >= segmentBlocks,
+               block.continuedQuotes(from: blocks[index - 1]) == 0 {
+                result.append((start..<index, true))
+                first = nil
+            }
+            if first == nil { first = index }
+        }
+        if let start = first { result.append((start..<blocks.count, true)) }
+        return result
+    }
+
+    static func segment(_ blocks: [MarkdownBlock], _ range: Range<Int>, native: Bool, type: HelixTypography,
+                        commentary: Bool) -> MarkdownSegment {
+        let first = range.lowerBound, previous = first > 0 ? blocks[first - 1] : nil
+        var text: NSMutableAttributedString?
+        if native {
+            for index in range {
+                let block = blocks[index], above = index > 0 ? blocks[index - 1] : nil
+                let gap = index == first ? 0 : block.gap(after: above, type: type)
+                let next = paragraph(block, previous: above, gap: gap, type: type, commentary: commentary)
+                if let text {
+                    text.append(NSAttributedString(string: "\n", attributes: text.attributes(at: text.length - 1, effectiveRange: nil)))
+                    text.append(next)
+                } else {
+                    text = next
+                }
             }
         }
-        finish(blocks.count)
-        return result
+        var hasher = Hasher()
+        var height: CGFloat = 0
+        for block in blocks[range] {
+            block.sum(into: &hasher)
+            height += block.height
+        }
+        hasher.combine(type)
+        return MarkdownSegment(blocks: range, text: text,
+                               gap: native ? blocks[first].gap(after: previous, type: type) : 0,
+                               continuedQuotes: native ? min(3, blocks[first].continuedQuotes(from: previous)) : 0,
+                               height: height, content: hasher.finalize())
     }
 
     private static var lineHeights: [NSFont: CGFloat] = [:]
@@ -165,12 +180,6 @@ struct MarkdownSegment {
         style.lineSpacing = heading ? 3 : type.leading
         // TextKit 2 also puts a paragraph's own line spacing above its first line.
         if previous != nil { style.paragraphSpacingBefore = max(0, gap - style.lineSpacing) }
-        // A theme's face can carry leading that SwiftUI leaves out.
-        if base.leading > 0 {
-            // TextKit 2 adds the leading to whatever height is set.
-            style.minimumLineHeight = lineHeight(base) - base.leading
-            style.maximumLineHeight = style.minimumLineHeight
-        }
         // SwiftUI does not leave a last word alone on a line.
         style.lineBreakStrategy = .standard
         let nesting = block.nesting
@@ -224,8 +233,6 @@ struct MarkdownSegment {
         if result.length == 0 { result.append(NSAttributedString(string: " ", attributes: [.font: base])) }
         let all = NSRange(location: 0, length: result.length)
         result.addAttribute(.paragraphStyle, value: style, range: all)
-        // A fixed line height leaves the glyphs a leading too high.
-        if base.leading > 0 { result.addAttribute(.baselineOffset, value: -base.leading, range: all) }
         if quotes > 0 {
             result.addAttribute(.helixQuote, value: MarkdownNativeQuote(depth: quotes, continued: block.continuedQuotes(from: previous),
                                                                         gap: gap), range: all)
@@ -256,11 +263,46 @@ struct MarkdownSegment {
     }
 }
 
-/// Selectable text that is as tall as its layout at the width it is given.
-final class MarkdownTextView: NSTextView {
-    private(set) var content = NSAttributedString()
+/// The segments of one answer. A streamed update converts only those whose
+/// blocks changed, which is normally the last.
+@MainActor final class MarkdownNativeMemo {
+    private var blocks: [MarkdownBlock] = []
+    private var segments: [MarkdownSegment] = []
+    private var type: HelixTypography?
+    private var commentary = false
 
-    static func make(wraps: Bool = true) -> MarkdownTextView {
+    func segments(_ next: [MarkdownBlock], type: HelixTypography, commentary: Bool) -> [MarkdownSegment] {
+        let same = type == self.type && commentary == self.commentary
+        var old = 0
+        let result = MarkdownNative.ranges(next, type: type).map { range, native in
+            while old < segments.count, segments[old].blocks.lowerBound < range.lowerBound { old += 1 }
+            // The block above decides the room over the first one.
+            if same, old < segments.count, segments[old].blocks == range, (segments[old].text != nil) == native {
+                let from = max(0, range.lowerBound - 1)
+                if blocks[from..<range.upperBound] == next[from..<range.upperBound] { return segments[old] }
+            }
+            return HelixPerf.time("convert") {
+                MarkdownNative.segment(next, range, native: native, type: type, commentary: commentary)
+            }
+        }
+        (blocks, segments, self.type, self.commentary) = (next, result, type, commentary)
+        return result
+    }
+}
+
+/// Selectable text that is as tall as its layout at the width it is given.
+final class MarkdownTextView: NSTextView, NSTextViewDelegate {
+    /// Where the window sends a clicked link.
+    var open: OpenURLAction?
+    private(set) var wraps = true
+    /// The text container holds its storage weakly.
+    private var contentStorage: NSTextContentStorage?
+    private var heights: [CGFloat: CGFloat] = [:]
+    private var longest: CGFloat?
+
+    private static let unbounded: CGFloat = 100_000
+
+    static func make() -> MarkdownTextView {
         let container = NSTextContainer(size: NSSize(width: 0, height: 0))
         container.lineFragmentPadding = 0
         container.widthTracksTextView = false
@@ -270,6 +312,7 @@ final class MarkdownTextView: NSTextView {
         storage.addTextLayoutManager(layout)
         let view = MarkdownTextView(frame: .zero, textContainer: container)
         view.contentStorage = storage
+        view.delegate = view
         view.isEditable = false
         view.drawsBackground = false
         view.textContainerInset = .zero
@@ -279,12 +322,14 @@ final class MarkdownTextView: NSTextView {
         return view
     }
 
-    /// The text container holds its storage weakly.
-    private var contentStorage: NSTextContentStorage?
-
-    /// Replaces only what changed, so a growing answer lays out only its end.
-    func show(_ next: NSAttributedString) {
-        guard let storage = textContentStorage, let text = storage.textStorage else { return }
+    /// Replaces only what changed, so a growing answer lays out only its end
+    /// and a selection above it stays.
+    func show(_ next: NSAttributedString, wraps: Bool = true) {
+        if wraps != self.wraps {
+            self.wraps = wraps
+            heights = [:]
+        }
+        guard let storage = textContentStorage, let text = storage.textStorage, !text.isEqual(to: next) else { return }
         var same = 0
         let limit = min(text.length, next.length)
         let old = text.string as NSString, new = next.string as NSString
@@ -297,44 +342,92 @@ final class MarkdownTextView: NSTextView {
             while same < end, old.character(at: same) == new.character(at: same) { same += 1 }
             if same < end { break }
         }
-        content = next
-        guard same < text.length || same < next.length else { return }
+        heights = [:]
+        longest = nil
+        let selected = selectedRange()
         storage.performEditingTransaction {
             text.replaceCharacters(in: NSRange(location: same, length: text.length - same),
                                    with: next.attributedSubstring(from: NSRange(location: same, length: next.length - same)))
         }
+        if selected.length > 0, NSMaxRange(selected) <= text.length { setSelectedRange(selected) }
     }
 
-    /// Lays out at the width and returns the height.
-    @discardableResult
-    func fit(width: CGFloat) -> CGFloat {
-        guard let container = textContainer, let layout = textLayoutManager else { return 0 }
+    private func lay(_ width: CGFloat) -> NSTextLayoutManager? {
+        guard let container = textContainer, let layout = textLayoutManager else { return nil }
         if container.size.width != width { container.size = NSSize(width: width, height: 0) }
         layout.ensureLayout(for: layout.documentRange)
+        return layout
+    }
+
+    /// The height of the whole text at a width.
+    func height(width: CGFloat) -> CGFloat {
+        let width = wraps ? width : Self.unbounded
+        if let known = heights[width] { return known }
         var bottom: CGFloat = 0
-        layout.enumerateTextLayoutFragments(from: layout.documentRange.endLocation, options: [.reverse, .ensuresLayout]) { fragment in
-            guard let line = fragment.textLineFragments.last else { return false }
-            bottom = fragment.layoutFragmentFrame.minY + line.typographicBounds.maxY
-            return false
+        if let layout = lay(width) {
+            layout.enumerateTextLayoutFragments(from: layout.documentRange.endLocation, options: [.reverse, .ensuresLayout]) { fragment in
+                guard let line = fragment.textLineFragments.last else { return false }
+                bottom = fragment.layoutFragmentFrame.minY + line.typographicBounds.maxY
+                return false
+            }
         }
-        let height = ceil(bottom)
-        setFrameSize(NSSize(width: width, height: height))
-        return height
+        if heights.count > 8 { heights = [:] }
+        heights[width] = ceil(bottom)
+        return ceil(bottom)
+    }
+
+    /// The width of the longest line when nothing wraps it.
+    var naturalWidth: CGFloat {
+        if let longest { return longest }
+        let width = ceil(lines(at: Self.unbounded).map(\.width).max() ?? 0)
+        longest = width
+        return width
     }
 
     /// The lines as laid out: the text of each and how wide it is.
-    var lines: [(text: String, width: CGFloat, y: CGFloat, height: CGFloat)] {
-        guard let layout = textLayoutManager else { return [] }
-        var result: [(String, CGFloat, CGFloat, CGFloat)] = []
+    func lines(at width: CGFloat) -> [(text: String, width: CGFloat)] {
+        var result: [(String, CGFloat)] = []
+        guard let layout = lay(width) else { return result }
         layout.enumerateTextLayoutFragments(from: layout.documentRange.location, options: [.ensuresLayout]) { fragment in
             for line in fragment.textLineFragments {
                 let text = (line.attributedString.string as NSString).substring(with: line.characterRange)
-                result.append((text, line.typographicBounds.width,
-                               fragment.layoutFragmentFrame.minY + line.typographicBounds.minY, line.typographicBounds.height))
+                result.append((text, line.typographicBounds.width))
             }
             return true
         }
         return result
+    }
+
+    override func setFrameSize(_ size: NSSize) {
+        super.setFrameSize(size)
+        // Measuring at other widths leaves the container at the last one asked.
+        let width = wraps ? size.width : Self.unbounded
+        if width > 0, textContainer?.size.width != width { _ = lay(width) }
+    }
+
+    override func layout() {
+        super.layout()
+        let width = wraps ? bounds.width : Self.unbounded
+        if width > 0, textContainer?.size.width != width { _ = lay(width) }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        guard let layout = textLayoutManager else { return }
+        layout.invalidateRenderingAttributes(for: layout.documentRange)
+        needsDisplay = true
+    }
+
+    /// One selection at a time, as in SwiftUI text.
+    override func resignFirstResponder() -> Bool {
+        setSelectedRange(NSRange(location: selectedRange().location, length: 0))
+        return super.resignFirstResponder()
+    }
+
+    func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+        guard let open, let url = link as? URL else { return false }
+        open(url)
+        return true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -359,174 +452,49 @@ final class MarkdownTextView: NSTextView {
         }
     }
 
-    /// The clipboard gets ordinary line breaks.
+    /// The clipboard gets ordinary line breaks and list markers.
     var copyText: String {
         let range = selectedRange()
         let text = range.length > 0 ? (string as NSString).substring(with: range) : string
-        return text.replacingOccurrences(of: "\u{2028}", with: "\n")
+        return text.components(separatedBy: "\n").map { line in
+            line.hasPrefix("\t") ? String(line.dropFirst()).replacingOccurrences(of: "\t", with: " ") : line
+        }.joined(separator: "\n").replacingOccurrences(of: "\u{2028}", with: "\n")
     }
 
-    override func copy(_ sender: Any?) {
-        guard selectedRange().length > 0 else { return }
-        HelixFormat.copy(copyText)
-    }
-}
+    override var writablePasteboardTypes: [NSPasteboard.PasteboardType] { [.string] }
 
-/// A code block's panel: its name, Copy and Wrap, and lines that scroll or wrap.
-final class MarkdownCodeView: NSView {
-    private let name = NSTextField(labelWithString: "")
-    private let copyButton = NSButton()
-    private let wrapButton = NSButton()
-    private let scroll = HorizontalScrollView()
-    let text = MarkdownTextView.make()
-    private var source = ""
-    private var wraps = false
-
-    /// Vertical wheel events belong to the transcript.
-    private final class HorizontalScrollView: NSScrollView {
-        override func scrollWheel(with event: NSEvent) {
-            if abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) { super.scrollWheel(with: event) }
-            else { nextResponder?.scrollWheel(with: event) }
-        }
-    }
-
-    override var isFlipped: Bool { true }
-
-    init() {
-        super.init(frame: .zero)
-        name.font = .systemFont(ofSize: 12, weight: .medium)
-        name.textColor = NSColor(Color.helixOutput)
-        name.lineBreakMode = .byTruncatingTail
-        for (button, symbol, label, action) in [(copyButton, "doc.on.doc", "Copy code", #selector(copySource)),
-                                                (wrapButton, "return", "Wrap long lines", #selector(toggleWrap))] {
-            // The same glyph as the SwiftUI button.
-            let glyph = ImageRenderer(content: HelixGlyph(symbol, size: 14))
-            glyph.scale = 2
-            button.image = glyph.nsImage
-            button.image?.isTemplate = true
-            button.imageScaling = .scaleNone
-            button.isBordered = false
-            button.contentTintColor = NSColor(Color.helixOutput)
-            button.target = self
-            button.action = action
-            button.toolTip = label
-            button.setAccessibilityLabel(label)
-        }
-        scroll.drawsBackground = false
-        scroll.hasHorizontalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.scrollerStyle = .overlay
-        scroll.verticalScrollElasticity = .none
-        scroll.documentView = text
-        [name, copyButton, wrapButton, scroll].forEach(addSubview)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func show(language: String, source: String, type: HelixTypography) {
-        self.source = source
-        name.stringValue = language.isEmpty ? "Code" : language
-        text.show(MarkdownNative.code(source, language: language, type: type))
-        needsDisplay = true
-    }
-
-    @discardableResult
-    func fit(width: CGFloat) -> CGFloat {
-        text.fit(width: 1_000_000)
-        let longest = ceil(text.lines.map(\.width).max() ?? 0)
-        let overflow = longest + 28 > width
-        let inner = wraps && overflow ? width - 28 : max(longest, width - 28)
-        let height = text.fit(width: inner)
-        name.frame = NSRect(x: 14, y: 9, width: max(0, width - 14 - 72), height: 16)
-        copyButton.frame = NSRect(x: width - 8 - 24, y: 5, width: 24, height: 24)
-        wrapButton.frame = NSRect(x: width - 8 - 52, y: 5, width: 24, height: 24)
-        wrapButton.isHidden = !overflow
-        text.setFrameOrigin(.zero)
-        scroll.frame = NSRect(x: 14, y: 36, width: width - 28, height: height)
-        let total = 36 + height + 14
-        setFrameSize(NSSize(width: width, height: total))
-        return total
-    }
-
-    @objc private func copySource() { HelixFormat.copy(source) }
-
-    @objc private func toggleWrap() {
-        wraps.toggle()
-        fit(width: bounds.width)
-        (superview as? MarkdownNativeView)?.invalidate()
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(cgPath: HelixShape(12).path(in: bounds).cgPath)
-        NSColor(Color.helixPanel).setFill()
-        path.fill()
-        let line = HelixStyle.current.frame / 2
-        NSColor(Color.helixFrame).setStroke()
-        let border = NSBezierPath(cgPath: HelixShape(12).inset(by: line / 2).path(in: bounds).cgPath)
-        border.lineWidth = line
-        border.stroke()
+    override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        guard type == .string else { return super.writeSelection(to: pasteboard, type: type) }
+        return pasteboard.setString(copyText, forType: type)
     }
 }
 
-/// The segments of one answer, stacked. Hosted blocks are supplied by the caller.
-final class MarkdownNativeView: NSView {
-    private var views: [NSView] = []
-    private var segments: [MarkdownSegment] = []
-    private var width: CGFloat = 0
-    var hosted: (Range<Int>) -> NSView = { _ in NSView() }
-    var resized: () -> Void = {}
+/// One segment, or one code block, inside SwiftUI.
+struct MarkdownNativeText: NSViewRepresentable {
+    let text: NSAttributedString
+    var wraps = true
 
-    override var isFlipped: Bool { true }
+    func makeNSView(context: Context) -> MarkdownTextView { MarkdownTextView.make() }
 
-    func show(_ next: [MarkdownSegment], type: HelixTypography) {
-        for (index, segment) in next.enumerated() {
-            let view: NSView
-            switch segment.content {
-            case .text(let text):
-                let existing = index < views.count ? views[index] as? MarkdownTextView : nil
-                let target = existing ?? MarkdownTextView.make()
-                target.show(text)
-                view = target
-            case .code(let language, let source):
-                let existing = index < views.count ? views[index] as? MarkdownCodeView : nil
-                let target = existing ?? MarkdownCodeView()
-                target.show(language: language, source: source, type: type)
-                view = target
-            case .hosted:
-                view = hosted(segment.blocks)
-            }
-            if index == views.count {
-                views.append(view)
-                addSubview(view)
-            } else if views[index] !== view {
-                replaceSubview(views[index], with: view)
-                views[index] = view
-            }
+    func updateNSView(_ view: MarkdownTextView, context: Context) {
+        view.open = context.environment.openURL
+        view.show(text, wraps: wraps)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView view: MarkdownTextView, context: Context) -> CGSize? {
+        view.show(text, wraps: wraps)
+        guard wraps else {
+            let width = view.naturalWidth
+            return CGSize(width: width, height: view.height(width: width))
         }
-        while views.count > next.count { views.removeLast().removeFromSuperview() }
-        segments = next
+        var width = proposal.width ?? .infinity
+        if !width.isFinite { width = view.naturalWidth }
+        guard width >= 1 else { return CGSize(width: 0, height: 0) }
+        return CGSize(width: width, height: view.height(width: width))
     }
+}
 
-    func invalidate() {
-        fit(width: width)
-        resized()
-    }
-
-    @discardableResult
-    func fit(width: CGFloat) -> CGFloat {
-        self.width = width
-        var y: CGFloat = 0
-        for (segment, view) in zip(segments, views) {
-            y += segment.gap
-            let height: CGFloat = switch view {
-            case let text as MarkdownTextView: text.fit(width: width)
-            case let code as MarkdownCodeView: code.fit(width: width)
-            default: view.fittingSize.height
-            }
-            view.setFrameOrigin(NSPoint(x: 0, y: y))
-            y += height
-        }
-        setFrameSize(NSSize(width: width, height: y))
-        return y
-    }
+extension EnvironmentValues {
+    /// Off where the SwiftUI renderer is the one being compared.
+    @Entry var helixNativeText: Bool = !HelixPerf.swiftUIText
 }

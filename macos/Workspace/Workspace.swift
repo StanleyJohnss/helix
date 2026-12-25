@@ -426,7 +426,7 @@ final class HelixCommentDraft {
         if let view = window.firstResponder as? NSView {
             let frame = anchor.convert(view.bounds, from: view)
             if anchor.bounds.insetBy(dx: -1, dy: -1).contains(frame) { return true }
-            if view is NSText { return false }
+            if (view as? NSText)?.isEditable == true { return false }
         }
         return clickedInside
     }

@@ -410,7 +410,7 @@ struct HelixEscapeKey: NSViewRepresentable {
             let front = window?.isKeyWindow == true
             #endif
             guard event.type == .keyDown, event.keyCode == 53, let action, let window, front,
-                  window.attachedSheet == nil, !(window.firstResponder is NSTextView),
+                  window.attachedSheet == nil, (window.firstResponder as? NSTextView)?.isEditable != true,
                   !HelixBrowserBroker.shared.hasBrowserFocus(in: window),
                   !HelixBrowserBroker.shared.workspace.hasFocus(in: window),
                   // Escape closes an open popover first.

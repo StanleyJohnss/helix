@@ -40,6 +40,7 @@ import SwiftUI
         if arguments.contains("--bench") { return bench() }
         verifyContents()
         verifyGeometry(verbose: arguments.contains("--verbose"))
+        verifyBaselines()
     }
 
     static func fail(_ message: String) -> Never {
@@ -54,30 +55,51 @@ import SwiftUI
         return type.themed(style)
     }
 
-    static func swiftUI(_ source: String, _ type: HelixTypography, _ width: CGFloat) -> CGFloat {
-        let view = HelixMarkdown(text: source, citations: [], showsCopyButton: false).environment(\.helixType, type)
-        let host = NSHostingController(rootView: view.frame(width: width))
+    static func answer(_ source: String, _ type: HelixTypography, _ width: CGFloat, native: Bool,
+                       streaming: Bool = false) -> AnyView {
+        AnyView(HelixMarkdown(text: source, citations: [], streaming: streaming, showsCopyButton: false)
+            .environment(\.helixType, type).environment(\.helixNativeText, native).tint(.helixMint)
+            .frame(width: width, alignment: .topLeading))
+    }
+
+    static func height(_ source: String, _ type: HelixTypography, _ width: CGFloat, native: Bool) -> CGFloat {
+        let host = NSHostingController(rootView: answer(source, type, width, native: native))
         return host.sizeThatFits(in: CGSize(width: width, height: 100_000)).height
     }
 
-    static func native(_ source: String, _ type: HelixTypography, _ width: CGFloat) -> MarkdownNativeView {
-        let view = MarkdownNativeView()
-        view.show(MarkdownNative.segments(HelixMarkdown.parse(source), type: type), type: type)
-        view.fit(width: width)
-        return view
+    /// The answer in a window, so that its text views exist.
+    static func hosted(_ source: String, _ type: HelixTypography, _ width: CGFloat, native: Bool = true,
+                       streaming: Bool = false) -> (host: NSHostingView<AnyView>, window: NSWindow) {
+        let host = NSHostingView(rootView: answer(source, type, width, native: native, streaming: streaming))
+        host.frame = NSRect(origin: .zero, size: NSSize(width: width, height: 800))
+        let window = window(host, host.frame.size)
+        settle(host)
+        return (host, window)
+    }
+
+    static func settle(_ host: NSHostingView<AnyView>) {
+        host.layoutSubtreeIfNeeded()
+        let height = host.fittingSize.height
+        if height != host.frame.height { host.window?.setContentSize(NSSize(width: host.frame.width, height: height)) }
+        host.layoutSubtreeIfNeeded()
     }
 
     static func views<T: NSView>(_ view: NSView, _: T.Type) -> [T] {
         (view as? T).map { [$0] } ?? view.subviews.flatMap { views($0, T.self) }
     }
 
+    /// From the top of the answer down.
+    static func texts(_ view: NSView) -> [MarkdownTextView] {
+        views(view, MarkdownTextView.self).sorted { $0.convert(NSPoint.zero, to: view).y < $1.convert(NSPoint.zero, to: view).y }
+    }
+
     static func verifyContents() {
         let type = typography(14)
         let source = "A [link](https://example.org/a) and `Sources/App.swift` here.\nSecond line.\n\n1. One\n2. Two\n\n```swift\nlet a = 1\n```"
-        let view = native(source, type, 650)
-        let texts = views(view, MarkdownTextView.self)
+        let view = hosted(source, type, 650)
+        let found = texts(view.host)
         var links: [String] = []
-        for text in texts {
+        for text in found {
             let storage = text.textStorage!
             storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
                 if let url = value as? URL { links.append(url.absoluteString) }
@@ -86,24 +108,30 @@ import SwiftUI
         }
         let parsed = HelixMarkdown.parse(source).flatMap { $0.content.runs.compactMap { $0.link?.absoluteString } }
         guard links == parsed, links.count >= 1 else { fail("Links differ: \(links) and \(parsed)") }
-        guard texts.first?.copyText == "A link and Sources/App.swift here.\nSecond line.\n\t1.\tOne\n\t2.\tTwo" else {
-            fail("Copied text differs: \(texts.first?.copyText.debugDescription ?? "none")")
+        guard found.first?.copyText == "A link and Sources/App.swift here.\nSecond line.\n1. One\n2. Two" else {
+            fail("Copied text differs: \(found.first?.copyText.debugDescription ?? "none")")
         }
-        guard texts.last?.string == "let a = 1" else { fail("Code differs.") }
-        // Growing text ends as if it had been laid out at once.
+        guard found.last?.string == "let a = 1" else { fail("Code differs.") }
+        // Growing text ends as if it had been laid out at once, and keeps a selection.
         let type16 = typography(16)
         let whole = samples.first { $0.0 == "document" }!.1
-        let grown = MarkdownNativeView()
-        for end in stride(from: 20, through: whole.count + 19, by: 20).map({ $0 }) {
-            grown.show(MarkdownNative.segments(HelixMarkdown.parse(String(whole.prefix(end)), streaming: true), type: type16), type: type16)
-            grown.fit(width: 650)
+        let grown = hosted(String(whole.prefix(60)), type16, 650, streaming: true)
+        guard let first = texts(grown.host).first else { fail("No native text.") }
+        first.setSelectedRange(NSRange(location: 2, length: 7))
+        for end in stride(from: 80, through: whole.count + 19, by: 20) {
+            grown.host.rootView = answer(String(whole.prefix(end)), type16, 650, native: true, streaming: true)
+            settle(grown.host)
         }
-        grown.show(MarkdownNative.segments(HelixMarkdown.parse(whole), type: type16), type: type16)
-        let fresh = native(whole, type16, 650)
-        guard abs(grown.fit(width: 650) - fresh.frame.height) < 0.5 else {
-            fail("A grown answer is \(grown.frame.height) pt tall, a fresh one \(fresh.frame.height).")
+        grown.host.rootView = answer(whole, type16, 650, native: true)
+        settle(grown.host)
+        guard texts(grown.host).first === first, first.selectedRange() == NSRange(location: 2, length: 7) else {
+            fail("The selection was lost while the answer grew: \(first.selectedRange()).")
         }
-        print("native markdown: links, copied text and growth ok")
+        let fresh = hosted(whole, type16, 650)
+        guard abs(grown.host.fittingSize.height - fresh.host.fittingSize.height) < 0.5 else {
+            fail("A grown answer is \(grown.host.fittingSize.height) pt tall, a fresh one \(fresh.host.fittingSize.height).")
+        }
+        print("native markdown: links, copied text, growth and selection ok")
     }
 
     // MARK: Geometry
@@ -146,20 +174,18 @@ import SwiftUI
                 let type = typography(size, style)
                 for width in widths {
                     for (name, source) in samples {
-                        let a = swiftUI(source, type, width)
-                        let view = native(source, type, width)
-                        let b = view.frame.height
+                        let a = height(source, type, width, native: false)
+                        let b = height(source, type, width, native: true)
                         let delta = b - a
                         total += 1
                         if abs(delta) <= 0.5 { exact += 1 }
                         if abs(delta) <= 2 { near += 1 }
                         if abs(delta) > abs(worst[name]?.0 ?? 0) { worst[name] = (delta, "\(style.id) \(size) pt \(Int(width)): \(a) swiftui, \(b) native") }
                         if verbose && style.id == "instrument" && size == 14 && width == 650 { print("  \(name): swiftui \(a) native \(b)") }
-                        for (segment, text) in zip(MarkdownNative.segments(HelixMarkdown.parse(source), type: type).filter { if case .text = $0.content { true } else { false } },
-                                                   views(view, MarkdownTextView.self)) where segment.blocks.count == 1 {
-                            let block = HelixMarkdown.parse(source)[segment.blocks.lowerBound]
-                            guard let expected = lineWidths(block, type, width) else { continue }
-                            let got = text.lines.map(\.width)
+                        let parsed = HelixMarkdown.parse(source)
+                        if parsed.count == 1, MarkdownNative.draws(parsed[0], type: type), let expected = lineWidths(parsed[0], type, width),
+                           let text = texts(hosted(source, type, width).host).first {
+                            let got = text.lines(at: width).map(\.width)
                             blocks += 1
                             // A trailing space belongs to the line in one and not the other.
                             let off = zip(expected, got).map { abs($0 - $1) }.max() ?? 0
@@ -181,6 +207,42 @@ import SwiftUI
         }
         print("line breaks of single blocks: \(sameBreaks)/\(blocks) same, widest line differs by \(String(format: "%.2f", widest)) pt; different: \(broken)")
         guard near == total, sameBreaks == blocks else { fail("The native text no longer matches SwiftUI.") }
+    }
+
+    /// The first and last painted rows, so that text does not sit higher or lower.
+    static func ink(_ source: String, _ type: HelixTypography, native: Bool) -> (top: Int, bottom: Int)? {
+        let view = hosted(source, type, 650, native: native)
+        RunLoop.current.run(until: .now)
+        let bitmap = draw(view.host, view.host.bounds)
+        var top: Int?, bottom = 0
+        for y in 0..<bitmap.pixelsHigh {
+            for x in 0..<bitmap.pixelsWide where (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.3 {
+                if top == nil { top = y }
+                bottom = y
+                break
+            }
+        }
+        let scale = CGFloat(bitmap.pixelsHigh) / view.host.bounds.height
+        return top.map { (Int(CGFloat($0) / scale), Int(CGFloat(bottom) / scale)) }
+    }
+
+    static func verifyBaselines() {
+        var off: [String] = []
+        for style in HelixStyle.all {
+            for size in [13, 14, 18] {
+                let type = typography(size, style)
+                for name in ["latin", "cyrillic", "h1", "h2", "h3", "document"] {
+                    let source = samples.first { $0.0 == name }!.1
+                    guard let a = ink(source, type, native: false), let b = ink(source, type, native: true) else { continue }
+                    if abs(a.top - b.top) > 1 || abs(a.bottom - b.bottom) > 1 {
+                        off.append("\(style.id) \(size) \(name): \(a) swiftui, \(b) native")
+                    }
+                }
+            }
+        }
+        off.forEach { print("  " + $0) }
+        guard off.isEmpty else { fail("Native text sits elsewhere in \(off.count) cases.") }
+        print("baselines: ok")
     }
 
     // MARK: Cost
@@ -222,94 +284,36 @@ import SwiftUI
         let type = typography(14)
         let prose = samples.first { $0.0 == "document" }!.1, fence = samples.first { $0.0 == "fence" }!.1
         var source = ""
-        var count = 0
         var round = 0
-        while count < 30 {
+        while MarkdownNative.ranges(HelixMarkdown.parse(source), type: type).count < 30 {
             round += 1
             source += (round % 3 == 0 ? fence : prose.replacingOccurrences(of: "Section 3", with: "Section \(round)")) + "\n\n"
-            count = MarkdownNative.segments(HelixMarkdown.parse(source), type: type).count
         }
-        let tail = "The last paragraph begins here"
-        source += fence + "\n\n" + tail
+        source += "The last paragraph begins here"
         let words = (0..<100).map { $0 % 2 == 0 ? " слово\($0)" : " word\($0)" }
-        let width: CGFloat = 688, viewport = NSSize(width: 688, height: 800)
-        var blocks: [MarkdownBlock] = [], segments: [MarkdownSegment] = []
-        // Warm the fonts and the text system first.
-        _ = native(source, type, width)
-        _ = swiftUI(prose, type, width)
-        var parse: [(mi: Double, ms: Double)] = [], convert = parse, create = parse, draws = parse, firstScreen = parse
-        for _ in 0..<7 {
-            parse.append(cost { blocks = HelixMarkdown.parse(source) })
-            convert.append(cost { segments = MarkdownNative.segments(blocks, type: type) })
-            let view = MarkdownNativeView()
-            create.append(cost { view.show(segments, type: type); view.fit(width: width) })
-            _ = window(view, viewport)
-            draws.append(cost { _ = draw(view, NSRect(x: 0, y: max(0, view.frame.height - 800), width: width, height: 800)) })
-            // Only the segments of the last 1,200 pt, as a virtualised list would.
-            var height: CGFloat = 0, from = segments.count
-            while from > 0, height < 1200 {
-                from -= 1
-                height += (view.subviews[from].frame.height) + segments[from].gap
+        let width: CGFloat = 688
+        _ = hosted(prose, type, width)
+        _ = hosted(prose, type, width, native: false)
+        let blocks = HelixMarkdown.parse(source)
+        print("\(MarkdownNative.ranges(blocks, type: type).count) segments, \(blocks.count) blocks, \(source.utf8.count) bytes")
+        for native in [false, true] {
+            let name = native ? "native " : "SwiftUI"
+            var create: [(mi: Double, ms: Double)] = []
+            for _ in 0..<7 { create.append(cost { _ = hosted(source, type, width, native: native) }) }
+            print("\(name) create + layout    \(median(create))")
+            let view = hosted(source, type, width, native: native, streaming: true)
+            var updates: [(mi: Double, ms: Double)] = []
+            var grown = source
+            for word in words {
+                grown += word
+                updates.append(cost {
+                    view.host.rootView = answer(grown, type, width, native: native, streaming: true)
+                    settle(view.host)
+                    RunLoop.current.run(until: .now)
+                })
             }
-            let last = MarkdownNativeView()
-            firstScreen.append(cost { last.show(Array(segments[from...]), type: type); last.fit(width: width) })
+            print("\(name) append (100)       \(median(updates))")
         }
-        let view = native(source, type, width)
-        print("\(segments.count) segments, \(blocks.count) blocks, \(source.utf8.count) bytes, \(Int(view.frame.height)) pt")
-        print("parse                      \(median(parse))")
-        print("native convert             \(median(convert))")
-        print("native create + layout     \(median(create))")
-        print("native 1,200 pt from end   \(median(firstScreen))")
-        print("native draw 800 pt         \(median(draws))")
-
-        guard let text = view.subviews.last as? MarkdownTextView else { fail("No last text segment.") }
-        _ = window(view, viewport)
-        var appends: [(mi: Double, ms: Double)] = [], painted = appends
-        var grown = tail
-        let last = segments.last!.blocks
-        for word in words {
-            grown += word
-            // Only the last segment: its blocks are what a stream parses again.
-            let pieces = HelixMarkdown.parse(grown, streaming: true)
-            appends.append(cost {
-                let next = MarkdownNative.segments(Array(blocks[last.lowerBound..<blocks.count - 1]) + pieces, type: type)
-                guard case .text(let value) = next.last!.content else { return }
-                text.show(value)
-                text.fit(width: width)
-            })
-            painted.append(cost { _ = draw(text, text.bounds) })
-        }
-        print("native append (100)        \(median(appends))")
-        print("native redraw of segment   \(median(painted))")
-
-        let style = { (value: String) in
-            AnyView(HelixMarkdown(text: value, citations: [], streaming: true, showsCopyButton: false)
-                .environment(\.helixType, type).frame(width: width, alignment: .leading))
-        }
-        var hosted: [(mi: Double, ms: Double)] = []
-        var host = NSHostingView(rootView: style(""))
-        var keep: NSWindow?
-        for _ in 0..<7 {
-            hosted.append(cost {
-                host = NSHostingView(rootView: style(source))
-                host.frame = NSRect(origin: .zero, size: host.fittingSize)
-                keep = window(host, host.frame.size)
-                host.layoutSubtreeIfNeeded()
-            })
-        }
-        print("SwiftUI create + layout    \(median(hosted))")
-        var updates: [(mi: Double, ms: Double)] = []
-        grown = source
-        for word in words {
-            grown += word
-            updates.append(cost {
-                host.rootView = style(grown)
-                host.layoutSubtreeIfNeeded()
-                RunLoop.current.run(until: .now)
-            })
-        }
-        print("SwiftUI append (100)       \(median(updates))")
-        _ = keep
     }
 
     // MARK: Pictures
@@ -323,20 +327,19 @@ import SwiftUI
             let type = typography(14, style)
             NSApp.appearance = NSAppearance(named: appearance)
             let canvas = HelixStyle.current.colors.canvas
-            let height = ceil(max(swiftUI(source, type, width), native(source, type, width).frame.height))
-            let host = NSHostingView(rootView: HelixMarkdown(text: source, citations: [], showsCopyButton: false)
-                .environment(\.helixType, type).tint(.helixMint).frame(width: width, height: height, alignment: .topLeading)
-                .background(canvas))
-            host.frame = NSRect(x: 0, y: 0, width: width, height: height)
-            let first = window(host, host.frame.size, appearance)
-            let view = native(source, type, width)
-            let back = Backdrop(frame: NSRect(x: 0, y: 0, width: width, height: height))
-            back.color = NSColor(canvas)
-            back.addSubview(view)
-            let second = window(back, back.frame.size, appearance)
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.5))
-            host.layoutSubtreeIfNeeded()
-            let a = draw(host, host.bounds), b = draw(back, back.bounds)
+            let left = hosted(source, type, width, native: false), right = hosted(source, type, width)
+            let height = ceil(max(left.host.fittingSize.height, right.host.fittingSize.height))
+            var images: [NSBitmapImageRep] = []
+            for view in [left, right] {
+                view.window.appearance = NSAppearance(named: appearance)
+                view.host.rootView = AnyView(answer(source, type, width, native: view.host === right.host)
+                    .frame(width: width, height: height, alignment: .topLeading).background(canvas))
+                view.window.setContentSize(NSSize(width: width, height: height))
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.5))
+                view.host.layoutSubtreeIfNeeded()
+                images.append(draw(view.host, view.host.bounds))
+            }
+            let a = images[0], b = images[1]
             let joined = NSImage(size: NSSize(width: width * 2 + 24, height: height), flipped: false) { _ in
                 NSColor.systemRed.setFill()
                 NSRect(x: width, y: 0, width: 24, height: height).fill()
@@ -346,14 +349,7 @@ import SwiftUI
             }
             let data = NSBitmapImageRep(data: joined.tiffRepresentation!)!.representation(using: .png, properties: [:])!
             try! data.write(to: directory.appendingPathComponent("native-\(label).png"))
-            _ = (first, second)
             print("pictures: \(label) \(Int(height)) pt")
         }
-    }
-
-    private final class Backdrop: NSView {
-        var color = NSColor.white
-        override var isFlipped: Bool { true }
-        override func draw(_ dirtyRect: NSRect) { color.setFill(); dirtyRect.fill() }
     }
 }
