@@ -288,6 +288,15 @@ import WebKit
                     if step.strings("press").contains("return") { try await Task.sleep(for: .milliseconds(900)) }
                 case "passage":
                     for _ in 0..<step.number("later") { await session.loadLater() }
+                    if let view = session.shownArtifacts.first {
+                        // One change by hand, one that only a regular update brings.
+                        if let state = step["save"] as? HelixObject { session.saveArtifact(view, state: state) }
+                        if let state = step["change"] as? HelixObject {
+                            _ = try await session.transport.send("artifact_state", [
+                                "artifact_id": view.string("artifact_id"), "revision": view.number("revision"), "state": state])
+                            await session.refresh()
+                        }
+                    }
                     if step.flag("leave") { session.leavePassage() }
                     try await Task.sleep(for: .milliseconds(400))
                 case "shortcut":
