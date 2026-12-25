@@ -499,6 +499,24 @@ import WebKit
                         let chat = session.threads.first { $0.string("title") == step.string("title") }
                         session.show(.chat(step.string("thread", chat?.recordID ?? session.lastThread ?? "")))
                     }
+                case "review":
+                    if step.flag("open") { session.startReview(project: session.projects.first?.recordID ?? "", folder: nil) }
+                    try await Task.sleep(for: .milliseconds(300))
+                    guard let id = session.threadID, case .review = session.draft(id).step else { throw Failure("The review step is not open.") }
+                    session.draft(id).stepValues.merge(step.object("values").compactMapValues { $0 as? String }) { $1 }
+                    try await Task.sleep(for: .milliseconds(200))
+                    if step.flag("submit") {
+                        guard let view = window.contentView, let field = views(view).compactMap({ $0 as? NSTextField })
+                            .last(where: { field in
+                                field.isEditable && [field.placeholderString, field.placeholderAttributedString?.string,
+                                                     field.accessibilityLabel()].contains { $0?.hasPrefix("What to look at") == true }
+                            }),
+                              window.makeFirstResponder(field), let editor = field.currentEditor()
+                        else { throw Failure("The review step has no field.") }
+                        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+                        try await Task.sleep(for: .milliseconds(400))
+                    }
+                    outcome = ["step": session.draft(id).step?.id ?? "", "text": session.draft(id).text]
                 case "compose":
                     guard let id = session.threadID else { throw Failure("Select a chat before composing.") }
                     let draft = session.draft(id)

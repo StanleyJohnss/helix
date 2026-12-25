@@ -68,6 +68,9 @@ enum HelixDialog: Identifiable {
     @Published var speedReset = false
     fileprivate var selectionLoaded = false
     var mode: String { effort == "persistent" ? "persistent" : "local" }
+    var hasMessage: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty || !context.isEmpty
+    }
     @Published var sending = false
     @Published var focus = 0
     /// The last value of `focus` an editor has acted on.

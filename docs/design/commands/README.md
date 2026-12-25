@@ -53,8 +53,10 @@ While an input method has marked text the list neither consumes keys nor changes
 
 Entries, in order: commands, saved prompts, skills.
 
-- Commands: New Chat, Compact Context, Model and Effort, Save Draft as Prompt,
-  Manage Prompts, Settings. An entry that cannot run is not shown.
+- Commands: New Chat, Compact Context, Model and Effort, Review Changes, Save
+  Draft as Prompt, Manage Prompts, Settings. An entry that cannot run is not
+  shown. **Review Changes** needs a project and gives way to a saved prompt
+  named `review`.
 - A prompt without arguments replaces the `/query`. With arguments, the composer
   shows one field per argument; Return in the last field inserts the filled text.
   Nothing is sent without the user pressing Send.
@@ -62,6 +64,14 @@ Entries, in order: commands, saved prompts, skills.
 
 **Save Draft as Prompt** takes the rest of the draft as the body and asks for a
 name in the same place.
+
+**Review Changes** asks what to review in the same place: uncommitted changes, the
+branch against its base, or one commit, with an optional note on what to look at.
+**Start Review** sends the request. When the composer already holds something the
+button is **Insert**, and nothing is sent. The request is an ordinary message
+(`macos/UI/Review.swift`): Astra starts one new agent with it and answers in the
+chat. **Review…** in the Changes panel opens the same step and always uses the
+built-in request.
 
 Prompts are searched and edited in **Settings → Prompts**. Quick Open lists them
 once a query is typed.
