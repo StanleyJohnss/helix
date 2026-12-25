@@ -5,6 +5,9 @@ pub mod expr;
 pub mod fields;
 pub mod mesh;
 pub mod model;
+pub mod shapes;
+pub mod sketch;
+pub mod solid;
 
 pub use mesh::{Mesh, Pose};
 pub use model::Model;
