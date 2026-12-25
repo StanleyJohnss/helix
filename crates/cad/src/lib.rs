@@ -18,6 +18,7 @@ pub mod shapes;
 pub mod sketch;
 pub mod solid;
 pub mod text;
+pub mod stress;
 
 pub use eval::{Built, Cache};
 pub use mesh::{Mesh, Pose};
