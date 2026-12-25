@@ -220,15 +220,16 @@ fn recover(tx: &Connection, root: &Path) -> Result<Vec<PathBuf>> {
             notify(tx, run, &format!("job:{id}"), "job", &data)?;
         }
     }
-    // Code Mode callbacks have no provider turn to consume an interruption.
-    // Close their timeline rows here. Workspace output was recovered above.
+    // Close the timeline rows of other interrupted tools. Workspace output was
+    // recovered above. Calls of ended runs may date from an earlier restart.
     tx.execute(
         "INSERT INTO events(run,kind,at,revision,text,data,source)
          SELECT run,'result',?1,revision,'Tool interrupted',
                 json_set(result,'$.tool',name,'$.status','failed','$.incomplete',json('true')),
                 'partial:'||id
          FROM calls WHERE status='unknown' AND result IS NOT NULL
-           AND turn GLOB 'code:*' AND name<>'workspace'
+           AND name<>'workspace' AND (turn GLOB 'code:*'
+             OR run IN (SELECT id FROM runs WHERE status IN ('ready','waiting','paused')))
          ON CONFLICT(run,source) DO NOTHING",
         [now()],
     )?;
