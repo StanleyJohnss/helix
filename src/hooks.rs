@@ -2,11 +2,12 @@
 //! `~/.helix/hooks.json` only, and nothing runs without that file.
 use crate::*;
 use serde::Deserialize;
-use std::{fs, io::ErrorKind, process::Stdio};
+use std::{fs, io::ErrorKind, os::unix::fs::MetadataExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const OUTPUT: usize = 16 * 1024;
 const TIMEOUT: u64 = 30;
+const UNKNOWN: &str = "Helix stopped before it ended. Its outcome is unknown.";
 
 /// One row per command that started. The ID comes from the event, so a restart
 /// never runs the same one again. `note` is what `after_tool` adds to a result.
@@ -22,12 +23,7 @@ pub fn init(db: &Connection) -> Result<()> {
         "SELECT json_array(id,run,event) FROM hook_runs WHERE status='running'",
         [],
     )? {
-        report(
-            db,
-            s(&row[1]),
-            s(&row[2]),
-            "Helix stopped before it ended. Its outcome is unknown.",
-        )?;
+        report(db, s(&row[1]), s(&row[2]), UNKNOWN)?;
     }
     db.execute(
         "UPDATE hook_runs SET status='unknown' WHERE status='running'",
@@ -189,13 +185,18 @@ async fn execute(
     input: &Value,
     cancel: &CancellationToken,
 ) -> Result<Output> {
-    let mut child = tokio::process::Command::new("/bin/sh")
+    let limit = hook.timeout.unwrap_or(TIMEOUT);
+    let time = tokio::time::sleep(Duration::from_secs(limit));
+    tokio::pin!(time);
+    // The same environment as Bash. The first one waits for the login shell.
+    let mut command = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => bail!("Cancelled"),
+        _ = &mut time => bail!("It took longer than {limit} seconds."),
+        command = helix_worker::user_command(cwd, Path::new("/bin/sh")) => command?,
+    };
+    let mut child = command
         .args(["-c", &hook.command])
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
         .spawn()
         .context("It could not start")?;
     let mut group = Group(child.id().map(|id| id as i32));
@@ -203,7 +204,6 @@ async fn execute(
     let (out, err) = (child.stdout.take(), child.stderr.take());
     let input = input.to_string();
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let limit = hook.timeout.unwrap_or(TIMEOUT);
     let status = {
         // A command need not read its input.
         let write = async {
@@ -219,8 +219,6 @@ async fn execute(
         };
         tokio::pin!(streams);
         let mut open = true;
-        let time = tokio::time::sleep(Duration::from_secs(limit));
-        tokio::pin!(time);
         let status = loop {
             tokio::select! {
                 biased;
@@ -254,7 +252,14 @@ async fn run(
     input: &Value,
     cancel: &CancellationToken,
 ) -> Result<Output> {
+    // Protected Mode stops what is registered here.
+    let cancel = &cancel.child_token();
+    app.unconfined.lock().insert(id.to_owned(), cancel.clone());
+    if protected_mode(&app.db.lock())? {
+        cancel.cancel();
+    }
     let result = execute(hook, cwd, input, cancel).await;
+    app.unconfined.lock().remove(id);
     let problem = match &result {
         Ok(output) if output.code == Some(0) => None,
         Ok(output) if output.code == Some(2) && event == "before_tool" => None,
@@ -266,11 +271,13 @@ async fn run(
             },
             clip(&output.stderr, 1024)
         )),
+        Err(_) if app.shutdown.is_cancelled() => Some(UNKNOWN.into()),
         Err(_) if cancel.is_cancelled() => None,
         Err(error) => Some(error.to_string()),
     };
     let status = match (&result, &problem) {
         (Err(_), None) => "cancelled",
+        (Err(_), _) if app.shutdown.is_cancelled() => "unknown",
         (_, Some(_)) => "failed",
         _ => "done",
     };
@@ -339,6 +346,7 @@ pub async fn before(
     }
     // The owner may have changed the task or the mode in the meantime.
     r.check(&app.db.lock())
+        .context("The task was paused or changed during a hook. This call did not run.")
 }
 
 /// Hooks to run once the outcome of a call is stored, with their IDs.
@@ -409,6 +417,9 @@ pub fn note(db: &Connection, operation: &str) -> Result<Option<String>> {
 /// window. It looks at what the database says now, so a restart loses nothing
 /// that ended within the last hour.
 pub async fn monitor(app: App) {
+    if !app.updates.wait_for_window(&app.shutdown).await {
+        return;
+    }
     let mut seen = -1;
     loop {
         tokio::select! {
@@ -419,9 +430,9 @@ pub async fn monitor(app: App) {
         if cursor == seen {
             continue;
         }
-        seen = cursor;
-        if let Err(error) = lifecycle(&app).await {
-            eprintln!("Unable to run hooks: {error:#}");
+        match lifecycle(&app).await {
+            Ok(()) => seen = cursor,
+            Err(error) => eprintln!("Unable to run hooks: {error:#}"),
         }
     }
 }
@@ -434,29 +445,24 @@ async fn lifecycle(app: &App) -> Result<()> {
         return Ok(());
     }
     // Setting up a hook must not report what happened before.
-    let since = fs::metadata(app.home.join("hooks.json"))?
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs() as i64;
-    let since = since.max(now() - 3600);
-    let found = {
+    let file = fs::metadata(app.home.join("hooks.json"))?;
+    let since = file.mtime().max(file.ctime()).max(now() - 3600);
+    // An update waits for hooks that have started.
+    let _activity = app.updates.activity()?;
+    let (protected, found) = {
         let db = app.db.lock();
-        if protected_mode(&db)? {
-            return Ok(());
-        }
-        rows(
+        // The questions come first, or SQLite reads every event.
+        let found = rows(
             &db,
             "SELECT json_array('run_finished',id||':'||ended,id,json_object('status',status,'error',error))
                FROM runs WHERE parent IS NULL AND status IN ('completed','failed','cancelled') AND ended>=?1
              UNION ALL
              SELECT json_array('needs_you',q.id,q.run,json_object('question',q.id,'title',e.text))
-               FROM questions q JOIN events e ON e.run=q.run AND e.kind='ask' AND json_extract(e.data,'$.question')=q.id
-               WHERE q.status='open' AND e.at>=?1
-             UNION ALL
-             SELECT json_array('needs_you',id,run,json_object('approval',id,'title',title))
-               FROM approvals WHERE status='pending' AND created>=?1",
+               FROM questions q CROSS JOIN events e ON e.run=q.run AND e.kind='ask' AND json_extract(e.data,'$.question')=q.id
+               WHERE q.status='open' AND e.at>=?1",
             [since],
-        )?
+        )?;
+        (protected_mode(&db)?, found)
     };
     for item in found {
         let event = s(&item[0]);
@@ -468,7 +474,15 @@ async fn lifecycle(app: &App) -> Result<()> {
         for (index, hook) in list.iter().enumerate() {
             let key = format!("{event}:{}:{index}", s(&item[1]));
             let r = Run::get(&app.db.lock(), s(&item[2]))?;
-            if !app.transaction(|db| start(db, &key, &r.id, None, event))? {
+            let first = app.transaction(|db| {
+                let first = start(db, &key, &r.id, None, event)?;
+                if first && protected {
+                    // It must not run later, when the mode is off again.
+                    db.execute("UPDATE hook_runs SET status='skipped' WHERE id=?", [&key])?;
+                }
+                Ok(first)
+            })?;
+            if !first || protected {
                 continue;
             }
             let mut input = context(&r, event);
@@ -477,7 +491,10 @@ async fn lifecycle(app: &App) -> Result<()> {
             }
             // One slow command must not hold back the others.
             let (app, hook, event) = (app.clone(), hook.clone(), event.to_owned());
+            let (taken, wait) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
+                let _activity = app.updates.activity();
+                let _ = taken.send(());
                 let cancel = app.shutdown.child_token();
                 let cwd = if r.cwd.is_dir() {
                     r.cwd.clone()
@@ -486,6 +503,7 @@ async fn lifecycle(app: &App) -> Result<()> {
                 };
                 let _ = run(&app, (&key, &r.id, &event), &hook, &cwd, &input, &cancel).await;
             });
+            let _ = wait.await;
         }
     }
     Ok(())
@@ -624,13 +642,18 @@ mod tests {
             .lock()
             .execute("UPDATE service_settings SET protected=1", [])?;
         assert!(matching(&app, &r, "workspace", false)?.is_empty());
+        play(&app, script.clone()).await?;
         lifecycle(&app).await?;
-        assert!(statuses(&app)?.is_empty());
+        let skipped = statuses(&app)?;
+        assert!(skipped.contains(&json!(["run_finished", "skipped"])));
+        assert!(skipped.iter().all(|row| row[1] == "skipped"));
 
         // A broken file never stops work.
         app.db
             .lock()
             .execute("UPDATE service_settings SET protected=0", [])?;
+        lifecycle(&app).await?;
+        assert_eq!(statuses(&app)?, skipped);
         set(
             &app,
             json!({"before_tool":[{"command":"exit 2","when":"always"}]}),
@@ -672,6 +695,35 @@ mod tests {
             stop.cancel();
         });
         assert!(result.is_err());
+        // The mode stops a hook that already runs, and it stays off.
+        let (result, set) = tokio::join!(
+            run(
+                &app,
+                ("x", &r.id, "after_tool"),
+                &slow,
+                &r.cwd,
+                &input,
+                &never
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await
+            }
+        );
+        set?;
+        assert!(result.is_err() && !never.is_cancelled());
+        assert!(
+            run(
+                &app,
+                ("y", &r.id, "after_tool"),
+                &hook("true", 9),
+                &r.cwd,
+                &input,
+                &never
+            )
+            .await
+            .is_err()
+        );
         // Unread input, endless output and a process left behind
         let noisy = "sleep 5 & head -c 3000000 /dev/zero | tr '\\0' x; echo end >&2";
         let started = std::time::Instant::now();
