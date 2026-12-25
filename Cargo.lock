@@ -1048,12 +1048,16 @@ name = "helix-cad"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "libm",
  "manifold-rust",
  "meshbrep",
  "png",
+ "quick-xml 0.38.4",
  "serde",
  "serde_json",
  "ttf-parser",
+ "zip 2.6.1",
 ]
 
 [[package]]

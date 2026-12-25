@@ -4,6 +4,7 @@
 pub mod analyze;
 pub mod blend;
 pub mod eval;
+pub mod export;
 pub mod expr;
 pub mod features;
 pub mod fields;
