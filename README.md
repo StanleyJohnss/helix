@@ -26,7 +26,7 @@
 
 ## Build from source
 
-Helix is in development. There’s no public installer yet. The app targets macOS 14.4 and has been tested on Apple silicon. Install Xcode with its command line tools and current stable Rust with Cargo. The first build needs access to crates.io.
+Helix is in development. There’s no public installer yet. The app targets macOS 14.4 and has been tested on Apple silicon. Building needs Xcode 26 or later with its command line tools and Rust 1.98 or later with Cargo. The first build needs access to crates.io.
 
 ```sh
 git clone https://github.com/StanleyJohnss/helix.git

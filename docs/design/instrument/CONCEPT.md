@@ -50,7 +50,7 @@ Interrupt and Terminate send different signals, and the row changes only when th
 command exits. Stopping a run also ends its timer. A result claims only what was
 measured: stop the last benchmark and the reply has no final number.
 
-Kept from the harness: goal versions word for word, memory edits by Astra,
+Kept from the harness: memory edits by Astra,
 evidence with the time and file version, chat timers that never wake the Mac.
 
 ## Logo

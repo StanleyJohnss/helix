@@ -1,4 +1,4 @@
--- Protected mode is on for every install until the owner turns it off.
+-- An existing install starts with protected mode on. src/store.rs turns it off for a new one.
 -- A missing row also reads as protected.
 CREATE TABLE service_settings (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
