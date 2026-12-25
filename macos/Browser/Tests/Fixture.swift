@@ -166,6 +166,24 @@ struct BrowserChecks {
         let updated = try await personal.run("status", request: [:])
         try require(updated["tab"] as? String == target["tab"] && updated["origin"] as? String == destination,
                     "A site change lost the selected tab")
+        // Far more than the socket holds, and the helper starts reading late.
+        let long = String(repeating: "Длинный текст. ", count: 2_100)
+        let typing = Task {
+            try await personal.run("type", request: target.merging(["element": "1", "text": long]) { $1 })
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        let typed = try await Task.detached {
+            let header = try wire.read(upToCount: 4) ?? Data()
+            var body = Data()
+            let length = try HelixTabWire.decodeLength(header)
+            while body.count < length, let part = try wire.read(upToCount: length - body.count) { body += part }
+            return try JSONSerialization.jsonObject(with: body) as! [String: String]
+        }.value
+        try require(typed["text"] == long, "A long text arrived incomplete")
+        try wire.write(contentsOf: HelixTabWire.frame(["kind": "result", "tab": "17", "lease": lease,
+            "origin": destination, "id": typed["id"]!, "result": ["ok": true]]))
+        try require(try await typing.value["ok"] as? Bool == true && personal.site == destination,
+                    "Typing a long text dropped the shared tab")
         let request = Task { try await personal.run("read", request: target) }
         let incoming = try await Task.detached {
             let header = try wire.read(upToCount: 4) ?? Data()
