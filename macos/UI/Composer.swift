@@ -655,7 +655,7 @@ private struct HelixMessageEditor: NSViewRepresentable {
     @Binding var writing: Bool
     @Binding var focused: Bool
     /// The chat was already open, for example with a question in place of the editor.
-    let returning: Bool
+    var returning = false
     let attach: ([URL]) -> Void
     let paste: (Data) -> Void
     let send: () -> Void
