@@ -63,10 +63,12 @@ fi
 
 # Keep a standalone rg. Some Homebrew builds link PCRE2 from a path on the build host.
 tools="$target/helix-tools/$arch-$MACOSX_DEPLOYMENT_TARGET"
-if ! [[ -x "$tools/bin/rg" && -e "$tools/ripgrep-15.2.0.txt" ]]; then
-    CARGO_ENCODED_RUSTFLAGS="$remap" cargo install --locked ripgrep --version 15.2.0 --root "$tools" --target-dir "$target/helix-tools/build"
+# One built with other flags may still hold the builder's home folder.
+if ! [[ -x "$tools/bin/rg" && -e "$tools/ripgrep-15.2.0.txt" && "$(cat "$tools/flags" 2>/dev/null)" == "$remap" ]]; then
+    CARGO_ENCODED_RUSTFLAGS="$remap" cargo install --locked --force ripgrep --version 15.2.0 --root "$tools" --target-dir "$target/helix-tools/build"
     licenses=("${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/ripgrep-15.2.0/LICENSE-MIT)
     install -m 644 "${licenses[0]}" "$tools/ripgrep-15.2.0.txt"
+    printf '%s' "$remap" > "$tools/flags"
 fi
 cargo build "${cargo_args[@]}" --target-dir "$build_target"
 
