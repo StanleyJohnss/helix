@@ -38,6 +38,11 @@ const COARSE: f64 = 0.05;
 /// A contact between the two sides of a joint counts when at least this share
 /// of its direction can move the joint.
 const CARRIED: f64 = 0.3;
+/// How much smaller a joined part is for its contacts, mm: along its motion,
+/// and across it, where the joint leads it anyway. Faces that coincide have
+/// contacts in every direction, and those along the motion would block it.
+const SLACK: f64 = 0.01;
+const PLAY: f64 = 0.05;
 /// Joined parts that press this far into each other, mm, for this many ticks
 /// are named in the notes.
 const DEEP: f64 = 0.5;
@@ -69,6 +74,17 @@ struct Link {
 }
 
 impl Link {
+    /// The way a point goes when the joint moves, in assembly coordinates at
+    /// the start.
+    fn way(&self, at: Vector) -> Vector {
+        let along = self.frame.rotation * Vector::X;
+        if self.kind == JointKind::Revolute {
+            along.cross(at - self.frame.translation)
+        } else {
+            along
+        }
+    }
+
     fn joins(&self, a: usize, b: usize) -> bool {
         (self.parent, self.child) == (a, b) || (self.parent, self.child) == (b, a)
     }
@@ -165,6 +181,23 @@ impl PhysicsHooks for Touch<'_> {
         let along = frame.rotation * Vector::X;
         if let ModifiableContacts::Rigid(m) = &mut pair.contacts {
             let normal = *m.normal;
+            let faces = [
+                face(pair.colliders, pair.collider1, m.manifold.subshape1),
+                face(pair.colliders, pair.collider2, m.manifold.subshape2),
+            ];
+            // A face that slides along itself stops nothing in front of it.
+            // The engine tilts the contacts next to an inner edge, so that
+            // their direction alone does not tell.
+            let slides = |way: Vector| {
+                let [Some(x), Some(y)] = faces else {
+                    return false;
+                };
+                [(x, y), (y, x)].iter().any(|(own, other)| {
+                    let n = (own[1] - own[0]).cross(own[2] - own[0]).normalize_or_zero();
+                    n.dot(way).abs() < 0.02 * way.length()
+                        && other.iter().all(|&p| n.dot(p - own[0]) > -SLACK)
+                })
+            };
             m.solver_contacts.retain(|c| {
                 let moves = if link.kind == JointKind::Revolute {
                     along.cross(c.anchor1 - frame.translation)
@@ -173,6 +206,7 @@ impl PhysicsHooks for Touch<'_> {
                 };
                 moves.dot(normal).abs() > CARRIED * moves.length()
                     && (near == 0.0 || moves.length() > near)
+                    && !slides(moves)
             });
             if m.solver_contacts.iter().any(|c| c.dist < -DEEP)
                 && let Ok(mut deep) = self.deep.lock()
@@ -181,6 +215,15 @@ impl PhysicsHooks for Touch<'_> {
             }
         }
     }
+}
+
+/// The corners of a triangle of a collider, where it is now.
+fn face(colliders: &ColliderSet, handle: ColliderHandle, triangle: u32) -> Option<[Vector; 3]> {
+    let collider = &colliders[handle];
+    let mesh = collider.shape().as_trimesh()?;
+    let at = |&i: &u32| collider.position() * mesh.vertices()[i as usize];
+    let [a, b, c] = mesh.indices().get(triangle as usize)?;
+    Some([at(a), at(b), at(c)])
 }
 
 fn vector(v: V) -> Vector {
@@ -205,7 +248,7 @@ fn axis(kind: JointKind) -> JointAxis {
 
 /// What touches, in assembly coordinates at the start: a convex body for a
 /// block, triangles for every other shape.
-fn pieces(mesh: &Mesh, pose: &Pose) -> Vec<SharedShape> {
+fn pieces(mesh: &Mesh, pose: &Pose, link: Option<&Link>) -> Vec<SharedShape> {
     let points: Vec<Vector> = mesh
         .positions
         .iter()
@@ -236,12 +279,12 @@ fn pieces(mesh: &Mesh, pose: &Pose) -> Vec<SharedShape> {
                     })
                 });
             }
-            touching(&own, &list)
+            touching(&own, &list, link)
         })
         .collect()
 }
 
-fn touching(mesh: &Mesh, points: &[Vector]) -> Vec<SharedShape> {
+fn touching(mesh: &Mesh, points: &[Vector], link: Option<&Link>) -> Vec<SharedShape> {
     let volume = mesh.solid().volume;
     if volume <= 0.0 {
         return vec![];
@@ -258,12 +301,46 @@ fn touching(mesh: &Mesh, points: &[Vector]) -> Vec<SharedShape> {
         && volume > 0.9999 * full(&hull)
         && simple(&hull)
     {
-        return vec![hull];
+        let small = link.map(|l| slimmer(points, &mesh.triangles, l));
+        let small = small.and_then(|p| SharedShape::convex_hull(&p));
+        return vec![small.unwrap_or(hull)];
     }
-    let (points, triangles) = coarse(points, &mesh.triangles);
+    let (mut points, triangles) = coarse(points, &mesh.triangles);
+    if let Some(link) = link {
+        points = slimmer(&points, &triangles, link);
+    }
     SharedShape::trimesh_with_flags(points, triangles, TriMeshFlags::FIX_INTERNAL_EDGES)
         .into_iter()
         .collect()
+}
+
+/// The surface moved inwards by `SLACK`, and by `PLAY` across the motion.
+fn slimmer(points: &[Vector], triangles: &[[u32; 3]], link: &Link) -> Vec<Vector> {
+    // Each corner goes where all of its faces have moved by the same distance.
+    let mut sums = vec![([[0.0; 3]; 3], [0.0; 3]); points.len()];
+    for t in triangles {
+        let [a, b, c] = t.map(|i| points[i as usize]);
+        let n = unit((b - a).cross(c - a).into());
+        for i in t {
+            let (square, side) = &mut sums[*i as usize];
+            for (row, n_row) in square.iter_mut().zip(n) {
+                *row = add(*row, mul(n, n_row));
+            }
+            *side = sub(*side, n);
+        }
+    }
+    let step = |((mut a, b), &p): (([V; 3], V), &Vector)| {
+        for (i, row) in a.iter_mut().enumerate() {
+            row[i] += 1e-6;
+        }
+        let rows = [cross(a[1], a[2]), cross(a[2], a[0]), cross(a[0], a[1])];
+        let by = mul(rows.map(|r| dot(r, b)), 1.0 / dot(a[0], rows[0]));
+        // The tip of a needle would go far.
+        let by = Vector::from(mul(by, (3.0 / norm(by).max(1e-9)).min(1.0)));
+        let way = link.way(p).normalize_or_zero();
+        p + by * SLACK + (by - way * way.dot(by)) * PLAY
+    };
+    sums.into_iter().zip(points).map(step).collect()
 }
 
 fn solid(points: impl Iterator<Item = V>, triangles: &[[u32; 3]]) -> Manifold {
@@ -444,7 +521,11 @@ impl Plan {
         let shapes: Vec<_> = meshes
             .par_iter()
             .zip(&poses)
-            .map(|(m, p)| pieces(m, p))
+            .zip(&part_body)
+            .map(|((m, p), body)| {
+                let carried = |l: &&Link| l.child == *body && !l.closing;
+                pieces(m, p, links.iter().find(carried))
+            })
             .collect();
         for (shapes, part) in shapes.iter().zip(&model.parts) {
             if shapes.is_empty() {
@@ -456,7 +537,13 @@ impl Plan {
         }
         let mut apart = HashSet::new();
         let mut around = HashMap::new();
-        for g in &gears {
+        // Teeth mesh, but two parts that both slide must stop each other.
+        let teeth = |g: &&Gear| {
+            [g.leader, g.follower]
+                .iter()
+                .any(|&l| links[l].kind == JointKind::Revolute)
+        };
+        for g in gears.iter().filter(teeth) {
             let part = |l: usize| model.joints[links[l].joint].child;
             let (a, b) = (part(g.leader), part(g.follower));
             apart.insert((a.min(b), a.max(b)));
@@ -497,6 +584,11 @@ impl Plan {
                         .map(|i| far(&mut meshes[i].positions.iter().map(|&p| poses[i].point(p))));
                     if near < 0.5 * reach[0].min(reach[1]) {
                         around.insert((a, b), near);
+                        notes.push(format!(
+                            "\"{}\" and \"{}\" overlap at their hinge, so they do not touch \
+                             within {near:.1} mm of its axis. If the hinge jams, leave a gap there.",
+                            model.parts[a].id, model.parts[b].id
+                        ));
                         continue;
                     }
                 }
@@ -1650,7 +1742,162 @@ mod tests {
                 w.notes
             );
             assert!(w.values()[0].abs() < 1.0 && !w.moving(), "{:?}", w.values());
-            assert!(w.notes.is_empty(), "{:?}", w.notes);
+            assert_eq!(w.notes.len(), usize::from(barrel), "{:?}", w.notes);
+        }
+    }
+
+    /// The values of the joints after each of the times.
+    fn runs(parts: &str, joints: &str, times: &[f64]) -> Vec<Vec<f64>> {
+        let text = format!(r#"{{"schema_version": 1, "parts": [{parts}], "joints": [{joints}]}}"#);
+        let model = Model::parse(&text).unwrap();
+        let built = model.build(&crate::Cache::default()).unwrap();
+        let meshes: Vec<Mesh> = built.into_iter().map(|b| b.mesh).collect();
+        let mut w = World::new(&model, &meshes).unwrap();
+        assert!(w.notes.is_empty(), "{:?}", w.notes);
+        let mut now = 0.0;
+        let values = times
+            .iter()
+            .map(|t| {
+                w.step(t - now);
+                now = *t;
+                w.values().to_vec()
+            })
+            .collect();
+        println!("{values:.2?}");
+        assert!(w.notes.is_empty(), "{:?}", w.notes);
+        values
+    }
+
+    #[test]
+    fn sliding_parts_without_a_gap_move() {
+        let case = |inside: &str, outside: &str| {
+            format!(
+                r#"{{"id": "case", "fixed": true, "shape": {{"op": "difference", "of": [{outside}, {inside}]}}}}"#
+            )
+        };
+        let slide = |rest: &str| {
+            format!(
+                r#"{{"id": "s", "type": "prismatic", "parent": "case", "child": "in", {rest}}}"#
+            )
+        };
+        for (name, inside, outside, part, joint, end) in [
+            (
+                "block in a shaft",
+                r#"{"op": "box", "size": [20, 20, 60], "at": [0, 0, 5]}"#,
+                r#"{"op": "box", "size": [40, 40, 60]}"#,
+                r#"{"id": "in", "at": [0, 0, 35], "shape": {"op": "box", "size": [20, 20, 30]}}"#,
+                r#""axis": [0, 0, 1]"#,
+                -30.0,
+            ),
+            (
+                "drawer",
+                r#"{"op": "box", "size": [50.6, 80, 30.6], "at": [0, -5, 4.7]}"#,
+                r#"{"op": "box", "size": [60, 80, 40]}"#,
+                r#"{"id": "in", "at": [0, -40, 5], "shape": {"op": "box", "size": [50.6, 60, 30]}}"#,
+                r#""axis": [0, 1, 0], "speed": 60"#,
+                45.0,
+            ),
+            (
+                "plunger",
+                r#"{"op": "cylinder", "r": 8, "h": 60, "at": [0, 0, 5]}"#,
+                r#"{"op": "cylinder", "r": 12, "h": 60}"#,
+                r#"{"id": "in", "at": [0, 0, 35], "shape": {"op": "cylinder", "r": 8, "h": 20}}"#,
+                r#""axis": [0, 0, 1], "speed": -20"#,
+                -30.0,
+            ),
+        ] {
+            let v = runs(
+                &format!("{},{part}", case(inside, outside)),
+                &slide(joint),
+                &[2.0, 3.0],
+            );
+            for v in v {
+                assert!((v[0] - end).abs() < 0.1, "{name}: {v:?} for {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn hinges_without_a_gap_turn() {
+        let near = |v: &[Vec<f64>], end: &[f64]| {
+            for (v, end) in v.iter().zip(end) {
+                assert!((v[0] - end).abs() < 0.7, "{v:?} for {end}");
+            }
+        };
+        // A lug flush between two ears.
+        let lug = r#"{"id": "ears", "fixed": true, "shape": {"op": "union", "of": [
+                {"op": "box", "size": [40, 20, 5]},
+                {"op": "box", "size": [8, 16, 30], "at": [-9, 0, 5]},
+                {"op": "box", "size": [8, 16, 30], "at": [9, 0, 5]},
+                {"op": "cylinder", "r": 3, "h": 34, "rotate": [0, 90, 0], "at": [-17, 0, 27]}]}},
+            {"id": "lug", "at": [0, 0, 27], "shape": {"op": "difference", "of": [
+                {"op": "union", "of": [
+                    {"op": "cylinder", "r": 7, "h": 10, "rotate": [0, 90, 0], "at": [-5, 0, 0]},
+                    {"op": "box", "size": [10, 10, 45], "at": [0, 0, 2]}]},
+                {"op": "cylinder", "r": 3.25, "h": 20, "rotate": [0, 90, 0], "at": [-10, 0, 0]}]}}"#;
+        let hinge = |rest: &str| {
+            format!(
+                r#"{{"id": "h", "type": "revolute", "parent": "ears", "child": "lug", "axis": [1, 0, 0], {rest}}}"#
+            )
+        };
+        let v = runs(lug, &hinge(r#""speed": 45"#), &[0.25, 0.5, 0.75]);
+        near(&v, &[11.25, 22.5, 33.75]);
+        near(&runs(lug, &hinge(r#""value": 20"#), &[2.0]), &[118.8]);
+
+        // A lid that turns about the edge on which it lies.
+        let lid = r#"{"id": "case", "fixed": true, "shape": {"op": "box", "size": [40, 40, 20]}},
+            {"id": "lid", "at": [0, 0, 20], "shape": {"op": "box", "size": [40, 40, 2]}}"#;
+        let edge = r#"{"id": "h", "type": "revolute", "parent": "case", "child": "lid",
+            "axis": [1, 0, 0], "origin": [0, 20, 20], "speed": -45}"#;
+        near(&runs(lid, edge, &[1.0, 2.0]), &[-45.0, -90.0]);
+
+        // An arm on a pin as thick as its bore swings as with a loose one.
+        let arm = |bore: f64| {
+            let parts = format!(
+                r#"{{"id": "post", "fixed": true, "shape": {{"op": "union", "of": [
+                    {{"op": "box", "size": [10, 30, 60], "at": [0, 30, 0]}},
+                    {{"op": "cylinder", "r": 3, "h": 40, "rotate": [90, 0, 0], "at": [0, 20, 50]}}]}}}},
+                {{"id": "arm", "at": [0, 0, 50], "shape": {{"op": "difference", "of": [
+                    {{"op": "box", "size": [12, 8, 50], "at": [0, 0, -44]}},
+                    {{"op": "cylinder", "r": {bore}, "h": 20, "rotate": [90, 0, 0], "at": [0, 10, 0]}}]}}}}"#
+            );
+            let joint = r#"{"id": "h", "type": "revolute", "parent": "post", "child": "arm",
+                "axis": [0, 1, 0], "value": 30}"#;
+            runs(&parts, joint, &[1.0, 2.5])
+        };
+        let loose: Vec<f64> = arm(3.5).iter().map(|v| v[0]).collect();
+        near(&arm(3.0), &loose);
+    }
+
+    #[test]
+    fn gears_flush_on_their_plate_turn() {
+        let parts = r#"{"id": "base", "fixed": true, "shape": {"op": "union", "of": [
+                {"op": "box", "size": [120, 60, 5]},
+                {"op": "cylinder", "r": 3, "h": 16},
+                {"op": "cylinder", "r": 3, "h": 16, "at": [50, 0, 0]}]}},
+            {"id": "small", "at": [0, 0, 5], "shape":
+                {"op": "gear", "module": 2, "teeth": 14, "h": 8, "backlash": 0.3, "bore": 6.5}},
+            {"id": "large", "at": [50, 0, 5], "shape": {"op": "gear", "module": 2, "teeth": 36,
+                "h": 8, "backlash": 0.3, "bore": 6.5, "rotate": [0, 0, 5]}}"#;
+        let joints = r#"{"id": "a", "type": "revolute", "parent": "base", "child": "small",
+                "axis": [0, 0, 1], "speed": 90},
+            {"id": "b", "type": "revolute", "parent": "base", "child": "large",
+                "axis": [0, 0, 1], "follows": "a", "ratio": "-14 / 36"}"#;
+        let v = &runs(parts, joints, &[1.0])[0];
+        assert!((v[0] - 90.0).abs() < 0.5 && (v[1] + 35.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn a_gripper_closes_until_its_jaws_touch() {
+        let parts = r#"{"id": "base", "fixed": true, "shape": {"op": "box", "size": [100, 40, 5]}},
+            {"id": "l", "at": [-20, 0, 5.3], "shape": {"op": "box", "size": [6, 20, 30]}},
+            {"id": "r", "at": [20, 0, 5.3], "shape": {"op": "box", "size": [6, 20, 30]}}"#;
+        let joints = r#"{"id": "a", "type": "prismatic", "parent": "base", "child": "l",
+                "axis": [1, 0, 0], "speed": 20},
+            {"id": "b", "type": "prismatic", "parent": "base", "child": "r",
+                "axis": [1, 0, 0], "follows": "a", "ratio": -1}"#;
+        for v in runs(parts, joints, &[1.5, 3.0]) {
+            assert!((v[0] - 17.0).abs() < 0.1 && (v[1] + 17.0).abs() < 0.1);
         }
     }
 

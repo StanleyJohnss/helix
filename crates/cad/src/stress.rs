@@ -1898,6 +1898,12 @@ pub fn estimate(
             }
         }
     }
+    let size = |v: &[f64]| v.iter().map(|x| x.abs()).sum::<f64>();
+    let given: f64 = pushed.iter().map(|(_, force)| size(force)).sum();
+    ensure!(
+        size(&f) > 1e-9 * given,
+        "The load is zero, so there is nothing to work out. Give at least one load a force."
+    );
     let (u, iterations, residual, left) = solver.solve(&f);
     ensure!(
         residual < 1e-4 && left < 1e-2,
@@ -2305,9 +2311,19 @@ mod tests {
         let sheet = bar(60.0, 1.0, 60.0);
         has(&run(&sheet, &good).unwrap(), "thinnest wall");
 
+        let mut cancelled = good.clone();
+        cancelled.loads.push(Load {
+            at: face("bar.top"),
+            force: mul(side, -1.0),
+        });
         for (c, text) in [
             (case(away(), face("bar.top"), side, Some(12)), "No support"),
             (case(face("bar.bottom"), away(), side, Some(12)), "No load"),
+            (
+                case(face("bar.bottom"), face("bar.top"), [0.0; 3], Some(12)),
+                "The load is zero",
+            ),
+            (cancelled, "The load is zero"),
             (
                 case(face("lid"), face("bar.top"), side, Some(12)),
                 "no face \"lid\"",
