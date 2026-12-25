@@ -29,7 +29,7 @@ pub fn queue(
     let r = owner(db, args)?;
     let text = uploads::text(args)?;
     let selected = documents::context::parse(args)?;
-    let files = uploads::capture(&app.root, &r.cwd, files)?;
+    let mut files = uploads::capture(&app.root, &r.cwd, files)?;
     // Carry this marker across several queued messages, so withdrawing the
     // last one can restore a wait even if the first was already withdrawn.
     let woke = r.status == "waiting"
@@ -46,7 +46,7 @@ pub fn queue(
         "files":args["files"].as_array().map(Vec::as_slice).unwrap_or_default()});
     with_context(&mut message, &selected);
     notify(db, &r.id, &source, "followup", &message)?;
-    uploads::stage(db, &r.id, &source, &files)?;
+    uploads::stage(db, &r.id, &source, &mut files)?;
     Ok(json!({"id": id}))
 }
 
@@ -355,6 +355,101 @@ mod tests {
             assert!(uploads.iter().all(|id| rebuilt.contains(s(id))));
             Ok(())
         })
+    }
+
+    #[tokio::test]
+    async fn queued_attachments_wait_on_disk_and_are_taken_without_another_copy() -> Result<()> {
+        let (tmp, app, r) = start().await?;
+        let file = r.cwd.join("clip.mp4");
+        let mut body = b"....ftypisom".to_vec();
+        body.resize(3 * 1024 * 1024, 7);
+        std::fs::write(&file, &body)?;
+        let count = |app: &App, dir: &str| -> Result<usize> {
+            Ok(std::fs::read_dir(app.root.join(dir))?.count())
+        };
+        let stored = |db: &Connection| {
+            db.query_row(
+                "SELECT coalesce(sum(length(body)),0) FROM pending_uploads",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        };
+        // The task's first message is already a file there.
+        let before = count(&app, "evidence")?;
+        let mut a = args(&r, "Watch this");
+        a["files"] = json!([file]);
+        let queued = commands::handle(&app, "followup.queue", &a, &uuid()).await?;
+        assert_eq!(stored(&app.db.lock())?, 0, "the database holds the file");
+        assert_eq!(count(&app, "evidence")?, before + 1);
+        // Nothing reads a waiting file, and withdrawing it removes it.
+        let search =
+            app.transaction(|db| r.context(db, &app.root)?.command(json!({"op":"index"})))?;
+        assert!(!search.to_string().contains("clip.mp4"));
+        let mut retract = a.clone();
+        retract["id"] = queued["id"].clone();
+        commands::handle(&app, "followup.retract", &retract, &uuid()).await?;
+        assert_eq!(count(&app, "evidence")?, before);
+
+        // A command whose transaction fails removes its copy at once, whether
+        // the message was to wait or to start a run.
+        let refuse = "CREATE TEMP TRIGGER refuse BEFORE INSERT ON receipts
+                      BEGIN SELECT RAISE(ABORT,'No room'); END";
+        app.db.lock().execute(refuse, [])?;
+        // A new chat cannot read the first one's folder.
+        let outside = tempfile::tempdir()?;
+        let own = outside.path().canonicalize()?.join("clip.mp4");
+        std::fs::write(&own, &body)?;
+        let new = json!({"thread":uuid(),"account":r.account,"text":"","files":[own]});
+        for (cmd, sent) in [("followup.queue", &a), ("chat.start", &new)] {
+            let error = commands::handle(&app, cmd, sent, &uuid())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("No room"), "{error:#}");
+            assert_eq!(count(&app, "evidence")?, before, "{cmd}");
+        }
+        app.db.lock().execute("DROP TRIGGER refuse", [])?;
+
+        // A command that does not commit leaves nothing after recovery.
+        let loaded = uploads::prepare(&app, &a).await;
+        let rolled_back = app.transaction(|db| -> Result<()> {
+            queue(&app, db, &a, loaded, "lost")?;
+            bail!("Simulated crash")
+        });
+        assert!(rolled_back.is_err());
+        commands::handle(&app, "steer", &a, &uuid()).await?;
+        std::fs::remove_file(&file)?;
+        // Steering records its own text and keeps the attachment waiting.
+        drop(app);
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        assert_eq!(count(&app, "evidence")?, before + 1);
+        app.transaction(|db| {
+            assert_eq!(stored(db)?, 0);
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
+            let r = Run::get(db, &r.id)?;
+            let sent = request(&app, db, &r)?["input"].to_string();
+            assert!(sent.contains("input_video_reference"));
+            let digest = one(
+                db,
+                "SELECT json_quote(digest) FROM memory_blocks WHERE kind='file'",
+                [],
+            )?;
+            assert_eq!(digest, crate::digest(&body));
+            assert!(find(db, "SELECT path FROM pending_uploads", [])?.is_none());
+            Ok(())
+        })?;
+        // The attachment was not copied again. The message itself was recorded.
+        assert_eq!(count(&app, "evidence")?, before + 2);
+        // Cancelling a task frees what was still waiting for it.
+        std::fs::write(&file, &body)?;
+        let current = Run::get(&app.db.lock(), &r.id)?;
+        let waiting = count(&app, "evidence")?;
+        let mut b = args(&current, "");
+        b["files"] = json!([file]);
+        commands::handle(&app, "followup.queue", &b, &uuid()).await?;
+        assert_eq!(count(&app, "evidence")?, waiting + 1);
+        commands::handle(&app, "cancel", &json!({"run":r.id}), &uuid()).await?;
+        assert_eq!(count(&app, "evidence")?, waiting);
+        Ok(())
     }
 
     #[tokio::test]

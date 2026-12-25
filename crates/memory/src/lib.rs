@@ -14,8 +14,8 @@ use std::{cell::OnceCell, path::Path};
 
 use anyhow::{Result, bail, ensure};
 pub use archive::{
-    CopyPlan, FileSlot, PreparedFile, ReadPlan, ReadResult, VideoPlan, collect, delete_project,
-    delete_thread, reassign_thread, ripgrep,
+    CopyPlan, FileSlot, Held, PreparedFile, ReadPlan, ReadResult, VideoPlan, collect,
+    delete_project, delete_thread, reassign_thread, ripgrep,
 };
 pub use context::{Checkout, Fit, Oversize, request_budget};
 use rusqlite::Connection;

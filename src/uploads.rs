@@ -3,16 +3,19 @@
 //! exactly those bytes. Folder selections are live references, not uploads.
 use crate::*;
 use helix_memory::{
-    FileSlot, PreparedFile,
+    FileSlot, Held, PreparedFile,
     media::{self, mime},
 };
+use std::os::unix::fs::OpenOptionsExt;
 
 const FILE_LIMIT: u64 = 12 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 16 * 1024 * 1024;
-// Queued video snapshots are SQLite blobs. Budget the captured bytes, not
-// the video duration. Only individual reads enter the model request.
+// Budget the captured bytes, not the video duration. Only individual reads
+// enter the model request.
 const MEDIA_LIMIT: usize = 512 * 1024 * 1024;
 const PREVIEW: usize = 16 * 1024;
+/// Enough to recognize a file. See [`mime`] and [`helix_documents::kind`].
+const HEAD: u64 = 64 * 1024;
 
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -23,24 +26,71 @@ pub fn init(db: &Connection) -> Result<()> {
            FOREIGN KEY (run,source) REFERENCES inbox(run,source) ON DELETE CASCADE
          ) WITHOUT ROWID;",
     )?;
-    let current: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_uploads') WHERE name='excerpt')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !current {
-        db.execute_batch("ALTER TABLE pending_uploads ADD COLUMN excerpt TEXT")?;
+    let columns = [
+        "excerpt TEXT",
+        // The archive copy of a file that waits on disk instead of in `body`.
+        "file TEXT",
+        "size INTEGER",
+        "digest TEXT",
+        "binary INTEGER",
+    ];
+    for column in columns {
+        let name = column.split(' ').next().unwrap_or_default();
+        let current: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_uploads') WHERE name=?)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if !current {
+            db.execute_batch(&format!("ALTER TABLE pending_uploads ADD COLUMN {column}"))?;
+        }
     }
+    // However a waiting message goes away, its copy goes with it, unless the
+    // chat's history has taken it over.
+    db.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS pending_upload_release AFTER DELETE ON pending_uploads
+         WHEN old.file IS NOT NULL
+         BEGIN
+           DELETE FROM memory_held WHERE id=old.file;
+           INSERT OR IGNORE INTO memory_unlink(id) SELECT old.file
+           WHERE NOT EXISTS(SELECT 1 FROM memory_blocks WHERE id=old.file);
+         END;",
+    )?;
     Ok(())
 }
 
 pub struct Upload {
     path: PathBuf,
-    body: Option<Vec<u8>>,
+    /// None for a selected folder.
+    file: Option<Contents>,
     /// The start of a document's text, as the model gets it.
     excerpt: Option<String>,
-    /// The archive copy, if it was written before a run could own it.
-    archived: Option<PreparedFile>,
+}
+
+struct Contents {
+    /// What a request needs: the whole file, except for a video or a
+    /// document that is already on disk, where its first bytes are enough.
+    bytes: Vec<u8>,
+    copy: Copy,
+}
+
+enum Copy {
+    /// Nothing on disk yet: `bytes` is the whole file.
+    Memory,
+    /// Written before the lock. No run owns it yet.
+    Prepared(Option<Box<PreparedFile>>),
+    /// Saved with a message that waited for its run.
+    Held(Held),
+}
+
+impl Contents {
+    fn digest(&self) -> Option<String> {
+        match &self.copy {
+            Copy::Memory => Some(digest(&self.bytes)),
+            Copy::Prepared(copy) => copy.as_ref().map(|copy| copy.digest().to_owned()),
+            Copy::Held(held) => Some(held.digest.clone()),
+        }
+    }
 }
 
 /// An attachment read from disk that no chat has accepted yet.
@@ -58,11 +108,6 @@ impl Upload {
             .and_then(|name| name.to_str())
             .unwrap_or("/")
     }
-
-    /// Never searched as text.
-    fn binary(&self, bytes: &[u8]) -> bool {
-        mime(bytes).is_some() || document(&self.path, bytes).is_some()
-    }
 }
 
 pub fn text(args: &Value) -> Result<&str> {
@@ -78,41 +123,38 @@ pub fn text(args: &Value) -> Result<&str> {
     Ok(value)
 }
 
-/// Read the attachments of a command, and with `archive` also write their
-/// archive copies. A large file or a slow volume takes a while, so call this
-/// before the database is locked. An error belongs to the command and is
-/// reported by [`capture`], after its receipt was checked.
-pub async fn prepare(app: &App, args: &Value, archive: bool) -> Result<Vec<Loaded>> {
+/// Read the attachments of a command and write their archive copies. A large
+/// file or a slow volume takes a while, so call this before the database is
+/// locked. An error belongs to the command and is reported by [`capture`],
+/// after its receipt was checked.
+pub async fn prepare(app: &App, args: &Value) -> Result<Vec<Loaded>> {
     let files = args["files"].clone();
-    if files.as_array().is_none_or(Vec::is_empty) {
+    let count = files.as_array().map_or(0, Vec::len);
+    if count == 0 {
         return load(&files);
     }
-    let mut files = tokio::task::spawn_blocking(move || load(&files)).await??;
-    if !archive {
-        return Ok(files);
-    }
-    let mut slots = {
+    let slots = {
         let db = app.db.lock();
-        files
-            .iter()
-            .map(|item| {
-                let body = item.file.body.as_ref();
-                body.map(|_| FileSlot::unowned(&db, &app.root)).transpose()
-            })
+        // A longer list is refused below.
+        (0..count.min(8))
+            .map(|_| FileSlot::unowned(&db, &app.root))
             .collect::<Result<Vec<_>>>()?
     };
-    tokio::task::spawn_blocking(move || {
-        for (Loaded { file, .. }, slot) in files.iter_mut().zip(&mut slots) {
-            if let Some((bytes, slot)) = file.body.as_ref().zip(slot.take()) {
-                file.archived = Some(slot.bytes(bytes, file.binary(bytes))?);
-            }
-        }
-        Ok(files)
-    })
-    .await?
+    let shutdown = app.shutdown.clone();
+    tokio::task::spawn_blocking(move || read_all(&files, Some(slots), &|| shutdown.is_cancelled()))
+        .await?
 }
 
+/// Read attachments into memory. The service uses [`prepare`] for files.
 pub fn load(files: &Value) -> Result<Vec<Loaded>> {
+    read_all(files, None, &|| false)
+}
+
+fn read_all(
+    files: &Value,
+    mut slots: Option<Vec<FileSlot>>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Loaded>> {
     if files.is_null() {
         return Ok(Vec::new());
     }
@@ -140,45 +182,99 @@ pub fn load(files: &Value) -> Result<Vec<Loaded>> {
             .filter_map(|p| p.canonicalize().ok())
             .collect();
         let mut text = None;
-        let body = if path.is_dir() {
+        let file = if path.is_dir() {
             None
         } else {
-            let bytes = commands::read_local(&path, (MEDIA_LIMIT - captured) as u64)
-                .context("Choose regular files totaling at most 512 MiB.")?;
-            captured += bytes.len();
-            let kind = mime(&bytes);
+            let limit = (MEDIA_LIMIT - captured) as u64;
+            let slot = slots.as_mut().and_then(Vec::pop);
+            // With a slot, the file goes to disk and only its start is read.
+            let (mut head, mut copy, size) = match slot {
+                Some(slot) => {
+                    let copy = copy(slot, &path, limit, cancelled)?;
+                    let size = copy.size() as usize;
+                    (copy.read(HEAD)?, Some(copy), size)
+                }
+                None => {
+                    let bytes = commands::read_local(&path, limit).context(TOO_LARGE)?;
+                    let size = bytes.len();
+                    (bytes, None, size)
+                }
+            };
+            captured += size;
+            let kind = mime(&head);
             // Only the start of a document's text enters the request.
-            let document = document(&path, &bytes).is_some();
+            let document = document(&path, &head);
+            let video = document.is_none() && kind.is_some_and(|m| m.starts_with("video/"));
             if let Some(audio) = kind.filter(|m| m.starts_with("audio/")) {
-                media::check_audio(audio, bytes.len())?;
-            } else if !document && !kind.is_some_and(|m| m.starts_with("video/")) {
-                total += bytes.len();
+                media::check_audio(audio, size)?;
+            } else if document.is_none() && !video {
+                total += size;
                 ensure!(
-                    bytes.len() as u64 <= FILE_LIMIT && total <= TOTAL_LIMIT,
+                    size as u64 <= FILE_LIMIT && total <= TOTAL_LIMIT,
                     "Text and images must be at most 12 MiB each and 16 MiB together."
                 );
+            }
+            if !video && let Some(copy) = &copy {
+                head = copy.read(u64::MAX)?;
+            }
+            if document.is_some() {
+                text = Some(excerpt(&path, &head));
+                if copy.is_some() {
+                    head.truncate(HEAD as usize);
+                    head.shrink_to_fit();
+                }
+            } else if !video && !kind.is_some_and(|m| m.starts_with("audio/")) {
                 ensure!(
-                    kind.is_some() || std::str::from_utf8(&bytes).is_ok(),
+                    kind.is_some() || std::str::from_utf8(&head).is_ok(),
                     "Attach text, an image, PDF, Word, Excel, PowerPoint, WAV, MP3, M4A, Ogg, WebM audio, MP4, MOV, M4V or a folder."
                 );
             }
-            if document {
-                text = Some(excerpt(&path, &bytes));
+            // Never searched as text.
+            if let Some(copy) = &mut copy
+                && (kind.is_some() || document.is_some())
+            {
+                copy.mark_binary();
             }
-            Some(bytes)
+            let copy = match copy {
+                Some(copy) => Copy::Prepared(Some(Box::new(copy))),
+                None => Copy::Memory,
+            };
+            Some(Contents { bytes: head, copy })
         };
         saved.push(Loaded {
             requested: requested.to_owned(),
             folders,
             file: Upload {
                 path,
-                body,
+                file,
                 excerpt: text,
-                archived: None,
             },
         });
     }
     Ok(saved)
+}
+
+const TOO_LARGE: &str = "Choose regular files totaling at most 512 MiB.";
+
+/// The streaming form of [`commands::read_local`].
+fn copy(
+    slot: FileSlot,
+    path: &Path,
+    limit: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PreparedFile> {
+    let source = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY)
+        .open(path)?;
+    let meta = source.metadata()?;
+    ensure!(meta.is_file() && meta.len() <= limit, TOO_LARGE);
+    let copy = slot.stream(std::io::Read::take(source, limit + 1), cancelled)?;
+    ensure!(
+        copy.size() <= limit,
+        "File grew beyond the attachment size limit"
+    );
+    Ok(copy)
 }
 
 /// Accept attachments for a chat that works in `cwd`.
@@ -250,10 +346,11 @@ pub fn listed(files: &[Upload]) -> (Vec<&str>, Vec<&Path>) {
 /// The model sees these contents, so its first edit counts places from them.
 pub fn seen(app: &Service, thread: &str, files: &[Upload]) {
     for file in files {
-        if let Some(bytes) = &file.body
-            && document(&file.path, bytes).is_some()
+        if let Some(contents) = &file.file
+            && document(&file.path, &contents.bytes).is_some()
+            && let Some(digest) = contents.digest()
         {
-            app.documents.saw(thread, &file.path, &digest(bytes));
+            app.documents.saw(thread, &file.path, &digest);
         }
     }
 }
@@ -295,15 +392,34 @@ pub fn record(
     // Keep upload labels next to their bodies. Replay uses the source ID to
     // compact and restore an individual body without losing user instructions.
     for (index, item) in files.iter_mut().enumerate() {
-        let archived = item.archived.take();
-        let Some(bytes) = &item.body else { continue };
-        let name = item.name();
+        // Taken apart so that the name stays readable while the copy moves.
+        let name = item.name().to_owned();
+        let Some(Contents { bytes, copy }) = &mut item.file else {
+            continue;
+        };
         let media = mime(bytes);
         let document = document(&item.path, bytes);
         let place = format!("upload:{key}:{index}");
-        let source = match archived {
-            Some(copy) => copy.finish(&memory, &place, name, false)?,
-            None => memory.archive_bytes(&place, bytes, name, item.binary(bytes))?,
+        // A digest taken after the copy moves would be lost to `seen`.
+        let binary = media.is_some() || document.is_some();
+        let source = match copy {
+            Copy::Memory => memory.archive_bytes(&place, bytes, &name, binary)?,
+            Copy::Prepared(prepared) => {
+                let prepared = prepared
+                    .take()
+                    .context("This attachment was already sent.")?;
+                let digest = prepared.digest().to_owned();
+                let size = prepared.size();
+                let id = prepared.finish(&memory, &place, &name, false)?;
+                *copy = Copy::Held(Held {
+                    id: id.clone(),
+                    size,
+                    digest,
+                    binary,
+                });
+                id
+            }
+            Copy::Held(held) => memory.adopt(held, &place, &name)?,
         };
         if let Some(kind) = document {
             let mut text = format!(
@@ -312,7 +428,7 @@ pub fn record(
             );
             match &item.excerpt {
                 Some(start) => text.push_str(start),
-                // Queued by a version that did not save it.
+                // Queued by a version that did not save it, with its bytes.
                 None => text.push_str(&excerpt(&item.path, bytes)),
             }
             parts.push(json!({"type":"input_text","text":text}));
@@ -327,7 +443,7 @@ pub fn record(
             parts.push(json!({"type":"input_text","text":format!("Attachment {name} (source {source}):\n{content}")}));
         }
     }
-    for item in files.iter().filter(|item| item.body.is_none()) {
+    for item in files.iter().filter(|item| item.file.is_none()) {
         parts.push(json!({"type":"input_text","text":format!("Selected folder on this Mac: {}",item.path.display())}));
     }
     // Selections follow the attachments, whose bodies replay finds by position.
@@ -339,14 +455,80 @@ pub fn record(
     memory.user_item(key, &item)
 }
 
-pub fn stage(db: &Connection, run: &str, source: &str, files: &[Upload]) -> Result<()> {
-    for (index, file) in files.iter().enumerate() {
+pub fn stage(db: &Connection, run: &str, source: &str, files: &mut [Upload]) -> Result<()> {
+    for (index, file) in files.iter_mut().enumerate() {
+        let mut body = None;
+        let mut held = None;
+        match &mut file.file {
+            Some(Contents {
+                copy: Copy::Prepared(prepared),
+                ..
+            }) => {
+                let prepared = prepared
+                    .take()
+                    .context("This attachment was already sent.")?;
+                held = Some(prepared.hold(db)?);
+            }
+            Some(Contents {
+                bytes,
+                copy: Copy::Memory,
+            }) => body = Some(&*bytes),
+            Some(_) => bail!("This attachment already waits for a task."),
+            None => {}
+        }
         db.execute(
-            "INSERT INTO pending_uploads(run,source,position,path,body,excerpt) VALUES(?,?,?,?,?,?)",
-            params![run, source, index, file.path.to_str(), file.body, file.excerpt],
+            "INSERT INTO pending_uploads(run,source,position,path,body,excerpt,file,size,digest,binary)
+             VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![
+                run,
+                source,
+                index,
+                file.path.to_str(),
+                body,
+                file.excerpt,
+                held.as_ref().map(|held| &held.id),
+                held.as_ref().map(|held| held.size),
+                held.as_ref().map(|held| &held.digest),
+                held.as_ref().map(|held| held.binary),
+            ],
         )?;
     }
     Ok(())
+}
+
+/// A waiting attachment as [`stage`] or an earlier version saved it.
+fn staged(root: &Path, row: &rusqlite::Row) -> Result<Upload> {
+    let path = PathBuf::from(row.get::<_, String>("path")?);
+    let file = match row.get::<_, Option<String>>("file")? {
+        Some(id) => {
+            let held = Held {
+                id,
+                size: row.get("size")?,
+                digest: row.get("digest")?,
+                binary: row.get("binary")?,
+            };
+            let mut bytes = held.read(root, HEAD)?;
+            let video = mime(&bytes).is_some_and(|m| m.starts_with("video/"));
+            if !video && document(&path, &bytes).is_none() {
+                bytes = held.read(root, u64::MAX)?;
+            }
+            Some(Contents {
+                bytes,
+                copy: Copy::Held(held),
+            })
+        }
+        None => row
+            .get::<_, Option<Vec<u8>>>("body")?
+            .map(|bytes| Contents {
+                bytes,
+                copy: Copy::Memory,
+            }),
+    };
+    Ok(Upload {
+        path,
+        file,
+        excerpt: row.get("excerpt")?,
+    })
 }
 
 pub fn discard(db: &Connection, run: &str, source: &str) -> Result<()> {
@@ -366,18 +548,14 @@ pub fn include(
     selected: &[Value],
 ) -> Result<String> {
     let mut statement = db.prepare_cached(
-        "SELECT path,body,excerpt FROM pending_uploads WHERE run=? AND source=? ORDER BY position",
+        "SELECT * FROM pending_uploads WHERE run=? AND source=? ORDER BY position",
     )?;
-    let mut files = statement
-        .query_map(params![r.id, source], |row| {
-            Ok(Upload {
-                path: PathBuf::from(row.get::<_, String>(0)?),
-                body: row.get(1)?,
-                excerpt: row.get(2)?,
-                archived: None,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = statement.query(params![r.id, source])?;
+    let mut files = Vec::new();
+    while let Some(row) = rows.next()? {
+        files.push(staged(&app.root, row)?);
+    }
+    drop(rows);
     let key = format!("signal:{source}");
     let id = record(r, db, &app.root, &key, text, &mut files, selected)?;
     seen(app, &r.thread, &files);
@@ -394,13 +572,13 @@ async fn attachments_are_read_and_parsed_before_the_database_is_locked() -> Resu
     let body = helix_documents::create(&path, &words, &|_| bail!("No images"))?;
     std::fs::write(&path, &body)?;
     let args = json!({"files":[path]});
-    let loaded = prepare(&app, &args, false).await;
+    let loaded = prepare(&app, &args).await;
     // Nothing after this point goes back to the disk or parses the document.
     std::fs::remove_file(&path)?;
     app.transaction(|db| {
-        let files = capture(&app.root, &r.cwd, loaded)?;
+        let mut files = capture(&app.root, &r.cwd, loaded)?;
         notify(db, &r.id, "one", "steer", &json!({"text":"Check this"}))?;
-        stage(db, &r.id, "one", &files)?;
+        stage(db, &r.id, "one", &mut files)?;
         let start = "UPDATE pending_uploads SET excerpt=replace(excerpt,'Quarterly','Saved')";
         assert_eq!(db.execute(start, [])?, 1);
         let kept = include(&app, db, &r, "one", "Check this", &[])?;
@@ -413,9 +591,9 @@ async fn attachments_are_read_and_parsed_before_the_database_is_locked() -> Resu
     let evidence = || fs_count(&app.root.join("evidence"));
     std::fs::write(&path, &body)?;
     let before = evidence()?;
-    drop(prepare(&app, &args, true).await?);
+    drop(prepare(&app, &args).await?);
     assert_eq!(evidence()?, before);
-    let loaded = prepare(&app, &args, true).await;
+    let loaded = prepare(&app, &args).await;
     app.transaction(|db| {
         let mut files = capture(&app.root, &r.cwd, loaded)?;
         record(&r, db, &app.root, "two", "Again", &mut files, &[])?;
@@ -430,7 +608,7 @@ async fn attachments_are_read_and_parsed_before_the_database_is_locked() -> Resu
     assert!(evidence()? > before);
     std::fs::remove_file(&path)?;
     // The command reports a file that cannot be read.
-    let missing = capture(&app.root, &r.cwd, prepare(&app, &args, true).await);
+    let missing = capture(&app.root, &r.cwd, prepare(&app, &args).await);
     assert!(missing.is_err_and(|e| e.to_string().contains("Could not open")));
     Ok(())
 }
