@@ -280,8 +280,11 @@ fn start(link: &Link, options: &Options, text: &str) -> Result<String> {
             if options.effort.is_none() {
                 keep.push("mode");
                 if options.model.is_none() {
-                    keep.extend(["effort", "speed"]);
+                    keep.push("effort");
                 }
+            }
+            if options.model.is_none() {
+                keep.push("speed");
             }
             for key in keep {
                 if !current[key].is_null() {

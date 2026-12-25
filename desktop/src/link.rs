@@ -213,16 +213,21 @@ impl Link {
         let mut path = [0u8; 4096];
         // SAFETY: every pointer refers to a live local of the stated size.
         // Option 6 is LOCAL_PEERTOKEN from sys/un.h.
-        let known = unsafe {
+        let answered = unsafe {
             libc::getpeereid(fd, &mut uid, &mut gid) == 0
-                && uid == libc::geteuid()
                 && libc::getsockopt(fd, 0, 6, token.as_mut_ptr().cast(), &mut len) == 0
                 && len == 32
                 && proc_pidpath_audittoken(&mut token, path.as_mut_ptr().cast(), path.len() as u32)
                     > 0
         };
+        // It ended right after it took the connection, as in a restart.
+        if !answered {
+            return Err(Lost.into());
+        }
+        // SAFETY: geteuid has no preconditions.
+        let owner = uid == unsafe { libc::geteuid() };
         ensure!(
-            known && path.split(|b| *b == 0).next() == Some(self.service.as_os_str().as_bytes()),
+            owner && path.split(|b| *b == 0).next() == Some(self.service.as_os_str().as_bytes()),
             "Couldn't verify Helix Service. Check for another copy of Helix running on this Mac."
         );
         Ok(())
