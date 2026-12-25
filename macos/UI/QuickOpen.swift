@@ -8,6 +8,7 @@ import SwiftUI
     @Published private(set) var presented = false
     private weak var window: NSWindow?
     private weak var responder: NSResponder?
+    private var monitor: Any?
 
     func toggle() {
         guard !presented else { close(); return }
@@ -17,12 +18,24 @@ import SwiftUI
         // A text field edits through a shared editor; remember the field.
         if let editor = responder as? NSTextView, editor.isFieldEditor { responder = editor.delegate as? NSView }
         presented = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated { self?.swallows(event) == true } ? nil : event
+        }
+    }
+
+    /// The field is the only keyboard stop while this is up. SwiftUI never
+    /// sees Shift-Tab, which would move on to the editor behind.
+    func swallows(_ event: NSEvent) -> Bool {
+        presented && event.keyCode == 48 && (window == nil || event.window === window)
+            && event.modifierFlags.isDisjoint(with: [.command, .option])
     }
 
     /// Focus goes back first, so an action that moves it elsewhere still wins.
     func close(then action: (() -> Void)? = nil) {
         guard presented else { return }
         presented = false
+        monitor.map(NSEvent.removeMonitor)
+        monitor = nil
         DispatchQueue.main.async { [self] in
             if let view = responder as? NSView, view.window === window { window?.makeFirstResponder(view) }
             action?()
@@ -215,8 +228,6 @@ private struct HelixQuickItem: Identifiable {
                 .onExitCommand { state.close() }
                 .onKeyPress(.downArrow) { move(1, items, selected) }
                 .onKeyPress(.upArrow) { move(-1, items, selected) }
-                // The field is the only keyboard stop while this is up.
-                .onKeyPress(.tab) { .handled }
         }
         .padding(.horizontal, 16)
         .frame(height: 48)
