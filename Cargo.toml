@@ -74,3 +74,9 @@ eval = []
 [[bin]]
 name = "helix-service"
 path = "src/main.rs"
+
+# Without symbols the programs are much smaller, and backtraces and crash reports
+# name no functions; panic messages still give the file and line. Thin LTO is off:
+# it made rebuilds after a one-file change far slower for a few percent of speed.
+[profile.release]
+strip = "symbols"
