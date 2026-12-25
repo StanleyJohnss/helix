@@ -208,7 +208,22 @@ impl Shadow {
         Ok(())
     }
 
+    /// A killed or failed import leaves its unfinished pack and a report. The
+    /// caller holds the project's gate, so no other import is running.
+    fn discard_partial_packs(&self) -> Result<()> {
+        for (dir, prefix) in [("objects/pack", "tmp_"), ("", "fast_import_crash_")] {
+            for entry in fs::read_dir(self.dir.join(dir))? {
+                let entry = entry?;
+                if entry.file_name().as_bytes().starts_with(prefix.as_bytes()) {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn gc(&self) -> Result<()> {
+        self.discard_partial_packs()?;
         run(self.git().args(["gc", "--quiet", "--prune=now"]))?;
         Ok(())
     }

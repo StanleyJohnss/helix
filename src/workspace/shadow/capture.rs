@@ -2,10 +2,16 @@ use super::*;
 use crate::workspace::BUILD_DIRS;
 use std::{
     collections::{HashMap, HashSet},
-    os::fd::AsRawFd,
+    io::BufWriter,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
 };
 
 const LARGE: u64 = 5 * 1024 * 1024;
+/// Git itself keeps fewer new objects than this as separate files.
+const PACK: usize = 100;
+/// Packing reads a file twice. Above roughly 100 KB that costs more than
+/// creating its object file.
+const SMALL: u64 = 64 * 1024;
 
 // Git can report unreadable directories and ignore files only on stderr,
 // returning a successful but partial listing. Never turn that into a deletion.
@@ -234,9 +240,63 @@ impl Shadow {
         Ok(ignored)
     }
 
-    fn stage(&self, root: &Path, paths: &[PathBuf]) -> Result<(Stage, Vec<String>)> {
+    fn has_pack(&self) -> Result<bool> {
+        for entry in fs::read_dir(self.dir.join("objects/pack"))? {
+            if entry?.path().extension().is_some_and(|e| e == "pack") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Creating a file per object takes most of the first scan of a project
+    /// with many small files. Write one pack instead. Staging then finds these
+    /// objects by content, so a file that changes meanwhile is still read
+    /// correctly.
+    pub(super) fn pack(&self, root: &Path, files: &[PathBuf]) -> Result<()> {
+        let mut child = self
+            .git()
+            // The effort Git spends on separate object files. Its pack defaults
+            // are several times slower.
+            .args(["-c", "pack.compression=1"])
+            .args(["fast-import", "--quiet", "--depth=0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut input = BufWriter::new(child.stdin.take().unwrap());
+        let written = (|| -> Result<()> {
+            for name in files {
+                let Ok(file) = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+                    .open(root.join(name))
+                else {
+                    continue;
+                };
+                if !file.metadata()?.is_file() {
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                file.take(SMALL).read_to_end(&mut bytes)?;
+                writeln!(input, "blob\ndata {}", bytes.len())?;
+                input.write_all(&bytes)?;
+                input.write_all(b"\n")?;
+            }
+            input.flush()?;
+            Ok(())
+        })();
+        drop(input);
+        let status = child.wait()?;
+        written?;
+        ensure!(status.success(), "Cannot pack the workspace files");
+        Ok(())
+    }
+
+    fn stage(&self, root: &Path, paths: &[PathBuf], fresh: bool) -> Result<(Stage, Vec<String>)> {
         let stage = Stage::new(&self.dir)?;
         let mut input = Vec::new();
+        let mut small = Vec::new();
         let mut skipped = Vec::new();
         let mut repositories = HashMap::new();
         for name in paths {
@@ -263,7 +323,18 @@ impl Shadow {
                     continue;
                 }
             }
+            if fresh && info.is_file() && info.len() <= SMALL {
+                small.push(name.clone());
+            }
             append_path(&mut input, name);
+        }
+        if fresh {
+            self.discard_partial_packs()?;
+        }
+        // Only a faster way to store the same objects. A failure must not keep
+        // the space that staging needs.
+        if small.len() >= PACK && self.pack(root, &small).is_err() {
+            self.discard_partial_packs()?;
         }
         checked(feed(
             self.work(root, false)
@@ -283,7 +354,12 @@ impl Shadow {
             .success()
             .then(|| String::from_utf8_lossy(&head.stdout).trim().to_owned());
         let (paths, ignored) = self.scan(root, true)?;
-        let (stage, skipped_large_files) = self.stage(root, &paths)?;
+        // Without saved snapshots, the repository has few of these objects.
+        // One pack is enough even if no scan has succeeded yet.
+        let fresh = !self.dir.join("refs/helix").exists()
+            && !self.dir.join("packed-refs").exists()
+            && !self.has_pack()?;
+        let (stage, skipped_large_files) = self.stage(root, &paths, fresh)?;
         let tree = line(
             self.git()
                 .env("GIT_INDEX_FILE", stage.index())
@@ -345,7 +421,7 @@ impl Shadow {
         root: &Path,
         paths: &[PathBuf],
     ) -> Result<BTreeMap<PathBuf, Entry>> {
-        let (stage, _) = self.stage(root, paths)?;
+        let (stage, _) = self.stage(root, paths, false)?;
         entries(&run(self
             .git()
             .env("GIT_INDEX_FILE", stage.index())
