@@ -779,6 +779,11 @@ struct BrowserChecks {
         try require(wheel["posted"] as? Bool == true, wheel["error"] as? String ?? "Wheel event failed")
         let click = try await run("click", ["x": x, "y": y, "element": NSNull(), "modifiers": NSNull()])
         try require(click["ok"] as? Bool == true, "Coordinate click with null options failed")
+        guard let marker = NSApp.windows.compactMap({ $0 as? HelixMacPointerPanel }).first,
+              marker.isVisible, marker.ignoresMouseEvents, !marker.canBecomeKey, !marker.canBecomeMain,
+              !marker.collectionBehavior.contains(.canJoinAllSpaces) else {
+            throw HelixBrowserError("The click marker is missing or could interrupt the user")
+        }
         try await Task.sleep(for: .milliseconds(100))
         let focused = try await run("read")["elements"] as? [[String: Any]]
         try require(focused?.contains(where: { $0["value"] as? String == "Replace me" &&
@@ -793,6 +798,7 @@ struct BrowserChecks {
             $0["focused"] as? Bool == true }) == true, "Events did not type into the intended field")
         print("Verified live — window-relative click, Command-A and Unicode keyboard input")
         broker.handoff()
+        try require(!marker.isVisible, "The click marker survived handoff")
         let paused = try await run("read")
         try require(paused["requires_user"] as? Bool == true, "Control not paused")
         try Data().write(to: scratch.appendingPathComponent("done"))
