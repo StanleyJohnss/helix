@@ -252,6 +252,29 @@ impl<'de> Deserialize<'de> for Size {
                 }
                 Ok(size)
             }
+            // Native video reads answer with an object instead of parts.
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut fields: A,
+            ) -> std::result::Result<Size, A::Error> {
+                let mut size = Size::default();
+                while let Some(field) = fields.next_key::<String>()? {
+                    match field.as_str() {
+                        "frames" => {
+                            let frames = fields.next_value::<Vec<de::IgnoredAny>>()?;
+                            size.images += frames.len() as u64;
+                        }
+                        "audio" => {
+                            fields.next_value::<de::IgnoredAny>()?;
+                        }
+                        _ => {
+                            let value = fields.next_value::<Value>()?;
+                            size.text += (field.len() + value.to_string().len()) as u64;
+                        }
+                    }
+                }
+                Ok(size)
+            }
         }
         from.deserialize_any(Measure)
     }
@@ -270,13 +293,22 @@ fn tools(db: &Connection, since: i64) -> Result<Value> {
         db.prepare("SELECT items FROM memory_blocks WHERE kind='exchange' AND observed>=?")?;
     let mut rows = query.query([since])?;
     while let Some(row) = rows.next()? {
-        let items: Vec<Item> = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+        // An estimate must not take the reported totals down with it.
+        let Ok(items) = serde_json::from_str::<Vec<Item>>(row.get_ref(0)?.as_str()?) else {
+            continue;
+        };
         let calls: BTreeMap<_, _> = items
             .iter()
-            .filter(|item| item.kind == "function_call")
-            .filter_map(|item| Some((item.call_id.as_deref()?, item.name.as_deref()?)))
+            .filter_map(|item| {
+                let name = match &*item.kind {
+                    "function_call" => item.name.as_deref()?,
+                    media::READ | media::METADATA => "video",
+                    _ => return None,
+                };
+                Some((item.call_id.as_deref()?, name))
+            })
             .collect();
-        for item in items.iter().filter(|i| i.kind == "function_call_output") {
+        for item in items.iter().filter(|i| i.kind.ends_with("_call_output")) {
             let Some(name) = item.call_id.as_deref().and_then(|id| calls.get(id)) else {
                 continue;
             };
@@ -346,6 +378,20 @@ mod tests {
                 ],
             )?;
             memory.exchange("two", &[call("c", "workspace")], &[result("c", json!("12345678"))])?;
+            memory.exchange(
+                "video",
+                &[
+                    json!({"type":media::METADATA,"execution":"client","call_id":"e","video_id":"v"}),
+                    json!({"type":media::READ,"execution":"client","call_id":"f","video_id":"v"}),
+                ],
+                &[
+                    media::output(media::METADATA, "e", json!({"duration":2})),
+                    media::output(media::READ, "f", json!({
+                        "frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AAAAAAAAAAAAAAAA"}],
+                        "audio":{"start_seconds":0,"audio_url":"data:audio/wav;base64,AAAAAAAAAAAAAAAA"}
+                    })),
+                ],
+            )?;
             memory.exchange("old", &[call("d", "gmail")], &[result("d", json!("12345678"))])?;
             db.execute("UPDATE memory_blocks SET observed=0 WHERE event_key='old'", [])?;
             Ok(())
@@ -370,6 +416,7 @@ mod tests {
             seen["tools"],
             json!([
                 {"name":"workspace","calls":2,"estimated_tokens":4,"images":0},
+                {"name":"video","calls":2,"estimated_tokens":3,"images":1},
                 {"name":"screen","calls":1,"estimated_tokens":1,"images":1}
             ])
         );

@@ -49,9 +49,9 @@ import SwiftUI
                     }
                 }
                 note("Input and output, in all saved chats. Input includes cached tokens.")
-                if report.number("missing") > 0 {
-                    note("Some usage data is missing. Totals may be incomplete.")
-                }
+            }
+            if report.number("missing") > 0 {
+                note("Some usage data is missing. Totals may be incomplete.")
             }
             if !report.rows("tools").isEmpty {
                 list("Largest tool results", report.rows("tools"), id: "name") { tool in
@@ -63,7 +63,7 @@ import SwiftUI
                         Text(verbatim: Self.name(tool: tool.string("name"))).lineLimit(1)
                     }
                 }
-                note("Tokens estimated from the length of the text. Each result counts once, though it can stay in the context for several requests. Images are not counted.")
+                note("Tokens estimated from the length of the text. Each result counts once, though it can stay in the context for several requests. Images and sound are not counted.")
             }
         } else if let failure {
             note("Could not read the usage history. \(failure)")
@@ -128,7 +128,6 @@ import SwiftUI
         case "agent": "Agents"
         case "ask": "Questions"
         case "jobs": "Background commands"
-        case "video_read_call", "video_metadata_call": "Video"
         default: tool.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
