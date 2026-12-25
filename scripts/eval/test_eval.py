@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Checks of the runner itself. The checkers have `eval.py prove`."""
 
+import argparse
 import json
 from pathlib import Path
 import sys
@@ -23,10 +24,17 @@ def result(**tasks):
 
 
 class Numbers(unittest.TestCase):
-    def test_a_missing_count_hides_the_cache_share(self):
+    def test_tokens_leave_out_attempts_with_missing_counts(self):
         self.assertEqual(runner.total([outcome(), outcome(input=3000)])["cache_share"], 0.2)
-        self.assertIsNone(runner.total([outcome(), outcome(missing=1)])["cache_share"])
-        self.assertIsNone(runner.total([])["cache_share"])
+        found = runner.total([outcome(), outcome(input=9, missing=1)])
+        self.assertEqual((found["measured"], found["input"], found["requests"]), (1, 1000, 4))
+        self.assertIsNone(runner.total([outcome(missing=1)])["cache_share"])
+
+    def test_missing_attempts_never_look_like_a_saving(self):
+        big = [outcome(requests=20, input=9000)] * 3
+        found = runner.compare(result(a=[outcome()] * 3, b=big), result(a=[outcome()] * 3, b=big[:1]))
+        for key in ("requests", "input", "seconds"):
+            self.assertEqual(found["before"][key], found["after"][key])
 
     def test_a_comparison_uses_only_tasks_of_the_same_version(self):
         before = result(a=[outcome(False)] * 2, b=[outcome()], c=[outcome()])
@@ -47,6 +55,7 @@ class Numbers(unittest.TestCase):
         found = runner.compare(result(a=[outcome()]), result(a=[outcome(input=0, missing=1)]))
         self.assertNotIn("-100%", runner.table(found))
         self.assertIn("unknown", runner.table(found))
+        self.assertIn("Not in the tokens of All: a", runner.table(found))
 
     def test_only_what_affects_the_outcome_changes_the_version(self):
         with tempfile.TemporaryDirectory() as path:
@@ -115,6 +124,29 @@ class Runs(unittest.TestCase):
             {"text": "Go"}, {"text": "More", "after": {"file": "never"}}])
         self.assertTrue(found["passed"], found)
         self.assertEqual(found["requests"], 4)
+
+    def test_an_error_keeps_the_finished_attempts(self):
+        def task(name, **values):
+            folder = Path(tempfile.mkdtemp(dir=self.home))
+            (folder / "check.py").write_text("def check(*_):\n    return []\n")
+            return dict(name=name, folder=folder, messages=[{"text": "Go"}]) | values
+        good, bad = task("good"), task("bad", messages=[{"text": "Go"}] * 2)
+        play = [dict(steps=["true"], answer="Finished.")]
+        args = argparse.Namespace(jobs=1, repeat=1)
+        try:
+            attempts, stopped = runner.play(self.service, [good, bad, task("late")],
+                                            self.home / "work", args,
+                                            dict(good=play, bad=play, late=play))
+        finally:
+            self.service.stop.clear()
+        self.assertTrue(stopped)
+        self.assertEqual([len(attempts[name]) for name in ("good", "bad", "late")], [1, 0, 0])
+
+    def test_a_second_run_never_uses_the_service_of_the_first(self):
+        for _ in range(3):
+            with self.assertRaisesRegex(RuntimeError, "Another"):
+                with runner.Service(self.home, self.service.program, False):
+                    pass
 
     def test_a_broken_checker_stops_the_evaluation(self):
         task = dict(name="sample", folder=self.home)

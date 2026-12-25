@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -24,7 +25,9 @@ BUNDLE = ROOT / "dist/.fixture.noindex/Helix Fixture.app/Contents/MacOS"
 LIVE = ROOT / "target/eval/release"
 HELPERS = ("helix-worker", "helix-document", "helix-video", "rg")
 ENDED = {"completed", "failed", "cancelled"}
-COUNTS = ("requests", "input", "cached", "output", "missing")
+TOKENS = ("input", "cached", "output")
+COUNTS = ("requests", *TOKENS, "missing")
+LOCAL_PEERPID = 2  # sys/un.h
 
 
 class Limit(Exception):
@@ -80,6 +83,7 @@ class Service:
         # Projects can't be inside the data folder.
         self.home, self.program, self.live = home / "data", program, live
         self.process = None
+        self.stop = threading.Event()
 
     def __enter__(self):
         self.home.mkdir(mode=0o700, exist_ok=True)
@@ -129,12 +133,25 @@ class Service:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(timeout)
             sock.connect(self.path())
+            # Another run can own this folder, with a service of another build.
+            if sock.getsockopt(0, LOCAL_PEERPID) != self.process.pid:
+                raise RuntimeError("Another evaluation uses this folder")
             sock.sendall(json.dumps(dict(id=str(uuid.uuid4()), cmd=cmd, args=args)).encode() + b"\n")
             with sock.makefile("rb") as stream:
                 reply = json.loads(stream.readline())
         if reply.get("ok") is not True:
             raise RuntimeError(f"{cmd} failed: {reply.get('error', 'no detail')}")
         return reply["data"]
+
+    def call_open(self, cmd, closed, **args):
+        """A call on something that can end by itself. False if it did."""
+        try:
+            self.call(cmd, **args)
+        except RuntimeError as error:
+            if closed not in str(error):
+                raise
+            return False
+        return True
 
 
 def script(solution):
@@ -169,7 +186,8 @@ def attempt(service, task, project, options, solution=None):
     skipped = set()
     problem = None
     while True:
-        time.sleep(0.5 if service.live else 0.1)
+        if service.stop.wait(0.5 if service.live else 0.1):
+            raise RuntimeError("Stopped")
         state = service.call("snapshot", thread=thread)
         runs = {run["id"]: run for run in state["runs"]}
         over = all(run["status"] in ENDED for run in runs.values())
@@ -182,13 +200,9 @@ def attempt(service, task, project, options, solution=None):
                 root = send(messages.pop(0))
                 continue
             if after and not over and (project / after).exists():
-                try:
-                    service.call("steer", run=root, text=messages[0]["text"])
-                except RuntimeError as error:
-                    if "already ended" not in str(error):
-                        raise
-                    continue
-                messages.pop(0)
+                if service.call_open("steer", "already ended", run=root,
+                                     text=messages[0]["text"]):
+                    messages.pop(0)
                 continue
         if over:
             break
@@ -197,14 +211,14 @@ def attempt(service, task, project, options, solution=None):
             if question["status"] == "open" and question["id"] not in skipped \
                     and question["thread"] == thread:
                 skipped.add(question["id"])
-                service.call("answer", question=question["id"],
-                             answers={item["id"]: None for item in question["items"]})
+                service.call_open("answer", "No longer needed", question=question["id"],
+                                  answers={item["id"]: None for item in question["items"]})
         if time.monotonic() > end and problem is None:
             problem = "Out of time"
             end += 60
             for run in runs.values():
                 if run["parent"] is None and run["status"] not in ENDED:
-                    service.call("cancel", run=run["id"])
+                    service.call_open("cancel", "already ended", run=run["id"])
         elif time.monotonic() > end:
             raise RuntimeError(f"{task['name']} did not stop")
     seconds = time.monotonic() - started
@@ -232,11 +246,15 @@ def judge(service, task, work, options, solution=None):
 
 
 def total(attempts):
-    known = {key: sum(item[key] for item in attempts) for key in COUNTS}
-    # A request without usage makes the sums a lower bound.
-    share = known["cached"] / known["input"] if known["input"] and not known["missing"] else None
+    # Stopping a request, as a new goal does, can lose its token counts. Sums
+    # of tokens hold only the attempts that have all of theirs.
+    measured = [item for item in attempts if not item["missing"]]
+    known = {key: sum(item[key] for item in measured) for key in TOKENS}
     return dict(attempts=len(attempts), passed=sum(item["passed"] for item in attempts),
-                **known, cache_share=None if share is None else round(share, 4),
+                requests=sum(item["requests"] for item in attempts),
+                missing=sum(item["missing"] for item in attempts),
+                measured=len(measured), **known,
+                cache_share=round(known["cached"] / known["input"], 4) if known["input"] else None,
                 seconds=round(sum(item["seconds"] for item in attempts), 1))
 
 
@@ -264,7 +282,9 @@ def programs(target, live):
         path = (LIVE if name == "helix-service" else BUNDLE) / name
         if not path.is_file():
             raise SystemExit(f"Build {path.name} first. See scripts/eval/README.md")
-        shutil.copy2(path, target / name)
+        # macOS can kill a program whose file was overwritten in place.
+        shutil.copy2(path, target / (name + ".new"))
+        os.replace(target / (name + ".new"), target / name)
     return target / "helix-service"
 
 
@@ -285,7 +305,7 @@ def play(service, tasks, work, args, solutions=None):
     options = {key: value for key in ("model", "effort") if (value := getattr(args, key, None))}
     attempts = {task["name"]: [] for task in tasks}
     lock = threading.Lock()
-    stop = threading.Event()
+    stop = service.stop
 
     def one(task):
         if stop.is_set():
@@ -293,9 +313,11 @@ def play(service, tasks, work, args, solutions=None):
         try:
             result, place = judge(service, task, work, options,
                                   solutions and solutions[task["name"]])
-        except Limit as limit:
-            stop.set()
-            print(limit, file=sys.stderr)
+        except Exception as error:
+            # Keep what the finished attempts cost and showed.
+            if not stop.is_set():
+                stop.set()
+                print(f"Stopped at {task['name']}: {error}", file=sys.stderr)
             return
         with lock:
             attempts[task["name"]].append(result)
@@ -310,9 +332,9 @@ def play(service, tasks, work, args, solutions=None):
         try:
             for _ in pool.map(one, [task for _ in range(args.repeat) for task in tasks]):
                 pass
-        except BaseException:
+        except KeyboardInterrupt:
             stop.set()
-            raise
+            print("Stopped", file=sys.stderr)
     return attempts, stop.is_set()
 
 
@@ -322,7 +344,7 @@ def solutions(tasks, kind):
 
 
 def run(args):
-    tasks = [load(name) for name in args.tasks or names()]
+    tasks = [load(name) for name in dict.fromkeys(args.tasks) or names()]
     began = datetime.datetime.now(datetime.timezone.utc)
     if args.live:
         if args.state is None:
@@ -349,13 +371,13 @@ def run(args):
     args.output.write_text(json.dumps(result, indent=1) + "\n")
     summary = result["total"]
     print(f"{summary['passed']} of {summary['attempts']} passed. Result: {args.output}")
-    return 0 if args.live or summary["passed"] == summary["attempts"] else 1
+    return 1 if stopped or not args.live and summary["passed"] < summary["attempts"] else 0
 
 
 def prove(args):
     """Every checker accepts its correct solution and rejects the wrong one
     and the untouched files, for the stated reason."""
-    tasks = [load(name) for name in args.tasks or names()]
+    tasks = [load(name) for name in dict.fromkeys(args.tasks) or names()]
     failures = []
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="he-") as path:
         home = Path(path).resolve()
@@ -368,7 +390,10 @@ def prove(args):
         with Service(home, programs(home, False), False) as service:
             for kind in ("correct", "wrong"):
                 print(f"{kind.capitalize()} solutions")
-                attempts, _ = play(service, tasks, home / "work", args, solutions(tasks, kind))
+                attempts, stopped = play(service, tasks, home / "work", args,
+                                         solutions(tasks, kind))
+                if stopped:
+                    return 1
                 for task in tasks:
                     problems = attempts[task["name"]][0]["problems"]
                     if kind == "correct" and problems:
@@ -383,41 +408,54 @@ def prove(args):
     return 1 if failures else 0
 
 
+def means(task):
+    """Per attempt. Unknown values are None."""
+    tokens = task["measured"]
+    return dict({key: task[key] / task["attempts"] for key in ("requests", "seconds")},
+                **{key: task[key] / tokens if tokens else None for key in TOKENS},
+                attempts=task["attempts"], passed=task["passed"], measured=tokens)
+
+
 def compare(before, after):
     """Compare the tasks that both results have in the same version."""
     old = {task["name"]: task for task in before["tasks"]}
     new = {task["name"]: task for task in after["tasks"]}
     same = [name for name in old if name in new and old[name]["version"] == new[name]["version"]]
     changed = [name for name in old if name in new and name not in same]
+    tasks = [dict(name=name, before=means(old[name]), after=means(new[name])) for name in same]
 
-    def side(tasks):
-        return total([run for name in same for run in tasks[name]["runs"]])
+    def side(which):
+        # Each task weighs the same, whatever its number of attempts, and each
+        # value covers the tasks that have it on both sides.
+        found = {key: sum(task[which][key] for task in tasks)
+                 for key in ("attempts", "passed", "measured")}
+        for key in ("requests", "seconds", *TOKENS):
+            values = [task[which][key] for task in tasks
+                      if None not in (task["before"][key], task["after"][key])]
+            found[key] = sum(values) / len(values) if values else None
+        return found
 
-    return dict(before=side(old), after=side(new), changed_tasks=changed,
+    return dict(before=side("before"), after=side("after"), changed_tasks=changed,
                 only_before=sorted(old.keys() - new.keys()),
                 only_after=sorted(new.keys() - old.keys()),
                 differences=[key for key in ("live", "model", "effort", "jobs")
                              if before[key] != after[key]],
-                tasks=[dict(name=name, before={k: v for k, v in old[name].items() if k != "runs"},
-                            after={k: v for k, v in new[name].items() if k != "runs"})
-                       for name in same])
+                without_tokens=[task["name"] for task in tasks
+                                if not task["before"]["measured"] or not task["after"]["measured"]],
+                tasks=tasks)
 
 
 def table(result):
     def cells(name, a, b):
-        def per(side, key):
-            return side[key] / side["attempts"] if side["attempts"] else 0
-
         def change(key):
-            if a["missing"] or b["missing"]:
-                if key in ("input", "output"):
-                    return "unknown"
-            first, last = per(a, key), per(b, key)
+            first, last = a[key], b[key]
+            if first is None or last is None:
+                return "unknown"
             text = f"{first:,.0f} → {last:,.0f}"
             return f"{text} ({(last / first - 1) * 100:+.0f}%)" if first else text
 
         def share(side):
-            return "?" if side["cache_share"] is None else f"{side['cache_share']:.0%}"
+            return f"{side['cached'] / side['input']:.0%}" if side["input"] else "?"
 
         return [name, f"{a['passed']}/{a['attempts']} → {b['passed']}/{b['attempts']}",
                 change("requests"), change("input"), change("output"),
@@ -429,8 +467,12 @@ def table(result):
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
              for row in rows]
-    lines.append("Requests, tokens and seconds are means per attempt.")
-    for key, text in (("changed_tasks", "Left out, the task changed"),
+    lines.append("Requests, tokens and seconds are means per attempt. In All each task weighs the same.")
+    lost = sum(result[side]["attempts"] - result[side]["measured"] for side in ("before", "after"))
+    if lost:
+        lines.append(f"Tokens leave out {lost} attempts with missing counts.")
+    for key, text in (("without_tokens", "Not in the tokens of All"),
+                      ("changed_tasks", "Left out, the task changed"),
                       ("only_before", "Only in the first result"),
                       ("only_after", "Only in the second result"),
                       ("differences", "The results also differ in")):
@@ -501,6 +543,12 @@ def main():
     command = add("sign-in", sign_in, "sign in for live runs")
     command.add_argument("--state", type=Path, required=True)
     args = parser.parse_args()
+
+    def leave(*_):
+        raise KeyboardInterrupt
+    # The service would outlive a closed terminal.
+    for name in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(name, leave)
     unknown = set(getattr(args, "tasks", [])) - set(names())
     if unknown:
         parser.error(f"unknown task: {', '.join(sorted(unknown))}")

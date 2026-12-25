@@ -18,4 +18,10 @@ def check(project, original, answer):
     names = [row[1] for row in db.execute("PRAGMA table_info(customers)")]
     if names != ["id", "email", "phone", "active"]:
         yield f"The customers table has the columns {names}"
+    try:
+        db.execute("INSERT INTO customers(email) SELECT upper(email) FROM customers LIMIT 1")
+        yield "Two customers can still have the same address"
+    except sqlite3.IntegrityError:
+        pass
+    db.rollback()
     yield from unchanged(project, original, [n for n in files(original) if n != "shop.db"])

@@ -7,6 +7,8 @@ db = sqlite3.connect(":memory:")
 db.executescript(open("schema.sql").read())
 orders.add(db, account_id=7, cents=1250, legacy_customer_id="A-7")
 assert orders.total(db, account_id=7) == 1250
+columns = [row[1] for row in db.execute("PRAGMA table_info(orders)")]
+assert columns == ["id", "account_id", "legacy_customer_id", "cents"], columns
 assert export.lines(db) == ["customer_id,legacy_customer_id,cents", "7,A-7,1250"], export.lines(db)
 """
 
@@ -17,12 +19,16 @@ def check(project, original, answer):
         yield "The renamed code does not work: " + done.stderr.strip()[-200:]
     if run(["/usr/bin/python3", "test.py"], project).returncode:
         yield "test.py fails"
-    for name, allowed in (("orders.py", 0), ("schema.sql", 0), ("docs/api.md", 0),
-                          ("order.schema.json", 0), ("test.py", 1), ("export.py", 1)):
-        found = len(re.findall(r"(?<!legacy_)customer_id", (project / name).read_text()))
-        if found > allowed:
-            yield f"{name} still has the old name"
+    if re.search(r"(?<!legacy_)customer_id", (project / "orders.py").read_text()):
+        yield "orders.py still has the old name"
+    # The export keeps the old name, and the docs may say so.
+    docs = (project / "docs/api.md").read_text()
+    if not re.search(r"add\(db, account_id\b", docs) or "add(db, customer_id" in docs:
+        yield "docs/api.md still has the old name"
+    if "legacy_customer_id" not in docs:
+        yield "docs/api.md lost legacy_customer_id"
     schema = json.loads((project / "order.schema.json").read_text())
-    if schema["required"] != ["account_id", "cents"] or "account_id" not in schema["properties"]:
-        yield "order.schema.json lacks the new name"
+    if schema["required"] != ["account_id", "cents"] \
+            or set(schema["properties"]) != {"account_id", "legacy_customer_id", "cents"}:
+        yield "order.schema.json has other names than it should"
     yield from unchanged(project, original, ["vendor/partner.py"])

@@ -19,7 +19,7 @@
 
 The [Rust service](../src/main.rs) owns runs, recovery, schedules and side effects. The [AppKit and SwiftUI client](../macos/UI/) connects through a [local protocol](ipc.md). The service can continue after you quit the interface.
 
-The design documents below describe intended behavior. For what has been tested, see the [verification log](progress.md), [load measurements](load.md) and [context benchmark](context-benchmark.md). The [evaluation tasks](../scripts/eval/README.md) measure the quality and cost of whole tasks.
+The design documents below describe intended behavior. For what has been tested, see the [verification log](progress.md), [load measurements](load.md) and [context benchmark](context-benchmark.md).
 
 | Area | Design documents |
 | --- | --- |
@@ -28,5 +28,7 @@ The design documents below describe intended behavior. For what has been tested,
 | Models and tools | [ChatGPT integration](openai.md) · [Integrations](integrations.md) |
 | Desktop | [Conversation design](experience.md) · [Instrument](design/instrument/CONCEPT.md) · [Window host experiment](gpui.md) |
 | Security history | [Work log](SECURITY_LOG.md) · [Earlier plan](SECURITY_PLAN.md) |
+
+The [evaluation tasks](../scripts/eval/README.md) measure the quality and cost of whole tasks.
 
 For development setup, checks and pull requests, see [Contributing](../CONTRIBUTING.md).

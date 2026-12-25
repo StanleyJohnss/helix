@@ -35,13 +35,13 @@ scripts/eval/eval.py run --live --state ~/helix-eval --repeat 3 --output before.
 scripts/eval/eval.py compare before.json after.json
 ```
 
-`--model` and `--effort` choose what the composer would. `--jobs` runs tasks at the same time, which changes the times. Name tasks to run only those. The run stops when the plan has no usage left and marks its result as incomplete. Project folders stay in `work` in the state folder until you delete them. To remove the sign-in, delete the **Helix ChatGPT** item of this installation in Keychain Access and disconnect Helix in the ChatGPT settings.
+`--model` and `--effort` choose what the composer would. `--jobs` runs tasks at the same time, which changes the times. Name tasks to run only those. The run stops when the plan has no usage left, at an error or with Control-C. It keeps the finished attempts and marks its result as incomplete. Project folders stay in `work` in the state folder until you delete them. To remove the sign-in, delete the **Helix ChatGPT** item of this installation in Keychain Access and disconnect Helix in the ChatGPT settings.
 
 An attempt passes when the run completes in time and the checker finds no problem. Nobody answers questions: they are skipped, counted, and Astra goes on. If the work ends before a planned change of goal arrives, the message starts a new turn.
 
-A result holds, per attempt and in total, passes, requests, input, cached and output tokens, requests with missing usage, agents, questions and seconds. Subagents count. `cache_share` is cached input divided by input, and null if any usage is missing.
+A result holds, per attempt and in total, passes, requests, input, cached and output tokens, requests with missing usage, agents, questions and seconds. Subagents count. A new goal during the work stops a request, which can lose its token counts. Token sums and `cache_share`, cached input divided by input, hold only the attempts with all counts. `measured` says how many these are.
 
-`compare` uses the tasks that both results have in the same version. A task's version covers its files, messages and checker. Attempts vary: with three per task, one pass more or less says little. Look for changes that hold across tasks and repeats.
+`compare` uses the tasks that both results have in the same version, and each task weighs the same. A task's version covers its files, messages and checker. Attempts vary: with three per task, one pass more or less says little. Look for changes that hold across tasks and repeats.
 
 ## Add a task
 
@@ -58,4 +58,5 @@ Folder names and checkers are never shown to the model. Keep hints out of `files
 
 - The tasks are small and synthetic. They don't cover browsing, Mac control, mail, media or work over days.
 - The prompts and the live mode have not been run against Astra. Only the runner and the checkers are tested.
+- Earlier attempts stay beside the current one, so a model that looks outside its project folder can find them.
 - A live run needs the fixture bundle too, for the document reader, `rg` and the command worker.
