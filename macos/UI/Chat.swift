@@ -524,6 +524,7 @@ struct HelixRowSpot {
         let lazy = rows.count > 64 || session.hasEarlier || !session.snapshot.rows("artifacts").isEmpty
         return GeometryReader { size in
             let height = size.size.height
+            let _ = open(rows, height: height)
             ScrollViewReader { proxy in
                 ScrollView {
                     transcriptStack(lazy: lazy) {
@@ -570,7 +571,7 @@ struct HelixRowSpot {
                     .padding(.top, 12)
                     .frame(maxWidth: .infinity)
                     .coordinateSpace(name: "transcript")
-                    .background(HelixScrollMonitor(expectedHeight: height, places: places, moved: { [weak draft = draft, places] in
+                    .background(HelixScrollMonitor(expectedHeight: height, places: places, shelves: draft.shelves, moved: { [weak draft = draft, places] in
                         if let draft { places.record(in: draft) }
                     }) { [weak draft = draft] pinned in
                         draft?.pinned = pinned
@@ -599,7 +600,9 @@ struct HelixRowSpot {
                     if let row { locate(row, in: rows, with: proxy) }
                     else { proxy.scrollTo("tail", anchor: .bottom) }
                     session.locating = nil
+                    DispatchQueue.main.async { [shelves = draft.shelves] in shelves.opened() }
                 }
+                .onDisappear { draft.shelves.close() }
                 .onChange(of: session.locating) { _, row in
                     if let row {
                         locate(row, in: rows, with: proxy)
@@ -641,6 +644,18 @@ struct HelixRowSpot {
                 }
             }
         }
+    }
+
+    /// Only the end of a chat opens at once. A place further up needs all of it.
+    private func open(_ rows: [HelixRow], height: CGFloat) {
+        let end = draft.pinned && session.locating == nil
+        draft.shelves.settled = { [weak draft, places] in if let draft { places.record(in: draft) } }
+        draft.shelves.open(rows.reversed().compactMap { row in
+            switch row.kind {
+            case .answer, .note: (row.id, row.record.string("text"))
+            default: nil
+            }
+        }, viewport: end ? height : .infinity)
     }
 
     @ViewBuilder
@@ -810,6 +825,7 @@ struct HelixRowSpot {
             HelixMarkdown(text: item.string("text"), citations: data.rows("citations"),
                           commentary: item.string("kind") == "commentary", streaming: data.flag("streaming"),
                           answeredAt: item.answeredAt)
+                .environment(\.helixShelf, HelixShelves.useful ? HelixShelf(shelves: draft.shelves, row: row.id) : nil)
                 .padding(.top, item.string("kind") == "commentary" ? 0 : 4)
         case .research:
             let links = item.object("data").rows("citations")
@@ -1202,6 +1218,7 @@ struct HelixScrollMonitor: NSViewRepresentable {
     var bottomMargin: CGFloat = 60
     var expectedHeight: CGFloat?
     var places: HelixRowPlaces?
+    var shelves: HelixShelves?
     /// After every move that is not a change of layout.
     var moved: (() -> Void)?
     let onScroll: (Bool) -> Void
@@ -1211,6 +1228,7 @@ struct HelixScrollMonitor: NSViewRepresentable {
         var expectedHeight: CGFloat?
         var onScroll: ((Bool) -> Void)?
         var moved: (() -> Void)?
+        weak var shelves: HelixShelves?
         private var lastVisible: CGRect?
         private var lastDocument: CGSize?
         private var windowSize = CGSize.zero
@@ -1264,6 +1282,7 @@ struct HelixScrollMonitor: NSViewRepresentable {
 
         @objc private func scrolled(_ notification: Notification) {
             guard let scroll = enclosingScrollView, let document = scroll.documentView else { return }
+            shelves?.moved()
             let visible = scroll.documentVisibleRect
             let previous = lastVisible
             let size = lastDocument
@@ -1339,5 +1358,7 @@ struct HelixScrollMonitor: NSViewRepresentable {
         view.onScroll = onScroll
         view.moved = moved
         places?.monitor = view
+        view.shelves = shelves
+        shelves?.monitor = view
     }
 }

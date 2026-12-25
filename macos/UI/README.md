@@ -130,6 +130,8 @@ scripts/build.sh --fixture --release
 /usr/bin/python3 -B macos/UI/Tests/smoothness.py stream typing
 ```
 
-The scenarios are `stream`, `reading`, `typing`, `agents`, `switching`, `returning` and `waiting`. Each prints one JSON line, `returning` prints one before and one after. `main_cpu_ms` is the processor time of the main thread. `busy_ms` lists how long each pass of the main run loop took, and `busy_over_16` counts the passes longer than one frame at 60 Hz. `key_ms` runs from the moment a key was due to its text on screen, `open_ms` from choosing a chat to its first drawing. `height_drops` and `backward_shifts` list jumps of the page, and `gap_max` is its largest distance from the end.
+The scenarios are `stream`, `reading`, `typing`, `agents`, `switching`, `opening`, `returning` and `waiting`. Each prints one JSON line, `returning` prints one before and one after. `main_cpu_ms` is the processor time of the main thread. `busy_ms` lists how long each pass of the main run loop took, and `busy_over_16` counts the passes longer than one frame at 60 Hz. `key_ms` runs from the moment a key was due to its text on screen, `open_ms` from choosing a chat to its first drawing. `opening` goes through three long chats several times and lists every opening in `opened_ms`. `height_drops` and `backward_shifts` list jumps of the page, and `gap_max` is its largest distance from the end.
+
+Long answers are split into parts of up to six blocks (`Shelves.swift`). A chat opens with only the parts at its end; the others are empty places of about the right height until they are measured in short steps. Parts more than two windows away give their place back. With VoiceOver on, everything stays. Going to a place further up builds the whole chat first.
 
 To compare two versions, pass `--app` twice and `--runs 5` on a quiet Mac. The order alternates between runs.

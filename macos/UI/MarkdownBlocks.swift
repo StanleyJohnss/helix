@@ -94,6 +94,25 @@ struct MarkdownBlock: Equatable {
     var nesting: Nesting
 
     var text: String { String(content.characters) }
+
+    /// Roughly, before anything is laid out.
+    var height: CGFloat {
+        switch kind {
+        case .paragraph: HelixShelves.height(text) + 10
+        case .heading: 52
+        case .code: CGFloat(text.utf8.count { $0 == 10 }) * 19 + 80
+        case .table(let table): CGFloat(table.rows.count) * 38 + 16
+        case .formula: 60
+        case .divider: 24
+        }
+    }
+
+    func sum(into hasher: inout Hasher) {
+        hasher.combine(text)
+        if case .table(let table) = kind {
+            for row in table.rows { hasher.combine(row.reduce(0) { $0 &+ ($1.key + 1) &* ($1.value.characters.count + 1) }) }
+        }
+    }
 }
 
 extension HelixMarkdown {
