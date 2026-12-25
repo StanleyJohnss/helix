@@ -1214,6 +1214,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "encoding_rs",
+ "helix-cad",
  "percent-encoding",
  "quick-xml 0.38.4",
  "serde",

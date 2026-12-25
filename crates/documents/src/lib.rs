@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
 pub mod address;
+mod model;
 mod package;
 mod sheets;
 mod slides;
@@ -29,6 +30,10 @@ pub enum Kind {
     Text,
     Pdf,
     Image,
+    /// A parametric `.hcad` model.
+    Model,
+    /// Triangles or solids from another program.
+    Mesh,
     Other,
 }
 
@@ -118,6 +123,7 @@ pub fn kind(path: &Path, bytes: &[u8]) -> Kind {
             "docx" | "docm" | "dotx" => Kind::Docx,
             "xlsx" | "xlsm" | "xltx" => Kind::Xlsx,
             "pptx" | "pptm" | "potx" => Kind::Pptx,
+            "3mf" => Kind::Mesh,
             _ => Kind::Other,
         };
     }
@@ -134,6 +140,9 @@ pub fn kind(path: &Path, bytes: &[u8]) -> Kind {
     if image {
         return Kind::Image;
     }
+    if ["stl", "3mf", "obj", "glb", "gltf"].contains(&extension.as_str()) {
+        return Kind::Mesh;
+    }
     // Text written into a broken or empty Office file would only damage it.
     let packed = [
         "docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "pptx", "pptm", "potx", "pdf",
@@ -143,6 +152,7 @@ pub fn kind(path: &Path, bytes: &[u8]) -> Kind {
     }
     match extension.as_str() {
         "csv" | "tsv" => Kind::Csv,
+        "hcad" => Kind::Model,
         _ => Kind::Text,
     }
 }
@@ -153,6 +163,7 @@ pub fn open(path: &Path, bytes: &[u8]) -> Result<Opened> {
         Kind::Pptx => slides::open(bytes),
         Kind::Xlsx | Kind::Csv => sheets::open(path, bytes),
         Kind::Text => text::open(path, bytes),
+        Kind::Model => model::open(bytes),
         _ => bail!("This format has no model."),
     }
 }
@@ -163,7 +174,7 @@ pub fn read(path: &Path, bytes: &[u8], at: Option<&Location>, limit: usize) -> R
         Kind::Docx => word::read(bytes, at, limit),
         Kind::Pptx => slides::read(bytes, at, limit),
         Kind::Xlsx | Kind::Csv => sheets::read(path, bytes, at, limit),
-        Kind::Text => text::read(bytes, at, limit),
+        Kind::Text | Kind::Model => text::read(bytes, at, limit),
         _ => bail!("Helix can't read text from this format."),
     }
 }
@@ -174,7 +185,7 @@ pub fn search(path: &Path, bytes: &[u8], query: &str, limit: usize) -> Result<Ve
         Kind::Docx => word::search(bytes, query, limit),
         Kind::Pptx => slides::search(bytes, query, limit),
         Kind::Xlsx | Kind::Csv => sheets::search(path, bytes, query, limit),
-        Kind::Text => text::search(bytes, query, limit),
+        Kind::Text | Kind::Model => text::search(bytes, query, limit),
         _ => bail!("Helix can't search this format."),
     }
 }
@@ -186,6 +197,7 @@ pub fn edit(path: &Path, bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
         Kind::Pptx => slides::edit(bytes, changes),
         Kind::Xlsx | Kind::Csv => sheets::edit(path, bytes, changes),
         Kind::Text => text::edit(bytes, changes),
+        Kind::Model => model::edit(bytes, changes),
         _ => bail!("Helix can't edit this format."),
     }
 }
@@ -196,6 +208,7 @@ pub fn compare(path: &Path, before: &[u8], after: &[u8]) -> Result<Vec<Differenc
         Kind::Pptx => slides::compare(before, after),
         Kind::Xlsx | Kind::Csv => sheets::compare(path, before, after),
         Kind::Text => text::compare(before, after),
+        Kind::Model => model::compare(before, after),
         _ => bail!("Helix can't compare versions of this format."),
     }
 }
@@ -211,6 +224,7 @@ pub fn create(
         Some("docx") => word::create(content, images),
         Some("pptx") => slides::create(content, images),
         Some("xlsx" | "csv" | "tsv") => sheets::create(path, content),
+        Some("hcad") => model::create(content),
         _ => text::create(content),
     }
 }

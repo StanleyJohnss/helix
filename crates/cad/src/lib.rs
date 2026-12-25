@@ -14,6 +14,7 @@ pub mod model;
 pub mod motion;
 pub mod picture;
 pub mod rays;
+pub mod revise;
 pub mod shade;
 pub mod shapes;
 pub mod sketch;
