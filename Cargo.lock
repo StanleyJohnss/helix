@@ -1050,6 +1050,7 @@ dependencies = [
  "anyhow",
  "manifold-rust",
  "meshbrep",
+ "png",
  "serde",
  "serde_json",
  "ttf-parser",
