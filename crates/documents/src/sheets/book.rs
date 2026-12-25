@@ -755,8 +755,13 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
                         .map_or(Val::Empty, Val::Num),
                     _ => number(value).map_or(Val::Empty, Val::Num),
                 };
-                // A styled blank is still remembered, so that a write keeps the style.
-                if val == Val::Empty && formula.is_none() && style == 0 {
+                // A blank with a style, or without the one of its row or column, is
+                // still remembered, so that a write keeps it that way.
+                if val == Val::Empty
+                    && formula.is_none()
+                    && style == 0
+                    && sheet.inherited_style(r, c) == 0
+                {
                     continue;
                 }
                 if let Val::Str(s) = &val

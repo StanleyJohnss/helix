@@ -436,3 +436,47 @@ fn lambda_helpers_and_their_parameters_are_spelled_as_excel_stores_them() {
     let model = open(path, &out).unwrap().model;
     assert_eq!(model["sheets"][0]["cells"]["B1"]["f"], json!(typed));
 }
+
+#[test]
+fn undoing_a_cleared_cell_ignores_the_row_style() {
+    let path = Path::new("a.xlsx");
+    let bytes = made(
+        path.to_str().unwrap(),
+        json!({"sheets":[{"rows":[[1],[0.1]]}]}),
+    );
+    // The third style of a new workbook is a date.
+    let bytes = with_part(&bytes, "xl/worksheets/sheet1.xml", |xml| {
+        xml.replace("<row r=\"2\">", "<row r=\"2\" s=\"2\" customFormat=\"1\">")
+    });
+    let cleared = edit(
+        path,
+        &bytes,
+        &[change(json!({"at": "cells=A2", "value": null}))],
+    )
+    .unwrap();
+    let undo: Vec<Change> = compare(path, &bytes, &cleared)
+        .unwrap()
+        .into_iter()
+        .filter_map(|d| d.revert)
+        .collect();
+    let back = edit(path, &cleared, &undo).unwrap();
+    let cell = cells(path, &back, "Sheet1", 2, 2).unwrap();
+    assert_eq!(cell["cells"]["A2"]["text"], "0.1");
+}
+
+#[test]
+fn a_quoted_line_break_is_not_the_line_ending() {
+    let path = Path::new("a.csv");
+    let run = |source: &str, value: Value| {
+        String::from_utf8(edit(path, source.as_bytes(), &[change(value)]).unwrap()).unwrap()
+    };
+    let source = "\"two\nlines\",b\r\n1,2\r\n";
+    assert_eq!(
+        run(source, json!({"at": "cells=a!A3", "value": "x"})),
+        format!("{source}x\r\n")
+    );
+    assert_eq!(
+        run(source, json!({"at": "cells=a!2:2", "insert": "before"})),
+        "\"two\nlines\",b\r\n,\r\n1,2\r\n"
+    );
+}
