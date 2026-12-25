@@ -21,7 +21,7 @@ fn masking_one_result_in_an_old_exchange_preserves_its_siblings_and_original() -
     ];
     let results = [
         json!({"type":"function_call_output","call_id":"b","output":"other data".repeat(100)}),
-        json!({"type":"function_call_output","call_id":"a","output":json!({"ok":true,"exit_code":0,"preview":log,"source_id":source}).to_string()}),
+        json!({"type":"function_call_output","call_id":"a","output":json!({"ok":true,"exit_code":0,"preview":log,"source_id":source,"hook":"lint warning"}).to_string()}),
         json!({"type":"function_call_output","call_id":"c","output":"pending".repeat(50)}),
     ];
     let exchange = m.exchange("step", &calls, &results)?;
@@ -53,6 +53,8 @@ fn masking_one_result_in_an_old_exchange_preserves_its_siblings_and_original() -
             .contains(source.as_str())
     );
     assert!(!masked[6]["output"].as_str().unwrap().contains("first line"));
+    let hook = |items: &[serde_json::Value]| json!(items).to_string().contains("lint warning");
+    assert!(hook(&original) && !hook(&masked));
     assert_eq!(masked[7], original[7]);
     let saved = serde_json::to_vec(&original)?.len() - serde_json::to_vec(&masked)?.len();
     assert_eq!(preview["preview"]["saved_bytes"], saved);
@@ -190,5 +192,49 @@ fn automatic_lookup_never_follows_a_job_pointer_into_another_chat() -> Result<()
     let hits = plan.execute(|| false)?.finish(&chat)?;
     assert_eq!(hits[0]["source_id"], local);
     assert!(hits[0]["text"].as_str().unwrap().contains("retry_delay=17"));
+    Ok(())
+}
+
+#[test]
+fn a_chat_split_by_a_rewind_can_still_edit_its_memory() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Connection::open(dir.path().join("service.sqlite"))?;
+    init(&db)?;
+    let open = |thread, run| Memory::new(&db, dir.path(), "project", thread, run);
+    let turn = |memory: &Memory, key: &str| -> Result<String> {
+        let id = format!("call-{key}");
+        let call = json!({"type":"function_call","name":"workspace","call_id":id,"arguments":"{}"});
+        let output = json!({"type":"function_call_output","call_id":id,"output":"x".repeat(500)});
+        memory.exchange(key, &[call], &[output])
+    };
+    let first = turn(&open("chat", "a"), "one")?;
+    let later = open("chat", "b");
+    let second = turn(&later, "two")?;
+    later.command(json!({"op":"edit","hide":[first]}))?;
+    later.command(json!({"op":"edit","hide":[second]}))?;
+
+    // Rewind moves the later turn and its revisions, but not what they hide.
+    for table in ["memory_blocks", "memory_revisions"] {
+        db.execute(
+            &format!("UPDATE {table} SET thread='before' WHERE run='b'"),
+            [],
+        )?;
+    }
+    let branch = open("before", "b");
+    branch.command(json!({"op":"edit","note":"Go on"}))?;
+    branch.command(json!({"op":"edit","show":[second]}))?;
+    branch.command(json!({"op":"undo"}))?;
+    branch.command(json!({"op":"restore","revision":1}))?;
+    assert!(
+        branch
+            .command(json!({"op":"edit","hide":["other"]}))
+            .is_err()
+    );
+
+    // Undoing the rewind brings the turn back to a chat that still hides both.
+    branch.command(json!({"op":"edit","hide":[second]}))?;
+    let state = branch.command(json!({"op":"history","revision":7}))?["state"].clone();
+    let hidden = state["hidden"].as_array().unwrap();
+    assert!(hidden.contains(&json!(first)) && hidden.contains(&json!(second)));
     Ok(())
 }

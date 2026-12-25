@@ -8,7 +8,7 @@
 cargo run --locked --offline -q -p helix --example context_benchmark
 ```
 
-The default run uses an in-memory database and makes no provider calls. It checks that both previews preserve the edges, the adaptive preview surfaces the middle measurement when asked and the original is retrievable. JSON rows report preview bytes and whether the exact middle step appears. These byte counts exclude prompt, tool definitions and JSON encoding.
+`--offline` needs a filled Cargo cache. Build once or run `cargo fetch --locked` first. The default run uses an in-memory database and makes no provider calls. It checks that both previews preserve the edges, the adaptive preview surfaces the middle measurement when asked and the original is retrievable. JSON rows report preview bytes and whether the exact middle step appears. These byte counts exclude prompt, tool definitions and JSON encoding.
 
 ## Live comparison using the Helix provider
 

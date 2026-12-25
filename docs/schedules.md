@@ -4,6 +4,8 @@ You can schedule a task once or on a recurring basis and ask Helix to wake the M
 
 Closing the window or quitting the interface leaves the service running in the current macOS session. **Settings → Background** shows the service connection and **Start at macOS login** separately. When startup is **On**, the service starts the next time you log in to macOS. Until Helix confirms automatic startup, open the app manually after login. Model requests require a ChatGPT sign-in. **Wake this Mac** controls waking a sleeping Mac separately.
 
+A schedule can also start [on new mail or a folder change](../macos/Planner/README.md#start-on-new-mail-or-a-folder-change) instead of at a time.
+
 ## Managing tasks
 
 The [Scheduled Tasks interface](../macos/Planner/README.md) manages the [local calendar](../crates/calendar/README.md). At the owner’s request, the agent creates a schedule with task instructions and a run time. Tasks in a project keep the link to its folder. Outside a project, Helix assigns each scheduled task its own folder. All runs of that task share the files there, and each run gets its own chat. Follow-ups in those chats use the same folder. Deleting a chat leaves the files available to future runs. You can clarify missing details in chat. The [service setup and removal guide](../macos/System/README.md) covers signing requirements and hardware checks.

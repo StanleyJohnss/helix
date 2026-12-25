@@ -42,7 +42,6 @@ struct HelixRow: Identifiable {
         default:
             return
         }
-        if !draft.pinned { draft.visibleRow = id }
         session.objectWillChange.send()
     }
 
@@ -111,7 +110,7 @@ struct HelixRow: Identifiable {
         // a parent receipt can be visible without the original assignment.
         var referenced = Set<String>()
         var assignments: [String: HelixObject] = [:]
-        for event in session.events {
+        for event in session.shownEvents {
             let id = event.string("run")
             referenced.insert(id)
             switch event.string("kind") {
@@ -160,7 +159,7 @@ struct HelixRow: Identifiable {
         // still needs normal receipt matching to find its first visible row.
         var assigned = Set<String>()
         var events: [String: [HelixObject]] = [:]
-        for event in session.events {
+        for event in session.shownEvents {
             let run = event.string("run")
             if assigned.contains(run) {
                 switch event.string("kind") {
@@ -177,16 +176,25 @@ struct HelixRow: Identifiable {
         let questions = Dictionary(grouping: session.snapshot.rows("questions").filter {
             $0.string("status") != "open"
         }) { root($0.string("run")) }
-        let artifacts = Dictionary(grouping: session.snapshot.rows("artifacts")) { root($0.string("run")) }
+        let artifacts = Dictionary(grouping: session.shownArtifacts) { root($0.string("run")) }
+        // A passage ends before the latest activity, so its last task may go on.
+        let passage = session.reading != nil
+        let unfinished = session.reading?.events.last.map { root($0.string("run")) }
         var rows: [HelixRow] = []
         for index in session.rootPositions {
             let run = runs[index]
             let id = run.recordID
-            if session.hasEarlier && !run.isActive && events[id] == nil && artifacts[id] == nil { continue }
+            if passage || session.hasEarlier && !run.isActive, events[id] == nil && artifacts[id] == nil { continue }
             // A live wait leaves the work in place until the same run resumes.
             let visible = run.isActive || expanded[id] == true
             let history = activity(events[id] ?? [])
-            let first = history.first { $0.string("kind") == "user" && $0.string("run") == id }
+            // A page can begin inside a task. A follow-up or a correction in it
+            // is not the message that began the task.
+            let first = history.first {
+                guard $0.string("kind") == "user", $0.string("run") == id else { return false }
+                let data = $0.object("data")
+                return data["followup_id"] == nil && !data.flag("correction")
+            }
             if let first {
                 rows.append(HelixRow(id: "prompt-" + id, kind: .user, record: first, owner: id))
             }
@@ -289,17 +297,18 @@ struct HelixRow: Identifiable {
                 }
             }
             flushActions()
-            if !session.hasEarlier {
+            if !passage && !session.hasEarlier {
                 for item in answers {
                     add(.question, "question-" + item.recordID, item, detail: item.string("status") == "answered")
                 }
             }
-            if run.string("status") == "cancelled" && disclosure { add(.halt, "halt-" + id, run, detail: true) }
+            if run.string("status") == "cancelled" && disclosure && id != unfinished { add(.halt, "halt-" + id, run, detail: true) }
             for item in objects { add(.artifact, "artifact-" + item.string("artifact_id"), item) }
-            if !run.string("error").isEmpty && !history.contains(where: { $0.string("kind") == "error" && $0.string("run") == id }) {
+            if !run.string("error").isEmpty && id != unfinished && !history.contains(where: { $0.string("kind") == "error" && $0.string("run") == id }) {
                 add(.error, "failure-" + id, ["text": run.string("error")])
             }
             if run.isActive {
+                if passage { continue }
                 // Streaming text and the editor's decision or wait control already show progress.
                 let streaming = run.string("stage") == "streaming" && history.reversed().contains {
                     $0.string("run") == id && ["commentary", "assistant"].contains($0.string("kind"))
@@ -337,6 +346,101 @@ struct HelixRow: Identifiable {
     }
 }
 
+/// A place inside a row. An answer can be many screens tall.
+struct HelixRowSpot {
+    /// From the top of the row to the top of the viewport.
+    let offset: CGFloat
+    let row: CGSize
+    let viewport: CGFloat
+
+    /// Both the row and the viewport put this point on one line.
+    var anchor: UnitPoint {
+        abs(row.height - viewport) < 1 ? .top : UnitPoint(x: 0.5, y: offset / (row.height - viewport))
+    }
+
+    /// Another width wraps the text elsewhere. At the same width a row only grows below.
+    func offset(in size: CGSize) -> CGFloat {
+        guard size.width != row.width, size.width > 0, row.height > 0 else { return offset }
+        // Wrapping changes the height at most as much as the width. More is new text.
+        let width = row.width / size.width
+        return offset * min(max(size.height / row.height, min(1, width)), max(1, width))
+    }
+}
+
+/// Where the rows stand in the transcript. Views do not observe it.
+@MainActor final class HelixRowPlaces {
+    var frames: [String: CGRect] = [:]
+    weak var monitor: HelixScrollMonitor.Monitor?
+
+    /// The row at the top of the viewport, or the first one below it.
+    private func top() -> (String, HelixRowSpot)? {
+        guard let monitor else { return nil }
+        let visible = monitor.reading
+        let row = frames.filter { $0.value.minY <= visible.minY + 1 && $0.value.maxY > visible.minY - 12 }.max { $0.value.minY < $1.value.minY }
+            ?? frames.filter { $0.value.minY > visible.minY && $0.value.minY < visible.maxY }.min { $0.value.minY < $1.value.minY }
+        guard let row else { return nil }
+        return (row.key, HelixRowSpot(offset: visible.minY - row.value.minY, row: row.value.size, viewport: visible.height))
+    }
+
+    private var held: (row: String, spot: HelixRowSpot, until: TimeInterval)?
+
+    /// A row was laid out. After a change of width the text settles over
+    /// several passes, so measure all of them from the one place before it.
+    func update(_ frame: CGRect, for row: String, reading spot: HelixRowSpot?) -> HelixRowSpot? {
+        let old = frames.updateValue(frame, forKey: row)
+        guard let spot, old != frame else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let held, held.row == row, now < held.until {
+            // Only the width extends it. A reply can go on growing for minutes.
+            if let old, old.width != frame.width { self.held?.until = now + 0.5 }
+        } else if let old, old.width != frame.width {
+            // It may have grown since the reader stopped, but not while it still opens.
+            let size = old.width == spot.row.width ? old.size : spot.row
+            held = (row, HelixRowSpot(offset: spot.offset, row: size, viewport: spot.viewport), now + 0.5)
+        } else {
+            return HelixRowSpot(offset: spot.offset, row: frame.size, viewport: spot.viewport)
+        }
+        return held.flatMap { restore($0.spot, in: row) }
+    }
+
+    /// Back to a saved place. Rows of a lazy stack get their real heights only
+    /// on screen, so keep it for a moment, unless the reader scrolls.
+    func hold(_ spot: HelixRowSpot, in row: String) {
+        let until = ProcessInfo.processInfo.systemUptime + 0.5
+        held = (row, spot, until)
+        waiting = false
+        monitor?.placing = until
+    }
+
+    /// Back to a place after its row was laid out again.
+    func restore(_ spot: HelixRowSpot, in row: String) -> HelixRowSpot? {
+        guard let monitor, let frame = frames[row] else { return nil }
+        let offset = spot.offset(in: frame.size)
+        if abs(monitor.reading.minY - frame.minY - offset) > 1 { monitor.scroll(to: frame.minY + offset) }
+        return HelixRowSpot(offset: offset, row: frame.size, viewport: monitor.reading.height)
+    }
+
+    /// A jump that the end of the chat stopped short of its row follows the end.
+    func settle(on row: String, in draft: HelixDraft) {
+        guard held?.row == row, let monitor, let frame = frames[row] else { return }
+        let reading = monitor.reading
+        if monitor.bounds.height - reading.maxY <= 1, frame.minY > reading.minY + 1 { draft.pinned = true }
+    }
+
+    /// The reader jumped to rows that a lazy stack has yet to lay out.
+    private(set) var waiting = false
+
+    /// Remember where the reader is now.
+    func record(in draft: HelixDraft) {
+        held = nil
+        let place = top()
+        waiting = place == nil
+        guard let (row, spot) = place else { return }
+        draft.visibleRow = row
+        draft.visibleSpot = spot
+    }
+}
+
 @MainActor struct HelixChat: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
@@ -350,6 +454,7 @@ struct HelixRow: Identifiable {
     @ObservedObject private var usageWebsite = UsageWebsite.shared
     @State private var meter: HelixUsageControl.Meter?
     @State private var transcript = HelixTranscriptRows()
+    @State private var places = HelixRowPlaces()
     @State private var away = false
     @State private var seeking: String?
     /// The part the user has just opened. Only its rows rise into place.
@@ -380,7 +485,7 @@ struct HelixRow: Identifiable {
 
     private var emptyChat: some View {
         // The composer and news from other chats come first. In a small window
-        // the coil shrinks, then the daily card goes, then the coil.
+        // the coil shrinks, then the daily card goes, then the coil, then the news.
         ViewThatFits(in: .vertical) {
             if daily.shown && (session.canStart || session.needsModelSelection) {
                 greeting(mark: 112, card: true)
@@ -389,6 +494,8 @@ struct HelixRow: Identifiable {
             greeting(mark: 112)
             greeting(mark: 57)
             greeting(mark: 0)
+            greeting(mark: 0, news: 2)
+            greeting(mark: 0, news: 0)
         }
         .onAppear { daily.open() }
         // Settings cover the chat for a while. Its page is still the same after that.
@@ -413,7 +520,7 @@ struct HelixRow: Identifiable {
         }
     }
 
-    private func greeting(mark: CGFloat, card: Bool = false) -> some View {
+    private func greeting(mark: CGFloat, card: Bool = false, news: Int = 4) -> some View {
         VStack(spacing: 12) {
             if mark > 0 { HelixMark(size: mark) }
             Text("What should Helix take on?").font(type.heading(22))
@@ -424,7 +531,7 @@ struct HelixRow: Identifiable {
                 .controlSize(.large)
                 .buttonStyle(.helixPrimary)
             }
-            HelixSinceLastVisit(session: session)
+            if news > 0 { HelixSinceLastVisit(session: session, limit: news) }
             if card { HelixDailyPad { session.openSettings("chatgpt") }.padding(.top, 8).padding(.bottom, 12) }
         }
     }
@@ -434,41 +541,41 @@ struct HelixRow: Identifiable {
         // A single tall answer can dwarf its prompt. Re-estimating the prompt
         // as it leaves a lazy stack changes the scroll range mid-gesture.
         // Keep large histories and offscreen interactive pages lazy.
-        let lazy = rows.count > 64 || session.hasEarlier || !session.snapshot.rows("artifacts").isEmpty
+        let lazy = rows.count > 64 || session.showsEarlier || session.reading != nil || !session.shownArtifacts.isEmpty
         return GeometryReader { size in
             let height = size.size.height
-            let firstRow = rows.first?.id
+            // A lazy stack leaves out distant rows itself.
+            let shelves = lazy ? nil : draft.shelves
+            let _ = open(rows, height: height, in: shelves)
             ScrollViewReader { proxy in
                 ScrollView {
                     transcriptStack(lazy: lazy) {
-                        if session.hasEarlier {
-                            Button {
-                                Task { await session.prependActivity() }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    if session.loadingEarlier { ProgressView().controlSize(.mini) }
-                                    else { Image(systemName: "chevron.up") }
-                                    Text(session.loadingEarlier ? "Loading earlier activity…" : "Show earlier activity")
-                                }
-                                .font(.callout)
-                                .padding(.horizontal, 12).padding(.vertical, 6)
-                                .background(Color.helixTint, in: Capsule())
+                        if session.showsEarlier {
+                            pageButton("earlier", "chevron.up", loading: session.loadingEarlier) {
+                                // A page shorter than the window has never been scrolled.
+                                places.record(in: draft)
+                                await session.prependActivity()
                             }
-                            .buttonStyle(.plain)
-                            .disabled(session.loadingEarlier || !session.connected)
-                            .frame(maxWidth: .infinity)
                         }
                         ForEach(rows) { row in
-                            render(row)
+                            render(row, in: shelves)
                                 .padding(.leading, row.inset)
                                 .modifier(HelixEntrance(active: arrives(row)))
                                 .id(row.id)
-                                .onGeometryChange(for: Bool.self, of: { proxy in
-                                    let frame = proxy.frame(in: .named("chat"))
-                                    return (frame.minY <= 1 || row.id == firstRow) && frame.maxY > -12
-                                }, action: { atTop in
-                                    if atTop && session.threadID == threadID { draft.visibleRow = row.id }
-                                })
+                                // In the transcript, so scrolling moves nothing here.
+                                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named("transcript")) }) { frame in
+                                    let reading = !draft.pinned && session.threadID == threadID && draft.visibleRow == row.id
+                                    if let spot = places.update(frame, for: row.id, reading: reading ? draft.visibleSpot : nil) {
+                                        draft.visibleSpot = spot
+                                    }
+                                    if places.waiting {
+                                        DispatchQueue.main.async { if places.waiting { places.record(in: draft) } }
+                                    }
+                                }
+                                .onDisappear { places.frames[row.id] = nil }
+                        }
+                        if session.reading != nil {
+                            pageButton("later", "chevron.down", loading: session.loadingLater) { await session.loadLater() }
                         }
                         Color.clear.frame(height: 6).id("tail")
                     }
@@ -476,11 +583,15 @@ struct HelixRow: Identifiable {
                     .padding(.horizontal, 28)
                     .padding(.top, 12)
                     .frame(maxWidth: .infinity)
-                    .background(HelixScrollMonitor(expectedHeight: height) { [weak draft = draft] pinned in
-                        draft?.pinned = pinned
+                    .coordinateSpace(name: "transcript")
+                    .background(HelixScrollMonitor(expectedHeight: height, places: places, shelves: shelves, moved: { [weak draft = draft, places] in
+                        if let draft { places.record(in: draft) }
+                    }) { [weak draft = draft, weak session = session] pinned in
+                        // The end of a passage is not the latest message.
+                        draft?.pinned = pinned && session?.reading == nil
                     })
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { _ in
-                        if draft.pinned && session.threadID == threadID { proxy.scrollTo("tail", anchor: .bottom) }
+                        if draft.pinned && session.threadID == threadID && shelves?.measuring != true { proxy.scrollTo("tail", anchor: .bottom) }
                     }
                     .onGeometryChange(for: Bool.self, of: { proxy in
                         proxy.frame(in: .named("chat")).maxY > height + 60
@@ -500,13 +611,15 @@ struct HelixRow: Identifiable {
                 .coordinateSpace(name: "chat")
                 .onAppear {
                     let row = session.locating ?? (draft.pinned ? nil : draft.visibleRow)
-                    if let row { locate(row, in: rows, with: proxy) }
+                    if let row { locate(row, in: rows, lazy: lazy, with: proxy) }
                     else { proxy.scrollTo("tail", anchor: .bottom) }
                     session.locating = nil
+                    draft.shelves.opened(by: places)
                 }
+                .onDisappear { draft.shelves.close(by: places) }
                 .onChange(of: session.locating) { _, row in
                     if let row {
-                        locate(row, in: rows, with: proxy)
+                        locate(row, in: rows, lazy: lazy, with: proxy)
                         session.locating = nil
                     }
                 }
@@ -515,7 +628,7 @@ struct HelixRow: Identifiable {
                     // Old schedule links and a restored reading position can
                     // point behind the initial page. Never page for an Ask.
                     while !Task.isCancelled, session.threadID == threadID, !draft.pinned,
-                          session.hasEarlier, await session.loadEarlier() {
+                          session.showsEarlier, await session.loadEarlier() {
                         if targetRow(target, in: transcript.current(session, expanded: expanded)) != nil {
                             session.locating = target
                             break
@@ -523,17 +636,23 @@ struct HelixRow: Identifiable {
                     }
                     if !Task.isCancelled { seeking = nil }
                 }
-                .onChange(of: size.size) { old, new in
+                .onChange(of: session.reading == nil) {
+                    // Let the latest rows replace the passage first.
+                    DispatchQueue.main.async {
+                        if draft.pinned, session.locating == nil, session.threadID == threadID { proxy.scrollTo("tail", anchor: .bottom) }
+                    }
+                }
+                .onChange(of: size.size) {
                     if draft.pinned { proxy.scrollTo("tail", anchor: .bottom) }
-                    else if let row = draft.visibleRow, old.width != new.width { proxy.scrollTo(row, anchor: .top) }
                 }
                 .overlay(alignment: .bottomTrailing) {
-                    if away && height >= 104 {
+                    if (away || session.reading != nil) && height >= 104 {
                         // Use the existing margin. Neither cover the text nor resize the viewport.
                         let margin = max(28, (size.size.width - 744) / 2)
                         let side: CGFloat = margin >= 44 ? 30 : 24
                         HelixIconButton("arrow.down", "Jump to latest", size: side, circular: true) {
                             seeking = nil
+                            session.leavePassage()
                             draft.pinned = true
                             proxy.scrollTo("tail", anchor: .bottom)
                         }
@@ -548,6 +667,20 @@ struct HelixRow: Identifiable {
         }
     }
 
+    /// Only the end of a chat opens at once. A place further up needs all of it.
+    private func open(_ rows: [HelixRow], height: CGFloat, in shelves: HelixShelves?) {
+        guard let shelves else { return }
+        let end = draft.pinned && session.locating == nil
+        shelves.settled = { [weak draft, places] in if let draft { places.record(in: draft) } }
+        shelves.following = { [weak draft] in draft?.pinned == true }
+        shelves.open(rows.reversed().compactMap { row in
+            switch row.kind {
+            case .answer, .note: (row.id, row.record.string("text"))
+            default: nil
+            }
+        }, viewport: end ? height : .infinity)
+    }
+
     @ViewBuilder
     private func transcriptStack<Content: View>(lazy: Bool, @ViewBuilder content: () -> Content) -> some View {
         if lazy {
@@ -557,8 +690,31 @@ struct HelixRow: Identifiable {
         }
     }
 
+    private func pageButton(_ side: String, _ symbol: String, loading: Bool, load: @escaping () async -> Void) -> some View {
+        Button {
+            Task { await load() }
+        } label: {
+            HStack(spacing: 6) {
+                if loading { ProgressView().controlSize(.mini) }
+                else { Image(systemName: symbol) }
+                Text(loading ? "Loading \(side) activity…" : "Show \(side) activity")
+            }
+            .font(.callout)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(Color.helixTint, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(loading || !session.connected)
+        .frame(maxWidth: .infinity)
+    }
+
     private func targetRow(_ target: String, in rows: [HelixRow]) -> String? {
         if rows.contains(where: { $0.id == target }) { return target }
+        if target.hasPrefix("message-"), let event = Int64(target.dropFirst(8)) {
+            // The first message of a task is a row of its own kind.
+            return (rows.first { $0.record.number("id") == event }
+                ?? rows.last { (1..<event).contains($0.record.number("id")) })?.id
+        }
         // A plain answer has no disclosure. A scheduled-task link can still
         // land on its prompt without requesting every earlier page.
         guard target.hasPrefix("run-") else { return nil }
@@ -566,9 +722,12 @@ struct HelixRow: Identifiable {
         return rows.first(where: { $0.owner == owner })?.id
     }
 
-    private func locate(_ row: String, in rows: [HelixRow], with proxy: ScrollViewProxy) {
+    private func locate(_ row: String, in rows: [HelixRow], lazy: Bool, with proxy: ScrollViewProxy) {
+        // A saved position can be deep inside a tall answer.
+        let spot = draft.visibleRow == row ? draft.visibleSpot : nil
         draft.pinned = false
         draft.visibleRow = row
+        draft.visibleSpot = spot
         if let target = targetRow(row, in: rows) {
             seeking = nil
             draft.visibleRow = target
@@ -576,14 +735,34 @@ struct HelixRow: Identifiable {
             // during this update. Let it lay out the new page before scrolling.
             DispatchQueue.main.async {
                 guard session.threadID == threadID, !draft.pinned else { return }
-                proxy.scrollTo(target, anchor: .top)
+                let place = target == row ? spot : nil
+                // Rows above a new target also get their real heights only now.
+                let aim = place ?? HelixRowSpot(offset: 0, row: .zero, viewport: 0)
+                // The saved sizes may be out of date, so this first scroll can
+                // miss. It is neither the reader's nor a reason to follow.
+                places.hold(aim, in: target)
+                if place == nil || places.frames[target] == nil { proxy.scrollTo(target, anchor: place?.anchor ?? .top) }
+                // The first layout may have reported the top of the page as the place.
+                draft.visibleRow = target
+                draft.visibleSpot = place
+                DispatchQueue.main.async {
+                    guard session.threadID == threadID, !draft.pinned else { return }
+                    draft.visibleSpot = places.restore(aim, in: target) ?? aim
+                    guard aim.offset == 0 else { return }
+                    // The heights below a row in a lazy stack are only known later.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (lazy ? 0.45 : 0)) {
+                        // The end of a passage is not the latest message.
+                        guard session.threadID == threadID, session.reading == nil, !draft.pinned else { return }
+                        places.settle(on: target, in: draft)
+                    }
+                }
             }
-        } else if session.hasEarlier && !row.hasPrefix("question-") {
+        } else if session.showsEarlier && !row.hasPrefix("question-") && !row.hasPrefix("message-") {
             // Hidden or regrouped activities inside the loaded range cannot
             // be restored by requesting older pages.
             if row.hasPrefix("event-") || row.hasPrefix("operation-") || row.hasPrefix("group-operation-"),
                let suffix = row.split(separator: "-").last, let id = Int64(suffix),
-               let first = session.events.first, id >= first.number("id") { return }
+               let first = session.shownEvents.first, id >= first.number("id") { return }
             seeking = row
         }
     }
@@ -621,7 +800,7 @@ struct HelixRow: Identifiable {
         HelixSentFile.list(item.object("data").strings("files"), paths: item.object("data").strings("paths"))
     }
 
-    @ViewBuilder private func render(_ row: HelixRow) -> some View {
+    @ViewBuilder private func render(_ row: HelixRow, in shelves: HelixShelves?) -> some View {
         let item = row.record
         let child = item.string("run") != row.owner
         switch row.kind {
@@ -703,6 +882,7 @@ struct HelixRow: Identifiable {
             HelixMarkdown(text: item.string("text"), citations: data.rows("citations"),
                           commentary: item.string("kind") == "commentary", streaming: data.flag("streaming"),
                           answeredAt: item.answeredAt)
+                .environment(\.helixShelf, shelves.map { HelixShelf(shelves: $0, row: row.id) })
                 .padding(.top, item.string("kind") == "commentary" ? 0 : 4)
         case .research:
             let links = item.object("data").rows("citations")
@@ -926,6 +1106,7 @@ extension View {
 /// starts. Nothing appears when there is nothing new.
 @MainActor private struct HelixSinceLastVisit: View {
     @ObservedObject var session: HelixSession
+    let limit: Int
 
     private func news(_ thread: HelixObject) -> (state: HelixState, note: String, rank: Int)? {
         if let question = session.preferredQuestion(in: thread.recordID) {
@@ -948,7 +1129,7 @@ extension View {
                 Text("Since you were last here")
                     .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.helixMuted)
                     .padding(.horizontal, 12).frame(height: 26)
-                ForEach(rows.prefix(4), id: \.thread.recordID) { row in
+                ForEach(rows.prefix(limit), id: \.thread.recordID) { row in
                     HelixNewsRow(title: row.thread.string("title", "New Chat"), note: row.news.note, state: row.news.state,
                                  agents: (row.thread["agents"] as? [NSNumber])?.map { HelixHue.agent($0.intValue) } ?? []) {
                         if let question = session.preferredQuestion(in: row.thread.recordID) { session.showQuestion(question) }
@@ -1094,16 +1275,43 @@ struct HelixWakeEvent: View {
 struct HelixScrollMonitor: NSViewRepresentable {
     var bottomMargin: CGFloat = 60
     var expectedHeight: CGFloat?
+    var places: HelixRowPlaces?
+    var shelves: HelixShelves?
+    /// After every move that is not a change of layout.
+    var moved: (() -> Void)?
     let onScroll: (Bool) -> Void
 
-    final class Monitor: NSView {
+    final class Monitor: NSView, HelixReader {
         var bottomMargin: CGFloat = 60
         var expectedHeight: CGFloat?
         var onScroll: ((Bool) -> Void)?
+        var moved: (() -> Void)?
+        weak var shelves: HelixShelves?
         private var lastVisible: CGRect?
         private var lastDocument: CGSize?
         private var windowSize = CGSize.zero
         private var resized: TimeInterval = -1
+        /// Until then the page is put back in its place. The reader does not move.
+        var placing: TimeInterval = -1
+
+        /// The visible part, measured from the top.
+        var reading: CGRect {
+            let visible = visibleRect
+            return isFlipped ? visible : CGRect(x: visible.minX, y: bounds.maxY - visible.maxY, width: visible.width, height: visible.height)
+        }
+
+        func scroll(to y: CGFloat) {
+            guard let scroll = enclosingScrollView, let document = scroll.documentView else { return }
+            var target = visibleRect
+            target.origin.y = isFlipped ? y : bounds.maxY - y - target.height
+            let end = max(0, document.bounds.height - scroll.contentView.bounds.height)
+            let origin = CGPoint(x: scroll.contentView.bounds.minX, y: min(max(0, convert(target, to: document).minY), end))
+            let before = placing
+            placing = .infinity
+            defer { placing = before }
+            scroll.contentView.scroll(to: origin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -1125,13 +1333,54 @@ struct HelixScrollMonitor: NSViewRepresentable {
                                name: NSView.frameDidChangeNotification, object: document)
             center.addObserver(self, selector: #selector(scrolled(_:)),
                                name: NSView.boundsDidChangeNotification, object: clip)
+            gesture = false
+            for name in [NSScrollView.willStartLiveScrollNotification, NSScrollView.didEndLiveScrollNotification] {
+                center.addObserver(self, selector: #selector(gestured(_:)), name: name, object: scroll)
+            }
             for name in [NSScrollView.didLiveScrollNotification, NSScrollView.didEndLiveScrollNotification] {
                 center.addObserver(self, selector: #selector(scrolled(_:)), name: name, object: scroll)
             }
         }
 
+        /// From the start of a trackpad or scroller gesture to its end.
+        private var gesture = false
+
+        /// Whether the reader is scrolling, and not SwiftUI.
+        private var byHand: Bool {
+            if gesture { return true }
+            guard let event = NSApp.currentEvent, ProcessInfo.processInfo.systemUptime - event.timestamp < 0.25 else { return false }
+            switch event.type {
+            case .scrollWheel: return true
+            case .keyDown:
+                // Home, Page Up, End, Page Down, and Space and the arrows in the transcript.
+                if [115, 116, 119, 121].contains(event.keyCode) { return true }
+                guard [49, 125, 126].contains(event.keyCode), let scroll = enclosingScrollView,
+                      let focus = window?.firstResponder as? NSView, !(focus is NSText) else { return false }
+                return focus.isDescendant(of: scroll)
+            case .leftMouseDown, .leftMouseDragged, .leftMouseUp, .periodic:
+                guard let bar = enclosingScrollView?.verticalScroller, let window else { return false }
+                return bar.convert(bar.bounds, to: nil).contains(window.mouseLocationOutsideOfEventStream)
+            default: return false
+            }
+        }
+
+        @objc private func gestured(_ notification: Notification) {
+            gesture = notification.name == NSScrollView.willStartLiveScrollNotification
+        }
+
         @objc private func scrolled(_ notification: Notification) {
             guard let scroll = enclosingScrollView, let document = scroll.documentView else { return }
+            // Another view of this chat may have been updated last, on its way out.
+            shelves?.monitor = self
+            shelves?.moved()
+            if let shelves, shelves.measuring {
+                // Only the height changed under a reader who was at the end.
+                let grown = notification.name == NSView.frameDidChangeNotification && lastVisible.flatMap { seen in
+                    lastDocument.map { document.isFlipped ? $0.height - seen.maxY <= 1 : seen.minY <= 1 }
+                } == true
+                // A screen reader scrolls without an event.
+                if grown || !byHand && !NSWorkspace.shared.isVoiceOverEnabled { shelves.resettled() }
+            }
             let visible = scroll.documentVisibleRect
             let previous = lastVisible
             let size = lastDocument
@@ -1143,13 +1392,26 @@ struct HelixScrollMonitor: NSViewRepresentable {
             if let size = window?.frame.size, size != windowSize {
                 resized = now
                 windowSize = size
+            } else if let previous, previous.width != visible.width {
+                resized = now
             }
             // A growing answer need not move the viewport. Refresh the baseline
             // now, or the next Page Up would look like a document resize.
             if notification.name == NSView.frameDidChangeNotification { return }
             if notification.name == NSView.boundsDidChangeNotification {
-                guard let previous, previous.size == visible.size, size == document.bounds.size,
-                      previous.minY != visible.minY else { return }
+                // A key or the scroller ends the hold on a place, as a gesture does below.
+                if now < placing, placing < .infinity, byHand { placing = -1 }
+                guard let previous, previous.size == visible.size, previous.minY != visible.minY, now >= placing else { return }
+                guard size == document.bounds.size else {
+                    // Lazy rows got their real heights during the scroll.
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if now >= self.placing, now - self.resized >= 0.4 { self.moved?() }
+                    }
+                    return
+                }
+                if now - resized >= 0.4 { moved?() }
                 let towardEnd = document.isFlipped ? visible.minY > previous.minY : visible.minY < previous.minY
                 if !towardEnd && now - resized < 0.4 { return }
                 // A small upward step must release the tail before a new height
@@ -1181,6 +1443,10 @@ struct HelixScrollMonitor: NSViewRepresentable {
             // The first frame of Page Up can move just two points. Suspend
             // following immediately, before lazy row measurements pull it back.
             let live = notification.name == NSScrollView.didLiveScrollNotification
+            if now - resized < 0.4 || now < placing {
+                placing = -1
+                moved?()
+            }
             onScroll?(distance <= (live ? 1 : bottomMargin))
         }
     }
@@ -1190,5 +1456,9 @@ struct HelixScrollMonitor: NSViewRepresentable {
         view.bottomMargin = bottomMargin
         view.expectedHeight = expectedHeight
         view.onScroll = onScroll
+        view.moved = moved
+        places?.monitor = view
+        view.shelves = shelves
+        shelves?.monitor = view
     }
 }

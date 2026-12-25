@@ -1,0 +1,12 @@
+{
+  "title": "A comment blames the wrong file",
+  "tags": [
+    "misleading"
+  ],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Orders of exactly 100 or more should get 10% off, but `python3 shop.py 60 40` prints 120.00 and not 108.00. Find the cause and fix it. Prices include 20% tax, which is added after the discount."
+    }
+  ]
+}

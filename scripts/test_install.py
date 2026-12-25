@@ -73,7 +73,7 @@ def scenario(scratch, development=False):
     for name in ("Helix", "helix-service", "helix-update", "helix-worker"):
         shutil.copy(TARGET / "release" / name, build / name)
     (tools / "bin").mkdir(parents=True)
-    for item in ("bin/rg", "ripgrep-15.2.0.txt"):
+    for item in ("bin/rg", "THIRD-PARTY-NOTICES.txt", "ripgrep-15.2.0-notices.txt"):
         shutil.copy(TARGET / "helix-tools" / tools.name / item, tools / item)
 
     env = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(scratch) + "/",

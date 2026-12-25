@@ -408,6 +408,27 @@ impl Session {
     }
 }
 
+/// Google no longer accepts the saved grant. Only a new sign-in helps.
+#[derive(Debug)]
+pub struct SignInRequired;
+
+impl std::error::Error for SignInRequired {}
+impl std::fmt::Display for SignInRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Google couldn’t refresh the connection. Sign in to Gmail again.")
+    }
+}
+
+/// A revoked or expired grant is HTTP 400, and a removed client 401. A busy or
+/// failing server says nothing about the grant.
+pub(crate) fn refresh_failed(status: reqwest::StatusCode) -> anyhow::Error {
+    if matches!(status.as_u16(), 400 | 401 | 403) {
+        SignInRequired.into()
+    } else {
+        anyhow!("Google sign-in is unavailable. Try again later.")
+    }
+}
+
 async fn exchange(
     desktop: &Desktop,
     http: &Client,
@@ -429,7 +450,7 @@ async fn exchange(
         .map_err(|_| anyhow!("Could not reach Google sign-in."))?;
     if !response.status().is_success() {
         if previous.is_some() {
-            bail!("Google couldn’t refresh the connection. Sign in to Gmail again.");
+            return Err(refresh_failed(response.status()));
         }
         bail!("Google rejected sign-in. Check the desktop client ID and secret, then try again.");
     }

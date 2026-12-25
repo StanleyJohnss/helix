@@ -125,6 +125,22 @@ final class Transport {
         return session == generation && !stopped && reply?["running"] as? Bool == true
     }
 
+    /// The service went away, for example for a restart. It refused nothing.
+    static func lostContact(_ error: Error) -> Bool {
+        switch error {
+        case LinkError.absent, LinkError.disconnected: true
+        default: false
+        }
+    }
+
+    /// The service said no, or the command never reached it.
+    static func refused(_ error: Error) -> Bool {
+        switch error {
+        case LinkError.service, LinkError.absent, LinkError.peer, LinkError.size, LinkError.launch: true
+        default: false
+        }
+    }
+
     func send(_ cmd: String, _ args: [String: Any] = [:]) async throws -> Any {
         #if HELIX_UI_TESTING
         guard Self.validFixture else {
@@ -210,7 +226,7 @@ final class Transport {
                 guard let self else { return }
                 do {
                     // The service waits for work or the next heartbeat. Re-arm immediately.
-                    let value = try await self.exchange("broker.next", [:])
+                    let value = try await self.exchange("broker.next", ["hold_ms": 15_000])
                     try Task.checkCancellation()
                     if let message = value as? [String: Any], !message.isEmpty {
                         self.receive(message)
@@ -241,7 +257,18 @@ final class Transport {
             let result = await HelixBrowserBroker.shared.execute(request)
             guard !Task.isCancelled else { return }
             defer { self.pending[id] = nil }
-            _ = try? await self.exchange("broker.reply", ["id": id, "result": result])
+            do {
+                _ = try await self.exchange("broker.reply", ["id": id, "result": result])
+            } catch LinkError.invalid, LinkError.size {
+                // Without an answer the service would wait two minutes and
+                // hold back every other browser and Mac action.
+                _ = try? await self.exchange("broker.reply", ["id": id, "result": [
+                    "ok": false, "outcome_unknown": true,
+                    "error": "Helix could not return the result of this action. Check the page or app before retrying."
+                ]])
+            } catch {
+                // The service is gone, and so is the action that waited.
+            }
         }
         pending[id] = (owner, task)
     }
@@ -365,9 +392,11 @@ private final class LocalWire: @unchecked Sendable {
         // time to report its decision, especially for probes that use the plan.
         let seconds: Int = switch cmd {
         case "service.status": 2
-        case "provider.login", "gmail.login", "provider.probe": 600
-        case "provider.models", "provider.limits", "provider.select", "provider.logout", "gmail.logout": 150
-        case "broker.next": 10
+        case "git.stage", "git.unstage", "git.commit", "git.push": 600
+        case "git.pr", "git.pr_create": 150
+        case "provider.login", "gmail.login", "mcp.login", "provider.probe": 600
+        case "provider.models", "provider.limits", "provider.select", "provider.logout", "gmail.logout", "mcp.logout": 150
+        case "broker.next": 25
         default: 45
         }
         var timeout = timeval(tv_sec: seconds, tv_usec: 0)
@@ -383,7 +412,8 @@ private final class LocalWire: @unchecked Sendable {
         if lock.withLock({ cancelled }) { throw CancellationError() }
         for part in parts { try write(part, to: fd) }
         let response = try readReply(fd)
-        guard let body = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
+        guard Self.decodable(response),
+              let body = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
               let ok = body["ok"] as? Bool else { throw LinkError.invalid }
         if !ok { throw LinkError.service(body["error"] as? String ?? "The service declined this request.") }
         guard let result = body["data"] else { throw LinkError.invalid }
@@ -432,13 +462,40 @@ private final class LocalWire: @unchecked Sendable {
         var token = audit_token_t()
         var length = socklen_t(MemoryLayout<audit_token_t>.size)
         var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        guard getpeereid(fd, &uid, &gid) == 0, uid == geteuid(),
+        // It ended right after it took the connection, as in a restart. No command was written.
+        guard getpeereid(fd, &uid, &gid) == 0,
               getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
               length == MemoryLayout<audit_token_t>.size,
-              proc_pidpath_audittoken(&token, &path, UInt32(path.count)) > 0,
+              proc_pidpath_audittoken(&token, &path, UInt32(path.count)) > 0 else { throw LinkError.absent }
+        guard uid == geteuid(),
               let directory = canonicalPath(executable.deletingLastPathComponent()),
               String(cString: path) == directory + "/helix-service" else {
             throw LinkError.peer
+        }
+    }
+
+    /// JSONSerialization recurses per level and overflows this thread's stack
+    /// before its own limit of 512. The service reads at most 128 levels.
+    private static func decodable(_ data: Data) -> Bool {
+        data.withUnsafeBytes { bytes in
+            var depth = 0, quoted = false, escaped = false
+            for byte in bytes {
+                if escaped {
+                    escaped = false
+                } else if quoted {
+                    if byte == UInt8(ascii: "\\") { escaped = true } else if byte == UInt8(ascii: "\"") { quoted = false }
+                } else {
+                    switch byte {
+                    case UInt8(ascii: "\""): quoted = true
+                    case UInt8(ascii: "["), UInt8(ascii: "{"):
+                        depth += 1
+                        if depth > 256 { return false }
+                    case UInt8(ascii: "]"), UInt8(ascii: "}"): depth -= 1
+                    default: break
+                    }
+                }
+            }
+            return true
         }
     }
 

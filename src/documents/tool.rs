@@ -25,23 +25,36 @@ pub fn title(args: &Value) -> &'static str {
         "image" => "Looking at a page",
         "comments" | "reply" => "Working with comments",
         "versions" => "Checking versions",
+        "check" | "simulate" => "Checking a model",
+        "export" => "Exporting a model",
         _ => "Reading a document",
     }
 }
 
-pub fn help() -> Value {
+pub fn help(topic: &str) -> Value {
+    if topic == "hcad" {
+        return json!({"format":helix_cad::GUIDE});
+    }
     json!({
         "read":"{op:'read',path,at?}. Text with a location before each unit. Continue with at:next.",
         "search":"{op:'search',query, path | paths:[..] | folder, limit?}. Literal, ignores case. A folder is searched recursively without hidden folders.",
         "show":"{op:'show', path | url, at?, note?}. Opens it for the owner. shown:false means no window is open.",
         "edit":"{op:'edit',path,changes:[..],note?}. All changes apply or none, addressed as before the edit. {at,text} replaces a paragraph, shape, table cell or lines; {at,insert:'after'|'before',text}; {at,delete:true}; whole rows or columns, at:'cells=Sheet1!5:7' or 'cells=Sheet1!C:D', take delete and insert too; {at:'cells=Sheet1!B2',value|formula} or values:[[..]] for a range; {find,replace,all?}.",
         "create":"{op:'create',path,content}. The extension picks the format. Markdown for docx, md and text; {sheets:[{name,rows:[[..]],widths?}]} for xlsx, strings starting with = are formulas; {slides:[{title,body?,notes?,table?,image?}]} for pptx.",
-        "image":"{op:'image',path,at?}. See a PDF page (at:'page=3', optionally &rect=x,y,w,h as fractions) or an image.",
+        "image":"{op:'image',path,at?}. See a PDF page (at:'page=3', optionally &rect=x,y,w,h as fractions), an image or a 3D model.",
+        "models":{
+            "files":"Parametric .hcad models are text: create with content as a string, edit with {at:'param=wall',value:2.4} or {find,replace}. stl, 3mf, obj, glb, gltf and step are for looking, checking and exporting. Get help with {name:'document',topic:'hcad'} before you write a model.",
+            "check":"{op:'check',path,set?}. Sizes, mass, overhangs, thin walls, gaps between parts and the parts list. set:{wall:3} tries values without writing them, also in image and export.",
+            "simulate":"{op:'simulate',path,case?,seconds?,set?}. The .hcad file's stress cases (peak stress, safety factor, bending), whether the assembly stands and tips, and where moving parts end up. case names one stress case and skips the motion.",
+            "image":"{op:'image',path,at?,views?,set?}. Six views by default. at:'part=lid' shows one part, at:'view=right' one large view. views: iso, front, right, back, left, top, bottom, 'az,el', 'section x=5', exploded, overhangs, 'stress' or 'stress CASE'.",
+            "export":"{op:'export',path,to,part?,replace?}. The extension of to picks stl, 3mf, step or glb.",
+            "locations":"part=lid, part=lid&face=lid.top, param=wall, view=top"
+        },
         "comments":"{op:'comments', path | url}",
         "reply":"{op:'reply', path | url, id, text, resolve?}",
         "versions":"{op:'versions',path}",
         "restore":"{op:'restore',path,version}. Writes an earlier version back as a new one.",
-        "locations":"page=3, p=12 or p=12-15, p=12&cell=2,3, cells=Sheet1!B2:D5, slide=3&shape=5, line=10-20, rect=x,y,w,h. Add &text=quoted%20words to highlight them.",
+        "locations":"page=3, p=12 or p=12-15, p=12&cell=2,3, header=1&p=2, footer=1&p=1, note=3 (Word text outside the body; only {at,text} edits it), cells=Sheet1!B2:D5, slide=3&shape=5, line=10-20, rect=x,y,w,h. Add &text=quoted%20words to highlight them.",
         "links":"Cite as a Markdown link beside the claim: the result's link, with #location appended to point at one place."
     })
 }
@@ -99,7 +112,11 @@ impl Call {
             out["at"] = json!(at.to_string());
         }
         let documents = &self.app.documents;
-        if documents.saw(&self.run.thread, &path, &digest(&bytes)) {
+        let digest = digest(&bytes);
+        if documents
+            .seen(&self.run.thread, &path)
+            .is_some_and(|seen| seen != digest)
+        {
             out["changed"] = json!(
                 "This file changed since you last read it. Locations you noted before may have moved."
             );
@@ -107,6 +124,9 @@ impl Call {
         match kind {
             Kind::Pdf => self.read_pdf(&path, &bytes, at.as_ref(), &mut out)?,
             Kind::Image => bail!("This is an image. Use document op:'image' to see it."),
+            Kind::Mesh => bail!(
+                "This is a 3D file. Use document op:'check' to measure it and op:'image' to see it."
+            ),
             _ => {
                 let excerpt = helix_documents::read(&path, &bytes, at.as_ref(), READ_BYTES)?;
                 out["total"] = json!(excerpt.total);
@@ -116,6 +136,8 @@ impl Call {
                 }
             }
         }
+        // Only what was returned counts as read.
+        documents.saw(&self.run.thread, &path, &digest);
         Ok(out)
     }
 
@@ -233,7 +255,8 @@ impl Call {
             .as_u64()
             .unwrap_or(MATCHES as u64)
             .clamp(1, 100) as usize;
-        let single = args["path"].is_string();
+        // `folder` and `paths` go before a path given with them.
+        let single = !args["folder"].is_string() && !args["paths"].is_array();
         let (files, mut skipped, mut partial) = if let Some(folder) = args["folder"].as_str() {
             let folder = resolve(&self.app, Some(&self.run.cwd), folder)?;
             ensure!(folder.is_dir(), "No folder at {}", folder.display());
@@ -268,16 +291,20 @@ impl Call {
                                 break;
                             };
                             let result = super::read(path).and_then(|bytes| {
-                                let documents = &self.app.documents;
-                                if documents.seen(&self.run.thread, path).is_none() {
-                                    documents.saw(&self.run.thread, path, &digest(&bytes));
-                                }
                                 // Folder searches pass over pictures and binaries.
                                 let kind = helix_documents::kind(path, &bytes);
-                                if !single && matches!(kind, Kind::Image | Kind::Other) {
+                                if !single && matches!(kind, Kind::Image | Kind::Mesh | Kind::Other)
+                                {
                                     return Ok((Vec::new(), usize::MAX));
                                 }
-                                search_file(&self.app, path, &bytes, query, limit, &stop)
+                                let found =
+                                    search_file(&self.app, path, &bytes, query, limit, &stop)?;
+                                // Matches give Astra places it may edit by.
+                                let documents = &self.app.documents;
+                                if found.1 > 0 && documents.seen(&self.run.thread, path).is_none() {
+                                    documents.saw(&self.run.thread, path, &digest(&bytes));
+                                }
+                                Ok(found)
                             });
                             found.lock().push((index, result));
                         }
@@ -354,7 +381,6 @@ impl Call {
             !placed || seen.is_some(),
             "Read this document first, so the locations you use are current."
         );
-        let known = seen.is_none() || seen == super::read(&path).ok().map(|b| digest(&b));
         let reply = edit(
             &self.app,
             &path,
@@ -364,9 +390,16 @@ impl Call {
             self.stamp(note),
             &|| self.current(),
         )?;
-        // An unread change from outside stays unread.
-        if known {
-            self.saw(&path);
+        self.app.documents.reach("edited");
+        // An unread change from outside stays unread, also one made before or
+        // after this edit: judge by the versions, not by the file now.
+        let mut versions = reply["versions"].as_array().into_iter().flatten().rev();
+        let (written, edited) = (versions.next(), versions.next());
+        if let (Some(seen), Some(written), Some(edited)) = (seen, written, edited)
+            && edited["digest"] == seen.as_str()
+        {
+            let documents = &self.app.documents;
+            documents.saw(&self.run.thread, &path, s(&written["digest"]));
         }
         Ok(self.written(&path, &reply, changes.iter().find_map(|c| c.at.clone())))
     }
@@ -452,22 +485,61 @@ impl Call {
         Ok(json!({"path":path,"version":version,"link":link(&path, None)}))
     }
 
+    fn solid<'a>(&'a self, path: &'a Path, args: &'a Value) -> solid::Ask<'a> {
+        solid::Ask {
+            app: &self.app,
+            path,
+            args,
+        }
+    }
+
+    fn check(&self, args: &Value) -> Result<Value> {
+        let path = self.path(args)?;
+        let mut out = self.solid(&path, args).check()?;
+        out["path"] = json!(path);
+        out["link"] = json!(link(&path, None));
+        Ok(out)
+    }
+
+    fn simulate(&self, args: &Value) -> Result<Value> {
+        let path = self.path(args)?;
+        let mut out = self.solid(&path, args).simulate()?;
+        out["path"] = json!(path);
+        out["link"] = json!(link(&path, None));
+        Ok(out)
+    }
+
+    fn export(&self, args: &Value) -> Result<Value> {
+        let path = self.path(args)?;
+        let to = resolve(&self.app, Some(&self.run.cwd), required(args, "to")?)?;
+        self.current()?;
+        let mut out = self.solid(&path, args).export(to)?;
+        let to = PathBuf::from(s(&out["path"]));
+        out["link"] = json!(link(&to, None));
+        Ok(out)
+    }
+
     fn image(&self, args: &Value) -> Result<Value> {
         let path = self.path(args)?;
         let at = location(args)?;
+        let bytes = super::read(&path)?;
+        let kind = helix_documents::kind(&path, &bytes);
+        if matches!(kind, Kind::Model | Kind::Mesh) {
+            let picture = self.solid(&path, args).picture(at.as_ref())?;
+            return Ok(
+                json!({"ok":true,"path":path,"link":link(&path, args["at"].as_str()),
+                "mime_type":"image/png","image_base64":STANDARD.encode(picture)}),
+            );
+        }
         let (page, rect) = match at.as_ref().map(|at| &at.place) {
             None | Some(address::Place::Whole) => (1, None),
             Some(address::Place::Page(page, rect)) => (*page, *rect),
             Some(address::Place::Area(rect)) => (1, Some(*rect)),
             _ => bail!("Use page=3 or rect=x,y,width,height."),
         };
-        let bytes = super::read(&path)?;
         ensure!(
-            matches!(
-                helix_documents::kind(&path, &bytes),
-                Kind::Pdf | Kind::Image
-            ),
-            "Only PDFs and images have pages to see. Use read."
+            matches!(kind, Kind::Pdf | Kind::Image),
+            "Only PDFs, images and 3D models have pages to see. Use read."
         );
         let dir = store::folder(&self.app.root, &store::path_id(&path)).join("render");
         store::private_dir(&dir)?;
@@ -566,6 +638,9 @@ impl Call {
             "edit" => self.edit(args),
             "create" => self.create(args),
             "image" => self.image(args),
+            "check" => self.check(args),
+            "simulate" => self.simulate(args),
+            "export" => self.export(args),
             "comments" | "reply" => self.comments(args),
             "versions" => self.versions(args),
             "restore" => {
@@ -573,11 +648,12 @@ impl Call {
                 let reply = restore(
                     &self.app,
                     &path,
+                    None,
                     required(args, "version")?,
                     self.stamp(None),
                     &|| self.current(),
                 )?;
-                self.saw(&path);
+                // The restored text has not been read, so places need a read.
                 Ok(self.written(&path, &reply, None))
             }
             _ => bail!("Unknown document operation. See help for document."),
@@ -645,7 +721,7 @@ pub async fn execute(
     if op == "show" {
         return show(app, r, &args, cancel).await;
     }
-    if matches!(op.as_str(), "edit" | "create" | "restore") {
+    if matches!(op.as_str(), "edit" | "create" | "restore" | "export") {
         // The same starting point as a patch, so the Changes panel sees it.
         crate::workspace::baseline(app, r, cancel).await?;
     }

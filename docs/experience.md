@@ -44,6 +44,8 @@ Hover over a chat to reveal **…**. Use the shortcut menu to pin, unpin or rena
 | ⌘4 | Switch between the archive and the regular chat list. |
 | `/` at the start of a line | Open [commands and saved prompts](design/commands/README.md). |
 
+**Quick Entry…** in the File menu or the menu bar starts a chat without opening the window. Choose a shortcut for it in **Settings → Background** to use it from any app. Return sends the message with your default model, ⇧Return adds a line and Esc closes the panel and keeps the text. Drop or paste files and images as in a chat, and pick a project below the message.
+
 Each group, section and project folder collapses independently. Search matches chat, section and project names and temporarily expands matches. A chat shown outside its project folder carries the project name.
 
 The indicator to the left of the chat title shows a strand and dots for active agents, or a wake time for a waiting chat. An amber dot marks a question or approval request. A mint dot marks an unread result and disappears when you open the chat. Helix counts a chat in the foreground as read immediately.
@@ -119,7 +121,7 @@ Astra can ask one or more questions during a task. A question can offer alternat
 ```
 
 1. The runtime saves the group, the `project/thread/run/question/item` association and the decision version. The tool immediately receives `accepted` and the question ID as a receipt. If the window is closed, restore the question on reopening and notify the owner when permitted.
-2. The down chevron or Esc folds the card with its draft. **Skip** explicitly leaves an empty item unanswered. **Skip & Send** on the last item submits the group with earlier replies. Skipping never grants approval. Independent checks continue. For an optional clarification, the agent may make a reversible choice and state its assumption. Elapsed time never counts as consent. When permission, a recipient or a prerequisite is missing, only the dependent action waits.
+2. The down chevron or Esc folds the card with its draft. **Skip** explicitly leaves an empty item unanswered. **Skip and send** on the last item submits the group with earlier replies. Skipping never grants approval. Independent checks continue. For an optional clarification, the agent may make a reversible choice and state its assumption. Elapsed time never counts as consent. When permission, a recipient or a prerequisite is missing, only the dependent action waits.
 3. Record the answer as a separate event and user message linked to the original question. Deliver it at the next safe request boundary. Wake a waiting run once. If the answer changes the goal, advance the version, cancel obsolete intents and reconsider dependent results.
 4. Repeated delivery has no additional effect. After cancellation or a superseding decision, show **No longer needed**. The user can carry a late answer into a new assignment. It never repeats a completed action. A child agent’s question in the main chat identifies its owner and routes the reply back to that agent.
 

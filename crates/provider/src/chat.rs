@@ -4,6 +4,7 @@ use crate::{
     net::{
         NetworkError, SHORT, backoff, body_bytes, decode, diagnostic, identifier, network_error,
     },
+    oauth::OAuthError,
     state::{Account, Availability, Capabilities, Credentials, LIMIT, Model, NO_ASTRA, SpeedTier},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -209,6 +210,17 @@ fn prepare(mut body: Value, model: &Model) -> Result<Value> {
         body["tools"] = Value::Array(hosted);
     }
     Ok(body)
+}
+
+/// The body that would be sent for this catalog entry, for the local payload
+/// audit. It needs no account and dispatches nothing.
+#[cfg(feature = "fixture")]
+pub fn wire(request: Value, catalog: &Value) -> Result<Vec<u8>> {
+    let [model] = models(&json!({"models":[catalog]}))?
+        .try_into()
+        .map_err(|_| anyhow!("Expected one catalog model."))?;
+    // Same serializer as RequestBuilder::json.
+    Ok(serde_json::to_vec(&prepare(request, &model)?)?)
 }
 
 fn cutoff(item: &Value) -> Result<DateTime<Utc>> {
@@ -676,7 +688,7 @@ impl Failure {
     fn guidance(&self) -> &'static str {
         match &*self.code {
             EXCEEDED => LIMIT,
-            _ if self.temporary() && self.status == 429 => {
+            _ if self.temporary() && self.status == 429 || self.code == "rate_limit_exceeded" => {
                 "ChatGPT is receiving too many requests. Try again shortly."
             }
             _ if self.temporary() => "ChatGPT is temporarily unavailable. Try again later.",
@@ -733,6 +745,25 @@ pub fn rejected_media(error: &anyhow::Error) -> Option<&'static str> {
     error.downcast_ref::<Failure>()?.rejected_media
 }
 
+/// The request was refused because it does not fit into the model's window.
+pub fn too_long(error: &anyhow::Error) -> bool {
+    let Some(error) = error.downcast_ref::<Failure>() else {
+        return false;
+    };
+    let detail = error.reason.as_deref().unwrap_or_default();
+    let detail = detail.to_ascii_lowercase();
+    error.code == "context_length_exceeded"
+        || matches!(error.status, 200 | 400 | 413 | 422)
+            && !error.quota()
+            && !error.temporary()
+            && ["context window", "context length"]
+                .iter()
+                .any(|name| detail.contains(name))
+            && ["exceed", "too long", "too large", "maximum"]
+                .iter()
+                .any(|name| detail.contains(name))
+}
+
 /// How far a request got before a failure that can pass on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interruption {
@@ -752,12 +783,15 @@ pub fn interruption(error: &anyhow::Error) -> Option<Interruption> {
             Interruption::BeforeWork
         });
     }
+    if let Some(error) = error.downcast_ref::<OAuthError>() {
+        return error.temporary().then_some(Interruption::BeforeWork);
+    }
     let error = error.downcast_ref::<Failure>()?;
     let busy = error.temporary()
         || !error.quota()
             && matches!(
                 error.code.as_str(),
-                "server_error" | "temporarily_unavailable"
+                "server_error" | "rate_limit_exceeded" | "temporarily_unavailable"
             );
     busy.then_some(if error.before_work {
         Interruption::BeforeWork
@@ -950,7 +984,12 @@ impl AdmissionRetries {
                 .credentials_after(account, Some(previous))
                 .await
                 .map(Some)
-                .map_err(|cause| anyhow!("{error} {cause}"));
+                .map_err(|cause| {
+                    // Keep the cause, so that a renewal which failed for a
+                    // passing reason still counts as an interruption.
+                    let message = format!("{error} {cause}");
+                    cause.context(message)
+                });
         }
         if !error.temporary() || self.transient >= 2 {
             return Ok(None);

@@ -158,7 +158,7 @@ struct Criterion {
 }
 
 impl Criterion {
-    fn new(v: &Val) -> Self {
+    fn new(v: &Val, date1904: bool) -> Self {
         let Val::Str(s) = v else {
             let value = if *v == Val::Empty {
                 Val::Num(0.0)
@@ -173,7 +173,7 @@ impl Criterion {
             .unwrap_or(("=", s));
         let value = if rest.is_empty() {
             Val::Empty
-        } else if let Some(n) = parse_number(rest, false) {
+        } else if let Some(n) = parse_number(rest, date1904) {
             Val::Num(n)
         } else if rest.eq_ignore_ascii_case("true") || rest.eq_ignore_ascii_case("false") {
             Val::Bool(rest.eq_ignore_ascii_case("true"))
@@ -222,7 +222,7 @@ fn numbers(e: &mut Engine, args: &[Node], cx: Context) -> Eval<Check<Vec<f64>>> 
         let value = e.eval(arg, cx)?;
         let inside: Vec<Val> = match &value {
             V::Area(sheet, area) => e.filled(*sheet, *area)?.into_iter().map(|c| c.2).collect(),
-            V::Array(a) => a.data.clone(),
+            V::Array(a) => e.unroll(a)?.data.clone(),
             V::Val(v) => match to_number(v) {
                 Ok(n) => {
                     out.push(n);
@@ -250,7 +250,7 @@ fn values(e: &mut Engine, args: &[Node], cx: Context) -> Eval<Vec<(Val, bool)>> 
             V::Area(sheet, area) => {
                 out.extend(e.filled(sheet, area)?.into_iter().map(|c| (c.2, false)))
             }
-            V::Array(a) => out.extend(a.data.iter().map(|v| (v.clone(), false))),
+            V::Array(a) => out.extend(e.unroll(&a)?.data.iter().map(|v| (v.clone(), false))),
             V::Val(v) => out.push((v, true)),
             V::Missing => {}
         }
@@ -288,12 +288,15 @@ fn select(e: &mut Engine, pairs: &[Node], cx: Context) -> Eval<Check<Selected>> 
     let mut ranges = Vec::new();
     for pair in pairs.chunks(2) {
         let range = e.eval(&pair[0], cx)?;
-        let criterion = Criterion::new(&scalar(e, &pair[1], cx)?);
+        if let V::Val(Val::Err(x)) = range {
+            return Ok(Err(x));
+        }
+        let criterion = Criterion::new(&scalar(e, &pair[1], cx)?, e.book.date1904);
         ranges.push((range, criterion));
     }
     let size = |v: &V| match v {
         V::Area(_, a) => (u64::from(a.r2 - a.r1 + 1), u64::from(a.c2 - a.c1 + 1)),
-        V::Array(a) => (a.rows as u64, a.cols as u64),
+        V::Array(a) => (a.full.0 as u64, a.full.1 as u64),
         _ => (1, 1),
     };
     let full = size(&ranges[0].0);
@@ -305,7 +308,7 @@ fn select(e: &mut Engine, pairs: &[Node], cx: Context) -> Eval<Check<Selected>> 
     for (range, _) in &ranges {
         let (r, c) = match range {
             V::Area(s, a) => e.extent(*s, *a),
-            V::Array(a) => (a.rows, a.cols),
+            V::Array(a) => a.full,
             _ => (1, 1),
         };
         (rows, cols) = (rows.max(r), cols.max(c));
@@ -392,6 +395,9 @@ fn conditional(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V
             (e.eval(first, cx)?, selected)
         }
     };
+    if let V::Val(Val::Err(x)) = target {
+        return Ok(V::Val(Val::Err(x)));
+    }
     let all = check!(picked(e, &target, &selected)?);
     Ok(V::Val(match name {
         "SUMIF" | "SUMIFS" => number(all.iter().sum()),
@@ -513,11 +519,7 @@ fn slice(e: &mut Engine, from: &V, row: Option<usize>, col: Option<usize>) -> Ev
             if data.len() == 1 {
                 V::Val(data[0].clone())
             } else {
-                V::Array(Rc::new(Array {
-                    rows: rows.len(),
-                    cols: cols.len(),
-                    data,
-                }))
+                V::Array(Rc::new(Array::new(rows.len(), cols.len(), data)))
             }
         }
     })
@@ -544,7 +546,7 @@ fn lookup(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
         let mut col = check!(arg(e, 2, 0.0)?);
         let (rows, cols) = match &from {
             V::Area(_, a) => ((a.r2 - a.r1 + 1) as usize, (a.c2 - a.c1 + 1) as usize),
-            V::Array(a) => (a.rows, a.cols),
+            V::Array(a) => a.full,
             _ => (1, 1),
         };
         // A single row takes its only index as a column.
@@ -565,6 +567,9 @@ fn lookup(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
         return Ok(V::Val(key));
     }
     let table = e.eval(&args[1], cx)?;
+    if let V::Val(Val::Err(x)) = table {
+        return Ok(V::Val(Val::Err(x)));
+    }
     let missing = || Ok(V::err("#N/A"));
     match name {
         "MATCH" => {
@@ -594,7 +599,7 @@ fn lookup(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
                 Some(i) => {
                     let vertical = match &table {
                         V::Area(_, a) => a.c1 == a.c2,
-                        V::Array(a) => a.cols == 1,
+                        V::Array(a) => a.full.1 == 1,
                         _ => true,
                     };
                     let (row, col) = if vertical {
@@ -683,6 +688,14 @@ fn datedif(start: f64, end: f64, unit: &str, date1904: bool) -> Check<f64> {
 
 fn chars(v: &Val) -> Vec<char> {
     to_text(v).chars().collect()
+}
+
+/// `TEXT` of a number. A date outside the calendar is an error.
+fn shown(x: f64, code: &str, date1904: bool) -> Check<String> {
+    if format::is_date(code) && format::date(x, date1904).is_none() {
+        return Err("#VALUE!".into());
+    }
+    Ok(format::number(x, code, date1904))
 }
 
 const SINGLE: [&str; 28] = [
@@ -785,7 +798,26 @@ fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
             if b == 0.0 {
                 return Ok(error("#DIV/0!"));
             }
-            number(format::round(a - b * (a / b).floor(), 12))
+            // Binary noise must not decide the quotient, as in 0.3 / 0.1.
+            // Whole numbers divide exactly, with the sign of the divisor.
+            if a.fract() == 0.0 && b.fract() == 0.0 {
+                let rest = a % b;
+                let turned = rest != 0.0 && (rest < 0.0) != (b < 0.0);
+                return Ok(number(if turned { rest + b } else { rest }));
+            }
+            let quotient = a / b;
+            let near = quotient.round();
+            let whole = if (quotient - near).abs() <= near.abs() * 1e-15 {
+                near
+            } else {
+                quotient.floor()
+            };
+            let rest = a - b * whole;
+            number(if rest.abs() <= a.abs() * 1e-15 {
+                0.0
+            } else {
+                rest
+            })
         }
         "POWER" => {
             args(2, 2)?;
@@ -799,8 +831,8 @@ fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
                 format::round(x, places)
             } else {
                 let scale = 10f64.powi(places);
-                // Cancel binary noise before cutting.
-                let scaled = format::round(x * scale, 9);
+                // Cancel binary noise before cutting, keeping 15 digits.
+                let scaled: f64 = format!("{:.14e}", x * scale).parse().unwrap_or(x * scale);
                 let cut = if name == "ROUNDUP" {
                     scaled.abs().ceil()
                 } else {
@@ -937,10 +969,10 @@ fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
             string(match &v[0] {
                 Val::Bool(_) => to_text(&v[0]),
                 Val::Str(s) => match parse_number(s, date1904) {
-                    Some(x) => format::number(x, &code, date1904),
+                    Some(x) => get!(shown(x, &code, date1904)),
                     None => format::text(s, &code),
                 },
-                other => format::number(get!(to_number(other)), &code, date1904),
+                other => get!(shown(get!(to_number(other)), &code, date1904)),
             })
         }
         "DATE" => {
@@ -1218,28 +1250,40 @@ pub fn call(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
         | "MINIFS" => conditional(e, name, args, cx)?,
         "SUMPRODUCT" => {
             let inner = Context { array: true, ..cx };
-            let mut grids = Vec::new();
+            let mut values = Vec::new();
             for arg in args {
-                let value = e.eval(arg, inner)?;
-                grids.push(e.grid(&value)?);
+                match e.eval(arg, inner)? {
+                    V::Val(Val::Err(x)) => return Ok(V::Val(Val::Err(x))),
+                    value => values.push(value),
+                }
             }
-            let Some(shape) = grids.first().map(|g| (g.rows, g.cols)) else {
+            let grids = e.aligned(&values)?;
+            let Some(full) = grids.first().map(|g| g.full) else {
                 return Err(Stop::Unsupported);
             };
-            if grids.iter().any(|g| (g.rows, g.cols) != shape) {
+            if grids.iter().any(|g| g.full != full) {
                 return Ok(V::err("#VALUE!"));
             }
+            let rows = grids.iter().map(|g| g.rows).max().unwrap_or(1);
+            let cols = grids.iter().map(|g| g.cols).max().unwrap_or(1);
+            e.spend((rows.saturating_mul(cols)) as u64)?;
+            // The last row and column held also count for all that follow.
+            let times = |i: usize, held: usize, all: usize| {
+                if i + 1 == held { all - i } else { 1 }
+            };
             let mut sum = 0.0;
-            for i in 0..shape.0 * shape.1 {
-                let mut product = 1.0;
-                for g in &grids {
-                    product *= match &g.data[i] {
-                        Val::Num(n) => *n,
-                        Val::Err(x) => return Ok(V::Val(Val::Err(x.clone()))),
-                        _ => 0.0,
-                    };
+            for r in 0..rows {
+                for c in 0..cols {
+                    let mut product = 1.0;
+                    for g in &grids {
+                        product *= match g.at(r, c) {
+                            Val::Num(n) => *n,
+                            Val::Err(x) => return Ok(V::Val(Val::Err(x.clone()))),
+                            _ => 0.0,
+                        };
+                    }
+                    sum += product * (times(r, rows, full.0) * times(c, cols, full.1)) as f64;
                 }
-                sum += product;
             }
             V::num(sum)
         }
@@ -1267,7 +1311,7 @@ pub fn call(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
             };
             let (rows, cols) = match e.eval(arg, cx)? {
                 V::Area(_, a) => (a.r2 - a.r1 + 1, a.c2 - a.c1 + 1),
-                V::Array(a) => (a.rows as u32, a.cols as u32),
+                V::Array(a) => (a.full.0 as u32, a.full.1 as u32),
                 V::Val(Val::Err(x)) => return Ok(V::Val(Val::Err(x))),
                 _ => (1, 1),
             };

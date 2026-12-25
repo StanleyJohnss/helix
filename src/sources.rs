@@ -65,7 +65,8 @@ pub fn memory_history(app: &App, args: &Value) -> Result<Value> {
         let revision = args["revision"]
             .as_i64()
             .context("Invalid memory version.")?;
-        json!({"revision":revision,"note":memory.note(revision)?})
+        let (note, operation) = memory.note(revision)?;
+        json!({"revision":revision,"note":note,"operation":operation})
     };
     result["thread"] = json!(r.thread);
     result["run"] = json!(r.id);

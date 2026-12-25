@@ -2,6 +2,7 @@
 //! lists every path that differs, a safety snapshot precedes the write, and
 //! undo merges that safety version back three ways.
 use super::*;
+use shadow::{folded, ignore_case};
 use snapshots::Version;
 
 /// One path that differs from the target version.
@@ -18,15 +19,26 @@ impl Workspace<'_> {
         let target = self.snapshot(target)?;
         let current = self.git.entries(&live.tree)?;
         let wanted = self.git.entries(&target.tree)?;
-        let mut omitted: BTreeSet<PathBuf> = target.ignored.iter().map(PathBuf::from).collect();
-        omitted.extend(target.skipped.iter().map(PathBuf::from));
+        let fold = ignore_case(self.main())?;
+        let wanted = merge::align(wanted, &current, fold);
+        let mut omitted: BTreeSet<PathBuf> = target
+            .ignored
+            .iter()
+            .map(|p| folded(Path::new(p), fold))
+            .collect();
+        omitted.extend(target.skipped.iter().map(|p| folded(Path::new(p), fold)));
+        let rescue = self.rescue(self.main(), &target, None, false)?;
         Ok(current
             .keys()
             .chain(wanted.keys())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(|p| current.get(*p) != wanted.get(*p))
-            .filter(|p| wanted.contains_key(*p) || !omitted.contains(*p))
+            .filter(|p| {
+                wanted.contains_key(*p)
+                    || !folded(p, fold).ancestors().any(|dir| omitted.contains(dir))
+            })
+            .filter(|p| wanted.contains_key(*p) || !rescue.covers(self.main(), p))
             .map(|p| Difference {
                 path: p.to_string_lossy().into_owned(),
                 change: match (current.contains_key(p), wanted.contains_key(p)) {
@@ -45,7 +57,7 @@ impl Workspace<'_> {
         from: Option<&str>,
         to: &str,
         paths: &[String],
-        before_write: impl FnOnce(&str) -> Result<()>,
+        before_write: impl FnOnce(&Connection, &str) -> Result<()>,
     ) -> Result<Value> {
         let goal = self.snapshot(to)?;
         let live = self.git.capture(self.main())?;
@@ -67,23 +79,26 @@ impl Workspace<'_> {
             Some(id) => self.git.entries(&self.snapshot(id)?.tree)?,
             None => current.clone(),
         };
+        // The paths can have another spelling than the versions.
+        let fold = ignore_case(self.main())?;
+        let paths: BTreeSet<_> = paths.iter().map(|p| folded(Path::new(p), fold)).collect();
         let chosen = |tree: &BTreeMap<PathBuf, Entry>| {
-            paths
-                .iter()
-                .filter_map(|p| Some((PathBuf::from(p), tree.get(Path::new(p))?.clone())))
+            tree.iter()
+                .filter(|(path, _)| paths.contains(&folded(path, fold)))
+                .map(|(path, entry)| (path.clone(), entry.clone()))
                 .collect::<BTreeMap<_, _>>()
         };
         let (base, wanted) = (chosen(&base), chosen(&target));
-        // Keep both ends until the owner undoes or deletes the chat.
+        // Keep both ends until the owner undoes or deletes the chat. Pins of
+        // rewinds are 2, so releasing them never touches a pin set by hand.
+        // The caller records the safety snapshot before anything changes.
         self.app.transaction(|db| {
             db.execute(
-                "UPDATE workspace_snapshots SET pinned=1 WHERE id IN (?1,?2)",
+                "UPDATE workspace_snapshots SET pinned=2 WHERE id IN (?1,?2) AND NOT pinned",
                 params![safety_id, to],
             )?;
-            Ok(())
+            before_write(db, &safety_id)
         })?;
-        // The caller records the safety snapshot before anything changes.
-        before_write(&safety_id)?;
         let changes = self
             .transfer_detached(self.main(), &base, &current, &wanted, &goal)
             .with_context(|| format!("Restore interrupted. Safety snapshot {safety_id}"))?;
@@ -120,7 +135,7 @@ pub async fn revert(
     from: Option<String>,
     to: String,
     paths: Vec<String>,
-    before_write: impl FnOnce(&str) -> Result<()> + Send + 'static,
+    before_write: impl FnOnce(&Connection, &str) -> Result<()> + Send + 'static,
 ) -> Result<Value> {
     detached(app, run, move |ws| {
         ws.revert(from.as_deref(), &to, &paths, before_write)

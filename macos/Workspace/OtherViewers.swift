@@ -1,37 +1,88 @@
 import Quartz
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
+
+/// A live page out of sight is not heard.
+private final class HelixLiveWebView: WKWebView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // What played stays paused, and nothing starts until the page is back.
+        if window == nil { pauseAllMediaPlayback(completionHandler: nil) }
+        setAllMediaPlaybackSuspended(window == nil, completionHandler: nil)
+    }
+}
+
+/// Tells when its window changes.
+private final class HelixPreviewContent: NSView {
+    var moved: () -> Void = {}
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        moved()
+    }
+}
 
 /// Office-free formats Helix doesn't draw itself.
 struct HelixQuickLook: NSViewRepresentable {
-    let url: URL
-    let revision: Int
+    @ObservedObject var tab: HelixDocumentTab
 
-    @MainActor final class Coordinator { var revision = -1 }
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    @MainActor final class Viewer: NSObject, HelixRetainedViewer {
+        private let holder = HelixPreviewContent(frame: NSRect(x: 0, y: 0, width: 400, height: 500))
+        var content: NSView { holder }
+        private var preview: QLPreviewView?
+        private var revision = -1
+        private var url: URL?
 
-    func makeNSView(context: Context) -> NSView {
-        let container = NSView()
-        guard let preview = QLPreviewView(frame: .zero, style: .normal) else { return container }
-        preview.autoresizingMask = [.width, .height]
-        preview.shouldCloseWithWindow = false
-        preview.unregisterDraggedTypes()
-        container.addSubview(preview)
-        return container
-    }
+        override init() {
+            super.init()
+            holder.moved = { [weak self] in self?.moved() }
+            guard let preview = QLPreviewView(frame: content.bounds, style: .normal) else { return }
+            preview.autoresizingMask = [.width, .height]
+            preview.shouldCloseWithWindow = false
+            preview.unregisterDraggedTypes()
+            content.addSubview(preview)
+            self.preview = preview
+        }
 
-    func updateNSView(_ view: NSView, context: Context) {
-        guard let preview = view.subviews.first as? QLPreviewView else { return }
-        if context.coordinator.revision != revision {
-            context.coordinator.revision = revision
-            preview.previewItem = url as NSURL
-            preview.refreshPreviewItem()
+        func update(_ url: URL, _ latest: Int) {
+            self.url = url
+            guard revision != latest else { return }
+            revision = latest
+            preview?.previewItem = url as NSURL
+            preview?.refreshPreviewItem()
+        }
+
+        /// Quick Look can't be paused, so a film or a recording is let go while
+        /// its tab is away.
+        private func moved() {
+            guard let url, UTType(filenameExtension: url.pathExtension)?.conforms(to: .audiovisualContent) == true else { return }
+            if content.window == nil { preview?.previewItem = nil }
+            else if preview?.previewItem == nil { preview?.previewItem = url as NSURL }
+        }
+
+        // Where the reader is inside a preview is not available.
+        func save() async -> Any? { true }
+        func find(_ query: String, step: Int) async -> (count: Int, index: Int) { (0, 0) }
+        func zoom(_ step: Int) {}
+        func clearSelection() {}
+        func commit() async {}
+
+        func close() {
+            preview?.close()
+            preview = nil
+            content.removeFromSuperview()
         }
     }
 
-    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
-        (view.subviews.first as? QLPreviewView)?.close()
+    func makeNSView(context: Context) -> HelixViewerHost { HelixViewerHost() }
+
+    func updateNSView(_ host: HelixViewerHost, context: Context) {
+        let viewer = tab.retained { Viewer() }
+        host.show(viewer.content)
+        viewer.update(tab.url, tab.revision)
     }
+
+    static func dismantleNSView(_ host: HelixViewerHost, coordinator: ()) { host.clear() }
 }
 
 /// A live HTML file: its own nonpersistent page with read access to its folder.
@@ -39,39 +90,53 @@ struct HelixLiveHTML: NSViewRepresentable {
     @ObservedObject var tab: HelixDocumentTab
     let openLink: (URL) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> HelixViewerHost { HelixViewerHost() }
 
-    func makeNSView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        HelixWebMarks.install(on: config.userContentController)
-        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 500), configuration: config)
-        web.navigationDelegate = context.coordinator
-        web.unregisterDraggedTypes()
-        web.setAccessibilityLabel(tab.name)
-        context.coordinator.attach(web)
-        return web
+    func updateNSView(_ host: HelixViewerHost, context: Context) {
+        let viewer = tab.retained { Viewer(self) }
+        viewer.parent = self
+        host.show(viewer.content)
+        viewer.update()
     }
 
-    func updateNSView(_ web: WKWebView, context: Context) {
-        context.coordinator.parent = self
-        context.coordinator.update()
-    }
+    static func dismantleNSView(_ host: HelixViewerHost, coordinator: ()) { host.clear() }
 
-    static func dismantleNSView(_ web: WKWebView, coordinator: Coordinator) { coordinator.close() }
+    @MainActor final class Viewer: NSObject, WKNavigationDelegate, HelixRetainedViewer {
+        /// What an evicted page showed.
+        private struct Saved {
+            var scroll: [Double]
+            var zoom: CGFloat
+            var token: Int
+        }
 
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, HelixDocumentViewer {
         var parent: HelixLiveHTML
-        private weak var web: WKWebView?
+        let content: NSView
+        private let web: WKWebView
+        private var restoring: Saved?
         private var revision = -1
         private var token = 0
         private var comments: [HelixComment] = []
         private let marks = HelixWebMarks()
 
-        init(_ parent: HelixLiveHTML) { self.parent = parent }
+        /// Typed words live in the page alone, so such a page is never evicted.
+        private static let typing = WKUserScript(
+            source: "addEventListener('input', () => { window.helixTyped = true }, true)",
+            injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient)
 
-        func attach(_ web: WKWebView) {
-            self.web = web
+        init(_ parent: HelixLiveHTML) {
+            self.parent = parent
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
+            config.userContentController.addUserScript(Self.typing)
+            HelixWebMarks.install(on: config.userContentController)
+            web = HelixLiveWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 500), configuration: config)
+            content = web
+            super.init()
+            web.navigationDelegate = self
+            web.unregisterDraggedTypes()
+            web.setAccessibilityLabel(parent.tab.name)
+            restoring = parent.tab.kept as? Saved
+            if let restoring { (token, web.pageZoom) = (restoring.token, restoring.zoom) }
             marks.attach(web)
             parent.tab.viewer = self
             marks.selected = { [weak self] selection in self?.parent.tab.selection = selection }
@@ -79,10 +144,24 @@ struct HelixLiveHTML: NSViewRepresentable {
 
         func close() {
             if parent.tab.viewer === self { parent.tab.viewer = nil }
+            web.stopLoading()
+            // WebKit keeps the controller alive through its message handlers.
+            web.configuration.userContentController.removeAllScriptMessageHandlers()
+            web.removeFromSuperview()
+        }
+
+        func commit() async {}
+
+        func save() async -> Any? {
+            if let restoring { return restoring }
+            guard !web.isLoading else { return nil }
+            let value = try? await web.callAsyncJavaScript(
+                "return window.helixTyped ? null : [scrollX, scrollY]", contentWorld: .defaultClient)
+            guard let scroll = value as? [Double] else { return nil }
+            return Saved(scroll: scroll, zoom: web.pageZoom, token: token)
         }
 
         func update() {
-            guard let web else { return }
             let tab = parent.tab
             if revision != tab.revision {
                 revision = tab.revision
@@ -101,6 +180,11 @@ struct HelixLiveHTML: NSViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             marks.show(comments)
+            if let saved = restoring {
+                restoring = nil
+                web.callAsyncJavaScript("scrollTo(x, y)", arguments: ["x": saved.scroll[0], "y": saved.scroll[1]],
+                                        in: nil, in: .defaultClient, completionHandler: nil)
+            }
             update()
         }
 
@@ -115,7 +199,7 @@ struct HelixLiveHTML: NSViewRepresentable {
         }
 
         func find(_ query: String, step: Int) async -> (count: Int, index: Int) {
-            guard !query.isEmpty, let web else { return (0, 0) }
+            guard !query.isEmpty else { return (0, 0) }
             let configuration = WKFindConfiguration()
             configuration.backwards = step < 0
             guard (try? await web.find(query, configuration: configuration))?.matchFound == true else { return (0, 0) }
@@ -149,7 +233,6 @@ struct HelixLiveHTML: NSViewRepresentable {
             """
 
         func zoom(_ step: Int) {
-            guard let web else { return }
             web.pageZoom = step == 0 ? 1 : min(3, max(0.5, web.pageZoom + CGFloat(step) * 0.1))
         }
 
@@ -169,44 +252,85 @@ struct HelixSourceView: NSViewRepresentable {
     static func lines(of range: NSRange, in text: String) -> ClosedRange<Int> {
         let string = text as NSString
         func line(_ index: Int) -> Int {
-            string.substring(to: min(index, string.length)).reduce(1) { $0 + ($1.isNewline ? 1 : 0) }
+            string.substring(to: min(index, string.length)).utf16.reduce(1) { $0 + ($1 == 10 ? 1 : 0) }
         }
         let first = line(range.location)
         return first...max(first, line(max(range.location, NSMaxRange(range) - 1)))
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(tab) }
+    func makeNSView(context: Context) -> HelixViewerHost { HelixViewerHost() }
 
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSTextView.scrollableTextView()
-        scroll.drawsBackground = false
-        guard let text = scroll.documentView as? NSTextView else { return scroll }
-        text.isEditable = false
-        text.isRichText = false
-        text.drawsBackground = false
-        text.textContainerInset = NSSize(width: 8, height: 8)
-        text.delegate = context.coordinator
-        text.unregisterDraggedTypes()
-        text.setAccessibilityLabel("Source of " + tab.name)
-        return scroll
+    func updateNSView(_ host: HelixViewerHost, context: Context) {
+        let viewer = tab.retained { Viewer(tab) }
+        host.show(viewer.content) { [weak viewer] in viewer?.restore() }
+        viewer.update(size: type.size - 2)
     }
 
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let text = scroll.documentView as? NSTextView else { return }
-        text.font = .monospacedSystemFont(ofSize: type.size - 2, weight: .regular)
-        text.textColor = NSColor(Color.helixConversation)
-        if context.coordinator.revision != tab.revision {
-            context.coordinator.revision = tab.revision
-            let handle = try? FileHandle(forReadingFrom: tab.url)
-            let data = (try? handle?.read(upToCount: 2 * 1024 * 1024)) ?? Data()
-            text.string = String(decoding: data, as: UTF8.self)
+    static func dismantleNSView(_ host: HelixViewerHost, coordinator: ()) { host.clear() }
+
+    @MainActor final class Viewer: NSObject, NSTextViewDelegate, HelixRetainedViewer {
+        /// Where an evicted view was.
+        private struct Saved {
+            var origin: CGPoint
+            var selection: NSRange
         }
-    }
 
-    @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         let tab: HelixDocumentTab
-        var revision = -1
-        init(_ tab: HelixDocumentTab) { self.tab = tab }
+        let content: NSView
+        private let scroll = NSTextView.scrollableTextView()
+        private var restoring: Saved?
+        private var revision = -1
+
+        init(_ tab: HelixDocumentTab) {
+            self.tab = tab
+            scroll.frame = NSRect(x: 0, y: 0, width: 400, height: 500)
+            content = scroll
+            super.init()
+            restoring = tab.kept as? Saved
+            scroll.drawsBackground = false
+            guard let text = scroll.documentView as? NSTextView else { return }
+            text.isEditable = false
+            text.isRichText = false
+            text.drawsBackground = false
+            text.textContainerInset = NSSize(width: 8, height: 8)
+            text.delegate = self
+            text.unregisterDraggedTypes()
+            text.setAccessibilityLabel("Source of " + tab.name)
+        }
+
+        func update(size: CGFloat) {
+            guard let text = scroll.documentView as? NSTextView else { return }
+            text.font = .monospacedSystemFont(ofSize: size, weight: .regular)
+            text.textColor = NSColor(Color.helixConversation)
+            if revision != tab.revision {
+                revision = tab.revision
+                let handle = try? FileHandle(forReadingFrom: tab.url)
+                let data = (try? handle?.read(upToCount: 2 * 1024 * 1024)) ?? Data()
+                text.string = String(decoding: data, as: UTF8.self)
+            }
+        }
+
+        func save() async -> Any? {
+            if let restoring { return restoring }
+            guard let text = scroll.documentView as? NSTextView else { return true }
+            return Saved(origin: scroll.contentView.bounds.origin, selection: text.selectedRange())
+        }
+
+        func restore() {
+            guard let saved = restoring, let text = scroll.documentView as? NSTextView,
+                  let manager = text.layoutManager, let container = text.textContainer else { return }
+            restoring = nil
+            manager.ensureLayout(for: container)
+            if NSMaxRange(saved.selection) <= (text.string as NSString).length { text.setSelectedRange(saved.selection) }
+            scroll.contentView.scroll(to: saved.origin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+
+        func find(_ query: String, step: Int) async -> (count: Int, index: Int) { (0, 0) }
+        func zoom(_ step: Int) {}
+        func clearSelection() {}
+        func commit() async {}
+        func close() { content.removeFromSuperview() }
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let text = notification.object as? NSTextView, let manager = text.layoutManager,

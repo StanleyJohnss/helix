@@ -23,6 +23,14 @@ Each pass prints JSON. Run without concurrent builds. The fixture workload launc
 - Frame latency covers a full windowed snapshot round trip, view update, forced display and Core Animation flush in the test window. This measures client-side presentation work, without measuring scan-out to the display. The p95 uses the nearest rank. A small sample is a smoke check.
 - After shutdown, the sampler compares PID and process start ticks together to avoid counting an unrelated process reusing a PID. A surviving observed process fails the run.
 
+## One window over many cycles
+
+Build the fixture as above. `/usr/bin/python3 -B scripts/ui_soak.py` drives one window through eight cycles in about a minute. In each cycle it switches between a long and a short chat, streams an answer into a new chat and deletes that chat, opens two Workspace documents (Markdown, code, HTML, PDF, XLSX and DOCX in turn), opens and closes a browser tab, Activity, Changes, Memory, one Settings pane and Quick Open, and resizes the window. For a long run pass `--cycles 500 --every 25 --classes --out FILE`. It takes about an hour. `--only` limits the cycle to some of these parts and is the quickest way to find which one grows.
+
+Each sample shows the footprint, resident memory, file descriptors and threads of the interface and the service, and the memory and number of the WebKit processes that belong to the interface. macOS assigns those processes to whatever started the script, so run no other WebKit program from the same terminal during a run. The end of the report gives the growth per cycle over the second half of the run, by least squares. `--classes` also counts live objects with the system tool `heap`, which covers web views, timers and observers, and lists the classes that only rise. A cache fills in the first cycles, so judge a class over at least 50 of them. `--hold` keeps the window open at the end for `leaks`, `vmmap` or `malloc_history`.
+
+AppKit, SwiftUI and WebKit keep some small objects each time a text view or text field appears, the window changes size or a page closes. In a run of 500 cycles on 25 December 2026 (macOS 26.6) they added about 30 KiB a cycle, while the footprint, descriptors and threads stayed level. A SwiftUI program without Helix code leaves the largest group, `NSKeyValueDependency` and its blocks, behind in the same way. The window stays off screen, so memory that belongs to frames on a display is not measured.
+
 ## Long histories and parallel agents on PR #1
 
 Build the optimized fixture as above. Use `/usr/bin/python3 -B scripts/long_load.py` for one chat or add `--parallel` for three waves of five chats. The script seeds a closed, disposable database with 1,000 completed runs, 100,000 events, 10,000 request records, 5,000 background jobs and their consumed inbox entries. It then starts the service, loads the first window and measures two phases.
@@ -45,6 +53,25 @@ In a separate `--parallel` run all 300 children finished. Peak sampled footprint
 The [WebKit fixture](../macos/Browser/README.md#checks) ran three batches of 300 reads on one loopback page. Median client CPU fell from 235 to 97 ms and broker-wide notifications from 900 to zero per batch. Wall time fell from 437 to 321 ms. WebKit subprocess CPU and GPU work are outside this measurement. In the native UI, covered windows pause the Metal sky and looping effects. An animation being paused does not establish a particular GPU percentage.
 
 The extra SQLite indexes cost disk space and first-open work. A connection keeps a temporary size counter and one change cursor per touched run. The interface keeps one current row projection and indexes runs in insertion order. While following the tail it can release older pages. Reading older pages or keeping interactive documents open can retain more memory.
+
+## Repeated work and service kills
+
+`python3 -B scripts/soak.py --series pool|new|deleted --cycles N` repeats fixture tasks in one service. The tasks use commands, background jobs, a persistent MCP server, Code Mode, workspace forks, follow-ups, cancellation and Rewind with files. It prints footprint, descriptors, threads and child processes, then the growth per cycle of every table and folder over the second half. `deleted` removes each chat, so growth left there needs an explanation. `--faults` kills the service with SIGKILL at random moments while three tasks run, restarts it and checks that every accepted task ends, that no command ran twice and that the database is intact. `--binaries DIR` uses copied service binaries.
+
+Results on 24 December 2026, debug build, arm64 macOS, the three series at the same time, seed 7 for the kills:
+
+| Series | Cycles | Footprint, cycle 50 → 600 | Descriptors | Threads |
+| --- | ---: | ---: | ---: | ---: |
+| `pool` | 600 | 11.2 → 12.4 MiB | 17 | 7 |
+| `deleted` | 600 | 10.0 → 11.1 MiB | 17 | 7 |
+
+After 200 kills all 600 accepted tasks had ended and no command had run twice.
+
+With every chat deleted, one receipt per client command, one scratch folder, one workspace snapshot and about 11 KiB of snapshot files stay per task. Scratch folders and snapshots follow their 30-day retention. The daily cleanup keeps the newest 10,000 receipts and removes the empty tickets left by saved evidence. Footprint still rose by about 2 KiB per cycle in the second half of the 600 cycles. A separate `deleted` run of 2,500 cycles (15 minutes) levelled off: every sample from cycle 1,375 to 2,500 was 11.8 MiB. A release build with this fix and the recovery fixes of the same day stayed between 8.4 and 9.9 MiB from cycle 1,000 to 2,500, with 17 descriptors, and lost or repeated none of 600 tasks in 200 kills. These runs do not replace a multi-day soak with the app open.
+
+## Histories of any size
+
+`scripts/scale_load.py` seeds a closed, disposable database and measures the service over normal IPC: start, opening and switching chats, one change, an earlier page and, with `--idle`, a period with no client connected. Set `--chats`, `--projects` and `--events`, or add `--single` to put the events in one chat. Pass two fixture bundles to `--bundle` with `--pairs 5` to compare builds in alternating order on fresh copies of the same data.
 
 ## Measured on 20 December 2026
 

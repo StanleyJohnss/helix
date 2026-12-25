@@ -72,6 +72,36 @@ pub fn prune(app: &Service) -> Result<()> {
                 std::fs::remove_file(app.root.join("rewinds").join(format!("{}.json", record.id)));
         }
     }
+    // The chat is gone already. Its snapshots can wait for the next release.
+    if let Err(error) = release(app, &db) {
+        eprintln!("Unable to release rewind snapshots: {error:#}");
+    }
+    Ok(())
+}
+
+/// Snapshots that no rewind can restore any more follow the normal retention.
+/// An unreadable record keeps every pin.
+fn release(app: &Service, db: &Connection) -> Result<()> {
+    let mut needed = vec![];
+    match std::fs::read_dir(app.root.join("rewinds")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        entries => {
+            for entry in entries? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    let record: Record = serde_json::from_slice(&std::fs::read(path)?)?;
+                    if !record.undone {
+                        needed.extend([record.safety, record.target].into_iter().flatten());
+                    }
+                }
+            }
+        }
+    }
+    db.execute(
+        "UPDATE workspace_snapshots SET pinned=0
+         WHERE pinned=2 AND id NOT IN (SELECT value FROM json_each(?))",
+        [json!(needed).to_string()],
+    )?;
     Ok(())
 }
 
@@ -198,10 +228,12 @@ fn effects(db: &Connection, runs: &[String]) -> Result<Vec<Value>> {
         "SELECT json_object('kind',step,'count',count(*),'outcome','done') FROM (
            SELECT CASE json_extract(data,'$.tool') WHEN 'screen' THEN 'browser or Mac control step'
              WHEN 'schedule' THEN 'scheduled task change' WHEN 'extensions' THEN 'extension call'
+             WHEN 'document' THEN 'reply to a document comment'
              WHEN 'web_search' THEN 'web search' ELSE 'shell command' END AS step
            FROM events WHERE run IN (SELECT value FROM json_each(?))
              AND ((kind='tool' AND json_extract(data,'$.tool') IN ('screen','schedule','extensions'))
                OR (kind='tool' AND json_extract(data,'$.tool')='workspace' AND json_extract(data,'$.command') IS NOT NULL)
+               OR (kind='tool' AND json_extract(data,'$.tool')='document' AND json_extract(data,'$.op')='reply')
                OR (kind='activity' AND json_extract(data,'$.tool')='web_search'))
          ) GROUP BY step",
         [&ids],
@@ -209,8 +241,70 @@ fn effects(db: &Connection, runs: &[String]) -> Result<Vec<Value>> {
     Ok(list)
 }
 
+/// The chat may have saved notes under the numbers the moved versions carry.
+/// Put those after them, so both histories stay and the moved notes are current.
+/// Returns the first number that changed and by how much.
+fn renumber(
+    db: &Connection,
+    from: (&str, &str),
+    to: (&str, &str),
+    runs: &str,
+) -> Result<Option<(i64, i64)>> {
+    let first: Option<i64> = db.query_row(
+        "SELECT min(revision) FROM memory_revisions WHERE project=? AND thread=?
+         AND run IN (SELECT value FROM json_each(?))",
+        [from.0, from.1, runs],
+        |row| row.get(0),
+    )?;
+    let last: Option<i64> = db.query_row(
+        "SELECT max(revision) FROM memory_revisions WHERE project=? AND thread=?",
+        [to.0, to.1],
+        |row| row.get(0),
+    )?;
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let shift = last.map_or(0, |last| (last + 1 - first).max(0));
+    // Sources that a project move retired stay retired under the new numbers.
+    db.execute(
+        "INSERT INTO memory_scope_limits(project,thread,through_revision)
+         SELECT ?3,?4,max(revision)+?6 FROM memory_revisions JOIN memory_scope_limits
+           USING(project,thread)
+         WHERE project=?1 AND thread=?2 AND revision<=through_revision
+           AND run IN (SELECT value FROM json_each(?5))
+         HAVING count(*)>0
+         ON CONFLICT(project,thread) DO UPDATE SET
+           through_revision=max(through_revision,excluded.through_revision)",
+        params![from.0, from.1, to.0, to.1, runs, shift],
+    )?;
+    // The numbers above the versions that stay are free for new selections.
+    db.execute(
+        "UPDATE memory_scope_limits SET through_revision=min(through_revision,
+           (SELECT coalesce(max(revision),0) FROM memory_revisions WHERE project=?1
+            AND thread=?2 AND run NOT IN (SELECT value FROM json_each(?3))))
+         WHERE project=?1 AND thread=?2",
+        params![from.0, from.1, runs],
+    )?;
+    if shift > 0 {
+        // Negative first: a plain addition would meet the next row's number.
+        db.execute(
+            "UPDATE memory_revisions SET revision=-revision-?4,parent=parent+iif(parent>=?5,?4,0),
+             restored_from=restored_from+iif(restored_from>=?5,?4,0)
+             WHERE project=?1 AND thread=?2 AND run IN (SELECT value FROM json_each(?3))",
+            params![from.0, from.1, runs, shift, first],
+        )?;
+        db.execute(
+            "UPDATE memory_revisions SET revision=-revision
+             WHERE project=? AND thread=? AND revision<0",
+            [from.0, from.1],
+        )?;
+    }
+    Ok((shift > 0).then_some((first, shift)))
+}
+
 /// Move whole runs, with their memory, to another chat of the same project.
-fn transfer(db: &Connection, from: &str, to: &str, runs: &[String]) -> Result<()> {
+/// Returns the change of revision numbers from `renumber`.
+fn transfer(db: &Connection, from: &str, to: &str, runs: &[String]) -> Result<Option<(i64, i64)>> {
     let project = |thread: &str| {
         one(
             db,
@@ -223,6 +317,12 @@ fn transfer(db: &Connection, from: &str, to: &str, runs: &[String]) -> Result<()
     db.execute(
         "UPDATE runs SET thread=?1 WHERE thread=?2 AND id IN (SELECT value FROM json_each(?3))",
         params![to, from, ids],
+    )?;
+    let renumbered = renumber(
+        db,
+        (&chats::scope(from, &old), from),
+        (&chats::scope(to, &new), to),
+        &ids,
     )?;
     for table in ["memory_blocks", "memory_revisions"] {
         db.execute(
@@ -243,7 +343,7 @@ fn transfer(db: &Connection, from: &str, to: &str, runs: &[String]) -> Result<()
         "UPDATE threads SET updated=? WHERE id IN (?,?)",
         params![now(), from, to],
     )?;
-    Ok(())
+    Ok(renumbered)
 }
 
 fn branch(db: &Connection, thread: &str) -> Result<String> {
@@ -377,8 +477,8 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
     if let Some(snapshot) = snapshot.filter(|_| !record.paths.is_empty()) {
         let paths = record.paths.clone();
         let (service, mut saved, folder) = (app.clone(), record.clone(), found.run.clone());
-        let before = move |safety: &str| {
-            folder_idle(&service.db.lock(), &folder)?;
+        let before = move |db: &Connection, safety: &str| {
+            folder_idle(db, &folder)?;
             saved.safety = Some(safety.to_owned());
             save(&service, &saved)
         };
@@ -409,6 +509,18 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
     )
 }
 
+/// Called once the turns are back. The database already holds the outcome, so a
+/// record that cannot be written only leaves an Undo that finds nothing to do.
+fn complete(app: &Service, record: &mut Record) {
+    record.undone = true;
+    if let Err(error) = save(app, record) {
+        eprintln!("Unable to update a rewind record: {error:#}");
+    }
+    if let Err(error) = release(app, &app.db.lock()) {
+        eprintln!("Unable to release rewind snapshots: {error:#}");
+    }
+}
+
 async fn undo(app: &App, a: &Value) -> Result<Value> {
     let id = required(a, "id")?;
     let mut record = records(app)
@@ -416,6 +528,19 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
         .find(|r| r.id == id && !r.undone)
         .context("This rewind can no longer be undone.")?;
     let _hold = Hold::new(app, vec![record.thread.clone(), record.branch.clone()])?;
+    // A later rewind can move some of the turns, so look at every one.
+    let chats = {
+        let db = app.db.lock();
+        (record.roots.iter())
+            .map(|id| find(&db, "SELECT thread FROM runs WHERE id=?", [id]))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let all_in = |chat: &str| chats.iter().all(|c| c.as_deref() == Some(chat));
+    if !chats.is_empty() && all_in(&record.thread) {
+        // An earlier Undo finished, but the service stopped before noting it.
+        complete(app, &mut record);
+        return Ok(json!({"thread":record.thread,"conflicts":[],"kept":null}));
+    }
     let run = {
         let db = app.db.lock();
         idle(app, &db, &record.thread)?;
@@ -423,7 +548,7 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
         let run = Run::get(&db, record.roots.first().context("Empty rewind")?)
             .context("The rewound turns were deleted.")?;
         ensure!(
-            run.thread == record.branch,
+            all_in(&record.branch),
             "The rewound turns have moved. Undo is no longer possible."
         );
         ensure!(
@@ -449,8 +574,8 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
             safety.clone(),
             record.paths.clone(),
             {
-                let (service, folder) = (app.clone(), run.id.clone());
-                move |_: &str| folder_idle(&service.db.lock(), &folder)
+                let folder = run.id.clone();
+                move |db: &Connection, _: &str| folder_idle(db, &folder)
             },
         )
         .await?;
@@ -479,15 +604,27 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
             kept = Some(aside);
         }
         let runs = members(db, &record.branch, &record.roots)?;
-        transfer(db, &record.branch, &record.thread, &runs)?;
+        let renumbered = transfer(db, &record.branch, &record.thread, &runs)?;
+        if let Some((first, shift)) = renumbered {
+            // Results and events in the returned turns still name the old numbers.
+            // Under the first of them, so a later rewind moves both or none.
+            let owner = record.roots.first().context("Empty rewind")?;
+            Run::get(db, owner)?.history(db, &app.root).signal(
+                &format!("renumbered:{}", record.id),
+                &json!({
+                    "event":"note_revisions_renumbered","from":first,"added":shift,
+                    "note":format!("The user undid a rewind, so your memory revisions have new numbers: revision {first} is now {}. Add {shift} to every number from {first} up that appears above. memory history lists the present numbers.", first + shift)
+                }),
+            )?;
+        }
         db.execute(
             "DELETE FROM threads WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM runs WHERE thread=?1)",
             [&record.branch],
         )?;
         moved(app);
-        record.undone = true;
-        save(app, &record)
+        Ok(())
     })?;
+    complete(app, &mut record);
     app.dispatch.notify_one();
     Ok(json!({"thread":record.thread,"conflicts":conflicts,"kept":kept}))
 }

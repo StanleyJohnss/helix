@@ -45,18 +45,22 @@ enum HelixRestartError: LocalizedError {
 
 @MainActor final class HelixDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation {
     let session = HelixSession()
+    private(set) lazy var quickEntry = HelixQuickEntry(session)
     private var main: NSWindow!
     private let visibility = HelixWindowVisibility()
     private var item: NSStatusItem?
     private var serviceAction: NSMenuItem?
     private var notificationAction: NSMenuItem?
-    private var notifyEnabled = false
+    private var noticeStatus: AnyCancellable?
     private var showedPlanNotice = false
     private var statusSignature: [String] = []
     private var chatFonts: NSMenu?
     private var appearanceChanges: AnyCancellable?
     private var iconChanges: AnyCancellable?
     private var themeChanges: AnyCancellable?
+    /// A link that starts the app arrives before the window is set up.
+    private var linked: String?
+    private var launched = false
     var exitCode: Int32 = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -77,6 +81,7 @@ enum HelixRestartError: LocalizedError {
         }
         session.notify = { [weak self] question in self?.notify(question) }
         session.notifyApproval = { [weak self] approval in self?.notifyApproval(approval) }
+        session.notifyEnded = { [weak self] thread in self?.notifyEnded(thread) }
 
         #if !HELIX_UI_TESTING
         let defaults = UserDefaults.standard
@@ -159,6 +164,7 @@ enum HelixRestartError: LocalizedError {
         main.center()
         #if HELIX_UI_TESTING
         if ProcessInfo.processInfo.environment["HELIX_UI_SMOKE"] != nil {
+            launched = true
             Task {
                 exitCode = await HelixSmoke.run(session, window: main)
                 NSApp.stop(nil)
@@ -175,12 +181,16 @@ enum HelixRestartError: LocalizedError {
         main.setFrameAutosaveName("HelixWindow")
         setUpStatusItem()
         if Bundle.main.bundleIdentifier != nil {
-            let center = UNUserNotificationCenter.current()
-            center.delegate = self
-            Task { updateNotificationState(await center.notificationSettings()) }
+            UNUserNotificationCenter.current().delegate = self
+            noticeStatus = HelixNotices.shared.$status.sink { [weak self] in self?.updateNotificationState($0) }
+            HelixNotices.shared.refresh()
         }
+        HelixQuickKeys.shared.action = { [weak self] in self?.quickEntry.toggle() }
+        HelixQuickKeys.shared.restore()
         session.start()
+        launched = true
         showMain()
+        if let linked { openChat(linked) }
         if CommandLine.arguments.contains("--reopen-mac-controls") { session.openSettings("browser") }
     }
 
@@ -229,6 +239,19 @@ enum HelixRestartError: LocalizedError {
             session.openSettings("browser")
             throw error
         }
+    }
+
+    /// `helix://chat/<id>`, as sent by `helix open`. A link only shows a chat.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.last, url.scheme == "helix", url.host == "chat",
+              let id = UUID(uuidString: url.lastPathComponent)?.uuidString.lowercased() else { return }
+        if launched { openChat(id) } else { linked = id }
+    }
+
+    private func openChat(_ id: String) {
+        linked = nil
+        showMain()
+        session.show(.chat(id))
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -362,7 +385,7 @@ enum HelixRestartError: LocalizedError {
         app.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         app.addItem(.separator())
         app.addItem(withTitle: "Settings…", action: #selector(settingsAction), keyEquivalent: ",")
-        notificationAction = app.addItem(withTitle: "Enable Question Notifications…", action: #selector(enableNotifications), keyEquivalent: "")
+        notificationAction = app.addItem(withTitle: "Enable Notifications…", action: #selector(enableNotifications), keyEquivalent: "")
         serviceAction = app.addItem(withTitle: "Stop Helix Service…", action: #selector(manageService), keyEquivalent: "")
         app.addItem(.separator())
         app.addItem(withTitle: "Hide Helix", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -375,6 +398,7 @@ enum HelixRestartError: LocalizedError {
         file.addItem(withTitle: "New Chat", action: #selector(newChat), keyEquivalent: "n")
         file.addItem(withTitle: "New Project…", action: #selector(newProject), keyEquivalent: "n")
             .keyEquivalentModifierMask = [.command, .shift]
+        file.addItem(withTitle: "Quick Entry…", action: #selector(openQuickEntry), keyEquivalent: "").target = self
         file.addItem(withTitle: "Open File…", action: #selector(openFile), keyEquivalent: "o").target = self
         file.addItem(.separator())
         file.addItem(withTitle: "Close", action: #selector(closeWindowOrTab), keyEquivalent: "w").target = self
@@ -510,6 +534,7 @@ enum HelixRestartError: LocalizedError {
         let serviceTitle = session.stopped ? "Start Helix Service" : "Stop Helix Service…"
         serviceAction?.title = serviceTitle
         menu.addItem(withTitle: "Show Helix", action: #selector(showMain), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Quick Entry…", action: #selector(openQuickEntry), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "").target = self
         item.button?.toolTip = "Helix · \(active.count) active · \(session.questions.count) questions · \(session.approvals.count) approvals"
         if !session.stopped {
@@ -569,13 +594,15 @@ enum HelixRestartError: LocalizedError {
     }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        // A sheet belongs to the page that Settings would cover.
-        case #selector(settingsAction): return main.attachedSheet == nil
+        // A sheet belongs to its page and goes with it, together with anything typed there.
+        case #selector(settingsAction), #selector(newChat), #selector(newProject), #selector(showChat),
+             #selector(scheduled), #selector(openStatusItem(_:)), #selector(quickOpen), #selector(findChats),
+             #selector(archivedChats), #selector(showUsage): return main.attachedSheet == nil
         // A wide window always shows the list of settings.
         case #selector(toggleSidebar): return !session.settingsOpen || main.contentLayoutRect.width < HelixWindow.compactWidth
         case #selector(showMemory), #selector(toggleActivity): return session.current
         case #selector(showChanges): return session.current && session.project != nil
-        case #selector(nextPendingChat): return session.connected && !session.pendingThreadIDs.isEmpty
+        case #selector(nextPendingChat): return main.attachedSheet == nil && session.connected && !session.pendingThreadIDs.isEmpty
         case #selector(stopTask): return session.connected && session.active != nil
         case #selector(takeControl): return HelixBrowserBroker.shared.hasControl
         case #selector(toggleDailyCard):
@@ -600,6 +627,7 @@ enum HelixRestartError: LocalizedError {
     @objc private func customizeSidebar() { session.customizeSidebar() }
     @objc private func findChats() { session.showSidebar(.search) }
     @objc private func archivedChats() { session.showSidebar(.toggleArchive) }
+    @objc private func openQuickEntry() { quickEntry.open() }
     @objc private func quickOpen() { session.openWindow(); HelixQuickOpenState.shared.toggle() }
     @objc private func toggleActivity() {
         guard session.current else { return }
@@ -619,48 +647,39 @@ enum HelixRestartError: LocalizedError {
         else { session.confirmStop() }
     }
 
-    private func updateNotificationState(_ settings: UNNotificationSettings) {
-        notifyEnabled = settings.authorizationStatus == .authorized
-        notificationAction?.title = settings.authorizationStatus == .notDetermined
-            ? "Enable Question Notifications…" : "Notification Settings…"
+    private func updateNotificationState(_ status: UNAuthorizationStatus?) {
+        notificationAction?.title = (status ?? .notDetermined) == .notDetermined ? "Enable Notifications…" : "Notification Settings…"
     }
 
     @objc private func enableNotifications() {
-        guard Bundle.main.bundleIdentifier != nil else { return }
         Task {
-            let center = UNUserNotificationCenter.current()
-            let status = await center.notificationSettings()
-            if status.authorizationStatus == .notDetermined {
-                do {
-                    _ = try await center.requestAuthorization(options: [.alert])
-                    updateNotificationState(await center.notificationSettings())
-                } catch { session.failure = error.localizedDescription }
-            } else if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
-                NSWorkspace.shared.open(url)
-            }
+            do { try await HelixNotices.shared.allow() } catch { session.failure = error.localizedDescription }
         }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // The user may be back from macOS settings.
+        HelixNotices.shared.refresh()
+    }
+
+    /// The user cannot see this chat now.
+    private func away(from thread: String) -> Bool {
+        !main.isKeyWindow || session.settingsOpen || session.threadID != thread
+    }
+
     private func notify(_ question: HelixObject) {
-        guard notifyEnabled, !main.isKeyWindow || session.settingsOpen || session.threadID != question.string("thread") else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "Helix has a question"
-        content.body = "Open the chat to review it."
-        content.userInfo = ["thread": question.string("thread"), "question": question.recordID]
-        UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: question.recordID, content: content, trigger: nil)
-        )
+        let thread = question.string("thread")
+        if away(from: thread) { HelixNotices.shared.question(question.recordID, in: thread) }
     }
 
     private func notifyApproval(_ approval: HelixObject) {
-        guard notifyEnabled, !main.isKeyWindow || session.settingsOpen || session.threadID != approval.string("thread") else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "Helix needs your approval"
-        content.body = "Open the chat to review it."
-        content.userInfo = ["thread": approval.string("thread")]
-        UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: approval.recordID, content: content, trigger: nil)
-        )
+        let thread = approval.string("thread")
+        if away(from: thread) { HelixNotices.shared.approval(approval.recordID, in: thread) }
+    }
+
+    /// With Helix in front, the chat list already shows what ended.
+    private func notifyEnded(_ thread: HelixObject) {
+        if !NSApp.isActive { HelixNotices.shared.ended(thread) }
     }
 
     /// macOS stays silent for the app in front. Settings cover the chats, so a

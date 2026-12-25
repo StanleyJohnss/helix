@@ -632,12 +632,45 @@ fn number(value: Option<&str>) -> Option<f64> {
     value?.trim().parse().ok().filter(|n: &f64| n.is_finite())
 }
 
+/// A row a later reading of the same sheet can start from.
+pub struct Anchor {
+    /// Where its tag starts in the unpacked part.
+    pub at: u64,
+    /// The row before it.
+    row: u32,
+    /// The highest row seen before it.
+    highest: u32,
+}
+
+/// Unpacked bytes between two anchors.
+const STRIDE: u64 = 64 * 1024;
+
+/// What earlier readings of a sheet found, so that the next one can skip ahead.
+#[derive(Default)]
+pub struct Trail {
+    anchors: Vec<Anchor>,
+    /// How far any reading got. The sheet's shape is known up to here.
+    reach: u64,
+    /// A shared formula was defined a second time. Which definition counts
+    /// depends on the rows before, so every reading starts at the top.
+    reused: bool,
+}
+
+impl Trail {
+    /// The last place with only earlier rows than `row` before it.
+    pub fn before(&self, row: u32) -> Option<&Anchor> {
+        if self.reused {
+            return None;
+        }
+        let next = self.anchors.partition_point(|a| a.highest < row);
+        next.checked_sub(1).map(|i| &self.anchors[i])
+    }
+}
+
 /// Reads one sheet part into `book.sheets[index]`.
 pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> Result<()> {
     let part = book.sheets[index].part.clone();
     let links = rels(&mut source.package, &part)?;
-    let styles = &book.styles;
-    let date1904 = book.date1904;
     let sheet = &mut book.sheets[index];
     sheet.cells.clear();
     // A sheet can be scanned twice, once for its window and once in full.
@@ -645,12 +678,79 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
     sheet.arrays.clear();
     sheet.col_styles.clear();
     sheet.tables.clear();
-    let mut reader = Reader::from_reader(source.package.stream(&part)?);
-    let (mut buffer, mut row, mut col, mut kept_bytes) = (Vec::new(), 0u32, 0u32, 0usize);
+    let reader = Reader::from_reader(source.package.stream(&part)?);
+    read_rows(book, index, &source.strings, &links, reader, keep, None)
+}
+
+/// Reads the rows `from..=to`, starting at `start` or else at the top, and
+/// leaves notes in `trail` for the next time. `text` begins at `start`.
+pub fn scan_rows(
+    book: &mut Book,
+    index: usize,
+    strings: &[Rc<str>],
+    text: impl BufRead,
+    (from, to): (u32, u32),
+    trail: &mut Trail,
+) -> Result<()> {
+    let start = trail
+        .before(from)
+        .map_or((0, 0, 0), |a| (a.at, a.row, a.highest));
+    book.sheets[index].cells.clear();
+    if trail.reused {
+        trail.reach = 0;
+        let sheet = &mut book.sheets[index];
+        sheet.shared.clear();
+        sheet.arrays.clear();
+        sheet.merges.clear();
+        sheet.col_styles.clear();
+    }
+    let mut reader = Reader::from_reader(text);
+    if start.0 > 0 {
+        // Tags opened before the start get closed.
+        reader.config_mut().check_end_names = false;
+        reader.config_mut().allow_unmatched_ends = true;
+    }
+    let keep = Keep::Rows(from, to);
+    read_rows(
+        book,
+        index,
+        strings,
+        &[],
+        reader,
+        &keep,
+        Some((start, trail)),
+    )
+}
+
+fn read_rows(
+    book: &mut Book,
+    index: usize,
+    strings: &[Rc<str>],
+    links: &[(String, String, String)],
+    mut reader: Reader<impl BufRead>,
+    keep: &Keep,
+    trail: Option<((u64, u32, u32), &mut Trail)>,
+) -> Result<()> {
+    let styles = &book.styles;
+    let date1904 = book.date1904;
+    let sheet = &mut book.sheets[index];
+    let (start, mut trail) = trail.unzip();
+    let (base, mut row, mut highest) = start.unwrap_or_default();
+    let (mut buffer, mut col, mut kept_bytes) = (Vec::new(), 0u32, 0usize);
     let mut raw = Raw::default();
     let mut cells: Vec<((u32, u32), Cell)> = Vec::new();
     loop {
         buffer.clear();
+        let at = base + reader.buffer_position();
+        // Shape that an earlier reading already recorded is not added twice.
+        let fresh = match &mut trail {
+            Some(trail) => {
+                let fresh = at >= trail.reach;
+                trail.reach = trail.reach.max(at);
+                fresh
+            }
+            None => true,
+        };
         let event = reader.read_event_into(&mut buffer)?;
         let (e, empty) = match &event {
             Event::Start(e) => (e, false),
@@ -684,6 +784,7 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
                 if r == 0 || r > ROWS || c > COLS {
                     continue;
                 }
+                highest = highest.max(r);
                 let content = raw.has_value || raw.has_formula || raw.has_inline;
                 if content || styles.xf(style).painted {
                     sheet.rows = sheet.rows.max(r);
@@ -710,19 +811,24 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
                 let formula = match kind {
                     "shared" => {
                         let si = raw.si.unwrap_or_default();
-                        if !raw.formula.is_empty() {
+                        if fresh && !raw.formula.is_empty() {
                             let master = Master {
                                 text: raw.formula.as_str().into(),
                                 row: r,
                                 col: c,
                             };
-                            sheet.shared.insert(si, master);
+                            let earlier = sheet.shared.insert(si, master);
+                            if let Some(trail) = &mut trail {
+                                trail.reused |= earlier.is_some();
+                            }
                         }
                         Some(Formula::Shared(si))
                     }
                     "array" | "table" => {
                         let rect = rect.unwrap_or(Rect::one(r, c));
-                        sheet.arrays.push(rect);
+                        if fresh {
+                            sheet.arrays.push(rect);
+                        }
                         Some(if kind == "array" {
                             Formula::Array(raw.formula.as_str().into(), rect)
                         } else {
@@ -738,7 +844,7 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
                 let val = match raw.kind.as_str() {
                     "s" => value
                         .and_then(|v| v.trim().parse::<usize>().ok())
-                        .and_then(|i| source.strings.get(i))
+                        .and_then(|i| strings.get(i))
                         .map_or(Val::Empty, |s| Val::Str(s.clone())),
                     "str" => value.map_or(Val::Empty, |v| {
                         Val::Str(unescape_office(v.to_owned()).into())
@@ -755,8 +861,13 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
                         .map_or(Val::Empty, Val::Num),
                     _ => number(value).map_or(Val::Empty, Val::Num),
                 };
-                // A styled blank is still remembered, so that a write keeps the style.
-                if val == Val::Empty && formula.is_none() && style == 0 {
+                // A blank with a style, or without the one of its row or column, is
+                // still remembered, so that a write keeps it that way.
+                if val == Val::Empty
+                    && formula.is_none()
+                    && style == 0
+                    && sheet.inherited_style(r, c) == 0
+                {
                     continue;
                 }
                 if let Val::Str(s) = &val
@@ -780,6 +891,12 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
                 );
             }
             b"row" => {
+                if let Some(trail) = &mut trail
+                    && fresh
+                    && at >= trail.anchors.last().map_or(0, |a| a.at) + STRIDE
+                {
+                    trail.anchors.push(Anchor { at, row, highest });
+                }
                 let (mut height, mut hidden, mut style, mut custom) = (None, false, None, false);
                 let mut number = row.saturating_add(1);
                 for (key, value) in xml::attrs(e) {
@@ -793,12 +910,13 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
                     }
                 }
                 (row, col) = (number.min(ROWS + 1), 0);
+                highest = highest.max(row);
                 if matches!(keep, Keep::Rows(_, last) if row > *last) {
                     break;
                 }
                 let height = if hidden { Some(0.0) } else { height };
                 if let Some(height) = height.filter(|h| h.is_finite())
-                    && sheet.heights.len() < 20_000
+                    && (height == 0.0 || sheet.heights.len() < 20_000)
                 {
                     sheet.heights.insert(row, height);
                 }
@@ -823,7 +941,7 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
                 if min == 0 || min > max {
                     continue;
                 }
-                if style != 0 && sheet.col_styles.len() < 2048 {
+                if fresh && style != 0 && sheet.col_styles.len() < 2048 {
                     sheet.col_styles.push((min, max, style));
                 }
                 let points = if hidden {
@@ -859,6 +977,7 @@ pub fn scan(book: &mut Book, source: &mut Source, index: usize, keep: &Keep) -> 
             }
             b"mergeCell" => {
                 if let Some(rect) = xml::attr(e, "ref").as_deref().and_then(Rect::parse)
+                    && fresh
                     && sheet.merges.len() < 100_000
                 {
                     sheet.merges.push(rect);

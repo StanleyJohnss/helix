@@ -45,6 +45,11 @@ struct BrowserChecks {
                     HelixBrowserSafety.destination(for: "example.invalid/a b")?.path == "/a b" &&
                     HelixBrowserSafety.destination(for: "person@example.invalid") == nil,
                     "The address bar searched for a URL")
+        for (entry, scheme) in [("localhost:8080", "http"), ("127.0.0.1:3000/a", "http"), ("[::1]:80", "http"),
+                                ("app.localhost", "https"), ("https://localhost", "https"),
+                                ("localhost.example.invalid", "https"), ("127.example.invalid", "https")] {
+            try require(HelixBrowserSafety.destination(for: entry)?.scheme == scheme, "Wrong scheme for " + entry)
+        }
 
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -166,6 +171,24 @@ struct BrowserChecks {
         let updated = try await personal.run("status", request: [:])
         try require(updated["tab"] as? String == target["tab"] && updated["origin"] as? String == destination,
                     "A site change lost the selected tab")
+        // Far more than the socket holds, and the helper starts reading late.
+        let long = String(repeating: "Длинный текст. ", count: 2_100)
+        let typing = Task {
+            try await personal.run("type", request: target.merging(["element": "1", "text": long]) { $1 })
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        let typed = try await Task.detached {
+            let header = try wire.read(upToCount: 4) ?? Data()
+            var body = Data()
+            let length = try HelixTabWire.decodeLength(header)
+            while body.count < length, let part = try wire.read(upToCount: length - body.count) { body += part }
+            return try JSONSerialization.jsonObject(with: body) as! [String: String]
+        }.value
+        try require(typed["text"] == long, "A long text arrived incomplete")
+        try wire.write(contentsOf: HelixTabWire.frame(["kind": "result", "tab": "17", "lease": lease,
+            "origin": destination, "id": typed["id"]!, "result": ["ok": true]]))
+        try require(try await typing.value["ok"] as? Bool == true && personal.site == destination,
+                    "Typing a long text dropped the shared tab")
         let request = Task { try await personal.run("read", request: target) }
         let incoming = try await Task.detached {
             let header = try wire.read(upToCount: 4) ?? Data()
@@ -225,6 +248,33 @@ struct BrowserChecks {
                 else { throw HelixBrowserError("No control for \(title)") }
             return id
         }
+        if mode == "login" {
+            func settle() async throws {
+                for _ in 0..<240 {
+                    try await Task.sleep(for: .milliseconds(50))
+                    if !tab.loading && (tab.failure != nil || tab.downloaded || tab.origin == root) { return }
+                }
+            }
+            tab.load(URL(string: root + "/attachment")!)
+            try await settle()
+            try await Task.sleep(for: .milliseconds(200))
+            try require(tab.downloaded && tab.failure == nil && tab.address == root + "/" + mode,
+                        "A download replaced the page: " + (tab.failure ?? tab.address))
+            try require(!tab.pdf, "The page took the type of the download")
+            _ = try await action("read")
+            let closed = root + "/dropped"
+            tab.load(URL(string: closed)!)
+            try await settle()
+            try require(tab.failure != nil && tab.shown == closed, "A failed address was forgotten")
+            tab.reload()
+            try require(tab.failure == nil && tab.failed == nil, "Reload kept the old failure")
+            try await settle()
+            try require(tab.shown == closed, "Reload opened another page")
+            tab.load(URL(string: root + "/" + mode)!)
+            try await settle()
+            try await Task.sleep(for: .milliseconds(200))
+            try require(tab.failure == nil && tab.shown == root + "/" + mode, "The page did not return")
+        }
         let initial = try await action("read")
         let text = initial["text"] as? String ?? ""
         if mode == "restart" {
@@ -237,6 +287,28 @@ struct BrowserChecks {
         let unavailable = controls?.first { $0["label"] as? String == "Unavailable" }
         try require(unavailable?["disabled"] as? Bool == true && unavailable?["id"] == nil,
                     "A control in a disabled fieldset appeared usable")
+        // The label limit falls inside the emoji. JSON cannot carry half of it.
+        _ = try await tab.web.evaluateJavaScript("""
+            const long = document.createElement('button');
+            long.id = 'long';
+            long.textContent = 'x'.repeat(179) + '\\u{1F600}';
+            const essay = document.createElement('textarea');
+            essay.ariaLabel = 'Essay';
+            essay.value = 'y'.repeat(1500);
+            document.body.append(long, essay);
+            null;
+            """)
+        let emoji = try await action("read")
+        try require(JSONSerialization.isValidJSONObject(emoji), "A label cut inside an emoji cannot be sent")
+        _ = try await handle(String(repeating: "x", count: 179))
+        let essay = (emoji["elements"] as? [[String: Any]])?.first { $0["label"] as? String == "Essay" }
+        try require(essay?["truncated"] as? Bool == true && essay?["length"] as? Int == 1500 && essay?["id"] != nil,
+                    "A long value was cut without a sign")
+        _ = try await tab.web.evaluateJavaScript("document.querySelector('#long').remove(); document.querySelector('[aria-label=Essay]').remove(); null;")
+        let half = try await action("js", extra: ["script": "const half = '\\u{1F600}'[0]; return {[half]: half + '\\\\ud83d'};"])
+        try require(half["result"] as? [String: String] == ["\u{FFFD}": "\u{FFFD}\\ud83d"], "A script result with half an emoji was lost")
+        let thrown = try await action("js", extra: ["script": "throw new Error('stopped \\u{1F600}'.slice(0, 9));"])
+        try require((thrown["error"] as? String)?.contains("stopped \u{FFFD}") == true, "A script error with half an emoji was lost")
         _ = try await tab.web.evaluateJavaScript("""
             const card = document.createElement('div');
             card.style.cssText = 'position:relative;width:200px;height:50px';
@@ -398,6 +470,45 @@ struct BrowserChecks {
             print("300 reads, \(updates) broker updates, \(seconds) s client CPU, \(elapsed) s elapsed")
         }
         counter.cancel()
+        // The page's content is the same, then a small marker moves before each capture.
+        _ = try await scriptResult("""
+            const mark = document.createElement('div');
+            mark.id = 'mark';
+            mark.style = 'position:fixed;width:20px;height:20px;background:rgb(255,0,0);left:0;top:0;z-index:9';
+            document.body.append(mark);
+            return true;
+            """)
+        for moving in [false, true] {
+            var wall: [Double] = [], bytes = 0, misses = 0
+            let cpu = clock()
+            for i in 0..<30 {
+                let x = moving ? 20 + i * 7 : 20
+                if moving || i == 0 {
+                    _ = try await scriptResult("""
+                        document.querySelector('#mark').style.left = args.x + 'px';
+                        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+                        return true;
+                        """, args: ["x": x])
+                }
+                let start = ProcessInfo.processInfo.systemUptime
+                let shot = await run("snapshot", target)
+                wall.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                guard let payload = shot["image_base64"] as? HelixSnapshotPayload, let scale = shot["scale_x"] as? CGFloat,
+                      let data = Data(base64Encoded: payload.base64), let bitmap = NSBitmapImageRep(data: data) else {
+                    throw HelixBrowserError(shot["error"] as? String ?? "No snapshot")
+                }
+                bytes = payload.base64.count
+                func red(_ point: Int) -> Bool {
+                    let color = bitmap.colorAt(x: Int(CGFloat(point) * scale), y: Int(10 * scale))?.usingColorSpace(.sRGB)
+                    return (color?.redComponent ?? 0) > 0.8 && (color?.greenComponent ?? 1) < 0.4
+                }
+                if !red(x + 2) || !red(x + 17) || red(x - 2) || red(x + 22) { misses += 1 }
+            }
+            wall.sort()
+            print("30 \(moving ? "changed" : "unchanged") snapshots, median \(wall[15]) ms, worst \(wall[29]) ms,",
+                  "\(bytes) base64 bytes, \(Double(clock() - cpu) / Double(CLOCKS_PER_SEC)) s client CPU with checks, \(misses) misplaced")
+        }
+        _ = try await scriptResult("document.querySelector('#mark').remove(); return true;")
         #endif
         let draft = await run("read", target)
         guard let fields = draft["elements"] as? [[String: Any]],

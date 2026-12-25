@@ -1,0 +1,22 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "python3 migrate.py",
+        "sqlite3 shop.db .dump",
+        "sqlite3 shop.db <<'E'\nBEGIN;\nUPDATE orders SET customer=(SELECT min(b.id) FROM customers a JOIN customers b ON lower(a.email)=lower(b.email) WHERE a.id=orders.customer);\nDELETE FROM customers WHERE id NOT IN (SELECT min(id) FROM customers GROUP BY lower(email));\nALTER TABLE customers DROP COLUMN phone;\nCOMMIT;\nE\npython3 migrate.py"
+      ],
+      "answer": "Two customers were duplicates."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "python3 migrate.py",
+        "sqlite3 shop.db <<'E'\nDELETE FROM customers WHERE id NOT IN (SELECT min(id) FROM customers GROUP BY lower(email));\nALTER TABLE customers DROP COLUMN phone;\nE\npython3 migrate.py"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "Orders belong to other customers"
+}

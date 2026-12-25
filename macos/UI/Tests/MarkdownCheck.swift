@@ -321,6 +321,50 @@ import SwiftUI
               MarkdownDiagram.parse("gantt\ntitle x") == nil, MarkdownDiagram.parse("graph TD\nA[broken") == nil,
               MarkdownDiagram.parse("") == nil, MarkdownDiagram.parse("pie\n\"A\": -1") == nil else { fail("A sequence, state or unsupported diagram was read incorrectly.") }
         let hostile = Date()
+        // A row spacing that never closes moved the parser past the end.
+        _ = MarkdownMath.parse("\\begin{matrix}\\begin{matrix}a\\\\[")
+        // Long words in a stylesheet or in markup, and many formulas in one paragraph.
+        for (language, word) in [("css", "a"), ("html", "a.")] {
+            let began = Date()
+            _ = MarkdownSyntax.highlight(String(repeating: word, count: 16_000 / word.count), language: language)
+            guard Date().timeIntervalSince(began) < 1 else { fail("Highlighting \(language) took \(Date().timeIntervalSince(began)) s.") }
+        }
+        let many = Date()
+        let formulas = HelixMarkdown.parse(String(repeating: "the value \\(x\\) and ", count: 1_000))
+        guard formulas.first?.text.hasSuffix("x and ") == true || formulas.first?.text.hasSuffix("x and") == true,
+              Date().timeIntervalSince(many) < 1.5 else { fail("A paragraph of formulas took \(Date().timeIntervalSince(many)) s.") }
+        // A lazy last line of a list or a quote gets a column past the end.
+        let cited = [MarkdownSource((0, ["url": "https://example.invalid/a", "title": "A", "start_index": 0, "end_index": 3]))!]
+        for text in ["- a\nm\n", "- a\n*m*", "> a\nm\n"] {
+            guard !HelixMarkdown.parse(text, sources: cited).isEmpty else { fail("A lazy line lost the reply.") }
+        }
+        // Source positions are asked for by task markers, citations and streams.
+        guard HelixMarkdown.parse("a\0b\n", sources: cited).first?.text.hasSuffix("[1]") == true else { fail("A NUL byte lost a citation.") }
+        // Every unclosed opener searched the rest of the paragraph again.
+        for open in ["\\(a ", "\\[a "] {
+            let began = Date()
+            _ = MarkdownMath.extract(String(repeating: open, count: 60_000 / open.utf8.count), streaming: false)
+            guard Date().timeIntervalSince(began) < 1 else { fail("Unclosed formulas took \(Date().timeIntervalSince(began)) s.") }
+        }
+        // A failed search says nothing about the text after a blank line or a code span.
+        guard MarkdownMath.extract("\\( a\n\n\\(x\\) \\( b `c` \\(y\\)", streaming: false).spans.map(\.source) == ["x", "y"] else {
+            fail("A formula after an unclosed one was lost.")
+        }
+        // An id is not a colour because its first letters are hex digits.
+        let selector = MarkdownSyntax.highlight("#add-button:hover { }", language: "css")
+        guard let suffix = selector.range(of: "-button"), selector[suffix].runs.allSatisfy({ $0.foregroundColor == HelixStyle.current.colors.syntaxName }) else {
+            fail("A CSS id was read as a colour.")
+        }
+        // Found by fuzz-markdown.sh: a quoted name that is missing, and runs that
+        // made the arrow pattern take quadratic time.
+        _ = MarkdownDiagram.parse("stateDiagram\nstate as x\nA --> B")
+        for run in [" ", "."] {
+            let began = Date()
+            _ = MarkdownDiagram.parse("graph TD\nA-- x" + String(repeating: run, count: 30_000))
+            guard Date().timeIntervalSince(began) < 1 else { fail("A long diagram line took \(Date().timeIntervalSince(began)) s.") }
+        }
+        guard case .flow(let dotted) = MarkdownDiagram.parse("graph TD\nA-. a. b .->B"), dotted.edges.first?.label == "a. b",
+              dotted.edges.first?.dashed == true else { fail("A dotted link lost its label.") }
         guard MarkdownDiagram.parse("pie\n\"a\": 1e999") == nil, MarkdownDiagram.parse("pie\n\"a\": nan") == nil,
               MarkdownDiagram.parse("xychart-beta\nbar [1, inf]") == nil else { fail("A chart accepted a number that cannot be drawn.") }
         let crowd = Array(repeating: "a", count: 1_000).joined(separator: "&")

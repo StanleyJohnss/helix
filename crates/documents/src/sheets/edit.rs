@@ -87,6 +87,7 @@ fn contents(book: &Book, key: Key, value: &Input, style: u32) -> Result<Cell> {
         Input::Literal(s) => Val::Str(s.as_str().into()),
         Input::Typed(s) => changes::coerce(s, xf.date, xf.percent, book.date1904),
         Input::Number(n) => Val::Num(*n),
+        Input::Whole(s) => Val::Num(s.parse().context("That number is too large.")?),
         Input::Bool(b) => Val::Bool(*b),
         Input::Formula(f) => {
             let name = &book.sheets[key.0].name;
@@ -301,7 +302,14 @@ fn sheet_xml(
     }
     let cell_of = |row: u32, col: u32| sheet.cells.get(&(row, col));
     let fresh = |row: u32, col: u32| match cell_of(row, col) {
-        Some(cell) => cell_xml(prefix, &cell_name(row, col), cell),
+        Some(cell) => {
+            let xml = cell_xml(prefix, &cell_name(row, col), cell);
+            // Without the cell, its place would take the row's or column's style.
+            if xml.is_empty() && sheet.inherited_style(row, col) > 0 {
+                return format!("<{prefix}c r=\"{}\" s=\"0\"/>", cell_name(row, col));
+            }
+            xml
+        }
         None => String::new(),
     };
     // The stored form of one existing cell.

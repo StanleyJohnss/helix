@@ -31,6 +31,9 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         }
         return snapshot(app, a);
     }
+    if cmd == "snapshot.wait" {
+        return wait_for_change(app, a).await;
+    }
     let _activity = if cmd == "broker.next" {
         None
     } else {
@@ -39,7 +42,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     match cmd {
         "broker.next" => {
             app.broker.arrived(app)?;
-            return Ok(app.broker.next(app).await);
+            return Ok(app.broker.next(app, a["hold_ms"].as_u64()).await);
         }
         "broker.reply" => return app.broker.reply(args),
         "wake.refresh" => return calendar::refresh(app).await,
@@ -50,8 +53,13 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         "tip.get" => return tips::command(app, "get", a).await,
         "tip.set" => return tips::command(app, "set", a).await,
         "tip.today" => return tips::command(app, "today", a).await,
+        "chat.search" => return find::search(app, a).await,
+        "history.around" => return find::around(&app.db.lock(), a),
+        "history.after" => return find::after(&app.db.lock(), a),
         "history.before" => return history::before(&app.db.lock(), a),
+        "usage.breakdown" => return usage::breakdown(app).await,
         "prompt.list" | "prompt.save" | "prompt.delete" => return prompts::command(app, cmd, a),
+        "chat.export" => return export::chat(app, a).await,
         "memory.history" => return sources::memory_history(app, a),
         "activity.transcript" => return activity::transcript(&app.db.lock(), a),
         "job.control" => {
@@ -67,6 +75,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         "rewind.preview" | "rewind.apply" | "rewind.undo" => {
             return rewind::command(app, cmd, a).await;
         }
+        "thread.result" => return chats::result(&app.db.lock(), required(a, "thread")?),
         "run.thread" => {
             return one(
                 &app.db.lock(),
@@ -76,17 +85,38 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         }
         _ => {}
     }
+    if let Some(op) = cmd.strip_prefix("git.") {
+        return git::command(app, op, a).await;
+    }
     if let Some(op) = cmd.strip_prefix("document.") {
         return documents::command(app, op, args).await;
+    }
+    if let Some(op) = cmd.strip_prefix("mcp.") {
+        return connections::command(app, op, a).await;
     }
     if let Some((kind, op)) = cmd.split_once('.')
         && matches!(kind, "provider" | "gmail")
     {
         return account(app, kind, op, a).await;
     }
+    // Disk access stays outside the transaction. Its error waits until a retried
+    // command had the chance to return its receipt.
+    let mut task = Value::Null;
+    let resolved = if matches!(cmd, "schedule.create" | "schedule.update") {
+        task = a.clone();
+        triggers::resolve(app, &mut task).await
+    } else {
+        Ok(())
+    };
     let mut cancel = vec![];
     let mut retired = vec![];
-    let value = app.transaction(|db| {
+    let files = if matches!(cmd, "send" | "chat.start" | "steer" | "followup.queue") {
+        uploads::prepare(app, a).await
+    } else {
+        Ok(Vec::new())
+    };
+    let attached = files.as_ref().is_ok_and(|files| !files.is_empty());
+    let committed = app.transaction(|db| {
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
             if cmd == "instructions.set" {
@@ -124,22 +154,23 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
                 // First send and its thread are one transaction. A rejected
                 // submission leaves the original draft entirely in the UI.
                 chats::insert(db, required(a, "thread")?, &a["project"], "New Chat")?;
-                new_run(app, db, a, false)?
+                send(app, db, a, files, false)?
             }
             "thread.assign" => chats::assign(app, db, a)?,
             "thread.pin" => chats::pin(db, a)?,
             "thread.rename" => chats::rename(db, a)?,
             "project.delete" | "thread.delete" => remove(app, db, a, cmd == "project.delete", &mut retired)?,
-            "send" => new_run(app, db, a, false)?,
+            "send" => send(app, db, a, files, false)?,
             "context.compact" => compact_context(app, db, a)?,
-            "followup.queue" => followups::queue(app, db, a, id)?,
+            "memory.edit" | "memory.undo" => notes::command(app, db, cmd, a)?,
+            "followup.queue" => followups::queue(app, db, a, files, id)?,
             "followup.retract" => followups::retract(db, a)?,
             "answer" => {
                 answer(db, a)?;
                 json!({})
             }
             "wake" => waits::wake(db, a, id)?,
-            "steer" | "cancel" | "pause" | "resume" => control(app, db, cmd, a, id, &mut cancel)?,
+            "steer" | "cancel" | "pause" | "resume" => control(app, db, cmd, a, files, id, &mut cancel)?,
             "artifact_state" => {
                 let (id, revision) = (required(a, "artifact_id")?, a["revision"].as_i64().context("Missing revision")?);
                 let manifest = one(db, "SELECT manifest FROM artifacts WHERE id=? AND revision=?", params![id, revision])?;
@@ -155,10 +186,11 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             }
             _ if cmd.starts_with("schedule.") => {
                 let op = &cmd[9..];
-                let mut task;
-                let a = if op == "create" && a["project"].is_null() {
-                    task = a.clone();
-                    task["project"] = json!(calendar::TASK_FOLDER);
+                let a = if matches!(op, "create" | "update") {
+                    resolved?;
+                    if op == "create" && a["project"].is_null() {
+                        task["project"] = json!(calendar::TASK_FOLDER);
+                    }
                     &task
                 } else {
                     a
@@ -207,7 +239,17 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             db.execute("INSERT INTO receipts VALUES(?,?,?)", params![id, key, receipt.to_string()])?;
         }
         Ok(result)
-    })?;
+    });
+    // A transaction that failed may have left an archive copy that no row owns.
+    // Copies still being written keep their tickets locked, and nothing else
+    // is inside a transaction while the database is locked here.
+    if attached
+        && committed.is_err()
+        && let Err(e) = helix_memory::collect(&app.db.lock(), &app.root)
+    {
+        eprintln!("Unable to remove unsent attachments: {e}");
+    }
+    let value = committed?;
     for run in cancel {
         app.cancel_tasks(&run);
     }
@@ -253,6 +295,16 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             closed.await;
         }
     }
+    // Withdrawn and cancelled messages leave their copies to remove.
+    if matches!(cmd, "followup.retract" | "cancel" | "steer") {
+        let db = app.db.lock();
+        if find(&db, "SELECT id FROM memory_unlink LIMIT 1", [])?.is_some() {
+            // The command is committed. Startup cleans up what remains.
+            if let Err(e) = helix_memory::collect(&db, &app.root) {
+                eprintln!("Unable to remove withdrawn attachments: {e}");
+            }
+        }
+    }
     if matches!(cmd, "thread.delete" | "project.delete") {
         rewind::prune(app)?;
         tips::prune(app)?;
@@ -262,6 +314,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         || matches!(cmd, "project.delete" | "cancel" | "resume" | "wake")
     {
         app.schedule.notify_one();
+        app.triggers.notify();
     }
     app.dispatch.notify_one();
     Ok(value)
@@ -367,6 +420,10 @@ async fn account(app: &App, kind: &str, op: &str, a: &Value) -> Result<Value> {
     };
     app.changed();
     app.schedule.notify_one();
+    app.triggers.notify();
+    if (kind, op) == ("gmail", "login") {
+        app.triggers.signed_in();
+    }
     result
 }
 
@@ -588,7 +645,19 @@ fn compact_context(app: &Service, db: &Connection, args: &Value) -> Result<Value
     Ok(json!({"revision":result["revision"],"prefix_changed":result["prefix_changed"]}))
 }
 
+/// Start a run for the service itself. The owner's messages go through
+/// [`command`], which reads their attachments before the database is locked.
 pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Result<Value> {
+    send(app, db, a, uploads::load(&a["files"]), scheduled)
+}
+
+fn send(
+    app: &Service,
+    db: &Connection,
+    a: &Value,
+    files: Result<Vec<uploads::Loaded>>,
+    scheduled: bool,
+) -> Result<Value> {
     let thread = required(a, "thread")?;
     ensure!(
         !app.rewinding.lock().contains(thread),
@@ -681,7 +750,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         params![id, thread, id, path.to_str().context("Choose a UTF-8 path")?, account, gmail, mode, effort,
             required(&model,"slug")?, model["context_window"].as_i64(), at, instructions, scheduled],
     )?;
-    let files = uploads::capture(&app.root, &path, a)?;
+    let mut files = uploads::capture(&app.root, &path, files)?;
     let title = if prior.is_empty() && matches!(scope[2].as_str(), Some("New Chat" | "New chat")) {
         let subject = selected.first().map(documents::context::title);
         clip(
@@ -714,7 +783,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         finish(db, &id, "completed", None)?;
         return Ok(json!({"run":id,"thread":thread}));
     }
-    let source = uploads::record(&r, db, &app.root, "initial", text, &files, &selected)?;
+    let source = uploads::record(&r, db, &app.root, "initial", text, &mut files, &selected)?;
     uploads::seen(app, &r.thread, &files);
     // Run::get reads the speed back from this message for the whole task.
     let (names, paths) = uploads::listed(&files);
@@ -774,6 +843,7 @@ fn control(
     db: &Connection,
     cmd: &str,
     a: &Value,
+    files: Result<Vec<uploads::Loaded>>,
     source: &str,
     cancel: &mut Vec<String>,
 ) -> Result<Value> {
@@ -813,13 +883,13 @@ fn control(
             );
             let text = uploads::text(a)?;
             let selected = documents::context::parse(a)?;
-            let files = uploads::capture(&app.root, &r.cwd, a)?;
+            let mut files = uploads::capture(&app.root, &r.cwd, files)?;
             invalidate(db, run)?;
             for child in rows(db, "SELECT json_quote(id) FROM runs WHERE parent=?", [run])? {
                 cancel_tree(db, s(&child), cancel)?;
             }
             let (names, paths) = uploads::listed(&files);
-            let mut data = json!({"correction":true,"files":names,"paths":paths});
+            let mut data = json!({"correction":true,"source":source,"files":names,"paths":paths});
             let mut message = json!({"text":text});
             if !selected.is_empty() {
                 data["context"] = json!(selected);
@@ -827,7 +897,7 @@ fn control(
             }
             event(db, run, "user", text, data)?;
             notify(db, run, source, "steer", &message)?;
-            uploads::stage(db, run, source, &files)?;
+            uploads::stage(db, run, source, &mut files)?;
             cancel.push(run.to_owned());
             db.execute(
                 "UPDATE runs SET status='ready' WHERE id=? AND status='running'",
@@ -839,28 +909,83 @@ fn control(
     Ok(json!({}))
 }
 
+/// Answer once a snapshot would differ from the one at `cursor`. An idle
+/// interface then has no reason to poll, and sees a change at once.
+async fn wait_for_change(app: &App, a: &Value) -> Result<Value> {
+    let seen = a["cursor"].as_i64().context("Missing cursor")?;
+    // The timeout stops while the Mac sleeps. A wake or a clock change ends
+    // the wait instead, so an expired approval or limit shows at once.
+    let mut clock = app.power.subscribe();
+    // Reading a snapshot also expires approvals and usage limits.
+    let expires: Option<i64> = app.db.lock().query_row(
+        "SELECT min(expires) FROM approvals WHERE status='pending'",
+        [],
+        |row| row.get(0),
+    )?;
+    let due = [expires, availability::next_reset(app)]
+        .into_iter()
+        .flatten()
+        .map(|at| at.saturating_sub(now()).max(2) as u64)
+        .min()
+        .unwrap_or(u64::MAX);
+    let timeout = tokio::time::sleep(Duration::from_secs(due.min(25)));
+    tokio::pin!(timeout);
+    loop {
+        // Register before the check, or a change in between is missed.
+        let moved = app.moved.notified();
+        tokio::pin!(moved);
+        moved.as_mut().enable();
+        if app.cursor.load(Ordering::Acquire) != seen {
+            break;
+        }
+        tokio::select! {
+            _ = &mut moved => {}
+            _ = &mut timeout => break,
+            _ = clock.changed() => break,
+            _ = app.shutdown.cancelled() => break,
+        }
+    }
+    Ok(json!({}))
+}
+
 fn snapshot(app: &App, a: &Value) -> Result<Value> {
     let db = app.db.lock();
     let cursor = app.cursor.load(Ordering::Acquire);
     if a["cursor"] == cursor {
         return Ok(json!({"cursor":cursor,"unchanged":true}));
     }
+    // The interface already has both lists as of `lists_after`, whichever chat
+    // it shows. Send the rows that changed and the IDs that are gone.
+    let lists_after = a["lists_after"]
+        .as_i64()
+        .filter(|after| (app.instance..=cursor).contains(after));
     let mut projects = rows(
         &db,
-        "SELECT json_object('id',id,'name',name,'path',path,'created',created,
+        "SELECT json_object('id',id,'seq',rowid,'name',name,'path',path,'created',created,
                 'folders',json((SELECT json_group_array(path ORDER BY rowid) FROM project_folders WHERE project=projects.id)))
-         FROM projects ORDER BY created,rowid",
-        [],
+         FROM projects WHERE ?1 IS NULL OR id IN (SELECT id FROM list_edits WHERE kind='project' AND cursor>?1)
+         ORDER BY created,rowid",
+        [lists_after],
     )?;
     for project in &mut projects {
         copies::describe(app, project);
     }
-    let threads = chats::list(&db, None)?;
-    let thread = threads
-        .iter()
-        .find(|t| t["id"] == a["thread"])
-        .or_else(|| (a["draft"] != true).then(|| threads.first()).flatten())
-        .map(|t| s(&t["id"]));
+    let threads = match lists_after {
+        Some(previous) => chats::changed(&db, previous)?,
+        None => chats::list(&db, None)?,
+    };
+    let mut thread = match a["thread"].as_str() {
+        Some(id) => find(&db, "SELECT id FROM threads WHERE id=?", [id])?,
+        None => None,
+    };
+    if thread.is_none() && a["draft"] != true {
+        thread = find(
+            &db,
+            "SELECT id FROM threads ORDER BY updated DESC,rowid DESC LIMIT 1",
+            [],
+        )?;
+    }
+    let thread = thread.as_deref();
     let previous = a["cursor"].as_i64().unwrap_or_default();
     // Rewinding removes rows, which a delta cannot express.
     let mut after = a["after_event"].as_i64().filter(|n| {
@@ -961,11 +1086,15 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
             .sum::<i64>();
     let profiles = app.profiles.lock();
     let mut reply = json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,
-        "runs_after":runs_after,"page_events":history::MAX_EVENTS,"has_earlier":after.is_none().then_some(page.earlier),
+        "runs_after":runs_after,"lists_after":lists_after,"page_events":history::MAX_EVENTS,"has_earlier":after.is_none().then_some(page.earlier),
         "thread":thread,"wake":*app.wake.lock(),"provider":profiles["provider"],
         "gmail":profiles["gmail"],"bytes":bytes,"fixture":app.fixture});
     // Move large arrays into the reply. json! on an existing Value tree
     // serializes every string and map into a second allocation.
+    if let Some(previous) = lists_after {
+        reply["projects_removed"] = Value::Array(history::removed(&db, "project", previous)?);
+        reply["threads_removed"] = Value::Array(history::removed(&db, "thread", previous)?);
+    }
     reply["projects"] = Value::Array(projects);
     reply["rewind"] = thread.map_or(Value::Null, |id| rewind::latest(app, id));
     reply["threads"] = Value::Array(threads);

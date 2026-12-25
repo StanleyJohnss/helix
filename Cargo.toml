@@ -20,6 +20,16 @@ base64 = "0.22"
 [profile.dev]
 debug = 0
 
+# Geometry and physics are over ten times slower without optimization.
+[profile.dev.package.helix-cad]
+opt-level = 2
+[profile.dev.package.manifold-rust]
+opt-level = 2
+[profile.dev.package.parry3d-f64]
+opt-level = 2
+[profile.dev.package.rapier3d-f64]
+opt-level = 2
+
 [package]
 name = "helix"
 version = "0.1.0"
@@ -44,15 +54,22 @@ helix-worker = { path = "crates/worker" }
 helix-memory = { path = "crates/memory" }
 helix-calendar = { path = "crates/calendar" }
 helix-extensions = { path = "crates/extensions" }
+helix-cad = { path = "crates/cad" }
 helix-documents = { path = "crates/documents" }
 parking_lot = "0.12"
+regex = "1"
 url = "2"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 sha2 = "0.10"
 diffy = "0.4.2"
 tempfile = "3"
+core-foundation = "0.10"
 
 [features]
-fixture = []
+fixture = ["helix-provider/fixture"]
+
+# The real provider with separate data, for scripts/eval. Never in the app.
+eval = []
 
 [[bin]]
 name = "helix-service"

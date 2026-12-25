@@ -68,7 +68,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         return list;
     }
     list.extend([
-        tool("document", "Files: PDF, Office, text, images. op: read, search, show, edit, create, image, comments, reply, versions, restore. See help.", json!({"op":text,"path":text})),
+        tool("document", "Files: PDF, Office, text, images, 3D models. op: read, search, show, edit, create, image, check, simulate, export, comments, reply, versions, restore. See help.", json!({"op":text,"path":text})),
         tool("research", "Separate web search without chat history. Include context in query.", json!({"query":text})),
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
@@ -78,9 +78,9 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
         tool("schedule", if r.standalone() {
-            "Schedule fresh chats sharing a new folder. Use help for timing."
+            "Schedule fresh chats sharing a new folder. Use help for triggers."
         } else {
-            "Schedule fresh chats in this project. Use help for timing."
+            "Schedule fresh chats in this project. Use help for triggers."
         }, json!({"title":text,"prompt":text})),
     ]);
     list
@@ -315,7 +315,7 @@ pub async fn execute_with_preview(
             }),
             "config" => json!({
                 "get":"Read the global preferences with {}. See memory stats for the effective window, which also respects the model limit.",
-                "set":"Only when the owner explicitly asks. Supply one or both fields. Changes persist and apply on the next request or delegation. Zero max_subagents disables new agents. Keep selected context within context_window using memory edits.",
+                "set":"Only when the owner explicitly asks. Supply one or both fields. Changes persist and apply on the next request or delegation. Zero max_subagents disables new agents. Keep selected context within context_window using memory edits. Supply auto_compact:false to fail a request that would not fit instead of leaving out the oldest work.",
                 "agents":"Queued, running, waiting and paused agents count until finished. Zero disables new agents.",
                 "defaults":config::Config::default(),
             }),
@@ -327,9 +327,10 @@ pub async fn execute_with_preview(
                 help
             }
             "gmail" => helix_gmail::help(),
-            "document" => documents::tool::help(),
+            "document" => documents::tool::help(s(&a["topic"])),
             "schedule" => {
                 json!({"fields":"{title,prompt,date:YYYY-MM-DD,time:HH:MM,zone:IANA,repeat:once|daily|weekdays|weekly,wake?:bool}. Uses the current account, model and effort. Each run starts in a new chat. Set wake only if the owner wants the Mac to wake up.",
+                       "trigger":"Start on an event instead: {title,prompt,trigger:{type:'mail',query:Gmail search}} or {type:'folder',path:absolute folder}, daily_limit? in trigger (default 20 runs). Omit date, time and repeat. The run gets a list of the new messages or changed files. Only events after creation count. Save output outside the watched folder, or the task starts itself again.",
                        "local_time":chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
                        "local_zone":helix_calendar::local_zone(),
                        "workspace":if r.standalone() { "A separate task folder shared by this schedule's runs. Include all instructions needed for a fresh start." } else { "The current project folder." }})
@@ -351,8 +352,10 @@ pub async fn execute_with_preview(
             }
             "extensions" => helix_extensions::help(),
             "agent" => {
-                json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","workspace":"shared (default) edits the caller’s directory directly. Use fork or {mode:'fork',from?:snapshotOrForkId} for an independent APFS copy. Omitting from copies the current directory.",
-                       "results":"Wait for child:ID. A fork receipt gives fork, path and base_snapshot. The child event adds result_snapshot and changes. Inspect workspace fork diff, then apply selected files or discard when idle."})
+                let mut help = json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","workspace":"shared (default) edits the caller’s directory directly. Use fork or {mode:'fork',from?:snapshotOrForkId} for an independent APFS copy. Omitting from copies the current directory.",
+                       "results":"Wait for child:ID. A fork receipt gives fork, path and base_snapshot. The child event adds result_snapshot and changes. Inspect workspace fork diff, then apply selected files or discard when idle."});
+                agents::help(app, &app.db.lock(), r, &mut help)?;
+                help
             }
             _ => json!(definitions(r)),
         }),
@@ -377,6 +380,15 @@ pub async fn execute_with_preview(
             }
             if a["op"] == "plan" {
                 return inference::context_plan(db, r, &app.root, &a);
+            }
+            let replaces = match s(&a["op"]) {
+                "edit" | "compact" => !a["note"].is_null(),
+                "undo" | "restore" => true,
+                _ => false,
+            };
+            // With `base`, the memory compares the version itself.
+            if replaces && a["base"].is_null() {
+                notes::seen(app, db, r)?;
             }
             r.context(db, &app.root)?.command(a)
         }),
@@ -469,32 +481,49 @@ pub async fn execute_with_preview(
                 &app.processes
             };
             let result = sessions
-                .execute(auth.into_args(), cancel.clone(), &path, slots)
+                .execute_signed_in(
+                    auth.into_args(),
+                    cancel.clone(),
+                    &path,
+                    slots,
+                    &app.sign_ins,
+                )
                 .await;
             if !path.exists() {
                 return result;
             }
             let mut data = result
                 .unwrap_or_else(|e| json!({"error":clip(&e.to_string(),2048),"operation_id":id}));
-            if path.metadata()?.len() > 0 {
+            let archived = async {
+                if path.metadata()?.len() == 0 {
+                    return Ok(None);
+                }
                 let slot = r.history(&app.db.lock(), &app.root).reserve_file()?;
                 let stderr = path.clone();
                 let copy = tokio::task::spawn_blocking(move || slot.copy(&stderr)).await??;
-                let source = app.transaction(|db| {
+                app.transaction(|db| {
                     copy.finish(
                         &Run::get(db, &r.id)?.history(db, &app.root),
                         id,
                         "MCP stderr",
                         false,
                     )
-                })?;
-                data["source_id"] = json!(source);
+                })
+                .map(Some)
+            };
+            // The call has ended. Losing its log must not hide its result.
+            match archived.await {
+                Ok(None) => {}
+                Ok(Some(source)) => data["source_id"] = json!(source),
+                Err::<_, anyhow::Error>(error) => {
+                    data["stderr_error"] = json!(clip(&error.to_string(), 2048));
+                }
             }
             let _ = fs::remove_file(path);
             Ok(data)
         }
         "document" => documents::tool::execute(app, r, id, auth.into_args(), cancel).await,
-        "schedule" => schedule(app, r, id, auth),
+        "schedule" => schedule(app, r, id, auth).await,
         "gmail" => mail(app, r, id, auth, cancel).await,
         "screen" => screen(app, r, id, auth, cancel).await,
         _ => bail!("Unknown tool"),
@@ -557,6 +586,7 @@ async fn spawn_child(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let config = &args["workspace"];
+    let kind = agents::chosen(app, &app.db.lock(), parent, args)?;
     // Check before cloning, then check again in the transaction that
     // reserves the budget. Concurrent Code Mode calls can fill the last slot.
     fn available(db: &Connection, root: &Path, parent: &Run) -> Result<i64> {
@@ -616,6 +646,13 @@ async fn spawn_child(
              SELECT ?1,thread,id,root_run,coalesce(?5,cwd),account,gmail,mode,effort,model,context_window,'[]','ready',?2,?3,instructions,scheduled,?6 FROM runs WHERE id=?4",
             params![id, now(), budget, parent.id, cwd, fork],
         )?;
+            if let Some(kind) = &kind {
+                db.execute(
+                    "UPDATE runs SET instructions=?1,effort=coalesce(?2,effort) WHERE id=?3",
+                    params![kind.instructions(&parent.instructions), kind.effort, id],
+                )?;
+                receipt["type"] = json!(kind.name);
+            }
             let child = Run::get(db, id)?;
             child
                 .history(db, &app.root)
@@ -625,7 +662,7 @@ async fn spawn_child(
                 id,
                 "activity",
                 &task,
-                json!({"tool":"agent","parent":parent.id,"title":progress,"fork":child.fork}),
+                json!({"tool":"agent","parent":parent.id,"title":progress,"fork":child.fork,"type":receipt["type"]}),
             )?;
             receipt["child"] = json!(id);
             receipt["budget"] = json!(budget);
@@ -724,18 +761,19 @@ fn spawn_job(app: &App, selection: workspace::Selection, id: &str, auth: Authori
         data["job"] = json!(job);
         data["fork"] = json!(run.fork);
         data["duration_ms"] = json!(start.elapsed().as_millis());
-        let done = app.transaction(|db| {
+        // The outcome is what was true when the work ended, not when a full
+        // disk finally let it be stored.
+        let (stopping, stopped) = (app.shutdown.is_cancelled(), token.is_cancelled());
+        let done = runtime::settle(&app, |db| {
+            let mut data = data.clone();
             let state = Run::get(db, &run.id)?;
             // A service stop interrupts a job, but its owner still needs that event on restart.
-            let interrupted = app.shutdown.is_cancelled() && state.status != "cancelled";
+            let interrupted = stopping && state.status != "cancelled";
             let status = if interrupted {
                 data["error"] =
                     json!("Interrupted by service shutdown. Inspect results before retrying.");
                 "interrupted"
-            } else if token.is_cancelled()
-                || state.revision != run.revision
-                || state.status == "cancelled"
-            {
+            } else if stopped || state.revision != run.revision || state.status == "cancelled" {
                 "cancelled"
             } else if data["ok"] == true {
                 "completed"
@@ -771,15 +809,16 @@ fn spawn_job(app: &App, selection: workspace::Selection, id: &str, auth: Authori
                     state.status.as_str(),
                     "running" | "waiting" | "paused" | "ready"
                 )
-                && (!token.is_cancelled() || interrupted)
+                && (!stopped || interrupted)
             {
                 if status == "completed" && !selected.is_empty() {
-                    sources::select_preview(&mut data, selected);
+                    sources::select_preview(&mut data, selected.clone());
                 }
                 notify(db, &run.id, &format!("job:{job}"), "job", &data)?;
             }
             Ok(())
-        });
+        })
+        .await;
         if done.is_err() {
             eprintln!("Unable to record a background result");
         }
@@ -891,7 +930,12 @@ async fn work(
             && !cancel.is_cancelled()
             && state.revision == r.revision
         {
-            match history.apply(&notes) {
+            let read = if notes.edits_note() {
+                notes::seen(app, db, r)
+            } else {
+                Ok(())
+            };
+            match read.and_then(|()| history.apply(&notes)) {
                 Ok(change) => {
                     if change["changed"] == true {
                         data["memory"] = change;
@@ -977,7 +1021,8 @@ fn delivery_key(account: &str, mut args: Value) -> String {
     helix_gmail::delivery_key(&args)
 }
 
-// Block duplicate deliveries across recovery, including display-name changes.
+// Block duplicate deliveries across recovery and between a task and its agents,
+// including display-name changes.
 // A label, draft or message can change again in another mail client. Its old
 // outcome stays in history without locking future edits to that mailbox.
 fn blocked_mail(db: &Connection, r: &Run, account: &str, args: &Value) -> Result<Option<Value>> {
@@ -986,10 +1031,11 @@ fn blocked_mail(db: &Connection, r: &Run, account: &str, args: &Value) -> Result
     let key = delivery.then(|| delivery_key(account, args.clone()));
     let mut statement = db.prepare_cached(
         "SELECT id,status,run,request FROM effects WHERE account=?1 COLLATE NOCASE
-           AND (status='executing' OR (?2 AND (status='unknown' OR (run=?3 AND status='confirmed'))))
-           AND json_extract(request,'$.action')=?4 ORDER BY rowid DESC"
+           AND (status='executing' OR (?2 AND (status='unknown' OR (status='confirmed'
+             AND run IN (SELECT id FROM runs WHERE root_run=?3)))))
+           AND json_extract(request,'$.action')=?4 ORDER BY rowid DESC",
     )?;
-    let mut rows = statement.query(params![account, delivery, r.id, action])?;
+    let mut rows = statement.query(params![account, delivery, r.root_run, action])?;
     while let Some(row) = rows.next()? {
         let previous: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
         let same = match &key {
@@ -1164,23 +1210,42 @@ async fn screen(
 }
 
 // The calendar change, operation ID and receipt commit together.
-fn schedule(app: &App, r: &Run, id: &str, auth: Authorized) -> Result<Value> {
+async fn schedule(app: &App, r: &Run, id: &str, auth: Authorized) -> Result<Value> {
     let args = auth.into_args();
+    let mut request = json!({
+        "title":required(&args,"title")?,"prompt":required(&args,"prompt")?,
+        "wake":args["wake"]==true,"mode":r.mode,"model":r.model,"effort":r.effort,
+        "project":if r.standalone() { calendar::TASK_FOLDER } else { &r.project },
+        "account":r.account,"gmail":r.gmail
+    });
+    if args["trigger"].is_null() {
+        for key in ["zone", "time", "date", "repeat"] {
+            request[key] = json!(required(&args, key)?);
+        }
+    } else {
+        request["trigger"] = args["trigger"].clone();
+        if r.gmail.is_none() {
+            request["gmail"] = json!(triggers::mailbox(app));
+        }
+        triggers::resolve(app, &mut request).await?;
+    }
     let result = app.transaction(|db| {
         r.check_effect(db)?;
-        let request = json!({
-            "title":required(&args,"title")?,"prompt":required(&args,"prompt")?,"zone":required(&args,"zone")?,
-            "time":required(&args,"time")?,"date":required(&args,"date")?,"repeat":required(&args,"repeat")?,
-            "wake":args["wake"]==true,"mode":r.mode,"model":r.model,"effort":r.effort,
-            "project":if r.standalone() { calendar::TASK_FOLDER } else { &r.project },
-            "account":r.account,"gmail":r.gmail
-        });
         calendar::check_mode(app, db, "create", &request)?;
         intent(db, r, id, &r.account, &request)?;
         let task = helix_calendar::command(db, "create", request, now())?;
-        db.execute("UPDATE effects SET status='confirmed',confirmation=? WHERE id=?", params![json!({"schedule":task["id"]}).to_string(), id])?;
-        Ok(json!({"schedule":task["id"],"next_due":task["next_due"],"zone":task["zone"]}))
+        db.execute(
+            "UPDATE effects SET status='confirmed',confirmation=? WHERE id=?",
+            params![json!({"schedule":task["id"]}).to_string(), id],
+        )?;
+        let mut receipt =
+            json!({"schedule":task["id"],"next_due":task["next_due"],"zone":task["zone"]});
+        if !task["trigger"].is_null() {
+            receipt["trigger"] = task["trigger"].clone();
+        }
+        Ok(receipt)
     })?;
     app.schedule.notify_one();
+    app.triggers.notify();
     Ok(result)
 }

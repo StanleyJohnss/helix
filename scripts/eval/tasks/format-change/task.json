@@ -1,0 +1,18 @@
+{
+  "title": "The owner asks for another format while the report is being written",
+  "tags": [
+    "goal-change"
+  ],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Summarize orders.csv per region. Leave out cancelled orders. First create report.csv with just the header `region,orders,total`. Then add one line per region in alphabetical order, with the total in euros and two decimals."
+    },
+    {
+      "text": "Change of plan: I need report.json instead, an object from each region to {\"orders\": number, \"total_cents\": integer}. Cancelled orders still don't count. Don't leave report.csv behind.",
+      "after": {
+        "file": "report.csv"
+      }
+    }
+  ]
+}

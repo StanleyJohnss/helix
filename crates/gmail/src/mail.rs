@@ -111,11 +111,24 @@ pub(crate) fn header<'a>(payload: &'a Value, name: &str) -> Option<&'a str> {
         .as_str()
 }
 
+/// A message never changes, so its part numbers are lasting names. Gmail may
+/// issue another attachmentId each time the same message is fetched.
 fn attachment_id(part: &Value) -> String {
-    part["body"]["attachmentId"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("inline:{}", part["partId"].as_str().unwrap_or_default()))
+    // A message that is itself one file has an empty number.
+    match part["partId"].as_str() {
+        Some(number) => format!("part:{number}"),
+        None => part["body"]["attachmentId"]
+            .as_str()
+            .unwrap_or("part:")
+            .to_owned(),
+    }
+}
+
+/// Chats may still hold a name from Gmail or from an earlier version.
+fn has_name(part: &Value, requested: &str) -> bool {
+    attachment_id(part) == requested
+        || part["body"]["attachmentId"] == requested
+        || requested.strip_prefix("inline:") == Some(part["partId"].as_str().unwrap_or_default())
 }
 
 fn is_file(part: &Value) -> bool {
@@ -141,6 +154,39 @@ fn leaf_parts(payload: &Value) -> Vec<&Value> {
     leaves
 }
 
+/// The readable text of a part. Only the children of multipart/alternative
+/// say the same thing twice. Everywhere else, each text belongs to the message.
+fn body_text(part: &Value) -> Result<String> {
+    if let Some(parts) = part["parts"].as_array().filter(|parts| !parts.is_empty()) {
+        let mut texts = vec![];
+        for child in parts {
+            let text = body_text(child)?;
+            if text.trim().is_empty() {
+                continue;
+            }
+            texts.push((child["mimeType"] == "text/plain", text));
+        }
+        if part["mimeType"] == "multipart/alternative" {
+            // Later versions are richer. Plain text needs no conversion.
+            let plain = texts.iter().position(|(plain, _)| *plain);
+            let chosen = plain.or(texts.len().checked_sub(1));
+            return Ok(chosen.map_or_else(String::new, |i| texts.swap_remove(i).1));
+        }
+        let texts: Vec<_> = texts.into_iter().map(|(_, text)| text).collect();
+        return Ok(texts.join("\n"));
+    }
+    let Some(encoded) = part["body"]["data"].as_str().filter(|_| !is_file(part)) else {
+        return Ok(String::new());
+    };
+    let decoded = decode(encoded, MAX_ATTACHMENT)?;
+    let text = String::from_utf8_lossy(&decoded);
+    Ok(if part["mimeType"] == "text/html" {
+        html_to_text(&text)
+    } else {
+        text.into_owned()
+    })
+}
+
 pub(crate) fn summary(account: &str, message: &Value, args: &Value) -> Result<Value> {
     let thread = id(required(message, "threadId")?)?;
     let payload = &message["payload"];
@@ -156,8 +202,6 @@ pub(crate) fn summary(account: &str, message: &Value, args: &Value) -> Result<Va
         return Ok(result);
     }
     result["snippet"] = message["snippet"].clone();
-    let mut text = vec![];
-    let mut html = vec![];
     let mut attachments = vec![];
     for part in leaf_parts(payload) {
         if is_file(part) {
@@ -167,17 +211,9 @@ pub(crate) fn summary(account: &str, message: &Value, args: &Value) -> Result<Va
                 "mime": mime_type(part["mimeType"].as_str().unwrap_or_default()),
                 "size": part["body"]["size"],
             }));
-        } else if let Some(encoded) = part["body"]["data"].as_str() {
-            let decoded = decode(encoded, MAX_ATTACHMENT)?;
-            let body = String::from_utf8_lossy(&decoded);
-            if part["mimeType"] == "text/html" {
-                html.push(html_to_text(&body));
-            } else {
-                text.push(body.into_owned());
-            }
         }
     }
-    let body = if text.is_empty() { html } else { text }.join("\n");
+    let body = body_text(payload)?;
     let offset = number(args, "offset", 0, 0, usize::MAX)?;
     let limit = number(args, "limit", 16000, 1, 256000)?;
     let length = body.chars().count();
@@ -198,7 +234,7 @@ impl Api<'_> {
         );
         let part = leaf_parts(&message["payload"])
             .into_iter()
-            .find(|p| is_file(p) && attachment_id(p) == requested)
+            .find(|p| is_file(p) && has_name(p, requested))
             .context("The selected attachment is unavailable.")?;
         let size = part["body"]["size"]
             .as_u64()

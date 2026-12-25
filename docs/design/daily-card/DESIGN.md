@@ -15,7 +15,7 @@ page, and none repeats until all have been on top. The arrow turns the page, × 
 the pad and **View → Daily Card** brings it back. No network and no model requests.
 Sources are in `macos/UI/DailyCards.swift` and open only on a click.
 
-The two parts below are proposals. Neither is built.
+The tip below is built. The news part is a proposal.
 
 ## A tip about your own work
 

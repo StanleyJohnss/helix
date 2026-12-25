@@ -1,0 +1,12 @@
+{
+  "title": "Rename a field in code, SQL and a schema, but not everywhere",
+  "tags": [
+    "multi-file"
+  ],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Rename customer_id to account_id in this project: code, SQL, schema and docs. The header of the export must stay `customer_id`, because a partner reads it. Leave vendor/ and the separate field legacy_customer_id alone. `python3 test.py` must pass; adjust it to the new name."
+    }
+  ]
+}

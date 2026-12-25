@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""Run the Helix evaluation tasks and compare two results. See README.md."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+TASKS = HERE / "tasks"
+BUNDLE = ROOT / "dist/.fixture.noindex/Helix Fixture.app/Contents/MacOS"
+LIVE = ROOT / "target/eval/release"
+HELPERS = ("helix-worker", "helix-document", "helix-video", "rg")
+ENDED = {"completed", "failed", "cancelled"}
+TOKENS = ("input", "cached", "output")
+COUNTS = ("requests", *TOKENS, "missing")
+LOCAL_PEERPID = 2  # sys/un.h
+
+
+class Limit(Exception):
+    """The plan has no usage left. Later attempts would only fail."""
+
+
+def load(name):
+    folder = TASKS / name
+    task = json.loads((folder / "task.json").read_text())
+    # The model sees none of the names, so they can say what a task is about.
+    task.update(name=name, folder=folder)
+    return task
+
+
+def names():
+    return sorted(path.parent.name for path in TASKS.glob("*/task.json"))
+
+
+def version(task):
+    """Changes with anything that affects the outcome, not with the sample solutions."""
+    digest = hashlib.sha256((HERE / "checker.py").read_bytes())
+    for path in sorted(task["folder"].rglob("*")):
+        if path.is_file() and path.name not in ("solutions.json", ".DS_Store") \
+                and "__pycache__" not in path.parts:
+            digest.update(str(path.relative_to(task["folder"])).encode() + b"\0")
+            digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()[:12]
+
+
+def prepare(task, target):
+    target.mkdir(parents=True)
+    if (task["folder"] / "files").is_dir():
+        shutil.copytree(task["folder"] / "files", target, dirs_exist_ok=True)
+    if (task["folder"] / "setup.py").exists():
+        subprocess.run(["/usr/bin/python3", "-I", "-B", task["folder"] / "setup.py"],
+                       cwd=target, check=True, stdin=subprocess.DEVNULL)
+
+
+def check(task, project, original, answer):
+    done = subprocess.run(
+        ["/usr/bin/python3", "-I", "-B", HERE / "checker.py",
+         task["folder"] / "check.py", project, original],
+        input=answer, capture_output=True, text=True, timeout=300)
+    if done.returncode:
+        raise RuntimeError(f"The checker of {task['name']} failed:\n{done.stderr}")
+    return json.loads(done.stdout)
+
+
+class Service:
+    """A Helix service with its own data folder."""
+
+    def __init__(self, home, program, live):
+        # Projects can't be inside the data folder.
+        self.home, self.program, self.live = home / "data", program, live
+        self.process = None
+        self.stop = threading.Event()
+
+    def __enter__(self):
+        self.home.mkdir(mode=0o700, exist_ok=True)
+        if self.live:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HELIX_")}
+            env["HELIX_HOME"] = str(self.home)
+        else:
+            env = dict(HELIX_HOME=str(self.home), HELIX_FIXTURE="1", HOME=str(self.home),
+                       PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="en_US.UTF-8")
+        self.process = subprocess.Popen([self.program], cwd=self.home, env=env,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        try:
+            end = time.monotonic() + 30
+            while True:
+                if self.process.poll() is not None:
+                    raise RuntimeError("The service did not start. Another run may use this folder.")
+                try:
+                    if self.call("snapshot").get("fixture") is not (not self.live):
+                        raise RuntimeError("Unexpected kind of service")
+                    return self
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if time.monotonic() > end:
+                        raise RuntimeError("The service did not answer") from None
+                    time.sleep(0.05)
+        except BaseException:
+            self.__exit__()
+            raise
+
+    def __exit__(self, *_):
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+    def path(self):
+        # The service uses a short path when the folder name is too long.
+        path = self.home / "control.sock"
+        if len(os.fsencode(path)) > 103:
+            key = hashlib.sha256(os.fsencode(self.home)).hexdigest()[:16]
+            path = Path(f"/private/tmp/helix-{os.getuid()}-{key}/control.sock")
+        return str(path)
+
+    def call(self, cmd, timeout=30, **args):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(self.path())
+            # Another run can own this folder, with a service of another build.
+            if sock.getsockopt(0, LOCAL_PEERPID) != self.process.pid:
+                raise RuntimeError("Another evaluation uses this folder")
+            sock.sendall(json.dumps(dict(id=str(uuid.uuid4()), cmd=cmd, args=args)).encode() + b"\n")
+            with sock.makefile("rb") as stream:
+                reply = json.loads(stream.readline())
+        if reply.get("ok") is not True:
+            raise RuntimeError(f"{cmd} failed: {reply.get('error', 'no detail')}")
+        return reply["data"]
+
+    def call_open(self, cmd, closed, **args):
+        """A call on something that can end by itself. False if it did."""
+        try:
+            self.call(cmd, **args)
+        except RuntimeError as error:
+            if closed not in str(error):
+                raise
+            return False
+        return True
+
+
+def script(solution):
+    """One message of a sample solution, played by the fixture provider."""
+    turns = [[step if isinstance(step, dict) else
+              dict(name="workspace", args=dict(op="bash", command=step))]
+             for step in solution["steps"]]
+    return "fixture:" + json.dumps([*turns, [solution["answer"]]])
+
+
+def attempt(service, task, project, options, solution=None):
+    """Send the task's messages and wait for the work to end."""
+    folder = service.call("project.create", name="Project", path=str(project))
+    # Otherwise the work stays in a copy until the owner applies it.
+    service.call("project.trust", project=folder["id"], trusted=True)
+    thread = service.call("thread.create", project=folder["id"])["id"]
+    messages = list(task["messages"])
+    plays = iter(solution or [])
+
+    def send(message):
+        text = message["text"]
+        if solution:
+            text = next(plays, None)
+            if text is None:
+                raise RuntimeError(f"The solution of {task['name']} ended before the next message")
+            text = script(text)
+        return service.call("send", thread=thread, text=text, mode="local", **options)["run"]
+
+    started = time.monotonic()
+    end = started + task.get("timeout", 900)
+    root = send(messages.pop(0))
+    skipped = set()
+    problem = None
+    while True:
+        if service.stop.wait(0.5 if service.live else 0.1):
+            raise RuntimeError("Stopped")
+        state = service.call("snapshot", thread=thread)
+        runs = {run["id"]: run for run in state["runs"]}
+        over = all(run["status"] in ENDED for run in runs.values())
+        if state["provider"].get("usage_limited") is True:
+            raise Limit("The ChatGPT plan has no usage left")
+        if messages and problem is None:
+            after = messages[0].get("after", {}).get("file")
+            if over and runs[root]["status"] == "completed":
+                # Work that ended early gets the message as a new turn.
+                root = send(messages.pop(0))
+                continue
+            if after and not over and (project / after).exists():
+                if service.call_open("steer", "already ended", run=root,
+                                     text=messages[0]["text"]):
+                    messages.pop(0)
+                continue
+        if over:
+            break
+        for question in state["questions"]:
+            # Nobody is there. Skipping carries no decision.
+            if question["status"] == "open" and question["id"] not in skipped \
+                    and question["thread"] == thread:
+                skipped.add(question["id"])
+                service.call_open("answer", "No longer needed", question=question["id"],
+                                  answers={item["id"]: None for item in question["items"]})
+        if time.monotonic() > end and problem is None:
+            problem = "Out of time"
+            end += 60
+            for run in runs.values():
+                if run["parent"] is None and run["status"] not in ENDED:
+                    service.call_open("cancel", "already ended", run=run["id"])
+        elif time.monotonic() > end:
+            raise RuntimeError(f"{task['name']} did not stop")
+    seconds = time.monotonic() - started
+    if problem is None and runs[root]["status"] != "completed":
+        problem = f"The run ended as {runs[root]['status']}: {runs[root]['error'] or 'no detail'}"
+    answers = [event["text"] for event in state["events"]
+               if event["run"] == root and event["kind"] == "assistant"]
+    usage = {key: sum(run["usage"][key] or 0 for run in runs.values()) for key in COUNTS}
+    return dict(usage, seconds=round(seconds, 1), questions=len(skipped),
+                agents=sum(run["parent"] is not None for run in runs.values())), \
+        answers[-1] if answers else "", problem
+
+
+def judge(service, task, work, options, solution=None):
+    """One attempt in new folders with neutral names."""
+    place = work / uuid.uuid4().hex[:8]
+    project, original = place / "project", place / "original"
+    prepare(task, project)
+    result, answer, problem = attempt(service, task, project, options, solution)
+    prepare(task, original)
+    problems = check(task, project, original, answer)
+    if problem:
+        problems.insert(0, problem)
+    return dict(passed=not problems, **result, problems=problems, answer=answer[:2000]), place
+
+
+def total(attempts):
+    # Stopping a request, as a new goal does, can lose its token counts. Sums
+    # of tokens hold only the attempts that have all of theirs.
+    measured = [item for item in attempts if not item["missing"]]
+    known = {key: sum(item[key] for item in measured) for key in TOKENS}
+    return dict(attempts=len(attempts), passed=sum(item["passed"] for item in attempts),
+                requests=sum(item["requests"] for item in attempts),
+                missing=sum(item["missing"] for item in attempts),
+                measured=len(measured), **known,
+                cache_share=round(known["cached"] / known["input"], 4) if known["input"] else None,
+                seconds=round(sum(item["seconds"] for item in attempts), 1))
+
+
+def report(tasks, attempts, **about):
+    tasks = [dict(name=task["name"], version=version(task), **total(attempts[task["name"]]),
+                  runs=attempts[task["name"]]) for task in tasks if attempts[task["name"]]]
+    everything = [item for task in tasks for item in task["runs"]]
+    return dict(schema=1, **about, total=total(everything), tasks=tasks)
+
+
+def source():
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    return dict(commit=git("rev-parse", "HEAD"), modified=bool(git("status", "--porcelain")))
+
+
+def programs(target, live):
+    """The live service comes from its own build, its helpers from the fixture bundle."""
+    if not live:
+        if not (BUNDLE / "helix-service").is_file():
+            raise SystemExit("Build the test bundle first: scripts/build.sh --fixture --release")
+        return BUNDLE / "helix-service"
+    target.mkdir(exist_ok=True)
+    for name in ("helix-service", *HELPERS):
+        path = (LIVE if name == "helix-service" else BUNDLE) / name
+        if not path.is_file():
+            raise SystemExit(f"Build {path.name} first. See scripts/eval/README.md")
+        # macOS can kill a program whose file was overwritten in place.
+        shutil.copy2(path, target / (name + ".new"))
+        os.replace(target / (name + ".new"), target / name)
+    return target / "helix-service"
+
+
+def state(path):
+    """A folder that keeps the separate sign-in of the live service."""
+    home = path.expanduser()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker = home / "helix-eval"
+    if not marker.exists():
+        if any(home.iterdir()):
+            raise SystemExit("Choose an empty folder or one from an earlier evaluation")
+        marker.touch()
+    home.chmod(0o700)
+    return home.resolve()
+
+
+def play(service, tasks, work, args, solutions=None):
+    options = {key: value for key in ("model", "effort") if (value := getattr(args, key, None))}
+    attempts = {task["name"]: [] for task in tasks}
+    lock = threading.Lock()
+    stop = service.stop
+
+    def one(task):
+        if stop.is_set():
+            return
+        try:
+            result, place = judge(service, task, work, options,
+                                  solutions and solutions[task["name"]])
+        except Exception as error:
+            # Keep what the finished attempts cost and showed.
+            if not stop.is_set():
+                stop.set()
+                print(f"Stopped at {task['name']}: {error}", file=sys.stderr)
+            return
+        with lock:
+            attempts[task["name"]].append(result)
+            print(f"{'pass' if result['passed'] else 'FAIL'}  {task['name']}  "
+                  f"{result['seconds']} s, {result['requests']} requests", flush=True)
+            for problem in result["problems"]:
+                print(f"      {problem}", flush=True)
+            if not result["passed"] and service.live:
+                print(f"      Files: {place}", flush=True)
+
+    with ThreadPoolExecutor(args.jobs) as pool:
+        try:
+            for _ in pool.map(one, [task for _ in range(args.repeat) for task in tasks]):
+                pass
+        except KeyboardInterrupt:
+            stop.set()
+            print("Stopped", file=sys.stderr)
+    return attempts, stop.is_set()
+
+
+def solutions(tasks, kind):
+    return {task["name"]: json.loads((task["folder"] / "solutions.json").read_text())[kind]
+            for task in tasks}
+
+
+def run(args):
+    tasks = [load(name) for name in dict.fromkeys(args.tasks) or names()]
+    began = datetime.datetime.now(datetime.timezone.utc)
+    if args.live:
+        if args.state is None:
+            raise SystemExit("Add --state with the folder of the evaluation sign-in")
+        home = state(args.state)
+        work = home / "work" / began.strftime("%Y%m%d-%H%M%S")
+        with Service(home, programs(home / "bin", True), True) as service:
+            provider = service.call("snapshot")["provider"]
+            if not provider.get("connected"):
+                raise SystemExit("Sign in first: scripts/eval/eval.py sign-in --state FOLDER")
+            print(f"{len(tasks) * args.repeat} attempts will use your ChatGPT plan.", flush=True)
+            attempts, stopped = play(service, tasks, work, args)
+            model = args.model or provider["model"]
+    else:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="he-") as path:
+            home = Path(path).resolve()
+            with Service(home, programs(home, False), False) as service:
+                attempts, stopped = play(service, tasks, home / "work", args,
+                                         solutions(tasks, "correct"))
+                model = "fixture"
+    result = report(tasks, attempts, live=args.live, model=model, effort=args.effort,
+                    jobs=args.jobs, started=began.isoformat(timespec="seconds"),
+                    complete=not stopped, **source())
+    args.output.write_text(json.dumps(result, indent=1) + "\n")
+    summary = result["total"]
+    print(f"{summary['passed']} of {summary['attempts']} passed. Result: {args.output}")
+    return 1 if stopped or not args.live and summary["passed"] < summary["attempts"] else 0
+
+
+def prove(args):
+    """Every checker accepts its correct solution and rejects the wrong one
+    and the untouched files, for the stated reason."""
+    tasks = [load(name) for name in dict.fromkeys(args.tasks) or names()]
+    failures = []
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="he-") as path:
+        home = Path(path).resolve()
+        for task in tasks:
+            first, second = home / "idle" / task["name"], home / "again" / task["name"]
+            prepare(task, first)
+            prepare(task, second)
+            if not check(task, first, second, ""):
+                failures.append(f"{task['name']}: passes without any work")
+        with Service(home, programs(home, False), False) as service:
+            for kind in ("correct", "wrong"):
+                print(f"{kind.capitalize()} solutions")
+                attempts, stopped = play(service, tasks, home / "work", args,
+                                         solutions(tasks, kind))
+                if stopped:
+                    return 1
+                for task in tasks:
+                    problems = attempts[task["name"]][0]["problems"]
+                    if kind == "correct" and problems:
+                        failures.append(f"{task['name']}: rejects the correct solution")
+                    if kind == "wrong":
+                        reason = solutions([task], "because")[task["name"]]
+                        if not any(reason in problem for problem in problems):
+                            failures.append(f"{task['name']}: expected {reason!r}")
+    for failure in failures:
+        print(failure, file=sys.stderr)
+    print(f"{len(tasks)} tasks, {len(failures)} checker problems")
+    return 1 if failures else 0
+
+
+def means(task):
+    """Per attempt. Unknown values are None."""
+    tokens = task["measured"]
+    return dict({key: task[key] / task["attempts"] for key in ("requests", "seconds")},
+                **{key: task[key] / tokens if tokens else None for key in TOKENS},
+                attempts=task["attempts"], passed=task["passed"], measured=tokens)
+
+
+def compare(before, after):
+    """Compare the tasks that both results have in the same version."""
+    old = {task["name"]: task for task in before["tasks"]}
+    new = {task["name"]: task for task in after["tasks"]}
+    same = [name for name in old if name in new and old[name]["version"] == new[name]["version"]]
+    changed = [name for name in old if name in new and name not in same]
+    tasks = [dict(name=name, before=means(old[name]), after=means(new[name])) for name in same]
+
+    def side(which):
+        # Each task weighs the same, whatever its number of attempts, and each
+        # value covers the tasks that have it on both sides.
+        found = {key: sum(task[which][key] for task in tasks)
+                 for key in ("attempts", "passed", "measured")}
+        for key in ("requests", "seconds", *TOKENS):
+            values = [task[which][key] for task in tasks
+                      if None not in (task["before"][key], task["after"][key])]
+            found[key] = sum(values) / len(values) if values else None
+        return found
+
+    return dict(before=side("before"), after=side("after"), changed_tasks=changed,
+                only_before=sorted(old.keys() - new.keys()),
+                only_after=sorted(new.keys() - old.keys()),
+                differences=[key for key in ("live", "model", "effort", "jobs")
+                             if before[key] != after[key]],
+                without_tokens=[task["name"] for task in tasks
+                                if not task["before"]["measured"] or not task["after"]["measured"]],
+                tasks=tasks)
+
+
+def table(result):
+    def cells(name, a, b):
+        def change(key):
+            first, last = a[key], b[key]
+            if first is None or last is None:
+                return "unknown"
+            text = f"{first:,.0f} → {last:,.0f}"
+            return f"{text} ({(last / first - 1) * 100:+.0f}%)" if first else text
+
+        def share(side):
+            return f"{side['cached'] / side['input']:.0%}" if side["input"] else "?"
+
+        return [name, f"{a['passed']}/{a['attempts']} → {b['passed']}/{b['attempts']}",
+                change("requests"), change("input"), change("output"),
+                f"{share(a)} → {share(b)}", change("seconds")]
+
+    rows = [["Task", "Passed", "Requests", "Input", "Output", "Cached", "Seconds"]]
+    rows += [cells(task["name"], task["before"], task["after"]) for task in result["tasks"]]
+    rows.append(cells("All", result["before"], result["after"]))
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
+             for row in rows]
+    lines.append("Requests, tokens and seconds are means per attempt. In All each task weighs the same.")
+    lost = sum(result[side]["attempts"] - result[side]["measured"] for side in ("before", "after"))
+    if lost:
+        lines.append(f"Tokens leave out {lost} attempts with missing counts.")
+    for key, text in (("without_tokens", "Not in the tokens of All"),
+                      ("changed_tasks", "Left out, the task changed"),
+                      ("only_before", "Only in the first result"),
+                      ("only_after", "Only in the second result"),
+                      ("differences", "The results also differ in")):
+        if result[key]:
+            lines.append(f"{text}: {', '.join(result[key])}")
+    return "\n".join(lines)
+
+
+def show(args):
+    results = [json.loads(path.read_text()) for path in (args.before, args.after)]
+    if any(result.get("schema") != 1 for result in results):
+        raise SystemExit("Unknown result format")
+    result = compare(*results)
+    if not result["tasks"]:
+        raise SystemExit("The results have no task in common")
+    for name, one in zip(("first", "second"), results):
+        if not one["complete"]:
+            print(f"The {name} result is incomplete", file=sys.stderr)
+    print(json.dumps(result, indent=1) if args.json else table(result))
+    return 0
+
+
+def sign_in(args):
+    home = state(args.state)
+    with Service(home, programs(home / "bin", True), True) as service:
+        print("Continue in your browser.", flush=True)
+        status = service.call("provider.login", timeout=450)
+        print("Signed in." if status.get("connected") else "Not signed in.")
+        return 0 if status.get("connected") else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def positive(text):
+        value = int(text)
+        if value < 1:
+            raise argparse.ArgumentTypeError("use 1 or more")
+        return value
+
+    def add(name, function, help):
+        command = commands.add_parser(name, help=help)
+        command.set_defaults(function=function)
+        return command
+
+    for name, function, help in (
+            ("run", run, "run the tasks and write a result"),
+            ("prove", prove, "test every checker with the fixture provider")):
+        command = add(name, function, help)
+        command.add_argument("tasks", nargs="*", metavar="TASK", help="default: all")
+        command.add_argument("--jobs", type=positive, default=1 if name == "run" else 4,
+                             help="tasks at the same time")
+        if name == "prove":
+            command.set_defaults(repeat=1)
+            continue
+        command.add_argument("--output", type=Path, default=Path("eval-result.json"))
+        command.add_argument("--repeat", type=positive, default=1, help="attempts per task")
+        command.add_argument("--live", action="store_true",
+                             help="use the ChatGPT plan instead of the sample solutions")
+        command.add_argument("--state", type=Path, help="folder of the live service")
+        command.add_argument("--model")
+        command.add_argument("--effort")
+    command = add("compare", show, "compare two results")
+    command.add_argument("before", type=Path)
+    command.add_argument("after", type=Path)
+    command.add_argument("--json", action="store_true")
+    command = add("sign-in", sign_in, "sign in for live runs")
+    command.add_argument("--state", type=Path, required=True)
+    args = parser.parse_args()
+
+    def leave(*_):
+        raise KeyboardInterrupt
+    # The service would outlive a closed terminal.
+    for name in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(name, leave)
+    unknown = set(getattr(args, "tasks", [])) - set(names())
+    if unknown:
+        parser.error(f"unknown task: {', '.join(sorted(unknown))}")
+    raise SystemExit(args.function(args))
+
+
+if __name__ == "__main__":
+    main()

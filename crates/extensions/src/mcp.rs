@@ -7,6 +7,7 @@ use std::{
         unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 
@@ -24,7 +25,8 @@ use crate::{
     Request,
     config::{Directory, Server, expand},
     digest,
-    http::Http,
+    http::{Http, SessionLost},
+    oauth::Authorization,
     wire::{Wire, deadline},
 };
 
@@ -85,9 +87,16 @@ impl Drop for ServerProcess {
     }
 }
 
+/// A tool list, and until when it may be used without asking again.
+type Listed = (Arc<BTreeMap<String, Value>>, Option<Instant>);
+
 pub(super) struct Session {
     configuration: String,
+    // Cancelled when the owner signs out or changes the account.
+    signed_out: Option<CancellationToken>,
     schemas: Option<String>,
+    // The tool list, until something suggests that it changed.
+    tools: Option<Listed>,
     pub(super) idle_until: Option<Instant>,
     wire: Wire,
     identity: Value,
@@ -107,6 +116,7 @@ impl Session {
 
     fn current(&self, configuration: &str) -> bool {
         self.configuration == configuration
+            && !self.signed_out.as_ref().is_some_and(|s| s.is_cancelled())
             && self.idle_until.is_none_or(|until| Instant::now() < until)
             && self.process.as_ref().is_none_or(ServerProcess::running)
     }
@@ -119,6 +129,7 @@ pub(super) async fn run(
     cancel: CancellationToken,
     stderr: Option<&Path>,
     mut slot: Option<&mut Option<Session>>,
+    authorization: &Authorization,
 ) -> Result<Value> {
     let configuration = server.version()?;
     let spool = match (stderr, &server.command) {
@@ -152,14 +163,26 @@ pub(super) async fn run(
     let until = previous
         .as_ref()
         .and_then(|_| deadline(server.timeout_secs));
-    // Only the read-only tool list can trigger a reconnect. Never replay a
-    // tools/call, even when the transport fails before producing a reply.
+    // Looking tools or a schema up asks the server. A call uses the saved list.
+    let mut refresh = !matches!(request, Request::Call { .. });
+    // A tools/call is never replayed once a server may have run it, even when
+    // the transport fails before producing a reply. A server that no longer
+    // knows the session has refused it, so it goes again in a new one.
     let (mut session, result) = loop {
+        let saved = previous.is_some();
         let mut session = if let Some(mut session) = previous.take() {
             session.wire.begin(cancel.clone(), until);
             session
         } else {
-            let connected = connect(dir, server, cancel.clone(), diagnostics.as_ref(), until).await;
+            let connected = connect(
+                dir,
+                server,
+                cancel.clone(),
+                diagnostics.as_ref(),
+                until,
+                authorization,
+            )
+            .await;
             let (mut wire, identity, process) = match connected {
                 Ok(connected) => connected,
                 Err(error) => return attach_diagnostics(&mut diagnostics, spool, Err(error)).await,
@@ -167,7 +190,12 @@ pub(super) async fn run(
             wire.persistent = persistent;
             Session {
                 configuration: configuration.clone(),
+                signed_out: match authorization {
+                    Authorization::User(access) => Some(access.epoch().clone()),
+                    _ => None,
+                },
                 schemas: None,
+                tools: None,
                 idle_until: None,
                 wire,
                 identity,
@@ -175,40 +203,96 @@ pub(super) async fn run(
                 diagnostics: None,
             }
         };
-        let tools = match list(&mut session.wire).await {
-            Ok(tools) => tools,
-            Err(error) => break (session, Err(error)),
-        };
-        if persistent {
-            let schemas: Vec<_> = tools
-                .iter()
-                .map(|(name, tool)| (name, &tool["inputSchema"], &tool["outputSchema"]))
-                .collect();
-            let fingerprint = digest(&serde_json::to_vec(&schemas)?);
-            if session
-                .schemas
-                .as_ref()
-                .is_some_and(|known| *known != fingerprint)
-            {
-                session.close(true).await?;
+        if saved {
+            let drained = timeout(Duration::from_millis(250), session.wire.drain()).await;
+            if !matches!(drained, Ok(Ok(()))) {
+                session.close(false).await?;
                 continue;
             }
-            session.schemas = Some(fingerprint);
         }
+        // The server announced this change, so it is not restarted for it.
+        if session.wire.take_changed() {
+            session.tools = None;
+            session.schemas = None;
+        }
+        let kept = session
+            .tools
+            .as_ref()
+            .filter(|(_, until)| !refresh && until.is_none_or(|until| Instant::now() < until))
+            .map(|(tools, _)| tools.clone());
+        let cached = kept.is_some();
+        let tools = match kept {
+            Some(tools) => tools,
+            None => {
+                let (tools, fresh_until) = match list(&mut session.wire).await {
+                    Ok((tools, fresh_until)) => (Arc::new(tools), fresh_until),
+                    // The server may have restarted and forgotten the saved session.
+                    Err(error)
+                        if saved
+                            && (error.is::<SessionLost>() || !session.wire.reusable())
+                            && !cancel.is_cancelled()
+                            && until.is_none_or(|at| Instant::now() < at) =>
+                    {
+                        session.close(false).await?;
+                        continue;
+                    }
+                    Err(error) => break (session, Err(error)),
+                };
+                // A change announced while the list was being read is not a
+                // silent one. It stays noted and the list is read again.
+                if persistent && !session.wire.changed() {
+                    let schemas: Vec<_> = tools
+                        .iter()
+                        .map(|(name, tool)| (name, &tool["inputSchema"], &tool["outputSchema"]))
+                        .collect();
+                    let fingerprint = digest(&serde_json::to_vec(&schemas)?);
+                    if session
+                        .schemas
+                        .as_ref()
+                        .is_some_and(|known| *known != fingerprint)
+                    {
+                        session.close(true).await?;
+                        continue;
+                    }
+                    session.schemas = Some(fingerprint);
+                }
+                // A list read without the owner's sign-in may be a partial one.
+                session.tools = (!session.wire.unread()).then(|| (tools.clone(), fresh_until));
+                tools
+            }
+        };
+        // Read the list again before refusing a call because of a saved one.
+        if cached && !fits(&configuration, &request, &session.identity, &tools) {
+            refresh = true;
+            previous = Some(session);
+            continue;
+        }
+        let mut outdated = false;
         let result = dispatch(
             &mut session.wire,
             &configuration,
-            request,
+            &request,
             &session.identity,
-            tools,
+            &tools,
+            cached,
+            &mut outdated,
         )
         .await;
+        match &result {
+            Err(error) if saved && error.is::<SessionLost>() && !cancel.is_cancelled() => {
+                session.close(false).await?;
+                continue;
+            }
+            // The server may have refused the call because the tool changed.
+            Ok(value) if value["ok"] != false && !outdated => {}
+            _ => session.tools = None,
+        }
         break (session, result);
     };
-    let result = if cancel.is_cancelled() {
-        Err(anyhow!("MCP request cancelled"))
-    } else {
-        result
+    // An answer that arrived before the cancellation is still what happened.
+    let result = match result {
+        Err(_) if cancel.is_cancelled() => Err(anyhow!("MCP request cancelled")),
+        result => result,
     };
     if let Some(slot) = slot
         && session.wire.reusable()
@@ -222,9 +306,13 @@ pub(super) async fn run(
         *slot = Some(session);
         return result;
     }
-    session
+    // The call has ended. Failing to close its server does not undo it.
+    if let Err(error) = session
         .close(result.is_ok() && !cancel.is_cancelled())
-        .await?;
+        .await
+    {
+        eprintln!("Unable to close an MCP session: {error}");
+    }
     attach_diagnostics(&mut diagnostics, spool, result).await
 }
 
@@ -234,10 +322,11 @@ async fn connect(
     cancel: CancellationToken,
     diagnostics: Option<&Diagnostics>,
     until: Option<Instant>,
+    authorization: &Authorization,
 ) -> Result<(Wire, Value, Option<ServerProcess>)> {
     let launch_deadline = || until.or_else(|| deadline(server.timeout_secs));
     if let Some(url) = &server.url {
-        let http = Http::new(url, &server.headers).await?;
+        let http = Http::new(url, &server.headers, authorization.clone()).await?;
         let mut wire = Wire::http(http, launch_deadline(), cancel);
         return match wire.discover().await {
             Ok(identity) => Ok((wire, identity, None)),
@@ -321,6 +410,8 @@ impl Diagnostics {
     }
 }
 
+/// Add the server's new stderr to the result. The call may have changed
+/// something outside, so a problem with its log is reported beside the result.
 async fn attach_diagnostics(
     diagnostics: &mut Option<Diagnostics>,
     spool: Option<File>,
@@ -329,16 +420,42 @@ async fn attach_diagnostics(
     let Some(diagnostics) = diagnostics else {
         return result;
     };
+    let limit = if result.is_ok() { 8192 } else { 1500 };
+    let mut tail = vec![];
+    let archived = archive_diagnostics(diagnostics, spool, limit, &mut tail).await;
+    let text = String::from_utf8_lossy(&tail);
+    let mut value = match result {
+        Ok(value) => value,
+        Err(error) if tail.is_empty() => return Err(error),
+        Err(error) => bail!("{error}\n{text}"),
+    };
+    match archived {
+        Ok(0) => return Ok(value),
+        Ok(length) => value["stderr_bytes"] = json!(length),
+        Err(error) => value["stderr_error"] = json!(error.to_string()),
+    }
+    value["stderr"] = json!(text);
+    Ok(value)
+}
+
+/// Returns the number of new bytes, after reading their end into `tail`.
+async fn archive_diagnostics(
+    diagnostics: &mut Diagnostics,
+    spool: Option<File>,
+    limit: u64,
+    tail: &mut Vec<u8>,
+) -> Result<u64> {
     let metadata = diagnostics.file.metadata()?;
     let end = metadata.len();
     let start = std::mem::replace(&mut diagnostics.offset, end);
     let length = end.saturating_sub(start);
     if length == 0 {
-        return result;
+        return Ok(0);
     }
-    let size = length.min(if result.is_ok() { 8192 } else { 1500 });
-    let mut tail = vec![0; size as usize];
-    diagnostics.file.read_exact_at(&mut tail, end - size)?;
+    let size = length.min(limit);
+    let mut last = vec![0; size as usize];
+    diagnostics.file.read_exact_at(&mut last, end - size)?;
+    *tail = last;
     if let Some(mut spool) = spool {
         let file = diagnostics.file.try_clone()?;
         tokio::task::spawn_blocking(move || {
@@ -371,28 +488,64 @@ async fn attach_diagnostics(
         })
         .await??;
     }
-    let text = String::from_utf8_lossy(&tail);
-    let mut value = result.map_err(|e| anyhow!("{e}\n{text}"))?;
-    value["stderr"] = json!(text);
-    value["stderr_bytes"] = json!(length);
-    Ok(value)
+    Ok(length)
+}
+
+fn version(configuration: &str, identity: &Value, tool: &Value) -> Result<String> {
+    Ok(digest(&serde_json::to_vec(&(
+        configuration,
+        identity,
+        tool,
+    ))?))
+}
+
+/// Whether a call can go out as it is, judging by this tool list.
+fn fits(
+    configuration: &str,
+    request: &Request,
+    identity: &Value,
+    tools: &BTreeMap<String, Value>,
+) -> bool {
+    let Request::Call {
+        tool,
+        version: expected,
+        arguments,
+        ..
+    } = request
+    else {
+        return true;
+    };
+    tools.get(tool).is_some_and(|tool| {
+        expected.as_ref().is_none_or(|expected| {
+            version(configuration, identity, tool).is_ok_and(|v| v == *expected)
+        }) && arguments_fit(&tool["inputSchema"], arguments.as_ref()).unwrap_or(false)
+    })
+}
+
+fn arguments_fit(schema: &Value, arguments: Option<&Value>) -> Result<bool> {
+    let empty = json!({});
+    let arguments = arguments.unwrap_or(&empty);
+    Ok(arguments.is_object() && validator(schema)?.is_valid(arguments))
 }
 
 async fn dispatch(
     wire: &mut Wire,
     configuration: &str,
-    request: Request,
+    request: &Request,
     identity: &Value,
-    tools: BTreeMap<String, Value>,
+    tools: &BTreeMap<String, Value>,
+    cached: bool,
+    // Set when the saved list turns out to be out of date.
+    outdated: &mut bool,
 ) -> Result<Value> {
     let summary = |tool: &Value| -> Result<Value> {
-        let version = digest(&serde_json::to_vec(&(configuration, identity, tool))?);
+        let version = version(configuration, identity, tool)?;
         Ok(json!({
             "name":tool["name"],"description":tool["description"],
             "annotations":tool["annotations"], "version":version
         }))
     };
-    let (server_name, tool_name) = match &request {
+    let (server_name, tool_name) = match request {
         Request::Tools { server } => {
             let entries = tools.values().map(summary).collect::<Result<Vec<_>>>()?;
             return Ok(json!({"server":server, "source":identity,"tools":entries}));
@@ -408,7 +561,7 @@ async fn dispatch(
     selected["source"] = identity.clone();
     let Request::Call {
         version, arguments, ..
-    } = &request
+    } = request
     else {
         selected["inputSchema"] = tool["inputSchema"].clone();
         if let Some(output) = tool.get("outputSchema") {
@@ -423,12 +576,12 @@ async fn dispatch(
         );
     }
     let schema = &tool["inputSchema"];
-    let empty = json!({});
-    let arguments = arguments.as_ref().unwrap_or(&empty);
     ensure!(
-        arguments.is_object() && validator(schema)?.is_valid(arguments),
+        arguments_fit(schema, arguments.as_ref())?,
         "MCP arguments do not match the tool schema"
     );
+    let empty = json!({});
+    let arguments = arguments.as_ref().unwrap_or(&empty);
     let output = tool.get("outputSchema").map(validator).transpose()?;
     let result = wire.call(tool_name, arguments, schema).await?;
     let success = match result.get("isError") {
@@ -436,10 +589,27 @@ async fn dispatch(
         Some(flag) => !flag.as_bool().context("Invalid MCP tool status")?,
     };
     if success && let Some(validator) = output {
+        let structured = result.get("structuredContent");
+        let mut valid = structured.is_some_and(|value| validator.is_valid(value));
+        // A saved schema may be out of date. Reading the list runs nothing.
+        if !valid && cached {
+            *outdated = true;
+        }
+        if !valid
+            && cached
+            && let Ok((current, _)) = list(wire).await
+            && let Some(tool) = current.get(tool_name)
+        {
+            valid = match tool.get("outputSchema") {
+                None => true,
+                Some(schema) => {
+                    let current = self::validator(schema)?;
+                    structured.is_some_and(|value| current.is_valid(value))
+                }
+            };
+        }
         ensure!(
-            result
-                .get("structuredContent")
-                .is_some_and(|value| validator.is_valid(value)),
+            valid,
             "MCP output failed validation after the tool ran. Check the outcome before retrying."
         );
     }
@@ -461,15 +631,30 @@ async fn dispatch(
     if let Some(data) = result.get("structuredContent") {
         selected["structuredContent"] = data.clone();
     }
+    if wire.unread() {
+        selected["note"] = json!(
+            "The saved sign-in could not be read from Keychain, so this call ran without one. The owner can allow Helix to use its Keychain item."
+        );
+    }
     Ok(selected)
 }
 
-async fn list(wire: &mut Wire) -> Result<BTreeMap<String, Value>> {
+/// The server's tools, and until when they stay fresh. Legacy servers announce
+/// changes. Protocol 2026-07-28 does so only on a subscription, which Helix does
+/// not open, so its list lasts for the shortest `ttlMs` of its pages.
+async fn list(wire: &mut Wire) -> Result<(BTreeMap<String, Value>, Option<Instant>)> {
     let mut tools = BTreeMap::new();
+    let mut fresh_until: Option<Instant> = None;
     let mut cursors = HashSet::new();
     let mut params = json!({});
     loop {
         let page = wire.rpc("tools/list", params).await?;
+        if wire.modern() {
+            let ttl = Duration::from_millis(page["ttlMs"].as_u64().unwrap_or(0));
+            if let Some(expires) = Instant::now().checked_add(ttl) {
+                fresh_until = Some(fresh_until.map_or(expires, |until| until.min(expires)));
+            }
+        }
         for tool in page["tools"].as_array().context("Invalid MCP tool list")? {
             let name = tool["name"].as_str().context("Missing MCP tool name")?;
             if wire.valid_tool(tool) {
@@ -480,7 +665,7 @@ async fn list(wire: &mut Wire) -> Result<BTreeMap<String, Value>> {
             }
         }
         let Some(cursor) = page.get("nextCursor").filter(|v| !v.is_null()) else {
-            return Ok(tools);
+            return Ok((tools, fresh_until));
         };
         let cursor = cursor.as_str().context("Invalid MCP cursor")?;
         ensure!(cursors.insert(cursor.to_owned()), "Repeated MCP cursor");
@@ -516,11 +701,35 @@ mod tests {
             CancellationToken::new(),
             Some(&diagnostics),
             Some(Instant::now()),
+            &Authorization::None,
         )
         .await
         .err()
         .unwrap();
         assert!(error.to_string().contains("timed out"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_completed_call_keeps_its_result_when_stderr_cannot_be_saved() -> Result<()> {
+        let mut diagnostics = Some(Diagnostics::new()?);
+        diagnostics
+            .as_ref()
+            .unwrap()
+            .file
+            .try_clone()?
+            .write_all(b"warning")?;
+        let temp = tempfile::NamedTempFile::new()?;
+        let refuses_writes = File::open(temp.path())?;
+        let result = attach_diagnostics(
+            &mut diagnostics,
+            Some(refuses_writes),
+            Ok(json!({"content":"sent"})),
+        )
+        .await?;
+        assert_eq!(result["content"], "sent");
+        assert_eq!(result["stderr"], "warning");
+        assert!(result["stderr_error"].is_string(), "{result}");
         Ok(())
     }
 

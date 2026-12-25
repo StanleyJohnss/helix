@@ -2,10 +2,24 @@
 //! workspace a future run may see, never the destination of a running task.
 use crate::*;
 
+/// Every chat, or the one named by `thread`.
 pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
-    rows(
+    select(db, "?1 IS NULL OR t.id=?1", [thread])
+}
+
+/// Chats that differ from the snapshot at `previous`. Placing them among the
+/// rest by `updated`, then `seq`, both descending, gives the order of `list`.
+pub fn changed(db: &Connection, previous: i64) -> Result<Vec<Value>> {
+    select(
         db,
-        "SELECT json_object('id',t.id,'project',t.project,'title',t.title,'updated',t.updated,
+        "t.id IN (SELECT id FROM list_edits WHERE kind='thread' AND cursor>?1)",
+        [previous],
+    )
+}
+
+fn select(db: &Connection, scope: &str, args: impl rusqlite::Params) -> Result<Vec<Value>> {
+    let sql = format!(
+        "SELECT json_object('id',t.id,'seq',t.rowid,'project',t.project,'title',t.title,'updated',t.updated,
           'empty',json(iif(EXISTS(SELECT 1 FROM runs r WHERE r.thread=t.id),'false','true')),
           'pinned_at',t.pinned_at,'pinned',json(iif(t.pinned_at IS NULL,'false','true')),
           'standalone',json(iif(t.project IS NULL,'true','false')),
@@ -20,6 +34,7 @@ pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
               SELECT 1 FROM runs r WHERE r.thread=t.id AND r.status IN ('ready','running','paused','waiting')
           ),'false','true')),
           'status',coalesce(last.status,'idle'),'last_run',last.id,
+          'last_started',last.started,'last_ended',last.ended,
           'wake_at',iif(last.status='waiting',last.wake_at,NULL),
           -- Start order picks an agent's color, so it must not depend on who has finished.
           'agents',json(iif(last.status IN ('ready','running','paused','waiting'),(
@@ -31,9 +46,9 @@ pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
          FROM threads t LEFT JOIN runs last ON last.rowid=(
              SELECT r.rowid FROM runs r WHERE r.thread=t.id AND r.parent IS NULL
              ORDER BY r.rowid DESC LIMIT 1
-         ) WHERE (?1 IS NULL OR t.id=?1) ORDER BY t.updated DESC,t.rowid DESC",
-        [thread],
-    )
+         ) WHERE {scope} ORDER BY t.updated DESC,t.rowid DESC"
+    );
+    rows(db, &sql, args)
 }
 
 fn get(db: &Connection, thread: &str) -> Result<Value> {
@@ -58,6 +73,31 @@ pub fn create(db: &Connection, scope: &Value, title: &str) -> Result<Value> {
     let id = uuid();
     insert(db, &id, scope, title)?;
     get(db, &id)
+}
+
+/// The latest task of a chat in a few fields, for callers without a window.
+/// The answer is the last finished assistant message of the lead agent.
+pub fn result(db: &Connection, thread: &str) -> Result<Value> {
+    one(
+        db,
+        "SELECT json_object('thread',t.id,'title',t.title,'run',r.id,'revision',r.revision,'account',r.account,'mode',r.mode,'effort',r.effort,
+          'speed',(SELECT coalesce(json_extract(e.data,'$.speed'),if(json_extract(e.data,'$.fast'),'priority')) FROM events e
+                   WHERE e.run=r.id AND e.kind='user' ORDER BY e.id LIMIT 1),
+          'status',coalesce(r.status,'idle'),
+          'error',r.error,'wake_at',iif(r.status='waiting',r.wake_at,NULL),
+          'text',(SELECT e.text FROM events e WHERE e.run=r.id AND e.kind='assistant'
+                  AND json_extract(e.data,'$.streaming') IS NOT 1 ORDER BY e.id DESC LIMIT 1),
+          'questions',json((SELECT json_group_array(json_extract(item.value,'$.title'))
+              FROM questions q JOIN runs a ON a.id=q.run JOIN json_each(q.items) item
+              WHERE a.thread=t.id AND q.status='open')),
+          'approvals',(SELECT count(*) FROM approvals p JOIN runs a ON a.id=p.run
+              WHERE a.thread=t.id AND p.status='pending'))
+         FROM threads t LEFT JOIN runs r ON r.rowid=(
+             SELECT rowid FROM runs WHERE thread=t.id AND parent IS NULL ORDER BY rowid DESC LIMIT 1
+         ) WHERE t.id=?",
+        [thread],
+    )
+    .context("Chat no longer exists")
 }
 
 /// A manual name always wins, even when the first response is still arriving.
@@ -236,10 +276,17 @@ mod tests {
         assert_eq!(waiting["agents"], json!([1, 3]));
         assert_eq!(waiting["wake_at"], 42);
 
-        db.execute("UPDATE runs SET status='completed' WHERE id='lead'", [])?;
+        db.execute(
+            "UPDATE runs SET status='completed',ended=90 WHERE id='lead'",
+            [],
+        )?;
         let completed = get(&db, "a")?;
         assert_eq!(completed["agents"], json!([]));
         assert_eq!(completed["wake_at"], Value::Null);
+        assert_eq!(
+            (&completed["last_started"], &completed["last_ended"]),
+            (&json!(0), &json!(90))
+        );
         Ok(())
     }
 }

@@ -140,6 +140,7 @@ import SwiftUI
     @ObservedObject var session: HelixSession
     let project: String
     @State private var selection = ""
+    @AppStorage("HelixChangesView") private var view = "review"
 
     var body: some View {
         if let record = session.projects.first(where: { $0.recordID == project }) {
@@ -155,8 +156,14 @@ import SwiftUI
                     .lineLimit(1).truncationMode(.middle)
                     .padding(.horizontal, 12).padding(.top, 8)
                 }
-                // Keep a review, including checked digests, local to this folder.
-                HelixFolderChanges(session: session, project: project, folder: folder).id(folder)
+                HelixSegments(items: [("review", "Review", nil), ("git", "Git", nil)], selection: $view, fill: true)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                if view == "git" {
+                    HelixGitPanel(session: session, project: project, folder: folder).id(folder)
+                } else {
+                    // Keep a review, including checked digests, local to this folder.
+                    HelixFolderChanges(session: session, project: project, folder: folder).id(folder)
+                }
             }
         }
     }
@@ -219,6 +226,12 @@ import SwiftUI
             }
             Spacer(minLength: 0)
             if model.loading { ProgressView().controlSize(.small) }
+            Button("Review…") {
+                let main = projectRecord?.string("path") == model.folder
+                session.startReview(project: model.project, folder: main ? nil : model.folder)
+            }
+            .buttonStyle(.helixSoft).disabled(!session.connected)
+            .help("Have a new agent look for defects in the changes")
             if !model.stored {
                 HelixIconButton("arrow.clockwise", "Refresh", size: 25) { Task { await model.refresh() } }
                     .disabled(model.loading || !session.connected)
@@ -299,6 +312,7 @@ import SwiftUI
         .onTapGesture { model.selection = file.path }
         .contextMenu {
             Button("Open in Panel") { open(file) }
+            Divider()
             Button("Discard…", role: .destructive) { discarding = file }
                 .disabled(model.loading || !session.connected)
         }

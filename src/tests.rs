@@ -38,6 +38,44 @@ pub(super) fn agent_tools(lead: &Run) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn a_result_reports_the_last_reply_and_what_waits_for_the_owner() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    let args = json!({"thread":run.thread});
+    app.transaction(|db| {
+        event(db, &run.id, "assistant", "First reply", json!({}))?;
+        event(
+            db,
+            &run.id,
+            "assistant",
+            "Half a rep",
+            json!({"streaming":true}),
+        )?;
+        store::ask(db, &run, &json!([{"id":"scope","title":"Which period?"}]))?;
+        Ok(())
+    })?;
+    let result = commands::handle(&app, "thread.result", &args, &uuid()).await?;
+    assert_eq!(result["run"], json!(run.id));
+    assert_eq!(result["status"], "running");
+    assert_eq!(result["text"], "First reply");
+    assert_eq!(result["questions"], json!(["Which period?"]));
+    assert_eq!(result["approvals"], 0);
+
+    let empty = commands::handle(&app, "thread.create", &json!({"project":null}), &uuid()).await?;
+    let result = commands::handle(
+        &app,
+        "thread.result",
+        &json!({"thread":empty["id"]}),
+        &uuid(),
+    )
+    .await?;
+    assert_eq!(result["status"], "idle");
+    assert_eq!(result["text"], Value::Null);
+    let missing = commands::handle(&app, "thread.result", &json!({"thread":uuid()}), &uuid()).await;
+    assert_eq!(missing.unwrap_err().to_string(), "Chat no longer exists");
+    Ok(())
+}
+
+#[tokio::test]
 async fn manual_compaction_revises_only_the_displayed_context_once() -> Result<()> {
     let (_tmp, app, run) = setup().await?;
     app.transaction(|db| {
@@ -474,13 +512,16 @@ async fn crash_at_dispatch_preserves_the_intent_and_does_not_replay_the_call() -
         find(&db, "SELECT status FROM calls WHERE id='operation'", [])?.as_deref(),
         Some("unknown")
     );
-    let interrupted = one(
-        &db,
-        "SELECT data FROM events WHERE source='partial:callback' AND kind='result'",
-        [],
-    )?;
-    assert_eq!(interrupted["operation_id"], "callback");
-    assert_eq!(interrupted["status"], "failed");
+    for (id, name) in [("callback", "research"), ("operation", "gmail")] {
+        let interrupted = one(
+            &db,
+            "SELECT data FROM events WHERE source='partial:'||? AND kind='result'",
+            [id],
+        )?;
+        assert_eq!(interrupted["operation_id"], id);
+        assert_eq!(interrupted["tool"], name);
+        assert_eq!(interrupted["status"], "failed");
+    }
     assert_eq!(
         rows(&db, "SELECT data FROM events WHERE kind='error'", [])?.len(),
         1
@@ -1300,7 +1341,7 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
     // An action that arrived before the poll must not wake the next idle poll.
     tokio::select! {
         biased;
-        _ = app.broker.next(&app) => bail!("A stale wakeup ended the next broker poll"),
+        _ = app.broker.next(&app, None) => bail!("A stale wakeup ended the next broker poll"),
         _ = tokio::task::yield_now() => {}
     }
     assert_eq!(
@@ -1339,6 +1380,25 @@ async fn gmail_preflight_refusal_and_reversible_changes_do_not_poison_delivery()
     }
     let retry = tools::execute(&app, &r, &uuid(), "gmail", draft, &token).await?;
     assert_eq!(retry["ok"], true);
+    // An agent of this task already sent the same message.
+    let agent = uuid();
+    app.db.lock().execute_batch(&format!(
+        "CREATE TEMP TABLE copy AS SELECT * FROM runs WHERE id='{0}';
+         UPDATE copy SET id='{agent}',parent='{0}';
+         INSERT INTO runs SELECT * FROM copy;
+         DROP TABLE copy;",
+        r.id
+    ))?;
+    let sent = uuid();
+    app.db.lock().execute(
+        "INSERT INTO effects VALUES(?,?,1,'test@example.invalid',?,'confirmed',NULL)",
+        params![sent, agent, send.to_string()],
+    )?;
+    let repeated = tools::execute(&app, &r, &uuid(), "gmail", send.clone(), &token).await?;
+    assert_eq!(repeated["state"], "confirmed", "{repeated}");
+    app.db
+        .lock()
+        .execute("DELETE FROM effects WHERE id=?", [&sent])?;
     // A rejected request is safe to try. This fixture loses that new response.
     let lost = tools::execute(&app, &r, &uuid(), "gmail", send, &token).await;
     assert!(lost.unwrap_err().to_string().contains("Outcome unknown"));
@@ -2052,17 +2112,30 @@ async fn project_folders_run_in_a_working_copy_until_changes_are_applied() -> Re
     );
     let trusted = start("Work in place").await?;
     assert_eq!(trusted.cwd, original);
+    // Trust stays visible while its tasks cannot be stopped.
+    let untrust = json!({"project":id,"trusted":false});
+    app.db.lock().execute_batch(
+        "CREATE TEMP TRIGGER refuse BEFORE UPDATE ON runs
+         BEGIN SELECT RAISE(ABORT,'refused'); END",
+    )?;
+    let refused = commands::handle(&app, "project.trust", &untrust, &uuid()).await;
+    assert!(refused.is_err());
+    assert!(copies::trusted(&app, &id));
+    app.db.lock().execute_batch("DROP TRIGGER refuse")?;
     // Without trust, nothing keeps working in the original.
-    commands::handle(
-        &app,
-        "project.trust",
-        &json!({"project":id,"trusted":false}),
-        &uuid(),
-    )
-    .await?;
+    commands::handle(&app, "project.trust", &untrust, &uuid()).await?;
     let stopped = app.transaction(|db| Run::get(db, &trusted.id))?;
     assert_eq!(stopped.status, "cancelled");
-    assert_ne!(start("Back to the copy").await?.cwd, original);
+    let copy = start("Back to the copy").await?;
+    assert_ne!(copy.cwd, original);
+    // Discarding replaces a broken link left in place of the copy.
+    commands::handle(&app, "cancel", &json!({"run":copy.id}), &uuid()).await?;
+    std::fs::remove_dir_all(&copy.cwd)?;
+    std::os::unix::fs::symlink("missing", &copy.cwd)?;
+    let error = start("Broken copy").await.unwrap_err().to_string();
+    assert!(error.contains("Discard its changes"), "{error}");
+    commands::handle(&app, "project.discard", &json!({"project":id}), &uuid()).await?;
+    assert_eq!(start("New copy").await?.cwd, copy.cwd);
     Ok(())
 }
 
@@ -2422,6 +2495,151 @@ async fn play(script: Value) -> Result<(tempfile::TempDir, App, Run)> {
     Ok((tmp, app, run))
 }
 
+/// Let `work` reach its end while the database refuses writes, as on a full disk.
+async fn finish_without_writes(app: &App, go: PathBuf, settled: impl Fn() -> bool) -> Result<()> {
+    app.db.lock().pragma_update(None, "query_only", true)?;
+    std::fs::write(go, b"")?;
+    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+        while !settled() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    app.db.lock().pragma_update(None, "query_only", false)?;
+    Ok(())
+}
+
+const HELD: &str = "touch started; while [ ! -e go ]; do sleep 0.05; done; echo done";
+
+async fn exists(path: PathBuf) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("The command did not start")
+}
+
+#[tokio::test]
+async fn a_run_settles_once_the_database_accepts_writes_again() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let script = json!([[{"name":"workspace","args":{"op":"bash","command":HELD}}]]);
+    let args = json!({"thread":uuid(),"text":format!("fixture:{script}")});
+    let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
+    let run = Run::get(&app.db.lock(), required(&started, "run")?)?;
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    exists(run.cwd.join("started")).await?;
+    let service = app.clone();
+    finish_without_writes(&app, run.cwd.join("go"), move || {
+        service.active.lock().is_empty()
+    })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while Run::get(&app.db.lock(), &run.id).unwrap().status == "running" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("The run kept its slot without a driver")?;
+    assert_eq!(Run::get(&app.db.lock(), &run.id)?.status, "failed");
+    dispatch.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_background_result_is_stored_once_the_database_accepts_writes_again() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let receipt = workspace(
+        &app,
+        &r,
+        json!({"op":"bash","command":HELD,"background":true}),
+    )
+    .await?;
+    exists(r.cwd.join("started")).await?;
+    let (service, start) = (app.clone(), std::time::Instant::now());
+    finish_without_writes(&app, r.cwd.join("go"), move || {
+        let jobs = service.jobs.lock();
+        // Stopping jobs long after this one ended does not change its outcome.
+        if start.elapsed() > Duration::from_secs(1) {
+            jobs.values().for_each(|job| job.cancel());
+        }
+        jobs.is_empty()
+    })
+    .await?;
+    // Its output could not be saved, but whoever waits for it is told.
+    let (status, result) = job_done(&app, &receipt).await;
+    assert_eq!(status, "failed", "{result}");
+    let told = "SELECT count(*) FROM inbox WHERE run=? AND kind='job'";
+    let told: i64 = app.db.lock().query_row(told, [&r.id], |row| row.get(0))?;
+    assert_eq!(told, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pausing_and_resuming_during_a_response_keeps_it() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let script = json!([["word ".repeat(60)]]);
+    let args = json!({"thread":uuid(),"text":format!("fixture:{script}")});
+    let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
+    let run = json!({"run":required(&started, "run")?});
+    let id = s(&run["run"]);
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    let answers = || {
+        rows(
+            &app.db.lock(),
+            "SELECT json_quote(id) FROM events WHERE run=? AND kind='assistant'",
+            [id],
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while answers()?.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for command in ["pause", "resume"] {
+            commands::handle(&app, command, &run, &uuid()).await?;
+        }
+        while Run::get(&app.db.lock(), id)?.status != "completed" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    dispatch.abort();
+    assert_eq!(Run::get(&app.db.lock(), id)?.turns, 1);
+    assert_eq!(answers()?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn trusting_a_project_wakes_the_task_that_waits_for_an_approval() -> Result<()> {
+    let (_tmp, app, r) = asking().await?;
+    let request = fetch(&app, &r).await?;
+    let own = tempfile::tempdir()?;
+    app.transaction(|db| {
+        db.execute(
+            "UPDATE projects SET path=? WHERE id=?",
+            params![own.path().canonicalize()?.to_str(), r.project],
+        )?;
+        db.execute(
+            "UPDATE runs SET status='waiting',wait_for=? WHERE id=?",
+            params![format!("job:{}", s(&request["job"])), r.id],
+        )?;
+        Ok(())
+    })?;
+    let args = json!({"project":r.project,"trusted":true});
+    commands::handle(&app, "project.trust", &args, &uuid()).await?;
+    assert_eq!(Run::get(&app.db.lock(), &r.id)?.status, "ready");
+    let (status, result) = job_done(&app, &request).await;
+    assert!(
+        status == "failed" && result.contains("Ask again"),
+        "{result}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_lost_connection_keeps_the_run_and_repeats_only_the_request() -> Result<()> {
     let step = json!({"name":"workspace","args":{"op":"bash","command":"echo once >> count.txt"}});
@@ -2588,6 +2806,42 @@ async fn an_ended_agent_returns_its_unused_requests_once() -> Result<()> {
     drop(app);
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
     assert_eq!(budget(&app, &lead.id)?, 298);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_parent_can_open_the_rest_of_a_long_agent_answer() -> Result<()> {
+    let long = format!("{}\nThe cause is in settleQueue.", "x".repeat(9000));
+    let repeat = json!({"name":"workspace","args":{"op":"bash","command":"echo same"}});
+    // The last agent answers early, then stops for repeating the same call.
+    let mut stopped = vec![json!([repeat]); 12];
+    stopped[0] = json!([long, repeat]);
+    for (answer, whole, inner, status) in [
+        (long.as_str(), false, json!([[long]]), "completed"),
+        ("Short.", true, json!([["Short."]]), "completed"),
+        (long.as_str(), false, json!(stopped), "failed"),
+    ] {
+        let (_tmp, app, lead) = play(json!([
+            [{"name":"agent","args":{"task":format!("fixture:{inner}")}}, {"name":"wait","args":{"for":"child"}}],
+            ["Done."]
+        ]))
+        .await?;
+        assert_eq!(lead.status, "completed");
+        let db = app.db.lock();
+        let result = one(
+            &db,
+            "SELECT payload FROM inbox WHERE run=? AND kind='child'",
+            [&lead.id],
+        )?;
+        assert_eq!(result["status"], status);
+        assert_eq!(result["summary"] == answer, whole);
+        assert_eq!(result["source_id"].is_null(), whole);
+        if !whole {
+            let read = json!({"op":"read","id":result["source_id"],"start":2});
+            let rest = lead.context(&db, &app.root)?.command(read)?;
+            assert!(rest.to_string().contains("The cause is in settleQueue."));
+        }
+    }
     Ok(())
 }
 
@@ -3072,3 +3326,251 @@ async fn linked_folder_edits_are_atomic_and_keep_the_original_project_and_files(
     assert!(folders::paths(&app.db.lock(), &run.project)?.is_empty());
     Ok(())
 }
+
+fn rules_in(folder: &Path, files: &[(&str, &str)]) -> Result<()> {
+    for (name, text) in files {
+        let path = folder.join(name);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, text)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rules_in_subfolders_are_named_once_and_inherited() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    rules_in(
+        &r.cwd,
+        &[
+            ("AGENTS.md", "Main rule"),
+            ("web/AGENTS.md", "Private text"),
+            ("web/CLAUDE.md", "Second choice"),
+            ("web/deep/er/Agents.md", "Rule"),
+            ("api/AGENTS.md", "Base"),
+            ("api/AGENTS.override.md", "Override"),
+            ("empty/AGENTS.md", ""),
+            ("blank/AGENTS.override.md", " \n"),
+            ("blank/AGENTS.md", "Rule"),
+            ("docs/CLAUDE.md", "Fallback"),
+            (".gitignore", "out/\n/local/AGENTS.md\n"),
+            ("out/AGENTS.md", "Built"),
+            ("local/AGENTS.md", "Ignored"),
+            (".cache/AGENTS.md", "Hidden"),
+        ],
+    )?;
+    let outside = tempfile::tempdir()?;
+    std::fs::write(outside.path().join("AGENTS.md"), "Elsewhere")?;
+    std::os::unix::fs::symlink(outside.path(), r.cwd.join("link"))?;
+    app.db.lock().execute(
+        "UPDATE runs SET instructions='Main rule' WHERE id=?",
+        [&r.id],
+    )?;
+    let run = || Run::get(&app.db.lock(), &r.id);
+    guidance::capture_nested(&app, &run()?).await?;
+    let rules = run()?.instructions;
+    let list: Vec<_> = rules.lines().filter_map(|l| l.strip_prefix("- ")).collect();
+    assert_eq!(
+        list,
+        [
+            "api/AGENTS.override.md",
+            "blank/AGENTS.md",
+            "docs/CLAUDE.md",
+            "web/AGENTS.md",
+            "web/deep/er/AGENTS.md"
+        ]
+    );
+    assert!(rules.starts_with("Main rule\n\n") && !rules.contains("Private text"));
+
+    // A restart before the first request, and files that appear later.
+    rules_in(&r.cwd, &[("new/AGENTS.md", "Later")])?;
+    guidance::capture_nested(&app, &run()?).await?;
+    assert_eq!(run()?.instructions, rules);
+
+    let args = json!({"task":"Look.","workspace":"fork"});
+    let child = tools::execute(
+        &app,
+        &run()?,
+        &uuid(),
+        "agent",
+        args,
+        &CancellationToken::new(),
+    )
+    .await?;
+    let child = Run::get(&app.db.lock(), s(&child["child"]))?;
+    guidance::capture_nested(&app, &child).await?;
+    assert_eq!(child.instructions, rules);
+    Ok(())
+}
+
+#[tokio::test]
+async fn many_rules_in_subfolders_stay_a_short_list() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    for n in 0..30 {
+        rules_in(&r.cwd, &[(&format!("a/b/m{n:02}/AGENTS.md"), "Rule")])?;
+    }
+    rules_in(&r.cwd, &[("z/AGENTS.md", "Rule")])?;
+    guidance::capture_nested(&app, &r).await?;
+    let rules = Run::get(&app.db.lock(), &r.id)?.instructions;
+    assert_eq!(rules.matches("\n- ").count(), 20);
+    // The folders at the top matter to most of the work.
+    assert!(rules.contains("\n\n- z/AGENTS.md\n") && rules.contains("11 more"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ignore_files_count_up_to_the_repository_for_rules_in_subfolders() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    for name in ["plain", "repo/app"] {
+        let rules = [("web/AGENTS.md", "Rule"), ("gen/AGENTS.md", "Rule")];
+        rules_in(&home.join(name), &rules)?;
+    }
+    rules_in(&home, &[(".gitignore", "*"), ("repo/.gitignore", "gen/")])?;
+    std::fs::create_dir(home.join("repo/.git"))?;
+    let list = async |name: &str| {
+        let data = home.join("data");
+        let found = guidance::nested(&data, &home.join(name), &["AGENTS.md"]).await?;
+        Ok::<_, anyhow::Error>(found.unwrap_or_default().matches("\n- ").count())
+    };
+    assert_eq!(list("plain").await?, 2);
+    assert_eq!(list("repo").await?, 1);
+    assert_eq!(list("repo/app").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_names_rules_in_subfolders_before_its_first_request_only() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let app = Service::open(root, true).await?;
+    let outside = tempfile::tempdir()?;
+    let mut paths = Vec::new();
+    for name in ["with", "without", "linked"] {
+        let path = outside.path().canonicalize()?.join(name);
+        std::fs::create_dir(&path)?;
+        paths.push(path);
+    }
+    rules_in(&paths[0], &[("web/AGENTS.md", "Rule")])?;
+    rules_in(&paths[2], &[("lib/AGENTS.md", "Rule")])?;
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    let mut inputs = Vec::new();
+    for path in &paths[..2] {
+        let args = json!({"name":"Project","path":path});
+        let project = commands::handle(&app, "project.create", &args, &uuid()).await?;
+        if path == &paths[0] {
+            let args = json!({"project":project["id"],"previous":[],"folders":[paths[2]]});
+            commands::handle(&app, "project.folders", &args, &uuid()).await?;
+        }
+        let write = "mkdir -p later && echo Rule > later/AGENTS.md";
+        let script =
+            json!([[{"name":"workspace","args":{"op":"bash","command":write}}], ["Done."]]);
+        let args =
+            json!({"thread":uuid(),"project":project["id"],"text":format!("fixture:{script}")});
+        let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
+        let run = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let run = Run::get(&app.db.lock(), s(&started["run"]))?;
+                if !matches!(run.status.as_str(), "ready" | "running") {
+                    return Ok::<_, anyhow::Error>(run);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert_eq!((run.status.as_str(), run.turns), ("completed", 2));
+        inputs.push(inference::request(&run, &app.db.lock(), &app)?["input"].to_string());
+    }
+    dispatch.abort();
+    assert!(inputs[0].contains("- web/AGENTS.md") && inputs[0].contains("- lib/AGENTS.md"));
+    assert!(!inputs[0].contains("- later/AGENTS.md"));
+    assert!(
+        !inputs[1].contains("AGENTS.md instructions"),
+        "{}",
+        inputs[1]
+    );
+    Ok(())
+}
+
+#[path = "../crates/extensions/tests/fixtures/oauth.rs"]
+#[allow(dead_code)]
+mod oauth_server;
+
+#[tokio::test]
+async fn an_agent_uses_a_server_only_while_the_owner_is_signed_in() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let server = oauth_server::Server::start().await?;
+    std::fs::create_dir_all(app.root.join("extensions"))?;
+    std::fs::write(
+        app.root.join("extensions/mcp.json"),
+        json!({"mcpServers":{"files":{"url":server.url(),"persistent":true}}}).to_string(),
+    )?;
+    let settings = async |op: &str| {
+        commands::handle(
+            &app,
+            &format!("mcp.{op}"),
+            &json!({"server":"files"}),
+            &uuid(),
+        )
+        .await
+    };
+    let call = async || {
+        tools::execute(
+            &app,
+            &r,
+            &uuid(),
+            "extensions",
+            json!({"op":"call","server":"files","tool":"save"}),
+            &CancellationToken::new(),
+        )
+        .await
+    };
+    assert_eq!(
+        settings("status").await?["servers"][0]["state"],
+        "signed_out"
+    );
+    let error = call().await.unwrap_err().to_string();
+    assert!(error.contains("sign in under Settings"), "{error}");
+    let status = settings("login").await?;
+    assert_eq!(status["servers"][0]["state"], "signed_in");
+    assert_eq!(call().await?["text"], json!(["Saved"]));
+    let status = settings("logout").await?;
+    assert_eq!(status["servers"][0]["state"], "signed_out");
+    assert!(status["warning"].is_null(), "{status}");
+    assert_eq!(server.seen("/revoke").len(), 1);
+    assert!(call().await.is_err());
+    // Only commands from Settings change a sign-in.
+    let refused = tools::execute(
+        &app,
+        &r,
+        &uuid(),
+        "extensions",
+        json!({"op":"login","server":"files"}),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(refused.is_err() && server.grants("authorization_code") == 1);
+    Ok(())
+}
+
+#[test]
+fn stopping_finishes_a_store_but_does_not_wait_for_a_prompt() {
+    use std::{sync::mpsc, time::Instant};
+    let runtime = || tokio::runtime::Runtime::new().unwrap();
+    let (stored, done) = mpsc::channel();
+    let store = runtime();
+    store.spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(1300));
+        stored.send(())
+    });
+    wind_down(store, Instant::now() + Duration::from_secs(5));
+    assert!(done.try_recv().is_ok());
+
+    let (_answer, prompt) = mpsc::channel::<()>();
+    let waiting = runtime();
+    waiting.spawn_blocking(move || prompt.recv());
+    let start = Instant::now();
+    wind_down(waiting, start);
+    assert!(start.elapsed() < Duration::from_secs(4));
+}
+
+mod fuzz;

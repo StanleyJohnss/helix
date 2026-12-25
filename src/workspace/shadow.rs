@@ -1,6 +1,6 @@
 //! Git is an object store here. SQLite owns history and IDs. Only the private
 //! repository receives index updates, refs or new objects.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,6 +13,7 @@ use std::{
 };
 
 mod capture;
+pub(super) use capture::{Gaps, Names, covers, folded, ignore_case, readable};
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +28,9 @@ pub(super) struct Capture {
     pub head: Option<String>,
     pub skipped_large_files: Vec<String>,
     pub ignored: Vec<String>,
+    /// What this version leaves out because Helix may not read it. None if
+    /// that was an error.
+    pub gaps: Option<Gaps>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,6 +67,10 @@ pub(super) fn git(cwd: &Path) -> Command {
             "core.attributesFile=/dev/null",
             "-c",
             "core.precomposeUnicode=false",
+            // Patches name files as they are, so that the patch tool can
+            // apply them.
+            "-c",
+            "core.quotePath=false",
             "-c",
             "gc.auto=0",
         ]);
@@ -208,7 +216,22 @@ impl Shadow {
         Ok(())
     }
 
+    /// A killed or failed import leaves its unfinished pack and a report. The
+    /// caller holds the project's gate, so no other import is running.
+    fn discard_partial_packs(&self) -> Result<()> {
+        for (dir, prefix) in [("objects/pack", "tmp_"), ("", "fast_import_crash_")] {
+            for entry in fs::read_dir(self.dir.join(dir))? {
+                let entry = entry?;
+                if entry.file_name().as_bytes().starts_with(prefix.as_bytes()) {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn gc(&self) -> Result<()> {
+        self.discard_partial_packs()?;
         run(self.git().args(["gc", "--quiet", "--prune=now"]))?;
         Ok(())
     }
@@ -227,6 +250,23 @@ impl Shadow {
             .spawn()?;
         let out = BufReader::new(child.stdout.take().unwrap());
         Ok(Reader { child, out })
+    }
+
+    /// Files of `to` whose names `from` does not have.
+    pub(super) fn added(&self, from: &str, to: &str) -> Result<Vec<PathBuf>> {
+        let names = run(self.git().args([
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "--diff-filter=A",
+            "-z",
+            from,
+            to,
+            "--",
+        ]))?;
+        Ok(records(&names)
+            .map(|name| PathBuf::from(OsStr::from_bytes(name)))
+            .collect())
     }
 
     pub(super) fn diff(

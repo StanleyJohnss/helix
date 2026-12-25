@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 @MainActor
@@ -114,32 +115,86 @@ struct ScheduleEditor: View {
 
     private var calendar: some View {
         Section {
-            Picker("Repeat", selection: $draft.frequency) {
-                Text("Once").tag("once")
-                Text("Daily").tag("daily")
-                Text("Weekdays").tag("weekdays")
-                Text("Weekly").tag("weekly")
+            Picker("Start", selection: $draft.start) {
+                Text("At a time").tag(PlannerDraft.Start.time)
+                Text("New mail").tag(PlannerDraft.Start.mail)
+                Text("Folder change").tag(PlannerDraft.Start.folder)
             }
             .pickerStyle(.segmented)
-            DatePicker(draft.frequency == "once" ? "Run at" : "Start at", selection: $draft.wallTime,
-                       displayedComponents: [.date, .hourAndMinute])
-                .environment(\.calendar, PlannerDraft.wallCalendar)
-                .environment(\.timeZone, .gmt)
-            PlannerZonePicker(zone: $draft.zone)
-            Toggle("Wake Mac for this task", isOn: $draft.wake)
+            switch draft.start {
+            case .time: timing
+            case .mail:
+                TextField("Gmail search", text: $draft.query,
+                          prompt: Text("from:billing@example.com").foregroundColor(.helixControl))
+                dailyLimit
+            case .folder:
+                LabeledContent("Folder") {
+                    Button(draft.folder.isEmpty ? "Choose…" : (draft.folder as NSString).abbreviatingWithTildeInPath) {
+                        chooseFolder()
+                    }
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(draft.folder.isEmpty ? "Choose a folder to watch" : draft.folder)
+                }
+                dailyLimit
+            }
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
-                Text("The time zone stays fixed when you travel. Missed runs are combined.")
-                if draft.wake {
-                    if wakeAvailable {
-                        Text("Helix requests the next wake. Your Mac may stay asleep or locked.")
-                    } else {
-                        Text("Run when Mac is available. Check Background settings for wake requirements.")
-                    }
+                switch draft.start {
+                case .time: timingNotes
+                case .mail:
+                    Text("Helix checks Gmail about once a minute, without using your ChatGPT plan. Mail already in the mailbox doesn’t start a run.")
+                case .folder:
+                    Text("Files already in the folder don’t start a run. Save the task’s output in another folder, or it can start itself again.")
+                }
+                if draft.start != .time {
+                    Text("Anything that arrives during a run waits for one follow-up run.")
                 }
                 if draft.source?.status == "paused" {
                     Text("This task will stay paused after you save.")
                 }
+            }
+        }
+    }
+
+    private var dailyLimit: some View {
+        Stepper(value: $draft.dailyLimit, in: 1...200) {
+            LabeledContent("Runs per day, at most", value: draft.dailyLimit.formatted())
+        }
+    }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.prompt = "Watch"
+        if !draft.folder.isEmpty { panel.directoryURL = URL(fileURLWithPath: draft.folder) }
+        if panel.runModal() == .OK, let url = panel.url { draft.folder = url.path }
+    }
+
+    @ViewBuilder private var timing: some View {
+        Picker("Repeat", selection: $draft.frequency) {
+            Text("Once").tag("once")
+            Text("Daily").tag("daily")
+            Text("Weekdays").tag("weekdays")
+            Text("Weekly").tag("weekly")
+        }
+        .pickerStyle(.segmented)
+        DatePicker(draft.frequency == "once" ? "Run at" : "Start at", selection: $draft.wallTime,
+                   displayedComponents: [.date, .hourAndMinute])
+            .environment(\.calendar, PlannerDraft.wallCalendar)
+            .environment(\.timeZone, .gmt)
+        PlannerZonePicker(zone: $draft.zone)
+        Toggle("Wake Mac for this task", isOn: $draft.wake)
+    }
+
+    @ViewBuilder private var timingNotes: some View {
+        Text("The time zone stays fixed when you travel. Missed runs are combined.")
+        if draft.wake {
+            if wakeAvailable {
+                Text("Helix requests the next wake. Your Mac may stay asleep or locked.")
+            } else {
+                Text("Run when Mac is available. Check Background settings for wake requirements.")
             }
         }
     }

@@ -159,6 +159,7 @@ import SwiftUI
 
 @MainActor struct HelixUsageDetails: View {
     @ObservedObject var session: HelixSession
+    var height: CGFloat = 320
 
     var body: some View {
         Text("Usage Details").font(.title2.weight(.semibold))
@@ -169,7 +170,7 @@ import SwiftUI
             .labeledContentStyle(HelixFigure())
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(height: 320)
+        .frame(height: height)
     }
 
     @ViewBuilder private var usage: some View {
@@ -201,6 +202,8 @@ import SwiftUI
             Text("Today’s daily tip used \(tip.number("input").formatted()) input and \(tip.number("output").formatted()) output tokens. They are not part of this chat.\(tip.number("missing") > 0 ? " Some of its usage data is missing." : "")")
                 .font(.callout).foregroundStyle(.secondary)
         }
+        Divider()
+        HelixUsageBreakdown(transport: session.transport)
         Divider()
         LabeledContent("Local history", value: ByteCountFormatter.string(
             fromByteCount: session.snapshot.number("bytes"), countStyle: .file

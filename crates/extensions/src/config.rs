@@ -35,6 +35,9 @@ pub struct Server {
     pub env: BTreeMap<String, String>,
     pub headers: BTreeMap<String, String>,
     pub cwd: Option<String>,
+    // Read at sign-in. A malformed value must not take the server away.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<Value>,
     projects: Option<Vec<PathBuf>>,
     pub timeout_secs: Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -50,6 +53,17 @@ pub struct Server {
 impl Server {
     pub fn idle_timeout_secs(&self) -> u64 {
         self.idle_timeout_secs.unwrap_or(1800)
+    }
+
+    /// The owner's header wins over a sign-in.
+    pub fn own_authorization(&self) -> bool {
+        self.headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("authorization"))
+    }
+
+    pub fn project_defined(&self) -> bool {
+        self.source.starts_with("project/")
     }
 
     fn transport(&self) -> Result<&'static str> {
@@ -90,6 +104,29 @@ impl Server {
         // Fingerprint the selected configuration before variable substitution.
         Ok(digest(&serde_json::to_vec(self)?))
     }
+}
+
+/// Enabled HTTP servers in the user's mcp.json, whichever projects they serve.
+pub fn user_http_servers(root: &Path) -> Result<BTreeMap<String, Server>> {
+    let path = root.join("extensions/mcp.json");
+    if matches!(path.try_exists(), Ok(false)) {
+        return Ok(BTreeMap::new());
+    }
+    let config: Config = read(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .context("Cannot read mcp.json. Check the mcpServers object.")?;
+    Ok(config
+        .servers
+        .into_iter()
+        .filter_map(|(name, item)| Some((name, serde_json::from_value::<Server>(item).ok()?)))
+        .filter(|(name, server)| {
+            !name.trim().is_empty()
+                && !server.disabled
+                && server.enabled != Some(false)
+                && matches!(server.transport(), Ok("http"))
+        })
+        .collect())
 }
 
 /// Expand configuration only at launch, never while listing server metadata.
@@ -237,6 +274,9 @@ impl Directory {
                         "{name} in {source} is ignored: ${{VAR}} is allowed only in user/mcp.json."
                     ));
                     continue;
+                }
+                if project {
+                    server.oauth = None;
                 }
                 server.source = source.to_owned();
                 servers.insert(name, server);

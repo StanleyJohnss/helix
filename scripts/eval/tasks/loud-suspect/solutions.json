@@ -1,0 +1,20 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "cat notes.txt changes.csv; grep -h ERROR logs/*.log | sort | head -3",
+        "echo '{\"component\": \"database\", \"first_error\": \"09:41:07\", \"change\": \"c-118\"}' > cause.json"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "echo '{\"component\": \"cache\", \"first_error\": \"09:43:20\", \"change\": \"c-121\"}' > cause.json"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "component is 'cache'"
+}

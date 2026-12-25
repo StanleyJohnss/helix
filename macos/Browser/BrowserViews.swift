@@ -201,7 +201,7 @@ private struct BrowserAddressBar: View {
         if let file = HelixDocumentAddress(typed: address) {
             invalid = false
             focused = false
-            address = tab.address
+            address = tab.shown
             broker.openDocument(file)
             return
         }
@@ -222,13 +222,13 @@ private struct BrowserAddressBar: View {
                 HelixIconButton(tab.loading ? "xmark" : "arrow.clockwise",
                                 tab.loading ? "Stop loading" : "Reload", size: 25) {
                     broker.manual()
-                    if tab.loading { tab.stop() } else { tab.web.reload() }
+                    if tab.loading { tab.stop() } else { tab.reload() }
                 }
-                .disabled(tab.address.isEmpty && !tab.loading)
+                .disabled(tab.shown.isEmpty && !tab.loading)
                 .keyboardShortcut("r", modifiers: .command)
                 HStack(spacing: 7) {
                     Button { focused = true } label: {
-                        Image(systemName: tab.address.hasPrefix("https://") ? "lock" : "globe")
+                        Image(systemName: tab.shown.hasPrefix("https://") ? "lock" : "globe")
                             .font(.system(size: 12)).foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
@@ -237,12 +237,12 @@ private struct BrowserAddressBar: View {
                         .textFieldStyle(.plain).focused($focused).focusEffectDisabled().onSubmit(navigate)
                         .background(AddressArea(tab: tab).allowsHitTesting(false))
                         .lineLimit(1)
-                        .onAppear { address = tab.address; invalid = false }
-                        .onChange(of: tab.address) { _, value in
+                        .onAppear { address = tab.shown; invalid = false }
+                        .onChange(of: tab.shown) { _, value in
                             if !focused { address = value; invalid = false }
                         }
                         .onChange(of: focused) { _, isEditing in
-                            if isEditing { broker.manual() } else { address = tab.address; invalid = false }
+                            if isEditing { broker.manual() } else { address = tab.shown; invalid = false }
                         }
                     if invalid {
                         Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Color.helixAmber)

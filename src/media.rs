@@ -177,14 +177,14 @@ async fn refused_media_keeps_the_chat_usable_and_the_other_modality_intact() -> 
     let video = r.cwd.join("v.mp4");
     std::fs::write(&audio, b"RIFF....WAVE")?;
     std::fs::write(&video, b"....ftypisom")?;
-    // Documents before the media must not hide it from the replacement.
+    // Neither documents nor a selection may hide the media from the replacement.
     let (scan, report) = (r.cwd.join("scan.pdf"), r.cwd.join("report.docx"));
     std::fs::write(&scan, b"%PDF-1.4")?;
     let words = json!("many words ".repeat(400));
     let body = helix_documents::create(&report, &words, &|_| bail!("No images"))?;
     std::fs::write(&report, body)?;
-    let list = json!({"files":[scan,report,audio,video]});
-    let files = uploads::capture(&app.root, &r.cwd, &list)?;
+    let list = json!([scan, report, audio, video]);
+    let mut files = uploads::capture(&app.root, &r.cwd, uploads::load(&list))?;
     app.transaction(|db| {
         uploads::record(
             &r,
@@ -192,8 +192,8 @@ async fn refused_media_keeps_the_chat_usable_and_the_other_modality_intact() -> 
             &app.root,
             "media",
             "Keep this message.",
-            &files,
-            &[],
+            &mut files,
+            &[json!({"path":"/tmp/notes.md","quote":"A selected line."})],
         )?;
         let request = inference::request(&r, db, &app)?;
         let input = request["input"].as_array().unwrap();

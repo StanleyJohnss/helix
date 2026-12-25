@@ -96,7 +96,7 @@ fn reserve(app: &Service, db: &Connection, run: &str) -> Result<Option<Job>> {
             (SELECT substr(text,1,1024) FROM events WHERE run=r.id AND kind='user' ORDER BY id LIMIT 1)
          FROM title_intents q JOIN runs r ON r.id=q.run JOIN threads t ON t.id=r.thread
          WHERE q.run=? AND r.thread=q.thread AND r.parent IS NULL AND r.scheduled=0 AND r.revision=1 AND r.model IS NOT NULL
-           AND r.status IN ('running','waiting','completed')
+           AND r.status IN ('ready','running','waiting','completed')
            AND NOT EXISTS(SELECT 1 FROM requests WHERE run=r.id AND kind='title')",
         [run],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -168,7 +168,7 @@ fn settle(
             "UPDATE threads SET title=? WHERE id=(
              SELECT q.thread FROM title_intents q JOIN runs r ON r.id=q.run
              WHERE q.run=? AND r.account=? AND r.thread=q.thread AND r.revision=1
-               AND r.status IN ('running','waiting','completed'))",
+               AND r.status IN ('ready','running','paused','waiting','completed'))",
             params![title, job.run, job.account],
         )?;
     }
@@ -186,6 +186,8 @@ async fn generate(app: &App, job: &Job, attempts: helix_provider::Attempts) -> R
                 && request["reasoning"] == json!({"effort":"low"}),
             "Unexpected fixture title request"
         );
+        #[cfg(feature = "fixture")]
+        fixture::dump(&job.run, 0, "title", &request)?;
         return Ok(json!({"output":[{"type":"message","role":"assistant",
             "content":[{"type":"output_text","text":"Fixture chat title"}]}]}));
     }
@@ -381,6 +383,22 @@ mod tests {
                 db, "SELECT json_array(kind,status,attempts,input,output,cached) FROM requests WHERE run=?", [&r.id],
             )?;
             assert_eq!(request, json!(["title","completed",2,14,3,4]));
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn a_chat_paused_and_resumed_during_the_first_answer_gets_its_title() -> Result<()> {
+        let (_dir, app, r) = fixture(true, "New chat").await?;
+        app.transaction(|db| {
+            let status =
+                |to: &str| db.execute("UPDATE runs SET status=? WHERE id=?", params![to, r.id]);
+            status("ready")?;
+            let job = reserve(&app, db, &r.id)?.context("No title request")?;
+            status("paused")?;
+            settle(db, &job, "completed", Some("Generated name"), &json!({}))?;
+            let title = find(db, "SELECT title FROM threads WHERE id=?", [&r.thread])?;
+            assert_eq!(title.as_deref(), Some("Generated name"));
             Ok(())
         })
     }

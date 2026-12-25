@@ -68,8 +68,13 @@ enum HelixDialog: Identifiable {
     @Published var speedReset = false
     fileprivate var selectionLoaded = false
     var mode: String { effort == "persistent" ? "persistent" : "local" }
+    var hasMessage: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty || !context.isEmpty
+    }
     @Published var sending = false
     @Published var focus = 0
+    /// The last value of `focus` an editor has acted on.
+    var focusSeen = -1
     /// A saved prompt that Quick Open sent to the composer.
     @Published var prompt: HelixPrompt?
     /// Kept here so the fields survive leaving the chat.
@@ -78,7 +83,12 @@ enum HelixDialog: Identifiable {
     @Published var questionID: String?
     @Published var questionFocus: UUID?
     var expanded: [String: Bool] = [:]
-    var visibleRow: String?
+    let shelves = HelixShelves()
+    var visibleRow: String? {
+        didSet { if visibleRow != oldValue { visibleSpot = nil } }
+    }
+    /// The place inside that row.
+    var visibleSpot: HelixRowSpot?
     var pinned = true
 
     func attach(_ urls: [URL]) {
@@ -153,7 +163,17 @@ extension Transport: HelixDocumentService {}
     @Published private(set) var offline: String?
     @Published private(set) var stopped = false
     @Published private(set) var loadingEarlier = false
+    @Published private(set) var loadingLater = false
+    @Published private var passage: HelixPassage? {
+        didSet {
+            snapshotVersion &+= 1
+            // The place in a passage means nothing among the latest activity.
+            if let old = oldValue?.thread, old != passage?.thread { drafts[old]?.pinned = true }
+        }
+    }
     @Published var failure: String?
+    /// Counts every choice of a page, including the one already open.
+    @Published private(set) var visits = 0
     /// Everything that opens a panel beside a chat also leaves Settings.
     @Published var inspector: HelixInspector? {
         didSet {
@@ -285,6 +305,8 @@ extension Transport: HelixDocumentService {}
     private(set) var healthyAt: Int64 = 0
     #endif
     private(set) var restarting = false
+    /// Set by the panel, which must be closed before a restart.
+    var closeQuickEntry: () -> Void = {}
     private var restoredCheckpoint = false
     var exitForUpdate: () -> Void = { NSApp.terminate(nil) }
     var hasActiveWork: Bool { threads.contains(where: \.isActive) }
@@ -325,12 +347,19 @@ extension Transport: HelixDocumentService {}
     @Published private var viewedResults: [String: String] = [:]
     var notify: (_ question: HelixObject) -> Void = { _ in }
     var notifyApproval: (_ approval: HelixObject) -> Void = { _ in }
+    var notifyEnded: (_ thread: HelixObject) -> Void = { _ in }
+    /// When the current chat list arrived.
+    private var listed = Date.distantPast
     var answerDrafts: [String: [String: HelixReply]] = [:]
     private var drafts: [String: HelixDraft] = [:]
+    let quick = HelixQuickEntryState()
+    private var openDrafts: [HelixDraft] { Array(drafts.values) + [quick.draft] }
     @Published private var pendingChats: [String: HelixObject] = [:]
     private var pendingStates: [String: HelixObject] = [:]
     private var savingStates = Set<String>()
     private var poller: Task<Void, Never>?
+    /// Ends when the service has something new. Cancel it to poll sooner.
+    private var idleWait: Task<Void, Error>?
     private var generation = 0
     private var fetched = false
     private var pollInFlight = false
@@ -338,6 +367,9 @@ extension Transport: HelixDocumentService {}
     private var knownQuestions: Set<String> = []
     private var knownApprovals: Set<String> = []
     private var cursor: Int64?
+    /// The snapshot that `projects` and `threads` reflect. Unlike `cursor`, it
+    /// stays valid when another chat is opened.
+    private var listCursor: Int64?
     private var selectionFile: URL { Transport.root.appendingPathComponent("selected-thread") }
 
     var provider: HelixObject { snapshot.object("provider") }
@@ -373,6 +405,11 @@ extension Transport: HelixDocumentService {}
     var current: Bool { composingNewChat || threadID != nil && snapshot.string("thread") == threadID }
     var hasEarlier: Bool { current && !composingNewChat && snapshot.flag("has_earlier") }
     var runs: [HelixObject] { current && !composingNewChat ? currentRuns : [] }
+    /// What the transcript shows: a passage while one is open, else the latest activity.
+    var reading: HelixPassage? { current && passage?.thread == threadID ? passage : nil }
+    var shownEvents: [HelixObject] { reading?.events ?? events }
+    var shownArtifacts: [HelixObject] { reading?.artifacts ?? snapshot.rows("artifacts") }
+    var showsEarlier: Bool { reading?.earlier ?? hasEarlier }
     var followups: [HelixObject] { current && !composingNewChat ? snapshot.rows("followups") : [] }
     var active: HelixObject? {
         guard current, !composingNewChat, let index = rootPositions.last(where: { currentRuns[$0].isActive }) else { return nil }
@@ -467,17 +504,37 @@ extension Transport: HelixDocumentService {}
     func start() {
         connectWorkspace()
         cursor = nil
+        listCursor = nil
         updateHealthy = false
         stopped = false
         offline = nil
         transport.start()
         poller?.cancel()
+        idleWait?.cancel()
         poller = Task { [weak self] in
             while let self, !Task.isCancelled && !self.stopped {
+                // Bounds the rate when an idle service reports many changes.
+                let earliest = ContinuousClock.now.advanced(by: .milliseconds(300))
                 await self.refresh()
                 let updating = ["checking", "downloading", "deferred"].contains(self.update.string("status"))
-                let ms = (self.hasActiveWork || updating) && self.offline == nil ? 300 : 2_000
-                try? await Task.sleep(for: .milliseconds(ms))
+                if self.offline != nil {
+                    try? await Task.sleep(for: .seconds(2))
+                } else if !self.hasActiveWork, !updating, let cursor = self.cursor {
+                    // Nothing is running, so the service says when to look again.
+                    let wait = Task { [transport = self.transport] in
+                        _ = try await transport.send("snapshot.wait", ["cursor": cursor])
+                    }
+                    self.idleWait = wait
+                    do {
+                        try await wait.value
+                        try? await Task.sleep(for: .milliseconds(50))
+                        try? await Task.sleep(until: earliest)
+                    } catch {
+                        try? await Task.sleep(for: .seconds(2))
+                    }
+                } else {
+                    try? await Task.sleep(for: .milliseconds(300))
+                }
             }
         }
     }
@@ -504,6 +561,12 @@ extension Transport: HelixDocumentService {}
         var args: HelixObject = ["windowed": true]
         if let id = threadID { args["thread"] = id }
         if composingNewChat { args["draft"] = true }
+        if !fetched, args["thread"] == nil,
+           let saved = try? String(contentsOf: selectionFile, encoding: .utf8) {
+            // Launch opens the last chat, so ask for it at once.
+            args["thread"] = saved
+        }
+        if !force, let listCursor { args["lists_after"] = listCursor }
         if !force, let cursor {
             args["cursor"] = cursor
             if current, !composingNewChat, let last = events.last {
@@ -521,6 +584,19 @@ extension Transport: HelixDocumentService {}
                   next["runs"] is [HelixObject], next["events"] is [HelixObject] else {
                 cursor = nil
                 throw CocoaError(.coderReadCorrupt)
+            }
+            // The window below leaves out changes to events it does not hold.
+            revisePassage(next)
+            if let since = (next["lists_after"] as? NSNumber)?.int64Value {
+                guard since == listCursor else {
+                    listCursor = nil
+                    reload()
+                    return
+                }
+                next["projects"] = HelixListMerge.projects(
+                    projects, changed: next.rows("projects"), removed: next.strings("projects_removed"))
+                next["threads"] = HelixListMerge.threads(
+                    threads, changed: next.rows("threads"), removed: next.strings("threads_removed"))
             }
             if let boundary = (next["events_after"] as? NSNumber)?.int64Value {
                 guard current, threadID == next.string("thread"), !force,
@@ -569,6 +645,7 @@ extension Transport: HelixDocumentService {}
                 }
                 next["runs"] = mergeRuns(next.rows("runs"))
             }
+            listCursor = next.number("cursor")
             apply(next)
             if !updateHealthy, next["update"] != nil {
                 _ = try await transport.send("update.healthy")
@@ -589,6 +666,9 @@ extension Transport: HelixDocumentService {}
         } catch {
             guard requestGeneration == generation, !stopped, !Task.isCancelled else { return }
             cursor = nil
+            listCursor = nil
+            // Another request failed while the poller was idle. Retry soon.
+            idleWait?.cancel()
             offline = error.localizedDescription
             refreshMenu()
         }
@@ -652,34 +732,130 @@ extension Transport: HelixDocumentService {}
     /// Always join against the current head, never a saved snapshot.
     @discardableResult
     func loadEarlier() async -> Bool {
-        guard let id = threadID, connected, hasEarlier, !loadingEarlier, !restarting,
-              let before = self.events.first?.number("id") else { return false }
+        guard let id = threadID, connected, showsEarlier, !loadingEarlier, !restarting,
+              let before = shownEvents.first?.number("id") else { return false }
         loadingEarlier = true
         defer { loadingEarlier = false }
         do {
             let response = try await transport.send("history.before", ["thread": id, "before": before])
             guard !Task.isCancelled, current, threadID == id, !stopped, !restarting,
-                  self.events.first?.number("id") == before else { return false }
-            guard let page = response as? HelixObject, page.string("thread") == id,
-                  let events = page["events"] as? [HelixObject], page["artifacts"] is [HelixObject],
-                  let earlier = page["has_earlier"] as? Bool, !earlier || !events.isEmpty
-            else { throw CocoaError(.coderReadCorrupt) }
-            var last: Int64 = 0
-            for event in events {
-                let number = event.number("id")
-                guard number > last, number < before else { throw CocoaError(.coderReadCorrupt) }
-                last = number
+                  shownEvents.first?.number("id") == before else { return false }
+            let page = try HelixPassage.page(response, of: id, before: before, flag: "has_earlier")
+            if var part = reading {
+                part.events = page.events + part.events
+                part.artifacts = page.artifacts + part.artifacts
+                part.earlier = page.more
+                passage = part
+                return true
             }
             var next = snapshot
-            next["events"] = events + self.events
-            next["artifacts"] = artifacts(page, adding: snapshot)
-            next["has_earlier"] = earlier
+            next["events"] = page.events + self.events
+            next["artifacts"] = artifacts(["artifacts": page.artifacts], adding: snapshot)
+            next["has_earlier"] = page.more
             snapshot = next
             return true
         } catch {
             if !Task.isCancelled, threadID == id, !stopped, !restarting { failure = error.localizedDescription }
             return false
         }
+    }
+
+    /// Open a message found by a search, however far back it is.
+    func openMessage(_ event: Int64, in thread: String) async {
+        let row = "message-\(event)"
+        let from = page
+        func holds(_ events: [HelixObject]) -> Bool { events.contains { $0.number("id") == event } }
+        if threadID != thread || !current || !holds(shownEvents) {
+            if threadID == thread, current, holds(events) {
+                passage = nil
+            } else {
+                do {
+                    let response = try await transport.send("history.around", ["thread": thread, "event": event])
+                    // The user may have gone elsewhere in the meantime.
+                    guard page == from, !stopped, !restarting else { return }
+                    let part = try HelixPassage.page(response, of: thread, flag: "has_earlier")
+                    guard holds(part.events) else { throw CocoaError(.coderReadCorrupt) }
+                    passage = HelixPassage(thread: thread, events: part.events, artifacts: part.artifacts, earlier: part.more)
+                    joinPassage()
+                } catch {
+                    if page == from { failure = error.localizedDescription }
+                    return
+                }
+            }
+        }
+        draft(thread).pinned = false
+        show(.chat(thread), row: row)
+    }
+
+    func loadLater() async {
+        guard let part = reading, connected, !loadingLater, !restarting,
+              let after = part.events.last?.number("id") else { return }
+        loadingLater = true
+        defer { loadingLater = false }
+        do {
+            let response = try await transport.send("history.after", ["thread": part.thread, "after": after])
+            guard !Task.isCancelled, !stopped, !restarting, var part = reading,
+                  part.events.last?.number("id") == after else { return }
+            let page = try HelixPassage.page(response, of: part.thread, after: after, flag: "has_later")
+            part.events += page.events
+            part.artifacts += page.artifacts
+            passage = part
+            joinPassage()
+            // The live chat lays its rows out anew, so return to the place read.
+            if passage == nil, threadID == part.thread, let draft = drafts[part.thread], !draft.pinned {
+                locating = draft.visibleRow
+            }
+            markViewed()
+        } catch {
+            if !Task.isCancelled, threadID == part.thread, !stopped, !restarting { failure = error.localizedDescription }
+        }
+    }
+
+    func leavePassage() {
+        passage = nil
+        markViewed()
+    }
+
+    /// Take over changes to loaded events and views. New events stay out: they
+    /// may not follow the last one here.
+    private func revisePassage(_ fresh: HelixObject) {
+        guard var part = passage, part.thread == fresh.string("thread") else { return }
+        let events = Dictionary(fresh.rows("events").map { ($0.number("id"), $0) }) { $1 }
+        let views = Dictionary(fresh.rows("artifacts").map { ($0.string("artifact_id"), $0) }) { $1 }
+        var changed = false
+        for index in part.events.indices {
+            guard let event = events[part.events[index].number("id")] else { continue }
+            part.events[index] = event
+            changed = true
+        }
+        for index in part.artifacts.indices {
+            guard let view = views[part.artifacts[index].string("artifact_id")] else { continue }
+            part.artifacts[index] = view
+            changed = true
+        }
+        if changed { passage = part }
+    }
+
+    /// Pages are continuous, so a shared event leaves no hole between them.
+    private func joinPassage() {
+        guard let part = reading else { return }
+        // Its turns may have been moved out of the chat by a rewind.
+        guard part.events.contains(where: { runPositions[$0.string("run")] != nil }) else {
+            passage = nil
+            return
+        }
+        guard let first = events.first?.number("id"), let last = part.events.last?.number("id"), last >= first else { return }
+        let older = part.events.filter { $0.number("id") < first }
+        if !older.isEmpty {
+            var next = snapshot
+            next["events"] = older + events
+            next["artifacts"] = artifacts(["artifacts": part.artifacts], adding: snapshot)
+            next["has_earlier"] = part.earlier
+            snapshot = next
+        }
+        let pinned = drafts[part.thread]?.pinned ?? true
+        passage = nil
+        drafts[part.thread]?.pinned = pinned
     }
 
     // Compare immutable root run IDs. Title changes, pinning and a second
@@ -690,7 +866,8 @@ extension Transport: HelixDocumentService {}
     }
 
     func markViewed() {
-        guard readingWindow(), !settingsOpen, current, let thread, hasUnreadResult(thread) else { return }
+        // An old page does not show the latest result.
+        guard readingWindow(), !settingsOpen, current, reading == nil, let thread, hasUnreadResult(thread) else { return }
         viewedResults[thread.recordID] = thread.string("last_run")
         saveViewedResults()
     }
@@ -716,7 +893,10 @@ extension Transport: HelixDocumentService {}
     }
 
     private func apply(_ new: HelixObject) {
+        let ended = fetched ? HelixNotices.ended(threads, new.rows("threads"), since: listed) : []
+        listed = .now
         snapshot = new
+        joinPassage()
         let active = provider.flag("connected") && !provider.flag("pending_removal") && provider.flag("plan_enabled")
         UsageWebsite.shared.select(active ? provider["account"] as? String : nil)
         let stored = Set(threads.map(\.recordID))
@@ -744,6 +924,7 @@ extension Transport: HelixDocumentService {}
             for approval in approvals where !knownApprovals.contains(approval.recordID) { notifyApproval(approval) }
         }
         knownApprovals = approving
+        ended.forEach(notifyEnded)
         if !fetched {
             fetched = true
             restoreAfterUpdate()
@@ -809,6 +990,12 @@ extension Transport: HelixDocumentService {}
 
     func showChat() {
         if let id = lastThread ?? latestChat {
+            // Coming back from Settings returns to the page they covered.
+            if settingsOpen, reading?.thread == id {
+                closeSettings()
+                openWindow()
+                return
+            }
             show(.chat(id))
         } else {
             show(.home)
@@ -836,6 +1023,7 @@ extension Transport: HelixDocumentService {}
     }
 
     func show(_ target: HelixPage, row: String? = nil) {
+        visits += 1
         let covered = settingsOpen
         if covered { uncover() }
         // The panel stays open from chat to chat. In a narrow window it covers
@@ -853,6 +1041,8 @@ extension Transport: HelixDocumentService {}
             activityRequested = false
             if activityPanel != nil { activityPanel = .activityList }
         }
+        // Opening a chat means its latest activity, unless it is for a message.
+        if let passage, target != .chat(passage.thread) || row?.hasPrefix("message-") != true { self.passage = nil }
         locating = row
         if case .chat(let id) = target {
             if let draft = drafts[id], target != page || covered, row == nil, !draft.pinned {
@@ -976,6 +1166,8 @@ extension Transport: HelixDocumentService {}
                updated.recordID == threadID, let index = self.threads.firstIndex(where: { $0.recordID == threadID }) {
                 var threads = self.threads
                 threads[index].merge(updated) { _, fresh in fresh }
+                // This reply can be older than the row it replaces.
+                self.listCursor = nil
                 self.snapshot["threads"] = threads
             }
         }
@@ -1032,7 +1224,8 @@ extension Transport: HelixDocumentService {}
                 key: "control-" + run.recordID)
     }
 
-    func attachPaste(_ data: Data, to draft: HelixDraft) {
+    func attachPaste(_ data: Data, to draft: HelixDraft, failed: ((String) -> Void)? = nil) {
+        let failed = failed ?? { self.failure = $0 }
         guard !draft.sending, !restarting else { return }
         draft.pendingPaste += 1
         Task {
@@ -1041,17 +1234,17 @@ extension Transport: HelixDocumentService {}
                 let url = try await pastes.save(data)
                 draft.attach([url])
             } catch let error as CocoaError where error.code == .fileReadTooLarge {
-                failure = "Paste an image up to 12 MB."
+                failed("Paste an image up to 12 MB.")
             } catch {
-                failure = "Couldn’t paste the image. " + error.localizedDescription
+                failed("Couldn’t paste the image. " + error.localizedDescription)
             }
         }
     }
 
     private func collectPastes() {
         guard let queued = snapshot["pending_pastes"] as? [String],
-              working.isEmpty, !drafts.values.contains(where: { $0.pendingPaste > 0 || $0.sending }) else { return }
-        pastes.collect(keeping: Set(queued).union(drafts.values.flatMap(\.files)))
+              working.isEmpty, !openDrafts.contains(where: { $0.pendingPaste > 0 || $0.sending }) else { return }
+        pastes.collect(keeping: Set(queued).union(openDrafts.flatMap(\.files)))
     }
 
     func removeAttachment(_ path: String, from draft: HelixDraft) {
@@ -1133,12 +1326,86 @@ extension Transport: HelixDocumentService {}
             if initial, threadID == id { try? id.write(to: selectionFile, atomically: true, encoding: .utf8) }
         }
         if places == nil {
+            // What is typed next belongs to another message.
+            if case .save = draft.step, !text.isEmpty { draft.step = .save(body: text, sent: true) }
             if draft.text == text { draft.text = "" }
             if draft.files == files { draft.files.removeAll() }
             draft.context.removeAll(where: context.contains)
             draft.focus += 1
         }
         draft.pinned = true
+        if passage?.thread == id { passage = nil }
+        reload()
+        return true
+    }
+
+    // MARK: Quick entry
+
+    /// New chats start with this model until the owner picks another.
+    var quickEntryModel: HelixObject {
+        let slug = provider.string("model", "gpt-6.3-astra")
+        return provider.rows("models").first { $0.string("slug") == slug } ?? ["slug": slug, "unavailable": true]
+    }
+
+    /// Why a quick message can’t start now, in words for the panel.
+    var quickEntryBlocker: String? {
+        if stopped { return "The Helix service is stopped. Start it from the menu bar." }
+        if restarting || !connected { return "Helix is connecting…" }
+        if !provider.flag("connected") || !provider.flag("plan_enabled") { return "Connect ChatGPT in Settings to start a chat." }
+        if provider.flag("usage_limited") { return "Plan limit reached" }
+        if quickEntryModel.flag("unavailable") { return "Your default model isn’t available. Start the chat in Helix and choose another." }
+        return nil
+    }
+
+    /// Starts a chat without showing it. False keeps the message and explains why.
+    func startQuickEntry() async -> Bool {
+        let draft = quick.draft
+        guard !draft.sending, !quick.isEmpty, draft.pendingPaste == 0, quickEntryBlocker == nil else { return false }
+        if let id = quick.project, !projects.contains(where: { $0.recordID == id }) {
+            quick.project = nil
+            quick.error = "That project is gone. Choose where to start this chat."
+            return false
+        }
+        draft.sending = true
+        defer { draft.sending = false }
+        let message = quick.message
+        if quick.attempted != nil {
+            // The reply to the last try was lost. The chat may exist already.
+            guard let now = try? await transport.send("snapshot", ["draft": true, "windowed": true]) as? HelixObject else {
+                quick.error = "Helix couldn’t reach its service. Your message is still here."
+                return false
+            }
+            // The service hands an update over in whichever snapshot comes first.
+            if let info = now["update"] as? HelixObject, info.string("status") == "installing" {
+                draft.sending = false
+                receiveUpdate(info)
+                return false
+            }
+            if now.rows("threads").contains(where: { $0.recordID == quick.thread }) {
+                let same = quick.attempted == message
+                quick.attempted = nil
+                quick.thread = UUID().uuidString.lowercased()
+                if same {
+                    quick.clear()
+                    reload()
+                    return true
+                }
+            }
+        }
+        var args: HelixObject = [
+            "thread": quick.thread, "project": quick.project as Any? ?? NSNull(), "text": draft.text, "mode": "local",
+            "model": quickEntryModel.string("slug"), "files": draft.files, "auto_title": true
+        ]
+        if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
+        if let connectedMailbox { args["gmail"] = connectedMailbox }
+        quick.attempted = message
+        do {
+            _ = try await transport.send("chat.start", args)
+        } catch {
+            quick.error = error.localizedDescription
+            return false
+        }
+        quick.clear()
         reload()
         return true
     }
@@ -1263,6 +1530,9 @@ extension Transport: HelixDocumentService {}
                     _ = try await transport.send("artifact_state", [
                         "artifact_id": id, "revision": revision, "state": next
                     ])
+                    if let index = passage?.artifacts.firstIndex(where: {
+                        $0.string("artifact_id") == id && $0.number("revision") == revision
+                    }) { passage?.artifacts[index]["state"] = next }
                 } catch {
                     failure = error.localizedDescription
                     break
@@ -1378,12 +1648,14 @@ extension HelixSession {
     func prepareRestart(forUpdate: Bool) throws {
         if !forUpdate {
             guard connected, !restarting, working.isEmpty, savingStates.isEmpty,
-                  !drafts.values.contains(where: { $0.sending }), transport.canRelaunch,
+                  !openDrafts.contains(where: { $0.sending }), transport.canRelaunch,
                   !["deferred", "installing"].contains(update.string("status")) else {
                 throw HelixRestartError.busy
             }
         }
         NSApp.mainWindow?.makeFirstResponder(nil)
+        // Text typed after the checkpoint would be lost.
+        closeQuickEntry()
         try checkpoint(preflight: false)
         if forUpdate {
             transport.suspend()
@@ -1408,24 +1680,34 @@ extension HelixSession {
     }
 
     func checkpoint(preflight: Bool) throws {
-        guard !drafts.values.contains(where: { $0.pendingPaste > 0 || $0.sending }) else {
+        guard !openDrafts.contains(where: { $0.pendingPaste > 0 || $0.sending }) else {
             throw HelixRestartError.busy
         }
         var saved: [String: HelixRestartState.Draft] = [:]
         for (id, draft) in drafts {
             saved[id] = HelixRestartState.Draft(
                 text: draft.text, files: draft.files, mode: draft.mode,
-                row: draft.pinned ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
+                row: draft.pinned || passage?.thread == id ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
                 effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String,
                 model: draft.selectionLoaded ? draft.model : nil, speed: draft.speed,
                 context: draft.context.isEmpty ? nil : draft.context
+            )
+        }
+        if !quick.isEmpty {
+            // After the restart the text waits in a new chat. A send whose reply was
+            // lost may have used this ID already, and that chat has its own draft.
+            let taken = drafts[quick.thread] != nil || threads.contains { $0.recordID == quick.thread }
+            saved[taken ? UUID().uuidString.lowercased() : quick.thread] = HelixRestartState.Draft(
+                text: quick.draft.text, files: quick.draft.files, mode: "local", row: nil, expanded: [:], question: nil,
+                effort: "", unsent: true, project: quick.project, model: nil, speed: "", context: nil
             )
         }
         let pending = Set(questions.map(\.recordID))
         let state = HelixRestartState(
             page: page == .scheduled ? "scheduled" : "chat",
             thread: threadID ?? lastThread, sidebar: sidebar, activityVisible: activityPanel != nil || inspector?.tab(in: projectID) != nil, drafts: saved,
-            answers: answerDrafts.filter { pending.contains($0.key) }
+            answers: answerDrafts.filter { pending.contains($0.key) },
+            notes: HelixNoteDrafts.shared.unsaved
         )
         try state.save(Transport.root, preflight: preflight)
     }
@@ -1458,6 +1740,9 @@ extension HelixSession {
             }
             let pending = Set(questions.map(\.recordID))
             answerDrafts = state.answers.filter { pending.contains($0.key) }
+            for (id, note) in state.notes ?? [:] where valid.contains(id) {
+                HelixNoteDrafts.shared.open[id] = HelixNoteDraft(note.base, text: note.text)
+            }
             if let id = state.thread, valid.contains(id) { lastThread = id }
             if state.page == "scheduled" { page = .scheduled }
             sidebar = state.sidebar

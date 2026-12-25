@@ -46,6 +46,9 @@ BEGIN
     INSERT OR IGNORE INTO memory_unlink(id) VALUES (old.id);
 END;
 
+-- Archive copies that the service keeps for messages which are not yet history.
+CREATE TABLE IF NOT EXISTS memory_held (id TEXT PRIMARY KEY NOT NULL);
+
 -- Immutable, service-derived alternatives for delivery. A user role can never
 -- disappear when an attachment is omitted. Older stores are indexed on open.
 CREATE TABLE IF NOT EXISTS memory_views (

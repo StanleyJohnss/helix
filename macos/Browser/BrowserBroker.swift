@@ -167,7 +167,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     func openPlace(_ place: HelixContext) {
         if let path = place.path { openDocument(HelixDocumentAddress(path: path, location: place.at)); return }
         guard let raw = place.url, let url = HelixBrowserSafety.webURL(raw) else { return }
-        if let tab = tabs.first(where: { $0.address == url.absoluteString }) {
+        if let tab = tabs.first(where: { $0.shown == url.absoluteString && $0.failed == nil }) {
             manual()
             select(tab)
             showBrowser()
@@ -209,7 +209,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
 
         let window = workspace.anchor?.window ?? NSApp.mainWindow
         let existing = address.flatMap { workspace.document(at: $0.path)?.id }
-            ?? tabs.first { $0.address == web?.absoluteString }?.id
+            ?? tabs.first { $0.shown == web?.absoluteString && $0.failed == nil }?.id
         let front = workspace.selected?.id ?? current?.id
         let selecting = workspace.selected.map { $0.selection != nil } ?? (current?.marks.selection != nil)
         let recent = workspace.touched.map { Date().timeIntervalSince($0) < HelixShowRules.recent } == true
@@ -225,7 +225,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         if let address {
             id = workspace.open(address, select: switches).id
         } else {
-            let tab = tabs.first { $0.address == web!.absoluteString }
+            let tab = tabs.first { $0.shown == web!.absoluteString && $0.failed == nil }
                 ?? add(web, owner: nil, select: switches)
             if switches { select(tab) }
             id = tab.id
@@ -480,7 +480,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         while true {
             let finished = await iterator.next() == nil
             guard active(), current === tab, isPresented else { throw HelixBrowserError("Opening the tab was cancelled.") }
-            if finished || (!tab.loading && (tab.origin != nil || tab.failure != nil)) { return }
+            if finished || (!tab.loading && (tab.origin != nil || tab.failure != nil || tab.downloaded)) { return }
         }
     }
 
@@ -515,6 +515,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             }
             try await load(url, in: tab, active: active)
             var result: [String: Any] = ["tab": tab.id, "origin": tab.origin ?? origin, "loading": tab.loading, "ok": true]
+            // The new tab has no page to read then.
+            if tab.downloaded { result["download"] = true }
             if let failure = tab.failure {
                 result["ok"] = false
                 result["error"] = failure

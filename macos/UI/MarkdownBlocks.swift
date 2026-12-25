@@ -94,12 +94,65 @@ struct MarkdownBlock: Equatable {
     var nesting: Nesting
 
     var text: String { String(content.characters) }
+
+    /// Roughly, before anything is laid out.
+    var height: CGFloat {
+        switch kind {
+        case .paragraph: HelixShelves.height(text) + 10
+        case .heading: 52
+        case .code: CGFloat(text.utf8.count { $0 == 10 }) * 19 + 80
+        case .table(let table): CGFloat(table.rows.count) * 38 + 16
+        case .formula: 60
+        case .divider: 24
+        }
+    }
+
+    func sum(into hasher: inout Hasher) {
+        hasher.combine(text)
+        if case .table(let table) = kind {
+            for row in table.rows { hasher.combine(row.reduce(0) { $0 &+ ($1.key + 1) &* ($1.value.characters.count + 1) }) }
+        }
+    }
+}
+
+/// The parser gives up on the offsets of a line that continues a list item or
+/// a quote without its indent, and its column can then point past the end of
+/// the source. Foundation traps when it converts such a position.
+private struct MarkdownLines {
+    private let source: String
+    private var starts = [0]
+
+    init(_ source: String) {
+        self.source = source
+        var offset = 0, previous: UInt8 = 0
+        for byte in source.utf8 {
+            offset += 1
+            if byte == 10 {
+                if previous == 13 { starts[starts.count - 1] = offset } else { starts.append(offset) }
+            } else if byte == 13 {
+                starts.append(offset)
+            }
+            previous = byte
+        }
+    }
+
+    func range(_ position: AttributedString.MarkdownSourcePosition) -> Range<String.Index>? {
+        guard starts.indices.contains(position.startLine - 1), starts.indices.contains(position.endLine - 1),
+              starts[position.startLine - 1] + position.startColumn <= source.utf8.count,
+              starts[position.endLine - 1] + position.endColumn <= source.utf8.count else { return nil }
+        return Range<String.Index>(position, in: source)
+    }
 }
 
 extension HelixMarkdown {
     static func parse(_ original: String, sources: [MarkdownSource] = [], streaming: Bool = false,
                       checkpoint: ((_ utf8Offset: Int, _ blockCount: Int) -> Void)? = nil) -> [MarkdownBlock] {
-        let (source, formulas) = MarkdownMath.extract(original, streaming: streaming)
+        // The parser draws a NUL as U+FFFD and then reports source positions
+        // past the end, which traps when they are resolved. Replace it first.
+        let replaced = original.utf8.contains(0)
+        let readable = replaced ? String(String.UnicodeScalarView(
+            original.unicodeScalars.map { $0 == "\0" ? "\u{FFFD}" : $0 })) : original
+        let (source, formulas) = MarkdownMath.extract(readable, streaming: streaming)
         let tasks = source.contains("[ ] ") || source.contains("[x] ") || source.contains("[X] ")
         let options = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: false, interpretedSyntax: .full,
@@ -109,7 +162,8 @@ extension HelixMarkdown {
         guard let parsed = try? AttributedString(markdown: source, options: options) else {
             return [MarkdownBlock(kind: .paragraph, content: AttributedString(original), nesting: .init())]
         }
-        var references = MarkdownReferences(source: source, sources: sources, parsed: parsed)
+        let lines = tasks || checkpoint != nil || !sources.isEmpty ? MarkdownLines(source) : MarkdownLines("")
+        var references = MarkdownReferences(source: source, lines: lines, sources: sources, parsed: parsed)
         var result: [MarkdownBlock] = []
         var formula = 0
         var listed = Set<Int>()
@@ -162,11 +216,11 @@ extension HelixMarkdown {
             // blank line cannot still be part of the preceding list or fence.
             if let checkpoint, components.count == 1, case .paragraph = kind,
                let position = parsed[range].runs.first?.markdownSourcePosition,
-               let raw = Range<String.Index>(position, in: source),
+               let raw = lines.range(position),
                source[raw].first?.isLetter == true, source[..<raw.lowerBound].hasSuffix("\n\n") {
                 // A formula and its placeholder have the same number of scalars.
                 let before = source[..<raw.lowerBound]
-                let text = formulas.isEmpty ? String(before) : String(String.UnicodeScalarView(
+                let text = formulas.isEmpty && !replaced ? String(before) : String(String.UnicodeScalarView(
                     original.unicodeScalars.prefix(before.unicodeScalars.count)))
                 checkpoint(text.utf8.count, result.count)
             }
@@ -194,7 +248,7 @@ extension HelixMarkdown {
                 // "[x] ". Only a literal task marker can change the list symbol.
                 if prefix == "[ ] " || prefix.lowercased() == "[x] ",
                    let position = parsed[range].runs.first?.markdownSourcePosition,
-                   let raw = Range<String.Index>(position, in: source), source[raw].hasPrefix(prefix) {
+                   let raw = lines.range(position), source[raw].hasPrefix(prefix) {
                     nesting.marker = prefix == "[ ] " ? "☐" : "☑"
                     inline.characters.removeFirst(4)
                 }
@@ -242,7 +296,7 @@ private struct MarkdownReferences {
 
     private var placements: [(index: AttributedString.Index, mark: Mark)] = []
 
-    init(source: String, sources: [MarkdownSource], parsed: AttributedString) {
+    init(source: String, lines: MarkdownLines, sources: [MarkdownSource], parsed: AttributedString) {
         guard !sources.isEmpty else { return }
         let scalars = source.unicodeScalars
         var marks = sources.compactMap { link -> Mark? in
@@ -261,7 +315,7 @@ private struct MarkdownReferences {
         for run in parsed.runs.reversed() {
             if marks.isEmpty { break }
             guard let position = run.markdownSourcePosition,
-                  let raw = Range<String.Index>(position, in: source) else { continue }
+                  let raw = lines.range(position) else { continue }
             while let mark = marks.last, mark.end > raw.lowerBound {
                 marks.removeLast()
                 switch run.presentationIntent?.components.first?.kind {

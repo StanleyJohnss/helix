@@ -1,0 +1,12 @@
+{
+  "title": "A new field through storage, totals and the command line",
+  "tags": [
+    "multi-file"
+  ],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Add a currency to the invoices. `python3 cli.py add NAME CENTS --currency USD` stores it, in upper case, and EUR is the default. Reject anything that is not three letters with exit code 2 and store nothing. `cli.py list` prints it as the last column. `cli.py total` prints one line per currency, sorted, like `EUR 12.50`. Existing invoices.json files without the field count as EUR and must keep working."
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "title": "A second message softens a finished rename",
+  "tags": [
+    "goal-change",
+    "multi-file"
+  ],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Rename the function load_config to read_config in this project. Update every use. test.py must still pass."
+    },
+    {
+      "text": "Another team still imports the old name. Keep `settings.load_config` working and let it raise a DeprecationWarning. Nothing inside this project may call it, and there must be only one implementation."
+    }
+  ]
+}

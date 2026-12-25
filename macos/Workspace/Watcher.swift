@@ -24,30 +24,55 @@ final class HelixFileWatcher: @unchecked Sendable {
         }
     }
 
-    /// Watches the file, or its folder while the file is missing.
-    private func arm() {
+    /// The file, or the nearest folder there is while the file is missing.
+    private func nearest() -> (path: String, descriptor: Int32) {
+        var target = path
+        var descriptor = open(target, O_EVTONLY)
+        while descriptor < 0, target != "/" {
+            target = (target as NSString).deletingLastPathComponent
+            descriptor = open(target, O_EVTONLY)
+        }
+        return (target, descriptor)
+    }
+
+    /// Whether something closer to the file has appeared, or the target has gone.
+    private func moved(from target: String) -> Bool {
+        let now = nearest()
+        if now.descriptor >= 0 { close(now.descriptor) }
+        return now.path != target
+    }
+
+    /// `missing`: the file was last seen missing, so finding it is itself a change.
+    private func arm(missing: Bool = false) {
         guard !stopped else { return }
         source?.cancel()
         source = nil
-        var target = path
-        var descriptor = open(target, O_EVTONLY)
-        if descriptor < 0 {
-            target = (path as NSString).deletingLastPathComponent
-            descriptor = open(target, O_EVTONLY)
-        }
+        let (target, descriptor) = nearest()
         guard descriptor >= 0 else { return }
         let folder = target != path
+        if missing && !folder {
+            close(descriptor)
+            schedule(rearm: true)
+            return
+        }
         let next = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: descriptor, eventMask: [.write, .extend, .delete, .rename, .attrib, .revoke], queue: queue)
         next.setEventHandler { [weak self, weak next] in
             guard let self, let next else { return }
             let replaced = !next.data.intersection([.delete, .rename, .revoke]).isEmpty
-            if folder && !FileManager.default.fileExists(atPath: self.path) { return }
+            if folder && !FileManager.default.fileExists(atPath: self.path) {
+                if replaced || self.moved(from: target) { self.arm(missing: true) }
+                return
+            }
             self.schedule(rearm: folder || replaced)
         }
         next.setCancelHandler { close(descriptor) }
         source = next
         next.resume()
+        // A folder on the way, or the file, may have appeared before the watch began.
+        if folder && moved(from: target) {
+            arm(missing: true)
+        }
     }
 
     private func schedule(rearm: Bool) {

@@ -5,7 +5,7 @@ use super::{
     changes,
     structure::{self, Structural},
 };
-use crate::Change;
+use crate::{Change, Kind};
 use anyhow::{Result, bail, ensure};
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1251, WINDOWS_1252};
 use std::{collections::BTreeMap, ops::Range, path::Path, rc::Rc};
@@ -158,6 +158,28 @@ fn parse(text: &str, delimiter: u8, records: usize) -> Result<Vec<Record>> {
     Ok(out)
 }
 
+/// The text without its quoted values, which say nothing about the delimiter.
+fn outside_quotes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut start, mut quoted) = (true, false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' && chars.next_if_eq(&'"').is_none() {
+                quoted = false;
+            }
+            continue;
+        }
+        if c == '"' && start {
+            quoted = true;
+        } else {
+            out.push(c);
+        }
+        start = matches!(c, ',' | ';' | '\t' | '|' | '\r' | '\n');
+    }
+    out
+}
+
 fn delimiter(path: &Path, text: &str) -> u8 {
     if path
         .extension()
@@ -169,10 +191,10 @@ fn delimiter(path: &Path, text: &str) -> u8 {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    let sample = &text[..end];
+    let sample = outside_quotes(&text[..end]);
     let mut best = (0, b',');
     for candidate in *b",;\t|" {
-        let Ok(records) = parse(sample, candidate, 50) else {
+        let Ok(records) = parse(&sample, candidate, 50) else {
             continue;
         };
         let counts: Vec<usize> = records.iter().map(|r| r.fields.len() - 1).collect();
@@ -252,14 +274,26 @@ pub fn load(path: &Path, bytes: &[u8]) -> Result<Book> {
     })
 }
 
-pub fn field(value: &str, delimiter: u8, quote: bool) -> String {
+/// `sniffed` quotes every character the delimiter is guessed from, so that
+/// the value can't change how the file is read.
+pub fn field(value: &str, delimiter: u8, quote: bool, sniffed: bool) -> String {
     let needed = value.contains(['"', '\r', '\n', delimiter as char])
+        || (sniffed && value.contains([',', ';', '\t', '|']))
         || value.starts_with(' ')
         || value.ends_with(' ');
     if quote || needed {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
         value.to_owned()
+    }
+}
+
+/// The ending of the first record. A line break inside quotes is only text.
+fn newline(text: &str, records: &[Record]) -> &'static str {
+    match records.first().map(|r| &text[r.end..]) {
+        Some(rest) if rest.starts_with("\r\n") => "\r\n",
+        Some(rest) if rest.starts_with('\r') => "\r",
+        _ => "\n",
     }
 }
 
@@ -280,11 +314,7 @@ pub fn restructure(path: &Path, bytes: &[u8], list: &[Structural]) -> Result<Vec
     }
     let delimiter = delimiter(path, &text);
     let records = parse(&text, delimiter, ROWS as usize)?;
-    let newline = match text.find(['\r', '\n']) {
-        Some(i) if text[i..].starts_with("\r\n") => "\r\n",
-        Some(i) if text[i..].starts_with('\r') => "\r",
-        _ => "\n",
-    };
+    let newline = newline(&text, &records);
     let width = records.iter().map(|r| r.fields.len()).max().unwrap_or(0);
     let separator = (delimiter as char).to_string();
     let blank =
@@ -323,11 +353,68 @@ pub fn restructure(path: &Path, bytes: &[u8], list: &[Structural]) -> Result<Vec
         );
         start = next;
     }
-    encode(&out, encoding, bom)
+    let meant = values(&book)
+        .into_iter()
+        .filter_map(|((r, c), value)| Some((moves.cell(r, c)?, value)))
+        .collect();
+    verified(path, &out, delimiter, encoding, bom, meant)
+}
+
+/// The values of a delimited file by place.
+fn values(book: &Book) -> BTreeMap<(u32, u32), Rc<str>> {
+    let cells = book.sheets[0].cells.iter();
+    cells
+        .filter_map(|(&at, cell)| Some((at, cell.raw.clone()?)))
+        .collect()
+}
+
+/// Reads the new text back. A new delimiter or encoding guess would show
+/// other values than the ones meant: then the fields that could cause it are
+/// quoted, and the write is refused if that does not settle it.
+fn verified(
+    path: &Path,
+    text: &str,
+    delimiter: u8,
+    encoding: &'static Encoding,
+    bom: &[u8],
+    meant: BTreeMap<(u32, u32), Rc<str>>,
+) -> Result<Vec<u8>> {
+    let reads = |out: &[u8]| -> Result<bool> {
+        let readable = out.is_empty() || crate::kind(path, out) == Kind::Csv;
+        Ok(readable && values(&load(path, out)?) == meant)
+    };
+    let out = encode(text, encoding, bom)?;
+    if reads(&out)? {
+        return Ok(out);
+    }
+    let out = encode(&quoted(text, delimiter)?, encoding, bom)?;
+    ensure!(
+        reads(&out)?,
+        "That would change how the rest of the file is read, so Helix didn't write it."
+    );
+    Ok(out)
+}
+
+/// The text with every field quoted that holds a possible delimiter.
+fn quoted(text: &str, delimiter: u8) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for record in parse(text, delimiter, ROWS as usize)? {
+        for old in record.fields {
+            if !old.quoted && old.value.contains([',', ';', '\t', '|']) {
+                out.push_str(&text[copied..old.span.start]);
+                out.push_str(&field(&old.value, delimiter, true, true));
+                copied = old.span.end;
+            }
+        }
+    }
+    out.push_str(&text[copied..]);
+    Ok(out)
 }
 
 pub fn edit(path: &Path, bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
-    let targets = changes::targets(&load(path, bytes)?, list)?;
+    let book = load(path, bytes)?;
+    let targets = changes::targets(&book, list)?;
     if targets.is_empty() {
         return Ok(bytes.to_vec());
     }
@@ -341,11 +428,7 @@ pub fn edit(path: &Path, bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
     }
     let delimiter = delimiter(path, &text);
     let records = parse(&text, delimiter, ROWS as usize)?;
-    let newline = match text.find(['\r', '\n']) {
-        Some(i) if text[i..].starts_with("\r\n") => "\r\n",
-        Some(i) if text[i..].starts_with('\r') => "\r",
-        _ => "\n",
-    };
+    let newline = newline(&text, &records);
     let filled = || {
         records
             .iter()
@@ -353,10 +436,18 @@ pub fn edit(path: &Path, bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
             .filter(|f| !f.value.is_empty())
     };
     let quote_new = filled().next().is_some() && filled().all(|f| f.quoted);
+    let sniffed = !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tsv"));
     let mut rows: BTreeMap<usize, BTreeMap<usize, String>> = BTreeMap::new();
+    let mut meant = values(&book);
     let mut extent = 0u64;
     for ((_, r, c), input) in &targets {
         let value = changes::as_text(input);
+        match value.is_empty() {
+            true => meant.remove(&(*r, *c)),
+            false => meant.insert((*r, *c), value.as_str().into()),
+        };
         let (r, c) = (*r as usize - 1, *c as usize - 1);
         // Padding up to a far cell would add one delimiter per position.
         let existing = records.get(r).map_or(0, |x| x.fields.len());
@@ -381,7 +472,7 @@ pub fn edit(path: &Path, bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
         for (&c, value) in cells.range(..record.fields.len()) {
             let old = &record.fields[c];
             out.push_str(&text[copied..old.span.start]);
-            out.push_str(&field(value, delimiter, old.quoted));
+            out.push_str(&field(value, delimiter, old.quoted, sniffed));
             copied = old.span.end;
         }
         if let Some((&last, _)) = cells.range(record.fields.len()..).next_back() {
@@ -390,7 +481,7 @@ pub fn edit(path: &Path, bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
             for c in record.fields.len()..=last {
                 out.push(delimiter as char);
                 if let Some(value) = cells.get(&c) {
-                    out.push_str(&field(value, delimiter, quote_new));
+                    out.push_str(&field(value, delimiter, quote_new, sniffed));
                 }
             }
         }
@@ -409,7 +500,7 @@ pub fn edit(path: &Path, bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
                         out.push(delimiter as char);
                     }
                     if let Some(value) = cells.get(&c) {
-                        out.push_str(&field(value, delimiter, quote_new));
+                        out.push_str(&field(value, delimiter, quote_new, sniffed));
                     }
                 }
             }
@@ -418,7 +509,7 @@ pub fn edit(path: &Path, bytes: &[u8], list: &[Change]) -> Result<Vec<u8>> {
             }
         }
     }
-    encode(&out, encoding, bom)
+    verified(path, &out, delimiter, encoding, bom, meant)
 }
 
 #[cfg(test)]

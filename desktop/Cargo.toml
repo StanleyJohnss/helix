@@ -11,5 +11,12 @@ path = "src/main.rs"
 [features]
 fixture = []
 
+[dependencies]
+anyhow.workspace = true
+libc = "0.2"
+serde_json.workspace = true
+sha2 = "0.10"
+uuid.workspace = true
+
 [build-dependencies]
 serde_json.workspace = true

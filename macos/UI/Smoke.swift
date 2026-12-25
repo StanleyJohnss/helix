@@ -1,4 +1,5 @@
 #if HELIX_UI_TESTING
+import AppIntents
 import AppKit
 import QuartzCore
 import SwiftUI
@@ -34,7 +35,7 @@ import WebKit
                 output = root.appendingPathComponent("smoke-before.json")
             }
             window.alphaValue = 0
-            if steps.contains(where: { ["pressQuestion", "shortcut", "escape", "controls"].contains($0.string("cmd")) }) {
+            if steps.contains(where: { ["pressQuestion", "shortcut", "escape", "controls", "quickOpen", "keys", "click"].contains($0.string("cmd")) }) {
                 // AppKit routes local mouse events only after the window has a number.
                 window.orderBack(nil)
             }
@@ -46,7 +47,8 @@ import WebKit
             session.openWindow = {}
             session.readingWindow = { true }
             session.markViewed()
-            for step in steps {
+            var queue = steps[...]
+            while let step = queue.popFirst() {
                 let command = step.string("cmd")
                 var args = step.object("args")
                 if session.failure != nil { throw Failure(session.failure!) }
@@ -58,6 +60,42 @@ import WebKit
                     // The update helper verifies the live process as well as its receipt.
                     if restored && session.updateHealthy { try await Task.sleep(for: .milliseconds(1100)) }
                     return 0
+                case "next":
+                    // A long run arrives in parts, so the report does not grow with it.
+                    // AppKit empties its outer autorelease pool after an event, and no user gives one here.
+                    if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+                                                      windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
+                        NSApp.postEvent(event, atStart: false)
+                    }
+                    report = [["next": step.number("cycle")]]
+                    try save()
+                    let more = root.appendingPathComponent("smoke-next.json")
+                    let parent = getppid()
+                    while !FileManager.default.fileExists(atPath: more.path) {
+                        // Without the script nobody would end this window.
+                        if getppid() != parent { throw Failure("The script that gives the steps has ended.") }
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    guard let steps = try JSONSerialization.jsonObject(with: Data(contentsOf: more)) as? [HelixObject] else {
+                        throw Failure("Expected a command array.")
+                    }
+                    try FileManager.default.removeItem(at: more)
+                    queue += steps
+                    report = []
+                    continue
+                case "resize":
+                    window.setContentSize(.init(width: CGFloat(max(540, min(step.number("width"), 1920))),
+                                                height: CGFloat(max(460, min(step.number("height"), 1400)))))
+                case "quickOpen":
+                    HelixQuickOpenState.shared.toggle()
+                case "closePanels":
+                    let broker = HelixBrowserBroker.shared
+                    if step.flag("tabs") {
+                        for tab in broker.workspace.documents { broker.close(tab) }
+                        for tab in broker.tabs { broker.close(tab) }
+                    }
+                    broker.hideBrowser()
+                    session.inspector = nil
                 case "capture":
                     let name = step.string("name")
                     guard name.range(of: #"^[a-z0-9_-]{1,48}$"#, options: .regularExpression) != nil
@@ -72,7 +110,7 @@ import WebKit
                     try await Task.sleep(for: .milliseconds(350))
                     let output = root.appendingPathComponent(name + ".png")
                     let surface = step.string("surface")
-                    if ["usage", "context", "activity", "effort", "setup", "account", "section", "tabs"].contains(surface) {
+                    if ["usage", "context", "activity", "effort", "setup", "account", "section", "tabs", "usageDetails"].contains(surface) {
                         let view = Group {
                             if surface == "setup" {
                                 HelixSetupView(transport: session.transport,
@@ -82,6 +120,11 @@ import WebKit
                                 HelixAccountMenu(session: session) {}
                             } else if surface == "tabs" {
                                 HelixTabEditor(session: session)
+                            } else if surface == "usageDetails" {
+                                VStack(alignment: .leading, spacing: 16) {
+                                    HelixUsageDetails(session: session, height: CGFloat(step.number("height")))
+                                }
+                                .padding(24).frame(width: 430)
                             } else if surface == "section" {
                                 HelixSectionStyle(id: HelixSections.shared.all.first?.id ?? "")
                             } else if surface == "effort" {
@@ -103,7 +146,7 @@ import WebKit
                                             styleMask: .borderless, backing: .buffered, defer: false)
                         panel.appearance = window.appearance
                         panel.contentView = host
-                        try await Task.sleep(for: .milliseconds(150))
+                        try await Task.sleep(for: .milliseconds(surface == "usageDetails" ? 900 : 150))
                         if surface == "activity", step.number("scrollBack") > 0 {
                             let distance = CGFloat(step.number("scrollBack"))
                             guard let scroll = views(host).compactMap({ $0 as? NSScrollView }).first(where: {
@@ -135,6 +178,37 @@ import WebKit
                     if step["card"] != nil, !HelixDaily.shared.open(step.string("card")) { throw Failure("Unknown daily card.") }
                     outcome = ["card": HelixDaily.shared.card.id, "shown": HelixDaily.shared.shown,
                                "waiting": HelixDaily.shared.tipWaiting]
+                case "action":
+                    // What Shortcuts does with a filled in action.
+                    let chat = try await HelixChatQuery().entities(for: [args.string("chat")]).first
+                    do {
+                        switch step.string("name") {
+                        case "start":
+                            var action = HelixStartChatIntent()
+                            action.message = args.string("message")
+                            action.project = try await HelixProjectQuery().entities(for: [args.string("project")]).first
+                            action.files = args.strings("files").map { IntentFile(fileURL: URL(fileURLWithPath: $0)) }
+                                + args.strings("contents").map { IntentFile(data: Data($0.utf8), filename: args.string("filename", "content.txt")) }
+                            outcome = ["chat": try await action.perform().value?.id ?? ""]
+                        case "reply":
+                            guard let chat else { throw Failure("Missing chat.") }
+                            var action = HelixChatResultIntent()
+                            action.chat = chat
+                            action.wait = args.flag("wait")
+                            outcome = ["text": try await action.perform().value ?? ""]
+                        case "open":
+                            guard let chat else { throw Failure("Missing chat.") }
+                            var action = HelixOpenChatIntent()
+                            action.chat = chat
+                            _ = try await action.perform()
+                            outcome = ["thread": session.threadID ?? ""]
+                        default:
+                            outcome = ["projects": try await HelixProjectQuery().suggestedEntities().map(\.name),
+                                       "chats": try await HelixChatQuery().suggestedEntities().map(\.id)]
+                        }
+                    } catch let error as HelixIntentError {
+                        outcome = ["error": String(localized: error.localizedStringResource)]
+                    } catch { outcome = ["error": error.localizedDescription] }
                 case "checkpoint":
                     try session.checkpoint(preflight: true)
                     try session.checkpoint(preflight: false)
@@ -186,6 +260,32 @@ import WebKit
                 case "statusItem":
                     guard let delegate = NSApp.delegate as? HelixDelegate else { throw Failure("Missing UI delegate.") }
                     outcome = delegate.inspectMenuBar()
+                case "quickEntry":
+                    guard let entry = (NSApp.delegate as? HelixDelegate)?.quickEntry else { throw Failure("Missing UI delegate.") }
+                    let quick = session.quick
+                    if step.flag("close") { entry.close() } else { entry.open() }
+                    if let text = step["text"] as? String { quick.draft.text = text }
+                    if let path = step["file"] as? String { quick.draft.attach([URL(fileURLWithPath: path)]) }
+                    if step["project"] != nil { quick.project = step["project"] as? String }
+                    if let thread = step["lost"] as? String {
+                        // As after a send whose reply never came.
+                        quick.thread = thread
+                        quick.attempted = step["attempted"] as? String ?? quick.message
+                    }
+                    try await Task.sleep(for: .milliseconds(400))
+                    if let name = step["name"] as? String, let panel = entry.panel {
+                        panel.appearance = NSAppearance(named: step.flag("dark") ? .darkAqua : .aqua)
+                        try await Task.sleep(for: .milliseconds(250))
+                        try rasterize(panel, file: root.appendingPathComponent(name + ".png"))
+                    }
+                    let thread = quick.thread
+                    if step.flag("send") {
+                        entry.send()
+                        for _ in 0..<100 where entry.panel != nil && quick.error == nil { try await Task.sleep(for: .milliseconds(50)) }
+                    }
+                    outcome = ["open": entry.panel != nil, "text": quick.draft.text, "files": quick.draft.files.count,
+                               "project": quick.project ?? "", "error": quick.error ?? "", "blocker": session.quickEntryBlocker ?? "",
+                               "thread": thread, "selected": session.threadID ?? ""]
                 case "inspect":
                     outcome = try await inspect(session, window)
                 case "textStyle":
@@ -263,6 +363,42 @@ import WebKit
                         context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)
                     else { throw Failure("No Escape event.") }
                     window.sendEvent(event)
+                case "quickOpen":
+                    // Type and choose as a person would: through the field.
+                    let quick = HelixQuickOpenState.shared
+                    if !quick.presented { quick.toggle() }
+                    try await Task.sleep(for: .milliseconds(300))
+                    guard let field = window.firstResponder as? NSTextView, field.isFieldEditor else {
+                        throw Failure("Quick Open did not take the keyboard.")
+                    }
+                    if let text = step["text"] as? String {
+                        field.insertText(text, replacementRange: NSRange(location: 0, length: field.string.utf16.count))
+                        try await Task.sleep(for: .milliseconds(step["wait"] == nil ? 600 : Int(step.number("wait"))))
+                    }
+                    let keys: [String: (UInt16, String)] = ["down": (125, "\u{F701}"), "up": (126, "\u{F700}"), "return": (36, "\r")]
+                    for key in step.strings("press") {
+                        guard let (code, text) = keys[key],
+                              let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
+                        else { throw Failure("Unknown key.") }
+                        window.sendEvent(event)
+                        try await Task.sleep(for: .milliseconds(60))
+                    }
+                    if step.strings("press").contains("return") { try await Task.sleep(for: .milliseconds(900)) }
+                case "passage":
+                    for _ in 0..<step.number("later") { await session.loadLater() }
+                    if let view = session.shownArtifacts.first {
+                        // One change by hand, one that only a regular update brings.
+                        if let state = step["save"] as? HelixObject { session.saveArtifact(view, state: state) }
+                        if let state = step["change"] as? HelixObject {
+                            _ = try await session.transport.send("artifact_state", [
+                                "artifact_id": view.string("artifact_id"), "revision": view.number("revision"), "state": state])
+                            await session.refresh()
+                        }
+                    }
+                    if step.flag("leave") { session.leavePassage() }
+                    try await Task.sleep(for: .milliseconds(400))
                 case "shortcut":
                     let key = step.string("key")
                     let codes: [String: UInt16] = ["f": 3, "k": 40, ",": 43, "1": 18, "3": 20, "w": 13, ".": 47]
@@ -287,6 +423,27 @@ import WebKit
                         throw Failure("Command-W did not close the only tab while keeping the window.")
                     }
                     if HelixBrowserBroker.shared.paused { throw Failure("A shortcut paused manual control.") }
+                case "keys":
+                    for key in step.strings("keys") {
+                        try send(key, to: window)
+                        try await Task.sleep(for: .milliseconds(max(120, step.number("pause_ms"))))
+                    }
+                    outcome = focus(session, window)
+                case "click":
+                    // A point in the front window, measured from its top left corner.
+                    let target = front(window)
+                    guard let content = target.contentView else { throw Failure("Nothing to click.") }
+                    let point = NSPoint(x: Double(step.number("x")), y: content.bounds.height - Double(step.number("y")))
+                    for _ in 0..<max(1, step.number("times")) {
+                        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber,
+                                context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { throw Failure("No click event.") }
+                            target.sendEvent(event)
+                        }
+                    }
+                    try await Task.sleep(for: .milliseconds(max(350, step.number("pause_ms"))))
+                    outcome = focus(session, window)
                 case "pasteImage":
                     guard let id = session.threadID, let view = window.contentView,
                           let editor = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.editsHelixDraft(session.draft(id)) }),
@@ -352,6 +509,14 @@ import WebKit
                     outcome = try await editor(session, window, step)
                 case "measure":
                     outcome = try await measure(session, window, root, step)
+                case "front":
+                    // On screen without taking the keyboard, so animations and occlusion are real.
+                    window.setContentSize(.init(width: max(540, CGFloat(step.number("width"))), height: max(460, CGFloat(step.number("height")))))
+                    window.alphaValue = 1
+                    window.orderFrontRegardless()
+                    try await Task.sleep(for: .milliseconds(500))
+                case "probe":
+                    outcome = try await HelixSmokeProbe(session, window).run(step)
                 case "history":
                     outcome = try history(session, step)
                 case "earlier":
@@ -371,6 +536,8 @@ import WebKit
                     while !session.working.isEmpty && ContinuousClock.now < limit {
                         try await Task.sleep(for: .milliseconds(25))
                     }
+                case "git":
+                    outcome = try await git(session, step)
                 case "show":
                     switch step.string("page") {
                     case "scheduled": session.show(.scheduled)
@@ -380,6 +547,17 @@ import WebKit
                     case "memory":
                         let version = step.number("revision")
                         session.inspector = .memory(version > 0 ? .version(version) : .current)
+                    case "memoryEdit":
+                        guard let thread = session.threadID else { throw Failure("Expected a chat.") }
+                        let context = session.snapshot.object("context_state")
+                        session.inspector = .memory(.current)
+                        let draft = HelixNoteDrafts.shared.open[thread] ?? HelixNoteDraft(step.string("from"))
+                        HelixNoteDrafts.shared.open[thread] = draft
+                        if let text = step["text"] as? String { draft.text = text }
+                        if step.flag("save") {
+                            await draft.save(session, thread: thread, run: context.string("run"))
+                            HelixNoteDrafts.shared.settle(thread, session)
+                        }
                     case "memoryHistory": session.inspector = .memory(.history)
                     case "activity": session.showActivity()
                     case "subagent", "command":
@@ -399,6 +577,24 @@ import WebKit
                         let chat = session.threads.first { $0.string("title") == step.string("title") }
                         session.show(.chat(step.string("thread", chat?.recordID ?? session.lastThread ?? "")))
                     }
+                case "review":
+                    if step.flag("open") { session.startReview(project: session.projects.first?.recordID ?? "", folder: nil) }
+                    try await Task.sleep(for: .milliseconds(300))
+                    guard let id = session.threadID, case .review = session.draft(id).step else { throw Failure("The review step is not open.") }
+                    session.draft(id).stepValues.merge(step.object("values").compactMapValues { $0 as? String }) { $1 }
+                    try await Task.sleep(for: .milliseconds(200))
+                    if step.flag("submit") {
+                        guard let view = window.contentView, let field = views(view).compactMap({ $0 as? NSTextField })
+                            .last(where: { field in
+                                field.isEditable && [field.placeholderString, field.placeholderAttributedString?.string,
+                                                     field.accessibilityLabel()].contains { $0?.hasPrefix("What to look at") == true }
+                            }),
+                              window.makeFirstResponder(field), let editor = field.currentEditor()
+                        else { throw Failure("The review step has no field.") }
+                        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+                        try await Task.sleep(for: .milliseconds(400))
+                    }
+                    outcome = ["step": session.draft(id).step?.id ?? "", "text": session.draft(id).text]
                 case "compose":
                     guard let id = session.threadID else { throw Failure("Select a chat before composing.") }
                     let draft = session.draft(id)
@@ -409,6 +605,7 @@ import WebKit
                     if step.flag("draft"), step.flag("attach") {
                         draft.attach([root.appendingPathComponent("sample.txt")])
                     }
+                    if step.flag("focus") { draft.focus += 1 }
                     if !step.flag("draft") { try await session.submit(id) }
                 case "pressQuestion":
                     try await press(step.string("control"), in: window)
@@ -433,6 +630,12 @@ import WebKit
                                "events": session.snapshot.rows("events").count,
                                "artifacts": session.snapshot.rows("artifacts").count,
                                "questions": session.questions.count]
+                case "exportChat":
+                    guard let format = HelixChatExport.Format(rawValue: step.string("format")) else {
+                        throw Failure("Expected an export format.")
+                    }
+                    try await HelixChatExport.save(step.string("thread"), as: format, attachments: step.flag("attachments"),
+                                                   to: URL(fileURLWithPath: step.string("path")), transport: session.transport)
                 case "schedule.create", "schedule.update", "schedule.pause", "schedule.resume", "schedule.run_now", "schedule.delete",
                      "schedule.history", "schedule.cancel", "schedule.get", "schedule.list":
                     if command == "schedule.create" {
@@ -455,7 +658,7 @@ import WebKit
                 default:
                     throw Failure("Unknown fixture command.")
                 }
-                if command != "stop" && command != "measure" && command != "capture" {
+                if command != "stop" && !["measure", "capture", "probe"].contains(command) {
                     await settle(session)
                 }
                 report.append(outcome)
@@ -515,6 +718,38 @@ import WebKit
     static var questionControls: [String: [HelixProbe]] = [:]
 
     // Send only to the isolated offscreen window. No global events or cursor changes.
+    /// Drives the Git view of the first project's Changes panel.
+    private static func git(_ session: HelixSession, _ step: HelixObject) async throws -> HelixObject {
+        UserDefaults.standard.set("git", forKey: "HelixChangesView")
+        session.inspector = .changes(session.projects.first?.recordID ?? "")
+        func ready() -> Bool {
+            guard let model = HelixGitModel.shown else { return false }
+            return model.state != nil && model.busy == nil && !model.readingHub
+        }
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(100))
+            if ready() { break }
+        }
+        guard ready(), let model = HelixGitModel.shown else { throw Failure("The Git view did not load.") }
+        switch step.string("op") {
+        case "stage": await model.stage(true, nil)
+        case "unstage": await model.stage(false, nil)
+        case "commit":
+            model.message = step.string("message")
+            await model.commit()
+        case "push": await model.pushBranch()
+        case "compose": model.compose()
+        case "create": await model.create()
+        case "sendComment": if let item = model.pull?.rows("comments").first { await model.send(comment: item) }
+        case "sendCheck":
+            if let item = model.pull?.rows("checks").first(where: { $0.string("state") == "failed" }) { await model.send(check: item) }
+        default: await model.refreshAll()
+        }
+        return ["branch": model.branch, "staged": model.staged.count, "unstaged": model.unstaged.count,
+                "error": model.error ?? "", "notice": model.notice ?? "", "pr": model.pull?.number("number") ?? 0,
+                "context": session.threadID.map { session.draft($0).context.map(\.wire) } ?? []]
+    }
+
     private static func press(_ id: String, in window: NSWindow) async throws {
         // Ask the live view. Reported geometry can arrive out of order when a
         // resize changes state during the same layout pass.
@@ -535,19 +770,79 @@ import WebKit
         }
     }
 
+    /// The window a key would reach: a sheet or a popover over the main one.
+    private static func front(_ window: NSWindow) -> NSWindow {
+        if let sheet = window.attachedSheet { return front(sheet) }
+        return window.childWindows?.last { $0.isVisible && $0.canBecomeKey }.map(front) ?? window
+    }
+
+    /// "a", "shift+tab" or "cmd+n". Only this process receives it.
+    private static func send(_ name: String, to window: NSWindow) throws {
+        let special: [String: (String, UInt16)] = [
+            "tab": ("\t", 48), "return": ("\r", 36), "escape": ("\u{1b}", 53), "space": (" ", 49),
+            "down": ("\u{F701}", 125), "up": ("\u{F700}", 126), "delete": ("\u{7f}", 51)
+        ]
+        let parts = name.split(separator: "+").map(String.init)
+        var flags: NSEvent.ModifierFlags = []
+        for part in parts.dropLast() {
+            flags.formUnion(["shift": .shift, "cmd": .command, "alt": .option][part] ?? [])
+        }
+        guard let last = parts.last else { throw Failure("No key.") }
+        var (text, code) = special[last] ?? (last, 0)
+        if last == "tab", flags.contains(.shift) { text = "\u{19}" }
+        if ["up", "down"].contains(last) { flags.formUnion([.numericPad, .function]) }
+        code = code == 0 ? ["n": 45, "k": 40, "s": 1, "1": 18, "2": 19][last] ?? 0 : code
+        let target = front(window)
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber, context: nil,
+            characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
+        else { throw Failure("No key event.") }
+        // AppKit runs key monitors first, but not in an inactive app. Ask this one directly.
+        if HelixQuickOpenState.shared.swallows(event) { return }
+        if flags.contains(.command), NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return }
+        if target.performKeyEquivalent(with: event) { return }
+        target.sendEvent(event)
+    }
+
+    /// Where the keyboard is, and what it has changed.
+    private static func focus(_ session: HelixSession, _ window: NSWindow) -> HelixObject {
+        let target = front(window), draft = session.threadID.map(session.draft)
+        return ["window": target === window ? "main" : target === window.attachedSheet ? "sheet" : "popover",
+                "responder": target.firstResponder.map { String(describing: type(of: $0)) } ?? "",
+                "text": (target.firstResponder as? NSTextView)?.string ?? "",
+                "page": String(describing: session.page), "sidebar": session.sidebar, "failure": session.failure ?? "",
+                "draft": draft?.text ?? "", "fields": draft?.stepValues ?? [:], "folded": draft?.foldedRequests.count ?? 0,
+                "prompt": session.settings.prompts.name, "problem": session.settings.prompts.failure]
+    }
+
+    /// Asks for the labels as a screen reader does. SwiftUI builds them for such
+    /// a client only, and an app may ask about itself without a permission.
+    /// The main thread answers, so ask from another one.
+    private nonisolated static func labels(in title: String) async -> [String] {
+        await withCheckedContinuation { done in
+            DispatchQueue.global().async {
+                func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+                    var value: CFTypeRef?
+                    return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+                }
+                var labels: [String] = []
+                func visit(_ element: AXUIElement, depth: Int) {
+                    guard depth < 24 else { return }
+                    if let label = read(element, kAXDescriptionAttribute) as? String, !label.isEmpty { labels.append(label) }
+                    for child in read(element, kAXChildrenAttribute) as? [AXUIElement] ?? [] { visit(child, depth: depth + 1) }
+                }
+                let windows = read(AXUIElementCreateApplication(getpid()), kAXWindowsAttribute) as? [AXUIElement] ?? []
+                for window in windows where read(window, kAXTitleAttribute) as? String == title { visit(window, depth: 0) }
+                done.resume(returning: labels)
+            }
+        }
+    }
+
     private static func inspect(_ session: HelixSession, _ window: NSWindow) async throws -> HelixObject {
         try await Task.sleep(for: .milliseconds(200))
         guard let view = window.contentView else { throw Failure("Window content is missing.") }
         view.layoutSubtreeIfNeeded()
-        var labels: [String] = []
-        var seen = Set<ObjectIdentifier>()
-        func visit(_ element: Any, depth: Int) {
-            guard let element = element as? NSAccessibilityProtocol, depth < 24,
-                  seen.insert(ObjectIdentifier(element)).inserted else { return }
-            if let label = element.accessibilityLabel(), !label.isEmpty { labels.append(label) }
-            for child in element.accessibilityChildren() ?? [] { visit(child, depth: depth + 1) }
-        }
-        visit(view, depth: 0)
+        let labels = await labels(in: window.title)
         let menus = NSApp.mainMenu?.items.flatMap { $0.submenu?.items.compactMap(\.title) ?? [] } ?? []
         let draft = session.threadID.map { session.draft($0) }
         let editor = draft.flatMap { current in
@@ -574,8 +869,13 @@ import WebKit
             "mac_controls": CommandLine.arguments.contains("--reopen-mac-controls"),
             "interface_pid": getpid(),
             "healthy_ms": session.healthyAt, "observed_ms": Int64(Date.now.timeIntervalSince1970 * 1000),
-            "labels": labels, "menus": menus, "editor": editor != nil,
+            "labels": labels, "menus": menus, "notices": HelixNotices.shared.recorded, "editor": editor != nil,
                                    "row": draft?.visibleRow ?? "", "pinned": draft?.pinned ?? false]
+        report["reading"] = session.reading != nil
+        report["prompts"] = rows.filter { $0.id.hasPrefix("prompt-") }.map { $0.record.number("id") }
+        report["corrections"] = rows.filter { $0.record.object("data").flag("correction") }.map(\.id)
+        report["states"] = session.shownArtifacts.map { $0.object("state") }
+        report["shown"] = [session.shownEvents.first?.number("id") ?? 0, session.shownEvents.last?.number("id") ?? 0]
         report["unread"] = session.threads.filter(session.hasUnreadResult).map(\.recordID)
         report["sidebar_needs"] = sidebar.needs.map(\.recordID)
         report["sidebar_pins"] = sidebar.pinned.map(\.recordID)

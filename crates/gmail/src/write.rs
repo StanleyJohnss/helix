@@ -82,10 +82,7 @@ impl<'a> WriteIntent<'a> {
         result.map_err(|e| {
             if !self.started.load(Ordering::Relaxed) {
                 e
-            } else if e
-                .downcast_ref::<Rejected>()
-                .is_some_and(|r| r.status.is_client_error())
-            {
+            } else if e.downcast_ref::<Rejected>().is_some_and(Rejected::refused) {
                 WriteFailure(WriteOutcome::Rejected, e).into()
             } else {
                 unknown_write(e)

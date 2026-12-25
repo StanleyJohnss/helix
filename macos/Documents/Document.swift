@@ -177,9 +177,12 @@ private func picture(_ path: String, page number: Int, area: CGRect) throws -> C
           let width = properties[kCGImagePropertyPixelWidth] as? Int,
           let height = properties[kCGImagePropertyPixelHeight] as? Int,
           width > 0, height > 0 else { throw unreadable }
+    // Orientations 5 to 8 lie on their side, and `area` is as displayed.
+    let turned = (properties[kCGImagePropertyOrientation] as? Int ?? 1) > 4
+    let shown = CGSize(width: turned ? height : width, height: turned ? width : height)
     guard width <= 300_000_000 / height else { throw Failure(message: "This image is too large.") }
     // Decode at the size that leaves the requested area up to `longestSide`.
-    let part = max(area.width * CGFloat(width), area.height * CGFloat(height))
+    let part = max(area.width * shown.width, area.height * shown.height)
     let decode = min(longestSide / max(part, 1), 1) * CGFloat(max(width, height))
     guard var image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
         kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -236,6 +239,13 @@ private func run(_ arguments: [String]) throws {
 @main
 private struct Document {
     static func main() {
+        // A service that was killed cannot stop its helper, so the helper watches it.
+        let parent = getppid()
+        let orphaned = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .global())
+        orphaned.setEventHandler { _exit(3) }
+        orphaned.resume()
+        // It may have gone before the watch began, or before this read its id.
+        if parent == 1 || getppid() != parent { _exit(3) }
         // The service also enforces this, but the helper must not outlive it.
         DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(seconds)) {
             FileHandle.standardError.write(Data("Reading this file took too long.\n".utf8))

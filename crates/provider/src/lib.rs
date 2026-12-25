@@ -7,6 +7,8 @@ mod oauth;
 mod state;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+#[cfg(feature = "fixture")]
+pub use chat::wire;
 pub use chat::{Interruption, interruption, rejected_media};
 use chrono::Utc;
 use net::Http;
@@ -20,6 +22,8 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+pub use chat::too_long;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -408,6 +412,11 @@ impl Provider {
                         )
                         .await?;
                     return Err(e.context("ChatGPT session expired. Sign in again."));
+                }
+                // The saved token works until it expires. The next request
+                // tries the renewal again.
+                Err(e) if now < old.expires_at && !rejected_here && interruption(&e).is_some() => {
+                    return Ok(old);
                 }
                 Err(e) => return Err(e),
             };

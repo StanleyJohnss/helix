@@ -7,7 +7,7 @@ struct HelixVersionList: View {
     let restore: (HelixVersion) -> Void
 
     static func time(_ stamp: Int64) -> String {
-        Date(timeIntervalSince1970: TimeInterval(stamp)).formatted(date: .abbreviated, time: .shortened)
+        stamp == 0 ? "Unknown time" : Date(timeIntervalSince1970: TimeInterval(stamp)).formatted(date: .abbreviated, time: .shortened)
     }
 
     var body: some View {
@@ -53,10 +53,16 @@ struct HelixVersionList: View {
 
 private struct HelixFindBar: View {
     @ObservedObject var tab: HelixDocumentTab
-    @State private var query = ""
+    @State private var query: String
     @FocusState private var focused: Bool
 
+    init(tab: HelixDocumentTab) {
+        self.tab = tab
+        _query = State(initialValue: tab.query)
+    }
+
     private func close() {
+        tab.query = ""
         tab.find("", step: 1)
         tab.finding = false
     }
@@ -66,7 +72,10 @@ private struct HelixFindBar: View {
             TextField("Find in document", text: $query)
                 .textFieldStyle(.plain).focused($focused)
                 .onSubmit { tab.find(query, step: NSApp.currentEvent?.modifierFlags.contains(.shift) == true ? -1 : 1) }
-                .onChange(of: query) { tab.find(query, step: 1) }
+                .onChange(of: query) {
+                    tab.query = query
+                    tab.find(query, step: 1)
+                }
                 .onExitCommand(perform: close)
             Text(tab.found).font(.system(size: 11)).foregroundStyle(Color.helixMuted)
             HelixIconButton("chevron.up", "Previous match", size: 24) { tab.find(query, step: -1) }
@@ -161,7 +170,7 @@ struct HelixDocumentView: View {
     @ViewBuilder private var comments: some View {
         let open = tab.comments.filter { !$0.resolved }
         Menu {
-            if tab.comments.isEmpty { Text("Select something to comment on it.") }
+            if tab.comments.isEmpty { Text(tab.kind == .solid ? "Click a part to comment on it." : "Select something to comment on it.") }
             ForEach(tab.comments) { comment in
                 Button((comment.resolved ? "✓ " : "") + String(comment.text.prefix(60))) { self.open(comment) }
             }
@@ -213,6 +222,12 @@ struct HelixDocumentView: View {
             HelixBar(text: reason) { EmptyView() }
         }
         if let review = tab.review { reviewBar(review) }
+        if let recovery = tab.recovery {
+            HelixBar(text: recovery, warning: true) {
+                Button("Dismiss") { tab.recovery = nil }
+            }
+            .help(recovery)
+        }
         if let notice = tab.notice {
             HelixBar(text: notice, warning: true) {
                 if tab.held != nil {
@@ -239,8 +254,8 @@ struct HelixDocumentView: View {
                     .help(current["label"] as? String ?? "")
                 HelixIconButton("chevron.right", "Next change", size: 24) { tab.showChange(review.index + 1) }
             }
-            if let revert = current["revert"] as? [String: AnyHashable] {
-                Button("Undo This") { tab.edit([revert]) }
+            if current["revert"] != nil {
+                Button("Undo This") { Task { await tab.revertChange() } }
             }
             if review.comparing {
                 Button("Restore") { Task { await tab.restore(review.base) } }
@@ -283,7 +298,8 @@ struct HelixDocumentView: View {
         case .html:
             if tab.source { HelixSourceView(tab: tab).id(tab.id) }
             else { HelixLiveHTML(tab: tab, openLink: openLink).id(tab.id) }
-        case .other: HelixQuickLook(url: tab.url, revision: tab.revision).id(tab.id)
+        case .solid: HelixSolidContainer(tab: tab, workspace: workspace).id(tab.id)
+        case .other: HelixQuickLook(tab: tab).id(tab.id)
         case .artifact: EmptyView()
         }
     }
@@ -307,8 +323,7 @@ struct HelixDocumentView: View {
             let selection = draft.selection, tab = tab
             HelixAnchored(rect: selection.rect) {
                 HelixCommentEditor(initial: draft.text, keep: { draft.text = $0 }, cancel: { tab.endComment() }) { text in
-                    tab.endComment()
-                    Task { await tab.comment("add", ["at": selection.at, "quote": selection.text, "text": text]) }
+                    Task { await tab.saveComment(text, on: selection) }
                 }
                 .id(ObjectIdentifier(draft))
             }
@@ -325,7 +340,7 @@ struct HelixDocumentView: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(8)
             .id(comment.id)
-        } else if let selection = tab.selection, readable {
+        } else if let selection = tab.selection, readable, tab.kind != .solid {
             HelixAnchored(rect: selection.rect) {
                 HelixSelectionBar(ask: {
                     workspace.ask(HelixContext(path: tab.path, title: tab.name, at: selection.at, quote: selection.text),

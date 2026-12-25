@@ -1,6 +1,6 @@
 # Helix.app
 
-Use a Mac with Rust, Cargo, Xcode and its command line tools. Packaging uses Xcode's `/usr/bin/python3` and the standard library. The build targets macOS 14.4 on the build host's architecture. The minimum target is a compiler setting. Test older macOS versions separately.
+Use a Mac with Rust 1.98 or later, Cargo, Xcode 26 or later and its command line tools. Packaging uses Xcode's `/usr/bin/python3` and the standard library. The build targets macOS 14.4 on the build host's architecture. The minimum target is a compiler setting. Test older macOS versions separately.
 
 Before opting into installation, build and launch the local app from the repository root with
 
@@ -33,6 +33,47 @@ The checkout records the choice in `.helix-local/update/installation.json`. Subs
 When Helix is already installed, a fresh checkout without an installation record builds into `dist/.development.noindex/Helix.app`. A hidden relative link keeps `open dist/Helix.app` working. Rebuilding that checkout updates only its development copy. Use the checkout with the installation record for updates to the installed app. Use `--fixture` for an isolated profile.
 
 To reverse the move, stop the service, quit the interface and run `scripts/install.sh --undo`. This returns the currently installed build to an unused `dist/Helix.app` path and restores checkout-local builds. It preserves application data, update files and the signing key. A rollback to an older version is a [separate operation](#manual-replacement-and-rollback).
+
+## The helix command
+
+**Settings → Background → Copy Install Command** copies a command that links `/usr/local/bin/helix` to the installed app. It needs an administrator password once. App updates keep the link working.
+
+```sh
+helix "find out why the tests fail"       # work in this folder, print the answer
+git diff | helix "review this change"     # add piped text to the task
+helix -b -f report.pdf "check the totals" # print the chat ID and return
+helix -c 3f2a91c0 "now fix it"            # continue a chat
+helix status                              # active chats
+helix wait 3f2a91c0                       # wait for a task and print its answer
+helix open 3f2a91c0                       # show the chat in the app
+```
+
+The command is the `Helix` program itself, started under another name. It talks to the same [service](../docs/ipc.md) as the window and starts the service when needed. Tasks appear in the app as ordinary chats with your usual model, tools and permissions. The first task in a folder adds a project at the root of its Git repository, or at the folder itself. Use `--no-folder` for a chat without a project.
+
+As in the app, tasks edit a [working copy](../macos/UI/README.md#working-copies-and-changes) until you trust the project. The command says so when it starts. Apply the changes in the app.
+
+- Ctrl-C or a closed terminal stops waiting. The task goes on.
+- A message to a running chat joins that task, as a message sent from the app does.
+- Continuing a chat keeps its model, effort and speed unless you pass others.
+- Started below the project folder, the command names the subfolder in the task. It refuses to start in another repository or worktree nested in a project, because the task would run in the outer one.
+- Text on standard input must start arriving within three seconds when the task also has words. In a `while read` loop add `</dev/null`, or the first task takes the rest of the list.
+- `helix wait` never starts a stopped service. It carries on through a restart or update of Helix for up to a minute.
+- Exit code 0 means finished, 1 failed or stopped, 2 wrong usage and 3 that the task is paused or waits for your answer. Answer in the app: questions and approvals stay with a person.
+- `--json` prints the fields of `thread.result`.
+- Terminal control characters are removed from printed answers.
+- Inside a Helix task the command can read chats but not start tasks. Astra has the `agent` tool for that.
+
+## Shortcuts actions
+
+The app adds three actions to the Shortcuts app ([Shortcuts.swift](../macos/UI/Shortcuts.swift)):
+
+- **Start Helix Chat** sends a message with optional files to a new chat, in a project or without one, and returns the chat at once. Content that an earlier step never saved goes to a temporary folder, which macOS clears after some days.
+- **Get Helix Chat Reply** returns the last finished reply. It can wait for the task. It fails when the task failed or waits for you, so a shortcut never continues with half an answer.
+- **Open Helix Chat** shows a chat in the window.
+
+The actions run in the interface and use the default model. macOS starts the interface when it is closed. macOS can end an action that waits very long, and a restart of Helix for an update ends it too. The task itself goes on, and a later **Get Helix Chat Reply** returns its answer.
+
+macOS reads the list of actions from `Contents/Resources/Metadata.appintents`. [build.rs](build.rs) creates it from the literals in the Swift source with `appintentsmetadataprocessor` from Xcode. If that tool is missing or fails, the build prints a warning and makes an app without actions. After installing Xcode, change a Swift source or run `cargo clean -p helix-desktop` to try again. After the fixture build, `/usr/bin/python3 -B macos/UI/Tests/check-actions.py` runs the Shortcuts actions.
 
 ## One-click updates
 
@@ -93,7 +134,7 @@ codesign --verify --deep --strict --verbose=2 "$app"
 2. Keep the previous app outside `dist`. Make a private backup of all of `~/Library/Application Support/org.helix.desktop`, including the SQLite files, managed projects and original outputs. Back up your instruction files and skills in `~/.helix` and external project folders separately. You can skip temporary files in `~/.helix/scratch`.
 3. To roll back, stop the newer service and keep its complete data directory as a separate backup. If the older app cannot read the newer schema, restore the matching pre-update copy. Never overwrite the newer data with a partial database backup. Before resuming, check any pending external actions and missed schedule periods.
 
-To uninstall, disable the services as above. For a user installation, run `scripts/install.sh --undo` before removing the application bundle from `dist` so future builds no longer target the installed path. Keep the data directory for future use. Disconnect accounts in Settings first if you also want to remove the app's saved login credentials.
+To uninstall, disable the services as above. For a user installation, run `scripts/install.sh --undo` before removing the application bundle from `dist` so future builds no longer target the installed path. Keep the data directory for future use. Disconnect accounts in Settings first if you also want to remove the app's saved login credentials. More folders stay in place. `~/.helix` holds your instructions, skills and saved prompts. `~/Library/Application Support/org.helix.signing` holds the local update keys: `update` for the app and `update-fixture` for test builds. `~/Applications/.helix-update-feed.noindex` holds the last staged update.
 
 ## Isolated checks
 

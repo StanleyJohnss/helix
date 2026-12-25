@@ -302,6 +302,165 @@ async fn web_draft_without_from_uses_the_connected_sender() {
     assert_eq!(message.body_text(0).unwrap().trim(), "Ready");
 }
 
+async fn read(payload: Value) -> Value {
+    let message = json!({"id":"m","threadId":"t","payload":payload});
+    let args = json!({"action":"message","id":"m"});
+    let (result, _) = exercise(Access::Readonly, args, vec![(200, message)]).await;
+    result.unwrap()
+}
+
+#[tokio::test]
+async fn a_message_keeps_every_text_that_is_not_an_alternative() {
+    let part = |mime: &str, text: &str| json!({"mimeType":mime,"body":{"data":URL_SAFE_NO_PAD.encode(text)}});
+    let html = part("text/html", "<p>Meet at noon</p>");
+    let either = |plain: &str| {
+        json!({"mimeType":"multipart/alternative","parts":[
+            part("text/plain", plain),
+            {"mimeType":"multipart/related","parts":[html]},
+        ]})
+    };
+    let footer = part("text/plain", "List footer");
+    let list = |first: Value| json!({"mimeType":"multipart/mixed","parts":[first,footer]});
+
+    let body = read(list(html.clone())).await["body"].clone();
+    let body = body.as_str().unwrap();
+    assert!(body.find("Meet at noon") < body.find("List footer"));
+    assert!(body.contains("Meet at noon"));
+
+    let blank = read(either(" \r\n")).await;
+    assert!(blank["body"].as_str().unwrap().contains("Meet at noon"));
+
+    let both = read(list(either("Plain version"))).await;
+    assert_eq!(both["body"], "Plain version\nList footer");
+}
+
+#[tokio::test]
+async fn an_attachment_is_found_after_gmail_renames_it() {
+    let message = |name: &str| {
+        json!({"id":"m","threadId":"t","payload":{"mimeType":"multipart/mixed","parts":[
+            {"partId":"1","filename":"a.txt","mimeType":"text/plain","body":{"size":5,"attachmentId":name}},
+        ]}})
+    };
+    let args = json!({"action":"message","id":"m"});
+    let (listed, _) = exercise(Access::Readonly, args, vec![(200, message("first"))]).await;
+    let handle = listed.unwrap()["attachments"][0]["attachment_id"].clone();
+    // A chat saved by an earlier version holds the name from Gmail or its number.
+    for requested in [handle, json!("second"), json!("inline:1")] {
+        let (file, calls) = exercise(
+            Access::Readonly,
+            json!({"action":"attachment","id":"m","attachment_id":requested}),
+            vec![
+                (200, message("second")),
+                (200, json!({"data":URL_SAFE_NO_PAD.encode("hello")})),
+            ],
+        )
+        .await;
+        assert_eq!(file.unwrap()["text"], "hello");
+        assert!(calls[1].0.contains("/attachments/second"));
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_is_one_file_can_be_opened() {
+    let data = URL_SAFE_NO_PAD.encode("hello");
+    let message = json!({"id":"m","threadId":"t","payload":{
+        "partId":"","filename":"a.txt","mimeType":"text/plain","body":{"size":5,"data":data}
+    }});
+    let args = json!({"action":"message","id":"m"});
+    let (listed, _) = exercise(Access::Readonly, args, vec![(200, message.clone())]).await;
+    let handle = listed.unwrap()["attachments"][0]["attachment_id"].clone();
+    for requested in [handle, json!("inline:")] {
+        let args = json!({"action":"attachment","id":"m","attachment_id":requested});
+        let (file, _) = exercise(Access::Readonly, args, vec![(200, message.clone())]).await;
+        assert_eq!(file.unwrap()["text"], "hello");
+    }
+}
+
+#[tokio::test]
+async fn a_forward_keeps_the_html_version_and_the_footer() {
+    let raw = format!(
+        "From: {TARGET}\r\nTo: {ACCOUNT}\r\nSubject: Old\r\n\
+         Content-Type: multipart/mixed; boundary=a\r\n\r\n\
+         --a\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\n \r\n\
+         --b\r\nContent-Type: text/html\r\n\r\n<p>Meet at noon</p>\r\n--b--\r\n\
+         --a\r\nContent-Type: text/plain\r\n\r\nList footer\r\n--a--\r\n"
+    );
+    let source = json!({"id":"m","threadId":"tid","raw":URL_SAFE_NO_PAD.encode(raw)});
+    let (result, calls) = exercise(
+        Access::Compose,
+        json!({"action":"forward","id":"m","to":[TARGET],"body":"See below"}),
+        vec![(200, source), (200, json!({"id":"x","threadId":"y"}))],
+    )
+    .await;
+    assert_eq!(result.unwrap()["state"], "sent");
+    let message = parsed(&calls[1].1);
+    let body = message.body_text(0).unwrap();
+    assert!(body.contains("Meet at noon") && !body.contains("<p>"));
+    assert_eq!(body.matches("List footer").count(), 1);
+}
+
+#[tokio::test]
+async fn updating_a_reply_draft_without_a_parent_identifier_keeps_its_thread() {
+    let raw = format!("From: {ACCOUNT}\r\nTo: {TARGET}\r\nSubject: Old\r\n\r\nfirst");
+    let draft =
+        json!({"id":"d","message":{"id":"v1","threadId":"tid","raw":URL_SAFE_NO_PAD.encode(raw)}});
+    for (subject, thread) in [("Old", json!("tid")), ("New", Value::Null)] {
+        let (result, calls) = exercise(
+            Access::Compose,
+            json!({"action":"draft_update","id":"d","version":"v1","to":[TARGET],
+                "subject":subject,"body":"second"}),
+            vec![
+                (200, draft.clone()),
+                (
+                    200,
+                    json!({"id":"d","message":{"id":"v2","threadId":"tid"}}),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(result.unwrap()["state"], "draft");
+        assert_eq!(calls[1].1["message"]["threadId"], thread);
+    }
+}
+
+#[tokio::test]
+async fn broken_identifiers_in_the_original_do_not_block_a_reply() {
+    for (identifier, parent) in [("ok@example.invalid", true), ("12345", false)] {
+        let raw = format!(
+            "Message-ID: <{identifier}>\r\nReferences: <20240101.abc> <first@example.invalid>\r\n\
+             From: {TARGET}\r\nTo: {ACCOUNT}\r\nSubject: Old\r\n\
+             Content-Type: multipart/alternative; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\n \r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n<p>Meet at noon</p>\r\n--b--\r\n"
+        );
+        let source = json!({"id":"m","threadId":"tid","raw":URL_SAFE_NO_PAD.encode(raw)});
+        for action in ["reply", "forward"] {
+            let (result, calls) = exercise(
+                Access::Compose,
+                json!({"action":action,"id":"m","to":[TARGET],"body":"Approved"}),
+                vec![
+                    (200, source.clone()),
+                    (200, json!({"id":"delivered","threadId":"tid"})),
+                ],
+            )
+            .await;
+            assert_eq!(result.unwrap()["state"], "sent");
+            let message = parsed(&calls[1].1);
+            if action == "forward" {
+                assert!(message.body_text(0).unwrap().contains("Meet at noon"));
+                continue;
+            }
+            assert_eq!(calls[1].1["threadId"], "tid");
+            let references: Vec<_> = message.references().unwrap().iter().collect();
+            let mut expected = vec!["first@example.invalid"];
+            expected.extend(parent.then_some(identifier));
+            assert_eq!(references, expected);
+            assert_eq!(message.in_reply_to().is_some(), parent);
+        }
+    }
+}
+
 #[tokio::test]
 async fn replies_keep_the_chain_and_forwards_include_the_original_files() {
     let original = MessageBuilder::new()
@@ -371,6 +530,11 @@ async fn the_same_http_rejection_only_starts_a_write_after_sender_validation() {
         200,
         json!({"sendAs":[{"sendAsEmail":"team@example.invalid","verificationStatus":"accepted"}]}),
     );
+    // A timeout reply does not prove that the mail was not sent.
+    let timeout = (408, json!({"error":{"message":"Request Timeout"}}));
+    let replies = vec![aliases.clone(), timeout];
+    let (late, _) = exercise(Access::Compose, mail.clone(), replies).await;
+    assert_eq!(write_outcome(&late), WriteOutcome::Unknown);
     let (after, calls) = exercise(Access::Compose, mail, vec![aliases, failure]).await;
     assert_eq!(write_outcome(&after), WriteOutcome::Rejected);
     assert_eq!(calls.len(), 2);
@@ -672,3 +836,232 @@ async fn a_failed_intent_stops_the_request_before_transport() {
     assert_eq!(write_outcome(&result), WriteOutcome::NotStarted);
     assert_eq!(result.unwrap_err().to_string(), "Revision changed");
 }
+
+/// One check against scripted replies, in the order the requests are sent.
+async fn check(
+    cursor: Option<&Value>,
+    now: i64,
+    responses: Vec<(u16, Value)>,
+) -> (Result<NewMail>, Vec<String>) {
+    let fixture = Fixture {
+        calls: Default::default(),
+        responses: SyncMutex::new(responses.into()),
+    };
+    let http = Client::new();
+    let mut api = Api::new(&http, "fixture");
+    api.fixture = Some(&fixture);
+    let result = api
+        .watch(ACCOUNT, "from:billing OR has:attachment", cursor, now)
+        .await;
+    assert!(
+        fixture.responses.into_inner().unwrap().is_empty(),
+        "{result:?}"
+    );
+    let calls = fixture.calls.into_inner().unwrap();
+    (result, calls.into_iter().map(|(route, _)| route).collect())
+}
+
+#[tokio::test]
+async fn only_a_refused_grant_asks_for_a_new_sign_in() {
+    use reqwest::StatusCode;
+    assert!(sign_in_required(&auth::refresh_failed(
+        StatusCode::BAD_REQUEST
+    )));
+    assert!(!sign_in_required(&auth::refresh_failed(
+        StatusCode::SERVICE_UNAVAILABLE
+    )));
+    for (status, expected) in [(401, true), (403, false), (500, false)] {
+        let (result, _) = check(None, 100, vec![(status, json!({}))]).await;
+        assert_eq!(sign_in_required(&result.unwrap_err()), expected, "{status}");
+    }
+}
+
+fn profile(history: &str) -> (u16, Value) {
+    (200, json!({"emailAddress":ACCOUNT,"historyId":history}))
+}
+
+fn history(next: &str, ids: &[&str]) -> (u16, Value) {
+    let added: Vec<_> = ids
+        .iter()
+        .map(|id| json!({"message":{"id":id,"threadId":"t"}}))
+        .collect();
+    (
+        200,
+        json!({"historyId":next,"history":[{"id":next,"messagesAdded":added}]}),
+    )
+}
+
+fn listed(ids: &[&str]) -> (u16, Value) {
+    let messages: Vec<_> = ids
+        .iter()
+        .map(|id| json!({"id":id,"threadId":"t"}))
+        .collect();
+    (200, json!({"messages":messages}))
+}
+
+fn metadata(id: &str, at: i64, labels: &[&str]) -> (u16, Value) {
+    (
+        200,
+        json!({"id":id,"threadId":"t","labelIds":labels,"internalDate":(at * 1000).to_string(),
+        "payload":{"headers":[{"name":"From","value":"Billing <billing@example.invalid>"},
+            {"name":"Subject","value":format!("Invoice {id}\r\nInjected")}]}}),
+    )
+}
+
+const GONE: u16 = 404;
+
+#[tokio::test]
+async fn turning_a_mail_trigger_on_skips_old_mail_and_later_checks_report_each_match_once() {
+    let (first, calls) = check(None, 1_000, vec![profile("10")]).await;
+    let first = first.unwrap();
+    assert_eq!((first.count, calls.len()), (0, 1));
+    assert!(calls[0].starts_with("GET /profile "));
+
+    // An idle mailbox costs one history request and no search.
+    let idle = (200, json!({"historyId":"11"}));
+    let (quiet, calls) = check(Some(&first.cursor), 1_060, vec![idle]).await;
+    let quiet = quiet.unwrap();
+    assert_eq!((quiet.count, calls.len()), (0, 1));
+    assert!(
+        calls[0].contains("startHistoryId=10") && calls[0].contains("historyTypes=messageAdded")
+    );
+
+    // The search decides what matches. The owner's sent mail and drafts do not count.
+    let (found, calls) = check(
+        Some(&quiet.cursor),
+        1_120,
+        vec![
+            history("12", &["other", "sent", "draft", "self", "new"]),
+            listed(&["new", "self", "draft", "sent", "old"]),
+            metadata("sent", 1_100, &["SENT"]),
+            metadata("draft", 1_101, &["DRAFT"]),
+            metadata("self", 1_102, &["SENT", "INBOX"]),
+            metadata("new", 1_103, &["INBOX", "UNREAD"]),
+        ],
+    )
+    .await;
+    let found = found.unwrap();
+    assert!(calls[1].contains("q=from%3Abilling+OR+has%3Aattachment"));
+    assert!(calls[2].contains("format=metadata"));
+    assert_eq!(found.count, 2);
+    assert_eq!(found.items[0]["id"], "self");
+    assert_eq!(
+        found.items[1],
+        json!({"id":"new","thread":"t","received":1_103,
+        "from":"Billing <billing@example.invalid>","subject":"Invoice new  Injected"})
+    );
+
+    // The unmatched message is searched again while the index may lag behind.
+    let (late, _) = check(
+        Some(&found.cursor),
+        1_180,
+        vec![
+            history("13", &["new"]),
+            listed(&["new", "other"]),
+            metadata("other", 1_103, &["INBOX"]),
+        ],
+    )
+    .await;
+    let late = late.unwrap();
+    assert_eq!((late.count, &late.items[0]["id"]), (1, &json!("other")));
+}
+
+#[tokio::test]
+async fn unmatched_mail_is_dropped_after_five_minutes() {
+    let (first, _) = check(None, 0, vec![profile("1")]).await;
+    let (seen, _) = check(
+        Some(&first.unwrap().cursor),
+        60,
+        vec![history("2", &["spam"]), listed(&["old"])],
+    )
+    .await;
+    let quiet = || (200, json!({"historyId":"2"}));
+    let (last, calls) = check(
+        Some(&seen.unwrap().cursor),
+        360,
+        vec![quiet(), listed(&["old"])],
+    )
+    .await;
+    assert_eq!(calls.len(), 2);
+    let (settled, calls) = check(Some(&last.unwrap().cursor), 420, vec![quiet()]).await;
+    assert_eq!((settled.unwrap().count, calls.len()), (0, 1));
+}
+
+#[tokio::test]
+async fn an_expired_cursor_resyncs_without_repeating_or_reaching_before_the_trigger() {
+    let (first, _) = check(None, 1_000, vec![profile("1")]).await;
+    let (found, _) = check(
+        Some(&first.unwrap().cursor),
+        1_100,
+        vec![
+            history("2", &["a"]),
+            listed(&["a"]),
+            metadata("a", 1_090, &["INBOX"]),
+        ],
+    )
+    .await;
+    let expired = || {
+        (
+            GONE,
+            json!({"error":{"code":404,"message":"Requested entity was not found."}}),
+        )
+    };
+    let (after, calls) = check(
+        Some(&found.unwrap().cursor),
+        900_000,
+        vec![
+            expired(),
+            profile("90"),
+            listed(&["c", "gone", "b", "a", "before", "older"]),
+            metadata("c", 800_000, &["INBOX"]),
+            expired(),
+            metadata("b", 700_000, &["INBOX"]),
+            metadata("before", 999, &["INBOX"]),
+        ],
+    )
+    .await;
+    let after = after.unwrap();
+    assert!(calls[1].starts_with("GET /profile "));
+    let ids: Vec<_> = after
+        .items
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!((after.count, ids), (2, vec!["b", "c"]));
+    // Mail that reached both the resync and the next history page stays one report.
+    let (next, calls) = check(Some(&after.cursor), 900_060, vec![history("91", &["c"])]).await;
+    assert!(calls[0].contains("startHistoryId=90"));
+    assert_eq!(next.unwrap().count, 0);
+}
+
+#[tokio::test]
+async fn a_failed_check_and_a_different_mailbox_report_nothing() {
+    let other = (
+        200,
+        json!({"emailAddress":"other@example.invalid","historyId":"1"}),
+    );
+    assert!(check(None, 0, vec![other]).await.0.is_err());
+    let (first, _) = check(None, 0, vec![profile("1")]).await;
+    let cursor = first.unwrap().cursor;
+    let (lost, _) = check(
+        Some(&cursor),
+        60,
+        vec![history("2", &["a"]), (503, json!({}))],
+    )
+    .await;
+    assert!(lost.is_err());
+    // The same cursor finds the message on the next check.
+    let (again, _) = check(
+        Some(&cursor),
+        120,
+        vec![
+            history("2", &["a"]),
+            listed(&["a"]),
+            metadata("a", 50, &["INBOX"]),
+        ],
+    )
+    .await;
+    assert_eq!(again.unwrap().count, 1);
+}
+
+mod fuzz;

@@ -1,0 +1,556 @@
+import AppKit
+import SwiftUI
+
+/// Git in a project folder: files, commit, push and the pull request. The
+/// service runs the owner's `git` and `gh`; this view only asks it to.
+@MainActor final class HelixGitModel: ObservableObject {
+    /// One per folder, so unsent text and a running commit survive closing the panel.
+    private static var models: [String: HelixGitModel] = [:]
+    #if HELIX_UI_TESTING
+    static weak var shown: HelixGitModel?
+    #endif
+
+    static func of(_ session: HelixSession, project: String, folder: String) -> HelixGitModel {
+        let key = project + "\n" + folder
+        let model = models[key] ?? HelixGitModel(session: session, project: project, folder: folder)
+        models[key] = model
+        #if HELIX_UI_TESTING
+        shown = model
+        #endif
+        return model
+    }
+
+    /// A pull request being written.
+    struct Request: Equatable {
+        var title = ""
+        var details = ""
+        var base = ""
+        var draft = false
+        var open = false
+    }
+
+    @Published var state: HelixObject?
+    @Published var hub: HelixObject?
+    @Published var busy: String?
+    @Published var readingHub = false
+    @Published private var requests: [String: Request] = [:]
+    @Published var error: String?
+    @Published var notice: String?
+    @Published var message = ""
+
+    let project: String
+    let folder: String
+    private let session: HelixSession
+    private var turn = 0
+    private var hubTurn = 0
+
+    private init(session: HelixSession, project: String, folder: String) {
+        self.session = session
+        self.project = project
+        self.folder = folder
+    }
+
+    /// Kept by branch, so a checkout never mixes two pull requests.
+    var request: Request {
+        get { requests[branch] ?? Request() }
+        set { requests[branch] = newValue }
+    }
+
+    var root: String { state?.string("root") ?? folder }
+    var branch: String { state?.string("branch") ?? "" }
+    var staged: [HelixObject] { state?.rows("staged") ?? [] }
+    var unstaged: [HelixObject] { state?.rows("unstaged") ?? [] }
+    var push: HelixObject? { state?["push"] as? HelixObject }
+    var pull: HelixObject? { hub?["pr"] as? HelixObject }
+    var canCommit: Bool {
+        busy == nil && !staged.isEmpty && !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func ask(_ op: String, _ args: HelixObject = [:]) async throws -> HelixObject {
+        let target: HelixObject = ["project": project, "folder": folder]
+        return try await session.transport.send("git." + op, target.merging(args) { _, new in new }) as? HelixObject ?? [:]
+    }
+
+    /// Reads the folder. An answer that a newer read or action has overtaken is dropped.
+    func refresh() async {
+        guard busy == nil else { return }
+        turn += 1
+        let asked = turn
+        do {
+            let next = try await ask("status")
+            guard asked == turn else { return }
+            show(next)
+        } catch {
+            guard asked == turn else { return }
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func show(_ next: HelixObject) {
+        // The pull request on screen belongs to the branch that was checked out.
+        if next.string("branch") != branch { hub = nil }
+        state = next
+    }
+
+    func refreshAll() async {
+        error = nil
+        notice = nil
+        await refresh()
+        await refreshHub()
+    }
+
+    func refreshHub() async {
+        guard state?.flag("repo") == true, push != nil else { return }
+        // Only the latest question counts: an older answer may predate a push.
+        hubTurn += 1
+        let asked = hubTurn, on = branch
+        readingHub = true
+        let next: HelixObject
+        do { next = try await ask("pr") } catch { next = ["installed": true, "error": error.localizedDescription] }
+        guard asked == hubTurn else { return }
+        readingHub = false
+        if on == branch { hub = next } else { await refreshHub() }
+    }
+
+    @discardableResult
+    private func act(_ op: String, _ args: HelixObject) async -> HelixObject? {
+        guard busy == nil else { return nil }
+        busy = op
+        turn += 1
+        error = nil
+        notice = nil
+        do {
+            let result = try await ask(op, args)
+            busy = nil
+            return result
+        } catch {
+            busy = nil
+            // Show the files as they are now next to the reason.
+            await refresh()
+            self.error = error.localizedDescription
+            return nil
+        }
+    }
+
+    func stage(_ add: Bool, _ files: [HelixObject]?) async {
+        let args: HelixObject
+        if let files {
+            args = ["paths": files.flatMap { [$0.string("path"), $0.string("from")] }.filter { !$0.isEmpty }]
+        } else {
+            args = ["all": true]
+        }
+        if let next = await act(add ? "stage" : "unstage", args) { show(next) }
+    }
+
+    func commit() async {
+        guard canCommit, let state else { return }
+        let sent = message
+        if let next = await act("commit", ["message": sent, "index": state.string("index")]) {
+            show(next)
+            if message == sent { message = "" }
+            notice = "Committed: \(next.string("subject"))"
+        }
+    }
+
+    func pushBranch() async {
+        guard let state, let push else { return }
+        let args: HelixObject = ["branch": branch, "head": state.string("head"),
+                                 "remote": push.string("remote"), "urls": push.strings("urls")]
+        if let next = await act("push", args) {
+            show(next)
+            notice = "Pushed to \(push.string("remote"))/\(branch)."
+            await refreshHub()
+        }
+    }
+
+    func compose() {
+        var next = request
+        if next.title.isEmpty { next.title = state?.string("subject") ?? "" }
+        if next.base.isEmpty { next.base = hub?.object("repo").string("default") ?? "" }
+        next.open = true
+        request = next
+    }
+
+    func create() async {
+        guard let hub else { return }
+        let sent = request, on = branch
+        let args: HelixObject = ["title": sent.title, "body": sent.details, "base": sent.base, "draft": sent.draft,
+                                 "head": hub.string("head"), "repo": hub.object("repo").string("id")]
+        if await act("pr_create", args) != nil {
+            if requests[on] == sent { requests[on] = nil }
+            notice = "Pull request opened."
+            await refreshHub()
+        } else {
+            // The answer can be lost after GitHub made it. Look before a retry.
+            await refreshHub()
+        }
+    }
+
+    /// Other people's words go as a quote, never as the owner's comment.
+    func send(comment: HelixObject) async {
+        let author = comment.string("author", "Someone")
+        var quote = "\(author) in a review: \(comment.string("body"))"
+        if quote.count > HelixContext.quoteLimit {
+            let rest = "\n… (cut, the rest is at \(link(comment)))"
+            quote = String(quote.prefix(HelixContext.quoteLimit - rest.count)) + rest
+        }
+        let path = comment.string("path")
+        let line = comment.number("line")
+        let place = path.isEmpty
+            ? HelixContext(url: link(comment), title: "Pull request #\(pull?.number("number") ?? 0)", at: "", quote: quote)
+            : HelixContext(path: (root as NSString).appendingPathComponent(path), title: (path as NSString).lastPathComponent,
+                           at: line > 0 ? "line=\(line)" : "", quote: quote)
+        await session.ask(place, image: nil)
+    }
+
+    func send(check: HelixObject) async {
+        let name = check.string("name")
+        await session.ask(HelixContext(url: link(check), title: "Check \(name)", at: "",
+            quote: "The check \(name) failed on pull request #\(pull?.number("number") ?? 0), branch \(branch)."), image: nil)
+    }
+
+    private func link(_ item: HelixObject) -> String {
+        item.string("url").isEmpty ? pull?.string("url") ?? "" : item.string("url")
+    }
+}
+
+@MainActor struct HelixGitPanel: View {
+    @ObservedObject var session: HelixSession
+    @ObservedObject private var model: HelixGitModel
+
+    init(session: HelixSession, project: String, folder: String) {
+        self.session = session
+        model = .of(session, project: project, folder: folder)
+    }
+
+    var body: some View {
+        content
+            .task { await model.refreshAll() }
+            // Tasks and other apps change the folder meanwhile.
+            .onChange(of: session.active == nil) { Task { await model.refresh() } }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                Task { await model.refresh() }
+            }
+    }
+
+    @ViewBuilder private var content: some View {
+        if let state = model.state {
+            if state.flag("protected") {
+                HelixEmptyPage("Git is off in Protected Mode", icon: "lock")
+            } else if !state.flag("repo") {
+                HelixEmptyPage("Not a Git repository", icon: "folder", detail: model.folder)
+            } else {
+                VStack(spacing: 0) {
+                    header(state)
+                    Divider()
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            if let error = model.error {
+                                Text(verbatim: error).font(.callout).foregroundStyle(Color.helixBad)
+                                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            } else if let notice = model.notice {
+                                Text(verbatim: notice).font(.callout).foregroundStyle(.secondary)
+                            }
+                            if session.projects.first(where: { $0.recordID == model.project })?.flag("copy") == true {
+                                note("This is the original folder. Tasks edit a working copy: apply their changes in Review first.")
+                            }
+                            files("Staged", model.staged, count: state.number("staged_count"), staged: true)
+                            files("Not staged", model.unstaged, count: state.number("unstaged_count"), staged: false)
+                            commit
+                            Divider()
+                            push(state)
+                            if model.push != nil {
+                                Divider()
+                                pullRequest
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+        } else if let error = model.error {
+            Text(verbatim: error).font(.callout).foregroundStyle(Color.helixBad).textSelection(.enabled)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(12)
+        } else {
+            ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func header(_ state: HelixObject) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: model.branch.isEmpty ? "Detached at \(state.string("head").prefix(8))" : model.branch)
+                    .font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                Text(verbatim: model.root).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(model.root)
+            }
+            Spacer(minLength: 0)
+            if !state.string("upstream").isEmpty {
+                let ahead = state.number("ahead"), behind = state.number("behind"), gone = state["ahead"] is NSNull
+                Text(verbatim: gone ? "Upstream gone" : "↑\(ahead) ↓\(behind)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .help(gone ? "\(state.string("upstream")) no longer exists" : "\(ahead) ahead of and \(behind) behind \(state.string("upstream")), as of the last fetch")
+                    .accessibilityLabel(gone ? "Upstream gone" : "\(ahead) ahead, \(behind) behind \(state.string("upstream"))")
+            }
+            if model.busy != nil || model.readingHub { ProgressView().controlSize(.small) }
+            HelixIconButton("arrow.clockwise", "Refresh", size: 25) { Task { await model.refreshAll() } }
+                .disabled(model.busy != nil || !session.connected)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    // MARK: Files
+
+    private func heading(_ text: String) -> some View {
+        Text(verbatim: text).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+    }
+
+    private func files(_ title: String, _ list: [HelixObject], count: Int64, staged: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                heading(count > 0 ? "\(title) (\(count))" : title)
+                Spacer(minLength: 8)
+                if count > 0 {
+                    Button(staged ? "Unstage All" : "Stage All") { Task { await model.stage(!staged, nil) } }
+                        .buttonStyle(.helixSoft).disabled(locked)
+                }
+            }
+            if list.isEmpty {
+                Text(staged ? "Nothing to commit yet." : "No other changes.").font(.callout).foregroundStyle(.secondary)
+            }
+            LazyVStack(spacing: 0) {
+                ForEach(Array(list.enumerated()), id: \.offset) { _, file in row(file, staged: staged) }
+            }
+            if count > Int64(list.count) {
+                Text("\(count - Int64(list.count)) more files are not shown.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var locked: Bool { model.busy != nil || !session.connected }
+
+    private func row(_ file: HelixObject, staged: Bool) -> some View {
+        let path = file.string("path"), from = file.string("from"), status = file.string("status")
+        return HStack(spacing: 6) {
+            Text(verbatim: path).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                .help(from.isEmpty ? path : "\(from) → \(path)")
+            Spacer(minLength: 0)
+            Text(status.capitalized).font(.caption2.weight(.medium))
+                .foregroundStyle(status == "conflict" ? Color.helixAmber : Color.helixChipText)
+                .padding(.horizontal, 6).padding(.vertical, 1).background(Color.helixChip, in: Capsule())
+            HelixIconButton(staged ? "minus" : "plus", "\(staged ? "Unstage" : "Stage") \(path)", size: 22) {
+                Task { await model.stage(!staged, [file]) }
+            }
+            .disabled(locked)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { open(path) }
+        .contextMenu {
+            Button("Open in Panel") { open(path) }.disabled(status == "deleted" || path.hasSuffix("/"))
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func open(_ path: String) {
+        guard !path.hasSuffix("/") else { return }
+        HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: (model.root as NSString).appendingPathComponent(path)))
+    }
+
+    // MARK: Commit and push
+
+    private func field(_ label: String, _ text: Binding<String>, lines: ClosedRange<Int> = 1...1) -> some View {
+        TextField(label, text: text, axis: lines.upperBound > 1 ? .vertical : .horizontal)
+            .textFieldStyle(.plain).font(.callout).lineLimit(lines)
+            .padding(.horizontal, 8).padding(.vertical, 6)
+            .background(Color.helixCanvas, in: HelixShape(7, .continuous))
+            .overlay(HelixShape(7, .continuous).strokeBorder(Color.helixComposerLine, lineWidth: 1))
+    }
+
+    private var commit: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            field("Commit message", $model.message, lines: 2...8)
+            Button(model.busy == "commit" ? "Committing…" : "Commit") { Task { await model.commit() } }
+                .buttonStyle(.helixPrimary).disabled(!model.canCommit || !session.connected)
+        }
+    }
+
+    @ViewBuilder private func push(_ state: HelixObject) -> some View {
+        if model.branch.isEmpty {
+            note("Check out a branch to push.")
+        } else if state.string("head").isEmpty {
+            note("Make the first commit to push.")
+        } else if let push = model.push {
+            let published = push.flag("published"), ahead = push.number("ahead"), behind = push.number("behind")
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: "\(model.branch) → \(push.string("remote"))/\(model.branch)")
+                            .font(.callout).lineLimit(2).truncationMode(.middle)
+                        Text(verbatim: push.strings("urls").joined(separator: "\n")).font(.caption).foregroundStyle(.secondary)
+                            .truncationMode(.middle).textSelection(.enabled)
+                    }
+                    Spacer(minLength: 8)
+                    Button(model.busy == "push" ? "Pushing…" : published ? "Push" : "Publish Branch") {
+                        Task { await model.pushBranch() }
+                    }
+                    .buttonStyle(.helixSoft).disabled(locked || (published && ahead == 0))
+                }
+                if published, behind > 0 {
+                    note("The remote branch has \(behind) \(behind == 1 ? "commit" : "commits") that this one lacks. Bring them in before pushing.")
+                } else if published {
+                    note(ahead == 0 ? "Everything is pushed." : "\(ahead) \(ahead == 1 ? "commit" : "commits") to push.")
+                }
+            }
+        } else if !state.string("elsewhere").isEmpty {
+            note("This branch pushes to \(state.string("elsewhere")), which is not a named remote. Add it as a remote to push from here.")
+        } else {
+            note("Add a remote to push.")
+        }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(verbatim: text).font(.caption).foregroundStyle(.secondary)
+            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }
+
+    // MARK: Pull request
+
+    @ViewBuilder private var pullRequest: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let hub = model.hub {
+                if !hub.flag("installed") {
+                    heading("Pull request")
+                    note("Install GitHub CLI (gh) and sign in to open pull requests and see checks and comments here.")
+                } else if !hub.string("error").isEmpty {
+                    heading("Pull request")
+                    note("GitHub CLI: " + hub.string("error"))
+                } else {
+                    if let pull = model.pull { existing(pull, hub) }
+                    if model.pull?.string("state") != "OPEN" { creation(hub) }
+                }
+            } else {
+                heading("Pull request")
+                note(model.readingHub ? "Asking GitHub…" : "Refresh to ask GitHub.")
+            }
+        }
+    }
+
+    @ViewBuilder private func creation(_ hub: HelixObject) -> some View {
+        let repo = hub.object("repo"), head = hub.string("head")
+        if model.request.open {
+            VStack(alignment: .leading, spacing: 8) {
+                heading("New pull request")
+                field("Title", $model.request.title)
+                field("Description", $model.request.details, lines: 3...10)
+                field("Base branch", $model.request.base)
+                Toggle("Draft", isOn: $model.request.draft).toggleStyle(.checkbox).font(.callout)
+                Text(verbatim: "\(head) → \(repo.string("name")) \(model.request.base)").font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Cancel") { model.request.open = false }.buttonStyle(.helixSoft)
+                    Spacer()
+                    Button(model.busy == "pr_create" ? "Creating…" : "Create Pull Request") { Task { await model.create() } }
+                        .buttonStyle(.helixPrimary)
+                        .disabled(locked || model.request.title.trimmingCharacters(in: .whitespaces).isEmpty
+                                  || model.request.base.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        } else if head == repo.string("default") {
+            note("Pull requests start from a branch other than \(head).")
+        } else {
+            HStack {
+                note(model.push?.flag("published") == true ? "No open pull request in \(repo.string("name"))."
+                     : "Publish the branch to open a pull request in \(repo.string("name")).")
+                Spacer(minLength: 8)
+                Button("New Pull Request…") { model.compose() }.buttonStyle(.helixSoft)
+                    .disabled(locked || model.push?.flag("published") != true)
+            }
+        }
+    }
+
+    @ViewBuilder private func existing(_ pull: HelixObject, _ hub: HelixObject) -> some View {
+        let state = pull.string("state")
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(verbatim: "#\(pull.number("number")) \(pull.string("title"))").font(.callout.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                external(pull.string("url"), "Open on GitHub")
+            }
+            note([state == "OPEN" && pull.flag("draft") ? "Draft" : state.capitalized,
+                  "into \(hub.object("repo").string("name")) \(pull.string("base"))",
+                  decision(pull.string("decision"))].filter { !$0.isEmpty }.joined(separator: ", "))
+        }
+        let checks = pull.rows("checks")
+        VStack(alignment: .leading, spacing: 4) {
+            heading(checks.isEmpty ? "No checks" : "Checks")
+            ForEach(Array(checks.enumerated()), id: \.offset) { _, item in check(item) }
+        }
+        let comments = pull.rows("comments"), total = pull.number("comment_count")
+        VStack(alignment: .leading, spacing: 8) {
+            heading(comments.isEmpty ? "No open comments" : "Comments (\(total))")
+            if !hub.string("note").isEmpty { note(hub.string("note")) }
+            ForEach(Array(comments.enumerated()), id: \.offset) { _, item in comment(item) }
+            if total > Int64(comments.count) { note("The rest are on GitHub.") }
+        }
+    }
+
+    private func decision(_ value: String) -> String {
+        switch value {
+        case "APPROVED": "approved"
+        case "CHANGES_REQUESTED": "changes requested"
+        case "REVIEW_REQUIRED": "review required"
+        default: ""
+        }
+    }
+
+    @ViewBuilder private func external(_ address: String, _ label: String) -> some View {
+        if let url = HelixFormat.webURL(address) {
+            HelixIconButton("arrow.up.right", label, size: 22) { NSWorkspace.shared.open(url) }
+        }
+    }
+
+    private func check(_ item: HelixObject) -> some View {
+        let state = item.string("state")
+        let look: (String, Color, String) = switch state {
+        case "passed": ("checkmark.circle", .helixMuted, "Passed")
+        case "failed": ("xmark.circle", .helixBad, "Failed")
+        case "skipped": ("minus.circle", .helixMuted, "Skipped")
+        default: ("clock", .helixAmber, "Pending")
+        }
+        return HStack(spacing: 6) {
+            Image(systemName: look.0).foregroundStyle(look.1).accessibilityLabel(look.2)
+            Text(verbatim: item.string("name")).font(.callout).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+            if state == "failed" {
+                Button("Send to Chat") { Task { await model.send(check: item) } }.buttonStyle(.helixSoft)
+            }
+            external(item.string("url"), "Open \(item.string("name"))")
+        }
+    }
+
+    private func comment(_ item: HelixObject) -> some View {
+        let path = item.string("path"), line = item.number("line")
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(verbatim: item.string("author", "Someone")).font(.caption.weight(.medium))
+                if !path.isEmpty {
+                    Text(verbatim: line > 0 ? "\(path):\(line)" : path).font(.caption.monospaced())
+                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                if item.flag("outdated") { note("Outdated") }
+                Spacer(minLength: 0)
+            }
+            Text(verbatim: item.string("body")).font(.callout).textSelection(.enabled)
+                .lineLimit(12).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 4) {
+                Button("Send to Chat") { Task { await model.send(comment: item) } }.buttonStyle(.helixSoft)
+                external(item.string("url"), "Open on GitHub")
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.helixTint, in: HelixShape(9, .continuous))
+    }
+}

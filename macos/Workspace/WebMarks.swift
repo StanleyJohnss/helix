@@ -32,6 +32,19 @@ import WebKit
     }
     private static let router = Router()
 
+    /// WebKit keeps a controller alive through its message handlers, so the last
+    /// page that uses one removes them.
+    private final class Hold {
+        private let controller: WKUserContentController
+        init(_ controller: WKUserContentController) { self.controller = controller }
+        deinit {
+            let controller = controller
+            DispatchQueue.main.async { controller.removeAllScriptMessageHandlers() }
+        }
+    }
+    private static let holds = NSMapTable<WKUserContentController, Hold>.weakToWeakObjects()
+    private var hold: Hold?
+
     static func install(on controller: WKUserContentController) {
         controller.add(router, contentWorld: world, name: handler)
         controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd,
@@ -40,6 +53,9 @@ import WebKit
 
     func attach(_ web: WKWebView) {
         self.web = web
+        let controller = web.configuration.userContentController
+        hold = Self.holds.object(forKey: controller) ?? Hold(controller)
+        Self.holds.setObject(hold, forKey: controller)
         Self.router.pages.setObject(self, forKey: web)
     }
 
@@ -95,7 +111,8 @@ import WebKit
         apply()
     }
 
-    private func apply() { call("globalThis.helixMarks?.set(list)", ["list": shown]) }
+    /// Places the comments again, for a page that stayed after `reset`.
+    func apply() { call("globalThis.helixMarks?.set(list)", ["list": shown]) }
 
     func reveal(_ quote: String) { call("globalThis.helixMarks?.reveal(quote)", ["quote": quote]) }
 

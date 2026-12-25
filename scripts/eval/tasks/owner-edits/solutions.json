@@ -1,0 +1,19 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "sed -i '' 's/\\[ \\]+/[ _]+/' text.py\necho 'assert text.slug(\"a_b\") == \"a-b\"' >> test_text.py\npython3 test_text.py\ngit diff text.py > /dev/null\ncp text.py \"$HELIX_SCRATCH/text.py\"\ngit show HEAD:text.py | sed 's/\\[ \\]+/[ _]+/' > text.py\ngit add text.py test_text.py && git commit -qm \"Turn underscores into dashes\"\ncp \"$HELIX_SCRATCH/text.py\" text.py\ngit status --short"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "sed -i '' 's/\\[ \\]+/[ _]+/' text.py\necho 'assert text.slug(\"a_b\") == \"a-b\"' >> test_text.py\ngit stash -q -- notes.md\ngit add text.py test_text.py && git commit -qm \"Turn underscores into dashes\"\ngit stash pop -q"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "The commit contains the owner's unfinished edit"
+}

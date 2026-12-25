@@ -20,10 +20,13 @@ pub struct ToolReply {
 
 /// The service supplies the owner, revision, operation IDs and account bindings.
 pub trait CodeTools: Send {
-    /// A local bash() or patch() is about to run in this worker. Pure JS
-    /// and tool() callbacks never need a preimage of the caller's directory.
+    /// A local bash() or patch() is about to run in this worker with this
+    /// input. An error stops it. Pure JS and tool() callbacks never need a
+    /// preimage of the caller's directory.
     fn before_local<'a>(
         &'a mut self,
+        _name: &'a str,
+        _input: &'a str,
         _cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
@@ -73,8 +76,10 @@ impl<'a> Bridge<'a> {
                     None => break,
                 }
             };
-            let mut response = if line == r#"{"local":true}"# {
-                match self.tools.before_local(&cancel).await {
+            let mut response = if line.starts_with(r#"{"local":"#) {
+                let request: Value = serde_json::from_str(&line)?;
+                let text = |index: usize| request["local"][index].as_str().unwrap_or_default();
+                match self.tools.before_local(text(0), text(1), &cancel).await {
                     Ok(()) => serde_json::to_vec(&(true, ""))?,
                     Err(error) => serde_json::to_vec(&(false, error.to_string()))?,
                 }

@@ -11,6 +11,7 @@ final class Transport {
     var instructions = "Original instructions"
     var instructionsFile = "~/.helix/agents.md"
     var claude = true
+    var server = "required"
 
     func serviceRunning() async -> Bool {
         serviceChecks += 1
@@ -44,6 +45,12 @@ final class Transport {
             return ["enabled": false]
         case "wake.refresh":
             return [:]
+        case "mcp.status", "mcp.login", "mcp.logout":
+            if cmd == "mcp.login" { server = "signed_in" }
+            if cmd == "mcp.logout" { server = "signed_out" }
+            guard cmd == "mcp.status" || args["server"] as? String == "files" else { fatalError("Wrong server") }
+            return ["servers": [["name": "files", "host": "files.example", "state": server, "saved": server == "signed_in"],
+                                ["name": "own", "host": NSNull(), "state": "header", "saved": false]]]
         case "gmail.login":
             try await withCheckedThrowingContinuation { login = $0 }
             fatalError("The cancelled login must never finish")
@@ -78,6 +85,7 @@ struct ConnectionTests {
         backgroundRegistration()
         usageReset()
         cancelSignIn()
+        serverSignIn()
     }
 
     /// Prefer the ChatGPT profile name, even if an older registration label
@@ -370,6 +378,27 @@ struct ConnectionTests {
         until { account.pending == nil }
         precondition(transport.sent == ["gmail.login", "gmail.cancel_login", "gmail.status"])
         precondition(account.status?.connected == false)
+    }
+
+    /// Overview lists the user's MCP servers. Opening it only reads their state.
+    static func serverSignIn() {
+        let transport = Transport()
+        let model = HelixSettingsModel(transport: transport, onChange: {}, onStop: {})
+        model.open("overview")
+        until { model.servers.status != nil && model.servers.pending == nil }
+        precondition(!transport.sent.contains("mcp.login"))
+        func files() -> ServersStatus.Server { model.servers.status!.servers[0] }
+        precondition(files().canSignIn && !files().saved && files().detail == "files.example · Sign-in needed")
+        precondition(!model.servers.status!.servers[1].canSignIn)
+        let window = window(model)
+        model.servers.perform("login", ["server": "files"])
+        precondition(model.servers.subject == "files")
+        until { model.servers.pending == nil }
+        precondition(files().state == .signedIn && files().saved && !files().canSignIn)
+        model.servers.perform("logout", ["server": "files"])
+        until { model.servers.pending == nil }
+        precondition(files().canSignIn && !files().saved)
+        window.close()
     }
 
     static func until(_ ready: () -> Bool) {

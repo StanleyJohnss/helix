@@ -140,7 +140,7 @@ impl<'a> Report<'a> {
 
     fn error(&mut self, id: &'a str, error: &anyhow::Error) {
         if let Some(reject) = error.downcast_ref::<Rejected>()
-            && reject.status.is_client_error()
+            && reject.refused()
         {
             self.failed
                 .push(json!({"id":id,"error":reject.to_string()}));

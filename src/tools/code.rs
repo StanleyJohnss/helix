@@ -14,6 +14,8 @@ pub(super) struct Job<'a> {
     slots: Option<Slots<'a>>,
     wait: Option<Value>,
     observation: Option<workspace::Observation>,
+    /// What the observations of this call could not cover.
+    unseen: Option<String>,
     cursor: i64,
 }
 
@@ -43,6 +45,7 @@ impl<'a> Job<'a> {
             slots: None,
             wait: None,
             observation: None,
+            unseen: None,
             cursor,
         };
         job.acquire(code, cancel).await?;
@@ -79,7 +82,8 @@ impl<'a> Job<'a> {
 
     async fn record_edits(&mut self) -> Result<()> {
         if let Some(before) = self.observation.take() {
-            before.finish(self.app, self.run).await?;
+            let unseen = before.finish(self.app, self.run).await?;
+            self.unseen = unseen.or(self.unseen.take());
         }
         Ok(())
     }
@@ -88,6 +92,8 @@ impl<'a> Job<'a> {
         self.slots = None;
         if let Err(e) = self.record_edits().await {
             data["workspace_error"] = json!(format!("Could not record command edits. {e}"));
+        } else if let Some(note) = self.unseen.take() {
+            data["workspace_error"] = json!(note);
         }
         if let Some(wait) = self.wait {
             for key in ["waiting_for", "until", "wait_note"] {
@@ -142,10 +148,17 @@ impl<'a> Job<'a> {
             Ok(current)
         })?;
         let topic = json!({"name":args["name"]});
-        let result = if run.job.is_some() && name == "wait" {
-            waits::background(app, &run, &args, &mut self.cursor, cancel).await
-        } else {
-            super::execute(app, &run, id, &name, args, cancel).await
+        let mut after = hooks::select_after(app, &run, id, &name)?;
+        let hooked = (!after.is_empty()).then(|| args.clone());
+        let mut result = match hooks::before(app, &run, id, &name, &args, cancel).await {
+            Err(blocked) => {
+                after.clear();
+                Err(blocked)
+            }
+            Ok(()) if run.job.is_some() && name == "wait" => {
+                waits::background(app, &run, &args, &mut self.cursor, cancel).await
+            }
+            Ok(()) => super::execute(app, &run, id, &name, args, cancel).await,
         };
         let error;
         let data = match &result {
@@ -173,11 +186,26 @@ impl<'a> Job<'a> {
                 data,
                 started.elapsed().as_millis() as i64,
                 cancel.is_cancelled(),
-            )
+            )?;
+            hooks::queue_after(db, &run, id, &after)
         })?;
+        let waiting = data["waiting_for"].is_string();
+        if let Some(args) = hooked {
+            hooks::after(app, &run, id, (&name, &args, data), &after, cancel).await;
+            if let Some(note) = hooks::note(&app.db.lock(), id)? {
+                match &mut result {
+                    Ok(Value::Object(fields)) => {
+                        fields.insert("hook".into(), json!(note));
+                    }
+                    Ok(_) => (),
+                    Err(error) => result = Err(anyhow::anyhow!("{error}\nHook: {note}")),
+                }
+            }
+        }
         if run.job.is_none()
             && matches!(name.as_str(), "wait" | "workspace" | "screen")
-            && data["waiting_for"].is_string()
+            && waiting
+            && let Ok(data) = &result
         {
             self.wait = Some(
                 json!({"waiting_for":data["waiting_for"],"wait_note":data["wait_note"],"until":data["until"]}),
@@ -190,9 +218,21 @@ impl<'a> Job<'a> {
 impl helix_worker::CodeTools for Job<'_> {
     fn before_local<'a>(
         &'a mut self,
+        name: &'a str,
+        input: &'a str,
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.observe(cancel))
+        Box::pin(async move {
+            self.observe(cancel).await?;
+            let mut run = self.run.clone();
+            if self.background {
+                run.job = Some(self.id.to_owned());
+            }
+            // The worker runs these itself, so they have no call of their own.
+            let field = if name == "bash" { "command" } else { name };
+            let args = json!({"op":name,field:input});
+            hooks::before(self.app, &run, &uuid(), "workspace", &args, cancel).await
+        })
     }
 
     fn call<'a>(

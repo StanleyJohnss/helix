@@ -26,7 +26,9 @@ enum MarkdownSyntax {
 
         init?(_ rules: [(Ink, String)]) {
             // Each rule has one capture. Strings and comments consume their
-            // contents in one pass, even when a stream ends mid-token.
+            // contents in one pass, even when a stream ends mid-token. A name
+            // found by what follows it starts where its word starts, or a long
+            // word is scanned again from every position.
             let pattern = rules.map { "(\($0.1))" }.joined(separator: "|")
             guard let regex = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines)
             else { return nil }
@@ -70,11 +72,11 @@ enum MarkdownSyntax {
             (.name, call)
         ])
         add("html xml svg vue svelte plist", [
-            (.comment, #"(?s:<!--.*?(?:-->|\z))"#), (.keyword, #"</?[a-zA-Z!?][\w:.-]*|/?>"#), (.name, #"\b[\w:@.-]+(?==["'])"#), (.string, quote)
+            (.comment, #"(?s:<!--.*?(?:-->|\z))"#), (.keyword, #"</?[a-zA-Z!?][\w:.-]*|/?>"#), (.name, #"(?<![\w:@.-])[\w:@.-]+(?==["'])"#), (.string, quote)
         ])
         add("css scss less", [
-            (.comment, block), (.string, quote), (.keyword, #"@[\w-]+|![\w-]+"#), (.name, #"[\w-]+(?=\s*:[^:])|--[\w-]+"#),
-            (.literal, #"#[0-9a-fA-F]{3,8}\b|\b[0-9.]+(?:%|[a-z]+)?\b"#)
+            (.comment, block), (.string, quote), (.keyword, #"@[\w-]+|![\w-]+"#), (.name, #"(?<![\w-])[\w-]+(?=\s*:[^:])|--[\w-]+"#),
+            (.literal, #"#[0-9a-fA-F]{3,8}(?![\w-])|\b[0-9.]+(?:%|[a-z]+)?\b"#)
         ])
         add("rb ruby", [
             (.comment, "#.*"), (.string, quote), (.literal, value + #"|:\w+"#),

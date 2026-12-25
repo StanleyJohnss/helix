@@ -172,6 +172,11 @@ V.views.sheet = {
   },
 
   merge(r, c) { return this.sheet.merged.find(m => r >= m.r1 && r <= m.r2 && c >= m.c1 && c <= m.c2) },
+  /// The cell that holds a merged area's value.
+  anchor({ r, c }) {
+    const merge = this.merge(r, c)
+    return merge ? { r: merge.r1, c: merge.c1 } : { r, c }
+  },
   cell(r, c) { return this.sheet.cells[V.letters(c) + r] },
 
   // MARK: Drawing
@@ -385,7 +390,7 @@ V.views.sheet = {
 
   cells(name, payload) {
     const sheet = this.sheets.find(item => item.name === name)
-    if (!sheet || !payload) return
+    if (!sheet || !payload || payload.load !== undefined && payload.load !== V.options.load) return
     if (payload.failed) {
       sheet.asked.delete(payload.failed)
       return this.arrived(sheet, payload.failed, false)
@@ -530,7 +535,7 @@ V.views.sheet = {
   },
 
   selected(quiet) {
-    const { area, from } = this.sheet.state, cell = this.cell(from.r, from.c)
+    const { area, from } = this.sheet.state, first = this.anchor(from), cell = this.cell(first.r, first.c)
     this.name.textContent = this.range(area)
     const one = area.r1 === area.r2 && area.c1 === area.c2 || this.merge(from.r, from.c)
     this.said.textContent = this.range(area) + (one ? `, ${cell?.text ?? cell?.v ?? 'empty'}` : '')
@@ -573,14 +578,16 @@ V.views.sheet = {
   range: area => V.letters(area.c1) + area.r1 + (area.r1 === area.r2 && area.c1 === area.c2 ? '' : ':' + V.letters(area.c2) + area.r2),
   address(area) { return `cells=${V.escape(this.sheet.name)}!${this.range(area)}` },
 
-  table(area, limit, sheet = this.sheet) {
+  /// `quoted` wraps a cell that holds a tab or a line break, as Excel copies it.
+  table(area, limit, sheet = this.sheet, quoted = false) {
     const lines = []
     let size = 0
     for (let r = area.r1; r <= Math.min(area.r2, sheet.rows) && size < limit; r++) {
       const row = []
       for (let c = area.c1; c <= Math.min(area.c2, sheet.cols); c++) {
         const cell = sheet.cells[V.letters(c) + r]
-        row.push(String(cell?.text ?? cell?.v ?? ''))
+        const text = String(cell?.text ?? cell?.v ?? '')
+        row.push(quoted && /[\t\n\r]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text)
       }
       lines.push(row.join('\t'))
       size += lines.at(-1).length + 1
@@ -697,6 +704,7 @@ V.views.sheet = {
 
   source(cell) {
     if (!cell) return ''
+    if (this.model.kind === 'csv') return String(cell.text ?? cell.v ?? '')
     if (cell.f) return '=' + String(cell.f).replace(/^=/, '')
     if (cell.t === 'n' && typeof cell.v === 'number' && !/%\s*$/.test(cell.text ?? '')) return String(cell.v).replace('.', this.decimal)
     return cell.t === 'b' ? String(cell.v).toUpperCase() : String(cell.text ?? cell.v ?? '')
@@ -706,6 +714,9 @@ V.views.sheet = {
 
   /// What the user typed as a value, the way a spreadsheet reads it.
   value(text) {
+    // A delimited file has no types: what was typed is what it holds.
+    // A leading apostrophe is part of the file here. The service takes one off.
+    if (this.model.kind === 'csv') return { value: text.startsWith("'") ? "'" + text : text || null }
     const plain = text.trim()
     if (!plain) return { value: null }
     if (plain.startsWith('=') && plain.length > 1) return { formula: plain }
@@ -715,8 +726,9 @@ V.views.sheet = {
     let number = plain.replace(/[\s\u00a0\u202f]/g, '')
     if (new RegExp(`^[-+]?\\d{1,3}(\\${group}\\d{3})+(\\${point}\\d+)?%?$`).test(number)) number = number.replaceAll(group, '')
     number = number.replace(point, '.')
-    // Codes and phone numbers keep their leading zeros as text.
-    if (/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?%?$/i.test(number) && !/^[-+]?0\d/.test(number) && number.replace(/\D/g, '').length <= 15) {
+    // Codes and phone numbers keep their leading zeros as text, and a card
+    // number all its digits. A fraction is rounded, as in Excel.
+    if (/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?%?$/i.test(number) && !/^[-+]?0\d/.test(number) && (/[.e]/i.test(number) || number.replace(/\D/g, '').length <= 15)) {
       return { value: number.endsWith('%') ? Number((parseFloat(number) / 100).toPrecision(15)) : Number(number) }
     }
     return { value: text }
@@ -724,9 +736,7 @@ V.views.sheet = {
 
   type(start) {
     if (!V.options.editable || this.editing) return
-    const { from } = this.sheet.state
-    const merge = this.merge(from.r, from.c)
-    const cell = merge ? { r: merge.r1, c: merge.c1 } : from
+    const cell = this.anchor(this.sheet.state.from)
     const text = this.source(this.cell(cell.r, cell.c))
     const field = V.el('textarea', { class: 'cell-editor', rows: 1, spellcheck: 'false', 'aria-label': `Edit ${V.letters(cell.c)}${cell.r}` })
     field.value = start ?? text
@@ -784,7 +794,7 @@ V.views.sheet = {
   write(sheet, cell, text) {
     const name = V.letters(cell.c) + cell.r, change = this.value(text), old = sheet.cells[name]
     // Shown at once. The saved file replaces it with the real result.
-    sheet.cells[name] = { ...old, f: change.formula?.slice(1), v: change.value, text: change.formula ? '…' : text.trim(),
+    sheet.cells[name] = { ...old, f: change.formula?.slice(1), v: change.value, text: change.formula ? '…' : this.model.kind === 'csv' ? text : text.trim(),
       t: typeof change.value === 'number' ? 'n' : typeof change.value === 'boolean' ? 'b' : 's' }
     sheet.rows = Math.max(sheet.rows, cell.r)
     sheet.cols = Math.max(sheet.cols, cell.c)
@@ -817,7 +827,8 @@ V.views.sheet = {
     const sheet = this.sheet, { area } = sheet.state
     const end = Math.min(area.r2, sheet.rows), last = Math.min(end, area.r1 + this.COPY_ROWS - 1)
     const text = () => {
-      const table = this.table({ ...area, r2: last }, 4e6, sheet)
+      const one = area.r1 === area.r2 && area.c1 === area.c2
+      const table = this.table({ ...area, r2: last }, 4e6, sheet, !one)
       if (last < end || table.length >= 4e6) {
         V.post({ type: 'notice', text: `Copied only the first ${table.split('\n').length.toLocaleString()} rows. Select fewer rows to copy the rest.` })
       }
@@ -837,7 +848,7 @@ V.views.sheet = {
     if (!V.options.editable) return
     const text = event.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n').replace(/\n$/, '')
     if (!text) return
-    const rows = text.split('\n').map(line => line.split('\t'))
+    const rows = this.pasted(text)
     if (rows.length === 1 && rows[0].length === 1) return this.write(this.sheet, { r: area.r1, c: area.c1 }, rows[0][0])
     const width = Math.max(...rows.map(row => row.length))
     const values = rows.map(row => Array.from({ length: width }, (_, i) => { const next = this.value(row[i] ?? ''); return next.formula ?? next.value }))
@@ -845,10 +856,32 @@ V.views.sheet = {
     V.post({ type: 'edit', changes: [{ at: this.address(target), values }] })
   },
 
+  /// Rows of a copied table. A cell in quotes may hold tabs and line breaks. A
+  /// mark that opens no whole cell is part of the words.
+  pasted(text) {
+    if (!/[\t\n]/.test(text)) return [[text]]
+    const rows = [[]], stop = /[\t\n]|$/g
+    // Where the cell that opens at `at` closes, if it does.
+    const closing = at => {
+      for (let end = at; (end = text.indexOf('"', end + 1)) > 0; end++) if (text[end + 1] !== '"') return end + 1
+      return 0
+    }
+    for (let at = 0; ;) {
+      const quoted = text[at] === '"' && closing(at)
+      const whole = quoted && (quoted === text.length || /[\t\n]/.test(text[quoted]))
+      stop.lastIndex = at
+      const end = whole ? quoted : stop.exec(text).index
+      const all = text.slice(at, end), inside = all.slice(1, -1)
+      rows.at(-1).push(whole && /[\t\n]/.test(inside) ? inside.replaceAll('""', '"') : all)
+      at = end
+      if (at >= text.length) return rows
+      if (text[at++] === '\n') rows.push([])
+    }
+  },
+
   fromBar() {
     if (!V.options.editable) return
-    const { from } = this.sheet.state
-    this.bars = { sheet: this.sheet, cell: { ...from }, text: this.input.value }
+    this.bars = { sheet: this.sheet, cell: this.anchor(this.sheet.state.from), text: this.input.value }
     V.select(null)
   },
   barKey(event) {
@@ -926,18 +959,32 @@ V.views.sheet = {
     V.post({ type: 'found', count: hits.length, index: Math.min(this.found.index + 1, hits.length) })
   },
 
+  /// The rest of a long sheet joins the results as it arrives.
+  reach() {
+    for (const sheet of this.sheets) {
+      for (let row = 1; row <= Math.min(sheet.rows, 40000); row += 400) {
+        if (!sheet.loaded.some(([a, b]) => row >= a && row <= b)) this.ask(sheet, row, Math.min(row + 399, sheet.rows))
+      }
+    }
+  },
+
+  /// Words still being looked for when the page was evicted. Nothing moves.
+  refind(query, index) {
+    this.found = { query, hits: [], index }
+    this.search()
+    const hit = this.found.hits[index]
+    if (hit) this.found.current = `${hit.cell.r},${hit.cell.c}`
+    this.reach()
+    this.draw()
+  },
+
   find(query, step) {
     if (!query) { this.found = null; this.draw(); return { count: 0, index: 0 } }
     if (this.found?.query !== query) {
       this.found = { query, hits: [], index: -1 }
       this.search()
       step = step || 1
-      // The rest of a long sheet joins the results as it arrives.
-      for (const sheet of this.sheets) {
-        for (let row = 1; row <= Math.min(sheet.rows, 40000); row += 400) {
-          if (!sheet.loaded.some(([a, b]) => row >= a && row <= b)) this.ask(sheet, row, Math.min(row + 399, sheet.rows))
-        }
-      }
+      this.reach()
     }
     const { hits } = this.found
     if (!hits.length) return { count: 0, index: 0 }

@@ -23,6 +23,8 @@ const V = {
       // Saving it brings a newer load than any that is waiting.
       V.later = null
     }
+    // Rows that arrive after a newer load belong to the older sheet.
+    if (message.type === 'cells') message.load = V.options.load
     const handler = window.webkit?.messageHandlers?.workspace
     if (handler) handler.postMessage(message)
     else window.dispatchEvent(new CustomEvent('workspace', { detail: message }))
@@ -48,19 +50,25 @@ const V = {
   },
   SVG: new Set(['svg', 'g', 'path', 'rect', 'circle', 'line', 'polyline', 'polygon', 'text', 'title', 'ellipse']),
 
-  media: name => 'helix-media://document/' + encodeURIComponent(name),
+  /// WebKit keeps pictures by address, so new contents need a new one.
+  media: name => `helix-media://document/${encodeURIComponent(name)}?${V.options.pictures ?? 0}`,
   clamp: (value, low, high) => Math.min(high, Math.max(low, value)),
   plural: (count, word) => `${count.toLocaleString()} ${word}${count === 1 ? '' : 's'}`,
 
   /// `p=12&text=…` as an object. `cells` splits into a sheet and two corners.
+  /// Links arrive decoded: quoted text comes last and a sheet's name may hold `&`.
   parse(at) {
     const place = {}
-    for (const part of String(at ?? '').replace(/^#/, '').split('&')) {
-      const split = part.indexOf('=')
-      if (split < 1) continue
-      let value = part.slice(split + 1)
-      try { value = decodeURIComponent(value) } catch { /* Plain text with a percent sign. */ }
-      place[part.slice(0, split)] = value
+    const [, rest, quote] = /^#?(.*?)(?:(?:^|&|(?<=^#))text=(.*))?$/s.exec(String(at ?? ''))
+    let last = null
+    for (const part of rest.split('&')) {
+      const [, key, value] = /^(page|rect|p|cells?|slide|shape|line|header|footer|note)=(.*)$/s.exec(part) ?? []
+      if (key) place[last = key] = value
+      else if (last) place[last] += '&' + part
+    }
+    if (quote !== undefined) place.text = quote
+    for (const key in place) {
+      try { place[key] = decodeURIComponent(place[key]) } catch { /* Plain text with a percent sign. */ }
     }
     const range = value => {
       const ends = value.split('-').map(Number)
@@ -68,6 +76,7 @@ const V = {
       return a > 0 && b > 0 ? [Math.min(a, b), Math.max(a, b)] : null
     }
     for (const key of ['p', 'line', 'slide', 'page']) if (place[key]) place[key] = range(place[key])
+    for (const key of ['header', 'footer', 'note']) if (place[key]) place[key] = Number(place[key])
     if (place.cell) place.cell = place.cell.split(',').map(Number)
     if (place.rect) {
       const [x, y, w, h] = place.rect.split(',').map(Number)
@@ -122,7 +131,7 @@ const V = {
       if (run.img) {
         const width = run.img.w ? `calc(${run.img.w} * ${unit})` : undefined
         return V.el('img', {
-          src: V.media(run.img.src), alt: run.img.alt ?? '', draggable: 'false',
+          src: V.media(run.img.src), alt: run.img.alt ?? '', draggable: 'false', 'data-mark': run.mark,
           style: { width, aspectRatio: run.img.w && run.img.h ? `${run.img.w} / ${run.img.h}` : undefined }
         })
       }
@@ -137,7 +146,7 @@ const V = {
       }
       const text = run.t ?? ''
       const tag = run.link ? 'a' : run.sup ? 'sup' : run.sub ? 'sub' : 'span'
-      return V.el(tag, { style, href: run.link, class: run.code ? 'code' : undefined, title: run.link }, text)
+      return V.el(tag, { style, href: run.link, class: run.code ? 'code' : undefined, title: run.link, 'data-mark': run.mark }, text)
     })
   },
 
@@ -154,7 +163,11 @@ const V = {
     V.commit()
     V.later = null
     const focus = again ? V.focused() : null
-    const kept = again && !options.at ? V.view.keep?.() ?? { top: V.stage.scrollTop, left: V.stage.scrollLeft } : null
+    // What an evicted page of this tab showed.
+    const saved = options.saved
+    if (options.scale) V.scale = options.scale === 1 ? null : options.scale
+    const kept = saved ? saved.view ?? null
+      : again && !options.at ? V.view.keep?.() ?? { top: V.stage.scrollTop, left: V.stage.scrollLeft } : null
     V.editor?.cancel()
     V.view?.close?.()
     V.model = model
@@ -176,6 +189,7 @@ const V = {
     V.comments = options.comments ?? (again ? V.comments : [])
     if (!again) V.differences = []
     V.mark()
+    if (saved) V.restore(saved, options.at)
     if (options.at) V.show(options.at)
     else if (kept && !V.view.keep) V.stage.scrollTo({ top: kept.top, left: kept.left, behavior: 'instant' })
     focus?.()
@@ -198,6 +212,99 @@ const V = {
   commit() {
     V.editor?.commit()
     V.view?.commit?.()
+  },
+
+  // MARK: Eviction
+
+  /// Saves typed words and describes what is on screen, for a later page of
+  /// the same tab. Null while something here can't be described.
+  snapshot() {
+    V.commit()
+    if (V.editor || V.view?.editing || V.view?.waiters?.length) return null
+    if (!V.view) return {}
+    const path = node => {
+      const steps = []
+      for (let at = node; at !== V.stage; at = at.parentNode) steps.unshift(Array.prototype.indexOf.call(at.parentNode.childNodes, at))
+      return steps
+    }
+    const found = V.view.found ?? V.found
+    const out = {
+      view: V.view.keep?.(), top: V.stage.scrollTop, left: V.stage.scrollLeft, selected: !!V.selected,
+      found: found && { query: found.query, index: found.index }
+    }
+    // The first thing at the top edge: heights above it may be estimates.
+    const stage = V.stage.getBoundingClientRect()
+    const first = document.elementFromPoint(stage.left + stage.width / 2, stage.top + 8)
+    if (first && first !== V.stage && V.stage.contains(first) && !first.closest('.grid')) {
+      out.anchor = { path: path(first), offset: first.getBoundingClientRect().top - stage.top }
+    }
+    const range = getSelection()
+    if (range.rangeCount && !range.isCollapsed && V.stage.contains(range.anchorNode) && V.stage.contains(range.focusNode)) {
+      out.range = [path(range.anchorNode), range.anchorOffset, path(range.focusNode), range.focusOffset]
+    }
+    const field = V.view.field
+    if (field && field === document.activeElement) out.field = [field.selectionStart, field.selectionEnd]
+    if (V.view.picked?.isConnected) out.picked = path(V.view.picked)
+    if (V.view.area) out.area = V.view.area
+    return out
+  },
+
+  /// `asked` is a place to show instead of the saved scroll.
+  restore(saved, asked) {
+    const at = steps => steps.reduce((node, i) => node?.childNodes[i], V.stage)
+    let moved = !!asked
+    const stop = () => { moved = true }
+    for (const name of ['wheel', 'pointerdown', 'keydown']) document.addEventListener(name, stop, { once: true, capture: true })
+    // Again once pictures have their size, unless the reader has moved on.
+    const scroll = () => {
+      if (moved) return
+      V.stage.scrollTo({ top: saved.top, left: saved.left, behavior: 'instant' })
+      const node = saved.anchor && at(saved.anchor.path)
+      if (node?.getBoundingClientRect) {
+        V.stage.scrollTop += node.getBoundingClientRect().top - V.stage.getBoundingClientRect().top - saved.anchor.offset
+      }
+    }
+    const area = () => {
+      if (!saved.area) return
+      V.view.area = saved.area
+      V.view.draw()
+      if (saved.selected) V.view.cleared()
+    }
+    if (saved.found && V.view.refind) V.view.refind(saved.found.query, saved.found.index)
+    else if (saved.found?.query) {
+      const ranges = V.matches(saved.found.query)
+      V.found = { query: saved.found.query, ranges, index: Math.min(saved.found.index, ranges.length - 1) }
+      if (ranges.length) {
+        CSS.highlights.set('found', new Highlight(...ranges))
+        if (V.found.index >= 0) CSS.highlights.set('current', Object.assign(new Highlight(ranges[V.found.index]), { priority: 1 }))
+      }
+    }
+    if (saved.field && V.view.field) {
+      V.view.field.focus({ preventScroll: true })
+      V.view.field.setSelectionRange(...saved.field)
+      if (saved.selected) V.view.cleared?.()
+    }
+    if (saved.range) {
+      const [a, from, b, to] = saved.range
+      const start = at(a), end = at(b)
+      if (start && end) {
+        try { getSelection().setBaseAndExtent(start, from, end, to) } catch { /* The words have changed. */ }
+      }
+    }
+    const picked = saved.picked && at(saved.picked)
+    if (picked) {
+      V.view.picked = picked
+      picked.classList.add('picked')
+      if (saved.selected) V.view.cleared()
+    }
+    scroll()
+    area()
+    for (const image of V.stage.querySelectorAll('img')) {
+      if (!image.complete) image.addEventListener('load', () => { scroll(); area() }, { once: true })
+    }
+    setTimeout(scroll, 60)
+    // A sheet names its cell again, also when the bar had been closed.
+    if (!saved.selected) V.select(null)
   },
 
   /// Runs a load that waited for an editor to close.
@@ -268,7 +375,7 @@ const V = {
     const place = V.parse(at)
     if (V.view.show) return V.view.show(place)
     const nodes = V.view.locate(place)
-    let range = place.text ? V.quote(place.text, nodes) : null
+    let range = place.text ? V.quote(place.text, nodes, place) : null
     if (!nodes.length && !range) return false
     const target = range ? [range] : nodes
     V.view.reveal(target)
@@ -277,15 +384,33 @@ const V = {
   },
 
   /// Words can wrap over runs and lines, so compare without whitespace.
-  quote(text, nodes) {
+  /// Words that moved away from their place are looked for around it.
+  quote(text, nodes, place) {
     const wanted = text.replace(/\s+/g, '').toLowerCase()
     if (!wanted) return null
+    // Without its block, the place is before the next one or after the last.
+    let near = nodes[0], past = false
+    if (!near) {
+      const [selector, key, at] = place.p ? ['.body > [data-i]', 'i', place.p[0]]
+        : place.line ? ['[data-line]', 'line', place.line[0]] : place.slide ? ['[data-slide]', 'slide', place.slide[0]] : []
+      let all = selector ? [...V.stage.querySelectorAll(selector)] : []
+      // Rows of source text carry no number: a missing one is past the end.
+      if (place.line && V.view.source) all = [...V.view.blocks()].slice(-1)
+      near = all.find(node => parseInt(node.dataset[key]) >= at)
+      if (!near && all.length) [near, past] = [all.at(-1), true]
+    }
+    const follows = node => {
+      const position = near.compareDocumentPosition(node)
+      return position & Node.DOCUMENT_POSITION_FOLLOWING && !(past && position & Node.DOCUMENT_POSITION_CONTAINED_BY)
+    }
     const search = roots => {
       const map = [], parts = []
+      let start = null
       for (const root of roots) {
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
         for (let node; (node = walker.nextNode());) {
           if (node.parentElement.closest('[data-skip]')) continue
+          if (start === null && near && follows(node)) start = parts.length
           for (let i = 0; i < node.length; i++) {
             const c = node.data[i]
             if (/\s/.test(c)) continue
@@ -295,7 +420,10 @@ const V = {
           }
         }
       }
-      const found = parts.join('').indexOf(wanted)
+      if (past) start ??= parts.length
+      const all = parts.join(''), before = start ? all.lastIndexOf(wanted, start - 1) : -1
+      let found = all.indexOf(wanted, start ?? 0)
+      if (found < 0 || (before >= 0 && (past || start - before - wanted.length < found - start))) found = before
       if (found < 0) return null
       const range = document.createRange()
       range.setStart(...map[found])
@@ -477,8 +605,8 @@ const V = {
     })
     for (const comment of V.comments) {
       if (comment.state === 'resolved') continue
-      const nodes = V.view.locate(V.parse(comment.at))
-      const range = comment.quote ? V.quote(comment.quote, nodes) : null
+      const place = V.parse(comment.at), nodes = V.view.locate(place)
+      const range = comment.quote ? V.quote(comment.quote, nodes, place) : null
       if (range) quotes.push(range)
       const box = V.bounds(range ? [range] : nodes)
       if (!box) continue
@@ -508,7 +636,8 @@ const V = {
   // MARK: Editing
 
   /// Edits one block of text in place. Return applies it, Escape restores it.
-  edit(node, { at, text, multiline, done }) {
+  /// `text` names each of the `objects` by its mark, and they stay whole.
+  edit(node, { at, text, multiline, done, objects = [] }) {
     if (!V.options.editable || V.editor) return
     const before = [...node.childNodes]
     node.replaceChildren(text)
@@ -516,6 +645,18 @@ const V = {
     node.spellcheck = true
     node.classList.add('editing')
     node.focus()
+    const opened = node.innerText
+    if (objects.length) {
+      let rest = text
+      const parts = objects.flatMap(([object, at]) => {
+        const start = at - (text.length - rest.length), words = rest.slice(0, start)
+        rest = rest.slice(start + object.dataset.mark.length)
+        const copy = object.cloneNode(true)
+        copy.contentEditable = 'false'
+        return [words, copy]
+      })
+      node.replaceChildren(...parts, rest)
+    }
     getSelection().selectAllChildren(node)
     getSelection().collapseToEnd()
     V.select(null)
@@ -524,8 +665,11 @@ const V = {
       V.editor = null
       node.removeEventListener('blur', commit)
       node.removeEventListener('keydown', key)
+      for (const object of node.querySelectorAll('[data-mark]')) object.replaceWith(object.dataset.mark)
       // Read while spaces are still kept as typed.
-      const value = node.innerText.replace(/\n$/, '')
+      const typed = node.innerText
+      // An empty last line needs a break of its own, unless the text ended in one.
+      const value = typed === opened ? text : text.endsWith('\n') ? typed : typed.replace(/\n$/, '')
       node.contentEditable = 'false'
       node.removeAttribute('contenteditable')
       node.classList.remove('editing')
@@ -557,7 +701,8 @@ window.workspace = {
   find: (query, step) => V.find(query, step),
   zoom: scale => V.zoom(scale),
   cells: (sheet, payload) => V.view?.cells?.(sheet, payload),
-  commit: () => V.commit()
+  commit: () => V.commit(),
+  snapshot: () => V.snapshot()
 }
 
 document.addEventListener('focusin', () => V.editingChanged())

@@ -25,14 +25,14 @@ Helix archives the original audio and video bytes as private files. Audio replay
 | `image` | Supply an image or screenshot `id` to show the archived image to Astra. The service returns its source ID, MIME type and image bytes. |
 | `edit` | Supply an optional `base` revision, `hide` and `show` eligible IDs, replacement `note` and ordered `evidence` objects with `id`, `start` and `end`. Select excerpts across permitted sources. |
 | `history`, `undo`, `restore` | Inspect the revision log or a chosen `revision`. Undo or restore saves a new revision. |
-| `compact` | On request, omit eligible payloads except `keep` IDs. Retain user instructions, event metadata, notes, selected source references and originals. This local fallback does not call a summarizer. |
+| `compact` | On request, omit eligible payloads except `keep` IDs. Retain user instructions, event metadata, notes, selected source references and originals. This local fallback does not call a summarizer. Unlike it, the automatic step for a request that does not fit (`auto` in the history) only adds to what is hidden and keeps the newest exchanges. |
 | `stats` | Compare this thread's `history_bytes_before_edits` and active `history_bytes` in serialized blocks. Both exclude separate notes, selected excerpts and tool definitions. Archive bytes cover all accessible sources. The service adds `last_request`, `run_usage`, `elapsed_seconds`, `active_jobs` and `active_agents`. |
 
 For example, `{"op":"search","query":"(?i)latency [0-9]+ ms","regex":true}` looks across the accessible archive. Inspect a match with `{"op":"read","id":"…","start":12,"end":18}`.
 
 `last_request` reports the most recent completed, single-attempt main input with usage in this run. Retry totals still count toward usage. It includes `input_tokens`, `cached_tokens`, `cache_share` (a fraction of input), `output_tokens`, the window size and its source. Missing readings are null. `run_usage` counts all reported tokens for this run, including separate research and title calls. `missing` flags incomplete totals. The window warning leaves up to 65,536 tokens or one eighth of the window, whichever is smaller. It does not initiate compaction. The local archive size is independent of token counts and plan limits.
 
-Open **View → Working Memory** to read `memory.md` or switch to its Markdown source. **Version history** opens earlier versions without changing the model’s context.
+Open **View → Working Memory** to read `memory.md` or switch to its Markdown source. The list under **Changes by Helix** opens earlier versions without changing the model’s context.
 
 The `read`, `recall`, `bytes` and `image` operations also accept `source_id` in place of `id`. Optional tool fields accept `null` as an omitted value. To clear an existing note, supply an empty string. To clear the evidence selection, supply an empty array.
 
@@ -74,7 +74,7 @@ On first open, the service indexes existing exchanges in `memory_views` inside t
 
 The [version 6 service migration](../../src/migration_006_archive.sql) retains existing source IDs and file sharing. It indexes earlier lead chat records for cross-chat search when the run’s workspace matches the current project and there is no recorded move boundary. The upgrade rewrites the archive metadata table inside the startup transaction. Large histories can take longer to open and temporarily need extra disk space.
 
-The private app data directory holds file-backed evidence, SQLite replay data and revisions, and per-command working copies. Snapshot uploads with `archive_bytes`. For a running service, call `reserve_file` under the writer lock, move the slot to a blocking thread for `copy` or `binary`, then attach it with `finish` inside the result transaction. `preview` reads the staged head and tail. A locked recovery ticket protects the copy during collection. Keep the original spool until commit. The synchronous `archive_file` path remains available for startup recovery. Linked input files are copied from their regular file targets. Use `image` to reopen a PNG, JPEG, GIF or WebP snapshot up to 12 MiB. A SHA-256 check detects damage to stored files.
+The private app data directory holds file-backed evidence, SQLite replay data and revisions, and per-command working copies. Snapshot uploads with `archive_bytes`. For a running service, call `reserve_file` under the writer lock, move the slot to a blocking thread for `copy` or `binary`, then attach it with `finish` inside the result transaction. Use `FileSlot::unowned` for a file whose run is created in that transaction. `preview` reads the staged head and tail. A locked recovery ticket protects the copy during collection. `stream` copies from a reader and stops on request. For a message that waits for its run, `hold` keeps the copy outside history and `adopt` later records it without another copy. Deleting the `memory_held` row and listing the ID in `memory_unlink` releases it. Keep the original spool until commit. The synchronous `archive_file` path remains available for startup recovery. Linked input files are copied from their regular file targets. Use `image` to reopen a PNG, JPEG, GIF or WebP snapshot up to 12 MiB. A SHA-256 check detects damage to stored files.
 
 The archive keeps the original transcript and attachment bytes. Messages and notes retain their text during replay, including code and variable names. A command that prints private data can put it in history and future requests to Astra. Keep Helix OAuth credentials in Keychain and out of command environments and logs at the source. The `redacted` flag still identifies records filtered by older versions. Their missing text cannot be recovered from the archive.
 
@@ -87,6 +87,8 @@ The service calls `reassign_thread` for the completed chat and each child in one
 A revision boundary records which selections predate the move. The original revisions keep the IDs of external sources for provenance. The memory index and revision details list retired links under `unavailable`. Restoring an earlier revision recovers its notes, hidden payloads and local excerpts. It cannot restore the old project's access or reactivate external selections, even after a return to that project. Use a new edit to select a source that the current workspace permits. Other chats that referenced a moved file can still revise their own notes. Existing quotations in actual messages or notes stay with the chat that recorded them.
 
 ## Reproduce the local checks
+
+Search needs `rg` on the path. [Install it or use the copy that the build compiles](../../docs/progress.md#reproduce).
 
 ```sh
 cargo test -p helix-memory -j 2

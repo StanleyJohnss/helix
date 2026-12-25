@@ -393,3 +393,58 @@ fn long_texts_are_bounded_in_total() {
     let last = helix_documents::cells(book(), &bytes, "Data", 20_000, 20_000).unwrap();
     assert_eq!(last["cells"]["A20000"]["stale"], true);
 }
+
+#[test]
+fn an_anchor_inside_another_moves_once() {
+    let from =
+        |row: u32| format!("<xdr:from><xdr:col>5</xdr:col><xdr:row>{row}</xdr:row></xdr:from>");
+    let drawing = format!(
+        "<xdr:wsDr xmlns:xdr=\"x\"><xdr:oneCellAnchor>{}<xdr:oneCellAnchor>{}</xdr:oneCellAnchor></xdr:oneCellAnchor></xdr:wsDr>",
+        from(5),
+        from(7)
+    );
+    let bytes = workbook(
+        sheet("", "", "<drawing r:id=\"rId1\"/>"),
+        sheet("", "", ""),
+        &[
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                rels(&[("rId1", "drawing", "../drawings/drawing1.xml")]),
+            ),
+            ("xl/drawings/drawing1.xml", drawing),
+        ],
+    );
+    let parts = apply(
+        &bytes,
+        json!([{"at": "cells=Data!3:3", "insert": "before"}]),
+    );
+    let moved = ["<xdr:row>6</xdr:row>", "<xdr:row>8</xdr:row>"];
+    has(&parts, "xl/drawings/drawing1.xml", &moved);
+}
+
+#[test]
+fn a_table_without_free_column_ids_is_refused() {
+    let table = format!(
+        "<table xmlns=\"{MAIN}\" id=\"1\" name=\"T\" displayName=\"T\" ref=\"A1:B2\"><tableColumns count=\"2\"><tableColumn id=\"1\" name=\"Qty\"/><tableColumn id=\"{}\" name=\"Price\"/></tableColumns></table>",
+        u32::MAX
+    );
+    let bytes = workbook(
+        sheet(
+            "",
+            "",
+            "<tableParts count=\"1\"><tablePart r:id=\"rId1\"/></tableParts>",
+        ),
+        sheet("", "", ""),
+        &[
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                rels(&[("rId1", "table", "../tables/table1.xml")]),
+            ),
+            ("xl/tables/table1.xml", table),
+        ],
+    );
+    let column: Vec<Change> =
+        serde_json::from_value(json!([{"at": "cells=Data!B:B", "insert": "before"}])).unwrap();
+    let error = edit(book(), &bytes, &column).unwrap_err().to_string();
+    assert!(error.contains("no free column IDs"), "{error}");
+}

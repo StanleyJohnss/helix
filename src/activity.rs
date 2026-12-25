@@ -64,7 +64,7 @@ pub fn subagents(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
                  SELECT substr(text,1,1025) FROM events WHERE run=r.id AND kind='assistant'
                  ORDER BY id DESC LIMIT 1)),
              'event',json_object('id',e.id,'run',r.id,'at',r.started,'kind','activity',
-                 'text',substr(e.text,1,2049),'data',json_object('tool','agent','parent',r.parent,'title',json_extract(e.data,'$.title'))))
+                 'text',substr(e.text,1,2049),'data',json_object('tool','agent','parent',r.parent,'type',json_extract(e.data,'$.type'),'title',json_extract(e.data,'$.title'))))
          FROM picked p JOIN runs r ON r.rowid=p.entry
          LEFT JOIN events e ON e.id=(
              SELECT id FROM events WHERE run=r.id AND kind='activity'

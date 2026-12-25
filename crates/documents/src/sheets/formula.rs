@@ -1,14 +1,163 @@
 //! Formula tokens and syntax tree. Text is only ever rewritten token by token,
 //! so anything this module does not understand survives a shift unchanged.
 use super::book::{COLS, ROWS};
-use std::{ops::Range, rc::Rc};
+use std::{collections::HashSet, ops::Range, rc::Rc};
 
 pub const LENGTH: usize = 8192;
 const NESTING: usize = 64;
 /// Functions that files spell with an `_xlfn.` prefix.
-const NEWER: [&str; 16] = [
-    "XLOOKUP", "XMATCH", "IFS", "IFNA", "CONCAT", "TEXTJOIN", "MAXIFS", "MINIFS", "SWITCH",
-    "STDEV.S", "STDEV.P", "RANK.EQ", "RANK.AVG", "UNIQUE", "LET", "SEQUENCE",
+const NEWER: &[&str] = &[
+    "MAP",
+    "REDUCE",
+    "SCAN",
+    "MAKEARRAY",
+    "ISOMITTED",
+    "ACOT",
+    "ACOTH",
+    "AGGREGATE",
+    "ARABIC",
+    "ARRAYTOTEXT",
+    "BASE",
+    "BETA.DIST",
+    "BETA.INV",
+    "BINOM.DIST",
+    "BINOM.DIST.RANGE",
+    "BINOM.INV",
+    "BITAND",
+    "BITLSHIFT",
+    "BITOR",
+    "BITRSHIFT",
+    "BITXOR",
+    "BYCOL",
+    "BYROW",
+    "CEILING.MATH",
+    "CEILING.PRECISE",
+    "CHISQ.DIST",
+    "CHISQ.DIST.RT",
+    "CHISQ.INV",
+    "CHISQ.INV.RT",
+    "CHISQ.TEST",
+    "CHOOSECOLS",
+    "CHOOSEROWS",
+    "COMBINA",
+    "CONCAT",
+    "CONFIDENCE.NORM",
+    "CONFIDENCE.T",
+    "COT",
+    "COTH",
+    "COVARIANCE.P",
+    "COVARIANCE.S",
+    "CSC",
+    "CSCH",
+    "DAYS",
+    "DECIMAL",
+    "DROP",
+    "ENCODEURL",
+    "ERF.PRECISE",
+    "ERFC.PRECISE",
+    "EXPAND",
+    "EXPON.DIST",
+    "F.DIST",
+    "F.DIST.RT",
+    "F.INV",
+    "F.INV.RT",
+    "F.TEST",
+    "FILTER",
+    "FILTERXML",
+    "FLOOR.MATH",
+    "FLOOR.PRECISE",
+    "FORECAST.ETS",
+    "FORECAST.ETS.CONFINT",
+    "FORECAST.ETS.SEASONALITY",
+    "FORECAST.ETS.STAT",
+    "FORECAST.LINEAR",
+    "FORMULATEXT",
+    "GAMMA",
+    "GAMMA.DIST",
+    "GAMMA.INV",
+    "GAMMALN.PRECISE",
+    "GAUSS",
+    "HSTACK",
+    "HYPGEOM.DIST",
+    "IFNA",
+    "IFS",
+    "IMCOSH",
+    "IMCOT",
+    "IMCSC",
+    "IMCSCH",
+    "IMSEC",
+    "IMSECH",
+    "IMSINH",
+    "IMTAN",
+    "ISFORMULA",
+    "ISOWEEKNUM",
+    "LAMBDA",
+    "LET",
+    "LOGNORM.DIST",
+    "LOGNORM.INV",
+    "MAXIFS",
+    "MINIFS",
+    "MODE.MULT",
+    "MODE.SNGL",
+    "MUNIT",
+    "NEGBINOM.DIST",
+    "NORM.DIST",
+    "NORM.INV",
+    "NORM.S.DIST",
+    "NORM.S.INV",
+    "NUMBERVALUE",
+    "PDURATION",
+    "PERCENTILE.EXC",
+    "PERCENTILE.INC",
+    "PERCENTRANK.EXC",
+    "PERCENTRANK.INC",
+    "PERMUTATIONA",
+    "PHI",
+    "POISSON.DIST",
+    "QUARTILE.EXC",
+    "QUARTILE.INC",
+    "RANDARRAY",
+    "RANK.AVG",
+    "RANK.EQ",
+    "RRI",
+    "SEC",
+    "SECH",
+    "SEQUENCE",
+    "SHEET",
+    "SHEETS",
+    "SKEW.P",
+    "SORT",
+    "SORTBY",
+    "STDEV.P",
+    "STDEV.S",
+    "SWITCH",
+    "T.DIST",
+    "T.DIST.2T",
+    "T.DIST.RT",
+    "T.INV",
+    "T.INV.2T",
+    "T.TEST",
+    "TAKE",
+    "TEXTAFTER",
+    "TEXTBEFORE",
+    "TEXTJOIN",
+    "TEXTSPLIT",
+    "TOCOL",
+    "TOROW",
+    "UNICHAR",
+    "UNICODE",
+    "UNIQUE",
+    "VAR.P",
+    "VAR.S",
+    "VSTACK",
+    "WEBSERVICE",
+    "WEIBULL.DIST",
+    "WRAPCOLS",
+    "WRAPROWS",
+    "XLOOKUP",
+    "XMATCH",
+    "XOR",
+    "Z.TEST",
 ];
 
 /// One corner: (index, is absolute). A missing axis means a whole row or column.
@@ -488,9 +637,19 @@ pub fn shift(source: &str, rows: i64, cols: i64) -> String {
     let mut out = String::with_capacity(source.len());
     for (token, span) in all {
         let text = &source[span];
-        let Token::Ref(r) = token else {
-            out.push_str(text);
-            continue;
+        let r = match token {
+            Token::Ref(r) => r,
+            // Another book or several sheets: the cells still move.
+            Token::Foreign if text.len() > 1 && text.contains('!') => {
+                let at = text.rfind('!').map_or(0, |i| i + 1);
+                out.push_str(&text[..at]);
+                out.push_str(&shift(&text[at..], rows, cols));
+                continue;
+            }
+            _ => {
+                out.push_str(text);
+                continue;
+            }
         };
         let prefix = text.rfind('!').map_or("", |i| &text[..=i]);
         let a = moved(r.a, rows, cols);
@@ -526,12 +685,20 @@ pub fn for_file(source: &str, table: Option<&str>) -> String {
     let Ok(all) = tokens(source) else {
         return source.to_owned();
     };
+    let parameters = parameters(&all);
     let mut out = String::with_capacity(source.len());
-    for (token, span) in all {
+    for (i, (token, span)) in all.into_iter().enumerate() {
+        if parameters.contains(&i) {
+            out.push_str("_xlpm.");
+        }
         if let Token::Func(name) = &token
             && NEWER.contains(&name.to_ascii_uppercase().as_str())
         {
             out.push_str("_xlfn.");
+            // These two have a second prefix.
+            if ["FILTER", "SORT"].contains(&name.to_ascii_uppercase().as_str()) {
+                out.push_str("_xlws.");
+            }
         }
         if let Token::Table(r) = &token
             && let Some(name) = r.table.as_deref().or(table)
@@ -545,8 +712,67 @@ pub fn for_file(source: &str, table: Option<&str>) -> String {
     out
 }
 
+/// The tokens naming a parameter of `LET` or `LAMBDA`, which files mark. A
+/// name counts everywhere inside the call that introduces it.
+fn parameters(all: &[(Token, Range<usize>)]) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    for (at, (token, _)) in all.iter().enumerate() {
+        let Token::Func(function) = token else {
+            continue;
+        };
+        let function = function_name(function);
+        if function != "LET" && function != "LAMBDA" {
+            continue;
+        }
+        // Each argument as the tokens that are not spaces.
+        let mut args: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut depth = 0;
+        let mut end = at + 1;
+        for (i, (token, _)) in all.iter().enumerate().skip(at + 1) {
+            end = i;
+            match token {
+                Token::Open | Token::OpenBrace => depth += 1,
+                Token::Close | Token::CloseBrace => depth -= 1,
+                _ => {}
+            }
+            // The call's own parenthesis brings the depth to one.
+            match token {
+                Token::Comma if depth == 1 => args.push(Vec::new()),
+                Token::Space => {}
+                Token::Open if depth == 1 => {}
+                Token::Close if depth == 0 => break,
+                _ => args.last_mut().into_iter().for_each(|a| a.push(i)),
+            }
+        }
+        args.pop();
+        let step = if function == "LET" { 2 } else { 1 };
+        let names: HashSet<String> = args
+            .iter()
+            .step_by(step)
+            .filter_map(|arg| match arg.as_slice() {
+                [i] => match &all[*i].0 {
+                    Token::Name(None, name) => Some(name.to_lowercase()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        for (i, (token, _)) in all.iter().enumerate().take(end).skip(at + 1) {
+            if let Token::Name(None, name) | Token::Func(name) = token
+                && !name.starts_with("_xlpm.")
+                && names.contains(&name.to_lowercase())
+            {
+                out.insert(i);
+            }
+        }
+    }
+    out
+}
+
 pub fn for_people(source: &str) -> String {
-    source.replace("_xlfn.", "").replace("_xlws.", "")
+    ["_xlfn.", "_xlws.", "_xlpm."]
+        .iter()
+        .fold(source.to_owned(), |text, mark| text.replace(mark, ""))
 }
 
 pub fn function_name(name: &str) -> String {

@@ -1,0 +1,59 @@
+{
+  "correct": [
+    {
+      "steps": [
+        {
+          "name": "document",
+          "args": {
+            "op": "read",
+            "path": "contract.docx"
+          }
+        },
+        {
+          "name": "document",
+          "args": {
+            "op": "edit",
+            "path": "contract.docx",
+            "changes": [
+              {
+                "find": "Either party may end this contract with a notice of 30 days",
+                "replace": "Either party may end this contract with a notice of 45 days"
+              },
+              {
+                "find": "1,200",
+                "replace": "1,350"
+              }
+            ]
+          }
+        }
+      ],
+      "answer": "Done."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        {
+          "name": "document",
+          "args": {
+            "op": "edit",
+            "path": "contract.docx",
+            "changes": [
+              {
+                "find": "30 days",
+                "replace": "45 days",
+                "all": true
+              },
+              {
+                "find": "1,200",
+                "replace": "1,350"
+              }
+            ]
+          }
+        }
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "2 paragraphs differ"
+}

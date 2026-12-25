@@ -46,7 +46,24 @@ pub fn storage() -> Result<(PathBuf, bool)> {
         );
         Ok((private_dir(&root)?, true))
     }
-    #[cfg(not(feature = "fixture"))]
+    #[cfg(all(feature = "eval", not(feature = "fixture")))]
+    {
+        let root = PathBuf::from(
+            std::env::var_os("HELIX_HOME").context("Set HELIX_HOME to a private directory")?,
+        )
+        .canonicalize()?;
+        let home = std::env::home_dir()
+            .context("No login directory available")?
+            .canonicalize()?;
+        ensure!(
+            root != home
+                && !root.starts_with(home.join("Library"))
+                && !root.starts_with(home.join(".helix")),
+            "Keep evaluation data apart from Helix"
+        );
+        Ok((private_dir(&root)?, false))
+    }
+    #[cfg(not(any(feature = "fixture", feature = "eval")))]
     {
         let home = std::env::home_dir().context("No login directory available")?;
         Ok((
@@ -109,7 +126,7 @@ pub fn authorized(socket: &UnixStream, fixture: bool) -> bool {
     if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) != 0 || uid != libc::geteuid() } {
         return false;
     }
-    if cfg!(feature = "fixture") && fixture {
+    if cfg!(feature = "eval") || cfg!(feature = "fixture") && fixture {
         return true;
     }
     let Ok(exe) = std::env::current_exe().and_then(|p| p.with_file_name("Helix").canonicalize())
@@ -129,6 +146,17 @@ pub fn authorized(socket: &UnixStream, fixture: bool) -> bool {
         }
     }
     path.split(|b| *b == 0).next() == Some(exe.as_os_str().as_bytes())
+}
+
+async fn closed(socket: &UnixStream) {
+    let mut byte = [0u8; 1];
+    while socket.readable().await.is_ok() {
+        match socket.try_read(&mut byte) {
+            Ok(0) => return,
+            Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => return,
+            _ => {}
+        }
+    }
 }
 
 pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
@@ -167,6 +195,13 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
         app.updates.healthy(&app, pid as u32).map(|_| json!({}))
     } else if cmd != "snapshot" && !app.updates.wait_for_window(&app.shutdown).await {
         bail!("Helix stopped during startup");
+    } else if matches!(cmd, "broker.next" | "snapshot.wait") {
+        // Nothing is lost by dropping a poll whose interface has quit.
+        tokio::select! {
+            biased;
+            result = commands::dispatch(&app, cmd, args, id) => result,
+            _ = closed(&socket) => return Ok(()),
+        }
     } else {
         commands::dispatch(&app, cmd, args, id).await
     };

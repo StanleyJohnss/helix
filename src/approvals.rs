@@ -271,11 +271,23 @@ pub fn revoke(db: &Connection, run: &str) -> Result<()> {
 /// Ending trust or changing it moves the project to another folder, so
 /// earlier decisions no longer describe what would run.
 pub fn revoke_project(db: &Connection, project: &str) -> Result<()> {
-    end(
+    let scope =
+        "run IN (SELECT r.id FROM runs r JOIN threads t ON t.id=r.thread WHERE t.project=?1)";
+    // The tasks go on, so one that waits for an answer must hear about it.
+    for row in rows(
         db,
-        "run IN (SELECT r.id FROM runs r JOIN threads t ON t.id=r.thread WHERE t.project=?1)",
-        project,
-    )
+        &format!("SELECT json_array(run,id) FROM approvals WHERE status='pending' AND {scope}"),
+        [project],
+    )? {
+        close(
+            db,
+            s(&row[0]),
+            s(&row[1]),
+            "revoked",
+            "The project's trust changed. Ask again if this is still needed.",
+        )?;
+    }
+    end(db, scope, project)
 }
 
 fn end(db: &Connection, scope: &str, id: &str) -> Result<()> {

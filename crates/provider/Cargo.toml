@@ -28,6 +28,9 @@ security-framework = "3.7"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSURL"] }
 
+[features]
+fixture = []
+
 [dev-dependencies]
 rsa = "0.9"
 rand = "0.8"

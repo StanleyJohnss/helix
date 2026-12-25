@@ -15,7 +15,7 @@ pub(crate) enum Repeat {
     Weekly,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Rule {
     pub date: Date,
     pub time: String,
@@ -75,6 +75,23 @@ pub fn next_local(text: &str, now: i64, zone: Option<&str>) -> Result<i64> {
 }
 
 impl Rule {
+    /// A one-time rule that has already passed, for a task without a time.
+    pub fn spent(zone: &str, now: i64) -> Result<Self> {
+        let day = named_zone(zone)?.to_datetime(Timestamp::from_second(now)?);
+        Ok(Self {
+            date: day.date(),
+            time: "00:00".into(),
+            repeat: Repeat::Once,
+            zone: zone.to_owned(),
+        })
+    }
+
+    /// The calendar day in this rule's zone.
+    pub fn day(&self, now: i64) -> Result<String> {
+        let local = named_zone(&self.zone)?.to_datetime(Timestamp::from_second(now)?);
+        Ok(local.date().to_string())
+    }
+
     /// Preserve the wall time and weekday using the system's IANA rules.
     pub fn first(&self, since: i64) -> Result<i64> {
         ensure!(self.date.year() > 0, "Choose a four-digit year.");

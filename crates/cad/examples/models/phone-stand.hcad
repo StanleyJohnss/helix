@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "units": "mm",
+  "title": "Phone stand",
+  "description": "A folding stand: the back rest turns on a pin and the lip has room for a charging cable.",
+  "params": {
+    "width": {"value": 72, "min": 50, "max": 110, "step": 1, "unit": "mm", "label": "Width", "group": "Size"},
+    "depth": {"value": 90, "min": 70, "max": 130, "step": 1, "unit": "mm", "label": "Foot depth", "group": "Size"},
+    "height": {"value": 100, "min": 60, "max": 150, "step": 1, "unit": "mm", "label": "Rest height", "group": "Size"},
+    "phone": {"value": 11, "min": 7, "max": 18, "step": 0.5, "unit": "mm", "label": "Phone thickness", "group": "Size"},
+    "wall": {"value": 5, "min": 3, "max": 8, "step": 0.5, "unit": "mm", "label": "Thickness", "group": "Size"},
+    "tilt": {"value": 68, "min": 45, "max": 85, "step": 1, "unit": "°", "label": "Tilt", "group": "Pose"},
+    "play": {"value": 0.5, "min": 0.2, "max": 0.8, "step": 0.05, "unit": "mm", "label": "Hinge clearance", "group": "Hinge"},
+    "pin": {"value": 5, "min": 3, "max": 7, "step": 0.5, "unit": "mm", "label": "Pin diameter", "group": "Hinge"},
+    "knuckle": "pin + 6",
+    "axis_z": "wall + knuckle / 2 + 0.5",
+    "ear": 12
+  },
+  "materials": {"phone": {"base": "glass", "name": "Phone", "color": "#2b2f38", "density": 1.8}},
+  "parts": [
+    {
+      "id": "foot", "name": "Foot", "material": "pla", "fixed": true,
+      "shape": {"op": "difference", "of": [
+        {"op": "union", "of": [
+          {"op": "fillet", "r": 1.2, "edges": "top", "of":
+            {"op": "fillet", "r": 8, "edges": "vertical", "of":
+              {"op": "box", "name": "foot", "size": ["width", "depth", "wall"], "at": [0, "depth / 2 - 25", 0]}}},
+          {"op": "mirror", "across": "x", "of":
+            {"op": "extrude", "name": "ear", "h": "ear", "rotate": [90, 0, 90], "at": ["width / 2 - ear - 4", 0, 0],
+             "sketch": {"op": "union", "of": [
+               {"op": "circle", "d": "knuckle", "at": [0, "axis_z"]},
+               {"op": "rect", "size": ["knuckle", "axis_z - wall + 1"], "at": [0, "(axis_z + wall - 1) / 2"]}]}}}
+        ]},
+        {"op": "cylinder", "name": "bore", "d": "pin + play", "h": "width + 2", "rotate": [0, 90, 0], "at": ["-width / 2 - 1", 0, "axis_z"]}
+      ]}
+    },
+    {
+      "id": "rest", "name": "Back rest", "material": "pla", "at": [0, 0, "axis_z"], "explode": [0, 0, 40],
+      "shape": {"op": "difference", "of": [
+        {"op": "union", "of": [
+          {"op": "extrude", "name": "rest", "h": "width - 2 * ear - 8 - 2 * play", "rotate": [90, 0, 90], "at": ["-(width / 2 - ear - 4 - play)", 0, 0],
+           "sketch": {"op": "union", "of": [
+             {"op": "circle", "d": "knuckle"},
+             {"op": "round", "r": "wall / 4", "inner": 2, "of": {"op": "polygon", "points": [
+               [0, "-knuckle / 2"], ["height", "-knuckle / 2"], ["height", "-knuckle / 2 + wall"], ["knuckle / 2 + wall + 2", "-knuckle / 2 + wall"],
+               ["knuckle / 2 + wall + 2", "-knuckle / 2 + wall + phone + 6"], ["knuckle / 2 + 2", "-knuckle / 2 + wall + phone + 6"],
+               ["knuckle / 2 + 2", "-knuckle / 2 + wall"], [0, "-knuckle / 2 + wall"]]}}]}}
+        ]},
+        {"op": "cylinder", "name": "bore", "d": "pin + play", "h": "width + 2", "rotate": [0, 90, 0], "at": ["-width / 2 - 1", 0, 0]},
+        {"op": "box", "name": "cable", "size": [14, "wall + 2", "phone + 10"], "at": [0, "knuckle / 2 + 2 + wall / 2", "-knuckle / 2 + wall"]},
+        {"op": "extrude", "name": "window", "h": 60, "at": [0, "(knuckle / 2 + wall + 2 + height) / 2", -30],
+         "sketch": {"op": "rect", "size": ["width / 2 - 14", "height - knuckle - wall - 25"], "r": 3}}
+      ]}
+    },
+    {
+      "id": "pin", "name": "Pin", "material": "steel", "bought": true, "at": ["-width / 2 + 4", 0, "axis_z"], "explode": [-60, 0, 0],
+      "shape": {"op": "chamfer", "size": 0.6, "edges": "all", "rotate": [0, 90, 0], "of": {"op": "cylinder", "d": "pin", "h": "width - 8"}}
+    },
+    {
+      "id": "phone", "name": "Phone", "material": "phone", "bought": true, "at": [0, "knuckle / 2 + wall + 2 + 75", "axis_z - knuckle / 2 + wall"], "explode": [0, 0, 90],
+      "shape": {"op": "fillet", "r": 2.2, "edges": ["top", "bottom"], "of":
+        {"op": "fillet", "r": 9, "edges": "vertical", "of": {"op": "box", "name": "phone", "size": [75, 150, "phone"]}}}
+    }
+  ],
+  "joints": [
+    {"id": "tilt", "type": "revolute", "parent": "foot", "child": "rest", "axis": [1, 0, 0], "limits": [0, 90], "value": "tilt", "friction": 400},
+    {"id": "pin", "type": "fixed", "parent": "foot", "child": "pin"},
+    {"id": "phone", "type": "fixed", "parent": "rest", "child": "phone"}
+  ],
+  "simulation": {"motion": {"seconds": 3, "pushes": [{"part": "rest", "at": [0, 0, 60], "impulse": [0, 0.05, 0]}]}}
+}

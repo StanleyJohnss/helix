@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import ScreenCaptureKit
 import SwiftUI
 
@@ -107,8 +108,46 @@ struct MacAccessChecks {
         try data.write(to: url, options: .atomic)
     }
 
+    private static func input() throws {
+        func layout(_ id: String) throws -> Data {
+            let filter = [kTISPropertyInputSourceID as String: "com.apple.keylayout." + id] as CFDictionary
+            guard let sources = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
+                  let source = sources.first, let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)
+                else { throw HelixBrowserError("No keyboard layout " + id) }
+            return Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+        }
+        for (ids, name, held, code, added) in [
+            (["US"], "a", .maskCommand, kVK_ANSI_A, []), (["French"], "a", .maskCommand, kVK_ANSI_Q, []),
+            (["French"], "z", .maskCommand, kVK_ANSI_W, []), (["German"], "z", .maskCommand, kVK_ANSI_Y, []),
+            (["DVORAK-QWERTYCMD"], "c", .maskCommand, kVK_ANSI_C, []), (["DVORAK-QWERTYCMD"], "c", [], kVK_ANSI_I, []),
+            (["French"], ".", .maskCommand, kVK_ANSI_Comma, .maskShift),
+            (["German"], "[", .maskCommand, kVK_ANSI_5, .maskAlternate),
+            (["German"], "'", .maskCommand, kVK_ANSI_Backslash, .maskShift),
+            (["Russian", "US"], "a", [], kVK_ANSI_A, []), (["RussianWin", "US"], "d", .maskControl, kVK_ANSI_D, [])
+        ] as [([String], String, CGEventFlags, Int, CGEventFlags)] {
+            let found = try HelixMacEvents.code(for: name, in: ids.map(layout), flags: held)
+            try require(found?.code == CGKeyCode(code) && found?.flags == held.union(added),
+                        "\(name) presses the wrong key in the \(ids[0]) layout")
+        }
+        try require(HelixMacEvents.code(for: "a", in: [layout("Russian")], flags: []) == nil, "A key was read from the wrong layout")
+
+        // 300 points of a document 20,000 points high in a 200 point view.
+        let next = HelixMacControl.scrolled(0.5, by: 300, content: 20_200, visible: 200)
+        try require(next == 0.515 && HelixMacControl.scrolled(0, by: 300, content: 100, visible: 200) == nil &&
+                    HelixMacControl.scrolled(0.99, by: 900, content: 20_200, visible: 200) == 1,
+                    "Scrolling did not move by the requested distance")
+
+        let parents = ["window": "app", "header": "window", "button": "header", "list": "window", "field": "list", "text": "field"]
+        func separate(_ hit: String) -> Bool { HelixMacControl.separate(hit, "field", in: "window") { parents[$0] } }
+        try require(separate("button") && separate("header"), "A control under a header counted as visible")
+        try require(!separate("text") && !separate("field") && !separate("window") && !separate("app") && !separate("orphan"),
+                    "A visible control counted as covered")
+        print("Verified locally — keyboard layouts, scroll distance and covered controls")
+    }
+
     static func main() async throws {
         try await screenOnly()
+        try input()
         let settings = Probe()
         let afterGrant = HelixMacAccess(accessibility: { settings.trusted }, preflight: settings.query, verifyWindows: {
             settings.checks += 1

@@ -52,7 +52,8 @@ pub fn run(source: &str) -> Result<()> {
             let operation = Function::new(ctx.clone(), move |context: Ctx<'_>, input: String| {
                 let execute = || -> Result<String> {
                     if let Some(socket) = socket.borrow_mut().as_mut() {
-                        let reply = call(Some(socket), r#"{"local":true}"#)?;
+                        let request = serde_json::json!({"local":[name, input]});
+                        let reply = call(Some(socket), &request.to_string())?;
                         let (ok,error): (bool,String) = serde_json::from_str(&reply)?;
                         ensure!(ok, "{error}");
                     }
@@ -66,7 +67,11 @@ pub fn run(source: &str) -> Result<()> {
             call(socket.borrow_mut().as_mut(), &request).map_err(|e| Exception::throw_message(&context, &format!("{e:#}")))
         }))?;
         globals.set("dispatchTool", dispatch)?;
-        globals.set("writeLine", Function::new(ctx.clone(), |line: String| println!("{line}"))?)?;
+        // Output may hold half of a character, for example after slice().
+        globals.set("writeLine", Function::new(ctx.clone(), |line: rquickjs::String<'_>| -> rquickjs::Result<()> {
+            println!("{}", line.to_string_lossy()?);
+            Ok(())
+        })?)?;
         ctx.eval::<(), _>(r#"
             ((dispatch) => {
                 function call(name, args) {

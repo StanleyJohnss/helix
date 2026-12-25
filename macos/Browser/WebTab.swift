@@ -53,6 +53,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     @Published private(set) var saved: URL?
     /// Whether the page itself is a PDF.
     @Published private(set) var pdf = false
+    private var shownPDF = false
     private var opening: WKDownload?
     var openFile: ((URL) -> Void)?
     weak var addressArea: NSView?
@@ -63,6 +64,10 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     @Published private(set) var address = ""
     @Published private(set) var loading = false
     @Published private(set) var failure: String?
+    /// The address that did not load. WebKit forgets it.
+    @Published private(set) var failed: URL?
+    /// The last navigation continued as a download, so the page stays.
+    @Published private(set) var downloaded = false
     @Published private(set) var back = false
     @Published private(set) var forward = false
 
@@ -121,9 +126,18 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         web.publisher(for: \.canGoForward).removeDuplicates().assign(to: &$forward)
     }
 
+    /// The address to show and to reload.
+    var shown: String { failed?.absoluteString ?? address }
+
     func load(_ url: URL) {
         if failure != nil { failure = nil }
+        if failed != nil { failed = nil }
+        if downloaded { downloaded = false }
         web.load(URLRequest(url: url, timeoutInterval: 30))
+    }
+
+    func reload() {
+        if let failed { load(failed) } else { web.reload() }
     }
 
     func dismissPicker() { picker?.cancel(nil) }
@@ -197,11 +211,22 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         if response.isForMainFrame && !mayNavigate(response.response.url) { decisionHandler(.cancel); return }
-        if response.isForMainFrame { pdf = response.response.mimeType == "application/pdf" }
         let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
         if !response.canShowMIMEType || disposition?.lowercased().hasPrefix("attachment") == true {
+            if response.isForMainFrame { downloaded = true }
             decisionHandler(response.isForMainFrame ? .download : .cancel)
-        } else { decisionHandler(.allow) }
+        } else {
+            if response.isForMainFrame { pdf = response.response.mimeType == "application/pdf" }
+            decisionHandler(.allow)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { shownPDF = pdf }
+
+    /// A download or a stopped load leaves the open page in place.
+    private func stayed() {
+        pdf = shownPDF
+        marks.apply()
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
@@ -284,6 +309,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         self.navigation = UUID()
         marks.reset()
         if failure != nil { failure = nil }
+        if failed != nil { failed = nil }
+        if downloaded { downloaded = false }
         if activeDownload == nil && !transfer.isEmpty { transfer = "" }
         saved = nil
         pdf = false
@@ -299,7 +326,16 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     private func webViewDidFail(_ error: Error) {
-        if (error as NSError).code != NSURLErrorCancelled { failure = "Couldn’t load this page. Check the address or your connection." }
+        let error = error as NSError
+        guard error.code != NSURLErrorCancelled else {
+            if !web.isLoading { stayed() }
+            return
+        }
+        // WebKit ends the navigation with "Frame load interrupted" when it
+        // hands the response over to a download.
+        if downloaded && error.domain == "WebKitErrorDomain" && error.code == 102 { return stayed() }
+        failure = "Couldn’t load this page. Check the address or your connection."
+        failed = (error.userInfo[NSURLErrorFailingURLErrorKey] as? URL).flatMap { HelixBrowserSafety.webURL($0.absoluteString) }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -379,6 +415,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         defer { if pendingScript == id { pendingScript = nil } }
         let source = """
         if (location.origin !== expectedOrigin) throw new Error("The selected page changed.");
+        // JSON.stringify escapes half of a character, and Foundation refuses that escape.
+        const encoded = reply => JSON.stringify(reply).replace(/\\\\(?:u(d[89a-f]..)|.)/g,
+            (escape, half) => half ? "\\uFFFD" : escape);
         const controller = new AbortController();
         const cancel = () => controller.abort();
         window.addEventListener(cancelEvent, cancel, {once: true});
@@ -389,9 +428,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                 \(body)
             })(args, controller.signal);
             const value = await Promise.race([operation, cancelled]);
-            return JSON.stringify({ok: true, value: value ?? null});
+            return encoded({ok: true, value: value ?? null});
         } catch (error) {
-            return JSON.stringify({ok: false, error: String(error)});
+            return encoded({ok: false, error: String(error)});
         } finally {
             window.removeEventListener(cancelEvent, cancel);
         }

@@ -34,6 +34,7 @@ struct HelixRestartState: Codable {
     let activityVisible: Bool?
     let drafts: [String: Draft]
     let answers: [String: [String: HelixReply]]
+    var notes: [String: HelixNoteDraft.Saved]? = nil
 
     private static func file(_ root: URL) -> URL { root.appendingPathComponent("ui-restart.json") }
 

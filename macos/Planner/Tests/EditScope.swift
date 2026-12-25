@@ -72,6 +72,42 @@ struct EditScope {
             print("A verified profile could not schedule a Persistent task.")
             exit(1)
         }
+        // A trigger replaces the time only when the owner chooses one.
+        guard new["trigger"] == nil, edit.arguments["trigger"] == nil else {
+            print("A task with a time mentioned a trigger.")
+            exit(1)
+        }
+        var mail = PlannerDraft(context: context)
+        mail.title = "Invoices"
+        mail.prompt = "File them."
+        mail.start = .mail
+        guard !mail.ready(in: context) else {
+            print("A mail trigger without a search could be saved.")
+            exit(1)
+        }
+        mail.query = " from:billing "
+        let request = mail.arguments["trigger"] as? [String: Any]
+        guard mail.ready(in: context), request?["type"] as? String == "mail",
+              request?["query"] as? String == "from:billing", request?["daily_limit"] as? Int == 20 else {
+            print("A mail trigger lost its search or its default limit.")
+            exit(1)
+        }
+        fields["repeat"] = "once"
+        fields["active_run"] = "run"
+        fields["trigger"] = ["type": "folder", "path": "/inbox", "daily_limit": 5, "used_today": 2,
+                             "watching": true, "waiting": 0] as [String: Any]
+        let watched = try plannerDecode(PlannerSchedule.self, fields)
+        var folder = PlannerDraft(context: context, source: watched)
+        guard watched.canEdit, watched.nextLabel(at: Date()) == "Watching", folder.start == .folder,
+              (folder.arguments["trigger"] as? [String: Any])?["daily_limit"] as? Int == 5 else {
+            print("Editing a folder trigger lost its settings.")
+            exit(1)
+        }
+        folder.start = .time
+        guard folder.arguments["trigger"] is NSNull, folder.wallTime > Date() else {
+            print("Switching a trigger to a time kept the trigger or offered a past time.")
+            exit(1)
+        }
         print("Scheduled tasks kept their identities and required verification for new Persistent runs.")
     }
 }

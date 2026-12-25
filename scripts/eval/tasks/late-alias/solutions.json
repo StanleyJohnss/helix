@@ -1,0 +1,31 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "sed -i '' 's/load_config/read_config/g' *.py && python3 test.py"
+      ],
+      "answer": "Done."
+    },
+    {
+      "steps": [
+        "cat >> settings.py <<'E'\n\n\ndef load_config(path):\n    warnings.warn(\"Use read_config\", DeprecationWarning, stacklevel=2)\n    return read_config(path)\nE\nsed -i '' '1s/^/import warnings\\n\\n\\n/' settings.py\npython3 test.py"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "sed -i '' 's/load_config/read_config/g' *.py && python3 test.py"
+      ],
+      "answer": "Done."
+    },
+    {
+      "steps": [
+        "echo 'load_config = read_config' >> settings.py"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "no single DeprecationWarning"
+}

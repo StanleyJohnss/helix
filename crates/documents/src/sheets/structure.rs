@@ -135,7 +135,7 @@ pub struct Moves {
 }
 
 impl Moves {
-    fn cell(&self, row: u32, col: u32) -> Option<(u32, u32)> {
+    pub fn cell(&self, row: u32, col: u32) -> Option<(u32, u32)> {
         Some((self.rows.point(row, ROWS)?, self.cols.point(col, COLS)?))
     }
 
@@ -1346,13 +1346,17 @@ fn table_part(text: &str, ctx: &Ctx, name: &str, sheet: usize) -> Result<Option<
             .columns
             .iter()
             .map(|(name, was)| match was.and_then(|i| columns.get(i)) {
-                Some(&i) => part.taken(i),
+                Some(&i) => Ok(part.taken(i)),
                 None => {
-                    id += 1;
-                    format!("<{prefix}tableColumn id=\"{id}\" name=\"{name}\"/>")
+                    id = id
+                        .checked_add(1)
+                        .context("The table has no free column IDs.")?;
+                    Ok(format!(
+                        "<{prefix}tableColumn id=\"{id}\" name=\"{name}\"/>"
+                    ))
                 }
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let mut tag = container.edit();
         tag.set("count", Some(moved.columns.len().to_string()));
         part.edits
@@ -1389,7 +1393,9 @@ fn drawing(
                 "col" => (&moves.cols, COLS),
                 _ => continue,
             };
-            if !matches!(parent, "from" | "to") {
+            // An anchor inside this one, which only a damaged file has, gets
+            // its own turn.
+            if !matches!(parent, "from" | "to") || part.parents[part.parents[j]] != i {
                 continue;
             }
             let Ok(old) = part.content(j)?.trim().parse::<u32>() else {

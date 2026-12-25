@@ -7,7 +7,8 @@ import AppKit
         keyboard()
         markedText()
         prompts()
-        print("Passed the slash list: parsing, order, keys, Esc, marked text and prompt arguments")
+        review()
+        print("Passed the slash list: parsing, order, keys, Esc, marked text, prompt arguments and the review request")
     }
 
     static func parsing() {
@@ -112,6 +113,31 @@ import AppKit
         precondition(!view.hasMarkedText())
         update()
         precondition(state.query?.query == "rev" && state.selected == 0)
+    }
+
+    static func review() {
+        for good in ["", "main", "origin/feat/é_1", "v1.2.0", "HEAD~2", "a1b2c3d^"] {
+            precondition(HelixReviewRequest.validRevision(good), good)
+        }
+        for bad in ["-x", "--output=a", "a b", "a;b", "$(a)", "`a`", "a|b", "a\nb", "a'b"] {
+            precondition(!HelixReviewRequest.validRevision(bad), bad)
+        }
+        func quoted(_ text: String) -> [String] { text.split(separator: "\n").filter { $0.hasPrefix("> ") }.map(String.init) }
+        let plain = HelixReviewRequest.text(.uncommitted)
+        precondition(plain.contains("git diff HEAD") && quoted(plain).count == 2)
+        precondition(HelixReviewRequest.text(.branch).contains("the repository’s default branch"))
+        precondition(HelixReviewRequest.text(.branch, revision: "dev").contains("`git diff dev...HEAD`"))
+        precondition(HelixReviewRequest.text(.commit).contains("`git show --diff-merges=first-parent HEAD`"))
+        // The agent sees only the quoted task, so it has to name everything.
+        let task = quoted(HelixReviewRequest.text(.commit, revision: "a1b2", folder: "/tmp/api", focus: " locks "))
+        precondition(task.count == 3 && task[0].contains("first-parent a1b2`") && task[0].contains("`/tmp/api`"))
+        precondition(task[2].hasSuffix(": locks"))
+        // Working copies live under Application Support, so the link must
+        // survive a space.
+        let link = plain.components(separatedBy: "`").first { $0.hasPrefix("[src/") }!
+            .replacingOccurrences(of: "/full/path", with: "/Application Support/é (1")
+        let parsed = try! AttributedString(markdown: link)
+        precondition(parsed.runs.contains { $0.link?.path == "/Application Support/é (1/src/name.rs:12" }, link)
     }
 
     static func prompts() {

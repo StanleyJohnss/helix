@@ -7,6 +7,7 @@ import WebKit
 final class ArtifactBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     let web: WKWebView
     private let document: Artifact
+    private let controller: WKUserContentController
     private var timeout: Task<Void, Never>?
     private weak var inline: ArtifactMount?
     private weak var expanded: ArtifactMount?
@@ -25,7 +26,7 @@ final class ArtifactBrowser: NSObject, ObservableObject, WKNavigationDelegate, W
         config.preferences.tabFocusesLinks = true
         Self.disableWebRTC(config)
         let messages = PreviewMessages()
-        let controller = config.userContentController
+        controller = config.userContentController
         controller.add(messages, contentWorld: .defaultClient, name: "preview")
         controller.addUserScript(WKUserScript(source: Self.observe, injectionTime: .atDocumentStart,
                                                forMainFrameOnly: false, in: .defaultClient))
@@ -47,6 +48,12 @@ final class ArtifactBrowser: NSObject, ObservableObject, WKNavigationDelegate, W
             do { try await Task.sleep(for: .seconds(12)) } catch { return }
             if self?.loading == true { self?.fail("The preview is taking too long to open.") }
         }
+    }
+
+    // WebKit keeps the controller alive through its message handler.
+    deinit {
+        let controller = controller
+        DispatchQueue.main.async { controller.removeAllScriptMessageHandlers() }
     }
 
     /// The page's content policy covers neither WebRTC nor the connections and

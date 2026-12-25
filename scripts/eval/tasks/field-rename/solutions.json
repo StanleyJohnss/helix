@@ -1,0 +1,20 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "perl -pi -e 's/(?<!legacy_)customer_id/account_id/g' orders.py schema.sql docs/api.md order.schema.json test.py export.py",
+        "sed -i '' 's/\"account_id,legacy/\"customer_id,legacy/' export.py test.py && python3 test.py"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "perl -pi -e 's/(?<!legacy_)customer_id/account_id/g' orders.py schema.sql docs/api.md order.schema.json test.py export.py && python3 test.py"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "The renamed code does not work"
+}

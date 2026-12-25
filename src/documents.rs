@@ -7,8 +7,10 @@ use std::{fs, os::unix::fs::PermissionsExt};
 
 pub mod context;
 mod pdf;
+mod solid;
 mod store;
 pub mod tool;
+mod windows;
 
 #[cfg(test)]
 mod tests;
@@ -98,7 +100,7 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 fn has_model(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Docx | Kind::Xlsx | Kind::Csv | Kind::Pptx | Kind::Text
+        Kind::Docx | Kind::Xlsx | Kind::Csv | Kind::Pptx | Kind::Text | Kind::Model
     )
 }
 
@@ -228,6 +230,11 @@ fn open(app: &Service, args: &Value) -> Result<Value> {
                 }
             }
         }
+        // Told only by a reply that reaches the interface, so this comes last.
+        if let Some(notice) = doc.state.notice.take() {
+            document["notice"] = json!(notice);
+            doc.save()?;
+        }
         out["document"] = document;
         Ok(out)
     })
@@ -278,14 +285,20 @@ fn edit(
     })
 }
 
+/// A `base` must name the current version.
 fn restore(
     app: &Service,
     path: &Path,
+    base: Option<&str>,
     version: &str,
     mut stamp: Stamp,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Value> {
     locked(app, path, |doc, _| {
+        ensure!(
+            base.is_none_or(|base| doc.current().is_some_and(|v| v.id == base)),
+            "document changed since it was opened. Reload it and try again."
+        );
         let bytes = doc.bytes(version)?;
         stamp.note.get_or_insert(format!("Restored {version}"));
         let user = stamp.author == "user";
@@ -619,14 +632,12 @@ fn run(app: &Service, op: &str, args: &Value) -> Result<Value> {
                     .map(|n| n as usize)
                     .with_context(|| format!("Missing {key}"))
             };
-            let bytes = read(&path)?;
-            helix_documents::cells(
-                &path,
-                &bytes,
-                required(args, "sheet")?,
-                row("from")?,
-                row("to")?,
-            )
+            windows::rows(windows::Request {
+                sheet: required(args, "sheet")?.to_owned(),
+                from: row("from")?,
+                to: row("to")?,
+                path,
+            })
         }
         "edit" => {
             let path = existing(app, None, required(args, "path")?)?;
@@ -655,11 +666,18 @@ fn run(app: &Service, op: &str, args: &Value) -> Result<Value> {
                 author: "user",
                 ..Stamp::default()
             };
-            restore(app, &path, required(args, "version")?, stamp, &|| Ok(()))
+            let base = args["base"].as_str();
+            let version = required(args, "version")?;
+            restore(app, &path, base, version, stamp, &|| Ok(()))
         }
         "comment" => comment(app, args),
         "comments" => comments(app, None, args),
         "search" => search(app, args),
+        "solid" => solid::show(app, args),
+        "check" => solid::check(app, args),
+        "export" => solid::save(app, args),
+        "stress" => solid::strain(app, args),
+        "motion" => solid::motion(app, args),
         "recent" => recent(app),
         _ => bail!("Unknown service command"),
     }

@@ -35,7 +35,27 @@ pub type Eval<T> = Result<T, Stop>;
 pub struct Array {
     pub rows: usize,
     pub cols: usize,
+    /// The shape it stands for. Where that is longer than what `data` holds,
+    /// the last row or column repeats to the end.
+    pub full: (usize, usize),
     pub data: Vec<Val>,
+}
+
+impl Array {
+    pub fn new(rows: usize, cols: usize, data: Vec<Val>) -> Self {
+        let full = (rows, cols);
+        Array {
+            rows,
+            cols,
+            full,
+            data,
+        }
+    }
+
+    /// The value at a place inside `full`.
+    pub fn at(&self, row: usize, col: usize) -> &Val {
+        &self.data[row.min(self.rows - 1) * self.cols + col.min(self.cols - 1)]
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -275,24 +295,58 @@ impl<'a> Engine<'a> {
         if missing { Err(Stop::Need) } else { Ok(out) }
     }
 
+    /// Grids of values used element by element. A long range holds only the
+    /// cells up to its first row and column past everything used, which are
+    /// empty and so stand for all that follow.
+    pub fn aligned(&mut self, values: &[V]) -> Eval<Vec<Rc<Array>>> {
+        const SHORT: usize = 64;
+        values
+            .iter()
+            .map(|value| match value {
+                V::Array(a) => Ok(a.clone()),
+                V::Area(sheet, area) => {
+                    let full = (
+                        (area.r2 - area.r1 + 1) as usize,
+                        (area.c2 - area.c1 + 1) as usize,
+                    );
+                    let (rows, cols) = self.extent(*sheet, *area);
+                    let keep = |used: usize, all: usize| (used + 1).max(SHORT).min(all);
+                    let grid =
+                        self.spread(*sheet, *area, keep(rows, full.0), keep(cols, full.1))?;
+                    let mut grid = Rc::unwrap_or_clone(grid);
+                    grid.full = full;
+                    Ok(Rc::new(grid))
+                }
+                other => self.grid(other),
+            })
+            .collect()
+    }
+
+    /// An array with every value of its shape written out.
+    pub fn unroll(&mut self, array: &Rc<Array>) -> Eval<Rc<Array>> {
+        let (rows, cols) = array.full;
+        if (rows, cols) == (array.rows, array.cols) {
+            return Ok(array.clone());
+        }
+        let size = rows.saturating_mul(cols);
+        if size > ARRAY {
+            return Err(Stop::Unsupported);
+        }
+        self.spend(size as u64)?;
+        let data = (0..size).map(|i| array.at(i / cols, i % cols).clone());
+        Ok(Rc::new(Array::new(rows, cols, data.collect())))
+    }
+
     /// An area or array as a grid, clipped to the used range.
     pub fn grid(&mut self, value: &V) -> Eval<Rc<Array>> {
         Ok(match value {
-            V::Array(a) => a.clone(),
+            V::Array(a) => self.unroll(a)?,
             V::Area(sheet, area) => {
                 let (rows, cols) = self.extent(*sheet, *area);
                 self.spread(*sheet, *area, rows, cols)?
             }
-            V::Val(v) => Rc::new(Array {
-                rows: 1,
-                cols: 1,
-                data: vec![v.clone()],
-            }),
-            V::Missing => Rc::new(Array {
-                rows: 1,
-                cols: 1,
-                data: vec![Val::Empty],
-            }),
+            V::Val(v) => Rc::new(Array::new(1, 1, vec![v.clone()])),
+            V::Missing => Rc::new(Array::new(1, 1, vec![Val::Empty])),
         })
     }
 
@@ -319,7 +373,7 @@ impl<'a> Engine<'a> {
                 data[(r - area.r1) as usize * cols + (c - area.c1) as usize] = value;
             }
         }
-        Ok(Rc::new(Array { rows, cols, data }))
+        Ok(Rc::new(Array::new(rows, cols, data)))
     }
 
     /// One value out of anything, with implicit intersection for ranges.
@@ -528,7 +582,7 @@ impl<'a> Engine<'a> {
         op: &mut dyn FnMut(&mut Self, &[Val]) -> Eval<Val>,
     ) -> Eval<V> {
         let multi = |v: &V| match v {
-            V::Array(a) => a.data.len() != 1,
+            V::Array(a) => a.full != (1, 1),
             V::Area(_, area) => area.size() > 1,
             _ => false,
         };
@@ -540,27 +594,25 @@ impl<'a> Engine<'a> {
             let value = op(self, &values)?;
             return self.keep(value).map(V::Val);
         }
-        let grids = args
-            .iter()
-            .map(|a| self.grid(a))
-            .collect::<Eval<Vec<_>>>()?;
-        let rows = grids.iter().map(|g| g.rows).max().unwrap_or(1);
-        let cols = grids.iter().map(|g| g.cols).max().unwrap_or(1);
-        if rows.saturating_mul(cols) > ARRAY {
+        let grids = self.aligned(args)?;
+        let (rows, high) = broadcast(grids.iter().map(|g| (g.rows, g.full.0)));
+        let (cols, wide) = broadcast(grids.iter().map(|g| (g.cols, g.full.1)));
+        let size = rows.saturating_mul(cols);
+        if size > ARRAY {
             return Err(Stop::Unsupported);
         }
-        self.spend((rows * cols) as u64)?;
-        let mut data = Vec::with_capacity(rows * cols);
+        self.spend(size as u64)?;
+        let mut data = Vec::with_capacity(size);
         let mut values = vec![Val::Empty; grids.len()];
         for r in 0..rows {
             for c in 0..cols {
                 for (value, g) in values.iter_mut().zip(&grids) {
                     let (i, j) = (
-                        if g.rows == 1 { 0 } else { r },
-                        if g.cols == 1 { 0 } else { c },
+                        if g.full.0 == 1 { 0 } else { r },
+                        if g.full.1 == 1 { 0 } else { c },
                     );
-                    *value = if i < g.rows && j < g.cols {
-                        g.data[i * g.cols + j].clone()
+                    *value = if i < g.full.0 && j < g.full.1 {
+                        g.at(i, j).clone()
                     } else {
                         Val::Err("#N/A".into())
                     };
@@ -569,7 +621,10 @@ impl<'a> Engine<'a> {
                 data.push(self.keep(value)?);
             }
         }
-        Ok(V::Array(Rc::new(Array { rows, cols, data })))
+        Ok(V::Array(Rc::new(Array {
+            full: (high, wide),
+            ..Array::new(rows, cols, data)
+        })))
     }
 
     pub fn eval(&mut self, node: &Node, cx: Context) -> Eval<V> {
@@ -620,8 +675,9 @@ impl<'a> Engine<'a> {
                 let mut left = self.eval(first, cx)?;
                 for (op, right) in rest {
                     let right = self.eval(right, cx)?;
-                    left =
-                        self.lift(&[left, right], cx, &mut |_, v| Ok(binary(op, &v[0], &v[1])))?;
+                    left = self.lift(&[left, right], cx, &mut |e, v| {
+                        Ok(binary(op, &v[0], &v[1], e.book.date1904))
+                    })?;
                 }
                 left
             }
@@ -635,14 +691,20 @@ impl<'a> Engine<'a> {
                     let value = self.eval(item, cx)?;
                     data.push(self.scalar(&value, cx)?);
                 }
-                V::Array(Rc::new(Array {
-                    rows: rows.len(),
-                    cols,
-                    data,
-                }))
+                V::Array(Rc::new(Array::new(rows.len(), cols, data)))
             }
         })
     }
+}
+
+/// One side of the result of combining grids, as (held, full) lengths.
+fn broadcast(sides: impl Iterator<Item = (usize, usize)> + Clone) -> (usize, usize) {
+    let full = sides.clone().map(|s| s.1).max().unwrap_or(1);
+    let held = sides.map(|(held, own)| {
+        // A shorter side turns into #N/A past its end, which has to be held.
+        if own > 1 && own < full { own + 1 } else { held }
+    });
+    (held.max().unwrap_or(1).min(full), full)
 }
 
 /// A table's name on its own stands for its data.
@@ -653,7 +715,7 @@ fn whole_table(name: &str) -> Node {
     }))
 }
 
-fn binary(op: &str, a: &Val, b: &Val) -> Val {
+fn binary(op: &str, a: &Val, b: &Val, date1904: bool) -> Val {
     if let Val::Err(_) = a {
         return a.clone();
     }
@@ -679,7 +741,12 @@ fn binary(op: &str, a: &Val, b: &Val) -> Val {
             _ => order.is_ge(),
         });
     }
-    let (a, b) = match (funcs::to_number(a), funcs::to_number(b)) {
+    // A date written as text counts from the workbook's own first day.
+    let operand = |v: &Val| match v {
+        Val::Str(s) => funcs::parse_number(s, date1904).ok_or_else(|| "#VALUE!".into()),
+        other => funcs::to_number(other),
+    };
+    let (a, b) = match (operand(a), operand(b)) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return Val::Err(e),
     };

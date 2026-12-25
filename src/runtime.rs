@@ -26,6 +26,48 @@ pub async fn dispatch(app: App) {
 
 const MAX_RUNNING: usize = 8;
 
+/// Store the end of finished work. A full disk or another storage error can
+/// pass, and without this row nothing would pick the work up again before a
+/// restart. Other errors repeat every time, so they are returned.
+pub async fn settle<T>(
+    app: &Service,
+    mut change: impl FnMut(&Connection) -> Result<T>,
+) -> Result<T> {
+    let mut delay = Duration::from_millis(100);
+    loop {
+        match app.transaction(&mut change) {
+            Err(error) if storage_failure(&error) && !app.shutdown.is_cancelled() => {
+                eprintln!("Unable to save finished work, trying again: {error}");
+                tokio::select! {
+                    _ = app.shutdown.cancelled() => {},
+                    _ = tokio::time::sleep(delay) => {},
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn storage_failure(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::*;
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<rusqlite::Error>()?.sqlite_error_code())
+        .any(|code| {
+            matches!(
+                code,
+                DiskFull
+                    | SystemIoFailure
+                    | DatabaseBusy
+                    | DatabaseLocked
+                    | ReadOnly
+                    | CannotOpen
+                    | OutOfMemory
+            )
+        })
+}
+
 fn claim(app: &App) -> Result<()> {
     let ready = app.transaction(|db| {
         let mut selected = vec![];
@@ -94,7 +136,7 @@ fn claim(app: &App) -> Result<()> {
                 && !token.is_cancelled()
             {
                 let message = clip(&error.to_string(), 2048);
-                let _ = app.transaction(|db| {
+                let _ = settle(&app, |db| {
                     let run = Run::get(db, &id)?;
                     if run.status == "running" {
                         finish(db, &id, "failed", Some(&message))?;
@@ -107,7 +149,8 @@ fn claim(app: &App) -> Result<()> {
                         }
                     }
                     Ok(())
-                });
+                })
+                .await;
             }
             if find(&app.db.lock(), "SELECT status FROM runs WHERE id=?", [&id])
                 .ok()
@@ -341,6 +384,7 @@ impl Outage {
 async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
     let mut repeats = Repeats::default();
     let mut outage = Outage::default();
+    let mut prepared = false;
     loop {
         if cancel.is_cancelled() {
             return Ok(());
@@ -387,6 +431,13 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
             r.turns < r.budget,
             "The run reached its request budget. Review the activity before continuing."
         );
+        if r.turns == 0 && !std::mem::replace(&mut prepared, true) {
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                result = guidance::capture_nested(app, &r) => result?,
+            }
+            continue;
+        }
         let turn = uuid();
         let response = match inference::respond(app, &r, &turn, None, cancel).await {
             Ok(response) => response,
@@ -404,6 +455,9 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 {
                     continue;
                 }
+                if app.transaction(|db| fit::make_room(app, db, &r, &turn, &error))? {
+                    continue;
+                }
                 let Some(kind) = helix_provider::interruption(&error) else {
                     return Err(error);
                 };
@@ -418,7 +472,11 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                             db,
                             id,
                             "status",
-                            "Connection to ChatGPT lost. Helix keeps trying.",
+                            if kind == helix_provider::Interruption::Midway {
+                                "ChatGPT stopped partway. Helix tries again."
+                            } else {
+                                "Connection to ChatGPT lost. Helix keeps trying."
+                            },
                             json!({"phase":"offline","error":detail}),
                         )
                     })?;
@@ -443,8 +501,9 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
         }
         app.transaction(|db| {
             let state = Run::get(db, &r.id)?;
+            // The owner may have paused, or paused and resumed, meanwhile.
             if state.revision != r.revision
-                || !matches!(state.status.as_str(), "running" | "paused")
+                || !matches!(state.status.as_str(), "running" | "paused" | "ready")
             {
                 return Ok(());
             }
@@ -456,6 +515,7 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 "No usable output from ChatGPT"
             );
             inference::record(db, &r, &turn, &response, false)?;
+            keep_long_answer(db, &r, &app.root)?;
             db.execute(
                 "INSERT INTO turns VALUES(?,?,?,?)",
                 params![turn, id, r.revision, response["output"].to_string()],
@@ -558,12 +618,29 @@ async fn execute_turn(
             Value::Null
         };
         let mut selected = String::new();
-        let result = match name {
-            media::READ | media::METADATA => media::read(app, r, &parsed, cancel).await,
-            _ => {
-                tools::execute_with_preview(app, r, id, name, parsed, cancel, Some(&mut selected))
-                    .await
+        let mut after = hooks::select_after(app, r, id, name)?;
+        let hooked = (!after.is_empty()).then(|| parsed.clone());
+        let result = match hooks::before(app, r, id, name, &parsed, cancel).await {
+            Err(blocked) => {
+                // Nothing ran, so nothing comes after it.
+                after.clear();
+                Err(blocked)
             }
+            Ok(()) => match name {
+                media::READ | media::METADATA => media::read(app, r, &parsed, cancel).await,
+                _ => {
+                    tools::execute_with_preview(
+                        app,
+                        r,
+                        id,
+                        name,
+                        parsed,
+                        cancel,
+                        Some(&mut selected),
+                    )
+                    .await
+                }
+            },
         };
         let mut data = match result {
             Ok(value) => value,
@@ -599,8 +676,11 @@ async fn execute_turn(
                 "UPDATE calls SET status=?,result=? WHERE id=?",
                 params![status, data.to_string(), id],
             )?;
-            Ok(())
+            hooks::queue_after(db, r, id, &after)
         })?;
+        if let Some(args) = hooked {
+            hooks::after(app, r, id, (name, &args, &data), &after, cancel).await;
+        }
     }
     if cancel.is_cancelled() {
         return Ok(false);
@@ -663,17 +743,69 @@ async fn execute_turn(
     })
 }
 
+/// An agent's result carries the start of its last answer. Archive a longer one
+/// as a file, which its parent can read however the agent ends.
+fn keep_long_answer(db: &Connection, r: &Run, root: &Path) -> Result<()> {
+    if r.parent.is_some()
+        && let Some((answer, key)) = store::last_answer(db, &r.id)?
+        && answer.len() > store::SUMMARY
+    {
+        r.history(db, root)
+            .archive_bytes(&key, answer.as_bytes(), "answer", false)?;
+    }
+    Ok(())
+}
+
 struct TurnResults {
     results: Vec<Value>,
     observed: Vec<Observation>,
     wait_note: Option<String>,
 }
 
+/// Drop the whitespace between JSON tokens. Everything else stays as sent.
+fn minified(json: &str) -> String {
+    let (mut quoted, mut escaped) = (false, false);
+    json.chars()
+        .filter(|&c| {
+            if quoted {
+                quoted = escaped || c != '"';
+                escaped = !escaped && c == '\\';
+                return true;
+            }
+            quoted = c == '"';
+            !c.is_ascii_whitespace()
+        })
+        .collect()
+}
+
+/// MCP servers repeat structured content as text for older clients. Replay
+/// needs one copy. Keep the text: parsing has already sorted the keys of the
+/// other one and rounded its numbers. The timeline and scripts use the result
+/// before this.
+fn single_copy(result: &mut Value) {
+    const SAME: &str = "[Same as text]";
+    let data = &result["structuredContent"];
+    if data.is_null() || data.to_string().len() <= SAME.len() + 2 {
+        return;
+    }
+    let Some((index, text)) = result["text"].as_array().and_then(|parts| {
+        parts.iter().enumerate().find_map(|(index, part)| {
+            let copy: Value = serde_json::from_str(part.as_str()?).ok()?;
+            (copy == *data).then(|| (index, minified(s(part))))
+        })
+    }) else {
+        return;
+    };
+    result["text"][index] = text.into();
+    result["structuredContent"] = SAME.into();
+}
+
 fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
     // Read one result directly from SQLite. Wrapping an image in json_array
     // first would reparse and reserialize its entire base64 payload.
-    let mut statement = db
-        .prepare_cached("SELECT call_id,result,name,args FROM calls WHERE turn=? ORDER BY rowid")?;
+    let mut statement = db.prepare_cached(
+        "SELECT call_id,result,name,args,id FROM calls WHERE turn=? ORDER BY rowid",
+    )?;
     let mut rows = statement.query([turn])?;
     let mut results = Vec::new();
     let mut observed = Vec::new();
@@ -694,14 +826,25 @@ fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
         if matches!(name, "wait" | "workspace") && result["waiting_for"].is_string() {
             wait_note = result["wait_note"].as_str().map(str::to_owned);
         }
+        let note = hooks::note(db, row.get_ref(4)?.as_str()?)?;
+        if let (Some(note), Some(fields)) = (&note, result.as_object_mut()) {
+            fields.insert("hook".into(), json!(note));
+        }
 
+        if name == "extensions" {
+            single_copy(&mut result);
+        }
         // Move large strings into their final slots. json! serializes its
         // arguments by reference, which would copy the image at each level.
         let mut item = json!({"type":"function_call_output","call_id":row.get_ref(0)?.as_str()?});
         item["output"] = if name == "memory"
             && let Some(frames) = result.get_mut("frames").and_then(Value::as_array_mut)
         {
-            media::frame_parts(frames)
+            let mut parts = media::frame_parts(frames);
+            if let (Some(note), Some(parts)) = (note, parts.as_array_mut()) {
+                parts.push(json!({"type":"input_text","text":json!({"hook":note}).to_string()}));
+            }
+            parts
         } else if let Value::Object(meta) = &mut result
             && let Some(Value::String(image)) = meta.get("image_base64")
         {
@@ -905,11 +1048,12 @@ mod tests {
     #[test]
     fn replay_keeps_image_bytes_while_repetition_tracks_content() -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args);")?;
+        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args,id);")?;
+        hooks::init(&db)?;
         let capture = |id: &str, bytes: &str| -> Result<TurnResults> {
             let result = json!({"image_base64":bytes,"mime_type":"image/png","source_id":id});
             db.execute(
-                "INSERT INTO calls VALUES(?, 'call', ?, 'screen', '{}')",
+                "INSERT INTO calls VALUES(?1, 'call', ?2, 'screen', '{}', ?1)",
                 params![id, result.to_string()],
             )?;
             turn_results(&db, id)
@@ -921,6 +1065,61 @@ mod tests {
         assert_eq!(meta, json!({"source_id":"one","mime_type":"image/png"}));
         assert_eq!(first.observed, capture("two", "AQ==")?.observed);
         assert_ne!(first.observed, capture("three", "Ag==")?.observed);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_sends_structured_mcp_content_once() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args,id);")?;
+        hooks::init(&db)?;
+        let data = json!({"rows":[{"step":"settleQueue","ms":8462}]});
+        // Servers repeat structured content as text for older clients.
+        let result = json!({"ok":true,"structuredContent":data,
+            "text":["Two notes.", serde_json::to_string_pretty(&data)?]});
+        let replay = |name: &str, result: &Value| -> Result<Value> {
+            db.execute("DELETE FROM calls", [])?;
+            db.execute(
+                "INSERT INTO calls VALUES('t','call',?,?,'{}','id')",
+                params![result.to_string(), name],
+            )?;
+            let turn = turn_results(&db, "t")?;
+            Ok(serde_json::from_str(s(&turn.results[0]["output"]))?)
+        };
+        let sent = replay("extensions", &result)?;
+        assert_eq!(sent["structuredContent"], "[Same as text]");
+        assert_eq!(sent["text"], json!(["Two notes.", data.to_string()]));
+        // Only layout goes. Parsing would lose the order, digits or keys here.
+        for (text, kept) in [
+            (
+                "{\"Paris\": 0.91,\n \"Berlin\": 0.72, \"Amsterdam\": 0.40}",
+                r#"{"Paris":0.91,"Berlin":0.72,"Amsterdam":0.40}"#,
+            ),
+            (
+                r#"[{"wei": 18446744073709551617}, {"a": 1, "a": 2}]"#,
+                r#"[{"wei":18446744073709551617},{"a":1,"a":2}]"#,
+            ),
+            (
+                r#"{"text": "a:  \"b  c\" \\", "name": "\u00e9  x"}"#,
+                r#"{"text":"a:  \"b  c\" \\","name":"\u00e9  x"}"#,
+            ),
+        ] {
+            let data: Value = serde_json::from_str(text)?;
+            let sent = replay(
+                "extensions",
+                &json!({"structuredContent":data,"text":[text]}),
+            )?;
+            assert_eq!(sent["structuredContent"], "[Same as text]", "{text}");
+            assert_eq!(sent["text"], json!([kept]));
+        }
+        // A marker would be longer than this copy.
+        let small = json!({"structuredContent":{"b":1},"text":["{\"b\": 1}"]});
+        assert_eq!(replay("extensions", &small)?, small);
+        // Text that says anything else stays, and so do other tools' results.
+        let mut other = result.clone();
+        other["text"][1] = json!("{\"rows\":[]}");
+        assert_eq!(replay("extensions", &other)?, other);
+        assert_eq!(replay("workspace", &result)?, result);
         Ok(())
     }
 

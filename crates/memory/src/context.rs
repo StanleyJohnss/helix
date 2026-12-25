@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -74,6 +74,29 @@ pub fn request_budget(
     })
 }
 
+/// A request that does not fit, in the caller's unit of size.
+pub struct Oversize {
+    /// The revision that the request was built from.
+    pub base: i64,
+    /// Its whole size, including what is not history.
+    pub size: u64,
+    /// What it can have at most, and what to aim for.
+    pub limit: u64,
+    pub target: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Fit {
+    /// A new revision leaves out older work. `previous` brings it back.
+    Compacted { revision: i64, previous: i64 },
+    /// Memory changed since the request was built.
+    Stale,
+    /// Nothing is left to leave out.
+    Exhausted,
+    /// What must stay is too large by itself.
+    Protected(u64),
+}
+
 /// Dedicated, disposable work area. Neither the database nor archive is mounted.
 pub struct Checkout {
     temp: TempDir,
@@ -85,6 +108,14 @@ pub struct Checkout {
 }
 
 impl Checkout {
+    /// Whether the command wrote another note. `apply` reports unreadable files.
+    pub fn edits_note(&self) -> bool {
+        let mut note = Vec::new();
+        private_file(&self.path().join("memory.md"))
+            .and_then(|file| Ok(file.take(NOTE_BYTES as u64 + 1).read_to_end(&mut note)?))
+            .is_ok_and(|_| note != self.original.state.note.as_bytes())
+    }
+
     pub fn path(&self) -> &Path {
         self.temp.path()
     }
@@ -286,7 +317,12 @@ impl Memory<'_> {
                         .as_i64()
                         .context("Specify a revision to restore.")?
                 };
-                let restored = self.version(Some(number))?;
+                // A rewind can leave the earlier revision in the other chat.
+                let restored = self.version(Some(number)).with_context(|| {
+                    format!(
+                        "Revision {number} is not in this chat. Set the note or evidence instead."
+                    )
+                })?;
                 unavailable = restored.unavailable;
                 if operation == "undo" {
                     parent = restored.parent;
@@ -303,6 +339,84 @@ impl Memory<'_> {
         Ok(result)
     }
 
+    pub fn revision(&self) -> Result<i64> {
+        Ok(self.db.query_row(
+            "SELECT coalesce(max(revision),0) FROM memory_revisions WHERE project=? AND thread=?",
+            [self.project, self.thread],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Last resort for a request that does not fit. Leave out the oldest
+    /// exchanges, attached files and job output. This only adds to what is
+    /// already hidden. User messages, the note and selected sources stay.
+    pub fn fit(&self, request: &Oversize, size: impl Fn(&[Value]) -> u64) -> Result<Fit> {
+        let base = self.current()?;
+        if base.number != request.base {
+            return Ok(Fit::Stale);
+        }
+        let mut removable = BTreeMap::<String, Vec<String>>::new();
+        for (block, id) in self.removable()? {
+            if !base.state.hidden.contains(&id) {
+                removable.entry(block).or_default().push(id);
+            }
+        }
+        if removable.is_empty() {
+            return Ok(Fit::Exhausted);
+        }
+        let mut hidden = base.state.hidden.clone();
+        let mut blocks = Vec::new();
+        self.each_block(&hidden, |id, items| {
+            if removable.contains_key(id) {
+                blocks.push((id.to_owned(), size(&items)));
+            }
+        })?;
+        hidden.extend(removable.values().flatten().cloned());
+        let mut reduced = BTreeMap::new();
+        self.each_block(&hidden, |id, items| {
+            if removable.contains_key(id) {
+                reduced.insert(id.to_owned(), size(&items));
+            }
+        })?;
+        for (id, size) in &mut blocks {
+            *size = size.saturating_sub(reduced.get(id).copied().unwrap_or(0));
+        }
+        let saved: u64 = blocks.iter().map(|(_, size)| size).sum();
+        let mut total = request.size.saturating_sub(saved);
+        if total > request.limit {
+            return Ok(Fit::Protected(total));
+        }
+        // Bring back the newest work without a gap. Up to the last exchange it may
+        // use the whole limit, as Astra is most likely to need it.
+        let mut room = request.limit.max(request.target);
+        for (id, size) in blocks.iter().rev() {
+            total += size;
+            if total > room {
+                break;
+            }
+            if removable[id].contains(id) {
+                room = request.target;
+            }
+            for id in &removable[id] {
+                hidden.remove(id);
+            }
+        }
+        if hidden == base.state.hidden {
+            return Ok(Fit::Exhausted);
+        }
+        let state = State {
+            hidden,
+            ..base.state.clone()
+        };
+        // The note and sources are as before, so an excerpt that is gone by
+        // now must not stand in the way.
+        self.save_revision(&base, "auto", base.number, None, &state)?;
+        Ok(Fit::Compacted {
+            revision: base.number + 1,
+            previous: base.number,
+        })
+    }
+
     fn commit(
         &self,
         base: &Revision,
@@ -312,12 +426,27 @@ impl Memory<'_> {
         state: State,
     ) -> Result<Value> {
         ensure!(state.note.len() <= NOTE_BYTES, "Notes must fit in 64 KiB.");
+        // After a rewind, saved revisions may hide outputs that stayed in the
+        // other chat. Keep those IDs, so that undoing the rewind hides them again.
         let eligible = self.hideable()?;
         ensure!(
-            state.hidden.iter().all(|id| eligible.contains_key(id)),
+            restored_from.is_some()
+                || (state.hidden.difference(&base.state.hidden))
+                    .all(|id| eligible.contains_key(id)),
             "Only exchanges, tool results, job output and upload bodies in this thread can be hidden."
         );
         self.material(&state, true)?;
+        self.save_revision(base, operation, parent, restored_from, &state)
+    }
+
+    fn save_revision(
+        &self,
+        base: &Revision,
+        operation: &str,
+        parent: i64,
+        restored_from: Option<i64>,
+        state: &State,
+    ) -> Result<Value> {
         let number = base.number + 1;
         self.db
             .execute(
@@ -332,7 +461,7 @@ impl Memory<'_> {
                     operation,
                     parent,
                     restored_from,
-                    serde_json::to_string(&state)?
+                    serde_json::to_string(state)?
                 ],
             )
             .context("Could not save this revision. Refresh the memory index.")?;
@@ -341,6 +470,48 @@ impl Memory<'_> {
             "hidden_count":state.hidden.len(),"excerpt_count":state.evidence.len(),
             "prefix_changed":state.hidden!=base.state.hidden
         }))
+    }
+
+    /// Save notes the user wrote over `from`. Compare the words, because a
+    /// version number returns after a rewind, and a newer version may only have
+    /// hidden sources. Other notes win, and the reply holds them instead.
+    pub fn write_note(&self, from: &str, note: &str) -> Result<Value> {
+        let current = self.current()?;
+        // Also a repeated save whose first reply was lost.
+        if note == current.state.note {
+            return Ok(json!({"changed":false,"revision":current.number}));
+        }
+        if from != current.state.note {
+            return Ok(json!({"conflict":current.state.note,"revision":current.number}));
+        }
+        let state = State {
+            note: note.into(),
+            ..current.state.clone()
+        };
+        self.commit(&current, "user", current.number, None, state)
+    }
+
+    /// Whether the user saved or took back an edit of the notes at this time, in
+    /// Unix seconds, or later.
+    pub fn edited_since(&self, time: i64) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_revisions m
+             WHERE project=?1 AND thread=?2 AND changed>=?3 AND (operation='user'
+               OR operation='undo' AND EXISTS(SELECT 1 FROM memory_revisions u
+                 WHERE u.project=m.project AND u.thread=m.thread
+                   AND u.revision=m.revision-1 AND u.operation='user')))",
+            params![self.project, self.thread, time],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Take back the user's latest edit while nothing has been saved after it.
+    pub fn undo_note(&self, base: i64) -> Result<Value> {
+        ensure!(
+            self.note(base)?.1 == "user",
+            "Only an edit you made can be undone here."
+        );
+        self.change(&json!({"op":"undo","base":base}))
     }
 
     pub(super) fn history(&self, args: &Value) -> Result<Value> {
@@ -374,13 +545,13 @@ impl Memory<'_> {
 
     /// The inspector only needs the note, even for revisions hiding thousands
     /// of exchanges. Do not load or transmit the selection or its excerpts.
-    pub fn note(&self, revision: i64) -> Result<String> {
+    pub fn note(&self, revision: i64) -> Result<(String, String)> {
         self.db
             .query_row(
-                "SELECT json_extract(state,'$.note') FROM memory_revisions
+                "SELECT json_extract(state,'$.note'),operation FROM memory_revisions
              WHERE project=? AND thread=? AND revision=?",
                 params![self.project, self.thread, revision],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .context("This memory version is no longer available.")

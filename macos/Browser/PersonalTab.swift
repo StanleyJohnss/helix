@@ -189,6 +189,24 @@ final class HelixPersonalTab: ObservableObject {
         }
     }
 
+    /// A local socket takes about 8 KB at a time, less than one long text.
+    /// Wait for the helper to read the rest without holding up the interface.
+    private func send(_ data: Data, to socket: Int32, for id: String) {
+        guard channel?.handle == UInt(socket), pending?.id == id else { return }
+        var rest = data[...]
+        while !rest.isEmpty {
+            let sent = rest.withUnsafeBytes { Darwin.send(socket, $0.baseAddress!, $0.count, MSG_NOSIGNAL) }
+            if sent > 0 { rest = rest.dropFirst(sent); continue }
+            if sent < 0 && errno == EINTR { continue }
+            guard sent < 0 && (errno == EAGAIN || errno == ENOBUFS) else { disconnect(); return }
+            let remaining = Data(rest)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(5)) { [weak self] in
+                self?.send(remaining, to: socket, for: id)
+            }
+            return
+        }
+    }
+
     func disconnect() {
         if let channel { shutdown(Int32(channel.handle), SHUT_RDWR); channel.cancel() }
         channel = nil
@@ -216,8 +234,7 @@ final class HelixPersonalTab: ObservableObject {
         let data = try HelixTabWire.frame(message)
         return await withCheckedContinuation { continuation in
             pending = (id, continuation)
-            let sent = data.withUnsafeBytes { Darwin.send(Int32(channel.handle), $0.baseAddress!, $0.count, MSG_NOSIGNAL) }
-            if sent != data.count { disconnect(); return }
+            send(data, to: Int32(channel.handle), for: id)
             DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
                 if self?.pending?.id == id { self?.disconnect() }
             }

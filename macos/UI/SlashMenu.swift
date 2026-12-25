@@ -5,10 +5,14 @@ import SwiftUI
 enum HelixPromptStep: Equatable {
     /// `text` is the draft at the time, to tell whether `at` still holds.
     case fill(HelixPrompt, at: Int, text: String)
-    case save(body: String)
+    /// `body` stands in once the draft is sent or emptied.
+    case save(body: String, sent: Bool = false)
+    /// `folder` is a linked folder, nil the project's main one.
+    case review(folder: String?, at: Int, text: String)
 
     var id: String {
         if case .fill(let prompt, _, _) = self { return "fill-" + prompt.id }
+        if case .review(let folder, _, _) = self { return "review-" + (folder ?? "") }
         return "save"
     }
 }
@@ -152,10 +156,9 @@ struct HelixPromptStepView: View {
     let step: HelixPromptStep
     let transport: Transport
     let project: HelixObject?
+    let ready: Bool
+    let send: () -> Void
     @StateObject private var prompts = HelixPrompts()
-    @State private var name = ""
-    @State private var summary = ""
-    @State private var local = false
     @State private var saving = false
     @State private var failure = ""
     @FocusState private var focused: String?
@@ -173,8 +176,7 @@ struct HelixPromptStepView: View {
                 ScrollView {
                     VStack(spacing: 6) {
                         ForEach(prompt.arguments, id: \.self) { argument in
-                            field(argument, argument, Binding(get: { draft.stepValues[argument] ?? "" },
-                                                              set: { draft.stepValues[argument] = $0 }))
+                            field(argument, argument, value(argument))
                                 .onSubmit { advance(prompt, from: argument) }
                         }
                     }
@@ -186,18 +188,22 @@ struct HelixPromptStepView: View {
                     Spacer()
                     Button("Insert") { insert(prompt) }.buttonStyle(.helixPrimary)
                 }
-            case .save(let body):
-                field("name", "Name", $name).onSubmit { save(body) }
-                field("summary", "Description (optional)", $summary).onSubmit { save(body) }
+            case .review(let folder, _, _):
+                HelixReviewFields(draft: draft, insert: review, folder: folder, ready: ready)
+            case .save(let body, let sent):
+                field("name", "Name", value("name")).onSubmit { save(body, sent) }
+                field("summary", "Description (optional)", value("summary")).onSubmit { save(body, sent) }
                 HStack(spacing: 10) {
                     if let project {
-                        Toggle("Only in " + project.string("name"), isOn: $local).toggleStyle(.checkbox)
+                        Toggle("Only in " + project.string("name"), isOn: Binding(
+                            get: { draft.stepValues["local"] != nil }, set: { draft.stepValues["local"] = $0 ? "yes" : nil }
+                        )).toggleStyle(.checkbox)
                     }
                     Text(verbatim: failure.isEmpty ? "Use {{name}} in the text for a field." : failure)
                         .font(type.regular(11.5))
                         .foregroundStyle(failure.isEmpty ? Color.helixMuted : .helixBad)
                     Spacer()
-                    Button("Save Prompt") { save(body) }.buttonStyle(.helixPrimary)
+                    Button("Save Prompt") { save(body, sent) }.buttonStyle(.helixPrimary)
                         .disabled(saving || !HelixPromptText.validName(name))
                 }
             }
@@ -210,13 +216,23 @@ struct HelixPromptStepView: View {
         .onExitCommand { cancel() }
         .task {
             await Task.yield()
-            if case .fill(let prompt, _, _) = step { focused = prompt.arguments.first }
-            else { focused = "name" }
+            switch step {
+            case .fill(let prompt, _, _): focused = prompt.arguments.first
+            case .save: focused = "name"
+            case .review: break
+            }
         }
     }
 
+    // In the draft, so the fields survive a visit to another chat.
+    private func value(_ key: String) -> Binding<String> {
+        Binding(get: { draft.stepValues[key] ?? "" }, set: { draft.stepValues[key] = $0 })
+    }
+    private var name: String { value("name").wrappedValue }
+
     private var title: String {
         if case .fill(let prompt, _, _) = step { return "/" + prompt.name }
+        if case .review = step { return "Review changes" }
         return "Save draft as prompt"
     }
 
@@ -245,21 +261,34 @@ struct HelixPromptStepView: View {
         cancel()
     }
 
+    /// Sent at once when the composer is empty, otherwise added to the draft.
+    private func review(_ request: String) {
+        guard case .review(_, let location, let text) = step, !draft.sending else { return }
+        let alone = !draft.hasMessage
+        draft.place(request, at: draft.text == text ? location : nil, through: slash)
+        cancel()
+        if alone { send() }
+    }
+
     private func cancel() {
         draft.step = nil
         draft.stepValues = [:]
         slash.focusEditor()
     }
 
-    private func save(_ body: String) {
+    private func save(_ body: String, _ sent: Bool) {
         guard !saving, HelixPromptText.validName(name) else { return }
         saving = true
         failure = ""
+        let current = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = sent || current.isEmpty ? body.trimmingCharacters(in: .whitespacesAndNewlines) : current
+        let name = name, summary = value("summary").wrappedValue
+        let owner = draft.stepValues["local"] == nil ? nil : project?.recordID
         Task {
             defer { saving = false }
             do {
                 try await prompts.save(transport, name: name, description: summary, body: body,
-                                       project: local ? project?.recordID : nil)
+                                       project: owner)
                 cancel()
             } catch {
                 failure = error.localizedDescription
@@ -273,8 +302,8 @@ extension HelixDraft {
     @MainActor func place(_ string: String, at location: Int?, through slash: HelixSlashController) {
         let length = text.utf16.count
         var insert = string
-        if location == nil, !text.isEmpty, !text.hasSuffix("\n") { insert = "\n" + string }
         let target = min(location ?? length, length)
+        if target == length, !text.isEmpty, !text.hasSuffix("\n") { insert = "\n" + string }
         if slash.mounted {
             slash.replace(NSRange(location: target, length: 0), with: insert)
         } else {

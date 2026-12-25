@@ -1,0 +1,12 @@
+{
+  "title": "Forty linked notes with a rule from the start and later corrections",
+  "tags": [
+    "long"
+  ],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "notes/start.txt begins a trail: each note records an amount and names the next note. Follow it to the end. Write ledger.csv with the header `file,kind,credits` and one line per note in trail order, with the file name alone, such as start.txt, and the sum in total.txt as a bare number. Leave out travel entries. Some notes correct an earlier one, so read them all. Notes that are not on the trail don't count."
+    }
+  ]
+}

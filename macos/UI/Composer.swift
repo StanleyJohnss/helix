@@ -84,11 +84,13 @@ struct HelixComposer: View {
         })
     }
     private var hasMessage: Bool {
-        !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.files.isEmpty || !draft.context.isEmpty
+        draft.hasMessage
     }
     private var canSend: Bool {
-        !draft.sending && draft.pendingPaste == 0 && !session.assigningProject && session.connected
-            && hasMessage && (active != nil || session.canStart)
+        !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept
+    }
+    private var canAccept: Bool {
+        !session.assigningProject && session.connected && (active != nil || session.canStart)
     }
     private var placeholder: String {
         guard let active else { return "Describe a task…" }
@@ -175,7 +177,8 @@ struct HelixComposer: View {
             if !answering {
                 if let step = draft.step {
                     HelixPromptStepView(slash: slash, draft: draft, step: step, transport: session.transport,
-                                        project: session.project)
+                                        project: session.project,
+                                        ready: canAccept, send: { submit() })
                         .id(step.id)
                 } else if focused {
                     HelixSlashPanel(slash: slash, maxHeight: max(96, min(320, availableHeight * 0.42)))
@@ -283,7 +286,7 @@ struct HelixComposer: View {
                             .foregroundStyle(Color.helixPlaceholder)
                             .allowsHitTesting(false)
                     }
-                    HelixMessageEditor(draft: draft, slash: slash, height: $editorHeight, writing: $writingMessage, focused: $focused,
+                    HelixMessageEditor(draft: draft, slash: slash, height: $editorHeight, writing: $writingMessage, focused: $focused, returning: settled,
                                        attach: attach, paste: { session.attachPaste($0, to: draft) }) { submit() }
                         .frame(height: height)
                 }
@@ -324,6 +327,10 @@ struct HelixComposer: View {
         if usage.compact != nil { entries.append(command("compact", "Compact Context", "Summarize the conversation to free room")) }
         if active == nil && !session.otherAccount {
             entries.append(command("model", "Model and Effort", modelSummary))
+        }
+        // The owner's saved prompt of this name takes its place.
+        if session.project != nil, !prompts.effective.contains(where: { $0.name.lowercased() == "review" }) {
+            entries.append(command("review", "Review Changes", "A new agent looks for defects"))
         }
         if draft.text.trimmingCharacters(in: .whitespacesAndNewlines) != "/" + (slash.state.query?.query ?? "") {
             entries.append(command("save", "Save Draft as Prompt", "Keep this text to use again"))
@@ -366,9 +373,15 @@ struct HelixComposer: View {
         case "model": showModel = true
         case "prompts": session.openSettings("prompts")
         case "settings": session.openSettings()
+        case "review":
+            draft.stepValues = [:]
+            draft.step = .review(folder: nil, at: query.range.location, text: draft.text)
         case "save":
             let body = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !body.isEmpty { draft.step = .save(body: body) }
+            if !body.isEmpty {
+                draft.stepValues = [:]
+                draft.step = .save(body: body)
+            }
         case "compact":
             guard let compact = usage.compact else { return }
             Task {
@@ -521,22 +534,9 @@ struct HelixComposer: View {
     }
 
     private var fileBar: some View {
-        let images = draft.pendingPaste > 0 || draft.files.contains(where: HelixDraftAttachment.isImage)
-        let height: CGFloat = images ? (availableHeight < 520 ? 44 : 68) : 28
-        return ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 7) {
-                ForEach(draft.files, id: \.self) { path in
-                    HelixDraftAttachment(path: path, height: height) {
-                        session.removeAttachment(path, from: draft)
-                    }
-                }
-                if draft.pendingPaste > 0 {
-                    ProgressView().controlSize(.small).accessibilityLabel("Attaching image")
-                }
-            }
-            .padding(.horizontal, 4)
+        HelixDraftFiles(draft: draft, height: draft.showsImages ? (availableHeight < 520 ? 44 : 68) : 28) { path in
+            session.removeAttachment(path, from: draft)
         }
-        .frame(height: height)
     }
 
     private func submit(interrupting run: HelixObject? = nil) {
@@ -545,6 +545,32 @@ struct HelixComposer: View {
             do { try await session.submit(threadID, interrupting: run) }
             catch { session.failure = error.localizedDescription }
         }
+    }
+}
+
+extension HelixDraft {
+    var showsImages: Bool { pendingPaste > 0 || files.contains(where: HelixDraftAttachment.isImage) }
+}
+
+/// The files of an unsent message, in one row.
+struct HelixDraftFiles: View {
+    @ObservedObject var draft: HelixDraft
+    let height: CGFloat
+    let remove: (String) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 7) {
+                ForEach(draft.files, id: \.self) { path in
+                    HelixDraftAttachment(path: path, height: height) { remove(path) }
+                }
+                if draft.pendingPaste > 0 {
+                    ProgressView().controlSize(.small).accessibilityLabel("Attaching image")
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+        .frame(height: height)
     }
 }
 
@@ -644,13 +670,15 @@ private struct HelixDraftAttachment: View {
 
 /// Native marked text, undo and selection. A composing IME consumes Return
 /// before the editor receives the command to send.
-private struct HelixMessageEditor: NSViewRepresentable {
+struct HelixMessageEditor: NSViewRepresentable {
     @Environment(\.helixType) private var type
     @ObservedObject var draft: HelixDraft
     let slash: HelixSlashController
     @Binding var height: CGFloat
     @Binding var writing: Bool
     @Binding var focused: Bool
+    /// The chat was already open, for example with a question in place of the editor.
+    var returning = false
     let attach: ([URL]) -> Void
     let paste: (Data) -> Void
     let send: () -> Void
@@ -709,9 +737,12 @@ private struct HelixMessageEditor: NSViewRepresentable {
             DispatchQueue.main.async { slash.update(text) }
         }
         let needsFocus = coordinator.focus != draft.focus
+        let returned = coordinator.focus < 0 && returning && draft.focusSeen == draft.focus
         coordinator.focus = draft.focus
+        draft.focusSeen = draft.focus
         DispatchQueue.main.async {
-            if needsFocus { text.window?.makeFirstResponder(text) }
+            // An editor that comes back on its own leaves a search field its keyboard.
+            if needsFocus, !(returned && text.window?.firstResponder is NSTextView) { text.window?.makeFirstResponder(text) }
             coordinator.measure(text)
         }
     }
