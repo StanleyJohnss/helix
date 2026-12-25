@@ -23,6 +23,14 @@ Each pass prints JSON. Run without concurrent builds. The fixture workload launc
 - Frame latency covers a full windowed snapshot round trip, view update, forced display and Core Animation flush in the test window. This measures client-side presentation work, without measuring scan-out to the display. The p95 uses the nearest rank. A small sample is a smoke check.
 - After shutdown, the sampler compares PID and process start ticks together to avoid counting an unrelated process reusing a PID. A surviving observed process fails the run.
 
+## One window over many cycles
+
+Build the fixture as above. `/usr/bin/python3 -B scripts/ui_soak.py` drives one window through eight cycles in about a minute. In each cycle it switches between a long and a short chat, streams an answer into a new chat and deletes that chat, opens two Workspace documents (Markdown, code, HTML, PDF, XLSX and DOCX in turn), opens and closes a browser tab, Activity, Changes, Memory, one Settings pane and Quick Open, and resizes the window. For a long run pass `--cycles 500 --every 25 --classes --out FILE`. It takes about an hour. `--only` limits the cycle to some of these parts and is the quickest way to find which one grows.
+
+Each sample shows the footprint, resident memory, file descriptors and threads of the interface and the service, and the memory and number of the WebKit processes that belong to the interface. macOS assigns those processes to whatever started the script, so run no other WebKit program from the same terminal during a run. The end of the report gives the growth per cycle over the second half of the run, by least squares. `--classes` also counts live objects with the system tool `heap`, which covers web views, timers and observers, and lists the classes that only rise. A cache fills in the first cycles, so judge a class over at least 50 of them. `--hold` keeps the window open at the end for `leaks`, `vmmap` or `malloc_history`.
+
+AppKit, SwiftUI and WebKit keep some small objects each time a text view or text field appears, the window changes size or a page closes. In a run of 500 cycles on 25 December 2026 (macOS 26.6) they added about 30 KiB a cycle, while the footprint, descriptors and threads stayed level. A SwiftUI program without Helix code leaves the largest group, `NSKeyValueDependency` and its blocks, behind in the same way. The window stays off screen, so memory that belongs to frames on a display is not measured.
+
 ## Long histories and parallel agents on PR #1
 
 Build the optimized fixture as above. Use `/usr/bin/python3 -B scripts/long_load.py` for one chat or add `--parallel` for three waves of five chats. The script seeds a closed, disposable database with 1,000 completed runs, 100,000 events, 10,000 request records, 5,000 background jobs and their consumed inbox entries. It then starts the service, loads the first window and measures two phases.
