@@ -1377,3 +1377,119 @@ async fn restore_keeps_a_moved_file_when_a_folder_took_its_name() -> Result<()> 
     assert_eq!(files(root)?, changed, "{result}");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_restore_works_again_after_a_folder_kept_another_spelling() -> Result<()> {
+    let accent = (
+        r"$(printf '\303\251')".to_owned(),
+        r"$(printf 'e\314\201')".to_owned(),
+    );
+    for (old, new) in [("D".to_owned(), "d".to_owned()), accent] {
+        for next in [
+            format!("mv {new} e"),
+            format!("rm {new}/f"),
+            format!("echo y > {new}/f"),
+            format!("mv {new} {old}; echo y >> {old}/f"),
+        ] {
+            let (_tmp, app, r) = setup().await?;
+            let before = format!("mkdir {old}; echo x > {old}/f");
+            bash(&app, &r, &before).await?;
+            let start = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+            let back = json!({"op":"snapshot","action":"restore","id":start["id"]});
+            for command in [&format!("mv {old} {new}"), &next] {
+                bash(&app, &r, command).await?;
+                let result = call(&app, &r, back.clone()).await?;
+                assert_eq!(result["ok"], true, "{command}: {result}");
+                let found = files(&r.cwd)?;
+                let text: Vec<_> = found.iter().map(|(_, text)| text.as_str()).collect();
+                assert_eq!(text, ["x\n"], "{command}: {found:?} {result}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn undoing_an_apply_works_in_a_folder_with_another_spelling() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = &r.cwd;
+    fs::create_dir(root.join("D"))?;
+    fs::write(root.join("D/f"), "x")?;
+    fs::write(root.join("D/g"), "g")?;
+    let fork = call(&app, &r, json!({"op":"fork","action":"create"})).await?;
+    fs::remove_file(PathBuf::from(required(&fork, "path")?).join("D/f"))?;
+    fs::rename(root.join("D"), root.join("d"))?;
+    let changed = files(root)?;
+    let apply = json!({"op":"fork","action":"apply","fork":fork["fork"]});
+    let result = call(&app, &r, apply).await?;
+    assert_eq!(files(root)?, [("d/g".to_owned(), "g".to_owned())]);
+    let undo = json!({"op":"snapshot","action":"restore","id":result["safety_snapshot"]});
+    let result = call(&app, &r, undo).await?;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(files(root)?, changed, "{result}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_owner_edit_survives_a_command_that_only_changes_the_case() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let root = &r.cwd;
+    fs::write(root.join("A"), "x")?;
+    let start = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+    fs::write(root.join("A"), "owner")?;
+    bash(&app, &r, "mv A a").await?;
+    let back = json!({"op":"snapshot","action":"restore","id":start["id"]});
+    let result = call(&app, &r, back).await?;
+    assert_eq!(files(root)?[0].1, "owner", "{result}");
+    assert_eq!(result["ok"], false, "{result}");
+    Ok(())
+}
+
+/// A restore either brings everything back or says that it did not and keeps
+/// the only copy of each file.
+#[tokio::test]
+async fn a_restore_never_loses_the_only_copy_of_a_file() -> Result<()> {
+    let cases = [
+        ("mkdir D; echo x > D/f", "mv D e; ln -s e D", ""),
+        ("echo x > A", "mv A a; ln a b", ""),
+        (
+            "echo x > notes",
+            "mv notes old; echo z > notes",
+            "echo w > notes",
+        ),
+        ("echo x > notes; echo b > b", "mv notes b; mkdir notes", ""),
+        (
+            "echo a > A; echo x > notes",
+            "rm A; mv notes a; mkdir notes",
+            "",
+        ),
+        (
+            "echo x > a; echo b > b; echo c > c",
+            "rm c; mv b c; mv a b; mkdir a",
+            "",
+        ),
+    ];
+    for (before, command, owner) in cases {
+        let (_tmp, app, r) = setup().await?;
+        let shell = |script: &str| {
+            let mut shell = std::process::Command::new("/bin/sh");
+            shell.args(["-c", script]).current_dir(&r.cwd).status()
+        };
+        shell(before)?;
+        let first = files(&r.cwd)?;
+        let start = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+        bash(&app, &r, command).await?;
+        shell(owner)?;
+        let back = json!({"op":"snapshot","action":"restore","id":start["id"]});
+        let result = call(&app, &r, back).await?;
+        let found = files(&r.cwd)?;
+        if result["ok"] == true {
+            assert_eq!(found, first, "{command}: {result}");
+        }
+        assert!(
+            found.iter().any(|(_, text)| text == "x\n"),
+            "{command}: {found:?} {result}"
+        );
+    }
+    Ok(())
+}

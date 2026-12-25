@@ -25,13 +25,18 @@ pub(in crate::workspace) fn covers(gaps: &Gaps, name: &Path) -> bool {
     !gaps.is_empty() && name.ancestors().any(|part| gaps.contains(part))
 }
 
-/// A name to compare on a volume that ignores case.
+/// A name to compare on a volume that ignores case. There, names can also
+/// differ in Unicode form.
 pub(in crate::workspace) fn folded(name: &Path, fold: bool) -> PathBuf {
-    if fold {
-        name.to_string_lossy().to_lowercase().into()
-    } else {
-        name.to_owned()
+    if !fold {
+        return name.to_owned();
     }
+    let name = name.to_string_lossy().to_lowercase();
+    if name.is_ascii() {
+        return name.into();
+    }
+    let form = icu_normalizer::DecomposingNormalizer::new_nfd();
+    form.normalize(&name).into_owned().into()
 }
 
 /// Looks up files by exact name. A path can also resolve to a file whose name
@@ -61,6 +66,10 @@ impl<'a> Names<'a> {
         let mut dir = PathBuf::new();
         for name in path {
             if !self.dirs.contains_key(&dir) {
+                // Behind a link that took a folder's place are other files.
+                if dir != Path::new("") && self.root.join(&dir).is_symlink() {
+                    return Ok(false);
+                }
                 let names = fs::read_dir(self.root.join(&dir))?
                     .map(|entry| Ok(entry?.file_name()))
                     .collect::<io::Result<_>>()?;
