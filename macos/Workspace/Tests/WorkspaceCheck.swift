@@ -1103,6 +1103,37 @@ private struct Failure: LocalizedError {
         try await wait("web selection") { marks.selection?.at.hasPrefix("text=Revenue") == true }
         let visible = try await run(view, "return typeof helixMarks") as? String
         try require(visible == "undefined", "the page can see the script")
+        try await handlers()
+    }
+
+    /// A popup shares its opener's controller. It still reports after the opener
+    /// is gone, and the controller goes with the last page.
+    static func handlers() async throws {
+        weak var controller: WKUserContentController?
+        func page(_ config: WKWebViewConfiguration) -> (WKWebView, HelixWebMarks) {
+            let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 500, height: 400), configuration: config)
+            let marks = HelixWebMarks()
+            marks.attach(view)
+            return (view, marks)
+        }
+        var popup: (WKWebView, HelixWebMarks)?
+        do {
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
+            HelixWebMarks.install(on: config.userContentController)
+            controller = config.userContentController
+            let opener = page(config)
+            popup = page(opener.0.configuration)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        if let (view, marks) = popup {
+            view.loadHTMLString("<p id=a>Still here.</p>", baseURL: nil)
+            try await wait("popup load") { !view.isLoading }
+            try await run(view, "getSelection().selectAllChildren(document.getElementById('a'))")
+            try await wait("popup selection") { marks.selection != nil }
+        }
+        popup = nil
+        try await wait("release of the page controller") { controller == nil }
     }
 
     // MARK: Renders
