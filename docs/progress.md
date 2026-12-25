@@ -4,6 +4,16 @@
 
 The initial checkpoint was [`6085e890f`](https://github.com/StanleyJohnss/helix/commit/6085e890f6741cf113912069df3f8f967558e61b). The first integrated path was project creation, a test response, a real command, then a UI restart with the same service and saved result. The [Rust service](../src/main.rs) owns the inbox, SQLite, recovery, questions, calendar and execution. [Workspace crates](../crates/) implement providers, storage, tools, extensions and the updater. The [desktop launcher](../desktop/) links the [native macOS client](../macos/UI/README.md). The [GPUI trial](gpui.md) explains the accessibility finding and the additional Swift build step.
 
+## Helix 0.2.0, 25 December 2026
+
+[The integration report](https://github.com/StanleyJohnss/helix/pull/81) covers the 65 pull requests since 0.1.0. The [versioned build](https://github.com/StanleyJohnss/helix/commit/7a7554cbd71e42f67708cc20a875f4d20de9c077) was checked separately on Apple silicon with macOS 27.3.1, Xcode 27.1 and Rust 1.98.0.
+
+- Rust formatting passed. The release workspace suite passed 853 tests, with five ignored. Two filtered child runs also passed and are excluded from that count.
+- A clean `scripts/build.sh --fixture --release` passed ad hoc signature and interface checks. The bundle included the GPL and third-party notices. The staged fixture update had a higher build number and reported 0.2.0 in both the manifest and the archived app.
+- [The 3D viewer check](../macos/Workspace/Tests/check-solid.sh) ran with the fixture service and five example models. The [sheet example](../crates/cad/examples/sheet.rs) reproduced the [gearbox illustration](images/gearbox.png) byte for byte. The [print check](../crates/cad/examples/check.rs) flagged the underside of the crank arm.
+
+These release checks used isolated data. They did not exercise a personal installation, live accounts, a hardware wake, Intel or macOS 14.4.
+
 ## Navigation and scheduling update, 24 December 2026
 
 On Apple silicon, the [navigation and scheduling changes](https://github.com/StanleyJohnss/helix/commit/76c33f11aa9795960c648280597e112223962e74) passed formatting, 426 Rust tests, the planner check and 14 scripted UI scenarios. The UI ran against a clean release fixture with a simulated provider. The planner check exercised schedule identity and Persistent eligibility.
