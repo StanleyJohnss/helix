@@ -378,6 +378,7 @@ pub async fn execute_with_preview(
             if a["op"] == "plan" {
                 return inference::context_plan(db, r, &app.root, &a);
             }
+            notes::unseen(app, db, r, &a)?;
             r.context(db, &app.root)?.command(a)
         }),
         "artifact" => app.transaction(|db| {

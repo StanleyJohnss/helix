@@ -28,6 +28,32 @@ pub fn command(app: &App, db: &Connection, cmd: &str, args: &Value) -> Result<Va
     memory.write_note(text("base")?, text("note")?)
 }
 
+/// The owner can edit the notes while a request or a tool call runs. Refuse a
+/// change that would replace them before the model has read them. With `base`,
+/// the memory compares the version itself.
+pub fn unseen(app: &Service, db: &Connection, r: &Run, args: &Value) -> Result<()> {
+    let replaces = match s(&args["op"]) {
+        "edit" | "compact" => !args["note"].is_null(),
+        "undo" | "restore" => true,
+        _ => false,
+    };
+    if !replaces || !args["base"].is_null() {
+        return Ok(());
+    }
+    let read: Option<i64> = db.query_row(
+        "SELECT max(started_ms) FROM requests WHERE run=? AND kind='model'",
+        [&r.id],
+        |row| row.get(0),
+    )?;
+    if let Some(read) = read {
+        ensure!(
+            !r.history(db, &app.root).edited_since(read / 1000)?,
+            "The user has just edited the working note, so nothing was changed. Your next request shows the new text. Then make the change again if it still applies."
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +105,88 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_model_cannot_replace_an_edit_it_has_not_read() -> Result<()> {
+        let (_tmp, app, run) = crate::tests::setup().await?;
+        let token = CancellationToken::new();
+        let memory = |args: Value| {
+            let id = uuid();
+            let (app, run, token) = (&app, &run, &token);
+            async move { tools::execute(app, run, &id, "memory", args, token).await }
+        };
+        let owner = |cmd: &'static str, mut args: Value| {
+            args["thread"] = json!(run.thread);
+            args["run"] = json!(run.id);
+            let app = &app;
+            async move { commands::handle(app, cmd, &args, &uuid()).await }
+        };
+        let request = |started: i64| -> Result<()> {
+            app.db.lock().execute(
+                "INSERT INTO requests(id,run,revision,kind,started_ms,status)
+                 VALUES(?,?,1,'model',?,'completed')",
+                params![uuid(), run.id, started],
+            )?;
+            Ok(())
+        };
+        let note = || -> Result<String> {
+            let db = app.db.lock();
+            let memory = run.context(&db, &app.root)?;
+            Ok(memory
+                .note(
+                    memory.command(json!({"op":"index"}))?["revision"]
+                        .as_i64()
+                        .unwrap(),
+                )?
+                .0)
+        };
+        let later = |seconds: i64| (now() + seconds) * 1000;
+
+        request(later(0))?;
+        memory(json!({"op":"edit","note":"model"})).await?;
+        owner("memory.edit", json!({"base":"model","note":"owner"})).await?;
+        for args in [
+            json!({"op":"edit","note":"late"}),
+            json!({"op":"compact","note":"late"}),
+            json!({"op":"restore","revision":0}),
+            json!({"op":"undo"}),
+        ] {
+            let error = memory(args.clone()).await.unwrap_err().to_string();
+            assert!(error.contains("edited"), "{args}: {error}");
+        }
+        // Nothing here touches the note.
+        memory(json!({"op":"edit","hide":[]})).await?;
+        assert_eq!(note()?, "owner");
+
+        // The next request shows the edit.
+        request(later(5))?;
+        memory(json!({"op":"edit","note":"informed"})).await?;
+        assert_eq!(note()?, "informed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_model_cannot_replace_notes_that_the_owner_took_back() -> Result<()> {
+        let (_tmp, app, run) = crate::tests::setup().await?;
+        let args = json!({"thread":run.thread,"run":run.id,"base":"","note":"owner"});
+        commands::handle(&app, "memory.edit", &args, &uuid()).await?;
+        app.db.lock().execute(
+            "UPDATE memory_revisions SET changed=changed-10 WHERE operation='user'",
+            [],
+        )?;
+        app.db.lock().execute(
+            "INSERT INTO requests(id,run,revision,kind,started_ms,status)
+             VALUES(?,?,1,'model',?,'completed')",
+            params![uuid(), run.id, (now() - 5) * 1000],
+        )?;
+        let args = json!({"thread":run.thread,"run":run.id,"base":1});
+        commands::handle(&app, "memory.undo", &args, &uuid()).await?;
+        let late = json!({"op":"edit","note":"based on the owner's text"});
+        let token = CancellationToken::new();
+        let result = tools::execute(&app, &run, &uuid(), "memory", late, &token).await;
+        assert!(result.unwrap_err().to_string().contains("edited"));
         Ok(())
     }
 }

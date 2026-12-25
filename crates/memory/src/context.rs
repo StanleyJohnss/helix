@@ -362,6 +362,20 @@ impl Memory<'_> {
         self.commit(&current, "user", current.number, None, state)
     }
 
+    /// Whether the user saved or took back an edit of the notes at this time, in
+    /// Unix seconds, or later.
+    pub fn edited_since(&self, time: i64) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_revisions m
+             WHERE project=?1 AND thread=?2 AND changed>=?3 AND (operation='user'
+               OR operation='undo' AND EXISTS(SELECT 1 FROM memory_revisions u
+                 WHERE u.project=m.project AND u.thread=m.thread
+                   AND u.revision=m.revision-1 AND u.operation='user')))",
+            params![self.project, self.thread, time],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Take back the user's latest edit while nothing has been saved after it.
     pub fn undo_note(&self, base: i64) -> Result<Value> {
         ensure!(
