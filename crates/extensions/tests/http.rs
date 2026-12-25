@@ -75,7 +75,7 @@ async fn round_trip(legacy: bool, persistent: bool) -> Result<()> {
         if legacy {
             steps.extend(["initialize", "notifications/initialized"]);
         }
-        steps.extend(["tools/list", "tools/list", "tools/call"]);
+        steps.extend(["tools/list", "tools/call"]);
         if legacy {
             steps.push("delete");
         }

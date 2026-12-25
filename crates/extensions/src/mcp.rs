@@ -7,6 +7,7 @@ use std::{
         unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 
@@ -24,7 +25,7 @@ use crate::{
     Request,
     config::{Directory, Server, expand},
     digest,
-    http::Http,
+    http::{Http, SessionLost},
     oauth::Authorization,
     wire::{Wire, deadline},
 };
@@ -91,6 +92,8 @@ pub(super) struct Session {
     // Cancelled when the owner signs out or changes the account.
     signed_out: Option<CancellationToken>,
     schemas: Option<String>,
+    // The tool list, until something suggests that it changed.
+    tools: Option<Arc<BTreeMap<String, Value>>>,
     pub(super) idle_until: Option<Instant>,
     wire: Wire,
     identity: Value,
@@ -157,9 +160,13 @@ pub(super) async fn run(
     let until = previous
         .as_ref()
         .and_then(|_| deadline(server.timeout_secs));
-    // Only the read-only tool list can trigger a reconnect. Never replay a
-    // tools/call, even when the transport fails before producing a reply.
+    // Looking tools or a schema up asks the server. A call uses the saved list.
+    let mut refresh = !matches!(request, Request::Call { .. });
+    // A tools/call is never replayed once a server may have run it, even when
+    // the transport fails before producing a reply. A server that no longer
+    // knows the session has refused it, so it goes again in a new one.
     let (mut session, result) = loop {
+        let saved = previous.is_some();
         let mut session = if let Some(mut session) = previous.take() {
             session.wire.begin(cancel.clone(), until);
             session
@@ -185,6 +192,7 @@ pub(super) async fn run(
                     _ => None,
                 },
                 schemas: None,
+                tools: None,
                 idle_until: None,
                 wire,
                 identity,
@@ -192,34 +200,76 @@ pub(super) async fn run(
                 diagnostics: None,
             }
         };
-        let tools = match list(&mut session.wire).await {
-            Ok(tools) => tools,
-            Err(error) => break (session, Err(error)),
-        };
-        if persistent {
-            let schemas: Vec<_> = tools
-                .iter()
-                .map(|(name, tool)| (name, &tool["inputSchema"], &tool["outputSchema"]))
-                .collect();
-            let fingerprint = digest(&serde_json::to_vec(&schemas)?);
-            if session
-                .schemas
-                .as_ref()
-                .is_some_and(|known| *known != fingerprint)
-            {
-                session.close(true).await?;
+        if saved {
+            let drained = timeout(Duration::from_millis(250), session.wire.drain()).await;
+            if !matches!(drained, Ok(Ok(()))) {
+                session.close(false).await?;
                 continue;
             }
-            session.schemas = Some(fingerprint);
+        }
+        // The server announced this change, so it is not restarted for it.
+        if session.wire.take_changed() {
+            session.tools = None;
+            session.schemas = None;
+        }
+        let kept = session.tools.clone().filter(|_| !refresh);
+        let cached = kept.is_some();
+        let tools = match kept {
+            Some(tools) => tools,
+            None => {
+                let tools = match list(&mut session.wire).await {
+                    Ok(tools) => Arc::new(tools),
+                    Err(error) if saved && error.is::<SessionLost>() && !cancel.is_cancelled() => {
+                        session.close(false).await?;
+                        continue;
+                    }
+                    Err(error) => break (session, Err(error)),
+                };
+                if persistent {
+                    let schemas: Vec<_> = tools
+                        .iter()
+                        .map(|(name, tool)| (name, &tool["inputSchema"], &tool["outputSchema"]))
+                        .collect();
+                    let fingerprint = digest(&serde_json::to_vec(&schemas)?);
+                    if session
+                        .schemas
+                        .as_ref()
+                        .is_some_and(|known| *known != fingerprint)
+                    {
+                        session.close(true).await?;
+                        continue;
+                    }
+                    session.schemas = Some(fingerprint);
+                }
+                // A list read without the owner's sign-in may be a partial one.
+                session.tools = (!session.wire.unread()).then(|| tools.clone());
+                tools
+            }
+        };
+        // Read the list again before refusing a call because of a saved one.
+        if cached && !fits(&configuration, &request, &session.identity, &tools) {
+            refresh = true;
+            previous = Some(session);
+            continue;
         }
         let result = dispatch(
             &mut session.wire,
             &configuration,
-            request,
+            &request,
             &session.identity,
-            tools,
+            &tools,
+            cached,
         )
         .await;
+        match &result {
+            Err(error) if saved && error.is::<SessionLost>() && !cancel.is_cancelled() => {
+                session.close(false).await?;
+                continue;
+            }
+            // The server may have refused the call because the tool changed.
+            Ok(value) if value["ok"] != false => {}
+            _ => session.tools = None,
+        }
         break (session, result);
     };
     let result = if cancel.is_cancelled() {
@@ -396,21 +446,59 @@ async fn attach_diagnostics(
     Ok(value)
 }
 
+fn version(configuration: &str, identity: &Value, tool: &Value) -> Result<String> {
+    Ok(digest(&serde_json::to_vec(&(
+        configuration,
+        identity,
+        tool,
+    ))?))
+}
+
+/// Whether a call can go out as it is, judging by this tool list.
+fn fits(
+    configuration: &str,
+    request: &Request,
+    identity: &Value,
+    tools: &BTreeMap<String, Value>,
+) -> bool {
+    let Request::Call {
+        tool,
+        version: expected,
+        arguments,
+        ..
+    } = request
+    else {
+        return true;
+    };
+    tools.get(tool).is_some_and(|tool| {
+        expected.as_ref().is_none_or(|expected| {
+            version(configuration, identity, tool).is_ok_and(|v| v == *expected)
+        }) && arguments_fit(&tool["inputSchema"], arguments.as_ref()).unwrap_or(false)
+    })
+}
+
+fn arguments_fit(schema: &Value, arguments: Option<&Value>) -> Result<bool> {
+    let empty = json!({});
+    let arguments = arguments.unwrap_or(&empty);
+    Ok(arguments.is_object() && validator(schema)?.is_valid(arguments))
+}
+
 async fn dispatch(
     wire: &mut Wire,
     configuration: &str,
-    request: Request,
+    request: &Request,
     identity: &Value,
-    tools: BTreeMap<String, Value>,
+    tools: &BTreeMap<String, Value>,
+    cached: bool,
 ) -> Result<Value> {
     let summary = |tool: &Value| -> Result<Value> {
-        let version = digest(&serde_json::to_vec(&(configuration, identity, tool))?);
+        let version = version(configuration, identity, tool)?;
         Ok(json!({
             "name":tool["name"],"description":tool["description"],
             "annotations":tool["annotations"], "version":version
         }))
     };
-    let (server_name, tool_name) = match &request {
+    let (server_name, tool_name) = match request {
         Request::Tools { server } => {
             let entries = tools.values().map(summary).collect::<Result<Vec<_>>>()?;
             return Ok(json!({"server":server, "source":identity,"tools":entries}));
@@ -426,7 +514,7 @@ async fn dispatch(
     selected["source"] = identity.clone();
     let Request::Call {
         version, arguments, ..
-    } = &request
+    } = request
     else {
         selected["inputSchema"] = tool["inputSchema"].clone();
         if let Some(output) = tool.get("outputSchema") {
@@ -441,12 +529,12 @@ async fn dispatch(
         );
     }
     let schema = &tool["inputSchema"];
-    let empty = json!({});
-    let arguments = arguments.as_ref().unwrap_or(&empty);
     ensure!(
-        arguments.is_object() && validator(schema)?.is_valid(arguments),
+        arguments_fit(schema, arguments.as_ref())?,
         "MCP arguments do not match the tool schema"
     );
+    let empty = json!({});
+    let arguments = arguments.as_ref().unwrap_or(&empty);
     let output = tool.get("outputSchema").map(validator).transpose()?;
     let result = wire.call(tool_name, arguments, schema).await?;
     let success = match result.get("isError") {
@@ -454,10 +542,24 @@ async fn dispatch(
         Some(flag) => !flag.as_bool().context("Invalid MCP tool status")?,
     };
     if success && let Some(validator) = output {
+        let structured = result.get("structuredContent");
+        let mut valid = structured.is_some_and(|value| validator.is_valid(value));
+        // A saved schema may be out of date. Reading the list runs nothing.
+        if !valid
+            && cached
+            && let Ok(current) = list(wire).await
+            && let Some(tool) = current.get(tool_name)
+        {
+            valid = match tool.get("outputSchema") {
+                None => true,
+                Some(schema) => {
+                    let current = self::validator(schema)?;
+                    structured.is_some_and(|value| current.is_valid(value))
+                }
+            };
+        }
         ensure!(
-            result
-                .get("structuredContent")
-                .is_some_and(|value| validator.is_valid(value)),
+            valid,
             "MCP output failed validation after the tool ran. Check the outcome before retrying."
         );
     }

@@ -23,6 +23,8 @@ pub struct Wire {
     deadline: Option<Instant>,
     reusable: bool,
     pub(super) persistent: bool,
+    // The server said that its tools changed since the last `take_changed`.
+    changed: bool,
 }
 
 enum Transport {
@@ -55,6 +57,20 @@ fn supports_modern(result: &Value) -> bool {
     result["supportedVersions"]
         .as_array()
         .is_some_and(|versions| versions.iter().any(|v| v == MODERN))
+}
+
+/// One line from a stdio server. `read` is what the last read returned.
+fn parse(read: usize, frame: &mut Vec<u8>) -> Result<Value> {
+    if read == 0 {
+        bail!(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "MCP server closed its output"
+        ));
+    }
+    let value = serde_json::from_slice(frame)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid JSON from MCP server"))?;
+    frame.clear();
+    Ok(value)
 }
 
 pub fn deadline(seconds: Option<u64>) -> Option<Instant> {
@@ -95,6 +111,7 @@ impl Wire {
             deadline,
             reusable: true,
             persistent: false,
+            changed: false,
         }
     }
 
@@ -105,6 +122,54 @@ impl Wire {
 
     pub fn reusable(&self) -> bool {
         self.reusable
+    }
+
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// Read what a stdio server sent while no request was open. HTTP servers
+    /// can only speak in reply to one.
+    pub async fn drain(&mut self) -> Result<()> {
+        // A server that never pauses must not hold up the call.
+        let until = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < until {
+            let Transport::Stdio { reader, frame, .. } = &mut self.transport else {
+                break;
+            };
+            // What has not fully arrived stays in the frame.
+            let Ok(read) = timeout(Duration::from_millis(1), reader.read_until(b'\n', frame)).await
+            else {
+                break;
+            };
+            let message = parse(read?, frame)?;
+            if message.get("method").is_some() {
+                self.unprompted(&message).await?;
+            } else if let Some(id) = message["id"].as_u64() {
+                self.late.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    /// A request or notification from the server.
+    async fn unprompted(&mut self, message: &Value) -> Result<()> {
+        ensure!(message["jsonrpc"] == "2.0", "Invalid MCP envelope");
+        let method = &message["method"];
+        let Some(id) = message.get("id") else {
+            self.changed |= method == "notifications/tools/list_changed";
+            return Ok(());
+        };
+        ensure!(
+            self.protocol != Some(MODERN) && (id.is_i64() || id.is_string()),
+            "Unexpected MCP request"
+        );
+        let reply = if method == "ping" {
+            json!({"jsonrpc":"2.0","id":id,"result":{}})
+        } else {
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
+        };
+        self.send(&reply, None).await
     }
 
     pub fn challenge(&self) -> Option<crate::oauth::Challenge> {
@@ -326,33 +391,13 @@ impl Wire {
                 Transport::Stdio { reader, frame, .. } => {
                     // A partial frame must survive the switch from the discovery
                     // probe to initialize. A response can span multiple reads.
-                    if reader.read_until(b'\n', frame).await? == 0 {
-                        bail!(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "MCP server closed its output"
-                        ));
-                    }
-                    let value = serde_json::from_slice(frame).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "Invalid JSON from MCP server")
-                    })?;
-                    frame.clear();
-                    value
+                    let read = reader.read_until(b'\n', frame).await?;
+                    parse(read, frame)?
                 }
             };
             ensure!(message["jsonrpc"] == "2.0", "Invalid MCP envelope");
-            if let Some(method) = message.get("method") {
-                if let Some(id) = message.get("id") {
-                    ensure!(
-                        self.protocol != Some(MODERN) && (id.is_i64() || id.is_string()),
-                        "Unexpected MCP request"
-                    );
-                    let reply = if method == "ping" {
-                        json!({"jsonrpc":"2.0","id":id,"result":{}})
-                    } else {
-                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
-                    };
-                    self.send(&reply, None).await?;
-                }
+            if message.get("method").is_some() {
+                self.unprompted(&message).await?;
                 continue;
             }
             // Several cancelled calls can still finish out of order. Ignore

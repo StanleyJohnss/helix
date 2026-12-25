@@ -47,6 +47,19 @@ pub struct Http {
     stay: Arc<AtomicBool>,
 }
 
+/// The server no longer knows the session that a request named. It answers so
+/// without running the request.
+#[derive(Debug)]
+pub struct SessionLost;
+
+impl std::fmt::Display for SessionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MCP HTTP request failed (404 Not Found): the session ended")
+    }
+}
+
+impl std::error::Error for SessionLost {}
+
 enum Incoming {
     Json(Value),
     Stream(Response, Events),
@@ -259,6 +272,9 @@ impl Http {
                 json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":status.to_string()}}),
             ));
             return Ok(());
+        }
+        if status == StatusCode::NOT_FOUND && self.session.is_some() {
+            return Err(SessionLost.into());
         }
         if !status.is_success() {
             if let Ok(body) = response.json::<Value>().await

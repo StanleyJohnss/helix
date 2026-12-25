@@ -902,3 +902,25 @@ async fn a_server_without_sign_in_sees_the_same_bytes() -> Result<()> {
     assert_eq!(traffic[0], traffic[1]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_new_sign_in_reads_the_tool_list_again() -> Result<()> {
+    let server = Server::start().await?;
+    let mut owner = Owner::new(http(server.url()))?;
+    let lists = || {
+        let requests = server.seen("/mcp");
+        let methods = requests.iter().filter_map(|request| request.rpc());
+        methods.filter(|method| method == "tools/list").count()
+    };
+    owner.sign_in().await?;
+    server.forget();
+    owner.call("run").await?;
+    owner.call("run").await?;
+    assert_eq!(lists(), 1);
+    owner.sign_out().await?;
+    owner.sign_in().await?;
+    server.forget();
+    owner.call("run").await?;
+    assert_eq!(lists(), 1);
+    Ok(())
+}

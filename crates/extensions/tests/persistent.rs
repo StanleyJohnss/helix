@@ -131,6 +131,15 @@ async fn config_and_schema_changes_restart_before_calling_the_tool() -> Result<(
     let second = p.call(&mut pool, "b", &p.cwd, 1).await?;
     assert_ne!(first, second);
     fs::write(p.cwd.join("schema.txt"), "")?;
+    // This server does not announce the change. A lookup finds it.
+    pool.for_run("look", &p.root, &p.cwd)
+        .execute(
+            json!({"op":"schema","server":"test","tool":"status"}),
+            CancellationToken::new(),
+            &p.root.join("unused"),
+            &p.slots,
+        )
+        .await?;
     let third = p.call(&mut pool, "c", &p.cwd, 1).await?;
     assert_ne!(second, third);
     p.configure(json!({"persistent":false}))?;
