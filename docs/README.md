@@ -8,14 +8,16 @@
 | --- | --- |
 | Sign in, choose a model or check plan limits | [ChatGPT](../crates/provider/README.md) · [Settings](../macos/Settings/README.md) |
 | Work with a folder and review edits | [Project folders](../macos/UI/README.md#choosing-a-project) · [Changes and rewind](../macos/UI/README.md#working-copies-and-changes) |
-| Commit, push and open a pull request | [Git panel](git.md) |
+| Review a diff, commit and open a pull request | [Code review](../macos/UI/README.md#review-changes) · [Git panel](git.md) |
+| Edit working notes or inspect usage by agent | [Memory and usage](../macos/UI/README.md#sidebar-and-activity) · [Agent types](../macos/UI/README.md#agent-types) |
 | Reuse a prompt or connect tools | [Saved prompts](design/commands/README.md) · [Skills and MCP](../crates/extensions/README.md) |
 | Run your own commands around tools and tasks | [Hooks](hooks.md) |
 | Follow a command or find an earlier result | [Bash and Code Mode](../crates/worker/README.md) · [Memory and sources](../crates/memory/README.md) |
 | Read pages, work with mail or control a Mac | [Browser and Mac](../macos/Browser/README.md) · [Gmail](../crates/gmail/README.md) |
 | Create or export a visualization | [Interactive replies](../macos/Artifacts/README.md) |
-| Schedule work and manage background access | [Scheduled tasks](../macos/Planner/README.md) · [Login and wake](../macos/System/README.md) |
-| Start tasks and read answers in Terminal | [The helix command](../desktop/README.md#the-helix-command) |
+| Inspect a 3D model or check a part before printing | [Gearbox tutorial](../README.md#try-the-gearbox) · [Workspace](design/workspace/DESIGN.md#3d-models) · [Sample models](../crates/cad/examples/models) |
+| Schedule work or react to new mail and files | [Scheduled tasks](../macos/Planner/README.md) · [Triggers](../macos/Planner/README.md#start-on-new-mail-or-a-folder-change) · [Login and wake](../macos/System/README.md) |
+| Start tasks from another app | [Quick Entry](../macos/UI/README.md#window-and-data-controls) · [The helix command](../desktop/README.md#the-helix-command) · [Shortcuts](../desktop/README.md#shortcuts-actions) |
 | Install, update or recover the app | [Desktop guide](../desktop/README.md) · [Update verification](../crates/updater/README.md) |
 
 ## Design and implementation

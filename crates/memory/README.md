@@ -32,7 +32,7 @@ For example, `{"op":"search","query":"(?i)latency [0-9]+ ms","regex":true}` look
 
 `last_request` reports the most recent completed, single-attempt main input with usage in this run. Retry totals still count toward usage. It includes `input_tokens`, `cached_tokens`, `cache_share` (a fraction of input), `output_tokens`, the window size and its source. Missing readings are null. `run_usage` counts all reported tokens for this run, including separate research and title calls. `missing` flags incomplete totals. The window warning leaves up to 65,536 tokens or one eighth of the window, whichever is smaller. It does not initiate compaction. The local archive size is independent of token counts and plan limits.
 
-Open **View → Working Memory** to read `memory.md` or switch to its Markdown source. The list under **Changes by Helix** opens earlier versions without changing the model’s context.
+Open **View → Working Memory** to read `memory.md` or switch to its Markdown source. Under **Versions**, you can read earlier notes without changing the model’s context. Editing the current notes saves a new version for the next request.
 
 The `read`, `recall`, `bytes` and `image` operations also accept `source_id` in place of `id`. Optional tool fields accept `null` as an omitted value. To clear an existing note, supply an empty string. To clear the evidence selection, supply an empty array.
 
