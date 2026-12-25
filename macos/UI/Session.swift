@@ -100,11 +100,30 @@ enum HelixDialog: Identifiable {
 
 extension Transport: HelixDocumentService {}
 
+/// A streamed reply changes only the events of the open chat. Such a snapshot
+/// reaches the views that observe this and leaves the rest of the window alone.
+/// A view that reads events has to observe it, or be inside `HelixStreamed`.
+@MainActor final class HelixStream: ObservableObject {
+    static let shared = HelixStream()
+}
+
+/// Builds its content again on every streamed update.
+struct HelixStreamed<Content: View>: View {
+    @ObservedObject private var stream = HelixStream.shared
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content() }
+}
+
 /// The service remains authoritative for all run state. Only navigation,
 /// drafts and view preferences are local to the interface.
 @MainActor final class HelixSession: ObservableObject {
     let transport = Transport()
-    @Published private(set) var snapshot: HelixObject = [:] {
+    private(set) var snapshot: HelixObject = [:] {
+        willSet {
+            if Self.onlyEvents(change: snapshot, to: newValue) { HelixStream.shared.objectWillChange.send() }
+            else { objectWillChange.send() }
+        }
         didSet {
             let began = HelixPerf.mark()
             defer { HelixPerf.end("derive", began) }
@@ -506,6 +525,13 @@ extension Transport: HelixDocumentService {}
             draft.effort = last.string("mode") == "persistent" ? "persistent" : last.string("effort")
             draft.speed = last.string("speed")
         }
+    }
+
+    /// The cursor and the delta marks differ in every reply and are read by no view.
+    private static func onlyEvents(change old: HelixObject, to new: HelixObject) -> Bool {
+        let unread: Set<String> = ["events", "cursor", "bytes", "events_after", "runs_after", "lists_after"]
+        return !HelixPerf.publishAll && !old.isEmpty && Set(old.keys).union(new.keys).subtracting(unread)
+            .allSatisfy { old[$0] as? NSObject == new[$0] as? NSObject }
     }
 
     func start() {

@@ -130,6 +130,7 @@ private struct HelixCountdown: View {
 @MainActor struct HelixWorkingStatus: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let run: HelixObject
     var compactWait = false
     /// Whether the turn's steps are open, when it has any.

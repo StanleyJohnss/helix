@@ -7,6 +7,9 @@ import AppKit
     /// Measures everything but the transcript.
     static let emptyTranscript = ProcessInfo.processInfo.environment["HELIX_UI_EMPTY_TRANSCRIPT"] == "1"
 
+    /// Publishes a streamed delta to the whole window again, to compare.
+    static let publishAll = ProcessInfo.processInfo.environment["HELIX_UI_PUBLISH_ALL"] == "1"
+
     struct Mark { let ms: Double, instructions: UInt64 }
     struct Total { var count = 0, ms = 0.0, instructions: UInt64 = 0, bytes = 0 }
 
@@ -95,6 +98,7 @@ import AppKit
 @MainActor enum HelixPerf {
     struct Mark {}
     static let emptyTranscript = false
+    static let publishAll = false
     @inline(__always) static func mark() -> Mark { Mark() }
     @inline(__always) static func end(_ phase: String, _ mark: Mark, bytes: Int = 0) {}
     @inline(__always) static func time<T>(_ phase: String, bytes: Int = 0, _ work: () throws -> T) rethrows -> T { try work() }

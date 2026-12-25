@@ -507,7 +507,7 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
                     } else if HelixPerf.emptyTranscript {
                         Color.clear
                     } else {
-                        conversation
+                        HelixStreamed { conversation }
                     }
                 }
                 .frame(minHeight: 0, maxHeight: .infinity)

@@ -51,6 +51,7 @@ struct HelixAgentHistory {
 
 @MainActor struct HelixAgentTranscript: View {
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let item: HelixActivityItem
     /// The detail page's own sections, scrolled together with the transcript.
     private let head: AnyView
@@ -224,6 +225,7 @@ private extension Dictionary where Key == String, Value == Any {
 @MainActor private struct HelixAgentMessage: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let event: HelixObject
     let item: HelixActivityItem
     let onInspect: () -> Void
