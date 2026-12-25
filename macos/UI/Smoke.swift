@@ -582,7 +582,7 @@ import WebKit
             "mac_controls": CommandLine.arguments.contains("--reopen-mac-controls"),
             "interface_pid": getpid(),
             "healthy_ms": session.healthyAt, "observed_ms": Int64(Date.now.timeIntervalSince1970 * 1000),
-            "labels": labels, "menus": menus, "editor": editor != nil,
+            "labels": labels, "menus": menus, "notices": HelixNotices.shared.recorded, "editor": editor != nil,
                                    "row": draft?.visibleRow ?? "", "pinned": draft?.pinned ?? false]
         report["unread"] = session.threads.filter(session.hasUnreadResult).map(\.recordID)
         report["sidebar_needs"] = sidebar.needs.map(\.recordID)

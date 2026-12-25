@@ -329,6 +329,9 @@ extension Transport: HelixDocumentService {}
     @Published private var viewedResults: [String: String] = [:]
     var notify: (_ question: HelixObject) -> Void = { _ in }
     var notifyApproval: (_ approval: HelixObject) -> Void = { _ in }
+    var notifyEnded: (_ thread: HelixObject) -> Void = { _ in }
+    /// When the current chat list arrived.
+    private var listed = Date.distantPast
     var answerDrafts: [String: [String: HelixReply]] = [:]
     private var drafts: [String: HelixDraft] = [:]
     @Published private var pendingChats: [String: HelixObject] = [:]
@@ -766,6 +769,8 @@ extension Transport: HelixDocumentService {}
     }
 
     private func apply(_ new: HelixObject) {
+        let ended = fetched ? HelixNotices.ended(threads, new.rows("threads"), since: listed) : []
+        listed = .now
         snapshot = new
         let active = provider.flag("connected") && !provider.flag("pending_removal") && provider.flag("plan_enabled")
         UsageWebsite.shared.select(active ? provider["account"] as? String : nil)
@@ -794,6 +799,7 @@ extension Transport: HelixDocumentService {}
             for approval in approvals where !knownApprovals.contains(approval.recordID) { notifyApproval(approval) }
         }
         knownApprovals = approving
+        ended.forEach(notifyEnded)
         if !fetched {
             fetched = true
             restoreAfterUpdate()

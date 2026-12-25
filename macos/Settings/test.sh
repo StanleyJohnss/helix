@@ -14,3 +14,6 @@ xcrun swiftc -parse-as-library -swift-version 5 -warnings-as-errors \
 xcrun swiftc -parse-as-library -swift-version 5 -warnings-as-errors \
     -target "$(uname -m)-apple-macosx14.4" UsageSource.swift UsagePage.swift Tests/UsagePageTests.swift -o "$stage/UsagePageTests"
 "$stage/UsagePageTests"
+xcrun swiftc -parse-as-library -swift-version 5 -warnings-as-errors \
+    -target "$(uname -m)-apple-macosx14.4" Notices.swift Tests/NoticesTests.swift -o "$stage/NoticesTests"
+"$stage/NoticesTests"
