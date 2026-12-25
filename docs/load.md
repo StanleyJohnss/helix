@@ -73,6 +73,18 @@ With every chat deleted, one receipt per client command, one scratch folder, one
 
 `scripts/scale_load.py` seeds a closed, disposable database and measures the service over normal IPC: start, opening and switching chats, one change, an earlier page and, with `--idle`, a period with no client connected. Set `--chats`, `--projects` and `--events`, or add `--single` to put the events in one chat. Pass two fixture bundles to `--bundle` with `--pairs 5` to compare builds in alternating order on fresh copies of the same data.
 
+## Idle memory of an installed app
+
+Measured with `footprint` on 25 December 2026 on an Apple M4 with macOS 26.6.2. The installed release build of Helix 0.2.0 had been running for 82 minutes with its window open, five chats in the history and no active task.
+
+| Process | Footprint |
+| --- | ---: |
+| `helix-service` | 7,153 KB |
+| `Helix`, the interface | 85 MB |
+| `helix-wake`, the wake helper | 2,096 KB |
+
+The service used 0.92 seconds of CPU time in those 82 minutes. This is one sample on one Mac. Memory grows with open documents, browser tabs and running tasks.
+
 ## Measured on 20 December 2026
 
 Three runs on arm64 macOS 27.0.1 with 12 logical cores used the optimized test bundle with shared workspaces, question and completion indicators and the updated sidebar. No update was pending. All nine trials recorded normal memory pressure (1), zero active builds, zero live models and zero surviving observed processes. The table reports the median of each measurement across the three trials at each concurrency level.
