@@ -156,6 +156,8 @@ extension Transport: HelixDocumentService {}
     @Published private(set) var stopped = false
     @Published private(set) var loadingEarlier = false
     @Published var failure: String?
+    /// Counts every choice of a page, including the one already open.
+    @Published private(set) var visits = 0
     /// Everything that opens a panel beside a chat also leaves Settings.
     @Published var inspector: HelixInspector? {
         didSet {
@@ -838,6 +840,7 @@ extension Transport: HelixDocumentService {}
     }
 
     func show(_ target: HelixPage, row: String? = nil) {
+        visits += 1
         let covered = settingsOpen
         if covered { uncover() }
         // The panel stays open from chat to chat. In a narrow window it covers
