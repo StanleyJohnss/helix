@@ -398,6 +398,7 @@ struct HelixRowSpot {
     func hold(_ spot: HelixRowSpot, in row: String) {
         let until = ProcessInfo.processInfo.systemUptime + 0.5
         held = (row, spot, until)
+        waiting = false
         monitor?.placing = until
     }
 
@@ -675,14 +676,15 @@ struct HelixRowSpot {
             DispatchQueue.main.async {
                 guard session.threadID == threadID, !draft.pinned else { return }
                 let place = target == row ? spot : nil
+                // Rows above a new target also get their real heights only now.
+                let aim = place ?? HelixRowSpot(offset: 0, row: .zero, viewport: 0)
                 // The saved sizes may be out of date, so this first scroll can
                 // miss. It is neither the reader's nor a reason to follow.
-                if let place { places.hold(place, in: target) }
+                places.hold(aim, in: target)
                 if place == nil || places.frames[target] == nil { proxy.scrollTo(target, anchor: place?.anchor ?? .top) }
                 DispatchQueue.main.async {
                     guard session.threadID == threadID, !draft.pinned else { return }
-                    if let place { draft.visibleSpot = places.restore(place, in: target) ?? place }
-                    else if draft.visibleSpot == nil { places.record(in: draft) }
+                    draft.visibleSpot = places.restore(aim, in: target) ?? aim
                 }
             }
         } else if session.hasEarlier && !row.hasPrefix("question-") {
