@@ -226,6 +226,10 @@ fn outputs(owner: &str, seq: i64, items: &mut [Cow<'_, Value>], slots: &mut Slot
         let marker = if tool == "workspace" && data["preview"].is_string() {
             // Keep completion metadata, including exit status and the archive pointer.
             data["preview"] = json!(format!("[Helix omitted {id}]"));
+            // The output of the owner's hook can be as long as the result.
+            if let Some(fields) = data.as_object_mut() {
+                fields.remove("hook");
+            }
             data.to_string()
         } else {
             format!("[Helix omitted {id}. Source {source_id}]")

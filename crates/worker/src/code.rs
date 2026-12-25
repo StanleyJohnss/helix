@@ -52,7 +52,8 @@ pub fn run(source: &str) -> Result<()> {
             let operation = Function::new(ctx.clone(), move |context: Ctx<'_>, input: String| {
                 let execute = || -> Result<String> {
                     if let Some(socket) = socket.borrow_mut().as_mut() {
-                        let reply = call(Some(socket), r#"{"local":true}"#)?;
+                        let request = serde_json::json!({"local":[name, input]});
+                        let reply = call(Some(socket), &request.to_string())?;
                         let (ok,error): (bool,String) = serde_json::from_str(&reply)?;
                         ensure!(ok, "{error}");
                     }

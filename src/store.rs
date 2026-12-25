@@ -97,6 +97,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     let archived = recover(&tx, root)?;
     approvals::recover(&tx)?;
     history::init(&tx)?;
+    hooks::init(&tx)?;
     // Defer posting the change until the independently launched UI has read
     // its first snapshot. Ordinary launches commit immediately in Updates::new.
     tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);

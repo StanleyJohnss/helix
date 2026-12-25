@@ -618,12 +618,29 @@ async fn execute_turn(
             Value::Null
         };
         let mut selected = String::new();
-        let result = match name {
-            media::READ | media::METADATA => media::read(app, r, &parsed, cancel).await,
-            _ => {
-                tools::execute_with_preview(app, r, id, name, parsed, cancel, Some(&mut selected))
-                    .await
+        let mut after = hooks::select_after(app, r, id, name)?;
+        let hooked = (!after.is_empty()).then(|| parsed.clone());
+        let result = match hooks::before(app, r, id, name, &parsed, cancel).await {
+            Err(blocked) => {
+                // Nothing ran, so nothing comes after it.
+                after.clear();
+                Err(blocked)
             }
+            Ok(()) => match name {
+                media::READ | media::METADATA => media::read(app, r, &parsed, cancel).await,
+                _ => {
+                    tools::execute_with_preview(
+                        app,
+                        r,
+                        id,
+                        name,
+                        parsed,
+                        cancel,
+                        Some(&mut selected),
+                    )
+                    .await
+                }
+            },
         };
         let mut data = match result {
             Ok(value) => value,
@@ -659,8 +676,11 @@ async fn execute_turn(
                 "UPDATE calls SET status=?,result=? WHERE id=?",
                 params![status, data.to_string(), id],
             )?;
-            Ok(())
+            hooks::queue_after(db, r, id, &after)
         })?;
+        if let Some(args) = hooked {
+            hooks::after(app, r, id, (name, &args, &data), &after, cancel).await;
+        }
     }
     if cancel.is_cancelled() {
         return Ok(false);
@@ -783,8 +803,9 @@ fn single_copy(result: &mut Value) {
 fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
     // Read one result directly from SQLite. Wrapping an image in json_array
     // first would reparse and reserialize its entire base64 payload.
-    let mut statement = db
-        .prepare_cached("SELECT call_id,result,name,args FROM calls WHERE turn=? ORDER BY rowid")?;
+    let mut statement = db.prepare_cached(
+        "SELECT call_id,result,name,args,id FROM calls WHERE turn=? ORDER BY rowid",
+    )?;
     let mut rows = statement.query([turn])?;
     let mut results = Vec::new();
     let mut observed = Vec::new();
@@ -805,6 +826,10 @@ fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
         if matches!(name, "wait" | "workspace") && result["waiting_for"].is_string() {
             wait_note = result["wait_note"].as_str().map(str::to_owned);
         }
+        let note = hooks::note(db, row.get_ref(4)?.as_str()?)?;
+        if let (Some(note), Some(fields)) = (&note, result.as_object_mut()) {
+            fields.insert("hook".into(), json!(note));
+        }
 
         if name == "extensions" {
             single_copy(&mut result);
@@ -815,7 +840,11 @@ fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
         item["output"] = if name == "memory"
             && let Some(frames) = result.get_mut("frames").and_then(Value::as_array_mut)
         {
-            media::frame_parts(frames)
+            let mut parts = media::frame_parts(frames);
+            if let (Some(note), Some(parts)) = (note, parts.as_array_mut()) {
+                parts.push(json!({"type":"input_text","text":json!({"hook":note}).to_string()}));
+            }
+            parts
         } else if let Value::Object(meta) = &mut result
             && let Some(Value::String(image)) = meta.get("image_base64")
         {
@@ -1019,11 +1048,12 @@ mod tests {
     #[test]
     fn replay_keeps_image_bytes_while_repetition_tracks_content() -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args);")?;
+        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args,id);")?;
+        hooks::init(&db)?;
         let capture = |id: &str, bytes: &str| -> Result<TurnResults> {
             let result = json!({"image_base64":bytes,"mime_type":"image/png","source_id":id});
             db.execute(
-                "INSERT INTO calls VALUES(?, 'call', ?, 'screen', '{}')",
+                "INSERT INTO calls VALUES(?1, 'call', ?2, 'screen', '{}', ?1)",
                 params![id, result.to_string()],
             )?;
             turn_results(&db, id)
