@@ -121,6 +121,13 @@ impl Builder {
 /// `m` applied to a surface. Exact surfaces survive moves, turns, mirrors and
 /// even scaling; under anything else only planes do.
 pub fn place(surface: &Surface, m: &[[f64; 4]; 3]) -> Surface {
+    if let Surface::BSpline(s) = surface {
+        let mut s = s.clone();
+        for p in s.control.iter_mut().flatten() {
+            *p = Pose(*m).point(*p);
+        }
+        return Surface::BSpline(s);
+    }
     let column = |j: usize| [m[0][j], m[1][j], m[2][j]];
     let (x, y, z) = (column(0), column(1), column(2));
     let point = |p: &V| Pose(*m).point(*p);
@@ -181,8 +188,6 @@ pub fn place(surface: &Surface, m: &[[f64; 4]; 3]) -> Surface {
             major_radius: major_radius * s,
             minor_radius: minor_radius * s,
         },
-        // Blends without a closed form move with their control points only
-        // when nothing is mirrored; facets are honest either way.
         _ => Surface::Faceted,
     }
 }
