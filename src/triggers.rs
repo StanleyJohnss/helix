@@ -399,6 +399,15 @@ async fn check_folder(
         }
     };
     let known = helix_calendar::files(&app.db.lock(), &seen.id)?;
+    let before = seen
+        .cursor
+        .as_ref()
+        .and_then(|cursor| serde_json::from_value(cursor["root"].clone()).ok());
+    if !scan.continues(before, &known) {
+        trouble(app, seen, Some(folder::MISSING))?;
+        return Ok(false);
+    }
+    let root = scan.root;
     let mut found = folder::compare(known, scan);
     // The scan can cross midnight, so the run belongs to the time after it.
     let at = clock();
@@ -406,12 +415,13 @@ async fn check_folder(
         // Files already there are the starting point.
         found.count = 0;
         found.items.clear();
-        found.cursor = json!({"since":at});
-    } else if found.files.is_empty() {
+        found.cursor = json!({"since":at,"root":root});
+    } else if found.files.is_empty() && before == Some(root) {
         trouble(app, seen, None)?;
         return Ok(true);
     } else {
         found.cursor = seen.cursor.clone().unwrap_or_default();
+        found.cursor["root"] = json!(root);
     }
     store(app, seen, &found, at)?;
     Ok(true)

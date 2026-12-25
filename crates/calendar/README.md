@@ -61,6 +61,7 @@ macOS file events ([FSEvents](https://developer.apple.com/documentation/coreserv
 - Subfolders are included. Links are not followed. `.git`, `.DS_Store` and Helix's own data are left out. The limit is 50,000 files.
 - After each comparison the service rests for 20 times as long as it took, and at least 3 seconds. File events do not shorten this pause.
 - A missing, unreadable or too large folder shows a notice and is tried again after a minute or more. A folder that does not answer within 60 seconds also shows a notice, and no second read starts while the first is stuck. Files that cannot be read are not reported as deleted. The task can still be edited.
+- The position includes the folder's device and inode. If the path is on another device, for example the empty mount point of an unmounted volume, the folder counts as missing and its fingerprints are kept. Device numbers can change after a restart or remount, so the same inode or one unchanged file is enough to continue. If a volume returns without either, pause and resume the task to start from its current files.
 - A change that keeps both size and modification time goes unnoticed. A file still being written after 60 seconds can be reported early and then again in the follow-up run. Several versions of one file between two checks are one change.
 - **A task that writes to the folder it watches starts itself again.** Helix cannot tell its own files from others. The single follow-up run and the daily limit bound such a loop. Save results in a different folder.
 

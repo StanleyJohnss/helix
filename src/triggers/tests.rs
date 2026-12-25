@@ -378,6 +378,81 @@ async fn a_refused_sign_in_asks_the_owner_to_reconnect_at_once() -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_unmounted_volume_is_missing_and_a_remounted_one_continues() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let (inbox, away, data) = (root.join("inbox"), root.join("away"), root.join("data"));
+    fs::create_dir(&inbox)?;
+    fs::create_dir(&data)?;
+    fs::write(inbox.join("a"), "1")?;
+    fs::write(inbox.join("b"), "1")?;
+    let app = Service::open(data, true).await?;
+    let task = create(
+        &app,
+        json!({"account":"fixture","title":"Inbox","prompt":"Sort the inbox.",
+            "trigger":{"type":"folder","path":inbox}}),
+    )
+    .await?;
+    // The same folder as it looks on a device with another number.
+    let clock = std::cell::Cell::new(now());
+    let on = async |device: u64| {
+        // The calendar starts one run a second.
+        clock.set(clock.get() + 1);
+        let seen = watched(&app, false).remove(0);
+        let read = move |root: &Path, private: &Path| {
+            let mut scan = folder::scan(root, private)?;
+            scan.root.0 = device;
+            Ok(scan)
+        };
+        check_folder(&app, &seen, SCAN_LIMIT, || clock.get(), read).await
+    };
+    assert!(on(1).await?);
+    // A position saved before the folder's identity was kept still works.
+    app.db.lock().execute(
+        "UPDATE calendar_triggers SET watch=json_remove(watch,'$.cursor.root')",
+        [],
+    )?;
+    assert!(on(1).await?);
+
+    // Unmounted: the empty mount point belongs to the disk below.
+    fs::rename(&inbox, &away)?;
+    fs::create_dir(&inbox)?;
+    assert!(!on(2).await?);
+    assert_eq!(get(&app, &task).await?["blocked"], folder::MISSING);
+    assert!(scheduled(&app)?.is_empty());
+
+    // Mounted again under a new number, with one change made elsewhere.
+    fs::copy(away.join("a"), inbox.join("a"))?;
+    fs::File::options()
+        .write(true)
+        .open(inbox.join("a"))?
+        .set_modified(fs::metadata(away.join("a"))?.modified()?)?;
+    fs::write(inbox.join("b"), "22")?;
+    assert!(on(3).await?);
+    assert!(get(&app, &task).await?["blocked"].is_null());
+    assert_eq!(take(&app)?, json!([{"path":"b","change":"changed"}]));
+
+    // After a restart the folder's own inode is enough, even if every file changed.
+    fs::remove_file(inbox.join("a"))?;
+    fs::remove_file(inbox.join("b"))?;
+    assert!(on(4).await?);
+    assert_eq!(
+        take(&app)?,
+        json!([{"path":"a","change":"removed"},{"path":"b","change":"removed"}])
+    );
+
+    // Another folder on the same device is an ordinary replacement.
+    fs::write(inbox.join("c"), "1")?;
+    assert!(on(4).await?);
+    take(&app)?;
+    fs::rename(&inbox, root.join("older"))?;
+    fs::create_dir(&inbox)?;
+    assert!(on(4).await?);
+    assert_eq!(take(&app)?, json!([{"path":"c","change":"removed"}]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn macos_reports_a_change_below_the_folder() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let folder = tmp.path().canonicalize()?.join("watched");

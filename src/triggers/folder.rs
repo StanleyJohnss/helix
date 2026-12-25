@@ -85,10 +85,38 @@ impl Plan {
 
 #[derive(Default)]
 pub struct Scan {
+    /// The device and inode of the folder itself.
+    pub root: (u64, u64),
     files: HashMap<String, Stamp>,
     /// Paths that exist but could not be read. They and everything below them
     /// are unknown, not deleted.
     unknown: HashSet<PathBuf>,
+}
+
+impl Scan {
+    /// Record a path in the same form as the stored ones, which are UTF-8.
+    fn unread(&mut self, path: &Path) {
+        self.unknown
+            .insert(path.to_string_lossy().into_owned().into());
+    }
+
+    /// Whether this can be the folder seen before. An unmounted volume can leave
+    /// an empty directory of another device at the same path. A new device alone
+    /// proves nothing, because a restart or remount can renumber the same volume.
+    /// The folder's inode or one unchanged file is then enough to know it.
+    pub fn continues(&self, before: Option<(u64, u64)>, known: &HashMap<String, Stamp>) -> bool {
+        let Some((device, inode)) = before else {
+            return true;
+        };
+        self.root.0 == device
+            || self.root.1 == inode
+            || known.is_empty()
+            || known.iter().any(|(path, old)| {
+                self.files
+                    .get(path)
+                    .is_some_and(|new| (new.size, new.modified) == (old.size, old.modified))
+            })
+    }
 }
 
 fn unavailable(error: &std::io::Error) -> &'static str {
@@ -112,7 +140,8 @@ fn identity(root: &Path) -> Result<(u64, u64), &'static str> {
 /// folder, Finder metadata and Helix's private data are left out.
 pub fn scan(root: &Path, private: &Path) -> Result<Scan, &'static str> {
     let before = identity(root)?;
-    let scan = walk(root, private)?;
+    let mut scan = walk(root, private)?;
+    scan.root = before;
     // A volume that disappeared halfway leaves a list with files missing.
     if identity(root)? == before {
         Ok(scan)
@@ -134,13 +163,13 @@ fn walk(root: &Path, private: &Path) -> Result<Scan, &'static str> {
             // Removed since its parent was listed.
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(_) => {
-                scan.unknown.insert(folder.clone());
+                scan.unread(&folder);
                 continue;
             }
         };
         for entry in entries {
             let Ok(entry) = entry else {
-                scan.unknown.insert(folder.clone());
+                scan.unread(&folder);
                 break;
             };
             let name = entry.file_name();
@@ -152,7 +181,7 @@ fn walk(root: &Path, private: &Path) -> Result<Scan, &'static str> {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(_) => {
-                    scan.unknown.insert(path);
+                    scan.unread(&path);
                     continue;
                 }
             };
@@ -282,6 +311,22 @@ mod tests {
         assert_eq!(after.unknown, HashSet::from([PathBuf::from("sub/kept")]));
         let found = compare(known, after);
         assert_eq!(found.items, [json!({"path":"subject","change":"removed"})]);
+    }
+
+    #[test]
+    fn an_unreadable_folder_without_a_utf8_name_is_not_a_deletion() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        // APFS refuses such names, but network and older volumes can have them.
+        let folder = Path::new(OsStr::from_bytes(b"caf\xe9"));
+        let stamp = Stamp {
+            size: 1,
+            modified: 1,
+            inode: 1,
+        };
+        let path = folder.join("kept").to_string_lossy().into_owned();
+        let mut scan = Scan::default();
+        scan.unread(folder);
+        assert_eq!(compare(HashMap::from([(path, stamp)]), scan).count, 0);
     }
 
     #[test]
