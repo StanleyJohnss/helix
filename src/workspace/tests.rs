@@ -1453,6 +1453,11 @@ async fn a_restore_never_loses_the_only_copy_of_a_file() -> Result<()> {
         ("mkdir D; echo x > D/f", "mv D e; ln -s e D", ""),
         ("echo x > A", "mv A a; ln a b", ""),
         (
+            "echo two > a.txt; echo x > readme.md",
+            "mv readme.md README.md; cp README.md a.txt",
+            "echo three > README.md",
+        ),
+        (
             "echo x > notes",
             "mv notes old; echo z > notes",
             "echo w > notes",
@@ -1490,6 +1495,27 @@ async fn a_restore_never_loses_the_only_copy_of_a_file() -> Result<()> {
             found.iter().any(|(_, text)| text == "x\n"),
             "{command}: {found:?} {result}"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_conflict_does_not_stop_other_files_with_the_same_content() -> Result<()> {
+    for text in ["", "same"] {
+        let (_tmp, app, r) = setup().await?;
+        let root = &r.cwd;
+        for name in ["one", "two"] {
+            fs::write(root.join(name), text)?;
+        }
+        fs::write(root.join("settings"), "v1")?;
+        let start = call(&app, &r, json!({"op":"snapshot","action":"create"})).await?;
+        bash(&app, &r, "echo v2 > one; cp two settings; cp two extra").await?;
+        fs::write(root.join("one"), "mine")?;
+        let back = json!({"op":"snapshot","action":"restore","id":start["id"]});
+        let result = call(&app, &r, back).await?;
+        assert_eq!(result["conflicts"], json!(["one"]), "{result}");
+        assert_eq!(fs::read_to_string(root.join("settings"))?, "v1");
+        assert!(!root.join("extra").exists());
     }
     Ok(())
 }
