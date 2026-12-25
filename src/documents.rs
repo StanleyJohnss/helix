@@ -200,10 +200,6 @@ fn open(app: &Service, args: &Value) -> Result<Value> {
         }
         doc.save()?;
         let mut document = info(doc, &path)?;
-        if let Some(notice) = doc.state.notice.take() {
-            document["notice"] = json!(notice);
-            doc.save()?;
-        }
         let earlier = args["version"]
             .as_str()
             .filter(|v| doc.current().is_some_and(|c| c.id != *v));
@@ -231,6 +227,11 @@ fn open(app: &Service, args: &Value) -> Result<Value> {
                     document["reason"] = json!(error.to_string());
                 }
             }
+        }
+        // Told only by a reply that reaches the interface, so this comes last.
+        if let Some(notice) = doc.state.notice.take() {
+            document["notice"] = json!(notice);
+            doc.save()?;
         }
         out["document"] = document;
         Ok(out)

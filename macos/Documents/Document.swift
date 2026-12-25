@@ -244,8 +244,8 @@ private struct Document {
         let orphaned = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .global())
         orphaned.setEventHandler { _exit(3) }
         orphaned.resume()
-        // It may have gone before the watch began.
-        if getppid() != parent { _exit(3) }
+        // It may have gone before the watch began, or before this read its id.
+        if parent == 1 || getppid() != parent { _exit(3) }
         // The service also enforces this, but the helper must not outlive it.
         DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(seconds)) {
             FileHandle.standardError.write(Data("Reading this file took too long.\n".utf8))

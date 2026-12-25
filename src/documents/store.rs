@@ -25,6 +25,8 @@ pub struct State {
     pub path: Option<String>,
     pub url: Option<String>,
     pub title: Option<String>,
+    /// A newer build may know more kinds. The file tells it again.
+    #[serde(deserialize_with = "known")]
     pub kind: Option<Kind>,
     /// When the document was last opened or created, for the recent list.
     pub seen: i64,
@@ -41,6 +43,12 @@ pub struct State {
     /// What the owner has yet to be told about a rebuilt history.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+}
+
+fn known<'de, D: serde::Deserializer<'de>>(
+    source: D,
+) -> std::result::Result<Option<Kind>, D::Error> {
+    Ok(Kind::deserialize(Value::deserialize(source)?).ok())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -212,15 +220,23 @@ impl Doc {
         let aside = keep_aside(&dir, &damaged)?;
         documents.reach("recover:kept");
         let (versions, broken) = surviving(&dir.join("blobs"))?;
+        // Only the versions may be unusable. The rest is carried over.
+        let old = serde_json::from_slice::<Value>(&damaged).unwrap_or_default();
+        let text = |key: &str| old[key].as_str().map(str::to_owned);
+        let comments = old["comments"].as_array();
         let mut notice = format!(
             "The saved history of this document was damaged. Helix rebuilt it from {} kept {}. \
-             Their order, times and authors are unknown, and comments and review marks were not \
-             recovered. The damaged file is kept at {}.",
+             Their order, times and authors are unknown. {} The damaged file is kept at {}.",
             versions.len(),
             if versions.len() == 1 {
                 "copy"
             } else {
                 "copies"
+            },
+            if comments.is_some() {
+                "Comments were kept; review marks were not recovered."
+            } else {
+                "Comments and review marks were not recovered."
             },
             aside.display()
         );
@@ -233,8 +249,15 @@ impl Doc {
         let doc = Self {
             state: State {
                 versions,
-                // New ids must not repeat those the lost history handed out.
-                next: now() as u64,
+                // New ids must not repeat those the lost history handed out,
+                // even if the clock has been set back since.
+                next: (chrono::Utc::now().timestamp_millis().max(0) as u64).max(counter(&damaged)),
+                path: text("path"),
+                url: text("url"),
+                title: text("title"),
+                comments: comments.map_or_else(Vec::new, |list| {
+                    list.iter().filter(|c| c.is_object()).cloned().collect()
+                }),
                 unplaced: true,
                 notice: Some(notice),
                 ..State::default()
@@ -495,7 +518,8 @@ impl Doc {
     }
 }
 
-/// The state, or the bytes of a `state.json` that does not hold one.
+/// The state, or the bytes of a `state.json` whose JSON or versions are
+/// unusable. A whole one this build can't read is an error and stays as it is.
 fn read_state(dir: &Path) -> Result<std::result::Result<State, Vec<u8>>> {
     let bytes = match fs::read(dir.join("state.json")) {
         Ok(bytes) => bytes,
@@ -504,11 +528,33 @@ fn read_state(dir: &Path) -> Result<std::result::Result<State, Vec<u8>>> {
     };
     // Every state ever written is an object that lists its versions. Without
     // that check `[]` and `{}` would read as an empty history.
-    let whole = serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .filter(|value| value["versions"].is_array())
-        .and_then(|value| serde_json::from_value(value).ok());
-    Ok(whole.ok_or(bytes))
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(Err(bytes));
+    };
+    if Vec::<Version>::deserialize(&value["versions"]).is_err() {
+        return Ok(Err(bytes));
+    }
+    let state = serde_json::from_value(value).context(
+        "This version of Helix can't read the saved history of this document. Update Helix.",
+    )?;
+    Ok(Ok(state))
+}
+
+/// The version counter, if it can still be read from a damaged state. Quotes
+/// inside strings are escaped there, so only the field itself matches.
+fn counter(damaged: &[u8]) -> u64 {
+    const FIELD: &[u8] = b"\"next\":";
+    let Some(at) = damaged.windows(FIELD.len()).position(|w| w == FIELD) else {
+        return 0;
+    };
+    let digits = damaged[at + FIELD.len()..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit());
+    digits
+        .fold(0u64, |n, b| {
+            n.saturating_mul(10).saturating_add((b - b'0').into())
+        })
+        .min(u64::MAX / 2)
 }
 
 /// Copy a damaged state beside itself, never over an earlier one.
@@ -550,9 +596,14 @@ fn surviving(blobs: &Path) -> Result<(Vec<Version>, usize)> {
     names.sort();
     let (mut versions, mut broken) = (Vec::new(), 0);
     for name in names {
-        match fs::read(blobs.join(&name)) {
-            Ok(bytes) if digest(&bytes) == name => versions.push(Version {
-                id: format!("r{}", versions.len() + 1),
+        // A copy that can't be read just now may be fine. Writing it off would
+        // drop it from the history for good.
+        let bytes = fs::read(blobs.join(&name))
+            .context("Could not read a saved copy of this document. Try again.")?;
+        if digest(&bytes) == name {
+            versions.push(Version {
+                // The same contents get the same id from any recovery.
+                id: format!("r-{}", &name[..16]),
                 at: 0,
                 author: RECOVERED.to_owned(),
                 note: Some(UNKNOWN.to_owned()),
@@ -560,8 +611,9 @@ fn surviving(blobs: &Path) -> Result<(Vec<Version>, usize)> {
                 thread: None,
                 digest: name,
                 bytes: bytes.len() as u64,
-            }),
-            _ => broken += 1,
+            });
+        } else {
+            broken += 1;
         }
     }
     Ok((versions, broken))

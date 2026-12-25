@@ -1702,3 +1702,127 @@ echo '{"page":1,"pages":1,"text":"done","ocr":true,"width":1,"height":1}'
     assert!(matches!(ok, Ok(Ok(true))), "{ok:?}");
     Ok(())
 }
+
+/// Change the saved state of a document as JSON.
+fn rewrite_state(dir: &Path, change: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let path = dir.join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    change(&mut state);
+    let bytes = serde_json::to_vec(&state).unwrap();
+    fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+#[tokio::test]
+async fn a_state_from_a_newer_build_is_not_taken_for_damage() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let files = tempfile::tempdir()?;
+    let (path, dir) = two_versions(&app, files.path()).await?;
+    let note = json!({"path":path,"op":"add","text":"keep me"});
+    call(&app, "document.comment", note).await?;
+
+    // A kind this build does not know is read again from the file.
+    rewrite_state(&dir, |state| state["kind"] = json!("model"));
+    let opened = call(&app, "document.open", json!({"path":path})).await?;
+    assert_eq!(opened["comments"][0]["text"], "keep me");
+    assert_eq!(ids(&opened["versions"]), ["v1", "v2"]);
+    assert!(opened["document"]["notice"].is_null());
+    assert!(!dir.join("state.json.corrupt").exists());
+
+    // Anything else it can't understand is left alone for the build that can.
+    let newer = rewrite_state(&dir, |state| state["seen"] = json!({"at":1}));
+    let refused = call(&app, "document.open", json!({"path":path})).await;
+    assert!(refused.unwrap_err().to_string().contains("can't read"));
+    assert_eq!(fs::read(dir.join("state.json"))?, newer);
+    assert!(!dir.join("state.json.corrupt").exists());
+
+    // With the versions unusable, what else parses is carried over.
+    rewrite_state(&dir, |state| state["versions"] = json!([{"id":1}]));
+    let opened = call(&app, "document.open", json!({"path":path})).await?;
+    assert_eq!(opened["comments"][0]["text"], "keep me");
+    assert_eq!(contents(&dir, &opened["versions"]), ["one\n", "two\n"]);
+    let notice = s(&opened["document"]["notice"]);
+    assert!(notice.contains("Comments were kept"), "{notice}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn ids_from_a_recovery_never_name_other_contents() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let files = tempfile::tempdir()?;
+    let (path, dir) = two_versions(&app, files.path()).await?;
+    let by_content = |versions: &Value| -> HashMap<String, String> {
+        let list = versions.as_array().unwrap();
+        list.iter()
+            .map(|v| (s(&v["digest"]).to_owned(), s(&v["id"]).to_owned()))
+            .collect()
+    };
+    fs::write(dir.join("state.json"), "{")?;
+    let first = by_content(&call(&app, "document.open", json!({"path":path})).await?["versions"]);
+    // The list is shorter the second time, so positions have moved.
+    let lower = [digest("one\n"), digest("two\n")]
+        .into_iter()
+        .min()
+        .unwrap();
+    let kept = if lower == digest("two\n") {
+        "one\n"
+    } else {
+        "two\n"
+    };
+    fs::write(&path, kept)?;
+    fs::remove_file(dir.join("blobs").join(&lower))?;
+    fs::write(dir.join("state.json"), "{")?;
+    let second = by_content(&call(&app, "document.open", json!({"path":path})).await?["versions"]);
+    assert_eq!(second.len(), 1);
+    assert!(
+        second.iter().all(|(digest, id)| first[digest] == *id),
+        "{first:?} {second:?}"
+    );
+
+    // A counter that can still be read is not handed out again, whatever the clock says.
+    fs::write(
+        dir.join("state.json"),
+        br#"{"next":9000000000000000,"versions":[{"id"#,
+    )?;
+    call(&app, "document.open", json!({"path":path})).await?;
+    fs::write(&path, "three\n")?;
+    let state = call(&app, "document.state", json!({"path":path})).await?;
+    assert_eq!(state["document"]["version"], "v9000000000000001");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_that_cannot_be_read_just_now_is_not_written_off() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let files = tempfile::tempdir()?;
+    let (path, dir) = two_versions(&app, files.path()).await?;
+    let blob = dir.join("blobs").join(digest("one\n"));
+    fs::write(dir.join("state.json"), "{")?;
+    fs::set_permissions(&blob, fs::Permissions::from_mode(0o000))?;
+    assert!(
+        call(&app, "document.open", json!({"path":path}))
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(dir.join("state.json"))?, b"{");
+    fs::set_permissions(&blob, fs::Permissions::from_mode(0o600))?;
+    let opened = call(&app, "document.open", json!({"path":path})).await?;
+    assert_eq!(contents(&dir, &opened["versions"]), ["one\n", "two\n"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_open_leaves_the_notice_to_be_told() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let files = tempfile::tempdir()?;
+    let (path, dir) = two_versions(&app, files.path()).await?;
+    fs::write(dir.join("state.json"), "{")?;
+    let gone = json!({"path":path,"version":"v1"});
+    assert!(call(&app, "document.open", gone).await.is_err());
+    let opened = call(&app, "document.open", json!({"path":path})).await?;
+    assert!(
+        s(&opened["document"]["notice"]).contains("damaged"),
+        "{opened}"
+    );
+    Ok(())
+}
