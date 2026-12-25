@@ -106,6 +106,8 @@ extension Transport: HelixDocumentService {}
     let transport = Transport()
     @Published private(set) var snapshot: HelixObject = [:] {
         didSet {
+            let began = HelixPerf.mark()
+            defer { HelixPerf.end("derive", began) }
             // Bridge the service arrays once. A single stream update can
             // otherwise walk all chats and questions for every sidebar row.
             projects = snapshot.rows("projects")
@@ -590,6 +592,7 @@ extension Transport: HelixDocumentService {}
                 cursor = nil
                 throw CocoaError(.coderReadCorrupt)
             }
+            let merging = HelixPerf.mark()
             // The window below leaves out changes to events it does not hold.
             revisePassage(next)
             if let since = (next["lists_after"] as? NSNumber)?.int64Value {
@@ -662,6 +665,8 @@ extension Transport: HelixDocumentService {}
             }
             listCursor = next.number("cursor")
             apply(next)
+            HelixPerf.end("merge+apply", merging)
+            HelixPerf.snapshotApplied(next.string("thread"))
             if !updateHealthy, next["update"] != nil {
                 _ = try await transport.send("update.healthy")
                 updateHealthy = true

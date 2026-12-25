@@ -16,6 +16,16 @@ import SwiftUI
     private var origins: [Double] = []
     private var gaps: [Double] = []
     private weak var scroll: NSScrollView?
+    /// One turn of the run loop, from waking to sleeping again.
+    private var passStart: HelixPerf.Mark?
+    private var passApplied = 0
+    private var passMegas: [Double] = []
+    private var updatePasses: [Double] = []
+    private var updateMegas: [Double] = []
+    /// When the pass that took in the awaited chat ended.
+    private var awaited: String?
+    private var shownAt: Double?
+    private var layoutBefore = 0.0, layoutAt = 0.0
 
     init(_ session: HelixSession, _ window: NSWindow) {
         self.session = session
@@ -43,6 +53,42 @@ import SwiftUI
         origins.append(visible.minY)
         gaps.append(document.bounds.maxY - visible.maxY)
     }
+
+    private func pass(_ activity: CFRunLoopActivity) {
+        let now = CACurrentMediaTime()
+        if activity == .afterWaiting {
+            awake = now
+            passStart = HelixPerf.mark()
+            passApplied = HelixPerf.applied
+            return
+        }
+        guard let start = awake else { return }
+        awake = nil
+        let ms = (now - start) * 1000
+        stalls.append(ms)
+        let megas = passStart.map { Double(HelixPerf.instructions() &- $0.instructions) / 1e6 } ?? 0
+        passMegas.append(megas)
+        // A pass that applied a snapshot also updates and draws what it changed.
+        if HelixPerf.applied != passApplied {
+            updatePasses.append(ms)
+            updateMegas.append(megas)
+        }
+        if let awaited, shownAt == nil, HelixPerf.appliedThread == awaited {
+            shownAt = now
+            layoutAt = HelixPerf.totals["layout"]?.ms ?? 0
+        }
+    }
+
+    private static func phases() -> HelixObject {
+        var result: HelixObject = [:]
+        for (name, total) in HelixPerf.totals {
+            result[name] = ["count": total.count, "ms": (total.ms * 10).rounded() / 10,
+                            "mi": (Double(total.instructions) / 1e5).rounded() / 10, "kb": total.bytes / 1024] as HelixObject
+        }
+        return result
+    }
+
+    private static func layers(_ layer: CALayer) -> Int { 1 + (layer.sublayers ?? []).reduce(0) { $0 + layers($1) } }
 
     private static func cpu() -> Double {
         var info = thread_basic_info()
@@ -79,16 +125,14 @@ import SwiftUI
         let threads = step.strings("threads"), typed = Array(step.string("type"))
         let still = step.flag("still")
         var latencies: [Double] = [], opened: [Double] = [], moved = 0, compared = 0
+        var replies: [Double] = [], trees: [Double] = [], layouts: [Double] = [], rests: [Double] = [], openMegas: [Double] = []
+        HelixPerf.watchLayout(of: window.contentView!)
+        HelixPerf.reset()
 
         let link = window.contentView!.displayLink(target: self, selector: #selector(frame(_:)))
         link.add(to: .main, forMode: .common)
         let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.afterWaiting.rawValue | CFRunLoopActivity.beforeWaiting.rawValue, true, .max) { [weak self] _, activity in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let now = CACurrentMediaTime()
-                if activity == .afterWaiting { self.awake = now }
-                else if let start = self.awake { self.stalls.append((now - start) * 1000); self.awake = nil }
-            }
+            MainActor.assumeIsolated { self?.pass(activity) }
         }
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
         defer {
@@ -98,7 +142,7 @@ import SwiftUI
 
         // A driven window has no poller of its own.
         session.start()
-        let cpu = Self.cpu(), start = CACurrentMediaTime()
+        let cpu = Self.cpu(), start = CACurrentMediaTime(), instructions = HelixPerf.instructions()
         let first = still ? picture() : nil
         var turn = 0
         while CACurrentMediaTime() - start < seconds {
@@ -117,12 +161,25 @@ import SwiftUI
                 latencies.append((CACurrentMediaTime() - due) * 1000)
             } else if !threads.isEmpty {
                 let target = threads[turn % threads.count], asked = CACurrentMediaTime()
+                let before = HelixPerf.instructions()
+                (awaited, shownAt, layoutBefore) = (target, nil, HelixPerf.totals["layout"]?.ms ?? 0)
                 session.show(.chat(target))
-                while !session.current || transcript() == nil, CACurrentMediaTime() - asked < 5 { try await Task.sleep(for: .milliseconds(4)) }
+                while !session.current || (!HelixPerf.emptyTranscript && transcript() == nil) || shownAt == nil,
+                      CACurrentMediaTime() - asked < 5 { try await Task.sleep(for: .milliseconds(4)) }
                 window.contentView?.layoutSubtreeIfNeeded()
                 window.contentView?.displayIfNeeded()
                 CATransaction.flush()
-                opened.append((CACurrentMediaTime() - asked) * 1000)
+                let done = CACurrentMediaTime()
+                opened.append((done - asked) * 1000)
+                openMegas.append(Double(HelixPerf.instructions() &- before) / 1e6)
+                if let shownAt {
+                    let layout = layoutAt - layoutBefore
+                    replies.append((HelixPerf.appliedAt - asked) * 1000)
+                    trees.append((shownAt - HelixPerf.appliedAt) * 1000 - layout)
+                    layouts.append(layout)
+                    rests.append((done - shownAt) * 1000)
+                }
+                awaited = nil
             } else if let first, let next = picture() {
                 compared += 1
                 if next != first { moved += 1 }
@@ -146,9 +203,21 @@ import SwiftUI
             "gap_ms_over_24": gaps.filter { $0 > 24 }.count, "gap_max": gaps.max() ?? 0,
             "height": heights.last ?? 0, "visible": window.occlusionState.contains(.visible),
             "pinned": session.threadID.map { session.draft($0).pinned } ?? false,
+            "main_mi": Double(HelixPerf.instructions() &- instructions) / 1e6,
+            "busy_over_8": stalls.filter { $0 > 8.33 }.count,
+            "passes": Self.summary(passMegas), "update_ms": Self.summary(updatePasses), "update_mi": Self.summary(updateMegas),
+            "snapshots": HelixPerf.applied, "phases": Self.phases(), "view_layouts": HelixPerf.viewLayouts,
+            "views": window.contentView.map { Self.views($0).count } ?? 0,
+            "layers": window.contentView?.layer.map(Self.layers) ?? 0,
         ]
         if !latencies.isEmpty { result["key_ms"] = Self.summary(latencies) }
-        if !opened.isEmpty { result["open_ms"] = Self.summary(opened); result["opened_ms"] = opened.map { $0.rounded() } }
+        if !opened.isEmpty {
+            result["open_ms"] = Self.summary(opened)
+            result["opened_ms"] = opened.map { $0.rounded() }
+            result["open_mi"] = Self.summary(openMegas)
+            result["open_split"] = ["reply": Self.summary(replies), "update": Self.summary(trees),
+                                    "layout": Self.summary(layouts), "after": Self.summary(rests)] as HelixObject
+        }
         if still { result["still"] = ["compared": compared, "moved": moved] }
         return result
     }

@@ -504,6 +504,8 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
                 Group {
                     if session.runs.isEmpty {
                         emptyChat
+                    } else if HelixPerf.emptyTranscript {
+                        Color.clear
                     } else {
                         conversation
                     }
@@ -573,7 +575,7 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
     }
 
     private var conversation: some View {
-        let rows = transcript.current(session, expanded: expanded)
+        let rows = HelixPerf.time("rows") { transcript.current(session, expanded: expanded) }
         // A single tall answer can dwarf its prompt. Re-estimating the prompt
         // as it leaves a lazy stack changes the scroll range mid-gesture.
         // Keep large histories and offscreen interactive pages lazy.

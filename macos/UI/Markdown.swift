@@ -49,7 +49,9 @@ private struct MarkdownAnswer: View, Equatable {
     }
 
     var body: some View {
-        let blocks = stream.blocks(text, sources: sources, streaming: streaming)
+        let blocks = HelixPerf.time("parse", bytes: text.utf8.count) {
+            stream.blocks(text, sources: sources, streaming: streaming)
+        }
         let groups = groups(blocks)
         let after = shelf == nil ? [] : groups.reversed().reduce(into: [CGFloat(0)]) { $0.append($0.last! + $1.height) }
         VStack(alignment: .leading, spacing: 0) {
