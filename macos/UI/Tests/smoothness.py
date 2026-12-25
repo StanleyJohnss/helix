@@ -133,6 +133,13 @@ def switching(home):
                             {"cmd": "probe", "seconds": 10, "interval_ms": 700, "threads": threads[1:] + threads[:1]}])
 
 
+def opening(home):
+    """Long chats in turn with nothing else going on."""
+    threads = [chat(home, "Tall", 12), chat(home, "Many", 2, turns=14), chat(home, "Mixed", 6, turns=3)]
+    return interface(home, [{"cmd": "show", "thread": threads[0]}, FRONT,
+                            {"cmd": "probe", "seconds": 18, "interval_ms": 700, "threads": threads[1:] + threads[:1]}])
+
+
 def returning(home):
     """Back to the middle of a tall answer from another chat. Both gaps should match."""
     thread, other = chat(home, "Tall", 6), chat(home, "Other", 2)
@@ -152,7 +159,7 @@ def waiting(home):
                             {"cmd": "probe", "seconds": 10}])
 
 
-SCENARIOS = {item.__name__: item for item in (stream, reading, typing, agents, switching, returning, waiting)}
+SCENARIOS = {item.__name__: item for item in (stream, reading, typing, agents, switching, opening, returning, waiting)}
 
 
 def main():
