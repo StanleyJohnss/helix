@@ -806,8 +806,8 @@ struct HelixRowSpot {
         switch row.kind {
         case .user:
             HelixUserMessage(text: item.string("text"), files: Self.sent(item),
-                             places: HelixSession.places(item))
-                .modifier(HelixRewindAction(session: session, row: row))
+                             places: HelixSession.places(item), at: item.number("at"),
+                             rewind: HelixRewindAction.handler(session: session, row: row))
         case .header(let disclosure):
             if disclosure {
                 let open = expanded[row.owner] == true
@@ -1181,14 +1181,12 @@ private struct HelixUserMessage: View {
     let text: String
     let files: [HelixSentFile]
     let places: [HelixContext]
+    let at: Int64
+    var rewind: (() -> Void)?
     @State private var hover = false
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            if !text.isEmpty {
-                HelixCopyButton(text: text, label: "Copy message", visible: hover)
-                    .padding(.bottom, 8)
-            }
+        VStack(alignment: .trailing, spacing: 3) {
             VStack(alignment: .leading, spacing: 7) {
                 HelixSentItems(places: places, files: files)
                 if !text.isEmpty {
@@ -1203,15 +1201,37 @@ private struct HelixUserMessage: View {
             .background(Color.helixBubble, in: HelixShape(18, .continuous))
             .contextMenu {
                 if !text.isEmpty { Button("Copy Message") { HelixFormat.copy(text) } }
+                if let rewind { Button("Rewind…", action: rewind) }
             }
+            meta
         }
         .foregroundStyle(Color.helixConversation)
         .contentShape(Rectangle())
         .onHover { hover = $0 }
+        .accessibilityActions { if let rewind { Button("Rewind…", action: rewind) } }
         .frame(maxWidth: 548, alignment: .trailing)
         .padding(.leading, 10)
         .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.vertical, 12)
+        .padding(.top, 12).padding(.bottom, 4)
+    }
+
+    /// The actions keep their places while hidden, so nothing moves on hover.
+    /// The time stays flush with the bubble's edge.
+    private var meta: some View {
+        HStack(spacing: 8) {
+            if let rewind { HelixRewindButton(visible: hover, action: rewind) }
+            if !text.isEmpty {
+                HelixCopyButton(text: text, label: "Copy message", visible: hover, size: 20)
+            }
+            if at > 0 {
+                Text(Date(timeIntervalSince1970: Double(at)), style: .time)
+                    .font(.system(size: 11.5)).monospacedDigit()
+                    .foregroundStyle(Color.helixMuted)
+                    .help(HelixFormat.date(at))
+            }
+        }
+        .frame(minHeight: 20)
+        .padding(.trailing, 4)
     }
 }
 
