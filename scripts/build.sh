@@ -54,13 +54,23 @@ elif [[ -f "$root/.helix-local/update/installation.json" && "$profile" == debug 
     cargo_args+=(--release)
 fi
 
+# Panic messages hold source paths. Keep the builder's home folder out of
+# binaries that go to other people.
+remap="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+if [[ "$profile" == release && -z "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+    export CARGO_ENCODED_RUSTFLAGS="$remap"
+fi
+
 # Keep a standalone rg. Some Homebrew builds link PCRE2 from a path on the build host.
 tools="$target/helix-tools/$arch-$MACOSX_DEPLOYMENT_TARGET"
+# One built with other flags may still hold the builder's home folder.
 if ! [[ -x "$tools/bin/rg" && -e "$tools/ripgrep-15.2.0-notices.txt" &&
-        ! scripts/notices.py -nt "$tools/ripgrep-15.2.0-notices.txt" ]]; then
-    cargo install --locked --force ripgrep --version 15.2.0 --root "$tools" --target-dir "$target/helix-tools/build"
+        ! scripts/notices.py -nt "$tools/ripgrep-15.2.0-notices.txt" &&
+        "$(cat "$tools/flags" 2>/dev/null)" == "$remap" ]]; then
+    CARGO_ENCODED_RUSTFLAGS="$remap" cargo install --locked --force ripgrep --version 15.2.0 --root "$tools" --target-dir "$target/helix-tools/build"
     sources=("${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/ripgrep-15.2.0/Cargo.toml)
     /usr/bin/python3 -I -B scripts/notices.py "${sources[0]}" "$tools/ripgrep-15.2.0-notices.txt"
+    printf '%s' "$remap" > "$tools/flags"
 fi
 cargo build "${cargo_args[@]}" --target-dir "$build_target"
 /usr/bin/python3 -I -B scripts/notices.py Cargo.toml "$tools/THIRD-PARTY-NOTICES.txt"
