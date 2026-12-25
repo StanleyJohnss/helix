@@ -216,6 +216,7 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
     instructions.push_str(&format!(" Manage working context within {window} tokens using memory edits. Preserve the owner's instructions and source IDs."));
     reminders(db, r, &mut input, window, source, settings.err())?;
     let mut tools = tools::definitions(r);
+    agents::offer(app, db, r, &mut tools)?;
     if media::Attachments::from_input(&input).has_video() {
         tools.push(json!({"type":"video_read","execution":"client"}));
     }

@@ -161,6 +161,8 @@ import SwiftUI
 
     private var origin: String {
         if let owner { return "Started by “\(owner.title)”" }
+        let type = item.event.object("data").string("type")
+        if !type.isEmpty { return "Type: \(type)" }
         if item.kind == .subagent, let model = root?.string("model"), !model.isEmpty,
            session.run(id: item.run)?.string("model") == model {
             return "Same model as Helix"

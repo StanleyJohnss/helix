@@ -49,6 +49,24 @@ Ask Astra to “set the context window to 300,000 tokens and allow two subagents
 
 The context ring and memory reminders use the smaller of the local token budget and the known model window. Astra manages context with memory edits. Actual usage can exceed the budget between readings. The provider sets its own limits. Each lead counts unfinished agents, including paused and waiting ones. Lowering the limit keeps existing work running. Set it to zero to stop new delegations.
 
+### Agent types
+
+Save a role for subagents as a Markdown file in `~/.helix/agents`, for example `reviewer.md`:
+
+```markdown
+---
+description: Finds defects in a change
+effort: high
+---
+Report only defects you can explain with a concrete case. Do not edit files.
+```
+
+`description` is required and tells Astra when to use the type. `effort` is optional and must be a level the chat’s model offers. The text below the header is added to the project’s rules for that agent. The model is always the chat’s own. In a chat with **Persistent**, `effort` has no effect.
+
+Ask for a type by name, such as “have a reviewer check this”, or let Astra choose. The agent’s page shows its type. A trusted project can keep its own types in `.helix/agents`, and they replace yours with the same name. Types in other projects are ignored. Helix reads the file when an agent starts, so an edit applies to the next one.
+
+The names are part of each request in a chat’s lead agent, and descriptions are read only when Astra asks for help on agents. Without type files nothing is added. Each folder can hold 32 types of up to 64 KiB. Names follow the rules for saved prompts. If a file cannot be used, Astra sees the reason in the same help.
+
 ## Work and waits
 
 Scroll up to read an earlier part of a reply. **Jump to latest** appears in the right margin without changing the height of the conversation. Click it or scroll back to the end to follow new output.

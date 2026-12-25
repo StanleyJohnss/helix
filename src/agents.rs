@@ -1,0 +1,176 @@
+//! Agent types: Markdown files with extra instructions for a subagent. The
+//! owner keeps them in `~/.helix/agents`, a trusted project in
+//! `.helix/agents`. Without such files no request changes.
+use crate::*;
+use std::{collections::BTreeMap, fs, io::ErrorKind};
+
+const LISTED: usize = 32;
+
+pub struct Kind {
+    pub name: String,
+    description: String,
+    pub effort: Option<String>,
+    source: &'static str,
+    body: String,
+}
+
+impl Kind {
+    /// Added to the project's rules, which the subagent also gets.
+    pub fn instructions(&self, inherited: &str) -> String {
+        let own = format!("## {}/{}.md\n\n{}", self.source, self.name, self.body);
+        if inherited.is_empty() {
+            own
+        } else {
+            format!("{inherited}\n\n{own}")
+        }
+    }
+}
+
+fn load(path: &Path, source: &'static str) -> Result<Kind> {
+    let name = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .context("Invalid name")
+        .and_then(prompts::checked)?;
+    let bytes = prompts::read(path)?.context("The file is unavailable")?;
+    let text = std::str::from_utf8(&bytes).context("Expected UTF-8 text")?;
+    let (header, body) = prompts::split(text);
+    let lines: Vec<_> = header.unwrap_or_default().lines().collect();
+    let description = prompts::described(&lines).map(|d| d.1).unwrap_or_default();
+    ensure!(!description.is_empty(), "Add a description to the header");
+    ensure!(!body.trim().is_empty(), "Add instructions below the header");
+    let effort = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("effort:"))
+        .map(|value| prompts::unquote(value.trim()))
+        .filter(|value| !value.is_empty());
+    Ok(Kind {
+        name: name.to_owned(),
+        description,
+        effort,
+        source,
+        body: body.trim().to_owned(),
+    })
+}
+
+fn scan(
+    dir: &Path,
+    source: &'static str,
+    kinds: &mut BTreeMap<String, Kind>,
+    issues: &mut Vec<String>,
+) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound) => return,
+        Err(e) => return issues.push(format!("{source}: {e}")),
+    };
+    let mut paths: Vec<_> = entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            path.extension().is_some_and(|e| e == "md")
+                && !path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        })
+        .collect();
+    paths.sort();
+    if paths.len() > LISTED {
+        issues.push(format!("{source}: only the first {LISTED} files are used"));
+        paths.truncate(LISTED);
+    }
+    for path in paths {
+        match load(&path, source) {
+            Ok(kind) => {
+                kinds.insert(kind.name.clone(), kind);
+            }
+            Err(e) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                issues.push(format!("{source}/{name}: {e:#}"));
+            }
+        }
+    }
+}
+
+/// Types by name. A trusted project's file replaces the owner's of that name.
+fn all(app: &Service, db: &Connection, r: &Run) -> Result<(BTreeMap<String, Kind>, Vec<String>)> {
+    let (mut kinds, mut issues) = (BTreeMap::new(), vec![]);
+    scan(
+        &app.home.join("agents"),
+        "~/.helix/agents",
+        &mut kinds,
+        &mut issues,
+    );
+    if copies::trusted(app, &r.project)
+        && let Some(path) = find(db, "SELECT path FROM projects WHERE id=?", [&r.project])?
+    {
+        let dir = Path::new(&path).join(".helix/agents");
+        scan(&dir, ".helix/agents", &mut kinds, &mut issues);
+    }
+    Ok((kinds, issues))
+}
+
+/// Adds the `type` argument to the `agent` tool, only when there are types.
+pub fn offer(app: &Service, db: &Connection, r: &Run, tools: &mut [Value]) -> Result<()> {
+    let Some(tool) = tools.iter_mut().find(|tool| tool["name"] == "agent") else {
+        return Ok(());
+    };
+    let (kinds, _) = all(app, db, r)?;
+    if !kinds.is_empty() {
+        let names: Vec<_> = kinds.keys().collect();
+        tool["parameters"]["properties"]["type"] = json!({"type":"string","enum":names,
+            "description":"Optional role set up by the owner. See help agent."});
+    }
+    Ok(())
+}
+
+/// For `help agent`. Nothing is added without files.
+pub fn help(app: &Service, db: &Connection, r: &Run, help: &mut Value) -> Result<()> {
+    let (kinds, issues) = all(app, db, r)?;
+    if !kinds.is_empty() {
+        help["type"] = json!(
+            "Optional. Adds the owner's instructions for that role to the subagent. Give the assignment in task as usual."
+        );
+        help["types"] = kinds
+            .values()
+            .map(|k| {
+                json!({"name":k.name,"description":clip(&k.description, 300),
+                       "effort":k.effort,"source":k.source})
+            })
+            .collect();
+    }
+    if !issues.is_empty() {
+        help["type_issues"] = json!(issues);
+    }
+    Ok(())
+}
+
+/// The type a new subagent asked for, with an effort its model supports.
+pub fn chosen(app: &Service, db: &Connection, r: &Run, args: &Value) -> Result<Option<Kind>> {
+    let Some(value) = args.get("type").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let name = value.as_str().context("Expected type as text")?;
+    let (mut kinds, issues) = all(app, db, r)?;
+    let Some(mut kind) = kinds.remove(name) else {
+        let known = kinds.into_keys().collect::<Vec<_>>().join(", ");
+        bail!(
+            "Unknown agent type {name}. Available: {}.{}",
+            if known.is_empty() { "none" } else { &known },
+            issues.iter().map(|i| format!(" {i}.")).collect::<String>()
+        );
+    };
+    if r.mode == "persistent" {
+        // Persistent has no fixed effort, and a subagent keeps its mode.
+        kind.effort = None;
+    } else if kind.effort.is_some() {
+        let ask = json!({"account":r.account,"model":r.model,"effort":kind.effort});
+        commands::validate_accounts(app, &ask).map_err(|e| {
+            let effort = kind.effort.as_deref().unwrap_or_default();
+            anyhow::anyhow!("{}/{name}.md asks for effort {effort}. {e}", kind.source)
+        })?;
+    }
+    Ok(Some(kind))
+}
+
+#[cfg(test)]
+mod tests;
