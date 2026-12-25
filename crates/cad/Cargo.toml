@@ -1,0 +1,13 @@
+[package]
+name = "helix-cad"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+manifold-rust = "0.19.10"
+meshbrep = "0.4.0"
+ttf-parser = "0.25"
