@@ -93,6 +93,11 @@ extension View {
                     HStack(spacing: 8) {
                         Button {
                             expand()
+                            // Esc folds the card again only while the keyboard is inside it.
+                            Task {
+                                await Task.yield()
+                                headerFocused = true
+                            }
                         } label: {
                             Label { Text("Answer question") } icon: { HelixStrand(state: .ask) }
                                 .font(type.medium(13)).foregroundStyle(Color.helixConversation)

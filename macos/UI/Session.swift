@@ -70,6 +70,8 @@ enum HelixDialog: Identifiable {
     var mode: String { effort == "persistent" ? "persistent" : "local" }
     @Published var sending = false
     @Published var focus = 0
+    /// The last value of `focus` an editor has acted on.
+    var focusSeen = -1
     /// A saved prompt that Quick Open sent to the composer.
     @Published var prompt: HelixPrompt?
     /// Kept here so the fields survive leaving the chat.

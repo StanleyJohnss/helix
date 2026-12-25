@@ -283,7 +283,7 @@ struct HelixComposer: View {
                             .foregroundStyle(Color.helixPlaceholder)
                             .allowsHitTesting(false)
                     }
-                    HelixMessageEditor(draft: draft, slash: slash, height: $editorHeight, writing: $writingMessage, focused: $focused,
+                    HelixMessageEditor(draft: draft, slash: slash, height: $editorHeight, writing: $writingMessage, focused: $focused, returning: settled,
                                        attach: attach, paste: { session.attachPaste($0, to: draft) }) { submit() }
                         .frame(height: height)
                 }
@@ -654,6 +654,8 @@ private struct HelixMessageEditor: NSViewRepresentable {
     @Binding var height: CGFloat
     @Binding var writing: Bool
     @Binding var focused: Bool
+    /// The chat was already open, for example with a question in place of the editor.
+    let returning: Bool
     let attach: ([URL]) -> Void
     let paste: (Data) -> Void
     let send: () -> Void
@@ -712,9 +714,12 @@ private struct HelixMessageEditor: NSViewRepresentable {
             DispatchQueue.main.async { slash.update(text) }
         }
         let needsFocus = coordinator.focus != draft.focus
+        let returned = coordinator.focus < 0 && returning && draft.focusSeen == draft.focus
         coordinator.focus = draft.focus
+        draft.focusSeen = draft.focus
         DispatchQueue.main.async {
-            if needsFocus { text.window?.makeFirstResponder(text) }
+            // An editor that comes back on its own leaves a search field its keyboard.
+            if needsFocus, !(returned && text.window?.firstResponder is NSTextView) { text.window?.makeFirstResponder(text) }
             coordinator.measure(text)
         }
     }
