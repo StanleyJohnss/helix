@@ -77,6 +77,10 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             return copies::command(app, cmd, a).await;
         }
         "rewind.preview" | "rewind.apply" | "rewind.undo" => {
+            // A rewind moves runs out of their chat, so note review runs first.
+            if cmd == "rewind.apply" {
+                workflow::settle(app);
+            }
             return rewind::command(app, cmd, a).await;
         }
         "thread.result" => return chats::result(&app.db.lock(), required(a, "thread")?),
@@ -116,7 +120,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     let mut retired = vec![];
     // A finished review must count before its chat goes away.
     if matches!(cmd, "thread.delete" | "project.delete") {
-        workflow::settle(app)?;
+        workflow::settle(app);
     }
     let files = if matches!(cmd, "send" | "chat.start" | "steer" | "followup.queue") {
         uploads::prepare(app, a).await

@@ -47,6 +47,15 @@ fn save(app: &Service, record: &Record) -> Result<()> {
     Ok(())
 }
 
+/// Chats that rewinds moved turns into, each with the chat they came from.
+pub(crate) fn origins(app: &Service) -> std::collections::HashMap<String, String> {
+    records(app)
+        .into_iter()
+        .filter(|r| !r.undone)
+        .map(|r| (r.branch, r.thread))
+        .collect()
+}
+
 /// The last rewind of this chat that can still be undone.
 pub fn latest(app: &Service, thread: &str) -> Value {
     records(app)

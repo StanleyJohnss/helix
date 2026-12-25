@@ -31,16 +31,25 @@ const SUMMARY: usize = 6_000;
 /// A result of this size is worth naming on its own.
 const NOISY: u64 = 8_000;
 const REVIEWS: usize = 40;
+/// Runs of past reviews, kept because a rewind can move them to another chat.
+const REVIEW_RUNS: usize = 200;
+/// Chats the summary lists by number.
+const LISTED: usize = 14;
 
 /// Guards the file. Take it before the database lock.
 static STATE: Mutex<()> = Mutex::new(());
 
+/// A missing file means the defaults. A file that cannot be read or parsed
+/// means off, so that damage never brings the card back.
 fn load(app: &Service) -> Value {
-    std::fs::read(app.root.join(FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    let found = match std::fs::read(app.root.join(FILE)) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return json!({}),
+        Err(_) => None,
+    };
+    found
         .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+        .unwrap_or_else(|| json!({"enabled":false}))
 }
 
 fn save(app: &Service, state: &Value) -> Result<()> {
@@ -49,6 +58,27 @@ fn save(app: &Service, state: &Value) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist(app.root.join(FILE))?;
     Ok(())
+}
+
+/// For bookkeeping on the way to something else, which must not fail with it.
+fn keep(app: &Service, state: &Value) {
+    if let Err(error) = save(app, state) {
+        eprintln!("Unable to save workflow suggestions: {error:#}");
+    }
+}
+
+/// The signed-in ChatGPT account. Each keeps its own batch and cooldown, and
+/// only its chats are counted.
+fn account(app: &Service) -> String {
+    s(&app.profiles.lock()["provider"]["account"]).to_owned()
+}
+
+fn ids(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
 }
 
 /// Where the review chat stands.
@@ -64,7 +94,8 @@ fn review(db: &Connection, thread: &str) -> Result<Review> {
         .query_row(
             // Reaching a question means the analysis reached the owner.
             "SELECT coalesce(max(r.status='completed'),0)
-                    OR EXISTS(SELECT 1 FROM questions q JOIN runs a ON a.id=q.run WHERE a.thread=?1),
+                    OR EXISTS(SELECT 1 FROM questions q JOIN runs a ON a.id=q.run
+                              WHERE a.thread=?1 AND q.approval IS NULL),
                     coalesce(max(r.status IN ('ready','running','waiting','paused')),0), count(*)
              FROM runs r WHERE r.thread=?1 AND r.parent IS NULL",
             [thread],
@@ -79,56 +110,94 @@ fn review(db: &Connection, thread: &str) -> Result<Review> {
     })
 }
 
-/// Brings the saved state up to date with the review chat and the clock.
-/// Returns the chat of a review that is still running.
-fn refresh(app: &Service, state: &mut Value, now: i64) -> Result<Option<String>> {
-    let before = state.clone();
+/// Settles one account's review chat. Returns it while it is still running.
+fn advance(db: &Connection, batch: &mut Value, now: i64) -> Result<Option<String>> {
     // A clock that was ahead must not hide new work until it catches up.
     for (key, latest) in [
         ("last_workflow_review_at", now),
         ("snoozed_until", now + SNOOZE),
     ] {
-        if state[key].as_i64().is_some_and(|at| at > latest) {
-            state[key] = json!(latest);
+        if batch[key].as_i64().is_some_and(|at| at > latest) {
+            batch[key] = json!(latest);
         }
     }
+    let Some(thread) = batch["pending"]["thread"].as_str().map(str::to_owned) else {
+        return Ok(None);
+    };
+    let at = batch["pending"]["at"].as_i64().unwrap_or(now).min(now);
+    let stopped = batch["pending"]["stopped"] == true;
+    match review(db, &thread)? {
+        Review::Done => {
+            batch["last_workflow_review_at"] = json!(at);
+            batch["snoozed_until"] = Value::Null;
+            batch["pending"] = Value::Null;
+        }
+        Review::Running => return Ok(Some(thread)),
+        // Stopped before it said anything: the work still waits for a review,
+        // but the card should not come straight back. The chat can be continued.
+        Review::Stopped if !stopped => {
+            batch["snoozed_until"] = json!(now + SNOOZE);
+            batch["pending"]["stopped"] = json!(true);
+        }
+        Review::Stopped => {}
+        // The message may still be on its way, or it was never sent.
+        Review::Missing if now - at > 86_400 => batch["pending"] = Value::Null,
+        Review::Missing => {}
+    }
+    Ok(None)
+}
+
+/// Brings the saved state up to date with the review chats and the clock.
+/// Returns the chat of the signed-in account's running review.
+fn refresh(app: &Service, state: &mut Value, now: i64) -> Result<Option<String>> {
+    let before = state.clone();
+    let current = account(app);
     let mut running = None;
-    let pending = state["pending"].clone();
-    if let Some(thread) = pending["thread"].as_str() {
-        let at = pending["at"].as_i64().unwrap_or(now).min(now);
-        let found = review(&app.db.lock(), thread)?;
-        match found {
-            Review::Done => {
-                state["last_workflow_review_at"] = json!(at);
-                state["snoozed_until"] = Value::Null;
-                state["pending"] = Value::Null;
+    let db = app.db.lock();
+    if let Some(accounts) = state.get_mut("accounts").and_then(Value::as_object_mut) {
+        for (id, batch) in accounts {
+            let found = advance(&db, batch, now)?;
+            if *id == current {
+                running = found;
             }
-            Review::Running => running = Some(thread.to_owned()),
-            // Stopped before it said anything: the work still waits for a
-            // review, but the card should not come straight back.
-            Review::Stopped => {
-                state["snoozed_until"] = json!(now + SNOOZE);
-                state["pending"] = Value::Null;
-            }
-            // The message may still be on its way, or it was never sent.
-            Review::Missing if now - at > 86_400 => state["pending"] = Value::Null,
-            Review::Missing => {}
         }
     }
+    // Note the runs of each review while they are still in its chat.
+    if state["reviews"].is_array() {
+        let mut runs: Vec<String> = ids(&state["review_runs"]).map(str::to_owned).collect();
+        let found = rows(
+            &db,
+            "SELECT json_quote(id) FROM runs WHERE thread IN (SELECT value FROM json_each(?))
+             ORDER BY rowid",
+            [state["reviews"].to_string()],
+        )?;
+        for run in found.iter().map(s) {
+            if !runs.iter().any(|known| known == run) {
+                runs.push(run.to_owned());
+            }
+        }
+        runs.drain(..runs.len().saturating_sub(REVIEW_RUNS));
+        if !runs.is_empty() {
+            state["review_runs"] = json!(runs);
+        }
+    }
+    drop(db);
     if *state != before {
-        save(app, state)?;
+        keep(app, state);
     }
     Ok(running)
 }
 
-/// Records a finished review while its chat still exists.
-pub fn settle(app: &Service) -> Result<()> {
+/// Records finished reviews before their chats are deleted or rewound. A failure
+/// is only logged: it must never stop the owner from doing either.
+pub fn settle(app: &Service) {
     let _state = STATE.lock();
     let mut state = load(app);
-    if state["pending"].is_object() {
-        refresh(app, &mut state, now())?;
+    if state["reviews"].is_array()
+        && let Err(error) = refresh(app, &mut state, now())
+    {
+        eprintln!("Unable to update workflow suggestions: {error:#}");
     }
-    Ok(())
 }
 
 pub fn set(app: &App, a: &Value) -> Result<Value> {
@@ -146,7 +215,7 @@ pub async fn later(app: &App) -> Result<Value> {
     {
         let _state = STATE.lock();
         let mut state = load(app);
-        state["snoozed_until"] = json!(now() + SNOOZE);
+        state["accounts"][account(app)]["snoozed_until"] = json!(now() + SNOOZE);
         save(app, &state)?;
     }
     status(app).await
@@ -160,27 +229,58 @@ struct Window {
     reviewed: bool,
     snoozed_until: i64,
     reviewing: Option<String>,
-    skip: HashSet<String>,
+    account: String,
+    skip: Skip,
+}
+
+/// What is left out of the count: review chats, their runs wherever a rewind
+/// put them, and chats that used another account.
+#[derive(Default)]
+struct Skip {
+    chats: HashSet<String>,
+    runs: HashSet<String>,
+}
+
+impl Skip {
+    fn has(&self, chat: &str, run: &str) -> bool {
+        self.chats.contains(chat) || self.runs.contains(run)
+    }
 }
 
 fn window(app: &Service, state: &mut Value, now: i64) -> Result<Window> {
     let reviewing = refresh(app, state, now)?;
+    let account = account(app);
+    let batch = &state["accounts"][&account];
     let limit = now - DAYS * 86_400;
-    let last = state["last_workflow_review_at"].as_i64();
+    let last = batch["last_workflow_review_at"].as_i64();
     Ok(Window {
         // On unless turned off: showing the card costs nothing.
         enabled: state["enabled"] != false,
         since: last.map_or(limit, |at| at.max(limit)),
         reviewed: last.is_some_and(|at| at >= limit),
-        snoozed_until: state["snoozed_until"].as_i64().unwrap_or(0),
+        snoozed_until: batch["snoozed_until"].as_i64().unwrap_or(0),
         reviewing,
-        skip: state["reviews"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|id| id.as_str().map(str::to_owned))
-            .collect(),
+        skip: Skip {
+            chats: ids(&state["reviews"]).map(str::to_owned).collect(),
+            runs: ids(&state["review_runs"]).map(str::to_owned).collect(),
+        },
+        account,
     })
+}
+
+impl Window {
+    /// Leaves out chats of other accounts, as the daily tip does.
+    fn skip_other_accounts(&mut self, db: &Connection) -> Result<()> {
+        let foreign = rows(
+            db,
+            "SELECT DISTINCT json_quote(thread) FROM runs WHERE account<>?",
+            [&self.account],
+        )?;
+        self.skip
+            .chats
+            .extend(foreign.iter().map(|id| s(id).to_owned()));
+        Ok(())
+    }
 }
 
 /// A separate connection, so reading history never holds up running tasks.
@@ -223,14 +323,14 @@ struct History {
     partial: bool,
 }
 
-/// Saved tool calls since `since`, without the review chats. Subagents count
+/// Saved tool calls since `since`, without what is skipped. Subagents count
 /// for the chat that started them.
-fn history(db: &Connection, since: i64, skip: &HashSet<String>, shapes: bool) -> Result<History> {
+fn history(db: &Connection, since: i64, skip: &Skip, shapes: bool) -> Result<History> {
     let mut found = History::default();
     // Walk back from the newest block and stop once the rows are clearly older,
     // so the cost follows the window rather than the size of the archive.
     let mut query = db.prepare(
-        "SELECT r.thread,b.observed,b.items FROM memory_blocks b LEFT JOIN runs r ON r.id=b.run
+        "SELECT r.thread,b.observed,b.items,b.run FROM memory_blocks b LEFT JOIN runs r ON r.id=b.run
          WHERE b.kind='exchange' ORDER BY b.seq DESC",
     )?;
     let mut rows = query.query([])?;
@@ -248,7 +348,7 @@ fn history(db: &Connection, since: i64, skip: &HashSet<String>, shapes: bool) ->
         let Some(chat) = row.get::<_, Option<String>>(0)? else {
             continue;
         };
-        if skip.contains(&chat) {
+        if skip.has(&chat, row.get_ref(3)?.as_str().unwrap_or_default()) {
             continue;
         }
         let Ok(text) = row.get_ref(2)?.as_str() else {
@@ -309,19 +409,36 @@ fn history(db: &Connection, since: i64, skip: &HashSet<String>, shapes: bool) ->
 }
 
 /// Chats with a task that finished since `since` and nothing still running.
-fn finished(db: &Connection, since: i64, skip: &HashSet<String>) -> Result<usize> {
+/// The turns a rewind moved aside belong to the chat they came from.
+fn finished(
+    db: &Connection,
+    since: i64,
+    skip: &Skip,
+    origins: &HashMap<String, String>,
+) -> Result<usize> {
     let mut query = db.prepare(
-        "SELECT DISTINCT r.thread FROM runs r
+        "SELECT r.thread,r.id FROM runs r
          WHERE r.parent IS NULL AND r.status='completed' AND r.ended>=?1
            AND NOT EXISTS(SELECT 1 FROM runs a WHERE a.thread=r.thread
                           AND a.status IN ('ready','running','waiting','paused'))",
     )?;
     let mut rows = query.query([since])?;
-    let mut count = 0;
+    let mut chats = HashSet::new();
     while let Some(row) = rows.next()? {
-        count += usize::from(!skip.contains(row.get_ref(0)?.as_str()?));
+        let chat = row.get_ref(0)?.as_str()?;
+        if !skip.has(chat, row.get_ref(1)?.as_str()?) {
+            let mut origin = chat;
+            // Bounded, in case two records ever point at each other.
+            for _ in 0..origins.len() {
+                let Some(earlier) = origins.get(origin) else {
+                    break;
+                };
+                origin = earlier;
+            }
+            chats.insert(origin.to_owned());
+        }
     }
-    Ok(count)
+    Ok(chats.len())
 }
 
 fn counts(chats: usize, found: &History, window: &Window) -> Value {
@@ -336,14 +453,16 @@ fn due(chats: usize, total: Sum) -> bool {
 
 pub async fn status(app: &App) -> Result<Value> {
     let now = now();
-    let window = {
+    let mut window = {
         let _state = STATE.lock();
         window(app, &mut load(app), now)?
     };
+    let origins = rewind::origins(app);
     let path = app.root.join("history.sqlite3");
     tokio::task::spawn_blocking(move || {
         let db = reader(&path)?;
-        let chats = finished(&db, window.since, &window.skip)?;
+        window.skip_other_accounts(&db)?;
+        let chats = finished(&db, window.since, &window.skip, &origins)?;
         let found = history(&db, window.since, &window.skip, false)?;
         let mut reply = counts(chats, &found, &window);
         reply["enabled"] = json!(window.enabled);
@@ -366,7 +485,7 @@ pub async fn summary(app: &App, a: &Value) -> Result<Value> {
         None => None,
     };
     let now = now();
-    let window = {
+    let mut window = {
         let _state = STATE.lock();
         let mut state = load(app);
         let mut window = window(app, &mut state, now)?;
@@ -379,9 +498,9 @@ pub async fn summary(app: &App, a: &Value) -> Result<Value> {
             let extra = reviews.len().saturating_sub(REVIEWS);
             reviews.drain(..extra);
             state["reviews"] = json!(reviews);
-            state["pending"] = json!({"thread":thread,"at":now});
-            save(app, &state)?;
-            window.skip.insert(thread.clone());
+            state["accounts"][&window.account]["pending"] = json!({"thread":thread,"at":now});
+            keep(app, &state);
+            window.skip.chats.insert(thread.clone());
         }
         window
     };
@@ -389,10 +508,12 @@ pub async fn summary(app: &App, a: &Value) -> Result<Value> {
     if let Some(running) = &window.reviewing {
         return Ok(json!({"reviewing":running}));
     }
+    let origins = rewind::origins(app);
     let path = app.root.join("history.sqlite3");
     tokio::task::spawn_blocking(move || {
         let db = reader(&path)?;
-        let chats = finished(&db, window.since, &window.skip)?;
+        window.skip_other_accounts(&db)?;
+        let chats = finished(&db, window.since, &window.skip, &origins)?;
         let found = history(&db, window.since, &window.skip, true)?;
         let mut reply = counts(chats, &found, &window);
         reply["summary"] = json!(describe(&db, &path, chats, &found, &window)?);
@@ -401,8 +522,10 @@ pub async fn summary(app: &App, a: &Value) -> Result<Value> {
     .await?
 }
 
+/// A name on one line that cannot close or open a tag around the summary.
 fn one_line(text: &str, limit: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = text.replace('<', "‹").replace('>', "›");
     match text.char_indices().nth(limit) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text,
@@ -457,19 +580,19 @@ struct Pattern<'a> {
     chats: BTreeMap<&'a str, u64>,
 }
 
-/// Chats named by number, so each identifier appears once.
+/// The chats the summary lists, numbered. Nothing else may be cited.
 #[derive(Default)]
 struct Named<'a>(Vec<&'a str>);
 
 impl<'a> Named<'a> {
-    fn number(&mut self, chat: &'a str) -> usize {
-        match self.0.iter().position(|known| *known == chat) {
-            Some(at) => at + 1,
-            None => {
-                self.0.push(chat);
-                self.0.len()
-            }
+    fn number(&mut self, chat: &'a str) -> Option<usize> {
+        if let Some(at) = self.0.iter().position(|known| *known == chat) {
+            return Some(at + 1);
         }
+        (self.0.len() < LISTED).then(|| {
+            self.0.push(chat);
+            self.0.len()
+        })
     }
 }
 
@@ -550,30 +673,37 @@ fn describe(
             tokens(sum.bytes)
         ));
     }
+    lines.push("\nLargest single results:".into());
+    let noisy = found.commands.iter().filter(|c| c.bytes >= NOISY);
+    for command in largest(noisy, |c| c.bytes, 6) {
+        let chat = named
+            .number(&command.chat)
+            .map_or_else(String::new, |number| format!(" (#{number})"));
+        lines.push(format!(
+            "- ~{}: `{}`{chat}",
+            tokens(command.bytes),
+            command.shape,
+        ));
+    }
     lines.push("\nRepeated command shapes (arguments removed), by total output:".into());
     let repeated = patterns.into_iter().filter(|(_, p)| p.sum.calls >= 3);
     for (shape, pattern) in largest(repeated, |p| p.1.sum.bytes, 12) {
         let ran = largest(pattern.chats.iter(), |c| *c.1, 3);
         let ran: Vec<_> = ran
             .iter()
-            .map(|(id, _)| format!("#{}", named.number(id)))
+            .filter_map(|(id, _)| named.number(id))
+            .map(|number| format!("#{number}"))
             .collect();
         lines.push(format!(
-            "- {}× in {} chats, ~{}: `{shape}` ({})",
+            "- {}× in {} chats, ~{}: `{shape}`{}",
             pattern.sum.calls,
             pattern.chats.len(),
             tokens(pattern.sum.bytes),
-            ran.join(" "),
-        ));
-    }
-    lines.push("\nLargest single results:".into());
-    let noisy = found.commands.iter().filter(|c| c.bytes >= NOISY);
-    for command in largest(noisy, |c| c.bytes, 6) {
-        lines.push(format!(
-            "- ~{}: `{}` (#{})",
-            tokens(command.bytes),
-            command.shape,
-            named.number(&command.chat),
+            if ran.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", ran.join(" "))
+            },
         ));
     }
     for (id, _) in largest(&found.chats, |c| c.1.bytes, 5) {
@@ -595,7 +725,7 @@ fn describe(
     } else {
         "\nChats:\n"
     });
-    for (at, id) in named.0.iter().take(14).enumerate() {
+    for (at, id) in named.0.iter().enumerate() {
         let Some(info) = chats.get(id) else { continue };
         let project = info.project.as_ref().map_or(String::new(), |(name, _)| {
             format!(", {}", one_line(name, 40))
@@ -611,7 +741,7 @@ fn describe(
     let _ = write!(
         tail,
         "\nTo read one chat's commands and results, only for reading:\n\
-         sqlite3 -readonly '{}' \"SELECT e.kind,substr(e.text,1,200),substr(json_extract(e.data,'$.command'),1,2000),substr(json_extract(e.data,'$.output'),1,2000) FROM events e JOIN runs r ON r.id=e.run WHERE r.thread='CHAT_ID' ORDER BY e.id\"",
+         sqlite3 -readonly '{}' \"SELECT e.kind,substr(e.text,1,200),substr(json_extract(e.data,'$.command'),1,500),substr(json_extract(e.data,'$.output'),1,1000) FROM events e JOIN runs r ON r.id=e.run WHERE r.thread='CHAT_ID' ORDER BY e.id LIMIT 100\"\n(100 events at a time; add OFFSET 100 for more)",
         path.display().to_string().replace('\'', "'\\''"),
     );
 
