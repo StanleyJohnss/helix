@@ -3133,3 +3133,24 @@ async fn an_agent_uses_a_server_only_while_the_owner_is_signed_in() -> Result<()
     assert!(refused.is_err() && server.grants("authorization_code") == 1);
     Ok(())
 }
+
+#[test]
+fn stopping_finishes_a_store_but_does_not_wait_for_a_prompt() {
+    use std::{sync::mpsc, time::Instant};
+    let runtime = || tokio::runtime::Runtime::new().unwrap();
+    let (stored, done) = mpsc::channel();
+    let store = runtime();
+    store.spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(1300));
+        stored.send(())
+    });
+    wind_down(store, Instant::now() + Duration::from_secs(5));
+    assert!(done.try_recv().is_ok());
+
+    let (_answer, prompt) = mpsc::channel::<()>();
+    let waiting = runtime();
+    waiting.spawn_blocking(move || prompt.recv());
+    let start = Instant::now();
+    wind_down(waiting, start);
+    assert!(start.elapsed() < Duration::from_secs(4));
+}

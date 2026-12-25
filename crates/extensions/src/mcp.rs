@@ -479,6 +479,11 @@ async fn dispatch(
     if let Some(data) = result.get("structuredContent") {
         selected["structuredContent"] = data.clone();
     }
+    if wire.unread() {
+        selected["note"] = json!(
+            "The saved sign-in could not be read from Keychain, so this call ran without one. The owner can allow Helix to use its Keychain item."
+        );
+    }
     Ok(selected)
 }
 

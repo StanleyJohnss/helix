@@ -333,12 +333,81 @@ async fn a_keychain_prompt_does_not_hold_up_servers_without_sign_in() -> Result<
     assert_eq!(status, json!({"servers":[]}));
 
     owner.configure(http(server.url()))?;
-    timeout(Duration::from_secs(8), owner.call("run")).await??;
+    let output = timeout(Duration::from_secs(8), owner.call("run")).await??;
+    let note = output["note"].as_str().unwrap_or_default();
+    assert!(note.contains("without one"), "{output}");
     server.change(|b| b.protected = true);
     let error = text(timeout(Duration::from_secs(2), owner.call("run")).await?);
     assert!(error.contains("Keychain"), "{error}");
     drop(answer);
     assert_eq!(owner.state().await?, "signed_out");
+    server.change(|b| b.protected = false);
+    assert!(owner.call("run").await?["note"].is_null());
+    Ok(())
+}
+
+/// A Keychain that stores nothing while the test holds the lock.
+struct Slow(Memory, Arc<std::sync::RwLock<()>>);
+
+impl Vault for Slow {
+    fn load(&self) -> Result<Option<Vec<u8>>> {
+        self.0.load()
+    }
+
+    fn save(&self, data: Option<&[u8]>) -> Result<()> {
+        let _open = self.1.read().unwrap();
+        self.0.save(data)
+    }
+}
+
+#[tokio::test]
+async fn a_slow_store_for_one_server_does_not_sign_out_another() -> Result<()> {
+    let (server, other) = (Server::start().await?, Server::start().await?);
+    let mut owner = Owner::new(json!({}))?;
+    fs::write(
+        owner.root.join("extensions/mcp.json"),
+        json!({"mcpServers":{"files":{"url":server.url()},"other":{"url":other.url()}}})
+            .to_string(),
+    )?;
+    let gate = Arc::new(std::sync::RwLock::new(()));
+    let vault = Arc::new(Slow(Memory::default(), gate.clone()));
+    owner.sign_ins = SignIns::with(&owner.root, vault, |page| fixture::approve(page.as_str()));
+    for name in ["files", "other"] {
+        let cancel = CancellationToken::new();
+        let _ = owner.sign_ins.login(name, &cancel).await?;
+    }
+    // This server would also run the call for nobody in particular.
+    server.change(|b| b.protected = false);
+    other.expire();
+    // The sign-in itself asked without a token.
+    server.forget();
+
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    let (locked, ready) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _closed = gate.write().unwrap();
+        locked.send(()).unwrap();
+        let _ = held.recv();
+    });
+    ready.recv()?;
+    let renewing = tokio::spawn(owner.request("run", call("other"), CancellationToken::new()));
+    timeout(Duration::from_secs(5), async {
+        while other.grants("refresh_token") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let pending = tokio::spawn(owner.call("run"));
+    tokio::time::sleep(Duration::from_millis(3300)).await;
+    drop(hold);
+    pending.await??;
+    renewing.await??;
+    let requests = server.seen("/mcp");
+    assert!(requests.len() > 2);
+    for request in requests.iter().filter(|r| r.rpc().is_some()) {
+        assert!(request.headers.contains("authorization: Bearer"));
+    }
     Ok(())
 }
 

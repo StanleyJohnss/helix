@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::{
     config::expand,
-    oauth::{Authorization, Challenge, bearer, challenge},
+    oauth::{Authorization, Challenge, Credential, bearer, challenge},
     wire::MODERN,
 };
 
@@ -40,6 +40,8 @@ pub struct Http {
     // The token of the last request. Closing a session must not renew it.
     token: Option<HeaderValue>,
     challenge: Option<Challenge>,
+    // The last request went out without a sign-in that may exist.
+    unread: bool,
     // A sign-in is for one address. Once a request carries it, a redirect is
     // an error instead of a second address that receives the call.
     stay: Arc<AtomicBool>,
@@ -88,6 +90,7 @@ impl Http {
             authorization,
             token: None,
             challenge: None,
+            unread: false,
             stay,
         })
     }
@@ -106,18 +109,31 @@ impl Http {
         self.challenge.clone()
     }
 
+    pub fn unread(&self) -> bool {
+        self.unread
+    }
+
     /// Post once, with the owner's sign-in if there is one. A 401 means that
     /// the server refused to run the request, so it is sent again once with a
     /// renewed token. No other outcome is ever repeated.
     async fn post(&mut self, headers: &HeaderMap, message: &Value) -> Result<Response> {
         let mut renewed = None;
+        self.unread = false;
         loop {
             let token = match (&self.authorization, renewed.take()) {
                 (_, Some(token)) => Some((token, true)),
-                (Authorization::User(access), None) => access
-                    .token(&self.endpoint)
-                    .await?
-                    .map(|token| (token, false)),
+                (Authorization::User(access), None) => match access.token(&self.endpoint).await? {
+                    Credential::Token(token) => Some((token, false)),
+                    // The owner's session does not go on as nobody.
+                    _ if self.token.is_some() => {
+                        return Err(access.required(&self.endpoint).await);
+                    }
+                    Credential::Missing => None,
+                    Credential::Unread => {
+                        self.unread = true;
+                        None
+                    }
+                },
                 _ => None,
             };
             let mut request = self

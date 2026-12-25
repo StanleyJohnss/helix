@@ -84,7 +84,6 @@ enum Cause {
 
 #[derive(Default)]
 struct State {
-    loaded: bool,
     failed: Option<Instant>,
     records: BTreeMap<String, Record>,
     /// By server name and URL.
@@ -97,6 +96,8 @@ pub struct SignIns {
     vault: Arc<dyn Vault>,
     browser: Browser,
     state: Arc<Mutex<State>>,
+    // The records were read. Set under the lock of `state`.
+    loaded: Arc<AtomicBool>,
     // Requests do not wait again for a Keychain that kept one waiting.
     slow: AtomicBool,
     login: Arc<Mutex<()>>,
@@ -149,6 +150,7 @@ impl SignIns {
             vault,
             browser: Box::new(browser),
             state: Arc::default(),
+            loaded: Arc::default(),
             slow: AtomicBool::default(),
             login: Arc::default(),
             renewals: MapLock::default(),
@@ -159,14 +161,14 @@ impl SignIns {
 
     async fn state(&self) -> Result<OwnedMutexGuard<State>> {
         let mut state = self.state.clone().lock_owned().await;
-        if state.loaded {
+        if self.loaded.load(Ordering::Relaxed) {
             return Ok(state);
         }
         // A locked Keychain must not prompt again for every request.
         if let Some(at) = state.failed {
             ensure!(at.elapsed() > Duration::from_secs(30), UNREADABLE);
         }
-        let vault = self.vault.clone();
+        let (vault, read) = (self.vault.clone(), self.loaded.clone());
         tokio::task::spawn_blocking(move || {
             let loaded = vault.load().and_then(|data| match data {
                 Some(data) => serde_json::from_slice(&data).map_err(|_| anyhow!(UNREADABLE)),
@@ -175,7 +177,7 @@ impl SignIns {
             match loaded {
                 Ok(records) => {
                     state.records = records;
-                    state.loaded = true;
+                    read.store(true, Ordering::Relaxed);
                     Ok(state)
                 }
                 Err(error) => {
@@ -187,17 +189,27 @@ impl SignIns {
         .await?
     }
 
-    /// For requests. Most servers need no sign-in, so an open Keychain prompt
-    /// holds one up for a few seconds only. Reading goes on in the background.
+    /// For requests. Most servers need no sign-in, so a prompt for the first
+    /// Keychain read holds one up for a few seconds only. Reading goes on in
+    /// the background. None means that the records were never read.
     async fn glance(&self) -> Option<OwnedMutexGuard<State>> {
-        let patience = if self.slow.load(Ordering::Relaxed) {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_secs(3)
-        };
-        let state = timeout(patience, self.state()).await;
-        self.slow.store(state.is_err(), Ordering::Relaxed);
-        state.ok()?.ok()
+        if !self.loaded.load(Ordering::Relaxed) {
+            let patience = if self.slow.load(Ordering::Relaxed) {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_secs(3)
+            };
+            match timeout(patience, self.state()).await {
+                Ok(state) => return state.ok(),
+                Err(_) => self.slow.store(true, Ordering::Relaxed),
+            }
+            if !self.loaded.load(Ordering::Relaxed) {
+                return None;
+            }
+        }
+        // Another server's sign-in is being stored. Going on without this
+        // one's would run a call as nobody.
+        self.state().await.ok()
     }
 
     /// Wait until every token already issued is stored. No new renewal starts
@@ -275,7 +287,7 @@ impl SignIns {
             urls.insert(name.clone(), url);
         }
         // Nothing to show is no reason for a Keychain prompt.
-        if servers.is_empty() && !self.state.try_lock().is_ok_and(|state| state.loaded) {
+        if servers.is_empty() && !self.loaded.load(Ordering::Relaxed) {
             return Ok(json!({"servers":[]}));
         }
         let state = self.state().await?;
@@ -497,6 +509,7 @@ impl SignIns {
     /// Forget the sign-in here first. The caller closes the server's sessions,
     /// then revokes the returned sign-in.
     pub async fn logout(self: &Arc<Self>, name: &str) -> Result<Retired> {
+        let _storing = self.storing.read().await;
         let state = self.state().await?;
         let old = state.records.get(name).cloned();
         self.save(state, name, None, Change::Account).await?;
@@ -759,6 +772,14 @@ pub(crate) enum Authorization {
     User(Access),
 }
 
+pub(crate) enum Credential {
+    Token(String),
+    /// The owner is not signed in at this address.
+    Missing,
+    /// The Keychain was never read, so nobody knows.
+    Unread,
+}
+
 /// One server's view of its sign-in, for one session.
 #[derive(Clone)]
 pub(crate) struct Access {
@@ -789,23 +810,23 @@ impl Access {
     }
 
     /// The access token for exactly this URL, renewed shortly before it expires.
-    pub async fn token(&self, url: &Url) -> Result<Option<String>> {
+    pub async fn token(&self, url: &Url) -> Result<Credential> {
         // Without the Keychain go on as if signed out. Most servers need no
         // sign-in, and `required` reports the problem for one that does.
         let Some(state) = self.owner.glance().await else {
-            return Ok(None);
+            return Ok(Credential::Unread);
         };
         self.check()?;
         let Some(tokens) = state.token(&self.name, url.as_str()).cloned() else {
-            return Ok(None);
+            return Ok(Credential::Missing);
         };
         drop(state);
         if tokens.refresh.is_none() || !past(tokens.renew) {
-            return Ok(Some(tokens.access));
+            return Ok(Credential::Token(tokens.access));
         }
         match self.spawn(url, &tokens.access, Cause::Expiry).await {
-            Err(_) if !past(tokens.expires) => Ok(Some(tokens.access)),
-            result => result.map(Some),
+            Err(_) if !past(tokens.expires) => Ok(Credential::Token(tokens.access)),
+            result => result.map(Credential::Token),
         }
     }
 
