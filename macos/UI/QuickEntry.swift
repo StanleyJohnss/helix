@@ -35,20 +35,24 @@ import SwiftUI
     private(set) var panel: HelixQuickPanel?
     private var choosing = false
 
-    init(_ session: HelixSession) { self.session = session }
+    init(_ session: HelixSession) {
+        self.session = session
+        super.init()
+        session.closeQuickEntry = { [weak self] in self?.close() }
+    }
 
     func toggle() {
         if let panel, panel.isVisible, panel.isKeyWindow { close() } else { open() }
     }
 
     func open() {
+        guard !session.restarting else { return }
         if let panel, panel.isVisible {
             panel.makeKeyAndOrderFront(nil)
             return
         }
         let state = session.quick
         if state.isEmpty { state.project = session.project?.recordID }
-        state.error = nil
         let panel = HelixQuickPanel(
             contentRect: NSRect(origin: .zero, size: HelixQuickEntryView.size),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
@@ -124,7 +128,10 @@ import SwiftUI
 
     func send() {
         Task {
-            if await session.startQuickEntry() { close() }
+            if await session.startQuickEntry() { close() } else if panel == nil, let error = session.quick.error {
+                // Closed while sending. The message still waits in the panel.
+                session.failure = "Quick entry didn’t start the chat. " + error
+            }
         }
     }
 }
@@ -135,6 +142,16 @@ final class HelixQuickPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     override func performClose(_ sender: Any?) { dismiss() }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // The keys go to Helix while another app is in front. Command-Q must not quit Helix unseen.
+        if !NSApp.isActive, event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "q" {
+            dismiss()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     override func sendEvent(_ event: NSEvent) {
         // Esc while an input method is composing belongs to the input method.

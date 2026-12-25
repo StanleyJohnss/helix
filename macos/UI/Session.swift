@@ -285,6 +285,8 @@ extension Transport: HelixDocumentService {}
     private(set) var healthyAt: Int64 = 0
     #endif
     private(set) var restarting = false
+    /// Set by the panel, which must be closed before a restart.
+    var closeQuickEntry: () -> Void = {}
     private var restoredCheckpoint = false
     var exitForUpdate: () -> Void = { NSApp.terminate(nil) }
     var hasActiveWork: Bool { threads.contains(where: \.isActive) }
@@ -1178,8 +1180,14 @@ extension Transport: HelixDocumentService {}
         let message = quick.message
         if quick.attempted != nil {
             // The reply to the last try was lost. The chat may exist already.
-            guard let now = try? await transport.send("snapshot") as? HelixObject else {
+            guard let now = try? await transport.send("snapshot", ["draft": true, "windowed": true]) as? HelixObject else {
                 quick.error = "Helix couldn’t reach its service. Your message is still here."
+                return false
+            }
+            // The service hands an update over in whichever snapshot comes first.
+            if let info = now["update"] as? HelixObject, info.string("status") == "installing" {
+                draft.sending = false
+                receiveUpdate(info)
                 return false
             }
             if now.rows("threads").contains(where: { $0.recordID == quick.thread }) {
@@ -1452,6 +1460,8 @@ extension HelixSession {
             }
         }
         NSApp.mainWindow?.makeFirstResponder(nil)
+        // Text typed after the checkpoint would be lost.
+        closeQuickEntry()
         try checkpoint(preflight: false)
         if forUpdate {
             transport.suspend()
@@ -1490,8 +1500,10 @@ extension HelixSession {
             )
         }
         if !quick.isEmpty {
-            // Quick entry has no chat yet. After the restart its text waits in a new one.
-            saved[quick.thread] = HelixRestartState.Draft(
+            // After the restart the text waits in a new chat. A send whose reply was
+            // lost may have used this ID already, and that chat has its own draft.
+            let taken = drafts[quick.thread] != nil || threads.contains { $0.recordID == quick.thread }
+            saved[taken ? UUID().uuidString.lowercased() : quick.thread] = HelixRestartState.Draft(
                 text: quick.draft.text, files: quick.draft.files, mode: "local", row: nil, expanded: [:], question: nil,
                 effort: "", unsent: true, project: quick.project, model: nil, speed: "", context: nil
             )
