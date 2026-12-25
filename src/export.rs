@@ -2,13 +2,19 @@
 //! answers, replies and their sources. Reasoning summaries, tool calls, command
 //! output, account names and file paths on this Mac stay in Helix.
 use crate::*;
-use rusqlite::OptionalExtension;
-use std::collections::HashSet;
 
 struct Upload {
     id: String,
     key: String,
     name: String,
+}
+
+/// An archived file and the attachment entry that will link to it.
+struct Copy {
+    message: usize,
+    file: usize,
+    name: String,
+    plan: helix_memory::CopyPlan,
 }
 
 /// Build the export in a private folder. The interface moves it to the place
@@ -33,7 +39,7 @@ pub async fn chat(app: &App, args: &Value) -> Result<Value> {
     let parent = app.root.join("exports");
     let (mut chat, copies) = {
         let db = app.db.lock();
-        read(&db, &app.root, &thread, folder.as_deref())?
+        read(&db, &app.root, &thread, folder.is_some())?
     };
     let (cancel, started) = (app.shutdown.clone(), now());
     tokio::task::spawn_blocking(move || {
@@ -43,12 +49,15 @@ pub async fn chat(app: &App, args: &Value) -> Result<Value> {
             .prefix("chat-")
             .tempdir_in(&parent)?;
         if let Some(folder) = folder.as_ref().filter(|_| !copies.is_empty()) {
-            let folder = staging.path().join(folder);
-            std::fs::create_dir(&folder)?;
-            for (file, copy) in copies {
-                let mut out = std::fs::File::create_new(folder.join(&file))?;
-                copy.write(&mut out, || cancel.is_cancelled())
-                    .with_context(|| format!("Could not export the attachment {file}."))?;
+            let place = staging.path().join(folder);
+            std::fs::create_dir(&place)?;
+            for copy in copies {
+                let (saved, mut out) = create(&place, &copy.name)?;
+                copy.plan
+                    .write(&mut out, || cancel.is_cancelled())
+                    .with_context(|| format!("Could not export the attachment {saved}."))?;
+                chat["messages"][copy.message]["attachments"][copy.file]["file"] =
+                    json!(format!("{folder}/{saved}"));
             }
         }
         let (file, text) = if markdown {
@@ -64,8 +73,33 @@ pub async fn chat(app: &App, args: &Value) -> Result<Value> {
     .await?
 }
 
+/// The disk decides which names are the same, whatever their case or accents.
+fn create(folder: &Path, name: &str) -> Result<(String, std::fs::File)> {
+    let path = Path::new(name);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let mut saved = name.to_owned();
+    let mut number = 2;
+    loop {
+        match std::fs::File::create_new(folder.join(&saved)) {
+            Ok(file) => return Ok((saved, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                saved = format!("{stem} {number}{extension}");
+                number += 1;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Could not export the attachment {name}."));
+            }
+        }
+    }
+}
+
 /// Exports the interface never collected.
-fn sweep(parent: &Path) {
+pub fn sweep(parent: &Path) {
     let old = Duration::from_secs(24 * 60 * 60);
     for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
         let age = entry.metadata().and_then(|m| m.modified()).ok();
@@ -82,8 +116,8 @@ fn read(
     db: &Connection,
     root: &Path,
     thread: &str,
-    folder: Option<&str>,
-) -> Result<(Value, Vec<(String, helix_memory::CopyPlan)>)> {
+    attachments: bool,
+) -> Result<(Value, Vec<Copy>)> {
     let title = one(
         db,
         "SELECT json_quote(title) FROM threads WHERE id=?",
@@ -95,11 +129,15 @@ fn read(
         "SELECT json_object('run',e.run,'at',e.at,'kind',e.kind,'text',e.text,'data',json(e.data))
          FROM events e JOIN runs r ON r.id=e.run
          WHERE r.thread=? AND r.parent IS NULL
-           AND e.kind IN ('user','answer','assistant','ask','artifact','error') ORDER BY e.id",
+           AND e.kind IN ('user','answer','assistant','ask','artifact')
+           -- Text still arriving may turn out to be a progress message.
+           AND NOT (r.status IN ('ready','running','paused','waiting')
+                    AND coalesce(json_extract(e.data,'$.streaming'),0))
+         ORDER BY e.id",
         [thread],
     )?;
     let mut uploads: HashMap<String, Vec<Upload>> = HashMap::new();
-    let (mut used, mut copies) = (HashSet::new(), vec![]);
+    let mut copies = vec![];
     let mut messages = vec![];
     for event in &events {
         let (kind, data, run) = (s(&event["kind"]), &event["data"], s(&event["run"]));
@@ -156,19 +194,18 @@ fn read(
         }
         let mut files = vec![];
         for (index, name) in data["files"].as_array().into_iter().flatten().enumerate() {
-            let mut file = json!({"name":name});
-            if let Some(folder) = folder {
+            let file = json!({"name":name});
+            if attachments {
                 if !uploads.contains_key(run) {
-                    uploads.insert(run.into(), archived(db, run)?);
+                    uploads.insert(run.into(), archived(db, &Run::get(db, run)?)?);
                 }
-                let owner = key(db, s(&data["source_id"]))?;
-                if let Some(id) = claim(uploads.get_mut(run).unwrap(), owner, index, s(name)) {
-                    let saved = unique(s(name), &mut used);
-                    file["file"] = json!(format!("{folder}/{saved}"));
-                    copies.push((
-                        saved,
-                        Run::get(db, run)?.history(db, root).prepare_copy(&id)?,
-                    ));
+                if let Some(id) = find_copy(db, &uploads[run], data, index, s(name))? {
+                    copies.push(Copy {
+                        message: messages.len(),
+                        file: index,
+                        name: s(name).into(),
+                        plan: Run::get(db, run)?.history(db, root).prepare_copy(&id)?,
+                    });
                 }
             }
             files.push(file);
@@ -185,13 +222,14 @@ fn read(
 }
 
 /// Files as they were sent, oldest first. Folders have no copy.
-fn archived(db: &Connection, run: &str) -> Result<Vec<Upload>> {
+fn archived(db: &Connection, run: &Run) -> Result<Vec<Upload>> {
     Ok(db
         .prepare_cached(
             "SELECT id,event_key,label FROM memory_blocks
-             WHERE run=? AND kind='file' AND event_key LIKE 'upload:%' ORDER BY seq",
+             WHERE project=? AND thread=? AND run=? AND kind='file' AND event_key LIKE 'upload:%'
+             ORDER BY seq",
         )?
-        .query_map([run], |row| {
+        .query_map([&run.project, &run.thread, &run.id], |row| {
             Ok(Upload {
                 id: row.get(0)?,
                 key: row.get(1)?,
@@ -201,49 +239,46 @@ fn archived(db: &Connection, run: &str) -> Result<Vec<Upload>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn key(db: &Connection, source: &str) -> Result<Option<String>> {
-    Ok(db
-        .query_row(
-            "SELECT event_key FROM memory_blocks WHERE id=?",
-            [source],
-            |row| row.get(0),
-        )
-        .optional()?)
-}
-
-/// A message sent while Helix worked does not name its archived copy. Its
-/// files follow in the same order, so take the first one of that name.
-fn claim(
-    uploads: &mut Vec<Upload>,
-    owner: Option<String>,
+/// The archived copy of one attachment. The key names the message it came with.
+fn find_copy(
+    db: &Connection,
+    uploads: &[Upload],
+    data: &Value,
     index: usize,
     name: &str,
-) -> Option<String> {
-    let position = match owner {
-        Some(owner) => {
-            let key = format!("upload:{owner}:{index}");
-            uploads.iter().position(|upload| upload.key == key)
-        }
-        None => uploads.iter().position(|upload| upload.name == name),
-    }?;
-    Some(uploads.remove(position).id)
+) -> Result<Option<String>> {
+    let owner = if let Some(source) = data["source_id"].as_str() {
+        find(
+            db,
+            "SELECT event_key FROM memory_blocks WHERE id=?",
+            [source],
+        )?
+    } else if let Some(source) = data["source"].as_str() {
+        Some(format!("signal:{source}"))
+    } else if data["correction"] == true {
+        // Older corrections do not name their copy. Never guess between two.
+        let mut same = uploads.iter().filter(|upload| upload.name == name);
+        let only = same.next().filter(|_| same.next().is_none());
+        return Ok(only.map(|upload| upload.id.clone()));
+    } else {
+        None
+    };
+    let key = owner.map(|owner| format!("upload:{owner}:{index}"));
+    Ok(uploads
+        .iter()
+        .find(|upload| Some(&upload.key) == key.as_ref())
+        .map(|upload| upload.id.clone()))
 }
 
-fn unique(name: &str, used: &mut HashSet<String>) -> String {
-    let path = Path::new(name);
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let extension = path
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-    let mut result = name.to_owned();
-    let mut number = 2;
-    // The default macOS volume ignores case.
-    while !used.insert(result.to_lowercase()) {
-        result = format!("{stem} {number}{extension}");
-        number += 1;
-    }
-    result
+/// Characters that end a Markdown link or mean something else in a URL.
+fn escape(path: &str) -> String {
+    path.chars()
+        .map(|c| match c {
+            '%' | '#' | '?' | '<' | '>' | '\\' | ' ' => format!("%{:02X}", c as u32),
+            c if c.is_control() => format!("%{:02X}", c as u32),
+            c => c.into(),
+        })
+        .collect()
 }
 
 fn time(at: i64) -> String {
@@ -262,7 +297,7 @@ fn render(chat: &Value) -> String {
             "assistant" => "Helix",
             "ask" => "Helix asked",
             "artifact" => "Interactive view",
-            _ => "Error",
+            _ => continue,
         };
         let at = chrono::DateTime::parse_from_rfc3339(s(&message["at"]))
             .map(|at| {
@@ -299,7 +334,10 @@ fn render(chat: &Value) -> String {
             out.push_str(&format!("\n{title}:\n\n"));
             for item in items {
                 match item[link].as_str() {
-                    // Angle brackets allow spaces in a link.
+                    // Web addresses are encoded already.
+                    Some(path) if link == "file" => {
+                        out.push_str(&format!("- [{}](<{}>)\n", label(&item[name]), escape(path)))
+                    }
                     Some(link) => out.push_str(&format!("- [{}](<{link}>)\n", label(&item[name]))),
                     None => out.push_str(&format!("- {}\n", line(&item[name]))),
                 }
@@ -316,8 +354,8 @@ mod tests {
     use super::*;
 
     async fn export(app: &App, run: &Run, format: &str) -> Result<(String, PathBuf)> {
-        let args =
-            json!({"thread":run.thread,"name":"My chat","format":format,"attachments":"My files"});
+        let args = json!({"thread":run.thread,"name":"Fix #12","format":format,
+            "attachments":"Fix #12 files"});
         let result = commands::handle(app, "chat.export", &args, &uuid()).await?;
         let path = PathBuf::from(s(&result["path"]));
         Ok((
@@ -332,84 +370,78 @@ mod tests {
         // The service refuses attachments from its own folder.
         let outside = tempfile::tempdir()?;
         let mut sent = vec![];
-        for (folder, body) in [("a", "first"), ("b", "second"), ("c", "third")] {
-            let path = outside
-                .path()
-                .canonicalize()?
-                .join(folder)
-                .join("notes.txt");
+        for (folder, name, body) in [
+            ("a", "50% é.txt", "first"),
+            ("b", "50% e\u{301}.txt", "second"),
+            ("c", "notes.txt", "never delivered"),
+            ("d", "notes.txt", "third"),
+        ] {
+            let path = outside.path().canonicalize()?.join(folder).join(name);
             std::fs::create_dir_all(path.parent().unwrap())?;
             std::fs::write(&path, body)?;
             sent.push(path);
         }
-        let one = uploads::capture(&app.root, &run.cwd, &json!({"files":[sent[0],sent[1]]}))?;
-        let two = uploads::capture(&app.root, &run.cwd, &json!({"files":[sent[2]]}))?;
+        let files = uploads::capture(&app.root, &run.cwd, &json!({"files":sent[..2]}))?;
+        let (names, _) = uploads::listed(&files);
         app.transaction(|db| {
-            let source =
-                uploads::record(&run, db, &app.root, "both", "Compare [these]", &one, &[])?;
-            event(
-                db,
-                &run.id,
-                "user",
-                "Compare [these]",
-                json!({"source_id":source,"files":["notes.txt","notes.txt"],"paths":sent[..2]}),
+            let text = "Compare [these]";
+            let source = uploads::record(&run, db, &app.root, "both", text, &files, &[])?;
+            let data = json!({"source_id":source,"files":names,"paths":sent[..2]});
+            event(db, &run.id, "user", text, data)
+        })?;
+        // The first correction is replaced before Helix reads it.
+        for path in &sent[2..] {
+            let args = json!({"run":run.id,"text":"Use this","files":[path]});
+            commands::handle(&app, "steer", &args, &uuid()).await?;
+        }
+        app.transaction(|db| {
+            let source: String = db.query_row(
+                "SELECT json_extract(data,'$.source') FROM events WHERE run=? AND kind='user' ORDER BY id DESC LIMIT 1",
+                [&run.id],
+                |row| row.get(0),
             )?;
-            // Sent while Helix worked: the event does not name its archived copy.
-            event(
-                db,
-                &run.id,
-                "user",
-                "",
-                json!({"correction":true,"files":["notes.txt"],"paths":[sent[2]]}),
-            )?;
-            uploads::record(&run, db, &app.root, "signal:x", "", &two, &[])?;
+            uploads::include(&app, db, &run, &source, "Use this", &[])?;
             event(db, &run.id, "summary", "private thoughts", json!({}))?;
-            event(
-                db,
-                &run.id,
-                "tool",
-                "SECRET=1",
-                json!({"tool":"workspace","command":"SECRET=1"}),
-            )?;
-            let source =
-                json!({"title":"IANA","url":"https://iana.org","start_index":0,"end_index":1});
-            event(
-                db,
-                &run.id,
-                "assistant",
-                "They differ.",
-                json!({"citations":[source,source]}),
-            )
+            event(db, &run.id, "tool", "SECRET=1", json!({"tool":"workspace","command":"SECRET=1"}))?;
+            let source = json!({"title":"IANA","url":"https://iana.org","start_index":0,"end_index":1});
+            event(db, &run.id, "assistant", "They differ.", json!({"citations":[source,source]}))?;
+            event(db, &run.id, "assistant", "Half a sen", json!({"streaming":true}))
         })?;
 
         let (text, folder) = export(&app, &run, "markdown").await?;
-        assert!(text.contains("Compare [these]") && text.contains("They differ."));
+        assert!(text.contains("Compare [these]"), "{text}");
         assert_eq!(text.matches("[IANA](<https://iana.org>)").count(), 1);
-        for (name, body) in [
-            ("notes.txt", "first"),
-            ("notes 2.txt", "second"),
-            ("notes 3.txt", "third"),
-        ] {
-            assert!(text.contains(&format!("(<My files/{name}>)")), "{text}");
-            assert_eq!(
-                std::fs::read_to_string(folder.join("My files").join(name))?,
-                body
-            );
-        }
+        assert!(
+            text.contains("(<Fix%20%2312%20files/50%25%20é.txt>)"),
+            "{text}"
+        );
         let (data, _) = export(&app, &run, "json").await?;
         for hidden in [
             "private thoughts",
             "SECRET",
-            &run.account,
+            "Half a sen",
             tmp.path().to_str().unwrap(),
             outside.path().to_str().unwrap(),
         ] {
             assert!(!text.contains(hidden) && !data.contains(hidden), "{hidden}");
         }
         let data: Value = serde_json::from_str(&data)?;
-        let last = data["messages"].as_array().unwrap().last().unwrap();
+        let messages = data["messages"].as_array().unwrap();
+        let body = |message: &Value, file: usize| -> Result<Option<String>> {
+            let Some(path) = message["attachments"][file]["file"].as_str() else {
+                return Ok(None);
+            };
+            Ok(Some(std::fs::read_to_string(folder.join(path))?))
+        };
+        let [.., both, replaced, last, reply] = messages.as_slice() else {
+            bail!("{messages:?}")
+        };
+        assert_eq!(body(both, 0)?.as_deref(), Some("first"));
+        assert_eq!(body(both, 1)?.as_deref(), Some("second"));
+        assert_eq!(body(replaced, 0)?, None);
+        assert_eq!(body(last, 0)?.as_deref(), Some("third"));
         assert_eq!(
-            (&last["role"], &last["text"]),
+            (&reply["role"], &reply["text"]),
             (&json!("assistant"), &json!("They differ."))
         );
 

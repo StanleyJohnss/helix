@@ -820,7 +820,7 @@ fn control(
                 cancel_tree(db, s(&child), cancel)?;
             }
             let (names, paths) = uploads::listed(&files);
-            let mut data = json!({"correction":true,"files":names,"paths":paths});
+            let mut data = json!({"correction":true,"source":source,"files":names,"paths":paths});
             let mut message = json!({"text":text});
             if !selected.is_empty() {
                 data["context"] = json!(selected);
