@@ -1380,4 +1380,57 @@ mod tests {
         let e = Model::parse(&looped).unwrap().build(&Cache::default());
         assert!(format!("{:#}", e.err().unwrap()).contains("use itself"));
     }
+
+    #[test]
+    fn cuts_that_end_at_a_face_open_it() {
+        let plate = r#"{"op":"box","size":[20,20,4]}"#;
+        let turned = r#"{"op":"box","size":[20,20,4],"rotate":[10,20,30]}"#;
+        for (what, base, cut) in [
+            ("same", plate, r#"{"op":"cylinder","r":5,"h":4}"#),
+            (
+                "spun",
+                plate,
+                r#"{"op":"cylinder","r":5,"h":4,"rotate":[0,0,33]}"#,
+            ),
+            (
+                "flipped",
+                plate,
+                r#"{"op":"cylinder","r":5,"h":4,"rotate":[180,0,0],"at":[0,0,4]}"#,
+            ),
+            (
+                "thread",
+                plate,
+                r#"{"op":"thread","size":"M10","length":4,"internal":true}"#,
+            ),
+            (
+                "bare thread",
+                plate,
+                r#"{"op":"thread","size":"M10","length":4,"internal":true,"chamfer":false}"#,
+            ),
+            (
+                "turned",
+                turned,
+                r#"{"op":"cylinder","r":5,"h":4,"rotate":[10,20,30]}"#,
+            ),
+            (
+                "text",
+                plate,
+                r#"{"op":"extrude","h":4,"sketch":{"op":"text","text":"abc","size":4}}"#,
+            ),
+        ] {
+            let source = format!(
+                r#"{{"schema_version":1,"parts":[{{"id":"p","shape":{{"op":"difference","of":[{base},{cut}]}}}}]}}"#
+            );
+            let built = Model::parse(&source)
+                .unwrap()
+                .build(&Cache::default())
+                .unwrap();
+            let left: Vec<_> = (built[0].mesh.faces.iter())
+                .filter(|f| !f.label.starts_with("box"))
+                .filter(|f| f.label.contains(".top") || f.label.contains(".bottom"))
+                .map(|f| (&f.label, f.area))
+                .collect();
+            assert!(left.is_empty(), "{what}: {left:?}");
+        }
+    }
 }

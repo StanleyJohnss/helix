@@ -25,7 +25,7 @@
       ]}
     },
     {
-      "id": "nut", "name": "Nut M10", "material": "steel", "at": [0, 0, "6.4 + length - 12"], "explode": [0, 0, 30],
+      "id": "nut", "name": "Nut M10", "material": "steel", "at": [0, 0, "6.4 + length - 12 - turns * pitch"], "rotate": [0, 0, "-360 * turns"], "explode": [0, 0, 30],
       "shape": {"op": "difference", "of": [
         {"op": "extrude", "name": "nut", "h": 8.4, "sketch": {"op": "polygon", "sides": 6, "flats": "flats"}},
         {"op": "thread", "name": "bore", "d": "d", "pitch": "pitch", "length": 8.4, "internal": true, "clearance": "play / 2",

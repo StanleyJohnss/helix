@@ -73,7 +73,7 @@
             {"op": "offset", "by": "-wall - fit", "of": {"op": "use", "shape": "outline"}},
             {"op": "offset", "by": "-wall - fit - 1.6", "of": {"op": "use", "shape": "outline"}},
             {"op": "repeat", "count": 2, "var": "i", "of": {"op": "repeat", "count": 2, "var": "j", "of":
-              {"op": "circle", "r": "3.6 + fit", "at": ["(2 * i - 1) * px", "(2 * j - 1) * py"]}}}
+              {"op": "rect", "size": ["8 + 2 * fit", "8 + 2 * fit"], "at": ["(2 * i - 1) * px", "(2 * j - 1) * py"]}}}
           ]}}
         ]
       }

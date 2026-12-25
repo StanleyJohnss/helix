@@ -18,6 +18,9 @@ use std::{
 /// Triangles of one part.
 pub const TRIANGLES: usize = 2_000_000;
 
+/// Shorter edges are rounding, not shape.
+const SHORT: f64 = 1e-6;
+
 /// One exact surface of a primitive, in the primitive's own coordinates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tag {
@@ -45,7 +48,6 @@ impl Tagged {
     /// Two cuts that should meet in a point can miss by 1e-7 mm. The edge
     /// between is no edge for STEP and vanishes in the floats of an STL.
     fn weld(&mut self) {
-        const SHORT: f64 = 1e-6;
         let short = |t: &[u32; 3], i: usize| {
             let (a, b) = (t[i], t[(i + 1) % 3]);
             let d = sub(self.positions[a as usize], self.positions[b as usize]);
@@ -420,7 +422,7 @@ impl Body {
     /// Bodies whose boxes stand apart are put side by side, which costs almost
     /// nothing; the rest are joined in pairs of similar size.
     pub fn union(parts: &[Self]) -> Result<Self> {
-        let mut groups: Vec<(Vec<mesh::Bounds>, Vec<Manifold>)> = vec![];
+        let mut groups: Vec<(Vec<mesh::Bounds>, Vec<&Self>)> = vec![];
         let mut total = 0;
         for p in parts.iter().filter(|p| !p.is_empty()) {
             total += p.triangles();
@@ -440,49 +442,125 @@ impl Body {
             {
                 Some((boxes, solids)) => {
                     boxes.push(b);
-                    solids.push(p.solid.clone());
+                    solids.push(p);
                 }
-                None => groups.push((vec![b], vec![p.solid.clone()])),
+                None => groups.push((vec![b], vec![p])),
             }
         }
-        let mut layer: Vec<Manifold> = groups
+        let mut layer = groups
             .into_iter()
-            .map(|(_, mut solids)| {
-                if solids.len() == 1 {
-                    solids.remove(0)
-                } else {
-                    Manifold::compose(&solids)
+            .map(|(_, bodies)| {
+                if let [one] = bodies[..] {
+                    return Ok(one.clone());
                 }
+                let solids: Vec<_> = bodies.iter().map(|b| b.solid.clone()).collect();
+                Self::joined(Manifold::compose(&solids), &bodies)
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         while layer.len() > 1 {
             layer = layer
                 .chunks(2)
                 .map(|pair| match pair {
-                    [a, b] => a.boolean(b, OpType::Add),
-                    _ => pair[0].clone(),
+                    [a, b] => a.combined(b, OpType::Add),
+                    _ => Ok(pair[0].clone()),
                 })
-                .collect();
+                .collect::<Result<_>>()?;
         }
-        let solid = layer.pop().unwrap_or_else(Manifold::empty);
-        Self::joined(solid, &parts.iter().collect::<Vec<_>>())
+        Ok(layer.pop().unwrap_or_else(Self::empty))
     }
 
     pub fn difference(&self, cut: &Self) -> Result<Self> {
-        if cut.is_empty() {
-            return Ok(self.clone());
-        }
-        Self::joined(
-            self.solid.boolean(&cut.solid, OpType::Subtract),
-            &[self, cut],
-        )
+        self.combined(cut, OpType::Subtract)
     }
 
     pub fn intersection(&self, other: &Self) -> Result<Self> {
-        Self::joined(
-            self.solid.boolean(&other.solid, OpType::Intersect),
-            &[self, other],
-        )
+        self.combined(other, OpType::Intersect)
+    }
+
+    /// A boolean without films. Faces that should be flush miss each other by
+    /// rounding once a body was turned, and a sheet of 1e-15 mm stays between
+    /// them. Such faces of `other` are first moved past those of `self`, by
+    /// less than any STEP reader can see.
+    fn combined(&self, other: &Self, op: OpType) -> Result<Self> {
+        const PAST: f64 = 3e-7;
+        if other.is_empty() || self.is_empty() {
+            return match op {
+                OpType::Intersect => Ok(Self::empty()),
+                OpType::Add if self.is_empty() => Ok(other.clone()),
+                _ => Ok(self.clone()),
+            };
+        }
+        let (facing, way) = match op {
+            OpType::Subtract => (1.0, PAST),
+            OpType::Add => (-1.0, PAST),
+            OpType::Intersect => (-1.0, -PAST),
+        };
+        let mine = self.planes();
+        let mut flush = other.planes();
+        flush.retain(|(o, n)| {
+            mine.iter().any(|(p, m)| {
+                dot(*n, *m) * facing > 1.0 - 1e-10 && dot(sub(*o, *p), *n).abs() < SHORT
+            })
+        });
+        if !flush.is_empty() {
+            // Faces that agree to the last bit are safe as they are.
+            let (a, b) = (self.points(), other.points());
+            flush.retain(|(o, n)| {
+                let Some(axis) = (0..3).find(|i| n[*i].abs() == 1.0) else {
+                    return true;
+                };
+                let mut on = (a.iter().chain(&b))
+                    .map(|p| p[axis])
+                    .filter(|v| (v - o[axis]).abs() < SHORT);
+                let first = on.next();
+                on.any(|v| Some(v) != first)
+            });
+        }
+        if flush.is_empty() {
+            return Self::joined(self.solid.boolean(&other.solid, op), &[self, other]);
+        }
+        let moved = other.solid.warp(|p| {
+            let at = [p.x, p.y, p.z];
+            for (o, n) in &flush {
+                if dot(sub(at, *o), *n).abs() < SHORT {
+                    p.x += n[0] * way;
+                    p.y += n[1] * way;
+                    p.z += n[2] * way;
+                }
+            }
+        });
+        Self::joined(self.solid.boolean(&moved, op), &[self, other])
+    }
+
+    fn points(&self) -> Vec<V> {
+        let gl = self.solid.get_mesh_gl64(-1);
+        let stride = (gl.num_prop as usize).max(3);
+        (gl.vert_properties.chunks_exact(stride))
+            .map(|p| [p[0], p[1], p[2]])
+            .collect()
+    }
+
+    /// The planes of all faces: a point and the normal.
+    fn planes(&self) -> Vec<(V, V)> {
+        let gl = self.solid.get_mesh_gl64(-1);
+        let mut out: Vec<(V, V)> = vec![];
+        for run in 0..gl.run_original_id.len() {
+            let Some(tags) = self.tags.get(&gl.run_original_id[run]) else {
+                continue;
+            };
+            let m = pose(&gl, run);
+            for tag in tags.iter() {
+                if let Surface::Plane { .. } = &tag.surface
+                    && let Surface::Plane { origin, normal } = place(&tag.surface, &m)
+                    && !out.iter().rev().take(64).any(|(o, n)| {
+                        dot(*n, normal) > 1.0 - 1e-12 && dot(sub(*o, origin), normal).abs() < 1e-9
+                    })
+                {
+                    out.push((origin, normal));
+                }
+            }
+        }
+        out
     }
 
     pub fn hull(parts: &[Self], label: &str) -> Result<Self> {
@@ -550,12 +628,6 @@ impl Body {
         b.build()
     }
 
-    /// The least distance between two bodies, up to `reach`. Zero when they
-    /// touch or overlap.
-    pub fn gap(&self, other: &Self, reach: f64) -> f64 {
-        self.solid.min_gap(&other.solid, reach)
-    }
-
     fn tagged(&self) -> Result<Tagged> {
         let gl = self.solid.get_mesh_gl64(-1);
         let mut table = vec![];
@@ -566,12 +638,7 @@ impl Body {
                 .tags
                 .get(&gl.run_original_id[run])
                 .context("A face lost the surface it came from.")?;
-            let m = gl
-                .run_transform
-                .get(run * 12..run * 12 + 12)
-                .map_or(Pose::IDENTITY.0, |c| {
-                    [0, 1, 2].map(|i| [c[i], c[3 + i], c[6 + i], c[9 + i]])
-                });
+            let m = pose(&gl, run);
             let range = gl.run_index[run] as usize / 3..gl.run_index[run + 1] as usize / 3;
             for &face in &gl.face_id[range] {
                 let name = match known.get(&(run, face)) {
@@ -671,6 +738,15 @@ impl Body {
     }
 }
 
+/// Where the primitive of a run was put.
+fn pose(gl: &MeshGL64, run: usize) -> [[f64; 4]; 3] {
+    gl.run_transform
+        .get(run * 12..run * 12 + 12)
+        .map_or(Pose::IDENTITY.0, |c| {
+            [0, 1, 2].map(|i| [c[i], c[3 + i], c[6 + i], c[9 + i]])
+        })
+}
+
 /// Labels that repeat get `~2`, `~3` in a fixed order: by position, so that
 /// they do not depend on how the kernel stored the triangles.
 fn number(faces: &mut [Face]) {
@@ -687,5 +763,45 @@ fn number(faces: &mut [Face]) {
         for (n, &i) in list.iter().enumerate().skip(1) {
             faces[i].label = format!("{}~{}", faces[i].label, n + 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_faces_leave_no_film_when_turned() {
+        let pose = Pose::shift([3.3, 1.7, 0.1]).after(&Pose::turn([10.0, 20.0, 30.0]));
+        let put = |b: Body| b.placed(&pose).unwrap();
+        let plate = put(crate::shapes::cuboid("plate", [20.0, 20.0, 4.0]).unwrap());
+        let rod = put(crate::shapes::frustum("rod", 4.0, 5.0, 5.0, 0.02).unwrap());
+        let area = |b: &Body, label: &str| {
+            let m = b.mesh().unwrap();
+            assert_eq!((m.open_edges(), m.pieces().1), (0, 1));
+            (m.faces.iter())
+                .filter(|f| f.label.starts_with(label))
+                .map(|f| f.area)
+                .sum::<f64>()
+        };
+        let ring = plate.difference(&rod).unwrap();
+        assert_eq!(area(&ring, "rod.top") + area(&ring, "rod.bottom"), 0.0);
+        let exact = meshbrep::reconstruct(&ring.exact().unwrap(), &Default::default()).unwrap();
+        let volume = meshbrep::measure(&exact).unwrap().volume;
+        assert!((volume - (1600.0 - 100.0 * std::f64::consts::PI)).abs() < 1e-3);
+        // Side by side and on top of each other.
+        let shift = |v: V| plate.placed(&Pose::shift(pose.direction(v))).unwrap();
+        let wide = Body::union(&[plate.clone(), shift([20.0, 0.0, 0.0])]).unwrap();
+        assert!((area(&wide, "plate.left") + area(&wide, "plate.right") - 160.0).abs() < 1e-6);
+        let tall = Body::union(&[plate.clone(), shift([0.0, 0.0, 4.0])]).unwrap();
+        assert!((area(&tall, "plate.top") - 400.0).abs() < 1e-6);
+        assert!(
+            plate
+                .intersection(&shift([0.0, 0.0, 4.0]))
+                .unwrap()
+                .volume()
+                .abs()
+                < 1e-9
+        );
     }
 }

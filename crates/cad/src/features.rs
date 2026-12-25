@@ -138,6 +138,8 @@ pub fn thread(name: &str, how: &Thread, tolerance: f64) -> Result<Body> {
         ])?;
     }
     let bevel = how.chamfer && l > 2.5 * deep;
+    // A thread to cut with reaches past the faces it opens.
+    let over = if how.internal { OVER } else { 0.0 };
     let outline = if bevel && !how.internal {
         vec![
             [minor, 0.0],
@@ -147,10 +149,10 @@ pub fn thread(name: &str, how: &Thread, tolerance: f64) -> Result<Body> {
             [0.0, l],
         ]
     } else {
-        vec![[major, 0.0], [major, l], [0.0, l]]
+        vec![[major, -over], [major, l + over], [0.0, l + over]]
     };
     let steps: Vec<_> = outline.into_iter().map(Step::To).collect();
-    let outline = Sketch::path([0.0; 2], &steps, tolerance)?;
+    let outline = Sketch::path([0.0, -over], &steps, tolerance)?;
     // An exact crest would meet the flanks' facets in arcs that bulge across
     // slivers, which no STEP reader accepts.
     let out = shapes::revolve(name, &outline, 360.0, tolerance)?
@@ -159,15 +161,19 @@ pub fn thread(name: &str, how: &Thread, tolerance: f64) -> Result<Body> {
     if !(bevel && how.internal) {
         return Ok(out);
     }
-    // The mouth of a nut opens to the full diameter.
+    // The mouth of a nut opens to a little more than the full diameter, so
+    // that its rim stays clear of the thread's.
     let mouth = format!("{name}.mouth");
-    let low = shapes::frustum(&mouth, deep, major, minor, tolerance)?;
-    let high = shapes::frustum(&mouth, deep, minor, major, tolerance)?.placed(&Pose::shift([
-        0.0,
-        0.0,
-        l - deep,
-    ]))?;
-    Body::union(&[out, low.faceted(), high.faceted()])
+    let wide = major + 0.02 * p + over;
+    let high = wide - minor;
+    let low = shapes::frustum(&mouth, high, wide, minor, tolerance)?;
+    let top = shapes::frustum(&mouth, high, minor, wide, tolerance)?;
+    let at = |z: f64| Pose::shift([0.0, 0.0, z]);
+    Body::union(&[
+        out,
+        low.faceted().placed(&at(-over))?,
+        top.faceted().placed(&at(l + over - high))?,
+    ])
 }
 
 pub struct Gear {
@@ -368,6 +374,7 @@ pub fn opened(body: &Body, d: V, by: f64) -> Result<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rays::{self, Rays};
 
     const T: f64 = 0.02;
 
@@ -438,7 +445,8 @@ mod tests {
                 .unwrap();
             let shared = first.intersection(&second).unwrap().volume();
             assert!(shared < 0.02, "{turn}: {shared}");
-            assert!(first.gap(&second, 1.0) < 0.15);
+            let trees = [first, second].map(|b| Rays::new(&b.mesh().unwrap()));
+            assert!(rays::gap(&trees[0], &trees[1], 1.0) < 0.15);
         }
         valid(&gear_body("helical", &a, 8.0, 20.0, T).unwrap());
     }

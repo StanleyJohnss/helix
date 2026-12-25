@@ -747,12 +747,17 @@ fn assembly(
         // Checked with the followed joint below.
         f.get("follows");
         f.get("ratio");
+        let child = part(&parts, f.text("child")?, &f.at("child"))?;
         joints.push(Joint {
             id,
             kind,
             parent: part(&parts, f.text("parent")?, &f.at("parent"))?,
-            child: part(&parts, f.text("child")?, &f.at("child"))?,
-            origin: f.vec_or("origin", [0.0; 3])?,
+            child,
+            origin: match f.try_vec("origin")? {
+                Some(o) => o,
+                // Most joints turn about the place the part was put at.
+                None => parts[child].pose.point([0.0; 3]),
+            },
             axis: unit(axis),
             limits,
             value,
@@ -957,7 +962,7 @@ mod tests {
         {"id": "base", "shape": {"op": "box", "size": ["width", 10, 4]}},
         {"id": "lid", "at": [10, 0, 0], "material": "red", "shape": {"op": "box", "size": [1, 1, 1]}}
       ],
-      "joints": [{"id": "h", "type": "revolute", "parent": "base", "child": "lid",
+      "joints": [{"id": "h", "type": "revolute", "parent": "base", "child": "lid", "origin": [0, 0, 0],
         "axis": [0, 0, 2], "limits": [0, 180], "value": "angle"}],
       "simulation": {"stress": [{"part": "base", "fixed": [{"face": "box.bottom"}],
         "loads": [{"at": {"box": [[1,1,1],[0,0,0]]}, "force": [0, 0, -20]}]}]}

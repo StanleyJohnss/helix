@@ -1,6 +1,7 @@
 //! Parametric solids: the `.hcad` document, exact booleans, print checks,
 //! exports, load and motion estimates, and pictures. The crate turns text
 //! into geometry; the only files it reads are fonts.
+pub mod analyze;
 pub mod blend;
 pub mod eval;
 pub mod expr;
@@ -8,6 +9,7 @@ pub mod features;
 pub mod fields;
 pub mod mesh;
 pub mod model;
+pub mod rays;
 pub mod shapes;
 pub mod sketch;
 pub mod solid;
