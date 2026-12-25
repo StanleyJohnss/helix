@@ -29,26 +29,19 @@ pub fn command(app: &App, db: &Connection, cmd: &str, args: &Value) -> Result<Va
 }
 
 /// The owner can edit the notes while a request or a tool call runs. Refuse a
-/// change that would replace them before the model has read them. With `base`,
-/// the memory compares the version itself.
-pub fn unseen(app: &Service, db: &Connection, r: &Run, args: &Value) -> Result<()> {
-    let replaces = match s(&args["op"]) {
-        "edit" | "compact" => !args["note"].is_null(),
-        "undo" | "restore" => true,
-        _ => false,
-    };
-    if !replaces || !args["base"].is_null() {
-        return Ok(());
-    }
+/// change that would replace them before the model has read them.
+pub fn seen(app: &Service, db: &Connection, r: &Run) -> Result<()> {
+    // Later requests do not change what a background script was written from.
     let read: Option<i64> = db.query_row(
-        "SELECT max(started_ms) FROM requests WHERE run=? AND kind='model'",
-        [&r.id],
+        "SELECT max(started_ms)/1000 FROM requests WHERE run=?1 AND kind='model'
+         AND started_ms/1000<=coalesce((SELECT started FROM jobs WHERE id=?2),started_ms/1000)",
+        params![r.id, r.job],
         |row| row.get(0),
     )?;
     if let Some(read) = read {
         ensure!(
-            !r.history(db, &app.root).edited_since(read / 1000)?,
-            "The user has just edited the working note, so nothing was changed. Your next request shows the new text. Then make the change again if it still applies."
+            !r.history(db, &app.root).edited_since(read)?,
+            "The user has just edited the working note, so nothing was changed. Your next request shows the new text. Then make the change again if it still applies. If you have read it already, pass its revision as base."
         );
     }
     Ok(())
@@ -156,12 +149,33 @@ mod tests {
             let error = memory(args.clone()).await.unwrap_err().to_string();
             assert!(error.contains("edited"), "{args}: {error}");
         }
+        // A command starts from the new text, but its author has not seen it.
+        let write = r#"printf late > "$HELIX_CONTEXT_DIR/memory.md""#;
+        let shell = async |command: &str| {
+            let args = json!({"op":"bash","command":command});
+            tools::execute(&app, &run, &uuid(), "workspace", args, &token).await
+        };
+        let result = shell(write).await?;
+        assert!(s(&result["memory_error"]).contains("edited"), "{result}");
+        assert!(shell("true").await?["memory_error"].is_null());
         // Nothing here touches the note.
         memory(json!({"op":"edit","hide":[]})).await?;
         assert_eq!(note()?, "owner");
 
         // The next request shows the edit.
         request(later(5))?;
+        // A background script from before the edit still has not read it.
+        let mut script = run.clone();
+        script.job = Some(uuid());
+        app.db.lock().execute(
+            "INSERT INTO jobs(id,run,revision,args,status,started) VALUES(?,?,1,'{}','running',?)",
+            params![script.job, run.id, now()],
+        )?;
+        let late = json!({"op":"edit","note":"late"});
+        let result = tools::execute(&app, &script, &uuid(), "memory", late, &token).await;
+        assert!(result.unwrap_err().to_string().contains("edited"));
+        shell(r#"grep -q owner "$HELIX_CONTEXT_DIR/memory.md" && printf written > "$HELIX_CONTEXT_DIR/memory.md""#).await?;
+        assert_eq!(note()?, "written");
         memory(json!({"op":"edit","note":"informed"})).await?;
         assert_eq!(note()?, "informed");
         Ok(())

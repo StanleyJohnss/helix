@@ -85,6 +85,14 @@ pub struct Checkout {
 }
 
 impl Checkout {
+    /// Whether the command wrote another note. `apply` reports unreadable files.
+    pub fn edits_note(&self) -> bool {
+        let mut note = Vec::new();
+        private_file(&self.path().join("memory.md"))
+            .and_then(|file| Ok(file.take(NOTE_BYTES as u64 + 1).read_to_end(&mut note)?))
+            .is_ok_and(|_| note != self.original.state.note.as_bytes())
+    }
+
     pub fn path(&self) -> &Path {
         self.temp.path()
     }

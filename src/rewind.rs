@@ -245,6 +245,14 @@ fn renumber(
            through_revision=max(through_revision,excluded.through_revision)",
         params![from.0, from.1, to.0, to.1, runs, shift],
     )?;
+    // The numbers above the versions that stay are free for new selections.
+    db.execute(
+        "UPDATE memory_scope_limits SET through_revision=min(through_revision,
+           (SELECT coalesce(max(revision),0) FROM memory_revisions WHERE project=?1
+            AND thread=?2 AND run NOT IN (SELECT value FROM json_each(?3))))
+         WHERE project=?1 AND thread=?2",
+        params![from.0, from.1, runs],
+    )?;
     if shift > 0 {
         // Negative first: a plain addition would meet the next row's number.
         db.execute(
@@ -542,8 +550,9 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
         let renumbered = transfer(db, &record.branch, &record.thread, &runs)?;
         if let Some((first, shift)) = renumbered {
             // Results and events in the returned turns still name the old numbers.
-            let last = record.roots.last().context("Empty rewind")?;
-            Run::get(db, last)?.history(db, &app.root).signal(
+            // Under the first of them, so a later rewind moves both or none.
+            let owner = record.roots.first().context("Empty rewind")?;
+            Run::get(db, owner)?.history(db, &app.root).signal(
                 &format!("renumbered:{}", record.id),
                 &json!({
                     "event":"note_revisions_renumbered","from":first,"added":shift,

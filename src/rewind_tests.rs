@@ -225,6 +225,8 @@ async fn undo_keeps_notes_written_by_hand_after_the_rewind() -> Result<()> {
     };
     assert_eq!(edit(&second, "", "draft").await?["revision"], 1);
     assert_eq!(edit(&second, "draft", "second turn").await?["revision"], 2);
+    let third = chat.start(json!([["Third."]])).await?;
+    chat.stopped(&third.id).await?;
     let event = chat.event_id(&second.id)?;
     let args = json!({"thread":chat.thread,"event":event,"files":true});
     let done = chat.command("rewind.apply", args).await?;
@@ -259,6 +261,12 @@ async fn undo_keeps_notes_written_by_hand_after_the_rewind() -> Result<()> {
     // Earlier messages can name the old numbers.
     assert_eq!(input.matches("note_revisions_renumbered").count(), 1);
     assert!(input.contains("revision 1 is now 2"), "{input}");
+    let owner: String = chat.app.db.lock().query_row(
+        "SELECT run FROM memory_blocks WHERE items LIKE '%note_revisions_renumbered%'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(owner, second.id);
     Ok(())
 }
 
@@ -300,8 +308,13 @@ async fn a_rewind_never_selects_a_source_that_a_project_move_retired() -> Result
     let event = chat.event_id(&second.id)?;
     let args = json!({"thread":chat.thread,"event":event});
     let done = chat.command("rewind.apply", args).await?;
-    let args = json!({"thread":chat.thread,"run":first.id,"base":"","note":"after rewind"});
-    chat.command("memory.edit", args).await?;
+    {
+        // The same number is free again for a new selection.
+        let db = chat.app.db.lock();
+        let memory = first.history(&db, &chat.app.root);
+        memory.command(json!({"op":"edit","evidence":[{"id":source}]}))?;
+        assert!(json!(memory.input()?).to_string().contains("retired text"));
+    }
     chat.command("rewind.undo", json!({"id":done["id"]}))
         .await?;
     let db = chat.app.db.lock();
