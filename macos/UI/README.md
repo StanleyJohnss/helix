@@ -47,7 +47,7 @@ Ask Astra to “set the context window to 300,000 tokens and allow two subagents
 }
 ```
 
-The context ring and memory reminders use the smaller of the local token budget and the known model window. Astra manages context with memory edits. Actual usage can exceed the budget between readings. The provider sets its own limits. Each lead counts unfinished agents, including paused and waiting ones. Lowering the limit keeps existing work running. Set it to zero to stop new delegations.
+The context ring and memory reminders use the smaller of the local token budget and the known model window. Astra manages context with memory edits. Actual usage can exceed the budget between readings. The provider sets its own limits. If a request would not fit, Helix [leaves out the oldest work](../../docs/runtime.md#how-astra-manages-working-memory) and shows **Compacted context**. Add `"auto_compact": false` to let the task fail instead. An older version of Helix does not know this setting and then uses the defaults for all of them. Each lead counts unfinished agents, including paused and waiting ones. Lowering the limit keeps existing work running. Set it to zero to stop new delegations.
 
 ## Work and waits
 

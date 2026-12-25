@@ -25,7 +25,7 @@ Helix archives the original audio and video bytes as private files. Audio replay
 | `image` | Supply an image or screenshot `id` to show the archived image to Astra. The service returns its source ID, MIME type and image bytes. |
 | `edit` | Supply an optional `base` revision, `hide` and `show` eligible IDs, replacement `note` and ordered `evidence` objects with `id`, `start` and `end`. Select excerpts across permitted sources. |
 | `history`, `undo`, `restore` | Inspect the revision log or a chosen `revision`. Undo or restore saves a new revision. |
-| `compact` | On request, omit eligible payloads except `keep` IDs. Retain user instructions, event metadata, notes, selected source references and originals. This local fallback does not call a summarizer. |
+| `compact` | On request, omit eligible payloads except `keep` IDs. Retain user instructions, event metadata, notes, selected source references and originals. This local fallback does not call a summarizer. Unlike it, the automatic step for a request that does not fit (`auto` in the history) only adds to what is hidden and keeps the newest exchanges. |
 | `stats` | Compare this thread's `history_bytes_before_edits` and active `history_bytes` in serialized blocks. Both exclude separate notes, selected excerpts and tool definitions. Archive bytes cover all accessible sources. The service adds `last_request`, `run_usage`, `elapsed_seconds`, `active_jobs` and `active_agents`. |
 
 For example, `{"op":"search","query":"(?i)latency [0-9]+ ms","regex":true}` looks across the accessible archive. Inspect a match with `{"op":"read","id":"…","start":12,"end":18}`.

@@ -1674,3 +1674,30 @@ async fn rejecting_the_search_source_list_does_not_disable_web_search() -> Resul
     assert_eq!(provider.status()["capabilities"]["web_search"], "Verified");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_request_that_is_too_long_is_told_from_other_refusals() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    let body = json!({"input":[{"role":"user","content":"Hi"}]});
+    let long = "Your input exceeds the context window of this model.";
+    let refusals = [
+        (json!({"code":"context_length_exceeded"}), true),
+        (json!({"code":"invalid_request_error","message":long}), true),
+        (
+            json!({"code":"invalid_value","message":"The context window setting is unknown."}),
+            false,
+        ),
+        (json!({"code":"insufficient_quota","message":long}), false),
+    ];
+    for (error, expected) in &refusals {
+        server.push(400, json!({"error":error}));
+        let found = run(&provider, &account, body.clone()).await.unwrap_err();
+        assert_eq!(crate::too_long(&found), *expected, "{found}");
+    }
+    server.events(&[json!({"type":"response.failed","response":{"error":refusals[0].0}})]);
+    let found = run(&provider, &account, body).await.unwrap_err();
+    assert!(crate::too_long(&found), "{found}");
+    assert!(crate::interruption(&found).is_none());
+    Ok(())
+}

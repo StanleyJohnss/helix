@@ -37,7 +37,7 @@ pub fn last_request(
     Ok(report)
 }
 
-fn window_size(
+pub fn window_size(
     model: Option<&str>,
     window: Option<u64>,
     settings: &Result<config::Config>,
@@ -55,7 +55,7 @@ fn window_size(
     }
 }
 
-fn reserve(window: u64) -> u64 {
+pub fn reserve(window: u64) -> u64 {
     RESERVE.min(window / 8)
 }
 
@@ -402,26 +402,36 @@ pub async fn respond(
     // Waiting agents retain neither replay data nor an early copy of the inbox.
     // Intake and registration commit together after the run is revalidated.
     let public = research.is_some();
-    let (mut request, recall, started) = app.transaction(|db| {
+    let (mut request, recall, base, started) = app.transaction(|db| {
         r.check(db)?;
         let (body, recall) = match research {
             Some(query) => (query, None),
             None => prepare_request(db, r, app)?,
         };
+        let base = r.history(db, &app.root).revision()?;
         ensure!(!cancel.is_cancelled(), "Cancelled");
         let started = chrono::Utc::now().timestamp_millis();
         db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,?,?,?,'pending')", params![turn, r.id, r.revision, if public { "search" } else { "model" }, started])?;
-        Ok((body, recall, started))
+        Ok((body, recall, base, started))
     })?;
     let (sender, mut rx) = mpsc::channel::<Value>(64);
     let attempts = helix_provider::Attempts::default();
+    let size = std::sync::atomic::AtomicU64::new(0);
     // Read the files off the database lock. The usual cancellation and request
     // accounting paths also cover a stop or revision change during the read.
     let response = async {
         if let Some(plan) = recall {
             sources::auto_recall(app, r, plan, &mut request, cancel).await?;
         }
-        provider(app, r, request, sender, cancel, public, attempts.clone()).await
+        if public {
+            return provider(app, r, request, sender, cancel, public, attempts.clone()).await;
+        }
+        // This is the payload as sent, with new messages and recalled text.
+        let sent = fit::check(app, r, base, &request)?;
+        size.store(sent, std::sync::atomic::Ordering::Relaxed);
+        provider(app, r, request, sender, cancel, public, attempts.clone())
+            .await
+            .map_err(|error| fit::refused(error, base, sent))
     };
     tokio::pin!(response);
     let mut stream = Stream::default();
@@ -518,6 +528,13 @@ pub async fn respond(
     };
     let elapsed = (chrono::Utc::now().timestamp_millis() - started).max(0);
     app.transaction(|db| {
+        if result.as_ref().is_err_and(fit::unsent) {
+            db.execute("DELETE FROM requests WHERE id=?", [turn])?;
+            return Ok(());
+        }
+        if status == "completed" && !public && count == 1 && let Some(input) = input {
+            fit::measured(db, r, size.load(std::sync::atomic::Ordering::Relaxed), input)?;
+        }
         db.execute("UPDATE requests SET stage=NULL,duration_ms=?,status=?,input=?,output=?,cached=?,attempts=? WHERE id=?", params![elapsed, status, input, output, cached, count, turn])?;
         db.execute("UPDATE runs SET input=input+?,output=output+?,cached=cached+?,missing=missing+? WHERE id=?", params![input.unwrap_or(0), output.unwrap_or(0), cached.unwrap_or(0), missing, r.id])?;
         if result.is_err() || cancel.is_cancelled() {
