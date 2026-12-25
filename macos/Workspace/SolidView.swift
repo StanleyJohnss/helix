@@ -122,7 +122,7 @@ import simd
 
     func fly(to camera: HelixSolidCamera) {
         guard let renderer = model.renderer else { return }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || window?.isVisible != true {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || window?.occlusionState.contains(.visible) != true {
             land()
             renderer.camera = camera
             return redraw()

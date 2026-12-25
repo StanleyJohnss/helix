@@ -358,7 +358,8 @@ private struct HelixSolidDrawer: View {
 
     private var groups: [(String, [HelixSolidScene.Param])] {
         var result: [(String, [HelixSolidScene.Param])] = []
-        for param in model.scene.params {
+        // A formula without a label is a step of the calculation, not something to read.
+        for param in model.scene.params where param.formula == nil || param.label != param.name || model.highlighted == param.name {
             if let index = result.firstIndex(where: { $0.0 == param.group }) { result[index].1.append(param) } else {
                 result.append((param.group, [param]))
             }

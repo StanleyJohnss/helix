@@ -68,7 +68,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         return list;
     }
     list.extend([
-        tool("document", "Files: PDF, Office, text, images, 3D models. op: read, search, show, edit, create, image, check, export, comments, reply, versions, restore. See help.", json!({"op":text,"path":text})),
+        tool("document", "Files: PDF, Office, text, images, 3D models. op: read, search, show, edit, create, image, check, simulate, export, comments, reply, versions, restore. See help.", json!({"op":text,"path":text})),
         tool("research", "Separate web search without chat history. Include context in query.", json!({"query":text})),
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(

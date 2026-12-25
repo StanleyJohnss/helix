@@ -22,6 +22,7 @@ The right pane of Helix is a shared desk. The user and Astra open the same web p
 | PowerPoint | `slide=3`, `slide=3&shape=5` (the shape ID in the file) |
 | Text, code, Markdown, HTML source | `line=10`, `line=10-20` |
 | Image | `rect=0.1,0.2,0.5,0.1` |
+| 3D model | `part=lid`, `part=lid&face=lid.top`, `param=wall`, `view=top` or `view=35,30` (degrees around and up) |
 | Web page, live HTML | `text=…` |
 
 Any location may add `&text=…`, the quoted words to highlight inside it. If a file changed, the quote is used to find the place again.
@@ -84,6 +85,11 @@ State lives in `documents/<id>/` of the data directory, where `id` is a digest o
 | `document.comment` | `{path or url, title?, op:"add"|"edit"|"delete"|"resolve"|"reopen"|"sent", id?, ids?, at?, quote?, text?, thread?}` → `{comments}` |
 | `document.comments` | `{path or url}` → `{comments}` |
 | `document.search` | `{path, query, limit?}` → `{matches:[{at,text}]}` |
+| `document.solid` | `{path, set?}` → `{title, folder, parts, params, stress, moves}`. Each part names a mesh file in `folder` (`HXM1`, see `crates/cad/src/shade.rs`), its pose, material and mass. `set:{wall:3}` tries values without writing them, here and below. |
+| `document.check` | `{path, set?}` → `{warnings, prints, fits, bill, marks, folder}` |
+| `document.stress` | `{path, case?, set?}` → `{part, case, peak, safety, deflection, warnings, file, folder}` |
+| `document.motion` | `{path, op:"start"|"step"|"push"|"grab"|"release", part?, at?, direction?, to?, seconds?}` → `{poses, values, moving, time}` |
+| `document.export` | `{path, to, part?, set?}` → `{path, bytes, parts, note?}`. The extension picks STL, 3MF, STEP or GLB. |
 | `document.recent` | `{}` → `{documents:[{path,name,kind,at}]}` |
 
 `send`, `chat.start`, `steer` and `followup.queue` accept `context:[{path or url, title, at, quote?, comment?, id?}]`, up to 32 items and 128 KiB. A message with context may have empty text. It is stored with the message event as `data.context` and given to the model as quoted material with links, apart from the user's own words.
@@ -97,6 +103,16 @@ State lives in `documents/<id>/` of the data directory, where `id` is a digest o
 `create` takes Markdown for Word and Markdown or text files, `{sheets:[{name, rows:[[…]], widths?}]}` for Excel, where a string that starts with `=` is a formula, and `{slides:[{title, body?, notes?, table?, image?}]}` for PowerPoint. `body` is Markdown.
 
 `show` sends `{surface:"workspace", action:"show", path or url, at, note, thread}` to the interface. It does not take the input lease that browser and Mac control use, and it succeeds with `shown:false` when no interface is connected.
+
+For 3D models there are also `check {path, set?}`, `simulate {path, case?, seconds?, set?}`, `export {path, to, part?, replace?}` and more views for `image`. The model format is explained by `help {name:"document", topic:"hcad"}`, not in the prompt.
+
+## 3D models
+
+A `.hcad` file is JSON: named values, a tree of operations for each part, joints, loads. `crates/cad` builds it, and a slider in the panel or an edit at `param=wall` changes the number in place, so versions, Undo and Compare work as for any text file. STL, 3MF, OBJ, glTF, GLB and basic STEP files open too, without parameters.
+
+The panel draws with Metal (`macos/Workspace/Solid*.swift`). The service builds the shape and leaves meshes in a cache folder; only parts that changed are loaded again. One request runs at a time, and values that change meanwhile go with the next one. A slider writes the file once, when it is let go. Physics runs in the service and the panel asks for one step per frame. Pictures for Astra come from a renderer in Rust, so they need no window.
+
+Stress figures are linear estimates for solid or evenly filled parts. Threads, gear flanks, lofts and sweeps are faceted in STEP.
 
 ## Panel
 

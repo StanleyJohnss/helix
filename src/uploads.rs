@@ -118,7 +118,7 @@ pub fn capture(root: &Path, cwd: &Path, args: &Value) -> Result<Vec<Upload>> {
                 );
                 ensure!(
                     kind.is_some() || std::str::from_utf8(&bytes).is_ok(),
-                    "Attach text, an image, PDF, Word, Excel, PowerPoint, WAV, MP3, M4A, Ogg, WebM audio, MP4, MOV, M4V or a folder."
+                    "Attach text, an image, PDF, Word, Excel, PowerPoint, 3D model, WAV, MP3, M4A, Ogg, WebM audio, MP4, MOV, M4V or a folder."
                 );
             }
             Some(bytes)
@@ -136,6 +136,8 @@ fn document(path: &Path, bytes: &[u8]) -> Option<&'static str> {
         Kind::Docx => "Word document",
         Kind::Xlsx => "Excel workbook",
         Kind::Pptx => "PowerPoint presentation",
+        Kind::Model => "parametric 3D model",
+        Kind::Mesh => "3D file",
         _ => return None,
     })
 }
@@ -211,8 +213,13 @@ pub fn record(
         )?;
         if let Some(kind) = document {
             let mut text = format!(
-                "Attachment {name}: a {kind} at {} (copy as sent: source {source}). Read, search or edit it with the document tool.",
-                item.path.display()
+                "Attachment {name}: a {kind} at {} (copy as sent: source {source}). {} it with the document tool.",
+                item.path.display(),
+                if kind == "3D file" {
+                    "Check, see or export"
+                } else {
+                    "Read, search or edit"
+                }
             );
             if let Ok(excerpt) = helix_documents::read(&item.path, bytes, None, PREVIEW) {
                 text.push_str(if excerpt.next.is_some() {

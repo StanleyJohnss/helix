@@ -160,7 +160,7 @@ vertex LineOut edge_vertex(uint id [[vertex_id]], constant Frame &frame [[buffer
     out.clip[0] = frame.cut ? dot(frame.plane, c.x < 0.5 ? wa : wb) + 1e-4 * frame.radius : 1;
     return out;
 }
-fragment float4 edge_fragment(constant float4 &color [[buffer(0)]]) { return color; }
+fragment float4 edge_fragment(constant float4 &color [[buffer(4)]]) { return color; }
 
 struct FlatOut { float4 position [[position]]; float3 at; };
 
@@ -215,16 +215,18 @@ fragment float4 ground_fragment(FlatOut in [[stage_in]], constant Frame &frame [
     return float4(color, alpha);
 }
 
-struct ShadeOut { float4 position [[position]]; float height; };
+struct ShadeOut { float4 position [[position]]; float clip [[clip_distance]] [1]; float height [[user(height)]]; };
+struct ShadeIn { float4 position [[position]]; float height [[user(height)]]; };
 vertex ShadeOut shade_vertex(uint id [[vertex_id]], constant Frame &frame [[buffer(0)]], constant Part &part [[buffer(1)]],
                              const device Vertex *vertices [[buffer(2)]]) {
     float3 p = (part.pose * float4(float3(vertices[id].position), 1)).xyz;
     ShadeOut out;
     out.position = float4((p.xy - frame.middle.xy) / (frame.radius * 2), 0.5, 1);
     out.height = (p.z - frame.ground) / frame.radius;
+    out.clip[0] = frame.cut ? dot(frame.plane, float4(p, 1)) : 1;
     return out;
 }
-fragment float4 shade_fragment(ShadeOut in [[stage_in]]) { return float4(exp(-max(in.height, 0.0) * 3.5)); }
+fragment float4 shade_fragment(ShadeIn in [[stage_in]]) { return float4(exp(-max(in.height, 0.0) * 3.5)); }
 
 fragment uint2 pick_fragment(In in [[stage_in]], uint triangle [[primitive_id]], constant Part &part [[buffer(1)]]) {
     return uint2(part.id + 1, triangle);

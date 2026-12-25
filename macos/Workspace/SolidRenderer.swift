@@ -169,6 +169,7 @@ final class HelixSolidDevice: @unchecked Sendable {
     var look = HelixSolidLook() {
         didSet {
             if look.explode != oldValue.explode || look.poses != oldValue.poses || look.hidden != oldValue.hidden { measure() }
+            if look.cut != oldValue.cut { shadowed = false }
         }
     }
     /// Print marks by part.
@@ -331,7 +332,11 @@ final class HelixSolidDevice: @unchecked Sendable {
 
         for (var part, mesh) in parts where ghostly || part.alpha < 1 {
             if ghostly, part.alpha == 1 { part.alpha = look.part == Int(part.id) ? 0.5 : 0.24 }
-            solid(encoder, gpu.ghost, gpu.read, part, mesh)
+            // The far side first, so that the near one lies over it everywhere.
+            for side in [MTLCullMode.front, .back] {
+                encoder.setCullMode(side)
+                solid(encoder, gpu.ghost, gpu.read, part, mesh)
+            }
         }
         encoder.endEncoding()
     }
@@ -371,7 +376,7 @@ final class HelixSolidDevice: @unchecked Sendable {
             let plain = look.style != .shaded || part.alpha < 1
             let line = plain ? colors.ink : SIMD3<Float>(repeating: bright < 0.22 ? 0.62 : 0.06)
             var color = SIMD4(line, alpha)
-            encoder.setFragmentBytes(&color, length: 16, index: 0)
+            encoder.setFragmentBytes(&color, length: 16, index: 4)
             encoder.setDepthStencilState(depth)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.edges * 6)
         }

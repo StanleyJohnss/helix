@@ -359,14 +359,17 @@ impl Scene {
         let cases = &self.model.stress;
         let known = || {
             let names: Vec<_> = cases.iter().map(|c| c.name.as_str()).collect();
-            format!("Unknown stress case {case}. The model has: {}.", names.join(", "))
+            format!(
+                "Unknown stress case {case}. The model has: {}.",
+                names.join(", ")
+            )
         };
         ensure!(
             !cases.is_empty(),
             "The model has no stress case. Add simulation.stress with what is fixed and the loads."
         );
         match case {
-            Value::Null => Ok(0),
+            Value::Null => Some(0),
             Value::String(name) => cases.iter().position(|c| c.name == *name),
             _ => (case.as_u64().map(|i| i as usize)).filter(|i| *i < cases.len()),
         }
@@ -376,7 +379,12 @@ impl Scene {
     fn estimate(&self, case: usize) -> Result<stress::Estimate> {
         let case = &self.model.stress[case];
         let part = &self.model.parts[case.part];
-        stress::estimate(&self.built[case.part].mesh, &part.material, part.infill, case)
+        stress::estimate(
+            &self.built[case.part].mesh,
+            &part.material,
+            part.infill,
+            case,
+        )
     }
 }
 
@@ -512,9 +520,13 @@ impl Ask<'_> {
         };
         let stress = (cases.into_iter())
             .map(|case| {
-                let found = scene.estimate(case).with_context(|| model.stress[case].name.clone())?;
+                let found = scene
+                    .estimate(case)
+                    .with_context(|| model.stress[case].name.clone())?;
                 let mut out = brief(&scene, case, &found);
-                out.as_object_mut().expect("an object").remove("milliseconds");
+                out.as_object_mut()
+                    .expect("an object")
+                    .remove("milliseconds");
                 Ok(out)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -541,14 +553,18 @@ impl Ask<'_> {
         while world.time() < seconds - 1e-6 && began.elapsed().as_secs() < 20 {
             world.step(0.05_f64.min(seconds - world.time()));
         }
-        let moved: Map<_, _> = (model.parts.iter().zip(start.iter().zip(world.poses())).enumerate())
-            .filter_map(|(i, (part, (a, b)))| {
-                let middle = scene.built[i].mesh.bounds().center();
-                let (a, b) = (a.point(middle), b.point(middle));
-                let far = helix_cad::mesh::norm(helix_cad::mesh::sub(a, b));
-                (far > 0.05).then(|| (part.id.clone(), json!({"by_mm":far,"center":b})))
-            })
-            .collect();
+        let moved: Map<_, _> = (model
+            .parts
+            .iter()
+            .zip(start.iter().zip(world.poses()))
+            .enumerate())
+        .filter_map(|(i, (part, (a, b)))| {
+            let middle = scene.built[i].mesh.bounds().center();
+            let (a, b) = (a.point(middle), b.point(middle));
+            let far = helix_cad::mesh::norm(helix_cad::mesh::sub(a, b));
+            (far > 0.05).then(|| (part.id.clone(), json!({"by_mm":far,"center":b})))
+        })
+        .collect();
         let joints: Map<_, _> = (model.joints.iter().zip(world.values()))
             .map(|(joint, value)| (joint.id.clone(), json!(value)))
             .collect();
