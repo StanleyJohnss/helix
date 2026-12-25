@@ -23,22 +23,54 @@ struct HelixStartChatIntent: AppIntent {
 
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<HelixChatEntity> {
         let session = try await HelixIntents.session()
-        // An earlier step can pass content that was never saved. The service
-        // copies attachments before it answers, so the folder can go after that.
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let paths = try (files ?? []).enumerated().map { index, file in
-            if let url = file.fileURL { return url.path }
-            let place = folder.appendingPathComponent(String(index), isDirectory: true)
-            try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-            let name = (file.filename as NSString).lastPathComponent
-            let url = place.appendingPathComponent(["", "/", ".", ".."].contains(name) ? "File" : name)
-            try file.data.write(to: url)
-            return url.path
+        let files = files ?? []
+        let attached = try await Task.detached { try HelixIntentFiles(files) }.value
+        do {
+            let id = try await session.startChat(message, project: project?.id, files: attached.paths)
+            return .result(value: HelixChatEntity(id: id, name: "New Chat"))
+        } catch {
+            attached.discard()
+            throw HelixIntentError(error)
         }
-        let id = try await session.startChat(message, project: project?.id, files: paths)
-        return .result(value: HelixChatEntity(id: id, name: "New Chat"))
+    }
+}
+
+/// Shortcuts passes unsaved content, or its own copy that it deletes after the
+/// action. A task may read and edit a document later, so it gets a copy that stays.
+private struct HelixIntentFiles: Sendable {
+    let paths: [String]
+    private let folder: URL
+
+    init(_ files: [IntentFile]) throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Shortcuts-" + UUID().uuidString, isDirectory: true)
+        self.folder = folder
+        do {
+            paths = try files.enumerated().map { index, file in
+                if let url = file.fileURL, !Self.temporary(url) { return url.path }
+                let place = folder.appendingPathComponent(String(index), isDirectory: true)
+                try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                let name = (file.filename as NSString).lastPathComponent
+                let copy = place.appendingPathComponent(["", "/", ".", ".."].contains(name) ? "File" : name)
+                if let url = file.fileURL { try FileManager.default.copyItem(at: url, to: copy) }
+                else { try file.data.write(to: copy) }
+                return copy.path
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+    }
+
+    /// Only for a chat that didn't start. macOS clears the rest in time.
+    func discard() { try? FileManager.default.removeItem(at: folder) }
+
+    private static func temporary(_ url: URL) -> Bool {
+        let path = url.resolvingSymlinksInPath().path
+        return path.hasPrefix("/private/var/folders/") || path.hasPrefix("/var/folders/") ||
+            path.hasPrefix(NSHomeDirectory() + "/Library/Containers/") ||
+            path.hasPrefix(NSHomeDirectory() + "/Library/Group Containers/")
     }
 }
 
@@ -57,15 +89,29 @@ struct HelixChatResultIntent: AppIntent {
 
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> {
         let session = try await HelixIntents.session()
+        var lost: ContinuousClock.Instant?
         while true {
-            guard let result = try await session.transport.send("thread.result", ["thread": chat.id]) as? HelixObject else {
-                throw HelixIntentError.offline
-            }
-            if !result.strings("questions").isEmpty || result.number("approvals") > 0 { throw HelixIntentError.waiting }
+            // The interface ends for an update. The task goes on after it.
+            if session.restarting { throw HelixIntentError.restarting }
+            let result: HelixObject
+            do {
+                result = try await session.transport.send("thread.result", ["thread": chat.id]) as? HelixObject ?? [:]
+                lost = nil
+            } catch where wait && Transport.lostContact(error) && !session.stopped {
+                // The task survives a restart of its service.
+                let since = lost ?? .now
+                lost = since
+                guard since.duration(to: .now) < .seconds(60) else { throw HelixIntentError(error) }
+                try await Task.sleep(for: .seconds(1))
+                continue
+            } catch { throw session.restarting ? .restarting : HelixIntentError(error) }
+            let asks = !result.strings("questions").isEmpty || result.number("approvals") > 0
             switch result.string("status") {
             case "completed": return .result(value: result.string("text"))
             case "failed", "cancelled":
                 throw HelixIntentError.ended(result.string("error", "The task was stopped."))
+            // A running task may go on while a question is open.
+            case "waiting" where asks, "paused" where asks: throw HelixIntentError.waiting
             case "paused": throw HelixIntentError.ended("The task is paused.")
             case "idle": throw HelixIntentError.ended("This chat has no task yet.")
             default:
@@ -87,6 +133,8 @@ struct HelixOpenChatIntent: AppIntent {
 
     @MainActor func perform() async throws -> some IntentResult {
         let session = try await HelixIntents.session()
+        do { _ = try await session.transport.send("thread.result", ["thread": chat.id]) }
+        catch { throw HelixIntentError(error) }
         session.openWindow()
         session.show(.chat(chat.id))
         return .result()
@@ -105,7 +153,11 @@ struct HelixProjectQuery: EntityStringQuery {
     @MainActor private func all() async throws -> [HelixProjectEntity] {
         try await HelixIntents.session().projects.map { HelixProjectEntity(id: $0.recordID, name: $0.string("name")) }
     }
-    func entities(for ids: [String]) async throws -> [HelixProjectEntity] { try await all().filter { ids.contains($0.id) } }
+    func entities(for ids: [String]) async throws -> [HelixProjectEntity] {
+        let known = try await all().filter { ids.contains($0.id) }
+        // Without the missing one, the chat would start outside any project.
+        return known + ids.filter { id in !known.contains { $0.id == id } }.map { HelixProjectEntity(id: $0, name: "Project") }
+    }
     func entities(matching text: String) async throws -> [HelixProjectEntity] {
         try await all().filter { $0.name.localizedStandardContains(text) }
     }
@@ -139,14 +191,18 @@ struct HelixChatQuery: EntityStringQuery {
 }
 
 enum HelixIntentError: Error, CustomLocalizedStringResourceConvertible {
-    case offline, waiting, running
+    case offline, waiting, running, restarting
     case ended(String)
+
+    /// Shortcuts shows the text of this type only.
+    init(_ error: Error) { self = error as? HelixIntentError ?? .ended(error.localizedDescription) }
 
     var localizedStringResource: LocalizedStringResource {
         switch self {
         case .offline: "Helix can’t reach its service. Open Helix and try again."
         case .waiting: "Helix needs your answer. Open the chat to continue."
         case .running: "The task is still running."
+        case .restarting: "Helix is restarting. The task goes on. Get its reply again in a moment."
         case .ended(let reason): "\(reason)"
         }
     }

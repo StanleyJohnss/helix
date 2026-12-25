@@ -125,6 +125,14 @@ final class Transport {
         return session == generation && !stopped && reply?["running"] as? Bool == true
     }
 
+    /// The service went away, for example for a restart. It refused nothing.
+    static func lostContact(_ error: Error) -> Bool {
+        switch error {
+        case LinkError.absent, LinkError.disconnected: true
+        default: false
+        }
+    }
+
     func send(_ cmd: String, _ args: [String: Any] = [:]) async throws -> Any {
         #if HELIX_UI_TESTING
         guard Self.validFixture else {

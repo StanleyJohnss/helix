@@ -146,7 +146,7 @@ import WebKit
                             action.message = args.string("message")
                             action.project = try await HelixProjectQuery().entities(for: [args.string("project")]).first
                             action.files = args.strings("files").map { IntentFile(fileURL: URL(fileURLWithPath: $0)) }
-                                + args.strings("contents").map { IntentFile(data: Data($0.utf8), filename: "content.txt") }
+                                + args.strings("contents").map { IntentFile(data: Data($0.utf8), filename: args.string("filename", "content.txt")) }
                             outcome = ["chat": try await action.perform().value?.id ?? ""]
                         case "reply":
                             guard let chat else { throw Failure("Missing chat.") }

@@ -27,19 +27,31 @@ def scenario(home, folder):
     ])[:2]
     chat = started["chat"]
     assert chat and lists["projects"] == ["Actions project"] and chat in lists["chats"], (started, lists)
-    reply, opened, missing = interface(home, [
+    reply, opened, missing, unknown, homeless = interface(home, [
         action("reply", chat=chat, wait=True), action("open", chat=chat),
         action("reply", chat="22222222-2222-4222-8222-222222222222", wait=True),
-    ])[:3]
+        action("open", chat="22222222-2222-4222-8222-222222222222"),
+        action("start", message="Load test", project="33333333-3333-4333-8333-333333333333"),
+    ])[:5]
     assert reply.get("text"), reply
     assert opened["thread"] == chat
     assert "no longer exists" in missing["error"], missing
+    assert "no longer exists" in unknown.get("error", ""), unknown
+    assert homeless.get("error"), homeless
 
     rows = {row["id"]: row for row in load.call(home, "snapshot")["threads"]}
     assert len(rows) == 2 and rows[chat]["project"] == project, current
     events = load.call(home, "snapshot", thread=chat)["events"]
     files = next(event["data"]["files"] for event in events if event["kind"] == "user")
     assert len(files) == 2 and "content.txt" in str(files), files
+
+    # A document must still be there when the task reads or edits it.
+    paths = next(event["data"]["paths"] for event in events if event["kind"] == "user")
+    assert all(Path(path).is_file() for path in paths), paths
+
+    # A second task in the same project.
+    slow = interface(home, [action("start", message="Load test", project=project)])[0]["chat"]
+    assert interface(home, [action("reply", chat=slow, wait=True)])[0].get("text")
 
     # A question stops the wait with an error that says what to do.
     asked = interface(home, [action("start", message="Morning briefing", project=project)])[0]["chat"]
