@@ -759,3 +759,29 @@ fn moving_a_chat_keeps_its_sources_private_and_retires_project_selections() -> R
     );
     Ok(())
 }
+
+#[test]
+fn notes_by_hand_keep_a_newer_selection_but_never_replace_newer_notes() -> Result<()> {
+    let (dir, db) = setup()?;
+    let m = Memory::new(&db, dir.path(), "p", "t", "run");
+    let id = m.exchange(
+        "turn",
+        &[json!({"role":"assistant","content":"Earlier reply"})],
+        &[],
+    )?;
+    m.command(json!({"op":"edit","note":"first"}))?;
+    m.command(json!({"op":"edit","hide":[id]}))?;
+    // Version 2 only hid a turn, so notes written from version 1 still apply.
+    assert_eq!(m.write_note(1, "mine")?["revision"], 3);
+    let kept = m.command(json!({"op":"history","revision":3}))?;
+    assert_eq!(kept["state"]["hidden"], json!([id]));
+    assert_eq!(m.write_note(3, "mine")?["changed"], false);
+
+    m.command(json!({"op":"edit","note":"model"}))?;
+    let refused = m.write_note(3, "mine again")?;
+    assert_eq!(refused, json!({"conflict":true,"revision":4}));
+    assert_eq!(m.note(4)?.0, "model");
+    assert!(m.undo_note(4).is_err());
+    assert!(m.write_note(4, &"x".repeat(64 * 1024 + 1)).is_err());
+    Ok(())
+}

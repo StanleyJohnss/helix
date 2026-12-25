@@ -21,6 +21,7 @@ import SwiftUI
 @MainActor struct HelixMemoryInspector: View {
     @ObservedObject var session: HelixSession
     let page: HelixMemoryPage
+    @ObservedObject private var drafts = HelixNoteDrafts.shared
 
     var body: some View {
         let context = session.snapshot.object("context_state")
@@ -30,23 +31,40 @@ import SwiftUI
             if !session.connected {
                 HelixEmptyPage("Waiting for the Helix service", icon: "wifi.slash")
             } else if let thread = session.threadID, session.current, !session.composingNewChat,
-                      let run = context["run"] as? String, latest > 0 {
+                      let run = context["run"] as? String, latest > 0 || drafts.open[thread] != nil {
                 let reader = MemoryReader(transport: session.transport, thread: thread, run: run)
                 let version = if case let .version(value) = page { value } else { latest }
                 ScrollViewReader { proxy in
                     HelixFadingScroll {
                         VStack(alignment: .leading, spacing: 20) {
                             Color.clear.frame(height: 0).id("top")
-                            if !history {
-                                MemoryNote(reader: reader, version: version, latest: latest) {
+                            if !history, version == latest, let draft = drafts.open[thread] {
+                                HelixNoteEditor(draft: draft) {
+                                    Task {
+                                        await draft.save(session, thread: thread, run: run)
+                                        settle(thread, latest)
+                                    }
+                                } close: { drafts.open[thread] = nil }
+                                .onChange(of: latest, initial: true) { settle(thread, latest) }
+                            }
+                            if !history, latest > 0, version != latest || drafts.open[thread]?.conflict != false {
+                                MemoryNote(reader: reader, version: version, latest: latest, editable: drafts.open[thread] == nil) {
                                     session.inspector = .memory(.current)
+                                } edit: {
+                                    // Never replace text the user is still writing.
+                                    if drafts.open[thread] == nil { drafts.open[thread] = HelixNoteDraft($0, base: version) }
+                                } undo: {
+                                    _ = try await session.transport.send("memory.undo", [
+                                        "thread": thread, "run": run, "base": version
+                                    ])
+                                    session.reload()
                                 }
                                 .id(version)
                             }
-                            MemoryChanges(reader: reader, latest: latest, shown: history ? nil : version) { picked in
+                            if latest > 0 { MemoryChanges(reader: reader, latest: latest, shown: history ? nil : version) { picked in
                                 session.inspector = .memory(picked == latest ? .current : .version(picked))
                             }
-                            .id(latest)
+                            .id(latest) }
                         }
                         .padding(.horizontal, 16).padding(.bottom, 24)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -55,9 +73,22 @@ import SwiftUI
                 }
             } else {
                 HelixEmptyPage("No working notes", icon: "doc.text",
-                               detail: "Helix saves a version when it updates this chat’s notes or context.")
+                               detail: "Helix saves a version when it updates this chat’s notes or context.",
+                               action: writable(context).map { thread in
+                                   ("Write Notes", { drafts.open[thread] = HelixNoteDraft("", base: 0) })
+                               })
             }
         }
+    }
+
+    /// The chat whose first notes the user can write.
+    private func writable(_ context: HelixObject) -> String? {
+        session.current && !session.composingNewChat && context["run"] is String ? session.threadID : nil
+    }
+
+    /// Close the editor once its version is the one on screen.
+    private func settle(_ thread: String, _ latest: Int64) {
+        if let saved = drafts.open[thread]?.saved, saved <= latest { drafts.open[thread] = nil }
     }
 }
 
@@ -65,8 +96,14 @@ import SwiftUI
     let reader: MemoryReader
     let version: Int64
     let latest: Int64
+    let editable: Bool
     let showCurrent: () -> Void
+    let edit: (String) -> Void
+    let undo: () async throws -> Void
     @State private var note: String?
+    /// The user wrote this version.
+    @State private var mine = false
+    @State private var undoing = false
     @State private var failure: String?
     @State private var retry = 0
     @State private var source = false
@@ -75,12 +112,26 @@ import SwiftUI
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                Text("Helix’s notes").font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text("Working notes").font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 Text("Version \(version)").font(.system(size: 11.5)).monospacedDigit()
                     .foregroundStyle(Color.helixMuted).lineLimit(1)
                 if version != latest {
                     Button("Show Latest", action: showCurrent).buttonStyle(.link).font(.system(size: 11.5))
+                }
+                if let note, version == latest, editable {
+                    if mine {
+                        HelixIconButton("arrow.counterclockwise", "Undo your edit", size: 24) {
+                            undoing = true
+                            failure = nil
+                            Task {
+                                do { try await undo() } catch { failure = error.localizedDescription }
+                                undoing = false
+                            }
+                        }
+                        .disabled(undoing)
+                    }
+                    HelixIconButton("pencil", "Edit notes", size: 24) { edit(note) }
                 }
                 if let note, !note.isEmpty {
                     HelixCopyButton(text: note, label: "Copy notes")
@@ -91,6 +142,7 @@ import SwiftUI
                 }
             }
             .frame(minHeight: 24)
+            if note != nil, let failure { Text(failure).foregroundStyle(.secondary) }
             if let note {
                 if note.isEmpty {
                     Text("This version has no notes.").foregroundStyle(.secondary)
@@ -115,6 +167,7 @@ import SwiftUI
                 guard data.number("revision") == version, let value = data["note"] as? String else {
                     throw CocoaError(.coderReadCorrupt)
                 }
+                mine = data.string("operation") == "user"
                 note = value
             } catch {
                 if !Task.isCancelled { failure = error.localizedDescription }
@@ -139,7 +192,7 @@ import SwiftUI
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 1) {
-            Text("Changes by Helix").font(.system(size: 12, weight: .semibold))
+            Text("Versions").font(.system(size: 12, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
                 .padding(.bottom, 5)
             ForEach(versions.indices, id: \.self) { index in
@@ -154,7 +207,7 @@ import SwiftUI
                 Button("Show Earlier Versions") { before = next }
                     .buttonStyle(.link).padding(.vertical, 10)
             }
-            Text("Helix hides and restores these itself and keeps every version.")
+            Text("Helix keeps every version.")
                 .font(.system(size: 11.5)).foregroundStyle(Color.helixMuted)
                 .padding(.top, 5)
         }
@@ -217,6 +270,7 @@ import SwiftUI
     private func action(_ row: HelixObject) -> (String, HelixIcon) {
         switch row.string("operation") {
         case "compact": return ("Compacted", .archive)
+        case "user": return ("Edited by you", .edit)
         case "files": return ("Edited in workspace", .edit)
         case "undo", "restore":
             let version = row.number("restored_from")
@@ -231,11 +285,13 @@ struct HelixEmptyPage: View {
     let title: String
     let icon: String
     let detail: String?
+    let action: (title: String, run: () -> Void)?
 
-    init(_ title: String, icon: String, detail: String? = nil) {
+    init(_ title: String, icon: String, detail: String? = nil, action: (title: String, run: () -> Void)? = nil) {
         self.title = title
         self.icon = icon
         self.detail = detail
+        self.action = action
     }
 
     var body: some View {
@@ -243,6 +299,7 @@ struct HelixEmptyPage: View {
             Image(systemName: icon).font(.title2).foregroundStyle(Color.helixMuted).accessibilityHidden(true)
             Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(Color.helixOutput)
             if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(Color.helixMuted) }
+            if let action { Button(action.title, action: action.run).buttonStyle(.helixSoft).padding(.top, 8) }
         }
         .multilineTextAlignment(.center)
         .padding(24)

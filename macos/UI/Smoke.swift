@@ -380,6 +380,15 @@ import WebKit
                     case "memory":
                         let version = step.number("revision")
                         session.inspector = .memory(version > 0 ? .version(version) : .current)
+                    case "memoryEdit":
+                        guard let thread = session.threadID else { throw Failure("Expected a chat.") }
+                        let context = session.snapshot.object("context_state")
+                        session.inspector = .memory(.current)
+                        let draft = HelixNoteDrafts.shared.open[thread]
+                            ?? HelixNoteDraft(step.string("from"), base: (step["base"] as? NSNumber)?.int64Value ?? context.number("revision"))
+                        HelixNoteDrafts.shared.open[thread] = draft
+                        if let text = step["text"] as? String { draft.text = text }
+                        if step.flag("save") { await draft.save(session, thread: thread, run: context.string("run")) }
                     case "memoryHistory": session.inspector = .memory(.history)
                     case "activity": session.showActivity()
                     case "subagent", "command":

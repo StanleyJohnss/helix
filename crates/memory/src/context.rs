@@ -343,6 +343,33 @@ impl Memory<'_> {
         }))
     }
 
+    /// Save notes the user wrote from version `base`. A newer version that only
+    /// hid or restored sources keeps its selection. One with other notes wins,
+    /// and the reply names it instead.
+    pub fn write_note(&self, base: i64, note: &str) -> Result<Value> {
+        let current = self.current()?;
+        if current.number != base && self.version(Some(base))?.state.note != current.state.note {
+            return Ok(json!({"conflict":true,"revision":current.number}));
+        }
+        if note == current.state.note {
+            return Ok(json!({"changed":false,"revision":current.number}));
+        }
+        let state = State {
+            note: note.into(),
+            ..current.state.clone()
+        };
+        self.commit(&current, "user", current.number, None, state)
+    }
+
+    /// Take back the user's latest edit while nothing has been saved after it.
+    pub fn undo_note(&self, base: i64) -> Result<Value> {
+        ensure!(
+            self.note(base)?.1 == "user",
+            "Only an edit you made can be undone here."
+        );
+        self.change(&json!({"op":"undo","base":base}))
+    }
+
     pub(super) fn history(&self, args: &Value) -> Result<Value> {
         if let Some(revision) = optional(args, "revision") {
             let r = self.version(Some(revision.as_i64().context("Invalid revision.")?))?;
@@ -374,13 +401,13 @@ impl Memory<'_> {
 
     /// The inspector only needs the note, even for revisions hiding thousands
     /// of exchanges. Do not load or transmit the selection or its excerpts.
-    pub fn note(&self, revision: i64) -> Result<String> {
+    pub fn note(&self, revision: i64) -> Result<(String, String)> {
         self.db
             .query_row(
-                "SELECT json_extract(state,'$.note') FROM memory_revisions
+                "SELECT json_extract(state,'$.note'),operation FROM memory_revisions
              WHERE project=? AND thread=? AND revision=?",
                 params![self.project, self.thread, revision],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .context("This memory version is no longer available.")
