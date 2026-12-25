@@ -379,6 +379,8 @@ import WebKit
                     while !session.working.isEmpty && ContinuousClock.now < limit {
                         try await Task.sleep(for: .milliseconds(25))
                     }
+                case "git":
+                    outcome = try await git(session, step)
                 case "show":
                     switch step.string("page") {
                     case "scheduled": session.show(.scheduled)
@@ -523,6 +525,38 @@ import WebKit
     static var questionControls: [String: [HelixProbe]] = [:]
 
     // Send only to the isolated offscreen window. No global events or cursor changes.
+    /// Drives the Git view of the first project's Changes panel.
+    private static func git(_ session: HelixSession, _ step: HelixObject) async throws -> HelixObject {
+        UserDefaults.standard.set("git", forKey: "HelixChangesView")
+        session.inspector = .changes(session.projects.first?.recordID ?? "")
+        func ready() -> Bool {
+            guard let model = HelixGitModel.shown else { return false }
+            return model.state != nil && model.busy == nil && !model.readingHub
+        }
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(100))
+            if ready() { break }
+        }
+        guard ready(), let model = HelixGitModel.shown else { throw Failure("The Git view did not load.") }
+        switch step.string("op") {
+        case "stage": await model.stage(true, nil)
+        case "unstage": await model.stage(false, nil)
+        case "commit":
+            model.message = step.string("message")
+            await model.commit()
+        case "push": await model.pushBranch()
+        case "compose": model.compose()
+        case "create": await model.create()
+        case "sendComment": if let item = model.pull?.rows("comments").first { await model.send(comment: item) }
+        case "sendCheck":
+            if let item = model.pull?.rows("checks").first(where: { $0.string("state") == "failed" }) { await model.send(check: item) }
+        default: await model.refreshAll()
+        }
+        return ["branch": model.branch, "staged": model.staged.count, "unstaged": model.unstaged.count,
+                "error": model.error ?? "", "notice": model.notice ?? "", "pr": model.pull?.number("number") ?? 0,
+                "context": session.threadID.map { session.draft($0).context.map(\.wire) } ?? []]
+    }
+
     private static func press(_ id: String, in window: NSWindow) async throws {
         // Ask the live view. Reported geometry can arrive out of order when a
         // resize changes state during the same layout pass.

@@ -8,6 +8,7 @@
 | --- | --- |
 | Sign in, choose a model or check plan limits | [ChatGPT](../crates/provider/README.md) · [Settings](../macos/Settings/README.md) |
 | Work with a folder and review edits | [Project folders](../macos/UI/README.md#choosing-a-project) · [Changes and rewind](../macos/UI/README.md#working-copies-and-changes) |
+| Commit, push and open a pull request | [Git panel](git.md) |
 | Reuse a prompt or connect tools | [Saved prompts](design/commands/README.md) · [Skills and MCP](../crates/extensions/README.md) |
 | Follow a command or find an earlier result | [Bash and Code Mode](../crates/worker/README.md) · [Memory and sources](../crates/memory/README.md) |
 | Read pages, work with mail or control a Mac | [Browser and Mac](../macos/Browser/README.md) · [Gmail](../crates/gmail/README.md) |

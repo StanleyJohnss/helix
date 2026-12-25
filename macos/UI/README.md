@@ -97,6 +97,8 @@ In an unscheduled chat, hover over the message that started a turn and choose **
 
 **Also restore project files** can affect edits you or others made since that message. Check the file list first. A rewind leaves sent mail, web actions, background processes, Git history and changes outside the project in place.
 
+Choose **Git** at the top of **Changes** to commit, push and open a pull request from the project’s own folder. See [Git panel](../../docs/git.md).
+
 ## Window and data controls
 
 - Long chats open with recent activity. Choose **Show earlier activity** at the top of the chat to load the previous page. The interface keeps the current reading position as it adds older events. While you follow new messages at the bottom of a long chat or subagent transcript, older activity moves back behind the paging button. Scrolling up preserves the loaded pages. A chat with loaded interactive objects keeps them mounted in its history to preserve local state. Open questions and controls for ongoing work remain available even when the original event is on an earlier page.

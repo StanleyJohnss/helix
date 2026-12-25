@@ -79,6 +79,9 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         }
         _ => {}
     }
+    if let Some(op) = cmd.strip_prefix("git.") {
+        return git::command(app, op, a).await;
+    }
     if let Some(op) = cmd.strip_prefix("document.") {
         return documents::command(app, op, args).await;
     }
