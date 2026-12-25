@@ -142,10 +142,14 @@ impl<'a> Job<'a> {
             Ok(current)
         })?;
         let topic = json!({"name":args["name"]});
-        let result = if run.job.is_some() && name == "wait" {
-            waits::background(app, &run, &args, &mut self.cursor, cancel).await
-        } else {
-            super::execute(app, &run, id, &name, args, cancel).await
+        let after = hooks::select_after(app, &run, id, &name)?;
+        let hooked = (!after.is_empty()).then(|| args.clone());
+        let mut result = match hooks::before(app, &run, id, &name, &args, cancel).await {
+            Err(blocked) => Err(blocked),
+            Ok(()) if run.job.is_some() && name == "wait" => {
+                waits::background(app, &run, &args, &mut self.cursor, cancel).await
+            }
+            Ok(()) => super::execute(app, &run, id, &name, args, cancel).await,
         };
         let error;
         let data = match &result {
@@ -173,11 +177,26 @@ impl<'a> Job<'a> {
                 data,
                 started.elapsed().as_millis() as i64,
                 cancel.is_cancelled(),
-            )
+            )?;
+            hooks::queue_after(db, &run, id, &after)
         })?;
+        let waiting = data["waiting_for"].is_string();
+        if let Some(args) = hooked {
+            hooks::after(app, &run, id, (&name, &args, data), &after, cancel).await;
+            if let Some(note) = hooks::note(&app.db.lock(), id)? {
+                match &mut result {
+                    Ok(Value::Object(fields)) => {
+                        fields.insert("hook".into(), json!(note));
+                    }
+                    Ok(_) => (),
+                    Err(error) => result = Err(anyhow::anyhow!("{error}\nHook: {note}")),
+                }
+            }
+        }
         if run.job.is_none()
             && matches!(name.as_str(), "wait" | "workspace" | "screen")
-            && data["waiting_for"].is_string()
+            && waiting
+            && let Ok(data) = &result
         {
             self.wait = Some(
                 json!({"waiting_for":data["waiting_for"],"wait_note":data["wait_note"],"until":data["until"]}),

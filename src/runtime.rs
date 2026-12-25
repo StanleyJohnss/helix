@@ -558,12 +558,25 @@ async fn execute_turn(
             Value::Null
         };
         let mut selected = String::new();
-        let result = match name {
-            media::READ | media::METADATA => media::read(app, r, &parsed, cancel).await,
-            _ => {
-                tools::execute_with_preview(app, r, id, name, parsed, cancel, Some(&mut selected))
+        let after = hooks::select_after(app, r, id, name)?;
+        let hooked = (!after.is_empty()).then(|| parsed.clone());
+        let result = match hooks::before(app, r, id, name, &parsed, cancel).await {
+            Err(blocked) => Err(blocked),
+            Ok(()) => match name {
+                media::READ | media::METADATA => media::read(app, r, &parsed, cancel).await,
+                _ => {
+                    tools::execute_with_preview(
+                        app,
+                        r,
+                        id,
+                        name,
+                        parsed,
+                        cancel,
+                        Some(&mut selected),
+                    )
                     .await
-            }
+                }
+            },
         };
         let mut data = match result {
             Ok(value) => value,
@@ -599,8 +612,11 @@ async fn execute_turn(
                 "UPDATE calls SET status=?,result=? WHERE id=?",
                 params![status, data.to_string(), id],
             )?;
-            Ok(())
+            hooks::queue_after(db, r, id, &after)
         })?;
+        if let Some(args) = hooked {
+            hooks::after(app, r, id, (name, &args, &data), &after, cancel).await;
+        }
     }
     if cancel.is_cancelled() {
         return Ok(false);
@@ -672,8 +688,9 @@ struct TurnResults {
 fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
     // Read one result directly from SQLite. Wrapping an image in json_array
     // first would reparse and reserialize its entire base64 payload.
-    let mut statement = db
-        .prepare_cached("SELECT call_id,result,name,args FROM calls WHERE turn=? ORDER BY rowid")?;
+    let mut statement = db.prepare_cached(
+        "SELECT call_id,result,name,args,id FROM calls WHERE turn=? ORDER BY rowid",
+    )?;
     let mut rows = statement.query([turn])?;
     let mut results = Vec::new();
     let mut observed = Vec::new();
@@ -694,6 +711,10 @@ fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
         if matches!(name, "wait" | "workspace") && result["waiting_for"].is_string() {
             wait_note = result["wait_note"].as_str().map(str::to_owned);
         }
+        let note = hooks::note(db, row.get_ref(4)?.as_str()?)?;
+        if let (Some(note), Some(fields)) = (&note, result.as_object_mut()) {
+            fields.insert("hook".into(), json!(note));
+        }
 
         // Move large strings into their final slots. json! serializes its
         // arguments by reference, which would copy the image at each level.
@@ -701,7 +722,11 @@ fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
         item["output"] = if name == "memory"
             && let Some(frames) = result.get_mut("frames").and_then(Value::as_array_mut)
         {
-            media::frame_parts(frames)
+            let mut parts = media::frame_parts(frames);
+            if let (Some(note), Some(parts)) = (note, parts.as_array_mut()) {
+                parts.push(json!({"type":"input_text","text":json!({"hook":note}).to_string()}));
+            }
+            parts
         } else if let Value::Object(meta) = &mut result
             && let Some(Value::String(image)) = meta.get("image_base64")
         {
