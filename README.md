@@ -62,4 +62,4 @@ Found a bug? [Open an issue](https://github.com/StanleyJohnss/helix/issues/new/c
 
 Helix source code is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
 
-Third-party components retain their own licenses. The app includes the [Inter font license](assets/macos/Fonts/Inter-OFL.txt) and the ripgrep license alongside the GPL in `Contents/Resources`.
+Third-party components retain their own licenses. The app includes the [Inter font license](assets/macos/Fonts/Inter-OFL.txt) and the licenses of ripgrep, the Rust standard library and all linked crates alongside the GPL in `Contents/Resources`. The build collects them with [`scripts/notices.py`](scripts/notices.py).

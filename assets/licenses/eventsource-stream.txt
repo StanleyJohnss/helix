@@ -1,0 +1,3 @@
+eventsource-stream by Julian Popescu publishes no license or copyright text.
+It is offered under "MIT OR Apache-2.0" and used here under Apache-2.0.
+The text of that license appears elsewhere in this file.
