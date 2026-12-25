@@ -307,7 +307,12 @@ struct HelixPageContainer: NSViewRepresentable {
         content.addSubview(page.web)
         tab.viewer = self
         // A page that was waiting has already said so. Hear it once the views are in place.
-        if page.ready { DispatchQueue.main.async { [weak self] in self?.page?.receive(["type": "ready"]) } }
+        if page.ready {
+            DispatchQueue.main.async { [weak self] in
+                // Not if its process has died meanwhile.
+                if self?.page?.ready == true { self?.page?.receive(["type": "ready"]) }
+            }
+        }
     }
 
     func close() {
