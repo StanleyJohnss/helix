@@ -650,7 +650,7 @@ enum HelixRestartError: LocalizedError {
         if away(from: thread) { HelixNotices.shared.approval(approval.recordID, in: thread) }
     }
 
-    /// The sidebar already marks a result while Helix is in front.
+    /// With Helix in front, the chat list already shows what ended.
     private func notifyEnded(_ thread: HelixObject) {
         if !NSApp.isActive { HelixNotices.shared.ended(thread) }
     }

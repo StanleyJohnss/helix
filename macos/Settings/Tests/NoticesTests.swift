@@ -13,8 +13,8 @@ struct NoticesTests {
         return row
     }
 
-    static func news(_ old: Object?, _ new: Object) -> Bool {
-        !HelixNotices.ended(old.map { [$0] } ?? [], [new]).isEmpty
+    static func news(_ old: Object?, _ new: Object, seen: TimeInterval = 170) -> Bool {
+        !HelixNotices.ended(old.map { [$0] } ?? [], [new], since: Date(timeIntervalSince1970: seen)).isEmpty
     }
 
     @MainActor static func main() {
@@ -32,6 +32,9 @@ struct NoticesTests {
         precondition(news(chat("idle", run: nil, 0), chat("failed", 200, 300)))
         // A rewind brings back an older task. A branch or an import adds a chat.
         precondition(!news(chat("completed", run: "b", 200, 300), chat("completed", 100, 190)))
+        // Undoing the rewind brings back the newer one, which ended long ago.
+        precondition(!news(chat("completed", 100, 190), chat("completed", run: "b", 200, 300), seen: 900))
+        precondition(!news(chat("idle", run: nil, 0), chat("failed", 200, 300), seen: 900))
         precondition(!news(nil, chat("completed", 100, 900)))
 
         let suite = "helix-notices-\(ProcessInfo.processInfo.processIdentifier)"

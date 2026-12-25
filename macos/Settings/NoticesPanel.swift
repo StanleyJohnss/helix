@@ -9,7 +9,7 @@ struct NoticesPanel: View {
         switch notices.mode {
         case .all: "Questions, approvals, and tasks over a minute that finish or fail while you use another app."
         case .needed: "Only questions and approvals."
-        case .off: "Helix still marks chats in the sidebar."
+        case .off: "The sidebar still marks questions, approvals and new results."
         }
     }
 

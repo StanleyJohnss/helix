@@ -87,9 +87,10 @@ final class HelixNotices: ObservableObject {
         if let add { add(request) } else if status == .authorized { center?.add(request) }
     }
 
-    /// Chats whose long task ended between two lists. A rewind can bring an
-    /// older task back as the last one, and that is not news.
-    nonisolated static func ended(_ old: [[String: Any]], _ new: [[String: Any]]) -> [[String: Any]] {
+    /// Chats whose long task ended between two lists, the old one read at `seen`.
+    /// A rewind or its undo can bring an earlier task back as the last one, and
+    /// that is not news.
+    nonisolated static func ended(_ old: [[String: Any]], _ new: [[String: Any]], since seen: Date) -> [[String: Any]] {
         func number(_ row: [String: Any], _ key: String) -> Int64 { (row[key] as? NSNumber)?.int64Value ?? 0 }
         let before = Dictionary(old.map { ($0["id"] as? String ?? "", $0) }) { first, _ in first }
         return new.filter { thread in
@@ -100,7 +101,9 @@ final class HelixNotices: ObservableObject {
             if known["last_run"] as? String == run {
                 return ["ready", "running", "waiting", "paused"].contains(known["status"] as? String)
             }
+            // Times are whole seconds, and the old list took a moment to arrive.
             return number(thread, "last_started") > number(known, "last_started")
+                && number(thread, "last_ended") >= Int64(seen.timeIntervalSince1970) - 5
         }
     }
 }
