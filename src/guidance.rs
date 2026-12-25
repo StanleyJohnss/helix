@@ -148,7 +148,7 @@ pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> R
     Ok(sections.join("\n\n"))
 }
 
-const NESTED: &str = "## Rules in subfolders";
+const NESTED: &str = "## Rules in subfolders\n\nThese files hold more rules for their own folders. Before you change something in or below such a folder, read its file. There it takes priority over the rules above.\n";
 const MAX_NESTED: usize = 20;
 
 /// Name the rules below the folders of a new task. This runs before its first
@@ -180,7 +180,7 @@ pub async fn capture_nested(app: &App, r: &Run) -> Result<()> {
         if rules.contains(NESTED) {
             continue;
         }
-        match nested(Path::new(cwd), &names).await {
+        match nested(&app.root, Path::new(cwd), &names).await {
             Ok(Some(list)) if rules.is_empty() => found.push((index, cwd, list)),
             Ok(Some(list)) => found.push((index, cwd, format!("{rules}\n\n{list}"))),
             Ok(None) => (),
@@ -209,21 +209,31 @@ pub async fn capture_nested(app: &App, r: &Run) -> Result<()> {
 }
 
 /// Hidden and ignored folders are left out, and links are not followed.
-async fn nested(root: &Path, names: &[&str]) -> Result<Option<String>> {
+pub(super) async fn nested(data: &Path, root: &Path, names: &[&str]) -> Result<Option<String>> {
     let home = std::env::home_dir().context("No login directory available")?;
     if home.canonicalize().unwrap_or(home).starts_with(root) {
         return Ok(None);
     }
     let mut command = tokio::process::Command::new(helix_memory::ripgrep()?);
-    command.args([
-        "--no-config",
-        "--no-messages",
-        "--no-require-git",
-        "--files",
-        "--null",
-    ]);
+    command.args(["--no-config", "--no-messages", "--files", "--null"]);
+    // As in Git, ignore files count up to the root of the repository. One in
+    // the login folder must not hide the rules of every project below it.
+    let inside = !root.starts_with(data)
+        && !root.join(".git").exists()
+        && root.ancestors().any(|dir| dir.join(".git").exists());
+    if !inside {
+        command.args(["--no-ignore-parent", "--no-require-git"]);
+    }
     // A type respects .gitignore. A glob would bring ignored files back.
+    // The volume can ignore case, so accept any and check the names below.
     for name in names {
+        let name: String = name
+            .chars()
+            .map(|c| match c.is_ascii_alphabetic() {
+                true => format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()),
+                false => c.into(),
+            })
+            .collect();
         command.args(["--type-add", &format!("rules:{name}")]);
     }
     command
@@ -234,40 +244,37 @@ async fn nested(root: &Path, names: &[&str]) -> Result<Option<String>> {
     let output = tokio::time::timeout(Duration::from_secs(2), command.output())
         .await
         .context("The folder is too large")??;
-    // Keep one file per folder, the one that counts there.
-    let mut files = std::collections::BTreeMap::new();
+    let mut folders = std::collections::BTreeSet::new();
     for path in output.stdout.split(|byte| *byte == 0) {
-        let Ok(path) = std::str::from_utf8(path) else {
-            continue;
-        };
-        let Some((folder, name)) = path.rsplit_once('/') else {
-            continue;
-        };
-        let rank = names.iter().position(|known| *known == name);
-        let full = root.join(path);
-        if let Some(rank) = rank
+        if let Ok(path) = std::str::from_utf8(path)
+            && let Some((folder, _)) = path.rsplit_once('/')
             && path.len() <= 512
             && !path.contains(char::is_control)
-            && full.metadata().is_ok_and(|meta| meta.len() > 0)
         {
-            let best = files
-                .entry((folder.matches('/').count(), folder))
-                .or_insert(rank);
-            *best = rank.min(*best);
+            folders.insert((folder.matches('/').count(), folder));
         }
     }
+    // Name one file per folder, the one that counts there.
+    let files: Vec<_> = folders
+        .into_iter()
+        .filter_map(|(_, folder)| {
+            let counts = |name: &&&str| {
+                let file = root.join(folder).join(name);
+                !commands::project_guidance(&file).trim().is_empty()
+            };
+            Some(format!("{folder}/{}", names.iter().find(counts)?))
+        })
+        .collect();
     if files.is_empty() {
         return Ok(None);
     }
-    let mut text = format!(
-        "{NESTED}\n\nThese files hold more rules for their own folders. Before you change something in or below such a folder, read its file. There it takes priority over the rules above.\n"
-    );
-    for ((_, folder), rank) in files.iter().take(MAX_NESTED) {
-        text.push_str(&format!("\n- {folder}/{}", names[*rank]));
+    let mut text = NESTED.to_owned();
+    for file in files.iter().take(MAX_NESTED) {
+        text.push_str(&format!("\n- {file}"));
     }
     if files.len() > MAX_NESTED {
         text.push_str(&format!(
-            "\n\n{} more, deeper in the project, are not listed.",
+            "\n\n{} more are not listed. Look for one before you change another folder.",
             files.len() - MAX_NESTED
         ));
     }

@@ -3091,10 +3091,12 @@ async fn rules_in_subfolders_are_named_once_and_inherited() -> Result<()> {
             ("AGENTS.md", "Main rule"),
             ("web/AGENTS.md", "Private text"),
             ("web/CLAUDE.md", "Second choice"),
-            ("web/deep/er/agents.md", "Rule"),
+            ("web/deep/er/Agents.md", "Rule"),
             ("api/AGENTS.md", "Base"),
             ("api/AGENTS.override.md", "Override"),
             ("empty/AGENTS.md", ""),
+            ("blank/AGENTS.override.md", " \n"),
+            ("blank/AGENTS.md", "Rule"),
             ("docs/CLAUDE.md", "Fallback"),
             (".gitignore", "out/\n/local/AGENTS.md\n"),
             ("out/AGENTS.md", "Built"),
@@ -3117,9 +3119,10 @@ async fn rules_in_subfolders_are_named_once_and_inherited() -> Result<()> {
         list,
         [
             "api/AGENTS.override.md",
+            "blank/AGENTS.md",
             "docs/CLAUDE.md",
             "web/AGENTS.md",
-            "web/deep/er/agents.md"
+            "web/deep/er/AGENTS.md"
         ]
     );
     assert!(rules.starts_with("Main rule\n\n") && !rules.contains("Private text"));
@@ -3157,6 +3160,27 @@ async fn many_rules_in_subfolders_stay_a_short_list() -> Result<()> {
     assert_eq!(rules.matches("\n- ").count(), 20);
     // The folders at the top matter to most of the work.
     assert!(rules.contains("\n\n- z/AGENTS.md\n") && rules.contains("11 more"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ignore_files_count_up_to_the_repository_for_rules_in_subfolders() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    for name in ["plain", "repo/app"] {
+        let rules = [("web/AGENTS.md", "Rule"), ("gen/AGENTS.md", "Rule")];
+        rules_in(&home.join(name), &rules)?;
+    }
+    rules_in(&home, &[(".gitignore", "*"), ("repo/.gitignore", "gen/")])?;
+    std::fs::create_dir(home.join("repo/.git"))?;
+    let list = async |name: &str| {
+        let data = home.join("data");
+        let found = guidance::nested(&data, &home.join(name), &["AGENTS.md"]).await?;
+        Ok::<_, anyhow::Error>(found.unwrap_or_default().matches("\n- ").count())
+    };
+    assert_eq!(list("plain").await?, 2);
+    assert_eq!(list("repo").await?, 1);
+    assert_eq!(list("repo/app").await?, 1);
     Ok(())
 }
 
