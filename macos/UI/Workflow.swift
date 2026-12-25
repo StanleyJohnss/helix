@@ -70,6 +70,12 @@ enum HelixWorkflowRequest {
     @Published private(set) var starting = false
     private var request = 0
 
+    /// Asked afresh, for work that must not run ahead of the card.
+    static func due(_ transport: Transport) async -> Bool {
+        let reply = await Task { try? await transport.send("workflow.get") }.value
+        return reply.flatMap(HelixWorkflow.init)?.due == true
+    }
+
     /// Without the service the last count stays hidden rather than stale.
     func refresh(_ transport: Transport, later: Bool = false) async {
         request += 1

@@ -500,7 +500,7 @@ struct HelixRowSpot {
         .onAppear { daily.open() }
         // Settings cover the chat for a while. Its page is still the same after that.
         .onDisappear { if session.settingsOpen { daily.keep() } }
-        .task(id: "\(daily.shown) \(session.canStart) \(session.connected) \(session.provider.string("account"))") { await prepareTip() }
+        .task(id: "\(daily.shown) \(daily.cover == nil) \(session.canStart) \(session.connected) \(session.provider.string("account"))") { await prepareTip() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await prepareTip() } }
         .onReceive(NotificationCenter.default.publisher(for: .helixDailyTip)) { _ in Task { await prepareTip() } }
         .onChange(of: session.threads.count) { Task { await prepareTip() } }
@@ -515,7 +515,9 @@ struct HelixRowSpot {
         guard daily.shown, session.connected, session.canStart || session.needsModelSelection else { return }
         let opening = !dailySeen
         dailySeen = true
-        await daily.prepare(opening: opening, ask: session.canStart && (NSApp.isActive || session.fixture)) {
+        // The routine card covers the pad, so a tip asked for now would not be read.
+        let covered = await HelixWorkflowModel.due(session.transport)
+        await daily.prepare(opening: opening, ask: !covered && session.canStart && (NSApp.isActive || session.fixture)) {
             try await session.transport.send($0)
         }
     }
