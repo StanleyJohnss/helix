@@ -87,8 +87,10 @@ struct HelixComposer: View {
         draft.hasMessage
     }
     private var canSend: Bool {
-        !draft.sending && draft.pendingPaste == 0 && !session.assigningProject && session.connected
-            && hasMessage && (active != nil || session.canStart)
+        !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept
+    }
+    private var canAccept: Bool {
+        !session.assigningProject && session.connected && (active != nil || session.canStart)
     }
     private var placeholder: String {
         guard let active else { return "Describe a task…" }
@@ -175,7 +177,8 @@ struct HelixComposer: View {
             if !answering {
                 if let step = draft.step {
                     HelixPromptStepView(slash: slash, draft: draft, step: step, transport: session.transport,
-                                        project: session.project, send: { submit() })
+                                        project: session.project,
+                                        ready: canAccept, send: { submit() })
                         .id(step.id)
                 } else if focused {
                     HelixSlashPanel(slash: slash, maxHeight: max(96, min(320, availableHeight * 0.42)))

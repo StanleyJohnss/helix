@@ -10,7 +10,15 @@ extension HelixSession {
         if narrow { inspector = nil }
         let draft = draft(threadID)
         guard !draft.sending else { return }
-        draft.stepValues = [:]
+        // What is typed in an open step stays.
+        switch draft.step {
+        case .review(folder, _, _): return
+        case .review: break
+        case .fill where draft.stepValues.values.allSatisfy(\.isEmpty), nil: draft.stepValues = [:]
+        case .fill, .save:
+            failure = "Finish or cancel the open prompt above the message field, then start the review."
+            return
+        }
         draft.step = .review(folder: folder, at: draft.text.utf16.count, text: draft.text)
     }
 }
@@ -20,12 +28,14 @@ struct HelixReviewFields: View {
     @ObservedObject var draft: HelixDraft
     let insert: (String) -> Void
     let folder: String?
+    /// False when a task cannot start, for example without a model.
+    let ready: Bool
     @FocusState private var focused: String?
     @Environment(\.helixType) private var type
 
     private var scope: HelixReviewScope { draft.stepValues["scope"].flatMap(HelixReviewScope.init) ?? .uncommitted }
     private var revision: String { value("revision").wrappedValue.trimmingCharacters(in: .whitespaces) }
-    private var valid: Bool { scope == .uncommitted || HelixReview.validRevision(revision) }
+    private var valid: Bool { scope == .uncommitted || HelixReviewRequest.validRevision(revision) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -41,7 +51,7 @@ struct HelixReviewFields: View {
                     .lineLimit(2).truncationMode(.middle)
                 Spacer()
                 Button(draft.hasMessage ? "Insert" : "Start Review") { start() }
-                    .buttonStyle(.helixPrimary).disabled(!valid || draft.pendingPaste > 0)
+                    .buttonStyle(.helixPrimary).disabled(!available)
             }
         }
         .task {
@@ -50,9 +60,12 @@ struct HelixReviewFields: View {
         }
     }
 
+    private var available: Bool { valid && draft.pendingPaste == 0 && (ready || draft.hasMessage) }
+
     private var hint: String {
         if !valid { return "Enter one branch, tag or commit." }
         if draft.hasMessage { return "Goes after what you wrote. The text is not sent." }
+        if !ready { return "Helix can’t start a task now. Check the connection, account and model." }
         let agent = "A new agent reviews without seeing this chat."
         return folder.map { agent + " Folder: " + ($0 as NSString).abbreviatingWithTildeInPath } ?? agent
     }
@@ -72,7 +85,7 @@ struct HelixReviewFields: View {
     }
 
     private func start() {
-        guard valid, draft.pendingPaste == 0 else { return }
-        insert(HelixReview.text(scope, revision: revision, folder: folder, focus: value("focus").wrappedValue))
+        guard available else { return }
+        insert(HelixReviewRequest.text(scope, revision: revision, folder: folder, focus: value("focus").wrappedValue))
     }
 }

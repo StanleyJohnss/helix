@@ -95,7 +95,7 @@ To drop edits to one file, choose **Discard…** on its row. This restores the v
 
 Choose **Review…** at the top of the Changes panel, or type `/review` in a project’s chat, to have a new agent look for defects. Pick the uncommitted changes, the commits of the branch since its base, or one commit. Leave the branch or commit empty for the default branch or the last commit. The agent does not see the chat, so it judges the code without your or Astra’s reasoning. Astra checks its findings and answers with the severity, a link that opens the file at the line, and what goes wrong. Nothing is changed.
 
-The review covers the folder that tasks work in, which is the working copy if the project has one. It uses Git. In a folder without Git, uncommitted changes are compared with Helix’s copy of the original, and the other two choices do not apply. A review is an ordinary task and uses your plan like one. If you have a saved prompt named `review`, `/review` inserts that prompt and the button in the panel still starts the built-in review.
+The review covers the folder that tasks work in, which is the working copy if the project has one. It uses Git. In a working copy without Git, uncommitted changes are compared with Helix’s copy of the original, which Protected Mode does not let the agent read. The other two choices need Git. A merge commit is compared with its first parent. A review is an ordinary task and uses your plan like one. If you have a saved prompt named `review`, `/review` inserts that prompt and the button in the panel still starts the built-in review.
 
 ### Rewind a chat
 

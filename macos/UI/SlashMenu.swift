@@ -155,6 +155,7 @@ struct HelixPromptStepView: View {
     let step: HelixPromptStep
     let transport: Transport
     let project: HelixObject?
+    let ready: Bool
     let send: () -> Void
     @StateObject private var prompts = HelixPrompts()
     @State private var name = ""
@@ -191,7 +192,7 @@ struct HelixPromptStepView: View {
                     Button("Insert") { insert(prompt) }.buttonStyle(.helixPrimary)
                 }
             case .review(let folder, _, _):
-                HelixReviewFields(draft: draft, insert: review, folder: folder)
+                HelixReviewFields(draft: draft, insert: review, folder: folder, ready: ready)
             case .save(let body):
                 field("name", "Name", $name).onSubmit { save(body) }
                 field("summary", "Description (optional)", $summary).onSubmit { save(body) }
@@ -292,8 +293,8 @@ extension HelixDraft {
     @MainActor func place(_ string: String, at location: Int?, through slash: HelixSlashController) {
         let length = text.utf16.count
         var insert = string
-        if location == nil, !text.isEmpty, !text.hasSuffix("\n") { insert = "\n" + string }
         let target = min(location ?? length, length)
+        if target == length, !text.isEmpty, !text.hasSuffix("\n") { insert = "\n" + string }
         if slash.mounted {
             slash.replace(NSRange(location: target, length: 0), with: insert)
         } else {
