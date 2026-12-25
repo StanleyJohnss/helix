@@ -25,12 +25,13 @@ pub struct Changes {
     mail: Notify,
     folders: Notify,
     signed_in: AtomicBool,
-    /// Schedules whose folder is being read, including reads given up on.
-    reading: Arc<Mutex<HashSet<String>>>,
+    /// Schedules and the folder being read for each, including reads given up
+    /// on. Another folder for the same schedule can be read meanwhile.
+    reading: Arc<Mutex<HashSet<(String, String)>>>,
 }
 
 /// Held by the thread that reads a folder, for as long as it is alive.
-struct Reading(Arc<Mutex<HashSet<String>>>, String);
+struct Reading(Arc<Mutex<HashSet<(String, String)>>>, (String, String));
 
 impl Drop for Reading {
     fn drop(&mut self) {
@@ -50,11 +51,12 @@ impl Changes {
         self.mail.notify_one();
     }
 
-    fn read(&self, id: &str) -> Option<Reading> {
+    fn read(&self, id: &str, path: &str) -> Option<Reading> {
+        let key = (id.to_owned(), path.to_owned());
         self.reading
             .lock()
-            .insert(id.to_owned())
-            .then(|| Reading(self.reading.clone(), id.to_owned()))
+            .insert(key.clone())
+            .then(|| Reading(self.reading.clone(), key))
     }
 }
 
@@ -378,7 +380,7 @@ async fn check_folder(
     let Source::Folder { path } = &seen.source else {
         bail!("Expected a folder trigger");
     };
-    let scan = match app.triggers.read(&seen.id) {
+    let scan = match app.triggers.read(&seen.id, path) {
         Some(reading) => {
             let (path, private) = (PathBuf::from(path), app.root.clone());
             on_disk(limit, move || {

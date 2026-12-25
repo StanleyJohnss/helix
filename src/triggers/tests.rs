@@ -340,6 +340,12 @@ async fn a_folder_that_never_answers_is_read_once_and_holds_nothing_up() -> Resu
         panic!("A second read started")
     };
     assert!(!check_folder(&app, &seen(), SCAN_LIMIT, now, second).await?);
+    // Another folder for the same task does not wait for the stuck one.
+    let mut moved = seen();
+    moved.source = Source::Folder {
+        path: s(&json!(root)).to_owned(),
+    };
+    assert!(check_folder(&app, &moved, SCAN_LIMIT, now, folder::scan).await?);
     release.send(())?;
     tokio::time::timeout(Duration::from_secs(30), async {
         while !app.triggers.reading.lock().is_empty() {

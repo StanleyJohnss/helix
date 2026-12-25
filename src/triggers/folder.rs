@@ -4,7 +4,7 @@
 use helix_calendar::{Found, Stamp};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::ErrorKind,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -88,7 +88,7 @@ pub struct Scan {
     files: HashMap<String, Stamp>,
     /// Paths that exist but could not be read. They and everything below them
     /// are unknown, not deleted.
-    unknown: Vec<String>,
+    unknown: HashSet<PathBuf>,
 }
 
 fn unavailable(error: &std::io::Error) -> &'static str {
@@ -134,13 +134,13 @@ fn walk(root: &Path, private: &Path) -> Result<Scan, &'static str> {
             // Removed since its parent was listed.
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(_) => {
-                scan.unknown.push(folder.to_string_lossy().into_owned());
+                scan.unknown.insert(folder.clone());
                 continue;
             }
         };
         for entry in entries {
             let Ok(entry) = entry else {
-                scan.unknown.push(folder.to_string_lossy().into_owned());
+                scan.unknown.insert(folder.clone());
                 break;
             };
             let name = entry.file_name();
@@ -152,7 +152,7 @@ fn walk(root: &Path, private: &Path) -> Result<Scan, &'static str> {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(_) => {
-                    scan.unknown.push(path.to_string_lossy().into_owned());
+                    scan.unknown.insert(path);
                     continue;
                 }
             };
@@ -197,10 +197,10 @@ pub fn compare(mut known: HashMap<String, Stamp>, scan: Scan) -> Found {
         }
     }
     known.retain(|path, _| {
-        !scan
-            .unknown
-            .iter()
-            .any(|unread| Path::new(path).starts_with(unread))
+        // Each file may be unreadable on its own, so look its folders up.
+        !Path::new(path)
+            .ancestors()
+            .any(|place| scan.unknown.contains(place))
     });
     let mut gone: HashMap<Stamp, String> = HashMap::new();
     for (path, stamp) in known {
@@ -279,7 +279,7 @@ mod tests {
         let after = scan(root, Path::new("/none"));
         fs::set_permissions(root.join("sub"), PermissionsExt::from_mode(0o755)).unwrap();
         let after = after.unwrap();
-        assert_eq!(after.unknown, ["sub/kept"]);
+        assert_eq!(after.unknown, HashSet::from([PathBuf::from("sub/kept")]));
         let found = compare(known, after);
         assert_eq!(found.items, [json!({"path":"subject","change":"removed"})]);
     }
