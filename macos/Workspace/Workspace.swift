@@ -220,6 +220,7 @@ final class HelixCommentDraft {
     }
 
     private func touch(_ tab: HelixDocumentTab) {
+        tab.visits += 1
         used.removeAll { $0 === tab }
         used.append(tab)
     }

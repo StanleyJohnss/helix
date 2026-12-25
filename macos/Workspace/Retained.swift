@@ -76,10 +76,14 @@ extension HelixDocumentTab {
     /// False when something in it could be lost, so it stays.
     func park(while idle: () -> Bool) async -> Bool {
         guard let viewer = page as? HelixRetainedViewer, held == nil else { return false }
+        let visit = visits
         guard let state = await viewer.save() else { return false }
+        // Whatever the page said before it answers this has been heard.
+        await viewer.commit()
         // Saving may have sent words that were still being typed.
         await settledEdits()
-        guard idle(), page === viewer, held == nil, unsaved == nil else { return false }
+        // A visit meanwhile has made the saved state old.
+        guard idle(), visits == visit, page === viewer, held == nil, unsaved == nil else { return false }
         kept = state
         viewer.recycle()
         viewer.close()

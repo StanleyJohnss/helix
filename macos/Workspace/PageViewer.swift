@@ -110,6 +110,8 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
     private weak var owner: HelixPageViewer?
     /// The script has said it is there since the page was last loaded.
     private(set) var ready = false
+    /// It could not be prepared and will stay empty.
+    private(set) var failed = false
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -133,6 +135,7 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
             forIdentifier: "helix-viewer", encodedContentRuleList: HelixPageContainer.rules) { [weak self] list, _ in
             guard let self else { return }
             guard let list else {
+                self.failed = true
                 self.owner?.failed()
                 return
             }
@@ -194,7 +197,14 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
     var size = NSSize(width: 400, height: 500)
     static let limit = 2
 
+    /// One that failed makes way for a new try, whose owner hears how it goes.
+    private func sweep() {
+        for page in spares where page.failed { page.close() }
+        spares.removeAll(where: \.failed)
+    }
+
     func take() -> HelixViewerPage {
+        sweep()
         guard let index = spares.firstIndex(where: \.ready) ?? spares.indices.last else { return HelixViewerPage() }
         return spares.remove(at: index)
     }
@@ -209,6 +219,7 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
     }
 
     func prepare() {
+        sweep()
         guard keeps, spares.isEmpty else { return }
         let page = HelixViewerPage()
         page.web.setFrameSize(size)
@@ -250,7 +261,7 @@ struct HelixPageContainer: NSViewRepresentable {
     static func dismantleNSView(_ host: HelixViewerHost, coordinator: ()) { host.clear() }
 
     /// No request may leave the Mac. Only the two scheme hosts load.
-    static let rules = """
+    static var rules = """
     [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
      {"trigger":{"url-filter":"^helix-media:"},"action":{"type":"ignore-previous-rules"}},
      {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}},
@@ -306,6 +317,8 @@ struct HelixPageContainer: NSViewRepresentable {
         page.web.autoresizingMask = [.width, .height]
         content.addSubview(page.web)
         tab.viewer = self
+        // The failure may have come before there was anyone to tell.
+        if page.failed { DispatchQueue.main.async { [weak self] in self?.failed() } }
         // A page that was waiting has already said so. Hear it once the views are in place.
         if page.ready {
             DispatchQueue.main.async { [weak self] in

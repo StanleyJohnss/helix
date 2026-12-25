@@ -1,18 +1,41 @@
 import Quartz
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
+
+/// A live page out of sight is not heard.
+private final class HelixLiveWebView: WKWebView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // What played stays paused, and nothing starts until the page is back.
+        if window == nil { pauseAllMediaPlayback(completionHandler: nil) }
+        setAllMediaPlaybackSuspended(window == nil, completionHandler: nil)
+    }
+}
+
+/// Tells when its window changes.
+private final class HelixPreviewContent: NSView {
+    var moved: () -> Void = {}
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        moved()
+    }
+}
 
 /// Office-free formats Helix doesn't draw itself.
 struct HelixQuickLook: NSViewRepresentable {
     @ObservedObject var tab: HelixDocumentTab
 
     @MainActor final class Viewer: NSObject, HelixRetainedViewer {
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 500))
+        private let holder = HelixPreviewContent(frame: NSRect(x: 0, y: 0, width: 400, height: 500))
+        var content: NSView { holder }
         private var preview: QLPreviewView?
         private var revision = -1
+        private var url: URL?
 
         override init() {
             super.init()
+            holder.moved = { [weak self] in self?.moved() }
             guard let preview = QLPreviewView(frame: content.bounds, style: .normal) else { return }
             preview.autoresizingMask = [.width, .height]
             preview.shouldCloseWithWindow = false
@@ -22,10 +45,19 @@ struct HelixQuickLook: NSViewRepresentable {
         }
 
         func update(_ url: URL, _ latest: Int) {
+            self.url = url
             guard revision != latest else { return }
             revision = latest
             preview?.previewItem = url as NSURL
             preview?.refreshPreviewItem()
+        }
+
+        /// Quick Look can't be paused, so a film or a recording is let go while
+        /// its tab is away.
+        private func moved() {
+            guard let url, UTType(filenameExtension: url.pathExtension)?.conforms(to: .audiovisualContent) == true else { return }
+            if content.window == nil { preview?.previewItem = nil }
+            else if preview?.previewItem == nil { preview?.previewItem = url as NSURL }
         }
 
         // Where the reader is inside a preview is not available.
@@ -97,7 +129,7 @@ struct HelixLiveHTML: NSViewRepresentable {
             config.websiteDataStore = .nonPersistent()
             config.userContentController.addUserScript(Self.typing)
             HelixWebMarks.install(on: config.userContentController)
-            web = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 500), configuration: config)
+            web = HelixLiveWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 500), configuration: config)
             content = web
             super.init()
             web.navigationDelegate = self

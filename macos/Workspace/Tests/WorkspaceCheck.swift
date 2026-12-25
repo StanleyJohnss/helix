@@ -1,14 +1,18 @@
 import AppKit
 import Combine
 import PDFKit
+import Quartz
 import SwiftUI
 import WebKit
 
 @MainActor private final class Service: HelixDocumentService {
     var calls: [(cmd: String, args: [String: Any])] = []
     var reply: (String, [String: Any]) throws -> Any = { _, _ in [String: Any]() }
+    /// How long a save takes.
+    var slow: Duration?
     func send(_ cmd: String, _ args: [String: Any]) async throws -> Any {
         calls.append((cmd, args))
+        if cmd == "document.edit", let slow { try await Task.sleep(for: slow) }
         return try reply(cmd, args)
     }
     var changes: [[String: Any]] {
@@ -1087,7 +1091,9 @@ private struct Failure: LocalizedError {
             ("pdf", { try await changedPDF(folder) }), ("image", { try await changedImage(folder) }),
             ("comments", { try await refusedComment(folder) }), ("closing", { try await closing(folder) }),
             ("released", { try await released(folder) }), ("switching", { try await switching(folder) }),
-            ("eviction", { try await eviction(folder) })
+            ("eviction", { try await eviction(folder) }), ("recycled", { try await recycledPictures(folder) }),
+            ("visited", { try await visitedWhileDropping(folder) }), ("unprepared", { try await unprepared(folder) }),
+            ("media", { try await hiddenMedia(folder) })
         ]
         for (name, check) in cases {
             do { try await check() } catch { failures.append(name + ": " + error.localizedDescription) }
@@ -1433,6 +1439,199 @@ private struct Failure: LocalizedError {
         workspace.short(false)
         try await wait("no page waits again") { !workspace.pages.spares.isEmpty }
         for tab in tabs where tab !== refused { workspace.close(tab, web: []) }
+    }
+
+    /// The panel with tabs that can be opened one after another.
+    @MainActor fileprivate final class Panel {
+        let workspace = HelixWorkspace(), service = Service()
+        let window: NSWindow
+        private(set) var tabs: [HelixDocumentTab] = []
+        private let folder: URL
+
+        init(_ folder: URL) {
+            self.folder = folder
+            workspace.service = service
+            window = host(Desk(workspace: workspace))
+        }
+        deinit { MainActor.assumeIsolated { window.close(); tabs.forEach { $0.stop() } } }
+
+        var web: WKWebView? { find(WKWebView.self, in: window.contentView!) }
+
+        @discardableResult func open(_ name: String, _ body: String? = "x") async throws -> HelixDocumentTab {
+            let file = folder.appendingPathComponent(name)
+            if let body, !FileManager.default.fileExists(atPath: file.path) { try Data(body.utf8).write(to: file) }
+            let tab = workspace.open(HelixDocumentAddress(path: file.path))
+            tabs.append(tab)
+            await tab.settled()
+            return tab
+        }
+
+        /// The tab's web view, once it shows the document.
+        func page(_ tab: HelixDocumentTab) async throws -> WKWebView {
+            try await wait("\(tab.name) has no page") { web?.accessibilityLabel() == tab.name && web?.isLoading == false }
+            try await Task.sleep(for: .milliseconds(300))
+            return web!
+        }
+    }
+
+    /// A page that served one document shows the next one's own pictures.
+    fileprivate static func recycledPictures(_ folder: URL) async throws {
+        func png(_ size: Int, _ file: URL) throws {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size, bitsPerSample: 8,
+                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            try bitmap.representation(using: .png, properties: [:])!.write(to: file)
+        }
+        // Word files name their pictures alike.
+        let first = folder.appendingPathComponent("media-a/image1.png"), second = folder.appendingPathComponent("media-b/image1.png")
+        try png(40, first)
+        try png(80, second)
+        let panel = Panel(folder)
+        panel.service.reply = { _, args in
+            let name = ((args["path"] as? String ?? "") as NSString).lastPathComponent
+            var reply: [String: Any] = ["document": ["id": name, "version": "1", "editable": true],
+                                        "model": ["kind": "text", "language": "plaintext", "text": "filler"]]
+            if name.hasSuffix(".docx") {
+                reply["media"] = (name == "a.docx" ? first : second).deletingLastPathComponent().path
+                reply["model"] = ["kind": "docx", "page": ["w": 600, "h": 800], "blocks": [
+                    ["i": 1, "type": "p", "runs": [["img": ["src": "image1.png", "w": 50, "h": 50]]]]]]
+            }
+            return reply
+        }
+        let filler = try await panel.open("filler.txt")
+        _ = try await panel.page(filler)
+        /// Drops the tab's view, so that its web view is the one the next tab gets.
+        func free(_ tab: HelixDocumentTab) async throws {
+            panel.workspace.select(filler)
+            _ = try await panel.page(filler)
+            panel.workspace.pages.drop()
+            let dropped = await tab.park(while: { panel.workspace.selected !== tab })
+            try require(dropped && panel.workspace.pages.spares.count == 1, "\(tab.name) kept its view")
+        }
+        func width(_ name: String, in web: WKWebView) async throws -> Int {
+            let tab = try await panel.open(name)
+            let view = try await panel.page(tab)
+            try require(view === web, "\(name) took another page")
+            try await wait("\(name): no picture") {
+                (try? await run(view, "return document.querySelector('#stage img').naturalWidth > 0")) as? Bool == true
+            }
+            return try await run(view, "return document.querySelector('#stage img').naturalWidth") as? Int ?? 0
+        }
+        for (one, other) in [("a.docx", "b.docx"), ("media-a/image1.png", "media-b/image1.png")] {
+            try png(40, first)
+            var tab = try await panel.open(one)
+            let web = try await panel.page(tab)
+            try await free(tab)
+            var shown = try await width(other, in: web)
+            try require(shown == 80, "\(other) shows the picture of \(one): \(shown)")
+            // Closed, changed and opened again.
+            panel.workspace.close(tab, web: [])
+            tab = try await panel.open(other)
+            try await free(tab)
+            try png(120, first)
+            shown = try await width(one, in: web)
+            try require(shown == 120, "\(one) shows its old picture: \(shown)")
+        }
+    }
+
+    /// A visit while a view is being dropped keeps it.
+    fileprivate static func visitedWhileDropping(_ folder: URL) async throws {
+        let panel = Panel(folder)
+        let lines = (1...400).map { "line \($0)" }.joined(separator: "\n")
+        panel.service.reply = { cmd, _ in
+            ["document": ["id": "d", "version": cmd == "document.edit" ? "2" : "1", "editable": true],
+             "model": ["kind": "text", "language": "plaintext", "text": lines]]
+        }
+        let tab = try await panel.open("visited.txt")
+        var view = try await panel.page(tab)
+        let other = try await panel.open("other.txt")
+        _ = try await panel.page(other)
+        // Words still in the field, which only dropping the view sends.
+        try await run(view, """
+            const field = document.querySelector('textarea')
+            field.focus()
+            field.value = 'typed\\n' + field.value
+            field.dispatchEvent(new Event('input'))
+            """)
+        // Saving the typed words holds the drop back.
+        panel.service.slow = .seconds(3)
+        let dropping = Task { await tab.park(while: { panel.workspace.selected !== tab }) }
+        try await wait("not saving") { panel.service.calls.contains { $0.cmd == "document.edit" } }
+        panel.workspace.select(tab)
+        view = try await panel.page(tab)
+        try await run(view, "V.stage.scrollTop = 3000")
+        panel.workspace.select(other)
+        let dropped = await dropping.value
+        try require(!dropped && tab.page != nil, "a view visited while being dropped was dropped")
+        panel.workspace.select(tab)
+        view = try await panel.page(tab)
+        let top = try await run(view, "return V.stage.scrollTop") as? Double ?? 0
+        try require(abs(top - 3000) < 2, "the visit was lost: \(top)")
+    }
+
+    /// A page that could not be prepared ahead still says so.
+    fileprivate static func unprepared(_ folder: URL) async throws {
+        let rules = HelixPageContainer.rules
+        defer { HelixPageContainer.rules = rules }
+        HelixPageContainer.rules = "not rules"
+        let panel = Panel(folder)
+        panel.service.reply = { _, _ in
+            ["document": ["id": "d", "version": "1", "editable": true], "model": ["kind": "text", "text": "x"]]
+        }
+        panel.workspace.pages.prepare()
+        try await Task.sleep(for: .seconds(1))
+        let tab = try await panel.open("unprepared.txt")
+        try await wait("the tab stayed blank and silent") { tab.notice?.contains("viewer") == true }
+    }
+
+    /// A kept view makes no sound while another tab is shown.
+    fileprivate static func hiddenMedia(_ folder: URL) async throws {
+        // Half a minute of silence.
+        var wave = Data("RIFF".utf8)
+        func add(_ value: UInt32, _ bytes: Int = 4) { for index in 0..<bytes { wave.append(UInt8(value >> (8 * index) & 255)) } }
+        add(36 + 240_000)
+        wave.append(contentsOf: "WAVEfmt ".utf8)
+        add(16); add(1, 2); add(1, 2); add(8000); add(8000); add(1, 2); add(8, 2)
+        wave.append(contentsOf: "data".utf8)
+        add(240_000)
+        wave.append(Data(repeating: 128, count: 240_000))
+        try wave.write(to: folder.appendingPathComponent("silence.wav"))
+        let panel = Panel(folder)
+        let live = try await panel.open("sound.html", """
+            <audio id=a src=silence.wav autoplay loop></audio>
+            <script>window.c = new AudioContext(); const o = c.createOscillator(), g = c.createGain()
+            g.gain.value = 0; o.connect(g).connect(c.destination); o.start()</script>
+            """)
+        let view = try await panel.page(live)
+        func state() async throws -> (playing: Bool, time: Double, clock: Double) {
+            let value = try await run(view, "return [!a.paused, a.currentTime, c.currentTime]") as? [Any] ?? []
+            return (value[0] as? Bool ?? false, value[1] as? Double ?? 0, value[2] as? Double ?? 0)
+        }
+        try await wait("did not play") { (try? await state())?.playing == true }
+        let other = try await panel.open("other.html", "<p>x</p>")
+        _ = try await panel.page(other)
+        try await Task.sleep(for: .milliseconds(500))
+        let left = try await state()
+        try await Task.sleep(for: .seconds(1))
+        let later = try await state()
+        try require(!later.playing && later.time == left.time && later.clock - left.clock < 0.1,
+                    "a hidden page is still heard: \(left) then \(later)")
+
+        panel.workspace.select(live)
+        _ = try await panel.page(live)
+        let back = try await state()
+        try require(!back.playing, "playback started again by itself")
+
+        // Quick Look can't be paused, so a film or a recording is let go.
+        let sound = try await panel.open("silence.wav", nil)
+        try await wait("no preview") { find(QLPreviewView.self, in: panel.window.contentView!)?.previewItem != nil }
+        let preview = find(QLPreviewView.self, in: panel.window.contentView!)!
+        panel.workspace.select(other)
+        try await wait("the recording stayed loaded") { preview.previewItem == nil }
+        panel.workspace.select(sound)
+        try await wait("the recording did not come back") {
+            find(QLPreviewView.self, in: panel.window.contentView!) === preview && preview.previewItem != nil
+        }
     }
 
     /// Notes and pictures stay whole while the words around them are edited, and are sent by their marks.

@@ -168,8 +168,12 @@ struct HelixReview: Equatable {
     private var blocked = false
     /// Requests are numbered, so an answer that others have overtaken is dropped.
     private var asked = 0, applied = 0
-    /// Grows when pictures may have changed under the same name.
+    /// New when pictures may have changed under the same name. No two tabs get
+    /// the same one: a web view is handed on, and WebKit keeps pictures by address.
     private(set) var pictures = 0
+    private static var readings = 0
+    /// Raised each time the tab is chosen.
+    var visits = 0
     /// Whether the viewer page has an open editor.
     var typing = false
     var service: HelixDocumentService?
@@ -281,7 +285,10 @@ struct HelixReview: Equatable {
             return
         }
         load = .ready
-        if !saved { pictures += 1 }
+        if !saved {
+            Self.readings += 1
+            pictures = Self.readings
+        }
         revision += 1
         await updateReview()
     }
