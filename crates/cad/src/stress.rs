@@ -5,7 +5,8 @@
 //! need not follow the grid. Internal bending modes let a wall bend with one or
 //! two bricks across it. Supports are stiff springs on the held surface.
 //! Conjugate gradients with a multigrid cycle solve the system; the matrices
-//! of the coarse grids are the exact projections of the finest one.
+//! of the coarse grids are the exact projections of the finest one, and the
+//! first grid that is cheap to factor is solved directly.
 //!
 //! Infill counts as an even foam: E·s² and strength·s^1.5 for a printed share
 //! s (Gibson and Ashby, open cells). The solid skin of a print is left out, so
@@ -23,7 +24,12 @@ use rapier3d_f64::parry::{
 };
 use rayon::prelude::*;
 use serde::Serialize;
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    ops::{AddAssign, Mul, Sub},
+    sync::Arc,
+    time::Instant,
+};
 
 /// Bricks with material in an automatic grid, and in any grid.
 const AUTO: f64 = 60_000.0;
@@ -38,6 +44,13 @@ const HOLD: f64 = 100.0;
 /// otherwise double the steps; the deflection changes by under 0.1 %.
 const FILL: f64 = 1e-3;
 const RESIDUAL: f64 = 1e-6;
+/// Error of the solution in the energy norm.
+const LEFT: f64 = 1e-4;
+/// A wall that does not follow the grid needs this many bricks across it for
+/// an error under 10 %.
+const SLANTED: f64 = 6.0;
+/// Multiplications to factor a grid at most.
+const DIRECT: f64 = 1e9;
 const ITERATIONS: usize = 400;
 /// The least printed share that is computed with.
 pub const FOAM: f64 = 0.05;
@@ -133,7 +146,7 @@ struct Brick {
 /// How the inside of a brick follows its corners.
 struct Inner {
     /// Internal displacements from those of the corners.
-    from: [[f32; 24]; 9],
+    from: [[f64; 24]; 9],
     /// Mean of ξ, η, ζ over the material.
     mean: V,
 }
@@ -278,15 +291,14 @@ impl Brick {
                 out[s * 24 + r] = v;
             }
         }
-        let from = inner.map(|row| row.map(|v| v as f32));
-        (out, Inner { from, mean })
+        (out, Inner { from: inner, mean })
     }
 
     fn stress(&self, inner: &Inner, u: &[f64; 24], x: V) -> [f64; 6] {
         let mut all = [0.0; ALL];
         all[..24].copy_from_slice(u);
         for (a, row) in all[24..].iter_mut().zip(&inner.from) {
-            *a = row.iter().zip(u).map(|(k, u)| f64::from(*k) * u).sum();
+            *a = row.iter().zip(u).map(|(k, u)| k * u).sum();
         }
         let (at, mean) = (monomials(x), inner.mean);
         let mut strain = [0.0; 6];
@@ -720,20 +732,28 @@ fn gap(p: V, t: &[V; 3]) -> f64 {
 
 // ------------------------------------------------------------- the solver
 
-type Block = [f32; 576];
+type Block<T> = [T; 576];
 
-/// One grid of the multigrid cycle.
-struct Level {
+/// Bricks, the matrices they share, and how their nodes connect.
+struct Frame {
     cells: Vec<[u32; 8]>,
     /// The matrix of each brick. Many share one.
     which: Vec<u32>,
-    blocks: Vec<Block>,
     /// Whether springs of a support are in a matrix.
     held: Vec<bool>,
     /// For each node its bricks, as brick · 8 + corner.
     links: Vec<[u32; 8]>,
+}
+
+/// One grid of the multigrid cycle. Single precision is enough here: the cycle
+/// only proposes a direction, and the true forces are taken in double.
+struct Level {
+    frame: Arc<Frame>,
+    blocks: Vec<Block<f32>>,
     /// Inverses of the 3 × 3 diagonal blocks.
     inverse: Vec<[f32; 9]>,
+    /// Not under the highest eigenvalue: the cycle would grow the stiffest
+    /// motions instead of damping them, and the solver would break down.
     top: f32,
     /// For each node of the next grid, the nodes here at offsets -1, 0, 1.
     fine: Vec<[u32; 27]>,
@@ -741,32 +761,18 @@ struct Level {
     coarse: Vec<[u32; 8]>,
 }
 
-trait Number: Copy + Send + Sync + Default {
-    fn wide(self) -> f64;
-    fn of(v: f32) -> Self;
+trait Number:
+    Copy + Send + Sync + Default + AddAssign + Sub<Output = Self> + Mul<Output = Self>
+{
 }
-impl Number for f32 {
-    fn wide(self) -> f64 {
-        f64::from(self)
-    }
-    fn of(v: f32) -> Self {
-        v
-    }
-}
-impl Number for f64 {
-    fn wide(self) -> f64 {
-        self
-    }
-    fn of(v: f32) -> Self {
-        f64::from(v)
-    }
-}
+impl Number for f32 {}
+impl Number for f64 {}
 
-fn times(k: &Block, u: &[f32; 24]) -> [f32; 24] {
-    let mut f = [0.0; 24];
+fn times<T: Number>(k: &Block<T>, u: &[T; 24]) -> [T; 24] {
+    let mut f = [T::default(); 24];
     for (row, u) in k.as_chunks::<24>().0.iter().zip(u) {
         for (f, k) in f.iter_mut().zip(row) {
-            *f += k * u;
+            *f += *k * *u;
         }
     }
     f
@@ -803,14 +809,8 @@ fn nodes(at: &[[usize; 3]], n: [usize; 3]) -> (Vec<[u32; 8]>, Vec<u32>, usize) {
     (cells, map, count)
 }
 
-impl Level {
-    fn new(
-        cells: Vec<[u32; 8]>,
-        count: usize,
-        which: Vec<u32>,
-        blocks: Vec<Block>,
-        held: Vec<bool>,
-    ) -> Self {
+impl Frame {
+    fn new(cells: Vec<[u32; 8]>, count: usize, which: Vec<u32>, held: Vec<bool>) -> Self {
         let mut links = vec![[NONE; 8]; count];
         for (i, c) in cells.iter().enumerate() {
             for (k, &n) in c.iter().enumerate() {
@@ -818,16 +818,70 @@ impl Level {
                 links[n as usize][k] = (i * 8 + k) as u32;
             }
         }
-        let inverse = links
+        Self {
+            cells,
+            which,
+            held,
+            links,
+        }
+    }
+
+    fn apply<T: Number>(&self, blocks: &[Block<T>], x: &[T], y: &mut [T]) {
+        let x = x.as_chunks::<3>().0;
+        let mut parts = vec![[T::default(); 24]; self.cells.len()];
+        parts
+            .par_chunks_mut(CHUNK)
+            .enumerate()
+            .for_each(|(chunk, parts)| {
+                for (i, part) in parts.iter_mut().enumerate() {
+                    let i = chunk * CHUNK + i;
+                    let c = &self.cells[i];
+                    // A brick feels differences only. Rounding of the common
+                    // motion would otherwise look like strain.
+                    let block = self.which[i] as usize;
+                    let base = if self.held[block] {
+                        [T::default(); 3]
+                    } else {
+                        x[c[0] as usize]
+                    };
+                    let mut u = [T::default(); 24];
+                    for (u, &n) in u.as_chunks_mut::<3>().0.iter_mut().zip(c) {
+                        for ((u, x), b) in u.iter_mut().zip(x[n as usize]).zip(base) {
+                            *u = x - b;
+                        }
+                    }
+                    *part = times(&blocks[block], &u);
+                }
+            });
+        y.par_chunks_mut(3 * CHUNK)
+            .zip(self.links.par_chunks(CHUNK))
+            .for_each(|(y, links)| {
+                for (y, links) in y.as_chunks_mut::<3>().0.iter_mut().zip(links) {
+                    *y = [T::default(); 3];
+                    for &l in links.iter().filter(|l| **l != NONE) {
+                        let part = &parts[l as usize / 8];
+                        for (i, y) in y.iter_mut().enumerate() {
+                            *y += part[3 * (l as usize % 8) + i];
+                        }
+                    }
+                }
+            });
+    }
+}
+
+impl Level {
+    fn new(frame: Arc<Frame>, blocks: &[Block<f64>]) -> Self {
+        let inverse = frame
+            .links
             .par_iter()
             .map(|links| {
                 let mut d = [[0.0f64; 3]; 3];
                 for &l in links.iter().filter(|l| **l != NONE) {
                     let (cell, k) = (l as usize / 8, l as usize % 8);
-                    let block = &blocks[which[cell] as usize];
+                    let block = &blocks[frame.which[cell] as usize];
                     for i in 0..3 {
                         for j in 0..3 {
-                            d[i][j] += f64::from(block[(3 * k + i) * 24 + 3 * k + j]);
+                            d[i][j] += block[(3 * k + i) * 24 + 3 * k + j];
                         }
                     }
                 }
@@ -843,65 +897,20 @@ impl Level {
             })
             .collect();
         let mut out = Self {
-            cells,
-            which,
-            blocks,
-            held,
-            links,
+            frame,
+            blocks: blocks.par_iter().map(|b| b.map(|v| v as f32)).collect(),
             inverse,
             top: 1.0,
             fine: vec![],
             coarse: vec![],
         };
-        out.top = out.highest();
+        // The power steps end up to 10 % low.
+        out.top = 1.25 * out.highest();
         out
     }
 
-    fn apply<T: Number>(&self, x: &[T], y: &mut [T]) {
-        let x = x.as_chunks::<3>().0;
-        let mut parts = vec![[0.0f32; 24]; self.cells.len()];
-        parts
-            .par_chunks_mut(CHUNK)
-            .enumerate()
-            .for_each(|(chunk, parts)| {
-                for (i, part) in parts.iter_mut().enumerate() {
-                    let i = chunk * CHUNK + i;
-                    let c = &self.cells[i];
-                    // A brick feels differences only. Taking them in double
-                    // precision keeps single precision matrices accurate.
-                    let block = self.which[i] as usize;
-                    let base = if self.held[block] {
-                        [0.0; 3]
-                    } else {
-                        x[c[0] as usize].map(T::wide)
-                    };
-                    let mut u = [0.0f32; 24];
-                    for (u, &n) in u.as_chunks_mut::<3>().0.iter_mut().zip(c) {
-                        for ((u, x), b) in u.iter_mut().zip(x[n as usize]).zip(base) {
-                            *u = (x.wide() - b) as f32;
-                        }
-                    }
-                    *part = times(&self.blocks[block], &u);
-                }
-            });
-        self.collect(&parts, y);
-    }
-
-    fn collect<T: Number>(&self, parts: &[[f32; 24]], y: &mut [T]) {
-        y.par_chunks_mut(3 * CHUNK)
-            .zip(self.links.par_chunks(CHUNK))
-            .for_each(|(y, links)| {
-                for (y, links) in y.as_chunks_mut::<3>().0.iter_mut().zip(links) {
-                    let mut sum = [0.0f32; 3];
-                    for &l in links.iter().filter(|l| **l != NONE) {
-                        let part = &parts[l as usize / 8];
-                        for (i, s) in sum.iter_mut().enumerate() {
-                            *s += part[3 * (l as usize % 8) + i];
-                        }
-                    }
-                    *y = sum.map(T::of);
-                }
-            });
+    fn apply(&self, x: &[f32], y: &mut [f32]) {
+        self.frame.apply(&self.blocks, x, y);
     }
 
     fn precondition(&self, r: &[f32], out: &mut [f32]) {
@@ -920,14 +929,14 @@ impl Level {
 
     /// The highest eigenvalue of the preconditioned matrix, by power steps.
     fn highest(&self) -> f32 {
-        let n = 3 * self.links.len();
+        let n = 3 * self.frame.links.len();
         let (mut x, mut y) = (vec![0.0f32; n], vec![0.0; n]);
         // Any start without a pattern will do.
         let mut z: Vec<f32> = (0..n as u32)
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65536.0 - 0.5)
             .collect();
         let size = |z: &[f32]| z.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-30);
-        for _ in 0..12 {
+        for _ in 0..20 {
             let by = 1.0 / size(&z);
             each(&mut x, (&z, &z), |_, z, _| z * by);
             self.apply(&x, &mut y);
@@ -939,7 +948,7 @@ impl Level {
     /// Chebyshev smoothing over the upper part of the spectrum. `x` starts at
     /// zero when `fresh`.
     fn smooth(&self, b: &[f32], x: &mut [f32], fresh: bool, w: &mut Work) {
-        let (high, low) = (1.1 * self.top, 1.1 * self.top / 10.0);
+        let (high, low) = (self.top, self.top / 10.0);
         let (theta, delta) = ((high + low) / 2.0, (high - low) / 2.0);
         let mut rho = delta / theta;
         if fresh {
@@ -1000,22 +1009,31 @@ struct Work {
 }
 
 struct Solver {
+    /// The finest grid in double precision.
+    frame: Arc<Frame>,
+    blocks: Vec<Block<f64>>,
+    /// The grids that are smoothed. A small system has none.
     levels: Vec<Level>,
-    /// Cholesky factor of the last grid, by rows.
-    last: Vec<f64>,
+    last: Direct,
 }
 
-/// The parent's corner weights at the corners of child `child`.
-fn halves(child: usize) -> [[f32; 8]; 8] {
+/// The parent's corner weights at the corners of child `child`. Along an axis
+/// that is not halved both are the same.
+fn halves(child: usize, whole: [bool; 3]) -> [[f64; 8]; 8] {
     std::array::from_fn(|corner| {
-        let x = [0, 1, 2].map(|i| (child >> i & 1) as f64 + (corner >> i & 1) as f64 - 1.0);
-        shape(x).map(|v| v as f32)
+        shape([0, 1, 2].map(|i| {
+            if whole[i] {
+                sign(corner, i)
+            } else {
+                (child >> i & 1) as f64 + (corner >> i & 1) as f64 - 1.0
+            }
+        }))
     })
 }
 
 /// Pᵀ K P for one child.
-fn project(k: &Block, p: &[[f32; 8]; 8], out: &mut Block) {
-    let mut half = [0.0f32; 576];
+fn project(k: &Block<f64>, p: &[[f64; 8]; 8], out: &mut Block<f64>) {
+    let mut half = [0.0; 576];
     for r in 0..24 {
         for c in 0..8 {
             for (d, &w) in p[c].iter().enumerate().filter(|w| *w.1 != 0.0) {
@@ -1042,21 +1060,30 @@ impl Solver {
         mut at: Vec<[usize; 3]>,
         mut n: [usize; 3],
         which: Vec<u32>,
-        blocks: Vec<Block>,
+        finest: Vec<Block<f64>>,
         held: Vec<bool>,
     ) -> Self {
-        let halves: Vec<_> = (0..8).map(halves).collect();
         let (cells, mut map, count) = nodes(&at, n);
-        let mut levels = vec![Level::new(cells, count, which, blocks, held)];
-        while levels[levels.len() - 1].links.len() > 150 && n != [1; 3] {
-            let last = levels.len() - 1;
-            let level = &mut levels[last];
+        let finest_frame = Arc::new(Frame::new(cells, count, which, held));
+        let mut frame = finest_frame.clone();
+        let mut blocks = vec![];
+        let mut levels: Vec<Level> = vec![];
+        let last = loop {
+            let own = if levels.is_empty() { &finest } else { &blocks };
+            if let Some(last) = Direct::new(&frame, own, &map, n) {
+                break last;
+            }
+            // A part one brick thick keeps that brick: its two sides would
+            // else share a node and it could not bend.
+            let whole = n.map(|n| n == 1);
+            let halves: Vec<_> = (0..8).map(|c| halves(c, whole)).collect();
+            let mut level = Level::new(frame, own);
             let coarse = n.map(|n| n.div_ceil(2));
             let mut found: HashMap<[usize; 3], u32> = HashMap::new();
             let mut next: Vec<[usize; 3]> = vec![];
             let mut children: Vec<[u32; 8]> = vec![];
             for (i, c) in at.iter().enumerate() {
-                let parent = c.map(|c| c / 2);
+                let parent = [0, 1, 2].map(|i| if whole[i] { 0 } else { c[i] / 2 });
                 let id = *found.entry(parent).or_insert_with(|| {
                     next.push(parent);
                     children.push([NONE; 8]);
@@ -1075,7 +1102,7 @@ impl Solver {
                         if c == NONE {
                             NONE
                         } else {
-                            level.which[c as usize]
+                            level.frame.which[c as usize]
                         }
                     });
                     *kinds.entry(kind).or_insert_with(|| {
@@ -1084,91 +1111,84 @@ impl Solver {
                     })
                 })
                 .collect();
-            let blocks: Vec<Block> = list
+            let next_blocks: Vec<Block<f64>> = list
                 .par_iter()
                 .map(|kind| {
                     let mut out = [0.0; 576];
                     for (k, p) in kind.iter().zip(&halves).filter(|k| *k.0 != NONE) {
-                        project(&level.blocks[*k as usize], p, &mut out);
+                        project(&own[*k as usize], p, &mut out);
                     }
                     out
                 })
                 .collect();
             let held = list
                 .iter()
-                .map(|kind| kind.iter().any(|k| *k != NONE && level.held[*k as usize]))
+                .map(|kind| {
+                    kind.iter()
+                        .any(|k| *k != NONE && level.frame.held[*k as usize])
+                })
                 .collect();
             let (cells, next_map, count) = nodes(&next, coarse);
             // Links between the nodes of the two grids.
             let size = |n: [usize; 3]| [n[0] + 1, n[1] + 1, n[2] + 1];
             let (fs, cs) = (size(n), size(coarse));
             level.fine = vec![[NONE; 27]; count];
-            level.coarse = vec![[NONE; 8]; level.links.len()];
+            level.coarse = vec![[NONE; 8]; level.frame.links.len()];
             for (i, &id) in map.iter().enumerate().filter(|m| *m.1 != NONE) {
                 let g = [i / (fs[1] * fs[2]), i / fs[2] % fs[1], i % fs[2]];
                 for k in 0..8usize {
-                    if (0..3).any(|a| k >> a & 1 == 1 && g[a] & 1 == 0) {
+                    if (0..3).any(|a| k >> a & 1 == 1 && (whole[a] || g[a] & 1 == 0)) {
                         continue;
                     }
-                    let c = [0, 1, 2].map(|a| g[a] / 2 + (k >> a & 1));
+                    let c = [0, 1, 2].map(|a| {
+                        if whole[a] {
+                            g[a]
+                        } else {
+                            g[a] / 2 + (k >> a & 1)
+                        }
+                    });
                     let up = next_map[(c[0] * cs[1] + c[1]) * cs[2] + c[2]];
-                    let offset = [0, 1, 2].map(|a| g[a] + 1 - 2 * c[a]);
+                    let offset = [0, 1, 2].map(|a| if whole[a] { 1 } else { g[a] + 1 - 2 * c[a] });
                     level.coarse[id as usize][k] = up;
                     level.fine[up as usize][offset[0] + 3 * offset[1] + 9 * offset[2]] = id;
                 }
             }
-            levels.push(Level::new(cells, count, which, blocks, held));
+            levels.push(level);
+            frame = Arc::new(Frame::new(cells, count, which, held));
+            blocks = next_blocks;
             (at, n, map) = (next, coarse, next_map);
+        };
+        Self {
+            frame: finest_frame,
+            blocks: finest,
+            levels,
+            last,
         }
-        let last = factor(&levels[levels.len() - 1]);
-        Self { levels, last }
     }
 
     fn work(&self) -> Vec<Work> {
-        self.levels
-            .iter()
-            .map(|l| {
-                let zero = || vec![0.0; 3 * l.links.len()];
-                Work {
-                    x: zero(),
-                    b: zero(),
-                    r: zero(),
-                    q: zero(),
-                    z: zero(),
-                    d: zero(),
-                }
+        let sizes = self.levels.iter().map(|l| 3 * l.frame.links.len());
+        sizes
+            .chain([self.last.place.len()])
+            .map(|n| Work {
+                x: vec![0.0; n],
+                b: vec![0.0; n],
+                r: vec![0.0; n],
+                q: vec![0.0; n],
+                z: vec![0.0; n],
+                d: vec![0.0; n],
             })
             .collect()
     }
 
     /// One V-cycle from zero: `work[0].x` from `work[0].b`.
     fn cycle(&self, at: usize, work: &mut [Work]) {
-        let level = &self.levels[at];
         let (w, rest) = work.split_at_mut(1);
         let w = &mut w[0];
-        if at + 1 == self.levels.len() {
-            let n = w.b.len();
-            let mut x: Vec<f64> = w.b.iter().map(|v| f64::from(*v)).collect();
-            for i in 0..n {
-                let s: f64 = self.last[i * n..][..i]
-                    .iter()
-                    .zip(&x)
-                    .map(|(l, x)| l * x)
-                    .sum();
-                x[i] = (x[i] - s) / self.last[i * n + i];
-            }
-            for i in (0..n).rev() {
-                x[i] /= self.last[i * n + i];
-                let v = x[i];
-                for (x, l) in x[..i].iter_mut().zip(&self.last[i * n..]) {
-                    *x -= l * v;
-                }
-            }
-            for (o, x) in w.x.iter_mut().zip(x) {
-                *o = x as f32;
-            }
+        let Some(level) = self.levels.get(at) else {
+            self.last.solve(&w.b, &mut w.x);
             return;
-        }
+        };
         let (b, mut x) = (std::mem::take(&mut w.b), std::mem::take(&mut w.x));
         x.fill(0.0);
         level.smooth(&b, &mut x, true, w);
@@ -1213,16 +1233,17 @@ impl Solver {
         (w.b, w.x) = (b, x);
     }
 
-    /// Displacements, steps and the residual relative to the load.
-    fn solve(&self, f: &[f64]) -> (Vec<f64>, usize, f64) {
+    /// Displacements, steps, the residual relative to the load, and the error
+    /// that is left, as a share of the displacements in the energy norm.
+    fn solve(&mut self, f: &[f64]) -> (Vec<f64>, usize, f64, f64) {
         let n = f.len();
         let mut work = self.work();
         let (mut x, mut r) = (vec![0.0; n], f.to_vec());
-        let (mut p, mut q) = (vec![0.0; n], vec![0.0; n]);
+        let (mut p, mut q, mut z) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let mut old = vec![0.0; n];
         let size = product(f, f).sqrt().max(1e-300);
-        let (mut before, mut residual) = (0.0, 1.0);
-        let mut z = vec![0.0; n];
-        let mut best = (1.0, vec![0.0; n]);
+        let (mut before, mut residual, mut left) = (0.0, 1.0, 1.0);
+        let mut fresh = true;
         for step in 1..=ITERATIONS {
             for (b, r) in work[0].b.iter_mut().zip(&r) {
                 *b = (r / size) as f32;
@@ -1232,63 +1253,223 @@ impl Solver {
                 *z = f64::from(*x) * size;
             }
             let now = product(&r, &z);
-            let beta = if step == 1 { 0.0 } else { now / before };
-            each(&mut p, (&z, &z), |p, z, _| z + beta * p);
-            self.levels[0].apply(&p, &mut q);
-            let bend = product(&p, &q);
-            if !(bend > 0.0 && now > 0.0) {
-                return (best.1, step, best.0);
+            left = (now / product(f, &x).max(1e-300)).abs().sqrt();
+            // A slender part gives way to a tiny leftover force, so the
+            // residual alone does not say that it is solved.
+            if residual < RESIDUAL && left < LEFT {
+                return (x, step - 1, residual, left);
             }
-            let alpha = now / bend;
+            if now <= 0.0 && !self.levels.is_empty() {
+                self.levels.iter_mut().for_each(|l| l.top *= 1.5);
+                fresh = true;
+                continue;
+            }
+            // Leaves room for the rounding inside the cycle.
+            let beta = if std::mem::take(&mut fresh) {
+                0.0
+            } else {
+                (now - product(&old, &z)) / before
+            };
+            each(&mut p, (&z, &z), |p, z, _| z + beta * p);
+            self.frame.apply(&self.blocks, &p, &mut q);
+            let (bend, down) = (product(&p, &q), product(&p, &r));
+            if !(bend > 0.0 && now > 0.0) {
+                break;
+            }
+            let alpha = down / bend;
             each(&mut x, (&p, &p), |x, p, _| x + alpha * p);
+            old.copy_from_slice(&r);
             each(&mut r, (&q, &q), |r, q, _| r - alpha * q);
             before = now;
             residual = product(&r, &r).sqrt() / size;
-            if residual < best.0 {
-                best.0 = residual;
-                best.1.copy_from_slice(&x);
-            }
-            if residual < RESIDUAL {
-                return (x, step, residual);
-            }
         }
-        (best.1, ITERATIONS, residual.min(best.0))
+        (x, ITERATIONS, residual, left)
     }
 }
 
-fn factor(level: &Level) -> Vec<f64> {
-    let n = 3 * level.links.len();
-    let mut a = vec![0.0f64; n * n];
-    for (c, &w) in level.cells.iter().zip(&level.which) {
-        let block = &level.blocks[w as usize];
-        for r in 0..24 {
-            for s in 0..24 {
-                let (i, j) = (3 * c[r / 3] as usize + r % 3, 3 * c[s / 3] as usize + s % 3);
-                a[i * n + j] += f64::from(block[r * 24 + s]);
+/// Cholesky factor of a grid that is small, or long and thin. Nodes count along
+/// the longest side first, so each row starts close to the diagonal.
+struct Direct {
+    /// The row of each unknown.
+    place: Vec<u32>,
+    /// The first column of each row, and where the row lies in `rows`.
+    first: Vec<usize>,
+    start: Vec<usize>,
+    rows: Vec<f64>,
+}
+
+/// Rows that are factored together.
+const PANEL: usize = 48;
+
+fn inner(a: &[f64], b: &[f64]) -> f64 {
+    let (a, b) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let mut sum = [0.0; 8];
+    for (a, b) in a.0.iter().zip(b.0) {
+        for ((s, a), b) in sum.iter_mut().zip(a).zip(b) {
+            *s += a * b;
+        }
+    }
+    let rest: f64 = a.1.iter().zip(b.1).map(|(a, b)| a * b).sum();
+    sum.iter().sum::<f64>() + rest
+}
+
+impl Direct {
+    /// Nothing when the grid is worth halving instead.
+    fn new(frame: &Frame, blocks: &[Block<f64>], map: &[u32], n: [usize; 3]) -> Option<Self> {
+        let count = frame.links.len();
+        let mut axes = [0, 1, 2];
+        axes.sort_by_key(|&a| std::cmp::Reverse(n[a]));
+        let (sy, sz) = (n[1] + 1, n[2] + 1);
+        let mut nodes: Vec<_> = (0..map.len())
+            .filter(|&i| map[i] != NONE)
+            .map(|i| {
+                (
+                    axes.map(|a| [i / (sy * sz), i / sz % sy, i % sz][a]),
+                    map[i],
+                )
+            })
+            .collect();
+        nodes.sort_unstable();
+        let mut row = vec![0; count];
+        for (i, (_, id)) in nodes.iter().enumerate() {
+            row[*id as usize] = i;
+        }
+        let mut low: Vec<usize> = (0..count).collect();
+        for c in &frame.cells {
+            let least = c.iter().map(|&i| row[i as usize]).min().unwrap_or(0);
+            for &i in c {
+                let low = &mut low[row[i as usize]];
+                *low = least.min(*low);
             }
         }
-    }
-    for i in 0..n {
-        let (done, rest) = a.split_at_mut(i * n);
-        let row = &mut rest[..n];
-        for j in 0..i {
-            let other = &done[j * n..][..=j];
-            let s: f64 = row[..j].iter().zip(other).map(|(a, b)| a * b).sum();
-            row[j] = (row[j] - s) / other[j];
+        for i in (1..count).rev() {
+            low[i - 1] = low[i - 1].min(low[i]);
         }
-        let s: f64 = row[..i].iter().map(|v| v * v).sum();
-        // A direction without stiffness must not stop the others.
-        let d = row[i] * (1.0 + 1e-7) - s;
-        row[i] = if d > 1e-9 * row[i] { d.sqrt() } else { 1e15 };
+        let work: f64 = (0..count)
+            .map(|i| (3.0 * (i - low[i] + 1) as f64).powi(2))
+            .sum();
+        if 1.5 * work > DIRECT && n != [1; 3] {
+            return None;
+        }
+        let first: Vec<usize> = (0..3 * count).map(|i| 3 * low[i / 3]).collect();
+        let mut start = vec![0];
+        for (i, f) in first.iter().enumerate() {
+            start.push(start[i] + i + 1 - f);
+        }
+        let mut out = Self {
+            place: (0..3 * count)
+                .map(|i| (3 * row[i / 3] + i % 3) as u32)
+                .collect(),
+            rows: vec![0.0; start[3 * count]],
+            first,
+            start,
+        };
+        for (c, &w) in frame.cells.iter().zip(&frame.which) {
+            let to: [usize; 24] =
+                std::array::from_fn(|r| out.place[3 * c[r / 3] as usize + r % 3] as usize);
+            for (r, values) in blocks[w as usize].as_chunks::<24>().0.iter().enumerate() {
+                for (s, v) in values.iter().enumerate().filter(|s| to[s.0] <= to[r]) {
+                    out.rows[out.start[to[r]] + to[s] - out.first[to[r]]] += v;
+                }
+            }
+        }
+        out.factor();
+        Some(out)
     }
-    a
+
+    fn factor(&mut self) {
+        let (first, start, n) = (&self.first, &self.start, self.first.len());
+        for from in (0..n).step_by(PANEL) {
+            let to = (from + PANEL).min(n);
+            let end = to + first[to..].partition_point(|&f| f < to);
+            let (own, below) =
+                self.rows[start[from]..start[end]].split_at_mut(start[to] - start[from]);
+            let mut top = [[0.0; PANEL]; PANEL];
+            for i in from..to {
+                let begin = first[i].max(from);
+                let row =
+                    &mut own[start[i] - start[from]..][..i + 1 - first[i]][begin - first[i]..];
+                let whole = row[i - begin];
+                let line = &mut top[i - from];
+                line[begin - from..=i - from].copy_from_slice(row);
+                let (done, rest) = top.split_at_mut(i - from);
+                let line = &mut rest[0];
+                for (j, other) in done.iter().enumerate().skip(begin - from) {
+                    line[j] = (line[j] - inner(&line[..j], &other[..j])) / other[j];
+                }
+                let i = i - from;
+                let left = line[i] - inner(&line[..i], &line[..i]);
+                // A direction without stiffness must not stop the others.
+                line[i] = if left > 1e-14 * whole {
+                    left.sqrt()
+                } else {
+                    1e150
+                };
+                row.copy_from_slice(&line[begin - from..=i]);
+            }
+            let mut rows = vec![];
+            let mut rest = below;
+            for (i, f) in (to..end).zip(&first[to..end]) {
+                let (row, more) = rest.split_at_mut(i + 1 - f);
+                rows.push(row);
+                rest = more;
+            }
+            let panel: Vec<[f64; PANEL]> = rows
+                .par_iter_mut()
+                .enumerate()
+                .map(|(i, row)| {
+                    let begin = first[to + i].max(from);
+                    let row = &mut row[begin - first[to + i]..][..to - begin];
+                    let mut line = [0.0; PANEL];
+                    line[begin - from..to - from].copy_from_slice(row);
+                    for j in begin - from..to - from {
+                        line[j] = (line[j] - inner(&line[..j], &top[j][..j])) / top[j][j];
+                    }
+                    row.copy_from_slice(&line[begin - from..to - from]);
+                    line
+                })
+                .collect();
+            rows.par_iter_mut().enumerate().for_each(|(i, row)| {
+                let begin = first[to + i].max(to);
+                let row = &mut row[begin - first[to + i]..];
+                for (v, other) in row.iter_mut().zip(&panel[begin - to..]) {
+                    *v -= inner(&panel[i], other);
+                }
+            });
+        }
+    }
+
+    fn solve(&self, b: &[f32], out: &mut [f32]) {
+        let mut x = vec![0.0; b.len()];
+        for (&to, b) in self.place.iter().zip(b) {
+            x[to as usize] = f64::from(*b);
+        }
+        let row =
+            |i: usize| self.rows[self.start[i]..self.start[i + 1]].split_at(i - self.first[i]);
+        for i in 0..x.len() {
+            let (left, own) = row(i);
+            x[i] = (x[i] - inner(left, &x[self.first[i]..i])) / own[0];
+        }
+        for i in (0..x.len()).rev() {
+            let (left, own) = row(i);
+            x[i] /= own[0];
+            let v = x[i];
+            for (x, l) in x[self.first[i]..i].iter_mut().zip(left) {
+                *x -= l * v;
+            }
+        }
+        for (o, &from) in out.iter_mut().zip(&self.place) {
+            *o = x[from as usize] as f32;
+        }
+    }
 }
 
 // ----------------------------------------------------------- the whole case
 
 /// Distance through the material from points all over the surface to the
-/// opposite side; the thinnest 2 % of the area is left out as edges.
-fn thinnest(mesh: &Mesh) -> Option<f64> {
+/// opposite side; the thinnest 2 % of the area is left out as edges. Returns
+/// the wall, the bricks across it, and whether it lies across the grid.
+fn thinnest(mesh: &Mesh, h: V) -> Option<(f64, f64, bool)> {
     let points = mesh.positions.iter().map(|&p| Vector::from(p)).collect();
     let shape = TriMesh::new(points, mesh.triangles.clone()).ok()?;
     let reach = norm(mesh.bounds().size());
@@ -1306,7 +1487,7 @@ fn thinnest(mesh: &Mesh) -> Option<f64> {
             starts.push((t, i));
         }
     }
-    let mut found: Vec<f64> = starts
+    let mut found: Vec<(f64, V)> = starts
         .par_iter()
         .filter_map(|&(t, i)| {
             let part = |by: f64| (i as f64 * by + 0.5).fract();
@@ -1322,11 +1503,16 @@ fn thinnest(mesh: &Mesh) -> Option<f64> {
             );
             let hit = shape.cast_local_ray_and_get_normal(&ray, reach, false)?;
             let facing: [f64; 3] = hit.normal.into();
-            (dot(facing, n).abs() > 0.7).then_some(hit.time_of_impact)
+            (dot(facing, n).abs() > 0.7).then_some((hit.time_of_impact, n))
         })
         .collect();
-    found.sort_by(f64::total_cmp);
-    found.get(found.len() / 50).copied()
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (wall, n) = *found.get(found.len() / 50)?;
+    let thin = &found[..found.partition_point(|f| f.0 < 1.5 * wall)];
+    let slanted = |n: &V| n.iter().all(|v| v.abs() < 0.999);
+    let share = thin.iter().filter(|f| slanted(&f.1)).count() * 10 > thin.len();
+    let across = wall / norm([0, 1, 2].map(|i| n[i] * h[i]));
+    Some((wall, across, share))
 }
 
 /// The size of a brick, and what had to give.
@@ -1564,10 +1750,10 @@ pub fn estimate(
         material.young * share * share,
         material.strength * share.powf(1.5),
     );
-    let wall = thinnest(mesh);
     let (h, note) = size(mesh, volume, case.cells);
     warnings.extend(note);
     let grid = Grid::new(&mesh.bounds(), h);
+    let wall = thinnest(mesh, grid.h);
     let cells = voxels(mesh, &grid)?;
     ensure!(
         !cells.at.is_empty(),
@@ -1684,7 +1870,7 @@ pub fn estimate(
         });
     }
     let tied = list.iter().map(|i| springs.contains_key(i)).collect();
-    let (blocks, inner): (Vec<Block>, Vec<Inner>) = list
+    let (blocks, inner): (Vec<Block<f64>>, Vec<Inner>) = list
         .par_iter()
         .map(|&i| {
             let (mut k, inner) = brick.stiffness(cells.cut[i].as_deref().unwrap_or(&whole));
@@ -1697,12 +1883,13 @@ pub fn estimate(
                     }
                 }
             }
-            (k.map(|v| v as f32), inner)
+            (k, inner)
         })
         .unzip();
-    let solver = Solver::new(at.clone(), grid.n, which.clone(), blocks, tied);
-    let corners = &solver.levels[0].cells;
-    let mut f = vec![0.0; 3 * solver.levels[0].links.len()];
+    let mut solver = Solver::new(at.clone(), grid.n, which.clone(), blocks, tied);
+    let frame = solver.frame.clone();
+    let corners = &frame.cells;
+    let mut f = vec![0.0; 3 * solver.frame.links.len()];
     for (p, force) in &pushed {
         let n = shape(look.local(p.cell, p.at));
         for (&node, n) in corners[id[p.cell] as usize].iter().zip(n) {
@@ -1711,12 +1898,13 @@ pub fn estimate(
             }
         }
     }
-    let (u, iterations, residual) = solver.solve(&f);
-    if residual.is_nan() || residual > 1e-4 {
-        warnings.push(format!(
-            "The solver stopped at a residual of {residual:.1e}. A support may be too small to hold the part."
-        ));
-    }
+    let (u, iterations, residual, left) = solver.solve(&f);
+    ensure!(
+        residual < 1e-4 && left < 1e-2,
+        "The load case could not be solved, so there is no stress to show (residual {residual:.1e}). \
+         A support that is a point or a line lets the part turn: hold it on a face. A part that is \
+         over a thousand times longer than thick is beyond this estimate."
+    );
     let gather = |cell: usize| -> [f64; 24] {
         let c = &corners[id[cell] as usize];
         std::array::from_fn(|i| u[3 * c[i / 3] as usize + i % 3])
@@ -1730,7 +1918,7 @@ pub fn estimate(
         reaction = sub(reaction, mul(place(p.cell, p.at), spring * p.weight));
     }
     let mut ku = vec![0.0; u.len()];
-    solver.levels[0].apply(&u, &mut ku);
+    solver.frame.apply(&solver.blocks, &u, &mut ku);
     let balance = product(&f, &u) / product(&u, &ku).max(1e-300);
 
     // Stress inside, then on the surface.
@@ -1825,11 +2013,27 @@ pub fn estimate(
                 .into(),
         );
     }
-    if let Some(wall) = wall.filter(|w| *w < 1.5 * h) {
-        warnings.push(format!(
-            "The thinnest wall, {wall:.2} mm, has only {:.1} cells across it. Use more cells.",
-            wall / h
-        ));
+    // The figures come from the bars and plates in the tests.
+    match wall {
+        Some((wall, across, true)) if across < 1.0 => warnings.insert(
+            0,
+            format!(
+                "The thinnest wall, {wall:.2} mm, crosses the grid at an angle and is thinner than a \
+                 cell. The real stress there may be many times higher, so do not trust the safety \
+                 factor. Use more cells, or turn the part so that the wall follows an axis."
+            ),
+        ),
+        Some((wall, across, true)) if across < SLANTED => warnings.push(format!(
+            "The thinnest wall, {wall:.2} mm, crosses the grid at an angle with {across:.1} cells \
+             across it. Stress and deflection there may read up to {:.0} % low. Use more cells, or \
+             turn the part so that the wall follows an axis.",
+            65.0 / across
+        )),
+        Some((wall, across, false)) if across < 1.5 => warnings.push(format!(
+            "The thinnest wall, {wall:.2} mm, is one cell thick. That is enough for bending, but \
+             twisting of a narrow wall may read up to 45 % low."
+        )),
+        _ => {}
     }
     let far = (0..field.len()).max_by(|&a, &b| norm(field[a].1).total_cmp(&norm(field[b].1)));
     let deflection = far.map_or(0.0, |i| norm(field[i].1));
@@ -1851,7 +2055,7 @@ pub fn estimate(
         balance,
         cells: at.len(),
         cell: grid.h,
-        wall,
+        wall: wall.map(|w| w.0),
         volume: cells.share.iter().sum::<f64>() * brick_volume,
         iterations,
         residual,
@@ -2126,9 +2330,99 @@ mod tests {
         let _ = run(&open, &good);
     }
 
+    const SLENDER: [(V, &str, Option<usize>); 6] = [
+        ([200.0, 30.0, 2.0], "steel", Some(80)),
+        ([500.0, 50.0, 3.0], "aluminum", Some(80)),
+        ([200.0, 100.0, 2.0], "steel", Some(40)),
+        ([1000.0, 10.0, 1.0], "steel", Some(200)),
+        // These need the multigrid cycle.
+        ([200.0, 100.0, 2.0], "steel", None),
+        ([500.0, 300.0, 1.0], "steel", None),
+    ];
+
+    /// A plate held on its left side with 1 N down on its right. Errors in
+    /// percent of the peak against 6 F x / b t² there, and of the deflection.
+    fn plate(size: V, metal: &str, cells: Option<usize>, turn: V) -> Result<(f64, f64, Estimate)> {
+        let ([l, b, t], pose) = (size, Pose::turn(turn));
+        let mesh = shapes::cuboid("bar", size).unwrap().mesh().unwrap();
+        let force = pose.direction([0.0, 0.0, -1.0]);
+        let c = case(face("bar.left"), face("bar.right"), force, cells);
+        let m = &model::materials()[metal];
+        let e = estimate(&mesh.moved(&pose), m, 1.0, &c)?;
+        let arm = l / 2.0 - pose.inverse().point(e.peak.at)[0];
+        let peak = e.peak.stress / (6.0 * arm / (b * t * t)) - 1.0;
+        let bend = e.deflection / (4.0 * l.powi(3) / (m.young * b * t.powi(3))) - 1.0;
+        Ok((100.0 * peak, 100.0 * bend, e))
+    }
+
+    #[test]
+    fn a_slender_plate_bends_as_in_the_book() {
+        for (size, metal, cells) in SLENDER {
+            let (peak, bend, e) = plate(size, metal, cells, [0.0; 3]).unwrap();
+            println!(
+                "plate {size:?} {metal}: peak {peak:+.1} %, deflection {bend:+.1} %, {} steps",
+                e.iterations
+            );
+            // A wide plate cannot curl beside its clamp, which stiffens it.
+            assert!(peak.abs() < 4.0 && (-7.0..1.0).contains(&bend));
+        }
+    }
+
+    #[test]
+    fn a_wall_across_the_grid_is_named() {
+        let (peak, bend, e) =
+            plate([60.0, 20.0, 2.0], "steel", Some(40), [0.0, 30.0, 0.0]).unwrap();
+        println!(
+            "slanted plate: peak {peak:+.1} %, deflection {bend:+.1} %, {:?}",
+            e.warnings
+        );
+        assert!(e.warnings[0].contains("at an angle with 1.5 cells"));
+        assert!(peak > -43.0 && bend > -43.0);
+        let (_, _, e) = plate([60.0, 20.0, 2.0], "steel", Some(20), [0.0, 30.0, 0.0]).unwrap();
+        assert!(e.warnings[0].contains("do not trust"), "{:?}", e.warnings);
+    }
+
+    #[test]
+    fn an_unsolved_case_is_an_error() {
+        let mesh = bar(10.0, 10.0, 60.0);
+        // Springs on a thousandth of a millimetre do not hold a turn.
+        let c = case(
+            Region::Sphere([5.0, 5.0, 0.0], 1e-3),
+            face("bar.top"),
+            [10.0, 0.0, 0.0],
+            Some(12),
+        );
+        let e = estimate(&mesh, &steel(0.3), 1.0, &c);
+        let text = e.map(|e| e.peak.stress).unwrap_err().to_string();
+        assert!(text.contains("could not be solved"), "{text}");
+    }
+
     #[test]
     #[ignore = "prints the figures of the report; run in release"]
     fn figures() {
+        for (size, metal) in [
+            ([200.0, 30.0, 2.0], "steel"),
+            ([500.0, 50.0, 3.0], "aluminum"),
+            ([300.0, 20.0, 2.0], "pla"),
+            ([300.0, 20.0, 2.0], "steel"),
+            ([200.0, 100.0, 2.0], "steel"),
+            ([300.0, 200.0, 1.0], "steel"),
+            ([500.0, 300.0, 1.0], "steel"),
+            ([1000.0, 500.0, 2.0], "steel"),
+            ([3000.0, 20.0, 2.0], "steel"),
+            ([2000.0, 1000.0, 1.0], "steel"),
+        ] {
+            for turn in [[0.0; 3], [20.0, 35.0, 10.0]] {
+                match plate(size, metal, None, turn) {
+                    Ok((peak, bend, e)) => println!(
+                        "plate {size:?} {metal} {turn:?}: {:.2} MPa {peak:+.1}% deflection {bend:+.1}% \
+                         cells {} it {} {:.0} ms {:?}",
+                        e.peak.stress, e.cells, e.iterations, e.milliseconds, e.warnings
+                    ),
+                    Err(e) => println!("plate {size:?} {metal} {turn:?}: {e}"),
+                }
+            }
+        }
         for turn in [[0.0; 3], [0.0, 30.0, 0.0], [20.0, 35.0, 10.0]] {
             for cells in [10, 20, 30, 50, 80, 120, 160] {
                 let (d, s, e) = cantilever(cells, turn);

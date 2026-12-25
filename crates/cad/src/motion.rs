@@ -5,8 +5,9 @@
 //! newton is therefore 1000 kg·mm/s². Every body starts at the identity: its
 //! coordinates are those of the assembly at the start.
 use crate::{
+    analyze,
     mesh::{Bounds, Mesh, Pose, V, add, cross, dot, mul, norm, sub, unit},
-    model::{Joint, JointKind, Model, Push},
+    model::{Joint, JointKind, Model, Part, Push},
 };
 use anyhow::{Context, Result, bail, ensure};
 use manifold_rust::{
@@ -20,7 +21,10 @@ use rapier3d_f64::{
 };
 use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Mutex,
+};
 
 const NEWTON: f64 = 1000.0;
 /// One tick of the engine. It splits the forces of each into 8 smaller ones.
@@ -34,8 +38,10 @@ const COARSE: f64 = 0.05;
 /// A contact between the two sides of a joint counts when at least this share
 /// of its direction can move the joint.
 const CARRIED: f64 = 0.3;
-/// Share of the volume that weighs something, at least.
-const LIGHTEST: f64 = 0.01;
+/// Joined parts that press this far into each other, mm, for this many ticks
+/// are named in the notes.
+const DEEP: f64 = 0.5;
+const LONG: u32 = 60;
 
 /// Parts that move as one.
 struct Body {
@@ -87,7 +93,11 @@ struct Plan {
     gears: Vec<Gear>,
     /// Pairs of parts that do not touch each other, the lower number first.
     apart: HashSet<(usize, usize)>,
+    /// Pairs of parts that overlap around their hinge at the start, with the
+    /// distance from its axis within which they do not touch.
+    around: HashMap<(usize, usize), f64>,
     pushes: Vec<Push>,
+    names: Vec<String>,
     values: Vec<f64>,
     size: f64,
     /// The strongest motor, and the strongest pull of the hand, N.
@@ -108,17 +118,23 @@ pub struct World {
     waiting: Vec<Push>,
     ticks: u64,
     owed: f64,
+    /// For how many ticks a joined pair has been deep in each other.
+    deep: BTreeMap<(usize, usize), u32>,
     /// What the simulation had to assume.
     pub notes: Vec<String>,
 }
 
-struct Touch<'a>(&'a Plan);
+struct Touch<'a> {
+    plan: &'a Plan,
+    /// Joined pairs that are deep in each other.
+    deep: Mutex<HashSet<(usize, usize)>>,
+}
 
 impl PhysicsHooks for Touch<'_> {
     fn filter_contact_pair(&self, pair: &PairFilterContext) -> Option<SolverFlags> {
         let part = |c: ColliderHandle| pair.colliders[c].user_data as usize;
         let (a, b) = (part(pair.collider1), part(pair.collider2));
-        (!self.0.apart.contains(&(a.min(b), a.max(b))))
+        (!self.plan.apart.contains(&(a.min(b), a.max(b))))
             .then_some(SolverFlags::COMPUTE_RIGID_IMPULSES)
     }
 
@@ -126,14 +142,15 @@ impl PhysicsHooks for Touch<'_> {
     /// bore: they cannot turn the joint, and with an arm near zero the engine
     /// answers them with huge impulses.
     fn modify_solver_contacts(&self, pair: &mut ContactModificationContext) {
-        let body = |c: ColliderHandle| {
-            let part = pair.colliders[c].user_data as usize;
-            self.0.parts.get(part).map(|p| p.0)
-        };
-        let (Some(a), Some(b)) = (body(pair.collider1), body(pair.collider2)) else {
+        let part = |c: ColliderHandle| pair.colliders[c].user_data as usize;
+        let (x, y) = (part(pair.collider1), part(pair.collider2));
+        let body = |part: usize| self.plan.parts.get(part).map(|p| p.0);
+        let (Some(a), Some(b)) = (body(x), body(y)) else {
             return;
         };
-        let Some(link) = self.0.links.iter().find(|l| l.joins(a, b)) else {
+        let parts = (x.min(y), x.max(y));
+        let near = self.plan.around.get(&parts).copied().unwrap_or(0.0);
+        let Some(link) = self.plan.links.iter().find(|l| l.joins(a, b)) else {
             return;
         };
         let parent = if link.parent == a {
@@ -155,7 +172,13 @@ impl PhysicsHooks for Touch<'_> {
                     along
                 };
                 moves.dot(normal).abs() > CARRIED * moves.length()
+                    && (near == 0.0 || moves.length() > near)
             });
+            if m.solver_contacts.iter().any(|c| c.dist < -DEEP)
+                && let Ok(mut deep) = self.deep.lock()
+            {
+                deep.insert(parts);
+            }
         }
     }
 }
@@ -274,8 +297,9 @@ fn coarse(points: &[Vector], triangles: &[[u32; 3]]) -> (Vec<Vector>, Vec<[u32; 
     )
 }
 
-/// Whether two parts share a volume that is thicker than a loose tolerance.
-fn overlap(a: (&Mesh, &Pose), b: (&Mesh, &Pose)) -> bool {
+/// The corners of the volume that two parts share, when it is thicker than a
+/// loose tolerance.
+fn overlap(a: (&Mesh, &Pose), b: (&Mesh, &Pose)) -> Option<Vec<V>> {
     let [x, y] = [a, b].map(|(mesh, pose)| {
         solid(
             mesh.positions.iter().map(|&p| pose.point(p)),
@@ -283,7 +307,14 @@ fn overlap(a: (&Mesh, &Pose), b: (&Mesh, &Pose)) -> bool {
         )
     });
     let both = x.intersection(&y);
-    both.status() == Error::NoError && both.volume() > OVERLAP * both.surface_area() / 2.0
+    if both.status() != Error::NoError || both.volume() <= OVERLAP * both.surface_area() / 2.0 {
+        return None;
+    }
+    let gl = both.get_mesh_gl64(-1);
+    let corners = gl
+        .vert_properties
+        .chunks_exact((gl.num_prop as usize).max(3));
+    Some(corners.map(|c| [c[0], c[1], c[2]]).collect())
 }
 
 fn check(model: &Model, meshes: &[Mesh]) -> Result<()> {
@@ -307,8 +338,15 @@ fn check(model: &Model, meshes: &[Mesh]) -> Result<()> {
 }
 
 /// Mass in kg, center and inertia of a part at a pose.
-fn weigh(mesh: &Mesh, density: f64, pose: &Pose) -> Body {
+fn weigh(part: &Part, mesh: &Mesh, pose: &Pose) -> Body {
     let solid = mesh.solid();
+    // The skin of a print is solid. Its weight counts as spread evenly.
+    let mass = analyze::mass(part, solid.volume, mesh.area()) / 1000.0;
+    let density = if solid.volume > 0.0 {
+        mass / solid.volume
+    } else {
+        0.0
+    };
     let mut inertia = [[0.0; 3]; 3];
     let r = &pose.0;
     for (i, row) in inertia.iter_mut().enumerate() {
@@ -352,11 +390,6 @@ fn joined(a: &Body, b: &Body) -> Body {
     }
 }
 
-/// kg/mm³
-fn density(part: &crate::model::Part) -> f64 {
-    part.material.density * 1e-6 * part.infill.max(LIGHTEST)
-}
-
 impl Plan {
     fn new(model: &Model, meshes: &[Mesh], notes: &mut Vec<String>) -> Result<Self> {
         check(model, meshes)?;
@@ -382,14 +415,8 @@ impl Plan {
         let mut bodies: Vec<Body> = vec![];
         let mut part_body = vec![];
         for (i, (part, mesh)) in model.parts.iter().zip(meshes).enumerate() {
-            let mut own = weigh(mesh, density(part), &poses[i]);
+            let mut own = weigh(part, mesh, &poses[i]);
             own.fixed = part.fixed;
-            if part.infill < LIGHTEST && !part.fixed {
-                notes.push(format!(
-                    "Part \"{}\" weighs as if 1 % of it were printed.",
-                    part.id
-                ));
-            }
             if let Some(at) = names.iter().position(|g| *g == group[i]) {
                 bodies[at] = joined(&bodies[at], &own);
                 part_body.push(at);
@@ -427,12 +454,8 @@ impl Plan {
                 ));
             }
         }
-        let mut apart: HashSet<_> = model
-            .joints
-            .iter()
-            .filter(|j| j.kind != JointKind::Free)
-            .map(|j| (j.parent.min(j.child), j.parent.max(j.child)))
-            .collect();
+        let mut apart = HashSet::new();
+        let mut around = HashMap::new();
         for g in &gears {
             let part = |l: usize| model.joints[links[l].joint].child;
             let (a, b) = (part(g.leader), part(g.follower));
@@ -451,17 +474,37 @@ impl Plan {
         for a in 0..shapes.len() {
             for b in a + 1..shapes.len() {
                 let (x, y) = (part_body[a], part_body[b]);
-                if x != y
-                    && tree[x] == tree[y]
-                    && !apart.contains(&(a, b))
-                    && overlap((&meshes[a], &poses[a]), (&meshes[b], &poses[b]))
-                {
-                    apart.insert((a, b));
-                    notes.push(format!(
-                        "\"{}\" and \"{}\" overlap at the start, so they pass through each other.",
-                        model.parts[a].id, model.parts[b].id
-                    ));
+                if x == y || tree[x] != tree[y] || apart.contains(&(a, b)) {
+                    continue;
                 }
+                let Some(shared) = overlap((&meshes[a], &poses[a]), (&meshes[b], &poses[b])) else {
+                    continue;
+                };
+                // A pin drawn into its hinge must not stop the hinge, and the
+                // rest of the two parts must still touch.
+                let hinge = links
+                    .iter()
+                    .find(|l| l.joins(x, y) && l.kind == JointKind::Revolute);
+                if let Some(l) = hinge {
+                    let along = l.frame.rotation * Vector::X;
+                    let far = |points: &mut dyn Iterator<Item = V>| {
+                        points
+                            .map(|p| along.cross(vector(p) - l.frame.translation).length())
+                            .fold(0.0, f64::max)
+                    };
+                    let near = 1.05 * far(&mut shared.into_iter()) + COARSE;
+                    let reach = [a, b]
+                        .map(|i| far(&mut meshes[i].positions.iter().map(|&p| poses[i].point(p))));
+                    if near < 0.5 * reach[0].min(reach[1]) {
+                        around.insert((a, b), near);
+                        continue;
+                    }
+                }
+                apart.insert((a, b));
+                notes.push(format!(
+                    "\"{}\" and \"{}\" overlap at the start, so they pass through each other.",
+                    model.parts[a].id, model.parts[b].id
+                ));
             }
         }
         Ok(Self {
@@ -478,6 +521,8 @@ impl Plan {
             links,
             gears,
             apart,
+            around,
+            names: model.parts.iter().map(|p| p.id.clone()).collect(),
             pushes: model.motion.pushes.clone(),
             values: model.joints.iter().map(|j| j.value).collect(),
             size,
@@ -740,6 +785,7 @@ impl World {
             hand: None,
             ticks: 0,
             owed: 0.0,
+            deep: BTreeMap::new(),
             notes,
         })
     }
@@ -769,7 +815,26 @@ impl World {
             rb.add_force(vector(force), true);
             rb.add_torque(arm.cross(vector(force)), true);
         }
-        self.world.step_with_events(&Touch(&self.plan), &());
+        let touch = Touch {
+            plan: &self.plan,
+            deep: Mutex::default(),
+        };
+        self.world.step_with_events(&touch, &());
+        let deep = touch.deep.into_inner().unwrap_or_default();
+        self.deep.retain(|pair, _| deep.contains(pair));
+        for pair in deep {
+            let ticks = self.deep.entry(pair).or_default();
+            *ticks += 1;
+            if *ticks == LONG {
+                let note = format!(
+                    "\"{}\" and \"{}\" press into each other at their joint.",
+                    self.plan.names[pair.0], self.plan.names[pair.1]
+                );
+                if !self.notes.contains(&note) {
+                    self.notes.push(note);
+                }
+            }
+        }
         self.ticks += 1;
         if pushed {
             for (_, rb) in self.world.bodies.iter_mut() {
@@ -994,7 +1059,7 @@ pub fn stability(model: &Model, meshes: &[Mesh]) -> Result<Stability> {
         .iter()
         .zip(meshes)
         .zip(&poses)
-        .map(|((part, mesh), pose)| weigh(mesh, density(part), pose))
+        .map(|((part, mesh), pose)| weigh(part, mesh, pose))
         .reduce(|a, b| joined(&a, &b))
         .filter(|b| b.mass > 0.0)
         .context("The parts have no weight.")?;
@@ -1187,7 +1252,7 @@ mod tests {
 
     #[test]
     fn a_pendulum_keeps_its_period() {
-        let parts = part("post", r#", "fixed": true"#) + "," + &part("rod", "");
+        let parts = part("post", r#", "fixed": true, "at": [0, 0, 150]"#) + "," + &part("rod", "");
         let joint = r#"{"id": "h", "type": "revolute", "parent": "post", "child": "rod",
             "origin": [0, 0, 100], "axis": [0, 1, 0], "value": 5}"#;
         let m = setup(&parts, joint, FREE, &[[1.0; 3], [4.0, 4.0, 100.0]]);
@@ -1530,11 +1595,7 @@ mod tests {
                 vec![gear.mesh().unwrap(), ball()],
                 14.0,
             ),
-        ]
-        .into_iter()
-        // Round pairs take a minute without optimisation.
-        .take(if cfg!(debug_assertions) { 1 } else { 5 })
-        {
+        ] {
             let parts = part("a", "") + "," + &part("b", &format!(r#", "at": {place}"#));
             let mut m = setup(&parts, "", "{}", &[]);
             m.1 = meshes;
@@ -1553,6 +1614,94 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_lid_closes_on_its_case() {
+        let parts =
+            part("case", r#", "fixed": true"#) + "," + &part("lid", r#", "at": [0, 0, 20.2]"#);
+        // Ajar, it falls shut. A barrel drawn into the case around the axis
+        // must neither stop it nor let the rest through.
+        let joint = r#"{"id": "h", "type": "revolute", "parent": "case", "child": "lid",
+            "axis": [1, 0, 0], "origin": [0, 20, 21], "value": -40}"#;
+        let mut m = setup(
+            &parts,
+            joint,
+            "{}",
+            &[[40.0, 40.0, 20.0], [40.0, 40.0, 2.0]],
+        );
+        for barrel in [false, true] {
+            if barrel {
+                let lid = shapes::cuboid("lid", [40.0, 40.0, 2.0]).unwrap();
+                let along = Pose::turn([0.0, 90.0, 0.0]);
+                let rod = round("rod", 30.0, 2.0, 0.02)
+                    .placed(&Pose::shift([-15.0, 20.0, 0.8]).after(&along))
+                    .unwrap();
+                m.1[1] = crate::solid::Body::union(&[lid, rod])
+                    .unwrap()
+                    .mesh()
+                    .unwrap();
+            }
+            let mut w = world(&m);
+            w.step(2.0);
+            println!(
+                "lid with barrel {barrel}: {:.2}° {:?}",
+                w.values()[0],
+                w.notes
+            );
+            assert!(w.values()[0].abs() < 1.0 && !w.moving(), "{:?}", w.values());
+            assert!(w.notes.is_empty(), "{:?}", w.notes);
+        }
+    }
+
+    #[test]
+    fn a_drawer_stops_on_the_case_below() {
+        let parts =
+            part("case", r#", "fixed": true"#) + "," + &part("drawer", r#", "at": [0, 0, 60]"#);
+        let joint = r#"{"id": "s", "type": "prismatic", "parent": "case", "child": "drawer",
+            "axis": [0, 0, 1]}"#;
+        let m = setup(&parts, joint, "{}", &[[40.0, 40.0, 20.0], [10.0; 3]]);
+        let mut w = world(&m);
+        w.step(2.0);
+        println!("drawer at {:.3} mm", at(&w, 1)[2]);
+        assert!((at(&w, 1)[2] - 20.0).abs() < 0.1 && w.notes.is_empty());
+    }
+
+    #[test]
+    fn parts_that_start_in_each_other_are_named() {
+        let parts =
+            part("case", r#", "fixed": true"#) + "," + &part("drawer", r#", "at": [0, 0, 5]"#);
+        let joint = r#"{"id": "s", "type": "prismatic", "parent": "case", "child": "drawer",
+            "axis": [0, 0, 1]}"#;
+        let m = setup(&parts, joint, "{}", &[[40.0, 40.0, 20.0], [10.0; 3]]);
+        assert!(world(&m).notes[0].contains("pass through each other"));
+    }
+
+    #[test]
+    fn a_hollow_print_weighs_its_skin() {
+        // 1.2 mm of skin on both sides make a 2 mm wall solid at any infill.
+        let parts = [
+            part("base", ""),
+            part("tower", r#", "at": [0, 0, 2], "infill": 10"#).replace("steel", "pla"),
+        ];
+        let joint = r#"{"id": "g", "type": "fixed", "parent": "base", "child": "tower"}"#;
+        let m = setup(
+            &parts.join(","),
+            joint,
+            "{}",
+            &[[40.0, 40.0, 2.0], [2.0, 40.0, 120.0]],
+        );
+        let [base, tower] = [0, 1].map(|i| {
+            let s = m.1[i].solid().volume;
+            s * m.0.parts[i].material.density * 1e-6
+        });
+        let height = (base + 62.0 * tower) / (base + tower);
+        let want = (20.0 / height).atan().to_degrees();
+        let found = stability(&m.0, &m.1).unwrap();
+        println!("hollow tower tips at {:.2}° for {want:.2}°", found.angle);
+        assert!((found.angle - want).abs() < 0.01);
+        assert!((found.mass / (base + tower) - 1.0).abs() < 1e-9);
+        assert!((world(&m).mass(1).unwrap() / found.mass - 1.0).abs() < 1e-9);
     }
 
     #[test]
