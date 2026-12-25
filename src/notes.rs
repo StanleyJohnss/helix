@@ -4,7 +4,6 @@ use crate::*;
 
 pub fn command(app: &App, db: &Connection, cmd: &str, args: &Value) -> Result<Value> {
     let thread = required(args, "thread")?;
-    let base = args["base"].as_i64().context("Missing notes version.")?;
     ensure!(
         !app.rewinding.lock().contains(thread),
         "This chat is being rewound. Try again in a moment."
@@ -22,10 +21,11 @@ pub fn command(app: &App, db: &Connection, cmd: &str, args: &Value) -> Result<Va
     let run = Run::get(db, id)?;
     let memory = run.context(db, &app.root)?;
     if cmd == "memory.undo" {
+        let base = args["base"].as_i64().context("Missing notes version.")?;
         return memory.undo_note(base);
     }
-    let note = args["note"].as_str().context("Write the notes as text.")?;
-    memory.write_note(base, note)
+    let text = |key: &str| args[key].as_str().context("Write the notes as text.");
+    memory.write_note(text("base")?, text("note")?)
 }
 
 #[cfg(test)]
@@ -35,19 +35,18 @@ mod tests {
     #[tokio::test]
     async fn notes_by_hand_reach_the_next_request_and_undo() -> Result<()> {
         let (_tmp, app, run) = crate::tests::setup().await?;
-        let send = |cmd: &'static str, base: i64, note: &str| {
-            let args = json!({"thread":run.thread,"run":run.id,"base":base,"note":note});
-            let app = app.clone();
+        let call = |cmd: &'static str, args: Value| {
+            let (app, mut args) = (app.clone(), args);
+            args["thread"] = json!(run.thread);
+            args["run"] = json!(run.id);
             async move { commands::handle(&app, cmd, &args, &uuid()).await }
         };
+        let save = |base: &str, note: &str| call("memory.edit", json!({"base":base,"note":note}));
         let input = || -> Result<String> {
             let db = app.db.lock();
             Ok(json!(run.context(&db, &app.root)?.input()?).to_string())
         };
-        assert_eq!(
-            send("memory.edit", 0, "Ship on Friday").await?["revision"],
-            1
-        );
+        assert_eq!(save("", "Ship on Friday").await?["revision"], 1);
         assert!(input()?.contains("Ship on Friday"));
 
         // The model writes while the user still has version 1 open.
@@ -55,26 +54,28 @@ mod tests {
             run.context(db, &app.root)?
                 .command(json!({"op":"edit","note":"Ship on Monday"}))
         })?;
-        let refused = send("memory.edit", 1, "Ship on Sunday").await?;
-        assert_eq!(
-            (&refused["conflict"], &refused["revision"]),
-            (&json!(true), &json!(2))
-        );
+        let refused = save("Ship on Friday", "Ship on Sunday").await?;
+        assert_eq!(refused, json!({"conflict":"Ship on Monday","revision":2}));
         assert!(input()?.contains("Ship on Monday"));
         // Only an edit made by hand can be undone here.
-        assert!(send("memory.undo", 2, "").await.is_err());
+        assert!(call("memory.undo", json!({"base":2})).await.is_err());
 
         assert_eq!(
-            send("memory.edit", 2, "Ship on Sunday").await?["revision"],
+            save("Ship on Monday", "Ship on Sunday").await?["revision"],
             3
         );
-        assert!(send("memory.undo", 2, "").await.is_err());
-        assert_eq!(send("memory.undo", 3, "").await?["revision"], 4);
+        // The reply was lost and the interface sends the same text again.
+        assert_eq!(
+            save("Ship on Monday", "Ship on Sunday").await?["changed"],
+            false
+        );
+        assert!(call("memory.undo", json!({"base":2})).await.is_err());
+        assert_eq!(call("memory.undo", json!({"base":3})).await?["revision"], 4);
         assert!(input()?.contains("Ship on Monday"));
 
-        let args = json!({"thread":run.thread,"run":uuid(),"base":4,"note":"x"});
+        let other = json!({"thread":run.thread,"run":uuid(),"base":"","note":"x"});
         assert!(
-            commands::handle(&app, "memory.edit", &args, &uuid())
+            commands::handle(&app, "memory.edit", &other, &uuid())
                 .await
                 .is_err()
         );

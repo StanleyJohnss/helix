@@ -42,18 +42,14 @@ import SwiftUI
                                 HelixNoteEditor(draft: draft) {
                                     Task {
                                         await draft.save(session, thread: thread, run: run)
-                                        settle(thread, latest)
+                                        drafts.settle(thread, session)
                                     }
                                 } close: { drafts.open[thread] = nil }
-                                .onChange(of: latest, initial: true) { settle(thread, latest) }
-                            }
-                            if !history, latest > 0, version != latest || drafts.open[thread]?.conflict != false {
-                                MemoryNote(reader: reader, version: version, latest: latest, editable: drafts.open[thread] == nil) {
+                                .onChange(of: latest, initial: true) { drafts.settle(thread, session) }
+                            } else if !history {
+                                MemoryNote(reader: reader, version: version, latest: latest) {
                                     session.inspector = .memory(.current)
-                                } edit: {
-                                    // Never replace text the user is still writing.
-                                    if drafts.open[thread] == nil { drafts.open[thread] = HelixNoteDraft($0, base: version) }
-                                } undo: {
+                                } edit: { drafts.open[thread] = HelixNoteDraft($0) } undo: {
                                     _ = try await session.transport.send("memory.undo", [
                                         "thread": thread, "run": run, "base": version
                                     ])
@@ -75,7 +71,7 @@ import SwiftUI
                 HelixEmptyPage("No working notes", icon: "doc.text",
                                detail: "Helix saves a version when it updates this chat’s notes or context.",
                                action: writable(context).map { thread in
-                                   ("Write Notes", { drafts.open[thread] = HelixNoteDraft("", base: 0) })
+                                   ("Write Notes", { drafts.open[thread] = HelixNoteDraft("") })
                                })
             }
         }
@@ -85,18 +81,12 @@ import SwiftUI
     private func writable(_ context: HelixObject) -> String? {
         session.current && !session.composingNewChat && context["run"] is String ? session.threadID : nil
     }
-
-    /// Close the editor once its version is the one on screen.
-    private func settle(_ thread: String, _ latest: Int64) {
-        if let saved = drafts.open[thread]?.saved, saved <= latest { drafts.open[thread] = nil }
-    }
 }
 
 @MainActor private struct MemoryNote: View {
     let reader: MemoryReader
     let version: Int64
     let latest: Int64
-    let editable: Bool
     let showCurrent: () -> Void
     let edit: (String) -> Void
     let undo: () async throws -> Void
@@ -119,7 +109,7 @@ import SwiftUI
                 if version != latest {
                     Button("Show Latest", action: showCurrent).buttonStyle(.link).font(.system(size: 11.5))
                 }
-                if let note, version == latest, editable {
+                if let note, version == latest {
                     if mine {
                         HelixIconButton("arrow.counterclockwise", "Undo your edit", size: 24) {
                             undoing = true

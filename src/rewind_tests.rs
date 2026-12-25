@@ -215,3 +215,45 @@ async fn rewind_is_refused_while_work_is_active() -> Result<()> {
     chat.stopped(&third.id).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn undo_keeps_notes_written_by_hand_after_the_rewind() -> Result<()> {
+    let (chat, first, second) = two_turns().await?;
+    let edit = async |run: &Run, base: &str, note: &str| {
+        let args = json!({"thread":chat.thread,"run":run.id,"base":base,"note":note});
+        chat.command("memory.edit", args).await
+    };
+    assert_eq!(edit(&second, "", "draft").await?["revision"], 1);
+    assert_eq!(edit(&second, "draft", "second turn").await?["revision"], 2);
+    let event = chat.event_id(&second.id)?;
+    let args = json!({"thread":chat.thread,"event":event,"files":true});
+    let done = chat.command("rewind.apply", args).await?;
+
+    // The rewound turn took its versions along, so the same number comes back.
+    assert_eq!(edit(&first, "second turn", "x").await?["conflict"], "");
+    assert_eq!(edit(&first, "", "after rewind").await?["revision"], 1);
+    chat.command("rewind.undo", json!({"id":done["id"]}))
+        .await?;
+
+    let args = json!({"thread":chat.thread,"run":second.id});
+    let history = chat.command("memory.history", args.clone()).await?;
+    let numbers: Vec<_> = history["revisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["revision"].as_i64().unwrap(),
+                r["parent"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(numbers, [(3, 2), (2, 0), (1, 0)]);
+    for (revision, note) in [(3, "second turn"), (2, "draft"), (1, "after rewind")] {
+        let mut args = args.clone();
+        args["revision"] = json!(revision);
+        assert_eq!(chat.command("memory.history", args).await?["note"], note);
+    }
+    assert!(request_input(&chat, &second.id)?.contains("second turn"));
+    Ok(())
+}

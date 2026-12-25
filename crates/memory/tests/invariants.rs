@@ -772,16 +772,16 @@ fn notes_by_hand_keep_a_newer_selection_but_never_replace_newer_notes() -> Resul
     m.command(json!({"op":"edit","note":"first"}))?;
     m.command(json!({"op":"edit","hide":[id]}))?;
     // Version 2 only hid a turn, so notes written from version 1 still apply.
-    assert_eq!(m.write_note(1, "mine")?["revision"], 3);
+    assert_eq!(m.write_note("first", "mine")?["revision"], 3);
     let kept = m.command(json!({"op":"history","revision":3}))?;
     assert_eq!(kept["state"]["hidden"], json!([id]));
-    assert_eq!(m.write_note(3, "mine")?["changed"], false);
+    assert_eq!(m.write_note("first", "mine")?["changed"], false);
 
     m.command(json!({"op":"edit","note":"model"}))?;
-    let refused = m.write_note(3, "mine again")?;
-    assert_eq!(refused, json!({"conflict":true,"revision":4}));
+    let refused = m.write_note("mine", "mine again")?;
+    assert_eq!(refused, json!({"conflict":"model","revision":4}));
     assert_eq!(m.note(4)?.0, "model");
     assert!(m.undo_note(4).is_err());
-    assert!(m.write_note(4, &"x".repeat(64 * 1024 + 1)).is_err());
+    assert!(m.write_note("model", &"x".repeat(64 * 1024 + 1)).is_err());
     Ok(())
 }

@@ -209,6 +209,41 @@ fn effects(db: &Connection, runs: &[String]) -> Result<Vec<Value>> {
     Ok(list)
 }
 
+/// The chat may have saved notes under the numbers the moved versions carry.
+/// Put those after them, so both histories stay and the moved notes are current.
+fn renumber(db: &Connection, from: (&str, &str), to: (&str, &str), runs: &str) -> Result<()> {
+    let first: Option<i64> = db.query_row(
+        "SELECT min(revision) FROM memory_revisions WHERE project=? AND thread=?
+         AND run IN (SELECT value FROM json_each(?))",
+        [from.0, from.1, runs],
+        |row| row.get(0),
+    )?;
+    let last: Option<i64> = db.query_row(
+        "SELECT max(revision) FROM memory_revisions WHERE project=? AND thread=?",
+        [to.0, to.1],
+        |row| row.get(0),
+    )?;
+    let (Some(first), Some(last)) = (first, last) else {
+        return Ok(());
+    };
+    let shift = last + 1 - first;
+    if shift > 0 {
+        // Negative first: a plain addition would meet the next row's number.
+        db.execute(
+            "UPDATE memory_revisions SET revision=-revision-?4,parent=parent+iif(parent>=?5,?4,0),
+             restored_from=restored_from+iif(restored_from>=?5,?4,0)
+             WHERE project=?1 AND thread=?2 AND run IN (SELECT value FROM json_each(?3))",
+            params![from.0, from.1, runs, shift, first],
+        )?;
+        db.execute(
+            "UPDATE memory_revisions SET revision=-revision
+             WHERE project=? AND thread=? AND revision<0",
+            [from.0, from.1],
+        )?;
+    }
+    Ok(())
+}
+
 /// Move whole runs, with their memory, to another chat of the same project.
 fn transfer(db: &Connection, from: &str, to: &str, runs: &[String]) -> Result<()> {
     let project = |thread: &str| {
@@ -223,6 +258,12 @@ fn transfer(db: &Connection, from: &str, to: &str, runs: &[String]) -> Result<()
     db.execute(
         "UPDATE runs SET thread=?1 WHERE thread=?2 AND id IN (SELECT value FROM json_each(?3))",
         params![to, from, ids],
+    )?;
+    renumber(
+        db,
+        (&chats::scope(from, &old), from),
+        (&chats::scope(to, &new), to),
+        &ids,
     )?;
     for table in ["memory_blocks", "memory_revisions"] {
         db.execute(

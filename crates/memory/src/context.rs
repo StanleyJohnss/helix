@@ -343,16 +343,17 @@ impl Memory<'_> {
         }))
     }
 
-    /// Save notes the user wrote from version `base`. A newer version that only
-    /// hid or restored sources keeps its selection. One with other notes wins,
-    /// and the reply names it instead.
-    pub fn write_note(&self, base: i64, note: &str) -> Result<Value> {
+    /// Save notes the user wrote over `from`. Compare the words, because a
+    /// version number returns after a rewind, and a newer version may only have
+    /// hidden sources. Other notes win, and the reply holds them instead.
+    pub fn write_note(&self, from: &str, note: &str) -> Result<Value> {
         let current = self.current()?;
-        if current.number != base && self.version(Some(base))?.state.note != current.state.note {
-            return Ok(json!({"conflict":true,"revision":current.number}));
-        }
+        // Also a repeated save whose first reply was lost.
         if note == current.state.note {
             return Ok(json!({"changed":false,"revision":current.number}));
+        }
+        if from != current.state.note {
+            return Ok(json!({"conflict":current.state.note,"revision":current.number}));
         }
         let state = State {
             note: note.into(),

@@ -1,24 +1,25 @@
 import SwiftUI
 
 /// Notes being written for a chat. They stay while the user looks at another
-/// tab or chat, and until the service has saved them.
+/// tab or chat, and through a restart for an update.
 @MainActor final class HelixNoteDraft: ObservableObject {
+    struct Saved: Codable { let text, base: String }
+
     @Published var text: String
-    /// The version the text was written from.
-    @Published private(set) var base: Int64
+    /// The notes the text replaces.
+    @Published private(set) var base: String
+    /// Helix wrote the base after the user began.
     @Published private(set) var conflict = false
     @Published private(set) var saving = false
     @Published private(set) var failure: String?
     /// The version it became. The panel closes the editor once it can show it.
     private(set) var saved: Int64?
-    private let original: String
 
-    var changed: Bool { text != original }
+    var changed: Bool { text != base }
 
-    init(_ text: String, base: Int64) {
-        self.text = text
+    init(_ base: String, text: String? = nil) {
         self.base = base
-        original = text
+        self.text = text ?? base
     }
 
     func save(_ session: HelixSession, thread: String, run: String) async {
@@ -30,15 +31,16 @@ import SwiftUI
                 "thread": thread, "run": run, "base": base, "note": text
             ]) as? HelixObject ?? [:]
             guard let version = (result["revision"] as? NSNumber)?.int64Value else { throw CocoaError(.coderReadCorrupt) }
-            if result.flag("conflict") {
-                // The next save replaces the notes shown under the editor.
+            session.reload()
+            if let other = result["conflict"] as? String {
+                base = other
                 conflict = true
-                base = version
+                // A double click must not accept notes that just appeared.
+                try? await Task.sleep(for: .seconds(1))
                 saving = false
             } else {
                 saved = version
             }
-            session.reload()
         } catch {
             failure = error.localizedDescription
             saving = false
@@ -49,6 +51,16 @@ import SwiftUI
 @MainActor final class HelixNoteDrafts: ObservableObject {
     static let shared = HelixNoteDrafts()
     @Published var open: [String: HelixNoteDraft] = [:]
+
+    var unsaved: [String: HelixNoteDraft.Saved] {
+        open.filter { $0.value.changed && $0.value.saved == nil }.mapValues { .init(text: $0.text, base: $0.base) }
+    }
+
+    /// Close the editor once its version is the one on screen.
+    func settle(_ thread: String, _ session: HelixSession) {
+        guard session.current, session.threadID == thread, let saved = open[thread]?.saved else { return }
+        if session.snapshot.object("context_state").number("revision") >= saved { open[thread] = nil }
+    }
 }
 
 @MainActor struct HelixNoteEditor: View {
@@ -72,7 +84,7 @@ import SwiftUI
             }
             .frame(minHeight: 24)
             if draft.conflict {
-                Text("Helix changed these notes while you were editing. Its version \(draft.base) is below. Saving replaces it.")
+                Text("Helix changed these notes while you were editing. Its version is below. Saving replaces it.")
                     .font(.system(size: 12)).foregroundStyle(Color.helixAmber)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -93,6 +105,16 @@ import SwiftUI
                 .background(Color.helixPanel, in: HelixShape(12))
             Text("Helix reads these notes with every request in this chat.")
                 .font(.system(size: 11.5)).foregroundStyle(Color.helixMuted)
+            if draft.conflict {
+                Text("Helix’s version").font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                    .padding(.top, 10)
+                if draft.base.isEmpty {
+                    Text("This version has no notes.").foregroundStyle(.secondary)
+                } else {
+                    Text(verbatim: draft.base).font(.system(size: type.monoSize, design: .monospaced))
+                        .lineSpacing(3).textSelection(.enabled)
+                }
+            }
         }
         .disabled(draft.saving)
         .onAppear { editing = true }

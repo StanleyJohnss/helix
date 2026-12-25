@@ -1425,7 +1425,8 @@ extension HelixSession {
         let state = HelixRestartState(
             page: page == .scheduled ? "scheduled" : "chat",
             thread: threadID ?? lastThread, sidebar: sidebar, activityVisible: activityPanel != nil || inspector?.tab(in: projectID) != nil, drafts: saved,
-            answers: answerDrafts.filter { pending.contains($0.key) }
+            answers: answerDrafts.filter { pending.contains($0.key) },
+            notes: HelixNoteDrafts.shared.unsaved
         )
         try state.save(Transport.root, preflight: preflight)
     }
@@ -1458,6 +1459,9 @@ extension HelixSession {
             }
             let pending = Set(questions.map(\.recordID))
             answerDrafts = state.answers.filter { pending.contains($0.key) }
+            for (id, note) in state.notes ?? [:] where valid.contains(id) {
+                HelixNoteDrafts.shared.open[id] = HelixNoteDraft(note.base, text: note.text)
+            }
             if let id = state.thread, valid.contains(id) { lastThread = id }
             if state.page == "scheduled" { page = .scheduled }
             sidebar = state.sidebar
