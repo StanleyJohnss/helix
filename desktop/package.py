@@ -24,6 +24,7 @@ USER_FEED = ".helix-update-feed.noindex"
 INSTALL_RECORD = "installation.json"
 DEV_FOLDER = ".development.noindex"
 VIEWER = ROOT / "macos/Workspace/Viewer"
+ACTIONS = "HelixActions/Metadata.appintents"
 
 
 def run(*args):
@@ -334,7 +335,7 @@ def sign(path, identity, role=None):
     run(*args, path)
 
 
-def build_bundle(app, info, binaries, resources, components, identity):
+def build_bundle(app, info, binaries, resources, components, identity, actions):
     contents = app / "Contents"
     with ThreadPoolExecutor(max_workers=2) as pool:
         for part in pool.map(lambda group: compile_helpers(group, identity), components.items()):
@@ -345,6 +346,9 @@ def build_bundle(app, info, binaries, resources, components, identity):
     # The document viewer page keeps its own folder.
     if VIEWER.is_dir():
         shutil.copytree(VIEWER, contents / "Resources/Viewer", dirs_exist_ok=True, copy_function=shutil.copy)
+    # Shortcuts looks for the actions of an app here.
+    if actions.is_dir():
+        shutil.copytree(actions, contents / "Resources" / actions.name, copy_function=shutil.copy)
     for path in binaries:
         dest = contents / "MacOS" / path.name
         shutil.copyfile(path, dest)
@@ -442,7 +446,8 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
         info["HelixLocalWake"] = True
     components = helpers(build, local_wake, signer)
     viewer = sorted(path for path in VIEWER.rglob("*") if path.is_file()) if VIEWER.is_dir() else []
-    digest = fingerprint([Path(__file__), ROOT / "scripts/build.sh"] + resources + viewer + binaries,
+    actions = sorted(path for path in (build / ACTIONS).rglob("*") if path.is_file())
+    digest = fingerprint([Path(__file__), ROOT / "scripts/build.sh"] + resources + viewer + actions + binaries,
                          info, signer, [cache.name for cache, _ in components.values()])
     installed = int(old.get("HelixBuild", 0))
     pending = pending_inputs(private, feed, installed)
@@ -465,7 +470,7 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
     scratch_parent = build if installed_copy else out
     with tempfile.TemporaryDirectory(prefix=".build.", suffix=".noindex", dir=scratch_parent) as scratch:
         candidate = Path(scratch) / "Helix.app.noindex"
-        build_bundle(candidate, info, binaries, resources, components, signer)
+        build_bundle(candidate, info, binaries, resources, components, signer, build / ACTIONS)
         if app.is_symlink() or identity != (app.stat().st_ino if app.exists() else None):
             raise ValueError("Helix changed while building. Run the build again.")
         if update or (app.exists() and active(app)):

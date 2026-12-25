@@ -125,6 +125,22 @@ final class Transport {
         return session == generation && !stopped && reply?["running"] as? Bool == true
     }
 
+    /// The service went away, for example for a restart. It refused nothing.
+    static func lostContact(_ error: Error) -> Bool {
+        switch error {
+        case LinkError.absent, LinkError.disconnected: true
+        default: false
+        }
+    }
+
+    /// The service said no, or the command never reached it.
+    static func refused(_ error: Error) -> Bool {
+        switch error {
+        case LinkError.service, LinkError.absent, LinkError.peer, LinkError.size, LinkError.launch: true
+        default: false
+        }
+    }
+
     func send(_ cmd: String, _ args: [String: Any] = [:]) async throws -> Any {
         #if HELIX_UI_TESTING
         guard Self.validFixture else {
@@ -445,10 +461,12 @@ private final class LocalWire: @unchecked Sendable {
         var token = audit_token_t()
         var length = socklen_t(MemoryLayout<audit_token_t>.size)
         var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        guard getpeereid(fd, &uid, &gid) == 0, uid == geteuid(),
+        // It ended right after it took the connection, as in a restart. No command was written.
+        guard getpeereid(fd, &uid, &gid) == 0,
               getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
               length == MemoryLayout<audit_token_t>.size,
-              proc_pidpath_audittoken(&token, &path, UInt32(path.count)) > 0,
+              proc_pidpath_audittoken(&token, &path, UInt32(path.count)) > 0 else { throw LinkError.absent }
+        guard uid == geteuid(),
               let directory = canonicalPath(executable.deletingLastPathComponent()),
               String(cString: path) == directory + "/helix-service" else {
             throw LinkError.peer

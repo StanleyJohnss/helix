@@ -1,4 +1,5 @@
 #if HELIX_UI_TESTING
+import AppIntents
 import AppKit
 import QuartzCore
 import SwiftUI
@@ -135,6 +136,37 @@ import WebKit
                     if step["card"] != nil, !HelixDaily.shared.open(step.string("card")) { throw Failure("Unknown daily card.") }
                     outcome = ["card": HelixDaily.shared.card.id, "shown": HelixDaily.shared.shown,
                                "waiting": HelixDaily.shared.tipWaiting]
+                case "action":
+                    // What Shortcuts does with a filled in action.
+                    let chat = try await HelixChatQuery().entities(for: [args.string("chat")]).first
+                    do {
+                        switch step.string("name") {
+                        case "start":
+                            var action = HelixStartChatIntent()
+                            action.message = args.string("message")
+                            action.project = try await HelixProjectQuery().entities(for: [args.string("project")]).first
+                            action.files = args.strings("files").map { IntentFile(fileURL: URL(fileURLWithPath: $0)) }
+                                + args.strings("contents").map { IntentFile(data: Data($0.utf8), filename: args.string("filename", "content.txt")) }
+                            outcome = ["chat": try await action.perform().value?.id ?? ""]
+                        case "reply":
+                            guard let chat else { throw Failure("Missing chat.") }
+                            var action = HelixChatResultIntent()
+                            action.chat = chat
+                            action.wait = args.flag("wait")
+                            outcome = ["text": try await action.perform().value ?? ""]
+                        case "open":
+                            guard let chat else { throw Failure("Missing chat.") }
+                            var action = HelixOpenChatIntent()
+                            action.chat = chat
+                            _ = try await action.perform()
+                            outcome = ["thread": session.threadID ?? ""]
+                        default:
+                            outcome = ["projects": try await HelixProjectQuery().suggestedEntities().map(\.name),
+                                       "chats": try await HelixChatQuery().suggestedEntities().map(\.id)]
+                        }
+                    } catch let error as HelixIntentError {
+                        outcome = ["error": String(localized: error.localizedStringResource)]
+                    } catch { outcome = ["error": error.localizedDescription] }
                 case "checkpoint":
                     try session.checkpoint(preflight: true)
                     try session.checkpoint(preflight: false)

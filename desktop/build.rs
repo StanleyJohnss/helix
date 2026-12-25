@@ -1,4 +1,8 @@
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn main() -> std::io::Result<()> {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -37,16 +41,26 @@ fn main() -> std::io::Result<()> {
     let map_path = out.join("outputs.json");
     let mut outputs = serde_json::json!({"":{"swift-dependencies":out.join("HelixUI.swiftdeps")}});
     let mut objects = Vec::new();
+    let mut constants = Vec::new();
     for path in &sources {
         let base = out.join(path.file_name().unwrap());
         let object = base.with_extension("o");
         outputs[path.to_str().unwrap()] = serde_json::json!({
             "object":object, "swift-dependencies":base.with_extension("swiftdeps"),
-            "dependencies":base.with_extension("d"),
+            "dependencies":base.with_extension("d"), "const-values":base.with_extension("swiftconstvalues"),
         });
+        constants.push(base.with_extension("swiftconstvalues"));
         objects.push(object);
     }
     fs::write(&map_path, serde_json::to_vec(&outputs)?)?;
+
+    // Shortcuts reads an app's actions from a file in its bundle. The compiler
+    // writes the literals of these types out, and Xcode's processor collects them.
+    let protocols = out.join("protocols.json");
+    fs::write(
+        &protocols,
+        r#"["AppIntent","AppEntity","EntityQuery","AppEnum","DynamicOptionsProvider"]"#,
+    )?;
 
     let target = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
         "aarch64" => "arm64-apple-macosx14.4",
@@ -69,8 +83,13 @@ fn main() -> std::io::Result<()> {
             "-enable-batch-mode",
             "-j",
             "4",
-            "-output-file-map",
+            "-emit-const-values",
+            "-Xfrontend",
+            "-const-gather-protocols-file",
+            "-Xfrontend",
         ])
+        .arg(&protocols)
+        .arg("-output-file-map")
         .arg(map_path);
     if env::var_os("CARGO_FEATURE_FIXTURE").is_some() {
         compiler.args(["-D", "HELIX_UI_TESTING"]);
@@ -78,13 +97,72 @@ fn main() -> std::io::Result<()> {
     if env::var("PROFILE").as_deref() == Ok("release") {
         compiler.arg("-O");
     }
-    let status = compiler.args(sources).status()?;
+    let status = compiler.args(&sources).status()?;
     assert!(status.success(), "Could not compile the Helix interface");
+    actions(&out, target, &sources, &constants)?;
     // Link the objects directly to retain hardened library validation with ad hoc signatures.
     println!("cargo::rustc-link-arg-bin=Helix=-Wl,-rpath,/usr/lib/swift");
     println!("cargo::rustc-link-arg-bin=Helix=-mmacosx-version-min=14.4");
     for object in objects {
         println!("cargo::rustc-link-arg-bin=Helix={}", object.display());
+    }
+    Ok(())
+}
+
+/// Describe the Shortcuts actions for `package.py`, next to the built programs.
+fn actions(
+    out: &Path,
+    target: &str,
+    sources: &[PathBuf],
+    constants: &[PathBuf],
+) -> std::io::Result<()> {
+    let list = |name: &str, paths: &[PathBuf]| {
+        let file = out.join(name);
+        let text: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+        fs::write(&file, text.join("\n")).map(|()| file)
+    };
+    let xcrun = |args: &[&str]| -> std::io::Result<String> {
+        let output = Command::new("xcrun").args(args).output()?;
+        assert!(output.status.success(), "xcrun {} failed", args.join(" "));
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    let compiler = PathBuf::from(xcrun(&["--find", "swiftc"])?);
+    let toolchain = compiler.ancestors().nth(3).unwrap();
+    let version = Command::new("xcrun")
+        .args(["xcodebuild", "-version"])
+        .output()?;
+    let version = String::from_utf8_lossy(&version.stdout).into_owned();
+    let xcode = version.split_whitespace().last().unwrap_or("0").to_owned();
+    // OUT_DIR is somewhere below <target>/<profile>/build. How deep depends on Cargo.
+    let build = out.ancestors().find(|path| path.ends_with("build"));
+    let folder = build.unwrap().with_file_name("HelixActions");
+    if folder.exists() {
+        fs::remove_dir_all(&folder)?;
+    }
+    fs::create_dir_all(&folder)?;
+    let result = Command::new("xcrun")
+        .args(["appintentsmetadataprocessor", "--force"])
+        .args(["--compile-time-extraction", "--deployment-aware-processing"])
+        .args(["--module-name", "HelixUI", "--platform-family", "macOS"])
+        .args(["--deployment-target", "14.4", "--target-triple", target])
+        .args(["--bundle-identifier", "org.helix.desktop"])
+        .args(["--xcode-version", &xcode])
+        .args(["--sdk-root", &xcrun(&["--show-sdk-path"])?])
+        .arg("--toolchain-dir")
+        .arg(toolchain)
+        .arg("--source-file-list")
+        .arg(list("sources.txt", sources)?)
+        .arg("--swift-const-vals-list")
+        .arg(list("constants.txt", constants)?)
+        .arg("--output")
+        .arg(&folder)
+        .output()?;
+    // The app works without its actions, so a Mac without this Xcode tool still builds it.
+    if !result.status.success() || !folder.join("Metadata.appintents").is_dir() {
+        let text = String::from_utf8_lossy(&result.stderr);
+        let reason = text.lines().last().unwrap_or("no details");
+        println!("cargo::warning=Helix is built without its Shortcuts actions: {reason}");
+        fs::remove_dir_all(&folder)?;
     }
     Ok(())
 }

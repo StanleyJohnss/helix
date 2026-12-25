@@ -63,6 +63,18 @@ As in the app, tasks edit a [working copy](../macos/UI/README.md#working-copies-
 - Terminal control characters are removed from printed answers.
 - Inside a Helix task the command can read chats but not start tasks. Astra has the `agent` tool for that.
 
+## Shortcuts actions
+
+The app adds three actions to the Shortcuts app ([Shortcuts.swift](../macos/UI/Shortcuts.swift)):
+
+- **Start Helix Chat** sends a message with optional files to a new chat, in a project or without one, and returns the chat at once. Content that an earlier step never saved goes to a temporary folder, which macOS clears after some days.
+- **Get Helix Chat Reply** returns the last finished reply. It can wait for the task. It fails when the task failed or waits for you, so a shortcut never continues with half an answer.
+- **Open Helix Chat** shows a chat in the window.
+
+The actions run in the interface and use the default model. macOS starts the interface when it is closed. macOS can end an action that waits very long, and a restart of Helix for an update ends it too. The task itself goes on, and a later **Get Helix Chat Reply** returns its answer.
+
+macOS reads the list of actions from `Contents/Resources/Metadata.appintents`. [build.rs](build.rs) creates it from the literals in the Swift source with `appintentsmetadataprocessor` from Xcode. If that tool is missing or fails, the build prints a warning and makes an app without actions. After installing Xcode, change a Swift source or run `cargo clean -p helix-desktop` to try again. After the fixture build, `/usr/bin/python3 -B macos/UI/Tests/check-actions.py` runs the Shortcuts actions.
+
 ## One-click updates
 
 To prepare an update without replacing even an inactive app, run
