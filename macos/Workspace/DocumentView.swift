@@ -161,7 +161,7 @@ struct HelixDocumentView: View {
     @ViewBuilder private var comments: some View {
         let open = tab.comments.filter { !$0.resolved }
         Menu {
-            if tab.comments.isEmpty { Text("Select something to comment on it.") }
+            if tab.comments.isEmpty { Text(tab.kind == .solid ? "Click a part to comment on it." : "Select something to comment on it.") }
             ForEach(tab.comments) { comment in
                 Button((comment.resolved ? "✓ " : "") + String(comment.text.prefix(60))) { self.open(comment) }
             }
@@ -283,6 +283,7 @@ struct HelixDocumentView: View {
         case .html:
             if tab.source { HelixSourceView(tab: tab).id(tab.id) }
             else { HelixLiveHTML(tab: tab, openLink: openLink).id(tab.id) }
+        case .solid: HelixSolidContainer(tab: tab, workspace: workspace).id(tab.id)
         case .other: HelixQuickLook(url: tab.url, revision: tab.revision).id(tab.id)
         case .artifact: EmptyView()
         }
@@ -325,7 +326,7 @@ struct HelixDocumentView: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(8)
             .id(comment.id)
-        } else if let selection = tab.selection, readable {
+        } else if let selection = tab.selection, readable, tab.kind != .solid {
             HelixAnchored(rect: selection.rect) {
                 HelixSelectionBar(ask: {
                     workspace.ask(HelixContext(path: tab.path, title: tab.name, at: selection.at, quote: selection.text),

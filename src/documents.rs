@@ -664,6 +664,8 @@ fn run(app: &Service, op: &str, args: &Value) -> Result<Value> {
         "solid" => solid::show(app, args),
         "check" => solid::check(app, args),
         "export" => solid::save(app, args),
+        "stress" => solid::strain(app, args),
+        "motion" => solid::motion(app, args),
         "recent" => recent(app),
         _ => bail!("Unknown service command"),
     }

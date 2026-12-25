@@ -25,7 +25,7 @@ edges: all, convex, concave, vertical, top, bottom, x, y, z, {"face": "lid.top"}
 Both solids and sketches, on "of" (a shape or list): union, difference (the first minus the rest), intersection, linear_pattern count step (count2 step2), circular_pattern count (angle, axis, center), repeat count var ("i" from 0), mirror across x|y|z (keep), scale by, move, use. Solids only: hull.
 Sketches: rect size r; circle r; slot length width; polygon points or sides with r or flats, round; path start steps [[x,y] | {to, through}]; text text size font align (size is the capital height); gear; offset by; round r (inner).
 
-joints: [{id, type: fixed|revolute|prismatic|free, parent, child, axis, origin (the child's place), limits [low, high], value, speed, follows: other joint, ratio}].
+joints: [{id, type: fixed|revolute|prismatic|free, parent, child, axis, origin (the child's place), limits [low, high], value, speed, friction (N mm for revolute, N for prismatic; without it a hinge falls shut), follows: other joint, ratio}].
 simulation: {"stress": [{"name", "part", "fixed": [region..], "loads": [{"at": region, "force": [x,y,z] in N}]}], "motion": {"seconds": 3, "gravity", "ground", "pushes": [{"part", "at", "impulse" in N s}]}}. A region is {"face": label}, {"box": [corner, corner]} or {"sphere": [x,y,z,r]} in the part's coordinates.
 
-Work: create or edit the file, run check, look at image, fix, then show. Printed parts that move or fit together need 0.2 to 0.4 mm between them; walls 1.2 mm or more; overhangs up to 45 degrees print without support.
+Work: create or edit the file, run check, simulate when it carries a load or moves, look at image, fix, then show. Printed parts that move or fit together need 0.2 to 0.4 mm between them; walls 1.2 mm or more; overhangs up to 45 degrees print without support.

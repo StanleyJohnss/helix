@@ -7,8 +7,10 @@ use helix_cad::{
     analyze::{self, Limits},
     export::{self, Bed, Fidelity},
     import,
+    motion::{self, World},
     picture::{self, Camera, Paint, Shot},
     shade::Shaded,
+    stress,
 };
 use serde_json::Map;
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -37,6 +39,7 @@ struct Entry {
     /// The newest scene and what it was built from.
     scene: Mutex<Option<(String, Arc<Scene>)>>,
     files: Mutex<VecDeque<HashSet<String>>>,
+    world: Mutex<Option<World>>,
 }
 
 #[derive(Default)]
@@ -341,6 +344,122 @@ pub fn save(app: &Service, args: &Value) -> Result<Value> {
     write(&path, &scene, args, to, true)
 }
 
+fn triple(args: &Value, name: &str) -> Result<[f64; 3]> {
+    serde_json::from_value(args[name].clone())
+        .with_context(|| format!("Expected {name} as [x, y, z]."))
+}
+
+impl Scene {
+    fn meshes(&self) -> Vec<helix_cad::Mesh> {
+        self.built.iter().map(|b| b.mesh.clone()).collect()
+    }
+
+    /// The case that `case` names or counts, the first one by default.
+    fn case(&self, case: &Value) -> Result<usize> {
+        let cases = &self.model.stress;
+        let known = || {
+            let names: Vec<_> = cases.iter().map(|c| c.name.as_str()).collect();
+            format!("Unknown stress case {case}. The model has: {}.", names.join(", "))
+        };
+        ensure!(
+            !cases.is_empty(),
+            "The model has no stress case. Add simulation.stress with what is fixed and the loads."
+        );
+        match case {
+            Value::Null => Ok(0),
+            Value::String(name) => cases.iter().position(|c| c.name == *name),
+            _ => (case.as_u64().map(|i| i as usize)).filter(|i| *i < cases.len()),
+        }
+        .with_context(known)
+    }
+
+    fn estimate(&self, case: usize) -> Result<stress::Estimate> {
+        let case = &self.model.stress[case];
+        let part = &self.model.parts[case.part];
+        stress::estimate(&self.built[case.part].mesh, &part.material, part.infill, case)
+    }
+}
+
+fn model_part(scene: &Scene, case: usize) -> usize {
+    scene.model.stress[case].part
+}
+
+fn brief(scene: &Scene, case: usize, found: &stress::Estimate) -> Value {
+    let case = &scene.model.stress[case];
+    json!({"case":case.name,"part":scene.model.parts[case.part].id,"safety":found.safety,
+        "peak":{"stress":found.peak.stress,"at":found.peak.at,"face":found.peak.face},
+        "deflection":found.deflection,"deflection_at":found.deflection_at,
+        "load":found.load,"cell":found.cell,"warnings":found.warnings,
+        "milliseconds":found.milliseconds})
+}
+
+/// `document.stress {path, case?, set?}`: a mesh that carries the stress and
+/// how far each point moves.
+pub fn strain(app: &Service, args: &Value) -> Result<Value> {
+    let (path, entry, scene) = wanted(app, args)?;
+    let case = scene.case(&args["case"])?;
+    let found = scene.estimate(case)?;
+    let extra: Vec<_> = (found.stress.iter().zip(&found.moved))
+        .map(|(stress, moved)| [*stress, moved[0] as f32, moved[1] as f32, moved[2] as f32])
+        .collect();
+    let packed = Shaded::new(&found.mesh).pack(&found.mesh, Some(&extra));
+    let mut files = Files::new(app, &path, &entry);
+    let mut out = brief(&scene, case, &found);
+    out["file"] = json!(files.add(&packed)?);
+    out["folder"] = json!(files.done());
+    Ok(out)
+}
+
+/// `document.motion {path, op, ...}`: `start` builds the simulation, `step`
+/// moves on by `seconds` with the hand at `to`, `push`, `grab` and `release`
+/// act on it. The file is read only at the start, so a step stays cheap.
+pub fn motion(app: &Service, args: &Value) -> Result<Value> {
+    let op = required(args, "op")?;
+    if op == "start" {
+        let (_, entry, scene) = wanted(app, args)?;
+        let meshes = scene.meshes();
+        let world = World::new(&scene.model, &meshes)?;
+        let steady = motion::stability(&scene.model, &meshes).ok();
+        let mut out = seen(&world);
+        out["notes"] = json!(world.notes);
+        out["stability"] = json!(steady);
+        *entry.world.lock() = Some(world);
+        return Ok(out);
+    }
+    let path = existing(app, None, required(args, "path")?)?;
+    let entry = app.documents.solids.entry(&store::path_id(&path));
+    let mut kept = entry.world.lock();
+    let world = kept.as_mut().context("Start the simulation first.")?;
+    let part = || -> Result<usize> {
+        // The viewer counts parts as `document.solid` lists them.
+        Ok(args["part"].as_u64().context("Expected a part number")? as usize)
+    };
+    match op {
+        "step" => {
+            if !args["to"].is_null() {
+                world.drag(triple(args, "to")?);
+            }
+            // A viewer that was away does not owe the whole pause.
+            let seconds = args["seconds"].as_f64().unwrap_or(0.0).clamp(0.0, 0.25);
+            world.step(seconds);
+        }
+        "push" => {
+            let (part, way) = (part()?, triple(args, "direction")?);
+            // As if tapped: 0.3 m/s for what is loose.
+            let much = 0.3 * world.mass(part)?;
+            world.push(part, triple(args, "at")?, way.map(|c| c * much))?;
+        }
+        "grab" => world.grab(part()?, triple(args, "at")?)?,
+        "release" => world.release(),
+        _ => bail!("Unknown motion op {op}. Use start, step, push, grab or release."),
+    }
+    Ok(seen(world))
+}
+
+fn seen(world: &World) -> Value {
+    json!({"poses":world.poses(),"values":world.values(),"moving":world.moving(),"time":world.time()})
+}
+
 /// What Astra asks about a model.
 pub struct Ask<'a> {
     pub app: &'a Service,
@@ -382,6 +501,62 @@ impl Ask<'_> {
         )
     }
 
+    /// Every stress case or the named one, whether it stands, and where moving
+    /// parts end up.
+    pub fn simulate(&self) -> Result<Value> {
+        let scene = self.scene()?;
+        let model = &scene.model;
+        let cases = match &self.args["case"] {
+            Value::Null => (0..model.stress.len()).collect(),
+            case => vec![scene.case(case)?],
+        };
+        let stress = (cases.into_iter())
+            .map(|case| {
+                let found = scene.estimate(case).with_context(|| model.stress[case].name.clone())?;
+                let mut out = brief(&scene, case, &found);
+                out.as_object_mut().expect("an object").remove("milliseconds");
+                Ok(out)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut out = json!({"stress":stress,
+            "note":"Linear estimates. Below a safety factor of 2 change the shape or the material."});
+        if !self.args["case"].is_null() {
+            return Ok(out);
+        }
+        let meshes = scene.meshes();
+        match motion::stability(model, &meshes) {
+            Ok(steady) => {
+                out["stability"] = json!({"mass_kg":steady.mass,"center":steady.center,
+                    "margin_mm":steady.margin,"tips_at_degrees":steady.angle,"toward":steady.toward,
+                    "impulse_ns":steady.impulse});
+            }
+            Err(error) => out["stability"] = json!({"error":format!("{error:#}")}),
+        }
+        let mut world = World::new(model, &meshes)?;
+        let start = world.poses();
+        let seconds = (self.args["seconds"].as_f64())
+            .unwrap_or(model.motion.seconds)
+            .clamp(0.0, 20.0);
+        let began = std::time::Instant::now();
+        while world.time() < seconds - 1e-6 && began.elapsed().as_secs() < 20 {
+            world.step(0.05_f64.min(seconds - world.time()));
+        }
+        let moved: Map<_, _> = (model.parts.iter().zip(start.iter().zip(world.poses())).enumerate())
+            .filter_map(|(i, (part, (a, b)))| {
+                let middle = scene.built[i].mesh.bounds().center();
+                let (a, b) = (a.point(middle), b.point(middle));
+                let far = helix_cad::mesh::norm(helix_cad::mesh::sub(a, b));
+                (far > 0.05).then(|| (part.id.clone(), json!({"by_mm":far,"center":b})))
+            })
+            .collect();
+        let joints: Map<_, _> = (model.joints.iter().zip(world.values()))
+            .map(|(joint, value)| (joint.id.clone(), json!(value)))
+            .collect();
+        out["motion"] = json!({"seconds":world.time(),"moved":moved,"joints":joints,
+            "moving":world.moving(),"notes":world.notes});
+        Ok(out)
+    }
+
     /// A PNG of the whole model or of the part that `at` names.
     pub fn picture(&self, at: Option<&Location>) -> Result<Vec<u8>> {
         let scene = self.scene()?;
@@ -416,6 +591,26 @@ impl Ask<'_> {
         let middle = scene.middle();
         let shots = (views.iter())
             .map(|view| match view.as_str() {
+                view if view == "stress" || view.starts_with("stress ") => {
+                    let name = view.strip_prefix("stress ").map(|name| json!(name.trim()));
+                    let case = scene.case(&name.unwrap_or(Value::Null))?;
+                    let found = scene.estimate(case)?;
+                    let part = model_part(&scene, case);
+                    // The surface has extra vertices, but the first ones are the part's own.
+                    let values = (scene.built.iter().enumerate())
+                        .map(|(i, b)| {
+                            let count = b.mesh.positions.len();
+                            if i == part { found.stress[..count].to_vec() } else { vec![0.0; count] }
+                        })
+                        .collect();
+                    let title = format!(
+                        "stress {}: {:.1} MPa, safety {:.1}",
+                        scene.model.stress[case].name, found.peak.stress, found.safety
+                    );
+                    let mut shot = Shot::new(&title, Camera::parse("iso").expect("a camera"));
+                    shot.paint = Paint::Heat { values, max: found.peak.stress, unit: "MPa".into() };
+                    Ok(shot)
+                }
                 "overhangs" => {
                     let camera = Camera::parse("30,-25").expect("a camera");
                     let mut shot = Shot::new("overhangs and thin walls, from below", camera);
@@ -429,7 +624,7 @@ impl Ask<'_> {
                 }
                 view => Shot::parse(view, middle).with_context(|| {
                     format!(
-                        "Unknown view {view:?}. Use {}, \"az,el\", \"section x=5\", exploded or overhangs.",
+                        "Unknown view {view:?}. Use {}, \"az,el\", \"section x=5\", exploded, overhangs or stress.",
                         Camera::NAMES.join(", ")
                     )
                 }),

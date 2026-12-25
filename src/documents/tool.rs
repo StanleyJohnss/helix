@@ -45,7 +45,8 @@ pub fn help(topic: &str) -> Value {
         "models":{
             "files":"Parametric .hcad models are text: create with content as a string, edit with {at:'param=wall',value:2.4} or {find,replace}. stl, 3mf, obj, glb, gltf and step are for looking, checking and exporting. Get help with {name:'document',topic:'hcad'} before you write a model.",
             "check":"{op:'check',path,set?}. Sizes, mass, overhangs, thin walls, gaps between parts and the parts list. set:{wall:3} tries values without writing them, also in image and export.",
-            "image":"{op:'image',path,at?,views?,set?}. Six views by default. at:'part=lid' shows one part, at:'view=right' one large view. views: iso, front, right, back, left, top, bottom, 'az,el', 'section x=5', exploded, overhangs.",
+            "simulate":"{op:'simulate',path,case?,seconds?,set?}. The .hcad file's stress cases (peak stress, safety factor, bending), whether the assembly stands and tips, and where moving parts end up. case names one stress case and skips the motion.",
+            "image":"{op:'image',path,at?,views?,set?}. Six views by default. at:'part=lid' shows one part, at:'view=right' one large view. views: iso, front, right, back, left, top, bottom, 'az,el', 'section x=5', exploded, overhangs, 'stress' or 'stress CASE'.",
             "export":"{op:'export',path,to,part?,replace?}. The extension of to picks stl, 3mf, step or glb.",
             "locations":"part=lid, part=lid&face=lid.top, param=wall, view=top"
         },
@@ -484,6 +485,14 @@ impl Call {
         Ok(out)
     }
 
+    fn simulate(&self, args: &Value) -> Result<Value> {
+        let path = self.path(args)?;
+        let mut out = self.solid(&path, args).simulate()?;
+        out["path"] = json!(path);
+        out["link"] = json!(link(&path, None));
+        Ok(out)
+    }
+
     fn export(&self, args: &Value) -> Result<Value> {
         let path = self.path(args)?;
         let to = resolve(&self.app, Some(&self.run.cwd), required(args, "to")?)?;
@@ -614,6 +623,7 @@ impl Call {
             "create" => self.create(args),
             "image" => self.image(args),
             "check" => self.check(args),
+            "simulate" => self.simulate(args),
             "export" => self.export(args),
             "comments" | "reply" => self.comments(args),
             "versions" => self.versions(args),
