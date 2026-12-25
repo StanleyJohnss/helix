@@ -535,19 +535,34 @@ import WebKit
         }
     }
 
+    /// Asks for the labels as a screen reader does. SwiftUI builds them for such
+    /// a client only, and an app may ask about itself without a permission.
+    /// The main thread answers, so ask from another one.
+    private nonisolated static func labels(in title: String) async -> [String] {
+        await withCheckedContinuation { done in
+            DispatchQueue.global().async {
+                func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+                    var value: CFTypeRef?
+                    return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+                }
+                var labels: [String] = []
+                func visit(_ element: AXUIElement, depth: Int) {
+                    guard depth < 24 else { return }
+                    if let label = read(element, kAXDescriptionAttribute) as? String, !label.isEmpty { labels.append(label) }
+                    for child in read(element, kAXChildrenAttribute) as? [AXUIElement] ?? [] { visit(child, depth: depth + 1) }
+                }
+                let windows = read(AXUIElementCreateApplication(getpid()), kAXWindowsAttribute) as? [AXUIElement] ?? []
+                for window in windows where read(window, kAXTitleAttribute) as? String == title { visit(window, depth: 0) }
+                done.resume(returning: labels)
+            }
+        }
+    }
+
     private static func inspect(_ session: HelixSession, _ window: NSWindow) async throws -> HelixObject {
         try await Task.sleep(for: .milliseconds(200))
         guard let view = window.contentView else { throw Failure("Window content is missing.") }
         view.layoutSubtreeIfNeeded()
-        var labels: [String] = []
-        var seen = Set<ObjectIdentifier>()
-        func visit(_ element: Any, depth: Int) {
-            guard let element = element as? NSAccessibilityProtocol, depth < 24,
-                  seen.insert(ObjectIdentifier(element)).inserted else { return }
-            if let label = element.accessibilityLabel(), !label.isEmpty { labels.append(label) }
-            for child in element.accessibilityChildren() ?? [] { visit(child, depth: depth + 1) }
-        }
-        visit(view, depth: 0)
+        let labels = await labels(in: window.title)
         let menus = NSApp.mainMenu?.items.flatMap { $0.submenu?.items.compactMap(\.title) ?? [] } ?? []
         let draft = session.threadID.map { session.draft($0) }
         let editor = draft.flatMap { current in
