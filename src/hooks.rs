@@ -2,7 +2,7 @@
 //! `~/.helix/hooks.json` only, and nothing runs without that file.
 use crate::*;
 use serde::Deserialize;
-use std::{io::ErrorKind, process::Stdio};
+use std::{fs, io::ErrorKind, process::Stdio};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const OUTPUT: usize = 16 * 1024;
@@ -666,7 +666,8 @@ mod tests {
             .unwrap();
         assert!(error.to_string().contains("longer than 1 seconds"));
         let stop = CancellationToken::new();
-        let (result, ()) = tokio::join!(execute(&hook(&slow, 60), &r.cwd, &input, &stop), async {
+        let slow = hook(&slow, 60);
+        let (result, ()) = tokio::join!(execute(&slow, &r.cwd, &input, &stop), async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             stop.cancel();
         });
