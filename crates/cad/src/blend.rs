@@ -324,6 +324,8 @@ pub struct Blend<'a> {
     pub size: f64,
     pub chamfer: bool,
     pub select: &'a [Select],
+    /// Only outer (true) or only inner edges, and none is fine.
+    pub only: Option<bool>,
 }
 
 fn show(p: V) -> String {
@@ -355,6 +357,7 @@ pub fn apply(body: &Body, how: &Blend, tolerance: f64) -> Result<Body> {
         .iter()
         .map(|e| {
             !e.smooth
+                && how.only.is_none_or(|convex| convex == e.convex)
                 && how
                     .select
                     .iter()
@@ -370,7 +373,7 @@ pub fn apply(body: &Body, how: &Blend, tolerance: f64) -> Result<Body> {
                     .fold(f64::MAX, f64::min)
             };
             if let Some(i) = (0..all.len())
-                .filter(|&i| !all[i].smooth)
+                .filter(|&i| !all[i].smooth && how.only.is_none_or(|c| c == all[i].convex))
                 .min_by(|&i, &j| away(&all[i]).total_cmp(&away(&all[j])))
             {
                 picked[i] = true;
@@ -400,6 +403,9 @@ pub fn apply(body: &Body, how: &Blend, tolerance: f64) -> Result<Body> {
         .filter(|(_, p)| **p)
         .map(|(e, _)| e)
         .collect();
+    if list.is_empty() && how.only.is_some() {
+        return Ok(body.clone());
+    }
     ensure!(
         !list.is_empty(),
         "No edges match for the {word}. The shape has {} edges. Faces: {}.",
@@ -817,6 +823,7 @@ mod tests {
                 size,
                 chamfer,
                 select: &select,
+                only: None,
             },
             T,
         )

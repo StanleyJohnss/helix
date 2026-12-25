@@ -373,7 +373,10 @@ impl Model {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         };
-        let scope = Scope { values, shapes };
+        let scope = Scope {
+            values,
+            shapes: shapes.into(),
+        };
         let top_level = Fields::new(&root, "model", &scope)?;
         let tolerance = top_level.num_or("tolerance", 0.02)?;
         ensure!(

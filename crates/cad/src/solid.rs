@@ -435,6 +435,36 @@ impl Body {
         Self::untagged(self.solid.minkowski_difference(&ball), label)
     }
 
+    /// The surface moved outwards by `t` everywhere, by a ball of facets.
+    pub fn grown(&self, t: f64, label: &str) -> Result<Self> {
+        let ball = Manifold::sphere(t, 16);
+        Self::untagged(self.solid.minkowski_sum(&ball), label)
+    }
+
+    /// The same body with `prefix.` before every label.
+    pub fn labelled(self, prefix: &str) -> Self {
+        self.retagged(|t| t.label = format!("{prefix}.{}", t.label).into())
+    }
+
+    /// The same body with its curved surfaces taken as the facets they are.
+    pub fn faceted(self) -> Self {
+        self.retagged(|t| {
+            if !matches!(t.surface, Surface::Plane { .. }) {
+                t.surface = Surface::Faceted;
+            }
+        })
+    }
+
+    fn retagged(mut self, change: impl Fn(&mut Tag)) -> Self {
+        let tags = self.tags.iter().map(|(id, tags)| {
+            let mut tags = tags.as_ref().clone();
+            tags.iter_mut().for_each(&change);
+            (*id, Arc::new(tags))
+        });
+        self.tags = Arc::new(tags.collect());
+        self
+    }
+
     /// A new primitive from a mesh without exact surfaces.
     fn untagged(solid: Manifold, label: &str) -> Result<Self> {
         let gl = solid.get_mesh_gl64(-1);

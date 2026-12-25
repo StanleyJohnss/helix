@@ -66,7 +66,7 @@ impl Loop {
         if i + 1 == self.points.len() { 0 } else { i + 1 }
     }
 
-    fn push(&mut self, point: P, curve: Curve) {
+    pub(crate) fn push(&mut self, point: P, curve: Curve) {
         self.points.push(point);
         self.curves.push(curve);
     }
@@ -74,7 +74,7 @@ impl Loop {
     /// From the last point's place `from` along the circle to `to`, which is
     /// left for the next push. Samples sit at fixed angles of the circle, so
     /// two arcs of one circle share their vertices.
-    fn arc(&mut self, center: P, r: f64, from: P, to: P, left: bool, tolerance: f64) {
+    pub(crate) fn arc(&mut self, center: P, r: f64, from: P, to: P, left: bool, tolerance: f64) {
         let curve = Curve::Arc { center, r };
         let step = 360.0 / segments(r, tolerance) as f64;
         let start = degrees(center, from);
@@ -110,7 +110,7 @@ impl Loop {
             .sum()
     }
 
-    fn reversed(&self) -> Self {
+    pub(crate) fn reversed(&self) -> Self {
         let mut curves = self.curves.clone();
         curves.reverse();
         // The curve that led to the first point now leads away from it.
@@ -257,7 +257,7 @@ impl Sketch {
     }
 
     /// Drops repeated points and loops that enclose nothing.
-    fn tidy(mut self) -> Self {
+    pub(crate) fn tidy(mut self) -> Self {
         for l in &mut self.loops {
             let mut i = 0;
             while l.points.len() > 1 && i < l.points.len() {
@@ -359,7 +359,7 @@ impl Sketch {
     }
 
     /// Overlapping loops merged and crossings resolved.
-    fn resolved(&self) -> Result<Self> {
+    pub(crate) fn resolved(&self) -> Result<Self> {
         recover(&self.section(), &[self])
     }
 

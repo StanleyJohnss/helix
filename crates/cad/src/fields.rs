@@ -4,16 +4,16 @@
 use crate::expr;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 /// Coordinates and sizes beyond this (100 m) are refused.
 pub const REACH: f64 = 100_000.0;
 
 /// What expressions and references can see.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Scope {
     pub values: BTreeMap<String, f64>,
-    pub shapes: BTreeMap<String, Value>,
+    pub shapes: Arc<BTreeMap<String, Value>>,
 }
 
 impl Scope {
