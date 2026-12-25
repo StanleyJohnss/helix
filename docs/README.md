@@ -13,6 +13,7 @@
 | Read pages, work with mail or control a Mac | [Browser and Mac](../macos/Browser/README.md) · [Gmail](../crates/gmail/README.md) |
 | Create or export a visualization | [Interactive replies](../macos/Artifacts/README.md) |
 | Schedule work and manage background access | [Scheduled tasks](../macos/Planner/README.md) · [Login and wake](../macos/System/README.md) |
+| Start tasks and read answers in Terminal | [The helix command](../desktop/README.md#the-helix-command) |
 | Install, update or recover the app | [Desktop guide](../desktop/README.md) · [Update verification](../crates/updater/README.md) |
 
 ## Design and implementation

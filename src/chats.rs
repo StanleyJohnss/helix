@@ -60,6 +60,28 @@ pub fn create(db: &Connection, scope: &Value, title: &str) -> Result<Value> {
     get(db, &id)
 }
 
+/// The latest task of a chat in a few fields, for callers without a window.
+/// The answer is the last finished assistant message of the lead agent.
+pub fn result(db: &Connection, thread: &str) -> Result<Value> {
+    one(
+        db,
+        "SELECT json_object('thread',t.id,'title',t.title,'run',r.id,'revision',r.revision,'account',r.account,'status',coalesce(r.status,'idle'),
+          'error',r.error,'wake_at',iif(r.status='waiting',r.wake_at,NULL),
+          'text',(SELECT e.text FROM events e WHERE e.run=r.id AND e.kind='assistant'
+                  AND json_extract(e.data,'$.streaming') IS NOT 1 ORDER BY e.id DESC LIMIT 1),
+          'questions',json((SELECT json_group_array(json_extract(item.value,'$.title'))
+              FROM questions q JOIN runs a ON a.id=q.run JOIN json_each(q.items) item
+              WHERE a.thread=t.id AND q.status='open')),
+          'approvals',(SELECT count(*) FROM approvals p JOIN runs a ON a.id=p.run
+              WHERE a.thread=t.id AND p.status='pending'))
+         FROM threads t LEFT JOIN runs r ON r.rowid=(
+             SELECT rowid FROM runs WHERE thread=t.id AND parent IS NULL ORDER BY rowid DESC LIMIT 1
+         ) WHERE t.id=?",
+        [thread],
+    )
+    .context("Chat no longer exists")
+}
+
 /// A manual name always wins, even when the first response is still arriving.
 pub fn rename(db: &Connection, args: &Value) -> Result<Value> {
     let id = required(args, "thread")?;

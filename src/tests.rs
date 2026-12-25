@@ -38,6 +38,44 @@ pub(super) fn agent_tools(lead: &Run) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn a_result_reports_the_last_reply_and_what_waits_for_the_owner() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    let args = json!({"thread":run.thread});
+    app.transaction(|db| {
+        event(db, &run.id, "assistant", "First reply", json!({}))?;
+        event(
+            db,
+            &run.id,
+            "assistant",
+            "Half a rep",
+            json!({"streaming":true}),
+        )?;
+        store::ask(db, &run, &json!([{"id":"scope","title":"Which period?"}]))?;
+        Ok(())
+    })?;
+    let result = commands::handle(&app, "thread.result", &args, &uuid()).await?;
+    assert_eq!(result["run"], json!(run.id));
+    assert_eq!(result["status"], "running");
+    assert_eq!(result["text"], "First reply");
+    assert_eq!(result["questions"], json!(["Which period?"]));
+    assert_eq!(result["approvals"], 0);
+
+    let empty = commands::handle(&app, "thread.create", &json!({"project":null}), &uuid()).await?;
+    let result = commands::handle(
+        &app,
+        "thread.result",
+        &json!({"thread":empty["id"]}),
+        &uuid(),
+    )
+    .await?;
+    assert_eq!(result["status"], "idle");
+    assert_eq!(result["text"], Value::Null);
+    let missing = commands::handle(&app, "thread.result", &json!({"thread":uuid()}), &uuid()).await;
+    assert_eq!(missing.unwrap_err().to_string(), "Chat no longer exists");
+    Ok(())
+}
+
+#[tokio::test]
 async fn manual_compaction_revises_only_the_displayed_context_once() -> Result<()> {
     let (_tmp, app, run) = setup().await?;
     app.transaction(|db| {
