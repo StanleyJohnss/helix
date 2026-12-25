@@ -280,7 +280,12 @@ struct HelixWindow: View {
                 }
             }
             Spacer(minLength: 0)
-            if browser.hasControl {
+            if browser.agentTab != nil {
+                HelixIconButton("eye", "Watch Browser", action: browser.watchBrowser)
+            }
+            if browser.paused {
+                Button("Resume Control", action: browser.resume).buttonStyle(.helixSoft)
+            } else if browser.hasControl {
                 Button("Take Control") { browser.handoff() }
                     .buttonStyle(.helixPrimary)
                     .help("Stop automated input and take control of the window")

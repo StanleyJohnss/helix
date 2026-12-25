@@ -440,11 +440,21 @@ struct BrowserChecks {
         let observer = NotificationCenter.default.publisher(for: .init("HelixRevealBrowserPanel"), object: broker)
             .sink { _ in requestedActivation = true }
         defer { observer.cancel() }
+        let draftEditor = NSTextField(string: "Unsent")
+        window.contentView?.addSubview(draftEditor)
+        try require(window.makeFirstResponder(draftEditor), "The draft did not get focus")
+        let draftResponder = window.firstResponder
         let first = await run("open", ["url": root + "/redirect"])
+        try require(!broker.isPresented && window.firstResponder === draftResponder,
+                    "Opening a task page displaced the draft or opened the panel")
         try require(first["ok"] as? Bool == true, first["error"] as? String ?? "The browser did not open the first tab")
-        try require(first["origin"] as? String == broker.current?.origin && broker.current?.origin != root,
+        try require(first["origin"] as? String == broker.agentTab?.origin && broker.agentTab?.origin != root,
                     "A redirect must expose the destination site")
-        try require(await attached(broker.current), "The browser escaped the main window")
+        guard let viewer = broker.agentTab?.web.window, viewer !== window, !viewer.isVisible,
+              !viewer.isKeyWindow, broker.agentTab?.pointer?.window === viewer else {
+            throw HelixBrowserError("A task page should start in its own hidden window")
+        }
+        viewer.ignoresMouseEvents = true
         let target = ["tab": first["tab"] as! String]
         func scriptResult(_ script: String, args: [String: Any] = [:]) async throws -> Any {
             let value = await run("js", ["tab": target["tab"]!, "script": script, "args": args])
@@ -486,7 +496,8 @@ struct BrowserChecks {
                 if moving || i == 0 {
                     _ = try await scriptResult("""
                         document.querySelector('#mark').style.left = args.x + 'px';
-                        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+                        // A hidden WebKit view can suspend animation frames.
+                        // The snapshot itself must reflect the latest paint.
                         return true;
                         """, args: ["x": x])
                 }
@@ -510,6 +521,32 @@ struct BrowserChecks {
         }
         _ = try await scriptResult("document.querySelector('#mark').remove(); return true;")
         #endif
+        // Render a surface that has no action ID and records real page input.
+        _ = try await scriptResult("""
+            const board = document.createElement("canvas");
+            board.id = "board";
+            board.style = "position:fixed;left:40px;top:65px;width:270px;height:110px;z-index:5";
+            document.body.append(board);
+            window.touches = [];
+            for (const type of ["pointerdown", "pointermove", "pointerup", "click"]) {
+                board.addEventListener(type, e => {
+                    if (e.isTrusted) touches.push([type, e.clientX, e.clientY].join(":"));
+                });
+            }
+            """)
+        let coordinate = await run("click", ["tab": target["tab"]!, "x": 71, "y": 98, "element": NSNull()])
+        let pressed = try await scriptResult("return touches.includes('click:71:98');")
+        try require(coordinate["posted"] as? Bool == true && pressed as? Bool == true &&
+                    !viewer.isVisible && window.firstResponder === draftResponder, "A background click missed the canvas")
+        let path = [["x": 50, "y": 80], ["x": 100, "y": 90], ["x": 160, "y": 150]]
+        let dragged = await run("drag", ["tab": target["tab"]!, "path": path])
+        let dragEvents = try await scriptResult("""
+            document.querySelector("#board").remove();
+            return touches.includes("pointerdown:50:80") && touches.includes("pointermove:100:90")
+                && touches.includes("pointerup:160:150");
+            """)
+        try require(dragged["posted"] as? Bool == true && dragEvents as? Bool == true,
+                    "An in-page drag lost the start, intermediate point or release")
         let draft = await run("read", target)
         guard let fields = draft["elements"] as? [[String: Any]],
               let initial = fields.first(where: { $0["label"] as? String == "Name" })?["id"] as? String else {
@@ -523,7 +560,7 @@ struct BrowserChecks {
         try require(page as? String == "Harbor", "The async script did not receive its arguments")
         let stale = await run("key", target.merging(["key": "enter", "element": initial]) { old, _ in old })
         try require(stale["ok"] as? Bool == false, "JavaScript left stale page handles usable")
-        guard let web = broker.current?.web, window.makeFirstResponder(web) else {
+        guard let web = broker.agentTab?.web, viewer.makeFirstResponder(web) else {
             throw HelixBrowserError("Browser key target is unavailable")
         }
         let escaped = await run("key", ["tab": target["tab"]!, "key": "escape",
@@ -543,18 +580,18 @@ struct BrowserChecks {
         try require(failed["outcome_unknown"] as? Bool == true &&
                     (failed["error"] as? String)?.contains("fixture failed") == true,
                     "An exception after script dispatch was reported as a rejected action")
-        let visible = await run("read", target)
-        try require(visible["ok"] as? Bool == true, "The visible tab did not load")
-        guard let controls = visible["elements"] as? [[String: Any]],
+        let loaded = await run("read", target)
+        try require(loaded["ok"] as? Bool == true, "The task tab did not load")
+        guard let controls = loaded["elements"] as? [[String: Any]],
               let popup = controls.first(where: { $0["label"] as? String == "Popup" })?["id"] as? String
             else { throw HelixBrowserError("Fixture popup control missing") }
         let second = await run("click", target.merging(["element": popup]) { first, _ in first })
         for _ in 0..<100 {
-            if broker.tabs.count == 2 && broker.current?.address.hasSuffix("/dialog") == true { break }
+            if broker.agentTabs.count == 2 && broker.agentTab?.address.hasSuffix("/dialog") == true { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        try require(second["ok"] as? Bool == true && broker.tabs.count == 2 &&
-                    broker.current?.address.hasSuffix("/dialog") == true, "The linked popup did not open in a new tab")
+        try require(second["ok"] as? Bool == true && broker.agentTabs.count == 2 &&
+                    broker.agentTab?.address.hasSuffix("/dialog") == true, "The linked popup did not open in a new tab")
         try require(await run("read", target)["ok"] as? Bool == false, "Cross-tab input accepted")
         try require(await run("select", target, caller: "unrelated")["ok"] as? Bool == false, "Other task selected a tab")
         let child = await run("open", ["url": root + "/login"], caller: "child")
@@ -569,10 +606,14 @@ struct BrowserChecks {
         try require(await run("read", target)["ok"] as? Bool == true, "Selection did not restore the page")
         let probe = PickerProbe()
         let last = await run("read", target)
-        guard let tab = broker.current, let rows = last["elements"] as? [[String: Any]],
+        guard let tab = broker.agentTab, let rows = last["elements"] as? [[String: Any]],
               let control = rows.first(where: { $0["label"] as? String == "Attachment" })?["id"] as? String
         else { throw HelixBrowserError("Fixture attachment control missing") }
         tab.web.uiDelegate = probe
+        let blocked = await run("upload", target.merging(["element": control]) { first, _ in first })
+        try require(blocked["requires_user"] as? Bool == true && !probe.requested && !viewer.isVisible,
+                    "An unseen file request opened a picker or brought the window forward")
+        viewer.orderBack(nil)
         let result = await run("upload", target.merging(["element":control]) { original, _ in original })
         for _ in 0..<50 {
             if probe.requested { break }
@@ -580,42 +621,45 @@ struct BrowserChecks {
         }
         try require(result["ok"] as? Bool == true && probe.requested, "WebKit did not request a user file picker")
         tab.web.uiDelegate = tab
-        broker.hideBrowser()
-        try require(!broker.isPresented && !broker.paused && broker.owner == nil,
-                    "Hiding the panel must release the task without setting a manual pause")
-        try require(await run("read", target)["ok"] as? Bool == false, "A hidden browser accepted input")
-        try require(await run("select", target)["ok"] as? Bool == true, "Selecting a tab could not restore the panel")
-        try require(await attached(tab) && broker.current === tab && broker.tabs.count == 2,
-                    "Reopening the panel lost the selected tab")
-        try require(await run("read", target)["ok"] as? Bool == true, "Visible tab did not resume")
+        viewer.performClose(nil)
+        try require(!viewer.isVisible && !broker.paused && broker.hasControl,
+                    "Closing the viewer stopped the task")
+        let status = await run("status", target)
+        try require(status["visible"] as? Bool == false && status["selected"] as? Bool == true,
+                    "The task confused the selected tab with a visible window")
+        let hiddenRead = await run("read", target)
+        try require(hiddenRead["ok"] as? Bool == true && !viewer.isVisible,
+                    "Working in a hidden tab revealed the browser")
+        try require(window.firstResponder === draftResponder, "A page took focus away from the draft")
+        viewer.orderBack(nil)
         // Send events only inside this fixture process and its disposable window.
         func key(_ code: UInt16, _ text: String, modifiers: NSEvent.ModifierFlags = []) throws {
             guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: viewer.windowNumber,
                 context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
             else { throw HelixBrowserError("Could not create a local keyboard event") }
             NSApp.sendEvent(event)
         }
-        try require(window.makeFirstResponder(tab.web), "The browser did not accept focus")
+        try require(viewer.makeFirstResponder(tab.web), "The browser did not accept focus")
         try key(47, ".", modifiers: .command)
         try require(broker.hasControl && !broker.paused, "The browser took over Command-period")
         try key(53, "\u{1b}")
         try require(broker.paused && !broker.hasControl, "Escape did not stop browser control")
         broker.resume()
         try require(await run("read", target)["ok"] as? Bool == true, "Browser did not resume after Escape")
-        func click(_ point: NSPoint) throws {
+        func click(_ point: NSPoint, in targetWindow: NSWindow) throws {
             for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                 guard let event = NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: targetWindow.windowNumber,
                     context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else {
                     throw HelixBrowserError("Could not create a local fixture event")
                 }
                 NSApp.sendEvent(event)
             }
         }
-        try click(NSPoint(x: 15, y: 30))
+        try click(NSPoint(x: 15, y: 30), in: window)
         try require(!broker.paused, "A click outside the browser interrupted control")
-        try click(tab.web.convert(NSPoint(x: 80, y: 160), to: nil))
+        try click(tab.web.convert(NSPoint(x: 80, y: 160), to: nil), in: viewer)
         try require(broker.paused && broker.owner == nil, "Clicking in the web view did not return manual control")
         try require(await run("select", target)["ok"] as? Bool == false, "Manual takeover did not stop tab changes")
         broker.resume()
@@ -639,15 +683,15 @@ struct BrowserChecks {
                     "A handoff left a browser script waiting")
         broker.resume()
         window.orderOut(nil)
-        let before = broker.tabs.map(\.id)
+        viewer.orderOut(nil)
         let hidden = await run("open", ["url": root + "/hidden"])
-        try require(hidden["ok"] as? Bool == false && broker.current === tab &&
-                    broker.tabs.map(\.id) == before && !broker.paused,
-                    "Opening a hidden browser leaked a new tab, changed selection or paused controls")
+        try require(hidden["ok"] as? Bool == true && broker.agentTab?.web.window === viewer &&
+                    !viewer.isVisible && !window.isVisible && !broker.paused && broker.current == nil,
+                    "Opening a hidden page activated a window or displaced a manual tab")
         try require(!requestedActivation, "An agent tried to bring Helix to the front")
         await broker.clearProfile()
-        try require(broker.tabs.isEmpty && broker.current == nil && !broker.isPresented, "Clearing left browser tabs behind")
-        print("Verified live — native keys, async page scripts, cancellation, tab ownership and manual control")
+        try require(broker.agentTabs.isEmpty && broker.agentTab == nil && viewer.contentView == nil && !broker.isPresented, "Clearing left browser tabs behind")
+        print("Verified live — background clicks, drags, keys, scripts, cancellation, tab ownership and manual control")
     }
 
     @MainActor

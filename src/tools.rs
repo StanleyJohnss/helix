@@ -73,7 +73,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix browser: {surface:'browser',action:'open',url} returns tab. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app. Pass surface and tab or bundle to read, then click/type with fresh IDs. Helix js takes script. Also key and snapshot. In Code Mode use screen(args) for dependent steps. It throws on failure. Verify changes before retrying.",
+            "Helix background browser: {surface:'browser',action:'open',url} returns tab. Also key, snapshot, click x,y, drag path, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app. Pass surface and tab or bundle to read, then click/type with fresh IDs. Code Mode screen(args) throws on failure. Verify changes before retrying.",
             json!({"surface":text,"action":text,"tab":text,"bundle":text}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
@@ -157,6 +157,7 @@ fn screen_title(surface: &str, action: &str) -> &'static str {
         ("personal", "status" | "disconnect") => "Shared Chrome",
         (_, "open") => "Open a page",
         (_, "click") => "Click in a page",
+        ("browser", "drag") => "Drag on a page",
         (_, "type") => "Type in a page",
         (_, "key") => "Press a key",
         (_, "scroll") => "Scroll a page",
@@ -1181,6 +1182,7 @@ async fn screen(
         action,
         "type"
             | "click"
+            | "drag"
             | "upload"
             | "close"
             | "open"

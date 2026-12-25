@@ -77,7 +77,7 @@ enum HelixStepKind: String, CaseIterable {
         let mac = surface == "mac" || (surface.isEmpty && title.hasPrefix("Mac"))
         switch action {
         case "open": return .pageOpen
-        case "click": return .pageClick
+        case "click", "drag": return .pageClick
         case "type": return .pageType
         case "key": return .pageKey
         case "scroll": return .pageScroll

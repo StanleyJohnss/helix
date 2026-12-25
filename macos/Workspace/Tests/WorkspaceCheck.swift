@@ -395,7 +395,10 @@ private struct Failure: LocalizedError {
         try require(broker.workspace.selected == nil, "selecting a web tab brings it up")
         broker.workspace.select(document)
         let second = broker.add(nil, owner: "agent")
-        try require(broker.workspace.selected == nil && broker.current === second, "an agent's new tab comes up")
+        try require(broker.workspace.selected === document && broker.current === web && broker.agentTab === second,
+                    "an agent tab displaced the open document")
+        broker.close(second)
+        broker.select(web)
 
         func show(_ extra: [String: Any]) async -> [String: Any] {
             var request: [String: Any] = ["surface": "workspace", "action": "show", "thread": "t1"]
