@@ -91,7 +91,8 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     } else {
         Ok(Vec::new())
     };
-    let value = app.transaction(|db| {
+    let attached = files.as_ref().is_ok_and(|files| !files.is_empty());
+    let committed = app.transaction(|db| {
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
             if cmd == "instructions.set" {
@@ -212,7 +213,17 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             db.execute("INSERT INTO receipts VALUES(?,?,?)", params![id, key, receipt.to_string()])?;
         }
         Ok(result)
-    })?;
+    });
+    // A transaction that failed may have left an archive copy that no row owns.
+    // Copies still being written keep their tickets locked, and nothing else
+    // is inside a transaction while the database is locked here.
+    if attached
+        && committed.is_err()
+        && let Err(e) = helix_memory::collect(&app.db.lock(), &app.root)
+    {
+        eprintln!("Unable to remove unsent attachments: {e}");
+    }
+    let value = committed?;
     for run in cancel {
         app.cancel_tasks(&run);
     }

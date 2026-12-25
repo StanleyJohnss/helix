@@ -390,6 +390,25 @@ mod tests {
         commands::handle(&app, "followup.retract", &retract, &uuid()).await?;
         assert_eq!(count(&app, "evidence")?, before);
 
+        // A command whose transaction fails removes its copy at once, whether
+        // the message was to wait or to start a run.
+        let refuse = "CREATE TEMP TRIGGER refuse BEFORE INSERT ON receipts
+                      BEGIN SELECT RAISE(ABORT,'No room'); END";
+        app.db.lock().execute(refuse, [])?;
+        // A new chat cannot read the first one's folder.
+        let outside = tempfile::tempdir()?;
+        let own = outside.path().canonicalize()?.join("clip.mp4");
+        std::fs::write(&own, &body)?;
+        let new = json!({"thread":uuid(),"account":r.account,"text":"","files":[own]});
+        for (cmd, sent) in [("followup.queue", &a), ("chat.start", &new)] {
+            let error = commands::handle(&app, cmd, sent, &uuid())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("No room"), "{error:#}");
+            assert_eq!(count(&app, "evidence")?, before, "{cmd}");
+        }
+        app.db.lock().execute("DROP TRIGGER refuse", [])?;
+
         // A command that does not commit leaves nothing after recovery.
         let loaded = uploads::prepare(&app, &a).await;
         let rolled_back = app.transaction(|db| -> Result<()> {
