@@ -306,7 +306,11 @@ pub fn event_once(
     data: Value,
     source: Option<&str>,
 ) -> Result<()> {
-    db.execute("INSERT INTO events(run,kind,at,revision,text,data,source) SELECT id,?,?,revision,?,?,? FROM runs WHERE id=? ON CONFLICT(run,source) DO NOTHING", params![kind, now(), text, data.to_string(), source, run])?;
+    db.prepare_cached(
+        "INSERT INTO events(run,kind,at,revision,text,data,source)
+         SELECT id,?,?,revision,?,?,? FROM runs WHERE id=? ON CONFLICT(run,source) DO NOTHING",
+    )?
+    .execute(params![kind, now(), text, data.to_string(), source, run])?;
     Ok(())
 }
 
@@ -424,19 +428,17 @@ impl Run {
         self.project.starts_with("chat:")
     }
     pub fn check(&self, db: &Connection) -> Result<()> {
-        ensure!(
-            db.query_row(
+        let current: bool = db
+            .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM runs r JOIN runs owner ON r.root_run=owner.id
                  WHERE r.id=?1 AND r.revision=?2 AND owner.status IN ('running','ready','waiting')
                    AND ((?3 IS NULL AND r.status='running')
                      OR (r.status IN ('running','waiting','ready') AND EXISTS(
                         SELECT 1 FROM jobs j WHERE j.id=?3 AND j.run=r.id
                           AND j.revision=r.revision AND j.status='running'))))",
-                params![self.id, self.revision, self.job],
-                |r| r.get::<_, bool>(0)
-            )?,
-            "Task is no longer current"
-        );
+            )?
+            .query_row(params![self.id, self.revision, self.job], |r| r.get(0))?;
+        ensure!(current, "Task is no longer current");
         ensure!(
             !self.scheduled || helix_calendar::assigned(db, &self.root_run)?,
             "Schedule changed"
