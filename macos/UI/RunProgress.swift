@@ -12,7 +12,6 @@ struct HelixRunProgress {
         if ["command", "tool", "agent", "search"].contains(stage) {
             return Self(label: "Working", detail: action(run, history: history()))
         }
-        if !background.isEmpty { return Self(label: "Working", detail: background) }
         if stage == "streaming" {
             let message = history().last {
                 $0.string("run") == run.recordID && ["assistant", "commentary"].contains($0.string("kind"))
@@ -20,8 +19,10 @@ struct HelixRunProgress {
             }
             return Self(label: message?.string("kind") == "commentary" ? "Writing an update" : "Writing a reply")
         }
-        // Preparation and the first-token gap have no public reasoning text.
-        return Self(label: "Thinking")
+        // The model is thinking between tools and before its first token. Work
+        // in the background names itself only while the model is not.
+        if stage != "thinking" && !background.isEmpty { return Self(label: "Working", detail: background) }
+        return Self(label: "Thinking", detail: background)
     }
 
     // Code Mode can call more tools. A nested receipt returns the display
