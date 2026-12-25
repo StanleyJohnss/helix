@@ -290,6 +290,44 @@ struct MarkdownSegment {
     }
 }
 
+/// A finished answer is read once, so that leaving a chat and coming back
+/// does not parse and convert it again. Bounded by the bytes of the answers.
+@MainActor final class MarkdownParsed {
+    private static let cache: NSCache<NSString, MarkdownParsed> = {
+        let cache = NSCache<NSString, MarkdownParsed>()
+        cache.totalCostLimit = 1_000_000
+        return cache
+    }()
+
+    let blocks: [MarkdownBlock]
+    private var segments: [Int: [MarkdownSegment]] = [:]
+
+    private init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
+
+    static func of(_ text: String, sources: [MarkdownSource]) -> MarkdownParsed {
+        var key = text
+        for source in sources { key += "\u{0}\(source.url.absoluteString) \(source.start) \(source.end) \(source.title)" }
+        if let known = cache.object(forKey: key as NSString) { return known }
+        let parsed = MarkdownParsed(HelixPerf.time("parse", bytes: text.utf8.count) {
+            HelixMarkdown.parse(text, sources: sources)
+        })
+        cache.setObject(parsed, forKey: key as NSString, cost: key.utf8.count)
+        return parsed
+    }
+
+    func segments(type: HelixTypography, commentary: Bool, memo: MarkdownNativeMemo) -> [MarkdownSegment] {
+        var hasher = Hasher()
+        hasher.combine(type)
+        hasher.combine(commentary)
+        hasher.combine(HelixStyle.current.id)
+        let key = hasher.finalize()
+        if let known = segments[key] { return known }
+        let made = memo.segments(blocks, type: type, commentary: commentary)
+        segments[key] = made
+        return made
+    }
+}
+
 /// Selectable text that is as tall as its layout at the width it is given.
 final class MarkdownTextView: NSTextView, NSTextViewDelegate {
     /// Where the window sends a clicked link.

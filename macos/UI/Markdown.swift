@@ -51,10 +51,11 @@ private struct MarkdownAnswer: View, Equatable {
     }
 
     var body: some View {
-        let blocks = HelixPerf.time("parse", bytes: text.utf8.count) {
-            stream.blocks(text, sources: sources, streaming: streaming)
+        let parsed = streaming ? nil : MarkdownParsed.of(text, sources: sources)
+        let blocks = parsed?.blocks ?? HelixPerf.time("parse", bytes: text.utf8.count) {
+            stream.blocks(text, sources: sources, streaming: true)
         }
-        let groups = groups(blocks)
+        let groups = groups(blocks, parsed: parsed)
         let after = shelf == nil ? [] : groups.reversed().reduce(into: [CGFloat(0)]) { $0.append($0.last! + $1.height) }
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
@@ -112,10 +113,12 @@ private struct MarkdownAnswer: View, Equatable {
     // Group the overflow so a pointer hit test need only visit the group
     // under the cursor. Keep the leading page and interactive blocks inline.
     // Only extend the last run so streaming preserves IDs and selections.
-    private func groups(_ blocks: [MarkdownBlock]) -> [SectionGroup] {
+    private func groups(_ blocks: [MarkdownBlock], parsed: MarkdownParsed?) -> [SectionGroup] {
         // VoiceOver keeps the SwiftUI text, one element for each block.
         if nativeText && !voiceOver {
-            return memo.segments(blocks, type: type, commentary: commentary).map { segment in
+            let segments = parsed?.segments(type: type, commentary: commentary, memo: memo)
+                ?? memo.segments(blocks, type: type, commentary: commentary)
+            return segments.map { segment in
                 let index = segment.blocks.lowerBound
                 if segment.text != nil { return SectionGroup(id: index, hosted: false, sections: [], native: segment) }
                 let drawn = !streaming || index < blocks.count - 1
