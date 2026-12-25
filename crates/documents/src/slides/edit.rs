@@ -427,9 +427,9 @@ fn reorder(
         .child("p:sldIdLst")
         .context("The presentation has no slide list.")?;
     let entry = |n: usize| {
-        let id = &deck.slides[n - 1].id;
+        let slide = &deck.slides[n - 1];
         list.all("p:sldId")
-            .find(|s| s.attr("id") == Some(id))
+            .find(|s| s.attr("id") == Some(&slide.id) && s.attr("r:id") == Some(&slide.rid))
             .context("No such slide")
     };
     let mut edits: Vec<Splice> = Vec::new();

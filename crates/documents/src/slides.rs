@@ -47,7 +47,7 @@ impl<'a> Deck<'a> {
                         let rid = s.attr("r:id")?;
                         let rel = rels.iter().find(|r| r.id == rid)?;
                         // A damaged list can name one slide thousands of times.
-                        seen.insert(id).then(|| SlideRef {
+                        seen.insert((id, rid)).then(|| SlideRef {
                             part: rel.target.clone(),
                             id: id.to_owned(),
                             rid: rid.to_owned(),

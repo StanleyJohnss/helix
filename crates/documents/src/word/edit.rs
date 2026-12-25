@@ -5,7 +5,7 @@ use crate::address::Place;
 use crate::package::{Node, Splice, Xml, splice};
 use crate::{Change, Location};
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// Text edits gathered per paragraph, keyed by its position in the part.
@@ -345,8 +345,9 @@ fn retext(
     out
 }
 
-/// Removes a block but keeps section breaks and range markers.
-fn removal(xml: &Xml, node: &Node) -> Splice {
+/// Removes a block but keeps section breaks and range markers, except those of
+/// the comments in `moved`.
+fn removal(xml: &Xml, node: &Node, moved: &BTreeSet<&str>) -> Splice {
     let mut keep = String::new();
     for tag in [
         "w:bookmarkStart",
@@ -356,6 +357,9 @@ fn removal(xml: &Xml, node: &Node) -> Splice {
     ] {
         let mut found = Vec::new();
         node.collect(tag, &mut found);
+        if tag.starts_with("w:comment") {
+            found.retain(|n| n.attr("w:id").is_none_or(|id| !moved.contains(id)));
+        }
         keep.extend(found.iter().map(|n| xml.raw(n)));
     }
     if let Some(section) = node.path(&["w:pPr", "w:sectPr"]) {
@@ -438,11 +442,24 @@ fn replace<'a>(
     let mut inserted = 0;
     let mut paras: Vec<Option<Para>> = paras.into_iter().map(Some).collect();
     let mut stays = vec![true; group.len()];
+    let (mut starts, mut ends, mut references) = (Vec::new(), Vec::new(), Vec::new());
     for step in &steps {
-        if let Step::Delete(i) = step {
+        if let Step::Delete(i) = step
+            && let Some(node) = group.get(*i)
+        {
             stays[*i] = false;
+            node.collect("w:commentRangeStart", &mut starts);
+            node.collect("w:commentRangeEnd", &mut ends);
+            node.collect("w:commentReference", &mut references);
         }
     }
+    let ids = |nodes: &[&'a Node]| -> BTreeSet<&'a str> {
+        nodes.iter().filter_map(|n| n.attr("w:id")).collect()
+    };
+    let (started, ended) = (ids(&starts), ids(&ends));
+    // The comments that lose their reference together with the end of their
+    // range. A range that began before still ends in front of the reference.
+    let moved: BTreeSet<&str> = ids(&references).intersection(&ended).copied().collect();
     for step in steps {
         match step {
             Step::Replace(i, text) => {
@@ -468,7 +485,7 @@ fn replace<'a>(
                 );
                 whole_fields(&[node])?;
                 removed += 1;
-                let (span, mut keep) = removal(&doc.xml, node);
+                splices.push(removal(&doc.xml, node, &moved));
                 let mut comments = Vec::new();
                 node.collect("w:commentReference", &mut comments);
                 if !comments.is_empty() {
@@ -482,15 +499,20 @@ fn replace<'a>(
                         )?;
                         (group[k].child("w:pPr")).map_or(group[k].inner.start, |p| p.span.end)
                     };
+                    let mut xml = String::new();
                     for comment in comments {
-                        keep.push_str(&doc.xml.adapt("<w:r>".into()));
-                        keep.push_str(doc.xml.raw(comment));
-                        keep.push_str(&doc.xml.adapt("</w:r>".into()));
+                        let id = comment.attr("w:id").unwrap_or_default();
+                        if !started.contains(id)
+                            && let Some(end) = ends.iter().find(|e| e.attr("w:id") == Some(id))
+                        {
+                            xml.push_str(doc.xml.raw(end));
+                        }
+                        xml.push_str(&doc.xml.adapt("<w:r>".into()));
+                        xml.push_str(doc.xml.raw(comment));
+                        xml.push_str(&doc.xml.adapt("</w:r>".into()));
                     }
-                    splices.push((point..point, keep));
-                    keep = String::new();
+                    splices.push((point..point, xml));
                 }
-                splices.push((span, keep));
             }
         }
     }
@@ -570,7 +592,7 @@ pub fn apply(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
                 Some(group) => empty(group, &mut edits),
                 None => {
                     whole_fields(range)?;
-                    splices.extend(range.iter().map(|n| removal(&doc.xml, n)));
+                    splices.extend(range.iter().map(|n| removal(&doc.xml, n, &BTreeSet::new())));
                 }
             }
         } else if let Some(side) = change.insert.as_deref() {
