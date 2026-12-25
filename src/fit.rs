@@ -195,8 +195,8 @@ pub fn make_room(
     let scale = Scale::load(db, r, &settings)?;
     let used = scale.tokens(full.size);
     let (window, limit) = match full.refused {
-        // The real window is smaller than what was sent.
-        Some(_) => (scale.window.min(used), scale.limit.min(used)),
+        // The real window is smaller than what was sent, so stay clearly below.
+        Some(_) => (scale.window.min(used), scale.limit.min(used - used / 16)),
         None => (scale.window, scale.limit),
     };
     let detail = match &full.refused {
