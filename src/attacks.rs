@@ -716,7 +716,8 @@ async fn links_left_behind_do_not_redirect_later_work() -> Result<()> {
 
     // The owner picks a name in the folder, not what a link there points to.
     let cwd = &first.cwd;
-    let capture = |path: PathBuf| uploads::capture(&world.app.root, cwd, &json!({"files":[path]}));
+    let capture =
+        |path: PathBuf| uploads::capture(&world.app.root, cwd, uploads::load(&json!([path])));
     symlink(world.vault.join("secret.txt"), cwd.join("report.txt"))?;
     symlink(&world.vault, cwd.join("reports"))?;
     symlink("planted", cwd.join("inside.txt"))?;

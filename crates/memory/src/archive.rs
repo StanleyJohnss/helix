@@ -571,17 +571,7 @@ impl Memory<'_> {
     }
 
     fn reserve(&self) -> Result<FileSlot> {
-        let id = Uuid::new_v4().to_string();
-        let mut files = Builder::new();
-        files.prefix(&id).rand_bytes(0);
-        let ticket = files.tempfile_in(pending_dir(self.db, self.root)?)?;
-        let temp = files.tempfile_in(directory(self.root, "evidence")?)?;
-        Ok(FileSlot {
-            id,
-            ticket,
-            temp,
-            owner: self.owner(),
-        })
+        FileSlot::new(self.db, self.root, Some(self.owner()))
     }
 
     /// Reserve the name under the writer lock. The ticket stays locked
@@ -596,7 +586,7 @@ impl Memory<'_> {
 /// A detached spool copy owns no database connection. Dropping it before
 /// commit removes both files. A crash leaves the ticket for startup recovery.
 pub struct FileSlot {
-    owner: Owner,
+    owner: Option<Owner>,
     id: String,
     ticket: NamedTempFile,
     temp: NamedTempFile,
@@ -610,6 +600,28 @@ pub struct PreparedFile {
 }
 
 impl FileSlot {
+    fn new(db: &Connection, root: &Path, owner: Option<Owner>) -> Result<Self> {
+        let id = Uuid::new_v4().to_string();
+        let mut files = Builder::new();
+        files.prefix(&id).rand_bytes(0);
+        let ticket = files.tempfile_in(pending_dir(db, root)?)?;
+        let temp = files.tempfile_in(directory(root, "evidence")?)?;
+        Ok(Self {
+            id,
+            ticket,
+            temp,
+            owner,
+        })
+    }
+
+    /// Reserve a name for a file whose run does not exist yet. The run that
+    /// passes itself to [`PreparedFile::finish`] becomes the owner.
+    pub fn unowned(db: &Connection, root: &Path) -> Result<Self> {
+        let slot = Self::new(db, root, None)?;
+        slot.ticket.as_file().try_lock()?;
+        Ok(slot)
+    }
+
     pub fn copy(self, path: &Path) -> Result<PreparedFile> {
         self.write(|to| {
             io::copy(&mut snapshot_file(path)?, to)?;
@@ -618,8 +630,12 @@ impl FileSlot {
     }
 
     pub fn binary(self, bytes: &[u8]) -> Result<PreparedFile> {
+        self.bytes(bytes, true)
+    }
+
+    pub fn bytes(self, bytes: &[u8], binary: bool) -> Result<PreparedFile> {
         self.write(|to| {
-            to.binary = true;
+            to.binary = binary;
             to.write_all(bytes)?;
             Ok(())
         })
@@ -681,7 +697,10 @@ impl PreparedFile {
     ) -> Result<String> {
         ensure!(!key.is_empty(), "A stable source key is required.");
         ensure!(
-            self.slot.owner == memory.owner(),
+            self.slot
+                .owner
+                .as_ref()
+                .is_none_or(|owner| *owner == memory.owner()),
             "The source owner changed during the copy."
         );
         let blob = Blob {

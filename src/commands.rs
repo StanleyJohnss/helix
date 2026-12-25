@@ -86,6 +86,11 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     }
     let mut cancel = vec![];
     let mut retired = vec![];
+    let files = if matches!(cmd, "send" | "chat.start" | "steer" | "followup.queue") {
+        uploads::prepare(app, a, matches!(cmd, "send" | "chat.start")).await
+    } else {
+        Ok(Vec::new())
+    };
     let value = app.transaction(|db| {
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
@@ -124,22 +129,22 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
                 // First send and its thread are one transaction. A rejected
                 // submission leaves the original draft entirely in the UI.
                 chats::insert(db, required(a, "thread")?, &a["project"], "New Chat")?;
-                new_run(app, db, a, false)?
+                send(app, db, a, files, false)?
             }
             "thread.assign" => chats::assign(app, db, a)?,
             "thread.pin" => chats::pin(db, a)?,
             "thread.rename" => chats::rename(db, a)?,
             "project.delete" | "thread.delete" => remove(app, db, a, cmd == "project.delete", &mut retired)?,
-            "send" => new_run(app, db, a, false)?,
+            "send" => send(app, db, a, files, false)?,
             "context.compact" => compact_context(app, db, a)?,
-            "followup.queue" => followups::queue(app, db, a, id)?,
+            "followup.queue" => followups::queue(app, db, a, files, id)?,
             "followup.retract" => followups::retract(db, a)?,
             "answer" => {
                 answer(db, a)?;
                 json!({})
             }
             "wake" => waits::wake(db, a, id)?,
-            "steer" | "cancel" | "pause" | "resume" => control(app, db, cmd, a, id, &mut cancel)?,
+            "steer" | "cancel" | "pause" | "resume" => control(app, db, cmd, a, files, id, &mut cancel)?,
             "artifact_state" => {
                 let (id, revision) = (required(a, "artifact_id")?, a["revision"].as_i64().context("Missing revision")?);
                 let manifest = one(db, "SELECT manifest FROM artifacts WHERE id=? AND revision=?", params![id, revision])?;
@@ -588,7 +593,19 @@ fn compact_context(app: &Service, db: &Connection, args: &Value) -> Result<Value
     Ok(json!({"revision":result["revision"],"prefix_changed":result["prefix_changed"]}))
 }
 
+/// Start a run for the service itself. The owner's messages go through
+/// [`command`], which reads their attachments before the database is locked.
 pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Result<Value> {
+    send(app, db, a, uploads::load(&a["files"]), scheduled)
+}
+
+fn send(
+    app: &Service,
+    db: &Connection,
+    a: &Value,
+    files: Result<Vec<uploads::Loaded>>,
+    scheduled: bool,
+) -> Result<Value> {
     let thread = required(a, "thread")?;
     ensure!(
         !app.rewinding.lock().contains(thread),
@@ -681,7 +698,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         params![id, thread, id, path.to_str().context("Choose a UTF-8 path")?, account, gmail, mode, effort,
             required(&model,"slug")?, model["context_window"].as_i64(), at, instructions, scheduled],
     )?;
-    let files = uploads::capture(&app.root, &path, a)?;
+    let mut files = uploads::capture(&app.root, &path, files)?;
     let title = if prior.is_empty() && matches!(scope[2].as_str(), Some("New Chat" | "New chat")) {
         let subject = selected.first().map(documents::context::title);
         clip(
@@ -714,7 +731,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         finish(db, &id, "completed", None)?;
         return Ok(json!({"run":id,"thread":thread}));
     }
-    let source = uploads::record(&r, db, &app.root, "initial", text, &files, &selected)?;
+    let source = uploads::record(&r, db, &app.root, "initial", text, &mut files, &selected)?;
     uploads::seen(app, &r.thread, &files);
     // Run::get reads the speed back from this message for the whole task.
     let (names, paths) = uploads::listed(&files);
@@ -774,6 +791,7 @@ fn control(
     db: &Connection,
     cmd: &str,
     a: &Value,
+    files: Result<Vec<uploads::Loaded>>,
     source: &str,
     cancel: &mut Vec<String>,
 ) -> Result<Value> {
@@ -813,7 +831,7 @@ fn control(
             );
             let text = uploads::text(a)?;
             let selected = documents::context::parse(a)?;
-            let files = uploads::capture(&app.root, &r.cwd, a)?;
+            let files = uploads::capture(&app.root, &r.cwd, files)?;
             invalidate(db, run)?;
             for child in rows(db, "SELECT json_quote(id) FROM runs WHERE parent=?", [run])? {
                 cancel_tree(db, s(&child), cancel)?;

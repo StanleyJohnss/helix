@@ -19,11 +19,17 @@ fn owner(db: &Connection, args: &Value) -> Result<Run> {
     Ok(run)
 }
 
-pub fn queue(app: &Service, db: &Connection, args: &Value, id: &str) -> Result<Value> {
+pub fn queue(
+    app: &Service,
+    db: &Connection,
+    args: &Value,
+    files: Result<Vec<uploads::Loaded>>,
+    id: &str,
+) -> Result<Value> {
     let r = owner(db, args)?;
     let text = uploads::text(args)?;
     let selected = documents::context::parse(args)?;
-    let files = uploads::capture(&app.root, &r.cwd, args)?;
+    let files = uploads::capture(&app.root, &r.cwd, files)?;
     // Carry this marker across several queued messages, so withdrawing the
     // last one can restore a wait even if the first was already withdrawn.
     let woke = r.status == "waiting"

@@ -183,8 +183,8 @@ async fn refused_media_keeps_the_chat_usable_and_the_other_modality_intact() -> 
     let words = json!("many words ".repeat(400));
     let body = helix_documents::create(&report, &words, &|_| bail!("No images"))?;
     std::fs::write(&report, body)?;
-    let list = json!({"files":[scan,report,audio,video]});
-    let files = uploads::capture(&app.root, &r.cwd, &list)?;
+    let list = json!([scan, report, audio, video]);
+    let mut files = uploads::capture(&app.root, &r.cwd, uploads::load(&list))?;
     app.transaction(|db| {
         uploads::record(
             &r,
@@ -192,7 +192,7 @@ async fn refused_media_keeps_the_chat_usable_and_the_other_modality_intact() -> 
             &app.root,
             "media",
             "Keep this message.",
-            &files,
+            &mut files,
             &[json!({"path":"/tmp/notes.md","quote":"A selected line."})],
         )?;
         let request = inference::request(&r, db, &app)?;
