@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 enum HelixPage: Equatable {
@@ -89,6 +90,7 @@ enum HelixDialog: Identifiable {
     }
     /// The place inside that row.
     var visibleSpot: HelixRowSpot?
+    var place: TranscriptPlace?
     var pinned = true
 
     func attach(_ urls: [URL]) {
@@ -105,6 +107,8 @@ extension Transport: HelixDocumentService {}
 /// A view that reads events has to observe it, or be inside `HelixStreamed`.
 @MainActor final class HelixStream: ObservableObject {
     static let shared = HelixStream()
+    /// After such a snapshot was taken in. The chat's list draws it without SwiftUI.
+    let changed = PassthroughSubject<Void, Never>()
 }
 
 /// Builds its content again on every streamed update.
@@ -119,14 +123,19 @@ struct HelixStreamed<Content: View>: View {
 /// drafts and view preferences are local to the interface.
 @MainActor final class HelixSession: ObservableObject {
     let transport = Transport()
+    /// The last snapshot changed nothing but events.
+    private var streamed = false
     private(set) var snapshot: HelixObject = [:] {
         willSet {
-            if Self.onlyEvents(change: snapshot, to: newValue) { HelixStream.shared.objectWillChange.send() }
-            else { objectWillChange.send() }
+            streamed = Self.onlyEvents(change: snapshot, to: newValue)
+            if streamed { HelixStream.shared.objectWillChange.send() } else { objectWillChange.send() }
         }
         didSet {
             let began = HelixPerf.mark()
-            defer { HelixPerf.end("derive", began) }
+            defer {
+                HelixPerf.end("derive", began)
+                if streamed { HelixStream.shared.changed.send() }
+            }
             // Bridge the service arrays once. A single stream update can
             // otherwise walk all chats and questions for every sidebar row.
             projects = snapshot.rows("projects")

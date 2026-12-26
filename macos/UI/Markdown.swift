@@ -22,7 +22,7 @@ struct HelixMarkdown: View {
 }
 
 /// Read by the actions alone, so hovering never lays out the answer again.
-@MainActor @Observable private final class MarkdownHover {
+@MainActor @Observable final class MarkdownHover {
     var inside = false
 }
 
@@ -151,6 +151,77 @@ private struct MarkdownAnswer: View, Equatable {
             }
         }
         return groups
+    }
+}
+
+/// An answer as separate pieces for the chat's list, with what `MarkdownAnswer`
+/// keeps between two updates of a stream.
+@MainActor final class MarkdownPieces {
+    struct Piece {
+        enum Content { case native(MarkdownSegment), hosted(() -> AnyView) }
+        let id: String
+        var gap: CGFloat = 0
+        /// The same content looks the same.
+        let content: Int
+        let height: CGFloat
+        let shown: Content
+    }
+
+    let hover = MarkdownHover()
+    /// Used on `queue` only.
+    private let stream = MarkdownStream()
+    private var memo = MarkdownNativeMemo()
+    private static let queue = DispatchQueue(label: "helix.markdown", qos: .userInteractive)
+
+    /// Reads a text into blocks away from the main thread, one update after the other.
+    private static func reader(_ stream: MarkdownStream, _ text: String, _ sources: [MarkdownSource], streaming: Bool) -> () -> [MarkdownBlock] {
+        { streaming ? stream.blocks(text, sources: sources, streaming: true) : HelixMarkdown.parse(text, sources: sources) }
+    }
+
+    func read(_ text: String, citations: [HelixObject], streaming: Bool, then done: @escaping @MainActor ([MarkdownBlock]) -> Void) {
+        let read = Self.reader(stream, text, citations.enumerated().compactMap(MarkdownSource.init), streaming: streaming)
+        Self.queue.async {
+            let blocks = read()
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(blocks) } }
+        }
+    }
+
+    func make(_ text: String, citations: [HelixObject], commentary: Bool, streaming: Bool, answeredAt: Int64,
+              type: HelixTypography, blocks known: [MarkdownBlock]? = nil) -> [Piece] {
+        let sources = citations.enumerated().compactMap(MarkdownSource.init)
+        let parsed = streaming ? nil : MarkdownParsed.of(text, sources: sources, blocks: known)
+        let blocks = parsed?.blocks ?? known ?? HelixPerf.time("parse", bytes: text.utf8.count) {
+            Self.queue.sync(execute: Self.reader(stream, text, sources, streaming: true))
+        }
+        let segments = parsed?.segments(type: type, commentary: commentary, memo: memo)
+            ?? memo.segments(blocks, type: type, commentary: commentary)
+        var pieces = segments.map { segment -> Piece in
+            let index = segment.blocks.lowerBound
+            if segment.text != nil {
+                return Piece(id: "\(index)", content: segment.content, height: segment.height + segment.gap, shown: .native(segment))
+            }
+            // A diagram appears once its source is complete.
+            let drawn = !streaming || index < blocks.count - 1
+            let section = MarkdownSection(block: blocks[index], previous: index > 0 ? blocks[index - 1] : nil,
+                                          type: type, commentary: commentary, drawn: drawn, reveals: [])
+            var hasher = Hasher()
+            hasher.combine(segment.content)
+            hasher.combine(drawn)
+            return Piece(id: "\(index)", content: hasher.finalize(), height: segment.height,
+                         shown: .hosted { AnyView(section.equatable().textSelection(.enabled)) })
+        }
+        let canCopy = !blocks.isEmpty && !commentary && !streaming
+        let time = streaming || commentary || blocks.isEmpty ? 0 : answeredAt
+        if canCopy || !sources.isEmpty || time > 0 {
+            var hasher = Hasher()
+            hasher.combine(canCopy ? text : nil)
+            hasher.combine(time)
+            for source in sources { hasher.combine(source.url); hasher.combine(source.title); hasher.combine(source.number) }
+            let actions = MarkdownActions(text: canCopy ? text : nil, sources: sources, hover: hover, answeredAt: time)
+            pieces.append(Piece(id: "actions", gap: 4, content: hasher.finalize(), height: 24,
+                                shown: .hosted { AnyView(actions.textSelection(.enabled)) }))
+        }
+        return pieces
     }
 }
 

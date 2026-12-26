@@ -40,7 +40,7 @@ final class MarkdownStream {
         previous = source
         let start = source.utf8.index(source.startIndex, offsetBy: stableBytes)
         let tail = String(source[start...])
-        guard tail.utf8.count >= 2048 else {
+        guard tail.utf8.count >= 768 else {
             return stable + HelixMarkdown.parse(tail, streaming: true)
         }
         var boundary = (bytes: 0, count: 0)
@@ -108,9 +108,20 @@ struct MarkdownBlock: Equatable {
     }
 
     func sum(into hasher: inout Hasher) {
-        hasher.combine(text)
-        if case .table(let table) = kind {
-            for row in table.rows { hasher.combine(row.reduce(0) { $0 &+ ($1.key + 1) &* ($1.value.characters.count + 1) }) }
+        hasher.combine(content)
+        hasher.combine(nesting.quoteIDs.count)
+        hasher.combine(nesting.listDepth)
+        hasher.combine(nesting.marker)
+        hasher.combine(nesting.markerDigits)
+        hasher.combine(nesting.titled)
+        hasher.combine(nesting.callout.map { "\($0)" })
+        switch kind {
+        case .paragraph, .divider: break
+        case .heading(let level): hasher.combine(level)
+        case .code(let language): hasher.combine(language)
+        case .formula(let source): hasher.combine(source)
+        case .table(let table):
+            for row in table.rows { for column in row.keys.sorted() { hasher.combine(column); hasher.combine(row[column]) } }
         }
     }
 }

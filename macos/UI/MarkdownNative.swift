@@ -112,6 +112,9 @@ struct MarkdownSegment {
             height += block.height
         }
         hasher.combine(type)
+        hasher.combine(commentary)
+        hasher.combine(blocks[first].gap(after: previous, type: type))
+        hasher.combine(blocks[first].continuedQuotes(from: previous))
         return MarkdownSegment(blocks: range, text: text,
                                gap: native ? blocks[first].gap(after: previous, type: type) : 0,
                                continuedQuotes: native ? min(3, blocks[first].continuedQuotes(from: previous)) : 0,
@@ -278,8 +281,7 @@ struct MarkdownSegment {
             while old < segments.count, segments[old].blocks.lowerBound < range.lowerBound { old += 1 }
             // The block above decides the room over the first one.
             if same, old < segments.count, segments[old].blocks == range, (segments[old].text != nil) == native {
-                let from = max(0, range.lowerBound - 1)
-                if blocks[from..<range.upperBound] == next[from..<range.upperBound] { return segments[old] }
+                if alike(next, from: max(0, range.lowerBound - 1), to: range.upperBound) { return segments[old] }
             }
             return HelixPerf.time("convert") {
                 MarkdownNative.segment(next, range, native: native, type: type, commentary: commentary)
@@ -287,6 +289,26 @@ struct MarkdownSegment {
         }
         (blocks, segments, self.type, self.commentary) = (next, result, type, commentary)
         return result
+    }
+
+    /// The parser numbers lists and quotes anew each time, so a finished answer
+    /// has other numbers than its stream. Only what follows from them counts.
+    private func alike(_ next: [MarkdownBlock], from: Int, to: Int) -> Bool {
+        guard to <= blocks.count else { return false }
+        for index in from..<to {
+            var a = blocks[index], b = next[index]
+            guard a.nesting.quoteIDs.count == b.nesting.quoteIDs.count else { return false }
+            if index > from {
+                let old = blocks[index - 1], new = next[index - 1]
+                guard a.continuedQuotes(from: old) == b.continuedQuotes(from: new),
+                      (a.nesting.orderedListID == old.nesting.orderedListID) == (b.nesting.orderedListID == new.nesting.orderedListID)
+                else { return false }
+            }
+            (a.nesting.quoteIDs, b.nesting.quoteIDs) = ([], [])
+            (a.nesting.orderedListID, b.nesting.orderedListID) = (nil, nil)
+            guard a == b else { return false }
+        }
+        return true
     }
 }
 
@@ -304,11 +326,12 @@ struct MarkdownSegment {
 
     private init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
 
-    static func of(_ text: String, sources: [MarkdownSource]) -> MarkdownParsed {
+    /// `blocks` is what the text was read into already, on another thread.
+    static func of(_ text: String, sources: [MarkdownSource], blocks: [MarkdownBlock]? = nil) -> MarkdownParsed {
         var key = text
         for source in sources { key += "\u{0}\(source.url.absoluteString) \(source.start) \(source.end) \(source.title)" }
         if let known = cache.object(forKey: key as NSString) { return known }
-        let parsed = MarkdownParsed(HelixPerf.time("parse", bytes: text.utf8.count) {
+        let parsed = MarkdownParsed(blocks ?? HelixPerf.time("parse", bytes: text.utf8.count) {
             HelixMarkdown.parse(text, sources: sources)
         })
         cache.setObject(parsed, forKey: key as NSString, cost: key.utf8.count)

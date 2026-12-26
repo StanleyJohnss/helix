@@ -31,7 +31,8 @@ struct TranscriptLayout {
     private(set) var width: CGFloat = 0
     var viewport: CGFloat = 0
     private(set) var anchor = TranscriptAnchor.end
-    /// The room above the first part and below the last.
+    /// The room above the first part and below the last. The first part has its
+    /// own gap of 13 too.
     let head: CGFloat, foot: CGFloat
 
     private var heights: [CGFloat] = []
@@ -41,7 +42,7 @@ struct TranscriptLayout {
     /// How many of `tops` are up to date.
     private var placed = 0
 
-    init(head: CGFloat = 12, foot: CGFloat = 19) {
+    init(head: CGFloat = -1, foot: CGFloat = 19) {
         self.head = head
         self.foot = foot
     }

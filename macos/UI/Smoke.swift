@@ -980,6 +980,7 @@ import WebKit
         report["browser"] = broker.isPresented
         report["browser_attached"] = broker.current?.web.window === window
         report["tabs"] = broker.tabs.count
+        if let list = views(view).lazy.compactMap({ $0 as? TranscriptView }).first { report["list"] = list.report }
         report["scrolls"] = views(view).compactMap { $0 as? NSScrollView }
             .filter { $0.frame.height > 80 }.map { [$0.frame.width, $0.frame.height, $0.documentVisibleRect.origin.y] }
         if let label = editor?.accessibilityLabel() { report["editor_label"] = label }

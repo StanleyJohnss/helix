@@ -26,8 +26,23 @@ struct HelixRow: Identifiable {
         }
     }
 
+    /// Whether the reader has opened what this row discloses.
+    func isOpen(_ expanded: [String: Bool]) -> Bool {
+        switch kind {
+        case .header, .tail: expanded[owner] == true
+        case .group(let group): group.open
+        default: expanded[id] == true
+        }
+    }
+
     @MainActor
     func toggle(session: HelixSession, draft: HelixDraft, open: Bool? = nil) {
+        flip(draft, open: open)
+        session.objectWillChange.send()
+    }
+
+    @MainActor
+    func flip(_ draft: HelixDraft, open: Bool? = nil) {
         let newState: Bool
         switch kind {
         case .header, .tail:
@@ -44,7 +59,6 @@ struct HelixRow: Identifiable {
         default:
             return
         }
-        session.objectWillChange.send()
     }
 
     /// Match operation and background job receipts by stable ID. An early
@@ -140,7 +154,7 @@ struct HelixRow: Identifiable {
 
     /// Rows are individual lazy children, including within a single long task.
     /// Only root turns render as messages. Child events keep their owner ID.
-    @MainActor static func make(_ session: HelixSession, expanded: [String: Bool]) -> [HelixRow] {
+    @MainActor static func make(_ session: HelixSession, expanded: [String: Bool], viewsInPlace: Bool = !HelixPerf.swiftUIList) -> [HelixRow] {
         guard session.current, !session.composingNewChat else { return [] }
         let runs = session.runs
         var owners: [String: String] = [:]
@@ -164,7 +178,7 @@ struct HelixRow: Identifiable {
         // A view from before the window goes with the turn's other views, below
         // its steps. A lazy stack cannot scroll over tall views above many rows
         // that it has not measured.
-        for event in session.keptEvents.filter({ $0.string("kind") != "artifact" }) + session.shownEvents {
+        for event in session.keptEvents.filter({ viewsInPlace || $0.string("kind") != "artifact" }) + session.shownEvents {
             let run = event.string("run")
             if assigned.contains(run) {
                 switch event.string("kind") {
@@ -505,14 +519,15 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
             })
             VStack(spacing: 0) {
                 HelixRewindBanner(session: session, threadID: threadID)
-                Group {
+                ZStack {
+                    if !HelixPerf.swiftUIList && !HelixPerf.emptyTranscript {
+                        HelixTranscriptList(session: session, threadID: threadID, draft: draft)
+                    }
                     if !session.current {
                         HelixChatLoading().id(threadID)
                     } else if session.runs.isEmpty {
                         emptyChat.id(threadID)
-                    } else if HelixPerf.emptyTranscript {
-                        Color.clear
-                    } else {
+                    } else if HelixPerf.swiftUIList && !HelixPerf.emptyTranscript {
                         HelixStreamed { conversation }
                     }
                 }
@@ -602,7 +617,7 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
                             }
                         }
                         ForEach(rows) { row in
-                            render(row, in: shelves)
+                            HelixRowView(session: session, draft: draft, row: row, open: row.isOpen(expanded), shelves: shelves) { toggle(row) }
                                 .padding(.leading, row.inset)
                                 .modifier(HelixEntrance(active: arrives(row)))
                                 .id(row.id)
@@ -684,7 +699,7 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
                     // point behind the initial page. Never page for an Ask.
                     while !Task.isCancelled, session.threadID == threadID, !draft.pinned,
                           session.showsEarlier, await session.loadEarlier() {
-                        if targetRow(target, in: transcript.current(session, expanded: expanded)) != nil {
+                        if Self.targetRow(target, in: transcript.current(session, expanded: expanded)) != nil {
                             session.locating = target
                             break
                         }
@@ -763,7 +778,7 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
         .frame(maxWidth: .infinity)
     }
 
-    private func targetRow(_ target: String, in rows: [HelixRow]) -> String? {
+    static func targetRow(_ target: String, in rows: [HelixRow]) -> String? {
         if rows.contains(where: { $0.id == target }) { return target }
         if target.hasPrefix("message-"), let event = Int64(target.dropFirst(8)) {
             // The first message of a task is a row of its own kind.
@@ -783,7 +798,7 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
         draft.pinned = false
         draft.visibleRow = row
         draft.visibleSpot = spot
-        if let target = targetRow(row, in: rows) {
+        if let target = Self.targetRow(row, in: rows) {
             seeking = nil
             draft.visibleRow = target
             // After a prepend the lazy stack still has the old row offsets
@@ -820,24 +835,6 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
                let first = session.shownEvents.first, id >= first.number("id") { return }
             seeking = row
         }
-    }
-
-    private func prefix(_ child: Bool, _ item: HelixObject) -> String {
-        child ? "Agent " + item.string("run").prefix(6) + " · " : ""
-    }
-
-    private func stepTitle(_ item: HelixObject) -> String {
-        let data = item.object("data")
-        if item.string("kind") == "tool", data.string("status") == "success" {
-            switch data.string("tool") {
-            case "memory": return "Saved context"
-            case "jobs": return "Background work"
-            case "extensions": return "Extension"
-            case "schedule": return "Schedule"
-            default: break
-            }
-        }
-        return item.string("text", item.string("kind").capitalized)
     }
 
     private func arrives(_ row: HelixRow) -> Bool {
@@ -877,24 +874,52 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
         let at = item.object("data").number("sent_at")
         return at > 0 ? at : item.number("at")
     }
+}
+
+/// One row of the chat.
+@MainActor struct HelixRowView: View {
+    @Environment(\.helixType) private var type
+    let session: HelixSession
+    let draft: HelixDraft
+    let row: HelixRow
+    let open: Bool
+    var shelves: HelixShelves?
+    let toggle: () -> Void
+
+    private func prefix(_ child: Bool, _ item: HelixObject) -> String {
+        child ? "Agent " + item.string("run").prefix(6) + " · " : ""
+    }
+
+    private func stepTitle(_ item: HelixObject) -> String {
+        let data = item.object("data")
+        if item.string("kind") == "tool", data.string("status") == "success" {
+            switch data.string("tool") {
+            case "memory": return "Saved context"
+            case "jobs": return "Background work"
+            case "extensions": return "Extension"
+            case "schedule": return "Schedule"
+            default: break
+            }
+        }
+        return item.string("text", item.string("kind").capitalized)
+    }
 
     private static func sent(_ item: HelixObject) -> [HelixSentFile] {
         HelixSentFile.list(item.object("data").strings("files"), paths: item.object("data").strings("paths"))
     }
 
-    @ViewBuilder private func render(_ row: HelixRow, in shelves: HelixShelves?) -> some View {
+    var body: some View {
         let item = row.record
         let child = item.string("run") != row.owner
         switch row.kind {
         case .user:
             HelixUserMessage(text: item.string("text"), files: Self.sent(item),
-                             places: HelixSession.places(item), at: Self.sentAt(item),
+                             places: HelixSession.places(item), at: HelixChat.sentAt(item),
                              rewind: HelixRewindAction.handler(session: session, row: row))
         case .header(let disclosure):
             if disclosure {
-                let open = expanded[row.owner] == true
                 Button {
-                    toggle(row)
+                    toggle()
                 } label: {
                     HelixRunHeader(run: item, open: open)
                 }
@@ -905,7 +930,7 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
             }
         case .tail(let disclosure):
             HelixWorkingStatus(session: session, run: item,
-                               open: disclosure ? expanded[row.owner] == true : nil) { toggle(row) }
+                               open: disclosure ? open : nil) { toggle() }
         case .halt:
             let cut = session.runs.lazy.filter { $0.string("parent") == item.recordID && $0.string("status") == "cancelled" }.count
             HelixStepLine(icon: .stop, title: "Run stopped",
@@ -913,7 +938,7 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
         case .said:
             VStack(alignment: .leading, spacing: 6) {
                 HelixStepLine(icon: .goal, title: item.string("kind") == "answer" ? "Your answer" : "Your message joined this run",
-                              ink: .helixConversation, at: Self.sentAt(item))
+                              ink: .helixConversation, at: HelixChat.sentAt(item))
                 HelixSaid(text: item.string("text"), files: Self.sent(item),
                           places: HelixSession.places(item))
             }
@@ -947,18 +972,16 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
             HelixLogButton(kind: group.kind, title: prefix(child, item) + group.title, open: group.open,
                            failed: group.failed, active: group.running && !group.open,
                            time: group.failed ? "\(group.failures) failed" : "") {
-                toggle(row)
+                toggle()
             }
         case .command(let operation):
-            HelixCommandRow(session: session, operation: operation, open: expanded[row.id] == true) {
-                keep(row)
-                row.toggle(session: session, draft: draft)
+            HelixCommandRow(session: session, operation: operation, open: open) {
+                toggle()
             }
         case .step:
             HelixToolRow(session: session, event: item, title: prefix(child, item) + stepTitle(item),
-                         expanded: expanded[row.id] == true) {
-                keep(row)
-                row.toggle(session: session, draft: draft)
+                         expanded: open) {
+                toggle()
             }
         case .summary:
             HelixReasoningSummary(event: item)
