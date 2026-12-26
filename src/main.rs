@@ -167,7 +167,9 @@ impl Service {
         let updates = updates::Updates::new(&root, &db, startup)?;
         let shutdown = CancellationToken::new();
         let (provider, gmail, power, profiles) = if !fixture {
-            let p = helix_provider::Provider::new(&root)?;
+            let storage = root.clone();
+            let p = tokio::task::spawn_blocking(move || helix_provider::Provider::new(&storage))
+                .await??;
             let g = helix_gmail::Gmail::new(&root)?;
             let ps = p.status();
             let gs = json!({"loading":true,"connected":false});

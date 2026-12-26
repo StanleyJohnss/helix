@@ -449,7 +449,7 @@ pub(crate) struct State {
     path: PathBuf,
     pub host: String,
     registry: Mutex<Registry>,
-    writer: Mutex<()>,
+    writer: Arc<tokio::sync::Semaphore>,
 }
 
 impl State {
@@ -514,7 +514,7 @@ impl State {
             path,
             host: registry.host_id.clone(),
             registry: Mutex::new(registry),
-            writer: Mutex::new(()),
+            writer: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
 
@@ -526,25 +526,33 @@ impl State {
         Ok(())
     }
 
-    fn transaction(&self, change: impl FnOnce(&mut Registry) -> Result<()>) -> Result<()> {
-        // Readers keep seeing the last durable registry through the rename.
-        // Only writers serialize. Hand the runtime worker back during fsync.
-        let commit = || {
-            let _writer = self.writer.lock().expect("ChatGPT writer");
-            let mut next = self.registry.lock().expect("ChatGPT state").clone();
-            next.expire_usage_pauses(chrono::Utc::now().timestamp());
-            change(&mut next)?;
-            Self::persist(&self.path, &next)?;
-            *self.registry.lock().expect("ChatGPT state") = next;
+    // During open the registry is still private to the blocking startup task.
+    pub fn finish_removal(&mut self, account: &Account, notice: &str) -> Result<()> {
+        let registry = self.registry.get_mut().expect("ChatGPT state");
+        let saved = registry.same_session(account)?;
+        saved.pending_removal = false;
+        saved.notice = Some(notice.into());
+        Self::persist(&self.path, registry)
+    }
+
+    async fn transaction(
+        self: &Arc<Self>,
+        change: impl FnOnce(&mut Registry) -> Result<()>,
+    ) -> Result<()> {
+        let permit = self.writer.clone().acquire_owned().await?;
+        let mut next = self.registry.lock().expect("ChatGPT state").clone();
+        next.expire_usage_pauses(chrono::Utc::now().timestamp());
+        change(&mut next)?;
+        // Cancellation after submission must not release the writer or the file
+        // lease between rename and publication. Readers see the last saved state.
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Self::persist(&state.path, &next)?;
+            *state.registry.lock().expect("ChatGPT state") = next;
             Ok(())
-        };
-        if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-        }) {
-            tokio::task::block_in_place(commit)
-        } else {
-            commit()
-        }
+        })
+        .await?
     }
 
     pub fn get(&self, id: &str) -> Result<Account> {
@@ -565,23 +573,29 @@ impl State {
         registry.account(id).cloned()
     }
 
-    pub fn select(&self, account: &Account) -> Result<()> {
+    pub async fn select(self: &Arc<Self>, account: &Account) -> Result<()> {
         self.transaction(|r| {
             r.active = Some(account.id.clone());
             Ok(())
         })
+        .await
     }
 
-    pub fn acknowledge(&self) -> Result<()> {
+    pub async fn acknowledge(self: &Arc<Self>) -> Result<()> {
         self.transaction(|r| {
             let id = r.active.as_deref().context("Sign in with ChatGPT first.")?;
             r.account(id)?.check_plan()?;
             r.acknowledged = true;
             Ok(())
         })
+        .await
     }
 
-    pub fn update(&self, account: &Account, change: impl FnOnce(&mut Account)) -> Result<()> {
+    pub async fn update(
+        self: &Arc<Self>,
+        account: &Account,
+        change: impl FnOnce(&mut Account),
+    ) -> Result<()> {
         self.transaction(|r| {
             let a = r.same_session(account)?;
             change(a);
@@ -592,9 +606,15 @@ impl State {
             a.persistent_reason = a.astra().and_then(|m| m.persistent_reason.clone());
             Ok(())
         })
+        .await
     }
 
-    pub fn start_attempt(&self, account: &Account, slug: &str, reasoning: &Value) -> Result<()> {
+    pub async fn start_attempt(
+        self: &Arc<Self>,
+        account: &Account,
+        slug: &str,
+        reasoning: &Value,
+    ) -> Result<()> {
         self.transaction(|r| {
             let a = r.same_session(account)?;
             a.check_inference()?;
@@ -602,9 +622,10 @@ impl State {
             a.usage.begin();
             Ok(())
         })
+        .await
     }
 
-    pub fn connect(&self, account: Account) -> Result<()> {
+    pub async fn connect(self: &Arc<Self>, account: Account) -> Result<()> {
         self.transaction(|r| {
             r.active = Some(account.id.clone());
             if let Some(a) = r.accounts.iter_mut().find(|a| a.id == account.id) {
@@ -618,6 +639,7 @@ impl State {
             }
             Ok(())
         })
+        .await
     }
 
     pub fn all(&self) -> Vec<Account> {
