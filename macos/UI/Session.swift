@@ -317,6 +317,7 @@ extension Transport: HelixDocumentService {}
     @Published var rewindTarget: HelixRewindTarget?
     @Published var rewindReport: HelixRewindReport?
     @Published var sidebar = true
+    @Published var browserExpanded = false
     enum SidebarRequest { case search, archive, toggleArchive }
     @Published var sidebarRequest: SidebarRequest?
     @Published var controlsInset: CGFloat = 0
@@ -1034,7 +1035,8 @@ extension Transport: HelixDocumentService {}
 
     func markViewed() {
         // An old page does not show the latest result.
-        guard readingWindow(), !settingsOpen, current, reading == nil, let thread, hasUnreadResult(thread) else { return }
+        guard readingWindow(), !settingsOpen, !browserExpanded, current, reading == nil,
+              let thread, hasUnreadResult(thread) else { return }
         viewedResults[thread.recordID] = thread.string("last_run")
         saveViewedResults()
     }

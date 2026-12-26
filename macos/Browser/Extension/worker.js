@@ -53,20 +53,30 @@ async function perform(session, request) {
         const tab = await chrome.tabs.get(session.id);
         if (!valid() || !tab.active || tab.incognito || tab.windowId !== session.window)
             return end(session);
+        if (tab.frozen || tab.discarded)
+            return reply({ok: false, error: "Chrome suspended the page. Return to the shared tab and read it again."});
         if (tab.pendingUrl || tab.status !== "complete")
             return reply({ok: false, error: "Wait for this page to finish loading."});
         if (!updateSite(session, tab.url)) return;
         page = session.page;
+        // Serialize the full adapter once per page. Keep checking the live
+        // tab, document lease and origin on every call.
         const result = await chrome.scripting.executeScript({
             target: {tabId: session.id, frameIds: [0]},
             world: "ISOLATED",
-            func: helixPage,
+            func: session.adapterPage === page ? request => globalThis.__helixAdapter?.(request) : helixPage,
             args: [{...request, origin: session.origin, lease: session.lease + ":" + page}]
         });
         if (!valid()) return;
         if (result.length !== 1 || result[0].frameId !== 0 ||
             typeof result[0].result?.ok !== "boolean" ||
-            (request.action === "read" && page !== session.page)) return changed();
+            (request.action === "read" && page !== session.page)) {
+            // Never retry a dispatched action, even if the isolated world
+            // disappeared while Chrome was delivering the command.
+            session.adapterPage = undefined;
+            return changed();
+        }
+        if (result[0].result.ok) session.adapterPage = page;
         reply(result[0].result);
     } catch {
         if (valid() && page !== undefined && page !== session.page) return changed();

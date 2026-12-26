@@ -281,15 +281,17 @@ final class Transport {
             defer { self.pending[id] = nil }
             do {
                 _ = try await self.exchange("broker.reply", ["id": id, "result": result])
-            } catch LinkError.invalid, LinkError.size {
-                // Without an answer the service would wait two minutes and
-                // hold back every other browser and Mac action.
+            } catch LinkError.invalid, LinkError.size, LinkError.disconnected {
+                // A dropped reply can leave a live service waiting two minutes.
+                // Report uncertainty once. The service accepts only the first
+                // reply for this ID, and we never repeat the action.
+                guard !Task.isCancelled else { return }
                 _ = try? await self.exchange("broker.reply", ["id": id, "result": [
                     "ok": false, "outcome_unknown": true,
                     "error": "Helix could not return the result of this action. Check the page or app before retrying."
                 ]])
             } catch {
-                // The service is gone, and so is the action that waited.
+                // There is no verified service waiting for this result.
             }
         }
         pending[id] = (owner, task)

@@ -130,6 +130,7 @@ pub fn title(name: &str, a: &Value) -> &'static str {
         "memory" => "Working with saved context",
         "agent" => "Starting an agent",
         "ask" => "Asking a question",
+        "screen" if selects_option(a) => "Choose an option",
         "screen" => screen_title(s(&a["surface"]), s(&a["action"])),
         "artifact" => "Creating an interactive view",
         "extensions" => "Loading an extension",
@@ -139,11 +140,18 @@ pub fn title(name: &str, a: &Value) -> &'static str {
     }
 }
 
+fn selects_option(a: &Value) -> bool {
+    a["surface"] == "browser"
+        && a["action"] == "select"
+        && (!a["element"].is_null() || !a["id"].is_null())
+}
+
 /// Each browser and Mac action reads differently in the timeline.
 fn screen_title(surface: &str, action: &str) -> &'static str {
     match (surface, action) {
+        ("browser" | "mac", "sample") => "Read screen colors",
         ("mac", "click") => "Click in a Mac app",
-        ("mac", "type") => "Type in a Mac app",
+        ("mac", "type" | "set_value") => "Type in a Mac app",
         ("mac", "key") => "Press a key in a Mac app",
         ("mac", "scroll") => "Scroll a Mac app",
         ("mac", "read" | "inspect") => "Read a Mac app",
@@ -156,7 +164,11 @@ fn screen_title(surface: &str, action: &str) -> &'static str {
         ("personal", "snapshot") => "Screenshot shared Chrome",
         ("personal", "status" | "disconnect") => "Shared Chrome",
         (_, "open") => "Open a page",
+        ("browser", "navigate") => "Navigate to a page",
+        ("browser", "reload") => "Reload a page",
         (_, "click") => "Click in a page",
+        ("browser", "drag") => "Drag on a page",
+        ("browser", "fill") => "Fill in a form",
         (_, "type") => "Type in a page",
         (_, "key") => "Press a key",
         (_, "scroll") => "Scroll a page",
@@ -227,6 +239,41 @@ pub async fn execute_with_preview(
     a.as_object_mut()
         .context("Tool arguments must be a JSON object")?
         .remove("status");
+    // A read returns elements[].id. Accept that spelling on input as well
+    // so a valid handle never falls back to a click or typing at the cursor.
+    if name == "screen"
+        && matches!(
+            (s(&a["surface"]), s(&a["action"])),
+            ("browser" | "personal" | "mac", "click" | "type")
+                | ("browser", "key" | "upload" | "select")
+                | ("mac", "scroll" | "set_value")
+        )
+        && let Some(fields) = a.as_object_mut()
+        && let Some(target) = fields.remove("id").filter(|v| !v.is_null())
+    {
+        ensure!(!s(&target).trim().is_empty(), "Expected an element ID");
+        ensure!(
+            fields
+                .get("element")
+                .is_none_or(|e| e.is_null() || e == &target),
+            "Conflicting element and id. Use one ID from the latest read."
+        );
+        fields.insert("element".into(), target);
+    }
+    // A Mac field replacement must never fall back to typing at the cursor.
+    // Canonicalize before authorization and the persistent input journal.
+    if name == "screen" && a["surface"] == "mac" && a["action"] == "set_value" {
+        ensure!(
+            !s(&a["element"]).trim().is_empty() && a["value"].is_string(),
+            "Use set_value with a focused field's element ID and a string value."
+        );
+        ensure!(
+            a["text"].is_null() || a["text"] == a["value"],
+            "Conflicting text and value. Supply one value."
+        );
+        a["action"] = json!("type");
+        a["text"] = a["value"].take();
+    }
     // Bind Cargo's approval digest and the worker to the very same folder.
     // Hold the lease until the command finishes or its job takes ownership.
     let selection = (name == "workspace" && !matches!(s(&a["op"]), "fork" | "snapshot"))
@@ -1132,6 +1179,129 @@ async fn mail(
     result
 }
 
+/// Build a separate read so the service can confirm the action first. Never
+/// pass the input payload, element or coordinates on to the observation.
+fn screen_observation(args: &Value) -> Result<Option<Value>> {
+    let Some(observe) = args.get("observe").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let action = s(&args["action"]);
+    let surface = s(&args["surface"]);
+    let supported = matches!(
+        (surface, action),
+        ("browser" | "mac", "click" | "type" | "key" | "scroll")
+            | (
+                "browser",
+                "open" | "navigate" | "reload" | "select" | "fill" | "drag"
+            )
+            | ("mac", "focus" | "activate")
+    );
+    ensure!(
+        supported && matches!(s(observe), "read" | "snapshot"),
+        "Use observe:'read' or 'snapshot' with Helix browser navigation, Mac focus or input on either surface."
+    );
+    let mut request = json!({"surface":surface,"action":observe});
+    if surface == "mac" {
+        request["bundle"] = args["bundle"].clone();
+    } else if action != "open" {
+        request["tab"] = args["tab"].clone();
+    }
+    if observe == "snapshot" {
+        if surface == "browser"
+            && matches!(action, "open" | "navigate" | "reload" | "click" | "drag")
+            && args["rect"].is_null()
+            && args["compare"].is_null()
+        {
+            request["empty_fields"] = json!(true);
+        }
+        ensure!(
+            args["format"].is_null() || matches!(s(&args["format"]), "png" | "jpeg"),
+            "Use png or jpeg for the snapshot format."
+        );
+        for key in ["rect", "compare", "format"] {
+            if !args[key].is_null() {
+                request[key] = args[key].clone();
+            }
+        }
+    }
+    Ok(Some(request))
+}
+
+async fn screen_action(
+    app: &App,
+    r: &Run,
+    operation: Option<&str>,
+    request: Value,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let result = app.broker.execute(r, request, operation, cancel, app).await;
+    let Some(id) = operation else { return result };
+    let outcome = match &result {
+        Ok(data) if data["outcome_unknown"] == true => WriteOutcome::Unknown,
+        Ok(data) if data["ok"] == true => WriteOutcome::Confirmed,
+        Ok(data) if data["ok"] == false => WriteOutcome::Rejected,
+        _ => WriteOutcome::Unknown,
+    };
+    confirmed(app, r, id, outcome, result)
+}
+
+/// A form has one model call but each edit gets its own durable receipt.
+/// Only pass type actions to the UI. Submitting the form is a separate step.
+async fn fill_form(
+    app: &App,
+    r: &Run,
+    id: &str,
+    mut args: Value,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    #[derive(serde::Deserialize)]
+    struct Field {
+        #[serde(alias = "id")]
+        element: String,
+        #[serde(alias = "value")]
+        text: String,
+    }
+    ensure!(
+        args["surface"] == "browser",
+        "Use fill in the Helix browser."
+    );
+    let fields: Vec<Field> = serde_json::from_value(args["fields"].take())
+        .context("Pass fields as an array of {element, text} pairs.")?;
+    let tab = required(&args, "tab")?;
+    let mut seen = std::collections::HashSet::new();
+    ensure!(
+        !fields.is_empty()
+            && fields
+                .iter()
+                .all(|f| !f.element.trim().is_empty() && seen.insert(&f.element)),
+        "Pass a different element ID for each field."
+    );
+    for (i, field) in fields.iter().enumerate() {
+        let operation = format!("{id}:field:{i}");
+        let edit = json!({"surface":"browser","action":"type","tab":tab,
+                          "element":field.element,"text":field.text});
+        let mut data = screen_action(app, r, Some(&operation), edit, cancel)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("{i} fields matched. {error:#} Check the form before retrying.")
+            })?;
+        ensure!(
+            data.is_object(),
+            "Missing field result. Check the form before retrying."
+        );
+        if data["ok"] != true || data["matches"] != true {
+            let error = data["error"].as_str().unwrap_or("The value did not match.");
+            let message = format!("Field {}: {error} Check the form before retrying.", i + 1);
+            data["partial"] = json!(i > 0 || data["ok"] == true);
+            data["ok"] = json!(false);
+            data["filled"] = json!(i);
+            data["error"] = json!(message);
+            return Ok(data);
+        }
+    }
+    Ok(json!({"ok":true,"filled":fields.len()}))
+}
+
 async fn screen(
     app: &App,
     r: &Run,
@@ -1146,6 +1316,8 @@ async fn screen(
         "Unknown control surface"
     );
     let action = required(&a, "action")?;
+    let observation = screen_observation(&a)?;
+    let may_submit = matches!(action, "click" | "key");
     if !app.broker.available()
         && app.transaction(|db| {
             r.check_effect(db)?;
@@ -1181,31 +1353,64 @@ async fn screen(
         action,
         "type"
             | "click"
+            | "drag"
             | "upload"
             | "close"
             | "open"
+            | "navigate"
+            | "reload"
             | "key"
             | "scroll"
             | "activate"
             | "focus"
             | "js"
-    );
-    let result = app
-        .broker
-        .execute(r, a, mutating.then_some(id), cancel, app)
-        .await;
-    let mut data = if mutating {
-        let outcome = match &result {
-            Ok(data) if data["outcome_unknown"] == true => WriteOutcome::Unknown,
-            Ok(data) if data["ok"] == true => WriteOutcome::Confirmed,
-            Ok(data) if data["ok"] == false => WriteOutcome::Rejected,
-            _ => WriteOutcome::Unknown,
-        };
-        confirmed(app, r, id, outcome, result)?
+    ) || selects_option(&a);
+    let mut data = if action == "fill" {
+        fill_form(app, r, id, a, cancel).await?
     } else {
-        result?
+        screen_action(app, r, mutating.then_some(id), a, cancel).await?
     };
-    sources::screen(app, r, id, &mut data).await?;
+    if let Some(mut request) = observation {
+        if data["ok"] != true || data["loading"] == true || data["download"] == true {
+            return Ok(data);
+        }
+        if request["surface"] == "browser" && request["tab"].is_null() {
+            request["tab"] = data["tab"].clone();
+        }
+        if may_submit {
+            // Give asynchronous form responses and short transitions a chance
+            // to land. The input is already recorded and the broker is free.
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(data),
+                _ = tokio::time::sleep(Duration::from_millis(180)) => {}
+            }
+        }
+        // Recheck the live task and selected tab or foreground app on a
+        // separate dispatch. A lost focus must never trigger reactivation.
+        let view: Result<()> = async {
+            let mut view = app.broker.execute(r, request, None, cancel, app).await?;
+            ensure!(
+                view["ok"] == true,
+                "{}",
+                view["error"].as_str().unwrap_or("Check the view again.")
+            );
+            sources::screen(app, r, id, &mut view).await?;
+            if let Value::Object(fields) = view {
+                for (key, value) in fields {
+                    if key != "ok" {
+                        data[key] = value;
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = view {
+            data["observation_error"] = json!(error.to_string());
+        }
+    } else {
+        sources::screen(app, r, id, &mut data).await?;
+    }
     Ok(data)
 }
 

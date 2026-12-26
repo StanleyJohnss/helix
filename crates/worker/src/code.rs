@@ -45,6 +45,13 @@ pub fn run(source: &str) -> Result<()> {
     let runtime = Runtime::new()?;
     let context = Context::full(&runtime)?;
     context.with(|ctx| -> Result<()> {
+        // SAFETY: the context owns a live runtime for this whole callback.
+        // This is a disposable worker process. An Atomics.wait between page
+        // observations cannot block the service, its input lock or Stop.
+        unsafe {
+            let runtime = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+            rquickjs::qjs::JS_SetCanBlock(runtime, true);
+        }
         let globals = ctx.globals();
         for (name, callback) in [("bash", shell as fn(&str) -> Result<String>),
             ("patch", super::local::patch)] {
@@ -92,6 +99,10 @@ pub fn run(source: &str) -> Result<()> {
                 };
             })(dispatchTool);
             delete globalThis.dispatchTool;
+            globalThis.sleep = ms => {
+                if (!Number.isFinite(ms) || ms < 0) throw new RangeError("Use a non-negative delay in milliseconds.");
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+            };
             globalThis.print = (...items) => writeLine(items.map(x =>
                 typeof x === 'string' ? x : JSON.stringify(x) ?? String(x)).join(' '));
             globalThis.console = { log: print, warn: print, error: print };

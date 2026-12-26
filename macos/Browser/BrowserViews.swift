@@ -5,21 +5,26 @@ import WebKit
 @MainActor
 struct HelixBrowserPanel: View {
     @ObservedObject var broker: HelixBrowserBroker
+    var expanded: Binding<Bool>?
+    var controlsInset: CGFloat = 0
 
-    var body: some View { HelixPanelContent(broker: broker, workspace: broker.workspace) }
+    var body: some View {
+        HelixPanelContent(broker: broker, workspace: broker.workspace, expanded: expanded, controlsInset: controlsInset)
+    }
 }
 
 @MainActor
 private struct HelixPanelContent: View {
     @ObservedObject var broker: HelixBrowserBroker
     @ObservedObject var workspace: HelixWorkspace
+    let expanded: Binding<Bool>?
+    let controlsInset: CGFloat
     @State private var address = ""
     @State private var invalid = false
     @State private var dropping = false
     @FocusState private var addressFocused: Bool
 
     private func newTab() {
-        broker.manual()
         broker.add(nil, owner: nil)
         addressFocused = true
     }
@@ -33,8 +38,20 @@ private struct HelixPanelContent: View {
             HStack(spacing: 4) {
                 tabStrip
                 addMenu
+                if let expanded {
+                    let full = expanded.wrappedValue
+                    HelixIconButton(full ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                                    full ? "Restore Panel" : "Expand Panel") {
+                        // Typing must not go to the composer behind the panel.
+                        if !full, let window = workspace.anchor?.window, !workspace.hasFocus(in: window) {
+                            window.makeFirstResponder(nil)
+                        }
+                        expanded.wrappedValue.toggle()
+                    }
+                }
                 HelixIconButton("sidebar.right", "Hide Panel", action: broker.hideBrowser)
             }
+            .padding(.leading, expanded?.wrappedValue == true ? controlsInset : 0)
             .padding(.horizontal, 10)
             .frame(height: 52)
             if let notice = workspace.notice {
@@ -94,30 +111,8 @@ private struct HelixPanelContent: View {
     @ViewBuilder private func web(_ tab: HelixWebTab) -> some View {
         BrowserAddressBar(tab: tab, address: $address, focused: $addressFocused, invalid: $invalid, broker: broker)
             .id(tab.id)
-        if broker.paused || broker.hasControl {
-            HStack {
-                Label(broker.paused ? "Control paused" : "Helix is in control",
-                      systemImage: broker.paused ? "pause.circle" : "cursorarrow")
-                    .font(.callout).lineLimit(1)
-                Spacer(minLength: 4)
-                if broker.paused {
-                    Button("Resume Control", action: broker.resume)
-                } else {
-                    Button("Take Control", action: broker.handoff)
-                }
-            }
-            .controlSize(.small)
-            .padding(.horizontal, 14).padding(.bottom, 10)
-        }
         Divider()
-        ZStack {
-            BrowserWebContainer(tab: tab, broker: broker).id(tab.id)
-            BrowserPageState(tab: tab, workspace: workspace, focus: { addressFocused = true }, openFile: broker.chooseFile,
-                             open: { broker.openDocument(HelixDocumentAddress(path: $0)) })
-            BrowserMarks(tab: tab, marks: tab.marks, broker: broker, workspace: workspace)
-        }
-        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-        .clipped()
+        BrowserPage(tab: tab, broker: broker, focus: { addressFocused = true })
     }
 
     private var tabStrip: some View {
@@ -130,10 +125,8 @@ private struct HelixPanelContent: View {
                                 BrowserTabLabel(tab: item,
                                                 selected: workspace.selected == nil && item === broker.current,
                                                 fresh: workspace.fresh.contains(id)) {
-                                    broker.manual()
                                     broker.select(item)
                                 } close: {
-                                    broker.manual()
                                     broker.close(item)
                                 }
                             } else if let document = workspace.documents.first(where: { $0.id == id }) {
@@ -161,7 +154,6 @@ private struct HelixPanelContent: View {
     private func documentTab(_ document: HelixDocumentTab) -> some View {
         HelixTabLabel(title: document.name, icon: HelixDocumentKind.icon(document.path), help: document.path,
                       selected: workspace.selected === document, fresh: workspace.fresh.contains(document.id)) {
-            broker.manual()
             workspace.select(document)
         } close: {
             broker.close(document)
@@ -174,6 +166,134 @@ private struct HelixPanelContent: View {
     }
 }
 
+/// A normal window stays on its own Space. Attaching a page does not order
+/// the window in, change the key window or touch the chat's first responder.
+@MainActor
+final class HelixAgentWindow: NSWindow {
+    init() {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 820),
+                   styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        tabbingMode = .disallowed
+        title = "Astra’s Browser"
+        minSize = NSSize(width: 420, height: 320)
+        center()
+    }
+
+    func display(_ tab: HelixWebTab, broker: HelixBrowserBroker) {
+        let host = NSHostingView(rootView: AgentBrowserPanel(broker: broker, tab: tab))
+        host.sizingOptions = []
+        contentView = host
+        host.layoutSubtreeIfNeeded()
+        initialFirstResponder = tab.web
+        makeFirstResponder(tab.web)
+    }
+
+    func showWaitingPage() {
+        initialFirstResponder = nil
+        makeFirstResponder(nil)
+        let host = NSHostingView(rootView: VStack(spacing: 12) {
+            Image(systemName: "cursorarrow").font(.system(size: 30)).foregroundStyle(Color.helixMint)
+            Text("No tabs open").font(.headline)
+            Text("Astra’s pages will appear here. You can leave this window on another desktop.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 290)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.helixCanvas))
+        host.sizingOptions = []
+        contentView = host
+    }
+
+    // Closing the viewer should leave the task and its viewport intact.
+    override func performClose(_ sender: Any?) {
+        if attachedSheet == nil { orderOut(sender) }
+    }
+}
+
+@MainActor
+private struct AgentBrowserPanel: View {
+    @ObservedObject var broker: HelixBrowserBroker
+    let tab: HelixWebTab
+    @State private var address = ""
+    @State private var invalid = false
+    @FocusState private var addressFocused: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                ScrollViewReader { reader in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 4) {
+                            ForEach(broker.agentTabs) { item in
+                                BrowserTabLabel(tab: item, selected: item === tab, fresh: false) {
+                                    if item !== tab {
+                                        broker.manual(tab)
+                                        broker.selectAgentTab(item)
+                                    }
+                                } close: {
+                                    if item === tab { broker.manual(tab) }
+                                    broker.close(item)
+                                }
+                            }
+                        }
+                    }
+                    .onAppear { reader.scrollTo(tab.id) }
+                }
+                if broker.paused {
+                    Button("Resume Control", action: broker.resume)
+                } else if broker.controllingBrowser {
+                    Label("Astra", systemImage: "cursorarrow").foregroundStyle(Color.helixMint)
+                    Button("Take Control", action: broker.handoff)
+                }
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 12)
+            .frame(height: 46)
+            BrowserAddressBar(tab: tab, address: $address, focused: $addressFocused, invalid: $invalid, broker: broker)
+            Divider()
+            BrowserPage(tab: tab, broker: broker, focus: { addressFocused = true })
+        }
+        .font(.system(size: 13))
+        .background(Color.helixSidebar)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Astra’s Browser")
+    }
+}
+
+@MainActor
+private struct BrowserPage: View {
+    let tab: HelixWebTab
+    let broker: HelixBrowserBroker
+    let focus: () -> Void
+
+    var body: some View {
+        ZStack {
+            BrowserWebContainer(tab: tab, broker: broker).id(tab.id)
+            BrowserPageState(tab: tab, workspace: broker.workspace, focus: focus, openFile: broker.chooseFile,
+                             open: { broker.openDocument(HelixDocumentAddress(path: $0)) })
+            BrowserMarks(tab: tab, marks: tab.marks, broker: broker, workspace: broker.workspace)
+            if tab.owner != nil {
+                BrowserPointer(tab: tab).allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .clipped()
+    }
+}
+
+/// A sibling of the web view. It cannot appear in a page snapshot or intercept input.
+private struct BrowserPointer: NSViewRepresentable {
+    let tab: HelixWebTab
+
+    func makeNSView(context: Context) -> HelixAgentPointer {
+        let pointer = HelixAgentPointer(frame: .zero)
+        pointer.keepPosition = true
+        tab.pointer = pointer
+        return pointer
+    }
+    func updateNSView(_ view: HelixAgentPointer, context: Context) {}
+}
+
 @MainActor
 private struct BrowserMarks: View {
     @ObservedObject var tab: HelixWebTab
@@ -184,7 +304,7 @@ private struct BrowserMarks: View {
     var body: some View {
         if !tab.address.isEmpty && tab.failure == nil {
             HelixWebOverlay(marks: marks, workspace: workspace, url: tab.address, title: tab.title,
-                            enabled: !broker.hasControl)
+                            enabled: tab.owner == nil || !broker.hasControl)
         }
     }
 }
@@ -206,7 +326,7 @@ private struct BrowserAddressBar: View {
             return
         }
         guard let url = HelixBrowserSafety.destination(for: address) else { invalid = true; return }
-        broker.manual()
+        broker.manual(tab)
         invalid = false
         focused = false
         tab.load(url)
@@ -215,19 +335,19 @@ private struct BrowserAddressBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 2) {
-                HelixIconButton("chevron.left", "Back", size: 25) { broker.manual(); tab.web.goBack() }
+                HelixIconButton("chevron.left", "Back", size: 25) { broker.manual(tab); tab.web.goBack() }
                     .disabled(!tab.back).keyboardShortcut("[", modifiers: .command)
-                HelixIconButton("chevron.right", "Forward", size: 25) { broker.manual(); tab.web.goForward() }
+                HelixIconButton("chevron.right", "Forward", size: 25) { broker.manual(tab); tab.web.goForward() }
                     .disabled(!tab.forward).keyboardShortcut("]", modifiers: .command)
                 HelixIconButton(tab.loading ? "xmark" : "arrow.clockwise",
                                 tab.loading ? "Stop loading" : "Reload", size: 25) {
-                    broker.manual()
+                    broker.manual(tab)
                     if tab.loading { tab.stop() } else { tab.reload() }
                 }
                 .disabled(tab.shown.isEmpty && !tab.loading)
                 .keyboardShortcut("r", modifiers: .command)
                 HStack(spacing: 7) {
-                    Button { focused = true } label: {
+                    Button { broker.manual(tab); focused = true } label: {
                         Image(systemName: tab.shown.hasPrefix("https://") ? "lock" : "globe")
                             .font(.system(size: 12)).foregroundStyle(.secondary)
                     }
@@ -242,7 +362,9 @@ private struct BrowserAddressBar: View {
                             if !focused { address = value; invalid = false }
                         }
                         .onChange(of: focused) { _, isEditing in
-                            if isEditing { broker.manual() } else { address = tab.shown; invalid = false }
+                            // AppKit can focus the first field just because the
+                            // window appeared. Only real input is a handoff.
+                            if !isEditing { address = tab.shown; invalid = false }
                         }
                     if invalid {
                         Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Color.helixAmber)
@@ -265,7 +387,7 @@ private struct BrowserAddressBar: View {
                         Button("Open") { broker.openDocument(HelixDocumentAddress(path: file.path)) }
                     }
                     if tab.pdf {
-                        Button("Open as Document") { broker.manual(); tab.openAsDocument() }
+                        Button("Open as Document") { broker.manual(tab); tab.openAsDocument() }
                     }
                 }
                 .buttonStyle(.helixSoft).controlSize(.small).padding(.leading, 6)
@@ -300,6 +422,38 @@ private struct BrowserTabLabel: View {
     }
 }
 
+/// Keep the drag in AppKit as the pointer crosses between the chat and WebKit.
+struct HelixBrowserDivider: NSViewRepresentable {
+    let width: CGFloat
+    let resize: (CGFloat) -> Void
+    let reset: () -> Void
+
+    final class Handle: NSView {
+        var divider: HelixBrowserDivider?
+        private var rightEdge: CGFloat?
+
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func mouseDown(with event: NSEvent) {
+            guard let divider else { return }
+            if event.clickCount == 2 {
+                rightEdge = nil
+                divider.reset()
+            } else {
+                rightEdge = event.locationInWindow.x + divider.width
+            }
+        }
+        override func mouseDragged(with event: NSEvent) {
+            if let rightEdge { divider?.resize(rightEdge - event.locationInWindow.x) }
+        }
+        override func mouseUp(with event: NSEvent) { rightEdge = nil }
+    }
+
+    func makeNSView(context: Context) -> Handle { Handle() }
+    func updateNSView(_ view: Handle, context: Context) { view.divider = self }
+}
+
 @MainActor
 private struct BrowserWebContainer: NSViewRepresentable {
     let tab: HelixWebTab
@@ -311,9 +465,10 @@ private struct BrowserWebContainer: NSViewRepresentable {
         // Observe only local events aimed at this visible web view. Typing in
         // the composer or navigating the chat must not interrupt automation.
         init(tab: HelixWebTab, broker: HelixBrowserBroker) {
+            guard tab.owner != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) {
                 [weak tab, weak broker] event in
-                guard let broker, let tab, broker.isPresented, broker.current === tab, broker.hasControl,
+                guard let broker, let tab, broker.agentTab === tab, broker.controllingBrowser,
                       let window = tab.web.window, event.window === window else { return event }
                 if event.type == .keyDown {
                     if HelixWebTab.isPageKey(event) { return nil }
@@ -321,9 +476,14 @@ private struct BrowserWebContainer: NSViewRepresentable {
                     if event.keyCode == 53 {
                         return broker.handoffBrowserIfActive() ? nil : event
                     }
-                    broker.manual()
-                } else if tab.web.visibleRect.contains(tab.web.convert(event.locationInWindow, from: nil)) {
-                    broker.manual()
+                    broker.manual(tab)
+                } else {
+                    for view in [tab.web, tab.addressArea].compactMap({ $0 }) where view.window === window {
+                        if view.visibleRect.contains(view.convert(event.locationInWindow, from: nil)) {
+                            broker.manual(tab)
+                            break
+                        }
+                    }
                 }
                 return event
             }

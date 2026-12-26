@@ -451,8 +451,14 @@ import WebKit
                         try await Task.sleep(for: .milliseconds(300))
                         break
                     }
+                    let start = point
+                    let dx = CGFloat(step.number("dragX"))
+                    var events: [(NSEvent.EventType, CGFloat)] = [(.leftMouseDown, 0)]
+                    if dx != 0 { events += [(.leftMouseDragged, dx / 2), (.leftMouseDragged, dx)] }
+                    events.append((.leftMouseUp, dx))
                     for _ in 0..<max(1, step.number("times")) {
-                        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        for (type, offset) in events {
+                            let point = NSPoint(x: start.x + offset, y: start.y)
                             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber,
                                 context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { throw Failure("No click event.") }
@@ -942,10 +948,13 @@ import WebKit
 
     /// Asks for the labels as a screen reader does. SwiftUI builds them for such
     /// a client only, and an app may ask about itself without a permission.
-    /// The main thread answers, so ask from another one.
+    /// macOS 27 can answer in-process on the calling thread. SwiftUI needs
+    /// the main queue there, while earlier systems dispatch to it themselves.
     private nonisolated static func labels(in title: String) async -> [String] {
         await withCheckedContinuation { done in
-            DispatchQueue.global().async {
+            let queue: DispatchQueue
+            if #available(macOS 27, *) { queue = .main } else { queue = .global() }
+            queue.async {
                 func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
                     var value: CFTypeRef?
                     return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
@@ -1050,6 +1059,7 @@ import WebKit
         if case let .activity(item) = session.activityPanel { report["activity_id"] = item.id }
         report["browser"] = broker.isPresented
         report["browser_attached"] = broker.current?.web.window === window
+        report["browser_width"] = broker.current?.web.bounds.width
         report["tabs"] = broker.tabs.count
         if let list = transcript(window) { report["list"] = list.report }
         report["scrolls"] = views(view).compactMap { $0 as? NSScrollView }

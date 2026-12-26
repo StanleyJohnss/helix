@@ -76,15 +76,16 @@ enum HelixStepKind: String, CaseIterable {
     private static func screen(surface: String, action: String, title: String) -> Self {
         let mac = surface == "mac" || (surface.isEmpty && title.hasPrefix("Mac"))
         switch action {
-        case "open": return .pageOpen
-        case "click": return .pageClick
-        case "type": return .pageType
+        case "open", "navigate", "reload": return .pageOpen
+        case "click", "drag": return .pageClick
+        case "type", "fill", "set_value": return .pageType
         case "key": return .pageKey
         case "scroll": return .pageScroll
-        case "read", "inspect": return .pageRead
+        case "read", "inspect", "sample": return .pageRead
         case "js": return .pageScript
         case "snapshot": return .screenshot
         case "upload": return .pageUpload
+        case "select" where title == "Choose an option": return .pageType
         case "tabs", "select", "close": return .tabs
         default:
             if mac { return .macControl }

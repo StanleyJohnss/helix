@@ -395,7 +395,10 @@ private struct Failure: LocalizedError {
         try require(broker.workspace.selected == nil, "selecting a web tab brings it up")
         broker.workspace.select(document)
         let second = broker.add(nil, owner: "agent")
-        try require(broker.workspace.selected == nil && broker.current === second, "an agent's new tab comes up")
+        try require(broker.workspace.selected === document && broker.current === web && broker.agentTab === second,
+                    "an agent tab displaced the open document")
+        broker.close(second)
+        broker.select(web)
 
         func show(_ extra: [String: Any]) async -> [String: Any] {
             var request: [String: Any] = ["surface": "workspace", "action": "show", "thread": "t1"]
@@ -1629,7 +1632,7 @@ private struct Failure: LocalizedError {
         try wave.write(to: folder.appendingPathComponent("silence.wav"))
         let panel = Panel(folder)
         let live = try await panel.open("sound.html", """
-            <audio id=a src=silence.wav autoplay loop></audio>
+            <audio id=a src=silence.wav loop></audio>
             <script>window.c = new AudioContext(); const o = c.createOscillator(), g = c.createGain()
             g.gain.value = 0; o.connect(g).connect(c.destination); o.start()</script>
             """)
@@ -1638,6 +1641,8 @@ private struct Failure: LocalizedError {
             let value = try await run(view, "return [!a.paused, a.currentTime, c.currentTime]") as? [Any] ?? []
             return (value[0] as? Bool ?? false, value[1] as? Double ?? 0, value[2] as? Double ?? 0)
         }
+        // The offscreen test window is not eligible for autoplay.
+        try await run(view, "await a.play(); await c.resume()")
         try await wait("did not play") { (try? await state())?.playing == true }
         let other = try await panel.open("other.html", "<p>x</p>")
         _ = try await panel.page(other)
@@ -2016,9 +2021,11 @@ private struct Failure: LocalizedError {
             V.view.span();
             V.view.selected();
             const input = document.querySelector('.formula input'), before = input.value;
-            input.focus();
+            // An offscreen document can change activeElement without sending
+            // focus events. Exercise the handlers without activating the app.
+            input.dispatchEvent(new FocusEvent('focus'));
             input.value = 'new';
-            input.blur();
+            input.dispatchEvent(new FocusEvent('blur'));
             return before
             """) as? String
         await tab.commit()
