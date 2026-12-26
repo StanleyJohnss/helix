@@ -6,7 +6,9 @@ Use **Take Control** during automation to stop input and invalidate pending hand
 
 ## Built-in browser
 
-Use the right sidebar button at the top of Helix to show or hide the browser. It opens beside the conversation in the main window. Drag its left edge to resize it when there is room. On narrow windows it overlays the chat. Hiding the panel keeps tabs and their current pages until you close the tabs or quit the interface. Opening a tab for an agent leaves the current application in front.
+Use the right sidebar button at the top of Helix to show or hide the browser. It opens beside the conversation in the main window. Drag its left edge to resize it when there is room. On narrow windows it overlays the chat. Hiding the panel keeps the tabs and pauses their media. Opening a tab for an agent leaves the current application in front.
+
+Helix keeps up to 12 recently used manual pages live, or six under memory pressure. Older tabs stay in the strip. Selecting one can reload its page with WebKit’s navigation history and scroll position. Script state can change after a reload. Task tabs, login popups, downloads and pages with detected edits stay live even above the limit.
 
 Press ⌘L to enter a web address or search phrase. Helix sends search text to Google only when you press Return. You can also open a source link from chat. Press ⌘W while editing the address or using the page to close the selected browser tab.
 

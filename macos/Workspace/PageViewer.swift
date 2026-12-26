@@ -107,6 +107,24 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
 @MainActor final class HelixViewerPage: NSObject, WKNavigationDelegate {
     let web: WKWebView
     private let scheme: HelixMediaScheme
+    private static var cached: (rules: String, list: WKContentRuleList)?
+    private static var compiling: [String: [(WKContentRuleList?) -> Void]] = [:]
+
+    /// Share a compilation across simultaneous opens. Failed compilations
+    /// must still fail closed, and a later open must be able to retry.
+    private static func rules(_ done: @escaping (WKContentRuleList?) -> Void) {
+        let rules = HelixPageContainer.rules
+        if let cached, cached.rules == rules { return done(cached.list) }
+        compiling[rules, default: []].append(done)
+        guard compiling[rules]?.count == 1 else { return }
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "helix-viewer", encodedContentRuleList: rules) { list, _ in
+            if let list { cached = (rules, list) }
+            let waiting = compiling.removeValue(forKey: rules) ?? []
+            waiting.forEach { $0(list) }
+        }
+    }
+
     private weak var owner: HelixPageViewer?
     /// The script has said it is there since the page was last loaded.
     private(set) var ready = false
@@ -131,8 +149,7 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
         web.setValue(false, forKey: "drawsBackground")
         web.unregisterDraggedTypes()
         // Load only once the block list is in place.
-        WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "helix-viewer", encodedContentRuleList: HelixPageContainer.rules) { [weak self] list, _ in
+        Self.rules { [weak self] list in
             guard let self else { return }
             guard let list else {
                 self.failed = true

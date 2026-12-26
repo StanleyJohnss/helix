@@ -899,12 +899,31 @@ private struct Failure: LocalizedError {
         workspace = HelixWorkspace()
         workspace.restore(from: store)
         var built = 0
-        for _ in 0..<2 { workspace.show(artifact: "a-1", title: "Plan") { built += 1; return { AnyView(EmptyView()) } } }
+        for _ in 0..<2 {
+            workspace.show(artifact: "a-1", title: "Plan") {
+                built += 1
+                return ({ AnyView(EmptyView()) }, { true }, {}, { false })
+            }
+        }
         workspace.flush()
         let again = HelixWorkspace()
         again.restore(from: store)
         try require(built == 1 && workspace.documents.count == 1 && workspace.selected?.name == "Plan"
                     && again.documents.isEmpty && workspace.recents.isEmpty, "artifact tab")
+
+        // Under pressure the oldest page with unsaved edits refuses eviction.
+        // The next oldest is released and can be recreated when selected.
+        var resident = Set<Int>()
+        for index in 0..<HelixWorkspace.shortLimit {
+            workspace.show(artifact: "preview-\(index)", title: "Preview") {
+                ({ AnyView(EmptyView()) }, { resident.contains(index) }, { _ = resident.insert(index) },
+                 { resident.remove(index) != nil })
+            }
+        }
+        workspace.short(true)
+        try await wait("oldest discardable artifact") { resident == Set(1..<HelixWorkspace.shortLimit) }
+        workspace.select(workspace.documents[1])
+        try require(resident.contains(0), "missing artifact after switching back")
     }
 
     /// A service that saves slowly, can fail once, and refuses an outdated base as the real one does.

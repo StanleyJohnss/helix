@@ -25,6 +25,8 @@ Supply a full document or a fragment in `data.html`. It can include inline style
 
 WebKit follows the Helix theme through `prefers-color-scheme`. Use responsive widths and natural document height. The inline card follows content changes with an animation unless Reduce Motion is on. A tall page scrolls inside the card. Viewport-relative heights such as `100vh` size content against the current preview. **Expand** and **Done** move one live page between the chat and the larger view, preserving its controls and scripts.
 
+HTML previews in side panel tabs share the workspace’s pool of live document views. When the pool fills up, a hidden preview can reopen from its saved state. A preview that received pointer, keyboard or form input stays live so unsaved edits survive.
+
 Read `window.helixArtifact.state` on load. It starts as `{}`. Use `helixArtifact.save(object, optionalLabel)` to restore JSON view data on reopening the chat. Keep the label short, plain text and suitable for the next user message. **Add selection to chat** inserts the title and label in the composer. Without a label the menu offers **Add title to chat**. **Reload preview** restarts the page with its saved state. **Reset** returns it to the initial view.
 
 ### Native templates
@@ -67,7 +69,7 @@ The service stores `{artifact_id,revision,manifest,state}`. Each view update sen
 
 The service checks the revision and bounds before saving. The client checks them again when loading. An incompatible state opens at the initial view with a warning. Reset saves the initial selection. A damaged manifest shows a readable summary and retry button. Local controls do not make provider requests. **Add selection to chat** inserts a description into the composer for review. It leaves out edited mockup values.
 
-The web renderer uses a dedicated nonpersistent WKWebView. Its sandboxed frame has an opaque origin. The content policy, a WebKit rule list and a disabled WebRTC block external resources and connections. An exported page has only the content policy, so open exports of untrusted pages with care. The preview has no chat tools, personal browser profile or file picker. A WebKit observer in an isolated script world forwards only size, error and view-state updates for that page. The Rust and Swift validators allow up to 4 MiB per HTML manifest and 128 KiB per saved view. Native templates retain their limits of 128 KiB and 8 KiB. Edits may be saved locally with the chat. Use sample data and never enter credentials.
+The web renderer uses a dedicated nonpersistent WKWebView. Its sandboxed frame has an opaque origin. The content policy, a WebKit rule list and a disabled WebRTC block external resources and connections. An exported page has only the content policy, so open exports of untrusted pages with care. The preview has no chat tools, personal browser profile or file picker. A WebKit observer in an isolated script world forwards size, error and view-state updates and signals when someone interacts with the page. The interaction signal contains no typed text or pointer coordinates. The Rust and Swift validators allow up to 4 MiB per HTML manifest and 128 KiB per saved view. Native templates retain their limits of 128 KiB and 8 KiB. Edits may be saved locally with the chat. Use sample data and never enter credentials.
 
 ## Export and verification
 

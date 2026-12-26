@@ -73,7 +73,16 @@ final class HelixCommentDraft {
 @MainActor final class HelixWorkspace: ObservableObject {
     @Published private(set) var documents: [HelixDocumentTab] = []
     /// Nil shows the current web tab.
-    @Published private(set) var selected: HelixDocumentTab?
+    @Published private(set) var selected: HelixDocumentTab? {
+        didSet { pagesChanged() }
+    }
+    var pagesChanged: () -> Void = {}
+    var panelVisible = true {
+        didSet {
+            pages.keeps = panelVisible && limit == Self.liveLimit
+            if panelVisible { spare() }
+        }
+    }
     @Published private(set) var order: [String] = []
     /// Tabs with something the user has not seen.
     @Published private(set) var fresh: Set<String> = []
@@ -137,7 +146,8 @@ final class HelixCommentDraft {
     /// Fewer views and no spare while memory is short.
     func short(_ short: Bool) {
         limit = short ? Self.shortLimit : Self.liveLimit
-        pages.keeps = !short
+        pages.keeps = !short && panelVisible
+        pagesChanged()
         Task { await trim() }
     }
 
@@ -152,9 +162,9 @@ final class HelixCommentDraft {
     }
 
     /// Adds or reuses the tab showing an artifact. It is not kept across restarts.
-    func show(artifact key: String, title: String, content: () -> () -> AnyView) {
+    func show(artifact key: String, title: String, panel: () -> HelixEmbeddedPanel) {
         let tab = documents.first { $0.path == "helix-artifact:" + key } ?? {
-            let tab = HelixDocumentTab(artifact: key, title: title, content: content())
+            let tab = HelixDocumentTab(artifact: key, title: title, panel: panel())
             documents.append(tab)
             order.append(tab.id)
             return tab
@@ -223,6 +233,10 @@ final class HelixCommentDraft {
         tab.visits += 1
         used.removeAll { $0 === tab }
         used.append(tab)
+        if let panel = tab.panel {
+            panel.wake()
+            Task { await trim() }
+        }
     }
 
     /// Evicts the views of the tabs used longest ago. One that holds what can't
@@ -233,8 +247,12 @@ final class HelixCommentDraft {
         defer { trimming = false }
         var pinned: Set<String> = []
         // A 3D model frees its drawing memory by itself and has no web page to give back.
-        while used.filter({ $0.page is HelixRetainedViewer }).count > limit,
-              let tab = used.first(where: { $0.page is HelixRetainedViewer && $0 !== selected && !pinned.contains($0.id) }) {
+        while used.filter({ $0.hasPage }).count > limit,
+              let tab = used.first(where: { $0.hasPage && $0 !== selected && !pinned.contains($0.id) }) {
+            if let panel = tab.panel {
+                if !panel.park() || tab.hasPage { pinned.insert(tab.id) }
+                continue
+            }
             if await !tab.park(while: { self.selected !== tab }) { pinned.insert(tab.id) }
         }
         spare()

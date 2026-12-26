@@ -128,6 +128,10 @@ struct HelixReview: Equatable {
     }
 }
 
+/// Keep the artifact model while allowing a hidden HTML view to relinquish
+/// its WebKit process. Native artifact controls have no page to release.
+typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () -> Void, park: () -> Bool)
+
 @MainActor final class HelixDocumentTab: ObservableObject, Identifiable {
     enum Load: Equatable { case loading, ready, missing, unreadable(String) }
     struct Reveal: Equatable { let at: String; let token: Int }
@@ -139,7 +143,9 @@ struct HelixReview: Equatable {
     var name: String { title ?? url.lastPathComponent }
     /// For a tab that is not a file: its title and what it shows.
     private var title: String?
-    private(set) var embedded: (() -> AnyView)?
+    private(set) var panel: HelixEmbeddedPanel?
+    var embedded: (() -> AnyView)? { panel?.view }
+    var hasPage: Bool { page is HelixRetainedViewer || panel?.live() == true }
 
     @Published private(set) var load = Load.loading
     @Published private(set) var info: [String: Any] = [:]
@@ -214,11 +220,11 @@ struct HelixReview: Equatable {
     }
 
     /// A tab for something that lives in the chat rather than on disk.
-    init(artifact key: String, title: String, content: @escaping () -> AnyView) {
+    init(artifact key: String, title: String, panel: HelixEmbeddedPanel) {
         path = "helix-artifact:" + key
         kind = .artifact
         self.title = title
-        embedded = content
+        self.panel = panel
         load = .ready
     }
 
