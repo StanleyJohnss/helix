@@ -517,8 +517,18 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             config.rect = try HelixBrowserSafety.crop(for: request, bounds: source.bounds)
             // AppKit can keep the visible occlusion bit after orderOut.
             // The document's visibility is the clock WebKit actually uses.
+            var fields: [[String: Any]]?
             if hasAdapter {
-                _ = try? await web.evaluateJavaScript(HelixWebFrames.advance, in: nil, contentWorld: world)
+                if request["empty_fields"] as? Bool == true, request.screenOption("rect") == nil,
+                   request.screenOption("compare") == nil {
+                    let query: [String: Any] = ["kind": "webkit", "action": "read", "empty_fields": true,
+                                                "origin": site, "lease": elementLease]
+                    let view = try? await web.callAsyncJavaScript(HelixWebFrames.advance + "return helixPage(request);",
+                        arguments: ["request": query], in: nil, contentWorld: world) as? [String: Any]
+                    fields = view?["elements"] as? [[String: Any]]
+                } else {
+                    _ = try? await web.evaluateJavaScript(HelixWebFrames.advance, in: nil, contentWorld: world)
+                }
                 guard current(), viewport() == source else { throw HelixBrowserError("The page changed.") }
             }
             let image = try await web.takeSnapshot(configuration: config)
@@ -531,7 +541,14 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             guard current(), viewport() == source else { throw HelixBrowserError("The page changed.") }
             captured = source
             comparison = shot.comparison
-            return shot.result
+            var result = shot.result
+            // Optional controls must never crowd the PNG out of the IPC frame.
+            if let fields, !fields.isEmpty, let image = result["image_base64"] as? HelixSnapshotPayload,
+               let data = try? JSONSerialization.data(withJSONObject: fields),
+               image.base64.count + data.count <= HelixBrowserSafety.payloadBytes {
+                result["elements"] = fields
+            }
+            return result
         }
         guard hasAdapter else { throw HelixBrowserError("The browser interaction resource is missing. Rebuild Helix.") }
         let key = action == "key" ? try keys(request) : nil

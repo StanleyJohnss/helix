@@ -82,6 +82,10 @@ function helixPage(request) {
         return {ok: true, y: window.scrollY};
     }
     if (action === "read") {
+        // A full view after a click can include a fresh empty answer field.
+        // Preserve a valid read or click-to-type binding.
+        const blanks = request.kind === "webkit" && request.empty_fields === true;
+        if (blanks && state?.lease === request.lease && (state.focused || state.handles?.size)) return {ok: true};
         const handles = new Map();
         const elements = [];
         const readableControls = new Set();
@@ -89,7 +93,7 @@ function helixPage(request) {
             created: performance.now()};
         // Draw the same 16 random bytes per ID in one call per read.
         const limit = 160;
-        const controls = document.querySelectorAll(selector);
+        const controls = document.querySelectorAll(blanks ? "input,textarea" : selector);
         const bytes = crypto.getRandomValues(new Uint8Array(Math.min(limit, controls.length) * 16));
         const ids = bytes.toHex ? bytes.toHex() : Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
         let scanned = 0, optionBudget = 30000;
@@ -98,6 +102,13 @@ function helixPage(request) {
             if (++scanned > 1200 || elements.length >= limit) { truncated = true; break; }
             const style = controlStyle(el);
             if (!style) continue;
+            if (blanks) {
+                if (!editableText(el) || el.value || el.readOnly || disabled(el) || sensitive(el, style)) continue;
+                const box = el.getBoundingClientRect();
+                const x = (Math.max(0, box.left) + Math.min(innerWidth, box.right)) / 2;
+                const y = (Math.max(0, box.top) + Math.min(innerHeight, box.bottom)) / 2;
+                if (document.elementFromPoint(x, y) !== el) continue;
+            }
             if (sensitive(el, style)) {
                 elements.push({role: "protected", label: "User input required"});
                 continue;
@@ -148,6 +159,7 @@ function helixPage(request) {
             }
             elements.push(item);
         }
+        if (blanks) return {ok: true, elements};
         const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
         // Reuse control visibility only for its own text in this synchronous
         // read. Always check text exclusions and revalidate before input.

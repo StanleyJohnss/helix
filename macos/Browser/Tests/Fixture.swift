@@ -521,6 +521,16 @@ struct BrowserChecks {
         let rotated = try await sample()
         try require(rotated.redComponent < 0.1, "A hidden snapshot missed the rotated canvas")
         try require(rotated.greenComponent > 0.9, "A hidden snapshot missed the animated mark")
+        // After a visual prompt, the pre-click IDs are stale. The field in
+        // the new view must still be empty when Astra comes back to fill it.
+        let visual = await run("snapshot", ["tab": target["tab"]!, "empty_fields": true])
+        guard let inputs = visual["elements"] as? [[String: Any]], inputs.count == 1,
+              inputs.first?["label"] as? String == "Name", let reply = inputs.first?["id"] as? String else {
+            throw HelixBrowserError("The visual prompt did not return just the empty field")
+        }
+        _ = try await broker.agentTab?.web.evaluateJavaScript("document.getElementById('name').value = 'Changed'")
+        let old = await run("type", ["tab": target["tab"]!, "element": reply, "text": "Answer"])
+        try require(old["ok"] as? Bool == false, "A snapshot field overwrote a later edit")
         // A tab selection must never stand in for choosing an option in a form.
         _ = try await scriptResult("""
             const guests = document.createElement("select");
@@ -559,6 +569,7 @@ struct BrowserChecks {
         let tap: [String: Any] = ["tab": target["tab"]!, "x": 102, "y": 82]
         let type: [String: Any] = ["tab": target["tab"]!, "text": "Café"]
         try require(await run("click", tap)["posted"] as? Bool == true, "A field click was lost")
+        _ = await run("snapshot", ["tab": target["tab"]!, "empty_fields": true])
         let typed = await run("type", type)
         let value = try await scriptResult("return document.getElementById('target').value")
         try require(typed["ok"] as? Bool == true && value as? String == "Café", "Typing after a coordinate click failed")
