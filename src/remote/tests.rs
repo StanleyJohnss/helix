@@ -304,8 +304,12 @@ async fn start_and_send_use_native_receipts_and_reject_a_stale_chat() -> Result<
     );
     let first = required(&started.data, "run")?;
     app.transaction(|db| finish(db, first, "completed", None))?;
-    args["last_run"] = json!(run.id);
+    args["last_run"] = json!(first);
     args["text"] = json!("Second");
+    // Only an explicit null means the phone observed no checkout.
+    assert_eq!(phone.action("send", args.clone()).await?.status, 400);
+    args["worktree"] = Value::Null;
+    args["last_run"] = json!(run.id);
     assert_eq!(phone.action("send", args.clone()).await?.status, 400);
     args["last_run"] = json!(first);
     let next = phone.action("send", args).await?;
