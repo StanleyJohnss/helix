@@ -62,7 +62,7 @@ Expand a search or its linked summary in the turn history. Searches and commands
 
 ### Questions, context and usage
 
-An open question shares the composer’s frame and controls. It replaces the message field unless you’re already writing or dictating. The stop button, context gauge and current model stay visible. Collapse the card to write a separate message. Helix keeps your message and pending answer separate.
+An open question shares the composer’s frame and controls. It replaces the message field unless you’re already writing. The stop button, context gauge and current model stay visible. Collapse the card to write a separate message. Helix keeps your message and pending answer separate.
 
 The **Context** gauge beside the model shows how much of the context window is in use. Click it for the last request’s input token count, cached share, **Compact context** and **Working memory**.
 
