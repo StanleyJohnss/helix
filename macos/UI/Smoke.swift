@@ -545,15 +545,29 @@ import WebKit
                 case "clickTurn":
                     let click = HelixTurnClick()
                     NotificationCenter.default.post(name: .helixClickTurn, object: click)
+                    // New output while the clicked line is still held. The fixture's
+                    // own replies take too uneven a time to arrive within that.
+                    if step["grow"] as? Bool == true, let last = session.events.last {
+                        try await Task.sleep(for: .milliseconds(150))
+                        var output = last
+                        output["id"] = last.number("id") + 1
+                        output["kind"] = "user"
+                        output["text"] = String(repeating: "One more line.\n\n", count: 10)
+                        output["data"] = HelixObject()
+                        session.append(output)
+                    }
                     try await Task.sleep(for: .milliseconds(900))
                     guard let before = click.before, let after = click.place(), let id = session.threadID else {
                         throw Failure("No turn line to click.")
                     }
-                    outcome = ["before": before, "after": after, "clicked": session.draft(id).pinned]
+                    outcome = ["before": before, "after": after, "open": click.open, "clicked": session.draft(id).pinned]
                 case "touch":
                     // Lets a fixture command that waits for this file go on.
                     try await Task.sleep(for: .seconds(step.number("after")))
                     try Data().write(to: URL(fileURLWithPath: step.string("path")))
+                case "openMessage":
+                    guard let id = session.threadID else { throw Failure("Select a chat first.") }
+                    await session.openMessage(step.number("event"), in: id)
                 case "earlier":
                     guard session.hasEarlier else { throw Failure("Expected an earlier page.") }
                     await session.prependActivity()

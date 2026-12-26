@@ -328,6 +328,9 @@ def scenario(home):
     tool_history(home, first[0])
     turn_line(home, first[0])
     long_turn(home, first[0])
+    paging_out_beside_a_view(home, first[0])
+    closing_while_output_arrives(home, first[0])
+    agent_error(home, first[0])
     job_history(home, first[0])
     agent_history(home, first[0])
 
@@ -481,8 +484,83 @@ def long_turn(home, project):
     assert not older["earlier"] and older["events"] == older["unique"] == len(events), older["events"]
     assert older["row_kinds"] == ["user", "header", "answer", "user", "tail", "user"] \
         or older["row_kinds"] == ["user", "answer", "user", "tail", "user"], older["row_kinds"]
+    # A passage found by a search from the middle of the steps brings the turn's messages too.
+    report = interface(home, [{"cmd": "show", "thread": thread},
+                              {"cmd": "openMessage", "event": events[len(events) // 2]["id"]}, view])
+    found = [row for row in report if "lines" in row][-1]
+    assert found["kept"] and any(line["at"] and line["at"] <= delivered["data"]["sent_at"] and line["rewind"]
+                                 for line in found["lines"]), (found["kept"], found["lines"])
     call(home, "cancel", run=call(home, "snapshot", thread=thread)["runs"][-1]["id"])
     print("Passed messages and paging in a turn longer than a page, and steady lines on a click")
+
+
+def paging_out_beside_a_view(home, project):
+    """A reopened long turn goes on paging out old steps with an older view kept beside them."""
+    def command(text):
+        return {"name": "workspace", "args": dict(op="bash", command=text, timeout_secs=60)}
+
+    notes = {"type": "message", "role": "assistant", "phase": "commentary", "repeat": 400,
+             "content": [{"type": "output_text", "text": "Sample.", "annotations": []}]}
+    view = {"name": "artifact", "args": {"type": "chart", "title": "Sample", "description": "Sample chart.",
+                                         "data": {"labels": ["a"], "series": [{"name": "s", "values": [1]}]}}}
+    go = Path(project["path"]) / "more"
+    go.unlink(missing_ok=True)
+    script = [[view], [notes, command("true")], [notes, command("while test ! -f more; do sleep 0.1; done")],
+              [notes, command("true")], [notes, {"name": "wait", "args": {"seconds": 3600, "for": "timer"}}]]
+    thread = call(home, "thread.create", project=project["id"], title="Long turn with a view")["id"]
+    call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
+    wait_for(lambda: len(call(home, "snapshot", thread=thread)["events"]) > 800, "The steps did not arrive")
+    report = interface(home, [
+        {"cmd": "show", "thread": thread}, {"cmd": "inspect"}, {"cmd": "touch", "path": str(go)},
+        {"cmd": "wait", "status": "waiting", "timeout": 120}, {"cmd": "inspect"}], timeout=150)
+    opened, later = [row for row in report if "lines" in row]
+    total = len(call(home, "snapshot", thread=thread)["events"])
+    assert total > 1500 and opened["events"] == 500 and opened["artifacts"] == 1, (total, opened["events"])
+    assert later["events"] < 1000 and later["artifacts"] == 1 and later["kept"] >= 2, \
+        (later["events"], later["artifacts"], later["kept"])
+    call(home, "cancel", run=call(home, "snapshot", thread=thread)["runs"][-1]["id"])
+    print("Passed paging out old steps beside a kept view")
+
+
+def closing_while_output_arrives(home, project):
+    """Steps closed at the end of a chat leave it following the reply that goes on."""
+    def command(text):
+        return {"name": "workspace", "args": dict(op="bash", command=text, timeout_secs=60)}
+
+    thread = call(home, "thread.create", project=project["id"], title="Closing steps")["id"]
+    call(home, "send", thread=thread, text="fixture:" + json.dumps([["Earlier answer.\n\n" * 100]]))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed",
+             "The first turn did not finish")
+    script = [[command("sleep 60")]]
+    report = interface(home, [
+        {"cmd": "show", "thread": thread}, {"cmd": "compose", "text": "fixture:" + json.dumps(script)},
+        {"cmd": "turnStatus", "label": "Working"}, {"cmd": "clickTurn"},
+        {"cmd": "scrollTranscript", "distance": 0},
+        {"cmd": "clickTurn", "grow": True}])
+    at_end = next(row for row in report if "gap" in row)
+    opened, closed = [row for row in report if "clicked" in row]
+    assert at_end["pinned"] and not opened["open"] and closed["open"] and closed["clicked"], (at_end, closed)
+    call(home, "cancel", run=call(home, "snapshot", thread=thread)["runs"][-1]["id"])
+    print("Passed following new output after steps are closed at the end of a chat")
+
+
+def agent_error(home, project):
+    """An agent's error shows while the turn works, and is a step of it afterwards."""
+    wait = {"name": "wait", "args": {"seconds": 3600, "for": "timer"}}
+    script = [[{"name": "agent", "args": {"task": "fixture:!", "files": []}},
+               {"name": "wait", "args": {"seconds": 3600, "for": "child"}}], [wait]]
+    thread = call(home, "thread.create", project=project["id"], title="Agent error")["id"]
+    call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][0]["status"] == "waiting"
+             and any(e["kind"] == "error" for e in call(home, "snapshot", thread=thread)["events"]),
+             "The agent did not fail")
+    view = [{"cmd": "show", "thread": thread}, {"cmd": "inspect"}]
+    working = [row for row in interface(home, view) if "row_kinds" in row][-1]
+    call(home, "cancel", run=call(home, "snapshot", thread=thread)["runs"][0]["id"])
+    done = [row for row in interface(home, view) if "row_kinds" in row][-1]
+    assert "error" in working["row_kinds"] and "error" not in done["row_kinds"], \
+        (working["row_kinds"], done["row_kinds"])
+    print("Passed an agent's error shown while the turn works and closed with its steps afterwards")
 
 
 def agent_history(home, project):

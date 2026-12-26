@@ -425,8 +425,33 @@ struct HelixRowSpot {
         if monitor.bounds.height - reading.maxY <= 1, frame.minY > reading.minY + 1 { draft.pinned = true }
     }
 
-    func follow(in draft: HelixDraft) {
-        if let monitor, monitor.bounds.height - monitor.reading.maxY <= 1 { draft.pinned = true }
+    /// The last click on a line, until the reader scrolls.
+    private var clicked: (number: Int, height: CGFloat, landed: Bool)?
+    private var clicks = 0
+
+    private var atEnd: Bool { monitor.map { $0.bounds.height - $0.reading.maxY <= 1 } ?? false }
+
+    func click() -> Int {
+        clicks += 1
+        clicked = (clicks, monitor?.bounds.height ?? 0, false)
+        return clicks
+    }
+
+    /// New heights left the chat at its end. Output may move the end away again
+    /// before the click settles.
+    func land() {
+        if let height = clicked?.height, let monitor, monitor.bounds.height != height, atEnd { clicked?.landed = true }
+    }
+
+    func scrolledByHand() { clicked = nil }
+
+    /// Follow the end again if the click left the chat there.
+    func follow(_ number: Int, in draft: HelixDraft) {
+        guard let clicked, clicked.number == number, let monitor else { return }
+        self.clicked = nil
+        guard clicked.landed || atEnd else { return }
+        draft.pinned = true
+        monitor.scroll(to: monitor.bounds.height - monitor.reading.height)
     }
 
     /// The reader jumped to rows that a lazy stack has yet to lay out.
@@ -447,6 +472,7 @@ struct HelixRowSpot {
 extension Notification.Name { static let helixClickTurn = Notification.Name("helixClickTurn") }
 @MainActor final class HelixTurnClick {
     var before: CGFloat?
+    var open = false
     var place: () -> CGFloat? = { nil }
 }
 #endif
@@ -634,6 +660,7 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
                     }
                     click.before = place()
                     click.place = place
+                    click.open = expanded[row.owner] == true
                     toggle(row)
                 }
                 #endif
@@ -828,11 +855,12 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
         draft.pinned = false
         draft.visibleRow = row.id
         draft.visibleSpot = spot
+        let click = places.click()
         places.hold(spot, in: row.id)
         session.locating = row.id
         // It follows the end again if that is where the new height leaves it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak draft, weak session, places] in
-            if let draft, session?.reading == nil { places.follow(in: draft) }
+            if let draft, session?.reading == nil { places.follow(click, in: draft) }
         }
     }
 
@@ -1356,6 +1384,7 @@ struct HelixScrollMonitor: NSViewRepresentable {
         var onScroll: ((Bool) -> Void)?
         var moved: (() -> Void)?
         weak var shelves: HelixShelves?
+        weak var places: HelixRowPlaces?
         private var lastVisible: CGRect?
         private var lastDocument: CGSize?
         private var windowSize = CGSize.zero
@@ -1380,6 +1409,12 @@ struct HelixScrollMonitor: NSViewRepresentable {
             defer { placing = before }
             scroll.contentView.scroll(to: origin)
             scroll.reflectScrolledClipView(scroll.contentView)
+        }
+
+        /// The rows take their new height after the scroll view has told of its own.
+        override func setFrameSize(_ size: NSSize) {
+            super.setFrameSize(size)
+            places?.land()
         }
 
         override func viewDidMoveToWindow() {
@@ -1442,6 +1477,10 @@ struct HelixScrollMonitor: NSViewRepresentable {
             // Another view of this chat may have been updated last, on its way out.
             shelves?.monitor = self
             shelves?.moved()
+            if notification.name != NSView.frameDidChangeNotification, placing < .infinity, byHand {
+                places?.scrolledByHand()
+            }
+            places?.land()
             if let shelves, shelves.measuring {
                 // Only the height changed under a reader who was at the end.
                 let grown = notification.name == NSView.frameDidChangeNotification && lastVisible.flatMap { seen in
@@ -1527,6 +1566,7 @@ struct HelixScrollMonitor: NSViewRepresentable {
         view.onScroll = onScroll
         view.moved = moved
         places?.monitor = view
+        view.places = places
         view.shelves = shelves
         shelves?.monitor = view
     }
