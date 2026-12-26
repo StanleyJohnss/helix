@@ -255,6 +255,7 @@ footer { flex: none; border-top: 1px solid var(--line); padding: 6px 14px max(10
         <span hidden></span>
       </button>
     </form>
+    <button id="afterTask" type="submit" form="composer" hidden>Send after this task</button>
   </footer>
 </div>
 <script>
@@ -831,9 +832,11 @@ function renderEvents() {
   const run = root(), hints = [];
   if (run?.status === "waiting" && run.wait_note) hints.push(run.wait_note);
   if (run?.error && !page.some(event => event.kind === "error" && event.run === run.id)) hints.push(run.error);
-  for (const followup of snapshot.followups || []) {
-    if (["queued", "pending", "undelivered"].includes(followup.status))
-      hints.push((followup.status === "undelivered" ? "Not delivered · " : "Queued · ") + followup.text);
+  for (const {status, delivery, text} of snapshot.followups || []) {
+    const queued = delivery === "after_turn" ? "After this task" : "Waiting for next step…";
+    const label = {queued, pending: queued, steering: "Sending to Astra…",
+      accepted: "Steering Astra…", undelivered: "Not delivered"}[status];
+    if (label) hints.push(label + (text ? " · " + text : ""));
   }
   write(ui.live, hints.join("\n"));
 }
@@ -1074,7 +1077,9 @@ function controls() {
   const available = checkDraft(running);
   ui.mode.disabled = ui.project.disabled = !!pending;
   ui.send.disabled = locked || !ui.message.value.trim() || !available;
-  const label = !running ? "Send" : canWake(run) ? "Wake & Send" : "Queue";
+  ui.afterTask.hidden = !running || ui.composer.hidden || !ui.message.value.trim();
+  ui.afterTask.disabled = ui.send.disabled;
+  const label = canWake(run) ? "Wake & Send" : "Send";
   ui.send.setAttribute("aria-label", label);
   ui.send.querySelector("svg").style.display = running ? "none" : "block";
   const caption = ui.send.querySelector("span");
@@ -1159,8 +1164,12 @@ ui.composer.onsubmit = event => {
     action("chat.start", {thread: uuid(), project: selected.project, text, mode: selected.mode,
       model: selected.model, account: selected.account}, done);
   } else if (route.view === "chat" && thread()) {
-    if (active(run)) action("followup.queue", {...target(run), text, ...(canWake(run) ? {wait_id:run.wait_id} : {})}, done);
-    else action("send", {thread: route.thread, project: selected.project, worktree: selected.worktree,
+    if (active(run)) {
+      const later = event.submitter === ui.afterTask;
+      const delivery = later ? "after_turn" : "next_safe";
+      const wait = !later && canWake(run) ? {wait_id: run.wait_id} : {};
+      action("followup.queue", {...target(run), text, delivery, ...wait}, done);
+    } else action("send", {thread: route.thread, project: selected.project, worktree: selected.worktree,
       last_run: thread().last_run ?? null, text,
       mode: selected.mode, model: selected.model, account: selected.account,
       effort: selected.effort, speed: selected.speed}, done);

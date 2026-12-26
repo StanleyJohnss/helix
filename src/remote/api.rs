@@ -89,7 +89,11 @@ fn display(mut data: Value) -> Value {
             "error",
         ],
     );
-    keep_rows(&mut data, "followups", &["id", "run", "text", "status"]);
+    keep_rows(
+        &mut data,
+        "followups",
+        &["id", "run", "text", "status", "delivery"],
+    );
     keep_rows(
         &mut data,
         "approvals",
@@ -187,7 +191,7 @@ pub(super) async fn action(app: &App, mut request: Value) -> Result<Value> {
     };
     let optional: &[&str] = match cmd {
         "send" => &["effort", "speed"],
-        "followup.queue" => &["wait_id"],
+        "followup.queue" => &["wait_id", "delivery"],
         _ => &[],
     };
     ensure!(
@@ -206,6 +210,16 @@ pub(super) async fn action(app: &App, mut request: Value) -> Result<Value> {
     // Give the remote its own receipt namespace. A lost reply cannot turn
     // into a second send, nor collide with a command from another client.
     commands::dispatch(app, cmd, args, &format!("remote:{id}")).await
+}
+
+// A phone can follow an active run on its original account. Starting a new
+// turn, including a send racing completion, needs the active profile.
+fn check_account(provider: &Value, args: &Value) -> Result<()> {
+    ensure!(
+        args["account"] == provider["account"] && provider["connected"] == true,
+        "The ChatGPT account changed. Check the account on your Mac before sending."
+    );
+    Ok(())
 }
 
 /// Check the observed chat and task in the same transaction as the mutation,
@@ -227,24 +241,23 @@ pub(crate) fn check_target(app: &App, db: &Connection, cmd: &str, args: &Value) 
             );
             latest
         };
-        // Native background jobs can retain an inactive registration.
-        // A phone's new turn, like a Mac draft, needs the active profile.
         let profiles = app.profiles.lock();
         let provider = &profiles["provider"];
-        ensure!(
-            args["account"] == provider["account"] && provider["connected"] == true,
-            "The ChatGPT account changed. Check the account on your Mac before sending."
-        );
+        check_account(provider, args)?;
         ensure!(
             args["model"].is_string() && (latest.is_some() || args["model"] == provider["model"]),
             "The ChatGPT model changed. Check the model before sending."
         );
         return Ok(());
     }
-    if cmd == "followup.queue" && args.get("wait_id").is_some() {
-        waits::checked_wait(db, args)?;
-    }
     let run = required(args, "run")?;
+    if cmd == "followup.queue" {
+        if find(db, "SELECT status FROM runs WHERE id=?", [run])?.as_deref() == Some("completed") {
+            check_account(&app.profiles.lock()["provider"], args)?;
+        } else if args.get("wait_id").is_some() {
+            waits::checked_wait(db, args)?;
+        }
+    }
     let matched = match cmd {
         "answer" => find(
             db,
