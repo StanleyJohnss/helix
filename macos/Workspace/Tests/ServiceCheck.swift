@@ -252,6 +252,20 @@ private struct Failure: LocalizedError {
         try await wait("CSV header") {
             (try? await script(web, "return V.view.ready && V.view.columns[1] === 'city'")) as? Bool == true
         }
+        tab.go(to: "cells=B1")
+        try await wait("a header link must resolve to the header, not the next city") {
+            (try? await script(web, """
+                return V.view.ready && V.view.grid.address() === 'cells=B1' &&
+                    document.querySelector('[data-row="0"] [data-col="1"][aria-selected="true"]')?.textContent === 'city'
+                """)) as? Bool == true
+        }
+        try await script(web, """
+            V.view.headers.value = 'yes'
+            V.view.headers.dispatchEvent(new Event('change'))
+            """)
+        try await wait("column names restored") {
+            (try? await script(web, "return V.view.ready && V.view.columns[1] === 'city'")) as? Bool == true
+        }
         try await script(web, """
             V.view.sqlToggle.click()
             V.view.editor.value = "SELECT city FROM data ORDER BY city DESC"
@@ -262,6 +276,8 @@ private struct Failure: LocalizedError {
         }
         try await script(web, """
             V.view.profileToggle.click()
+            V.view.profileColumn.focus()
+            V.restore(workspace.snapshot())
             document.querySelector('[data-col]').dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}))
             V.view.ask.click()
             """)

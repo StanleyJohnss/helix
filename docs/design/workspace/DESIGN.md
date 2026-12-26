@@ -117,6 +117,7 @@ Open a CSV, TSV, Parquet, JSONL, NDJSON, log or SQLite file (`.db`, `.sqlite`, `
 - Press ⌘F to filter all columns. Choose a column next to the search field to narrow that column too. Clear the field or remove a filter to undo it.
 - Click a sort arrow to change order. Shift-click another arrow to sort ties by a second column. Drag a header edge to resize a column. Double-click a cell to read its full value.
 - Select a column by name and click **Profile** for its type, missing values, common values and distribution across the current result. Use the menu below the grid to choose a SQLite table or view, or to tell Helix whether a delimited file has a header.
+- In the original table, row numbers follow the file. A link to the header row opens it as data so you can select its values. Filtered, sorted and SQL results have their own row numbers.
 - Open **SQL** and press ⌘Return to run a read-only query. SQLite uses its own table names. For other files, query `data`, for example `SELECT city, count(*) FROM data GROUP BY city`. **Table** returns to the original rows. **Stop** cancels a long operation.
 - Drag across cells or Shift-click to extend a selection. **Ask Astra** adds the file path, current query or filters, selected fields, column statistics and a sample of the first rows to the message draft. With no selection, it samples the result. Review the chip before sending the message.
 
