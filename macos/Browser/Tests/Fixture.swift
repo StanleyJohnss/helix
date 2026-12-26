@@ -490,6 +490,16 @@ struct BrowserChecks {
     @MainActor
     static func windowSmoke(_ root: String, script: String) async throws {
         let broker = HelixBrowserBroker(store: .nonPersistent(), script: script)
+        // Release the fixture's references to closed pages before asking
+        // WebKit to flush their caches. Keep the viewer for the teardown check.
+        let viewer = try await exerciseTaskTabs(root, broker: broker)
+        await broker.clearProfile()
+        try require(broker.agentTabs.isEmpty && broker.agentTab == nil && viewer.contentView == nil && !broker.isPresented, "Clearing left browser tabs behind")
+        print("Verified live — background clicks, drags, keys, scripts, cancellation, tab ownership and manual control")
+    }
+
+    @MainActor
+    static func exerciseTaskTabs(_ root: String, broker: HelixBrowserBroker) async throws -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: 28, y: 28, width: 680, height: 520),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.title = "Helix Browser Fixture"
@@ -1011,9 +1021,7 @@ struct BrowserChecks {
                     !viewer.isVisible && !window.isVisible && !broker.paused && broker.current == nil,
                     "Opening a hidden page activated a window or displaced a manual tab")
         try require(!requestedActivation, "An agent tried to bring Helix to the front")
-        await broker.clearProfile()
-        try require(broker.agentTabs.isEmpty && broker.agentTab == nil && viewer.contentView == nil && !broker.isPresented, "Clearing left browser tabs behind")
-        print("Verified live — background clicks, drags, keys, scripts, cancellation, tab ownership and manual control")
+        return viewer
     }
 
     @MainActor

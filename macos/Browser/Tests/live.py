@@ -114,21 +114,25 @@ const held = new Set(), direction = "ArrowSIDEKEY";
 let start = null, frames = 0;
 function frame(now) {
     if (!held.has("ArrowUp") || !held.has(direction)) return;
-    start ??= now;
     frames++;
     document.querySelector("#progress").textContent = Math.floor(now - start) + " ms";
-    if (now - start >= 500 && frames >= 3) {
-        if (!hits.length) hits.push([direction, frames, now - start]);
-    } else requestAnimationFrame(frame);
+    requestAnimationFrame(frame);
 }
 window.onkeydown = event => {
     if (!event.isTrusted || event.repeat || ![direction, "ArrowUp"].includes(event.key)) return;
     event.preventDefault();
     held.add(event.key);
-    if (held.size === 2) requestAnimationFrame(frame);
+    if (held.size === 2) {
+        start = event.timeStamp;
+        requestAnimationFrame(frame);
+    }
 };
 window.onkeyup = event => {
     if (!event.isTrusted || !held.delete(event.key)) return;
+    // Measure the overlap between events, including the fraction of a frame
+    // after the final paint. A 500 ms press must not need a 501st millisecond.
+    if (start !== null && frames >= 3 && event.timeStamp - start >= 500 && !hits.length)
+        hits.push([direction, frames, event.timeStamp - start]);
     start = null;
     frames = 0;
     if (!held.size && hits.length) {
