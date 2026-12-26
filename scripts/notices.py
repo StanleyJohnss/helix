@@ -17,6 +17,7 @@ NAMES = ("licen", "copying", "copyright", "notice", "unlicense")
 CODE = {".rs", ".c", ".h", ".toml", ".json", ".py", ".sh", ".html", ".yml"}
 SKIPPED = {".github", "tests", "test", "benches", "examples", "fuzz", "contrib", "resources"}
 UPSTREAM = {
+    "asn1-rs.txt": ("asn1-rs-impl",),
     "dashu.txt": ("dashu-base", "dashu-ratio"),
     "dimforge.txt": ("parry3d-f64", "rapier3d-f64"),
     "eventsource-stream.txt": ("eventsource-stream",),

@@ -64,6 +64,14 @@ sha2 = "0.10"
 diffy = "0.4.2"
 tempfile = "3"
 core-foundation = "0.10"
+# Mobile Remote reuses the HTTP stack already linked by the provider.
+getrandom = "0.4"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+futures-util = { version = "0.3", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 
 [features]
 fixture = ["helix-provider/fixture"]
