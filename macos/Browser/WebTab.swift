@@ -169,7 +169,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         } else if let live {
             live.pauseAllMediaPlayback(completionHandler: nil)
             live.setAllMediaPlaybackSuspended(true, completionHandler: nil)
-            live.configuration.preferences.inactiveSchedulingPolicy = .suspend
+            // A script can open a popup and lose selection. Its response
+            // and cancellation signal must still be able to reach WebKit.
+            if pendingScript == nil { live.configuration.preferences.inactiveSchedulingPolicy = .suspend }
         }
     }
 
@@ -488,7 +490,10 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         bindings = UUID()
         let id = UUID().uuidString
         pendingScript = id
-        defer { if pendingScript == id { pendingScript = nil } }
+        defer {
+            if pendingScript == id { pendingScript = nil }
+            if !showing, pendingScript == nil { live?.configuration.preferences.inactiveSchedulingPolicy = .suspend }
+        }
         let source = """
         if (location.origin !== expectedOrigin) throw new Error("The selected page changed.");
         // JSON.stringify escapes half of a character, and Foundation refuses that escape.
