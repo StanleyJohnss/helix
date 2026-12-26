@@ -579,7 +579,8 @@ struct HelixThemeFile: Codable {
         var extra: [String: String]?
         var twist: [String]?
 
-        static let fields: [(String, WritableKeyPath<Self, String?>, WritableKeyPath<HelixColors, Color>)] = [
+        typealias ColorPath = WritableKeyPath<HelixColors, Color> & Sendable
+        static let fields: [(String, WritableKeyPath<Self, String?> & Sendable, ColorPath)] = [
             ("canvas", \.canvas, \.canvas), ("side", \.side, \.sidebar), ("surface", \.surface, \.surface),
             ("well", \.well, \.well), ("ink", \.ink, \.ink), ("output", \.output, \.output), ("muted", \.muted, \.muted),
             ("line", \.line, \.line), ("frame", \.frame, \.frame), ("hover", \.hover, \.hover),
@@ -588,12 +589,12 @@ struct HelixThemeFile: Codable {
             ("azure", \.azure, \.azure), ("iris", \.iris, \.iris), ("rose", \.rose, \.rose), ("moss", \.moss, \.moss),
             ("bad", \.bad, \.bad), ("amber", \.amber, \.amber)
         ]
-        static let additional: [String: WritableKeyPath<HelixColors, Color>] = [
+        static let additional: [String: ColorPath] = [
             "popover": \.popover, "faint": \.faint, "composerLine": \.composerLine, "press": \.press,
             "selection": \.selection, "tint": \.tint, "rowMark": \.rowSelectionMark, "knob": \.knob,
             "machine": \.machine, "accentText": \.accentText, "toggle": \.toggle
         ]
-        static let code: [String: WritableKeyPath<HelixColors, Color>] = [
+        static let code: [String: ColorPath] = [
             "string": \.syntaxString, "literal": \.syntaxLiteral, "keyword": \.syntaxKeyword,
             "name": \.syntaxName, "removed": \.syntaxRemoved
         ]
