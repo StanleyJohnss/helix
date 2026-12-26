@@ -199,6 +199,7 @@ pub fn names(db: &Connection) -> Result<Vec<&'static str>> {
     Ok(names)
 }
 
+#[cfg(test)]
 pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> Result<String> {
     Ok(read_project(app, original, cwd, &names(db)?))
 }

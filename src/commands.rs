@@ -147,6 +147,14 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     } else {
         None
     };
+    // A repeated create must not allocate a second private workspace while
+    // the first caller is waiting to publish its receipt.
+    let _creation = if cmd == "project.create" {
+        Some(copies::lease(&format!("create:{id}")).await)
+    } else {
+        None
+    };
+    let change = folders::change(app, cmd, a, id).await;
     let (prepared, failed) = match folders::for_command(app, cmd, a, id).await {
         Ok(project) => (project, None),
         Err(error) => (None, Some(error)),
@@ -181,8 +189,8 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
                 db.execute("UPDATE service_settings SET protected=? WHERE singleton=1", [enabled])?;
                 json!({"enabled":enabled})
             }
-            "project.create" => folders::create(app, db, a)?,
-            "project.folders" => folders::edit(app, db, a, &mut retired)?,
+            "project.create" => change?.context("Missing project folder")?.create(db, a)?,
+            "project.folders" => folders::edit(&change?.context("Missing project folders")?, app, db, a, &mut retired)?,
             "thread.create" => chats::create(db, &a["project"], a["title"].as_str().unwrap_or("New Chat"))?,
             "chat.start" => {
                 // First send and its thread are one transaction. A rejected
@@ -697,7 +705,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         a,
         uploads::load(&a["files"]),
         scheduled,
-        folders::fixture(app, db, a)?.as_ref(),
+        folders::fixture(app, db, a, scheduled)?.as_ref(),
     )
 }
 
@@ -749,24 +757,17 @@ pub(super) fn send(
         "The selected project changed. Check the folder and send again."
     );
     let id = uuid();
+    let prepared =
+        prepared.context("The selected project changed. Check the folder and send again.")?;
     let (path, instructions) = if scope[0].is_null() {
-        ensure!(
-            prepared.is_none(),
-            "The selected project changed. Check the folder and send again."
-        );
         let task = if scheduled {
             Some(required(a, "id")?)
         } else {
             None
         };
-        let path = chats::workspace(db, &app.root, thread, task)?;
-        helix_worker::project_root(&path, &app.root)?;
-        let instructions = guidance::project(db, app, &path, &path)?;
-        (path, instructions)
+        prepared.bind_local(app, db, thread, task)?
     } else {
-        prepared
-            .context("The selected project changed. Check the folder and send again.")?
-            .bind(app, db, s(&scope[0]), s(&scope[1]), &id)?
+        prepared.bind(db, s(&scope[0]), s(&scope[1]), &id)?
     };
     for p in &prior {
         ensure!(
