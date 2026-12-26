@@ -54,6 +54,7 @@ private struct Failure: LocalizedError {
                 try addresses()
                 try rules()
                 try await model(folder)
+                try await dataStudio(folder)
                 try await documents(folder)
                 try await panel(folder)
                 try media(folder)
@@ -198,6 +199,57 @@ private struct Failure: LocalizedError {
 
         try require(restored.close(restored.documents[1], web: []) == restored.documents.first?.id
                     && restored.selected?.path == a.path, "close selects neighbour")
+    }
+
+    /// Data files must never be copied into document history by opening or refreshing the grid.
+    static func dataStudio(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("Отчёт.csv")
+        try Data("city,cost\nМосква,9\n".utf8).write(to: file)
+        let service = Service(), workspace = HelixWorkspace()
+        workspace.service = service
+        let tab = workspace.open(HelixDocumentAddress(path: file.path))
+        defer { tab.stop() }
+        await tab.settled()
+        await tab.diskChanged()
+        try require(tab.model?.string("kind") == "data" && !tab.editable && service.calls.isEmpty,
+                    "opening a dataset went through the full-document editor")
+
+        // A profile calculation can finish after the user has switched chats.
+        final class Delayed: HelixDocumentService {
+            var resume: CheckedContinuation<Any, Never>?
+            var running: String?
+            var cancelled: String?
+            func send(_ cmd: String, _ args: HelixObject) async throws -> Any {
+                if cmd == "document.data" {
+                    running = args.string("request")
+                    return await withCheckedContinuation { resume = $0 }
+                }
+                if cmd == "document.data_cancel" { cancelled = args.string("request") }
+                return HelixObject()
+            }
+        }
+        let delayed = Delayed(), requests = HelixDataRequests()
+        tab.service = delayed
+        var thread = "first", attached = false, answered = false
+        workspace.thread = { thread }
+        workspace.ask = { _, _ in attached = true }
+        let request: HelixObject = ["type": "data", "slot": "ask", "revision": "r", "query": ["limit": 1],
+                                    "selection": ["c1": 0, "c2": 0, "r1": 0, "r2": 0]]
+        let reply: HelixObject = ["revision": "r", "columns": ["city"], "total": 1, "rows": [["Москва"]]]
+        requests.receive(request, tab: tab, workspace: workspace) { _ in answered = true }
+        try await wait("no selection query") { delayed.resume != nil }
+        thread = "second"
+        delayed.resume?.resume(returning: reply)
+        delayed.resume = nil
+        try await wait("no answer to the stale selection") { answered }
+        try require(!attached, "Data Studio attached a selection to a different chat")
+
+        requests.receive(request, tab: tab, workspace: workspace) { _ in attached = true }
+        try await wait("no second selection query") { delayed.resume != nil }
+        requests.cancelAll()
+        delayed.resume?.resume(returning: reply)
+        try await wait("the service kept profiling a closed tab") { delayed.cancelled != nil }
+        try require(delayed.running == delayed.cancelled && !attached, "cancelled query delivered a selection")
     }
 
     static func documents(_ folder: URL) async throws {
@@ -491,6 +543,8 @@ private struct Failure: LocalizedError {
         workspace.service = service
         let tab = workspace.open(HelixDocumentAddress(path: file.path))
         await tab.settled()
+        // The fixtures below exercise the full CSV and text editors.
+        if tab.dataStudio { await tab.showDataStudio(false) }
         let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
         try await wait("\(name): the viewer page did not load") { !tab.position.isEmpty }
         guard let web = find(WKWebView.self, in: window.contentView!) else { throw Failure(errorDescription: "No web view") }
@@ -2317,6 +2371,7 @@ private struct Failure: LocalizedError {
                     workspace.service = service
                     let tab = workspace.open(HelixDocumentAddress(path: file.path))
                     await tab.settled()
+                    if scene == "cut" { await tab.showDataStudio(false) }
                     let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in })
                         .background(Color.helixSidebar).environment(\.colorScheme, dark ? .dark : .light),
                         width: width, height: 560)
