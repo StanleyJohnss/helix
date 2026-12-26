@@ -60,6 +60,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private var navigation = UUID()
     private var bindings = UUID()
     private var pendingScript: String?
+    // Revoking authorization queues an abort. Keep WebKit active until
+    // every outstanding call has actually returned.
+    private var inFlightScripts = 0
     private var picker: NSSavePanel?
     private var activeDownload: (task: WKDownload, file: BrowserDownloadFile)?
     @Published private(set) var transfer = ""
@@ -171,7 +174,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             live.setAllMediaPlaybackSuspended(true, completionHandler: nil)
             // A script can open a popup and lose selection. Its response
             // and cancellation signal must still be able to reach WebKit.
-            if pendingScript == nil { live.configuration.preferences.inactiveSchedulingPolicy = .suspend }
+            if inFlightScripts == 0 { live.configuration.preferences.inactiveSchedulingPolicy = .suspend }
         }
     }
 
@@ -179,7 +182,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     /// a running script, login popup or a user's unsaved editor.
     func park() -> Bool {
         guard owner == nil, !showing, !staysLive, let live, live.window == nil, !live.isLoading,
-              picker == nil, activeDownload == nil, pendingScript == nil, transfer.isEmpty,
+              picker == nil, activeDownload == nil, inFlightScripts == 0, transfer.isEmpty,
               marks.selection == nil, !marks.edited, failure == nil, !downloaded,
               !pdf else { return false }
         if let url = live.url {
@@ -490,9 +493,11 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         bindings = UUID()
         let id = UUID().uuidString
         pendingScript = id
+        inFlightScripts += 1
         defer {
+            inFlightScripts -= 1
             if pendingScript == id { pendingScript = nil }
-            if !showing, pendingScript == nil { live?.configuration.preferences.inactiveSchedulingPolicy = .suspend }
+            if !showing, inFlightScripts == 0 { live?.configuration.preferences.inactiveSchedulingPolicy = .suspend }
         }
         let source = """
         if (location.origin !== expectedOrigin) throw new Error("The selected page changed.");

@@ -31,7 +31,6 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
 
     @Published private(set) var isPresented = false {
         didSet {
-            workspace.panelVisible = isPresented
             updatePages()
         }
     }
@@ -59,7 +58,9 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     }
 
     private func updatePages() {
-        current?.display(isPresented && workspace.selected == nil)
+        let visible = isPresented && NSApp?.isHidden != true
+        if workspace.panelVisible != visible { workspace.panelVisible = visible }
+        current?.display(visible && workspace.selected == nil)
         // SwiftUI detaches the former view after the selection changes.
         Task { [weak self] in self?.trimPages() }
     }
@@ -102,6 +103,9 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
 
     private override init() {
         super.init()
+        for event in [NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged(_:)), name: event, object: nil)
+        }
         workspace.panelVisible = false
         workspace.pagesChanged = { [weak self] in self?.updatePages() }
         let events = NSWorkspace.shared.notificationCenter
@@ -109,6 +113,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             events.addObserver(self, selector: #selector(sessionLost), name: name, object: nil)
         }
     }
+
+    @objc private func visibilityChanged(_ note: Notification) { updatePages() }
 
     @objc private func sessionLost() {
         suspendInput()
