@@ -250,9 +250,7 @@ extension HelixAppearance {
         }
 
         var loaded: [URL: ThemeFile] = [:]
-        var ids = Set(HelixStyle.builtIn.map { $0.id.lowercased() })
-        // A newly copied file cannot take the ID of an installed theme.
-        for url in urls.filter({ files[$0] != nil }) + urls.filter({ files[$0] == nil }) {
+        for url in urls {
             let previous = files[url]
             let item: ThemeFile
             do {
@@ -273,13 +271,20 @@ extension HelixAppearance {
                 guard let previous else { continue }
                 item = previous
             }
-            guard ids.insert(item.style.id.lowercased()).inserted else {
-                notes.append(.init(url: url, message: "The ID “\(item.style.id)” is already in use. Choose a different ID."))
-                continue
-            }
             loaded[url] = item
             if !item.warnings.isEmpty, notes.last?.url != url {
                 notes.append(.init(url: url, message: item.warnings.joined(separator: " ")))
+            }
+        }
+        // An ambiguous ID must resolve the same way after a restart.
+        let reserved = Set(HelixStyle.builtIn.map { $0.id.lowercased() })
+        let groups = Dictionary(grouping: loaded.values) { $0.style.id.lowercased() }
+        for url in urls {
+            guard let id = loaded[url]?.style.id else { continue }
+            let key = id.lowercased()
+            if reserved.contains(key) || groups[key]?.count != 1 {
+                notes.append(.init(url: url, message: "The ID “\(id)” is already in use. Choose a different ID."))
+                loaded.removeValue(forKey: url)
             }
         }
         watches = observed
@@ -308,7 +313,7 @@ extension HelixAppearance {
         var n = 1
         while true {
             let id = style.id + "-copy" + (n == 1 ? "" : "-\(n)")
-            let file = folder.appendingPathComponent(id + ".json")
+            let file = folder.appendingPathComponent(Self.visibleName(id + ".json"))
             if !FileManager.default.fileExists(atPath: file.path), !HelixStyle.all.contains(where: { $0.id.lowercased() == id.lowercased() }) {
                 let title = style.name + " Copy" + (n == 1 ? "" : " \(n)")
                 return (file, try HelixThemeFile(style, id: id, name: title).data())
@@ -330,6 +335,10 @@ extension HelixAppearance {
         return try HelixThemeFile(style, id: style.id, name: style.name).data()
     }
 
+    private static func visibleName(_ name: String) -> String {
+        name.hasPrefix(".") ? "theme" + name : name
+    }
+
     func importTheme(from source: URL) throws {
         let folder = try themesDirectory()
         let data = try Data(contentsOf: source)
@@ -337,7 +346,7 @@ extension HelixAppearance {
         guard !HelixStyle.all.contains(where: { $0.id.lowercased() == item.style.id.lowercased() }) else {
             throw HelixThemeFile.Problem("The ID “\(item.style.id)” is already in use. Choose a different ID in the JSON file.")
         }
-        try data.write(to: folder.appendingPathComponent(source.lastPathComponent), options: .withoutOverwriting)
+        try data.write(to: folder.appendingPathComponent(Self.visibleName(source.lastPathComponent)), options: .withoutOverwriting)
         reloadThemes()
     }
 }

@@ -95,8 +95,11 @@ struct ThemeCheck {
         try write("day", "{")
         appearance.reloadThemes()
         expect(appearance.style == day, "intermediate save replaced the last valid palette")
+        appearance.unsavedForm = true
         try write("day", ##"{ "id":"earl-grey", "name":"Чай", "light":{"canvas":"#FFFFFF"} }"##)
         appearance.reloadThemes()
+        expect(appearance.style == day, "a same-ID reload replaced a form being edited")
+        appearance.unsavedForm = false
         expect(appearance.style.id == day.id && appearance.style.renderID != day.renderID,
                "an edit with the same ID did not invalidate the rendered theme")
         let same = appearance.style.renderID
@@ -116,6 +119,33 @@ struct ThemeCheck {
         } catch { }
         let one = try appearance.duplicateTheme(), two = try appearance.duplicateTheme()
         expect(one != two && fm.fileExists(atPath: one.path), "duplicate overwrote an existing theme")
+        let hidden = root.appendingPathComponent(".sea.json")
+        try Data(##"{ "id":".sea", "name":"Sea" }"##.utf8).write(to: hidden)
+        try appearance.importTheme(from: hidden)
+        expect(HelixStyle.named(".sea").name == "Sea", "an imported hidden file stayed invisible")
+        try write("visible", ##"{ "id":".marine", "name":"Marine" }"##)
+        appearance.reloadThemes()
+        appearance.style = .named(".marine")
+        let duplicated = try appearance.duplicateTheme()
+        expect(!duplicated.lastPathComponent.hasPrefix(".") && HelixStyle.all.contains { $0.name == "Marine Copy" },
+               "a dot-prefixed ID produced a hidden duplicate")
+        try write("z", ##"{ "id":"mine", "name":"Original" }"##)
+        appearance.reloadThemes()
+        try write("a", ##"{ "id":"mine", "name":"Later Copy" }"##)
+        appearance.reloadThemes()
+        let firstChoice = HelixStyle.named("mine").name
+        HelixAppearance().openThemes(in: folder)
+        expect(HelixStyle.named("mine").name == firstChoice && firstChoice == "Instrument",
+               "an ambiguous ID selected a different file after restarting")
+        let pinned = try HelixThemeFile.read(Data(##"""
+            { "light": { "output":"#444444", "contrast":{"output":"#444444"}, "alpha":{"machine":0.6} } }
+            """##.utf8), filename: "pinned").style
+        let exported = try HelixThemeFile(pinned, id: "copy", name: "Copy").data()
+        let copy = try HelixThemeFile.read(exported, filename: "copy").style
+        let high = NSAppearance(named: .accessibilityHighContrastAqua)!
+        expect(rgba(pinned.colors.output, high) == rgba(copy.colors.output, high),
+               "duplicating a theme changed its explicit high-contrast color")
+        expect(abs(rgba(pinned.colors.machine, light)[3] - 0.6) < 0.001, "a secondary color lost its opacity")
         for original in HelixStyle.builtIn {
             let file = HelixThemeFile(original, id: original.id + "-copy", name: original.name)
             let copy = try HelixThemeFile.read(file.data(), filename: "copy")
