@@ -368,6 +368,7 @@ async fn wake_and_send_resumes_the_same_wait_and_keeps_the_message() -> Result<(
         .data;
     assert_eq!(snapshot["runs"][0]["status"], "ready");
     assert_eq!(snapshot["followups"][0]["text"], "Check now");
+    assert_eq!(snapshot["followups"][0]["delivery"], "next_safe");
     local(&app, "remote.set", json!({"enabled":false})).await?;
     Ok(())
 }
@@ -577,6 +578,44 @@ async fn a_phone_draft_never_switches_account_or_default_model_on_send() -> Resu
     assert_eq!(
         followups::list(&app.db.lock(), Some(&run.thread))?[0]["text"],
         "Keep going"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_phone_cannot_start_a_new_turn_on_an_inactive_account_after_completion() -> Result<()> {
+    let (_tmp, app, run) = crate::tests::setup().await?;
+    let args = json!({"thread":run.thread,"run":run.id,"revision":run.revision,
+        "account":run.account,"text":"Next task","delivery":"after_turn"});
+    app.transaction(|db| {
+        db.execute("UPDATE runs SET status='completed' WHERE id=?", [&run.id])?;
+        Ok(())
+    })?;
+    app.profiles.lock()["provider"]["account"] = json!("other");
+    let request = json!({"id":uuid(),"cmd":"followup.queue","args":args});
+    let error = api::action(&app, request).await.unwrap_err();
+    assert!(error.to_string().contains("account changed"));
+    assert_eq!(chats::result(&app.db.lock(), &run.thread)?["run"], run.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn phone_and_cli_show_delivery_without_copying_owner_metadata() -> Result<()> {
+    let (_tmp, app, run) = crate::tests::setup().await?;
+    let args = json!({"thread":run.thread,"run":run.id,"revision":run.revision,
+        "account":run.account,"text":"Next task","delivery":"after_turn"});
+    let request = json!({"id":uuid(),"cmd":"followup.queue","args":args});
+    let sent = api::action(&app, request).await?;
+    let phone = api::read(&app, "/api/snapshot", &format!("thread={}", run.thread)).await?;
+    assert_eq!(
+        phone["followups"],
+        json!([{"id":sent["id"],"run":run.id,
+        "text":"Next task","status":"queued","delivery":"after_turn"}])
+    );
+    let result = chats::result(&app.db.lock(), &run.thread)?;
+    assert_eq!(
+        result["followups"],
+        json!([{"id":sent["id"],"status":"queued","delivery":"after_turn"}])
     );
     Ok(())
 }

@@ -17,7 +17,7 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.0</string>
+    <string>0.3.1</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>CFBundleURLTypes</key>
@@ -64,9 +64,5 @@
     <string>Helix can inspect and interact with the app you select.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Helix can take a snapshot of the window you select.</string>
-    <key>NSMicrophoneUsageDescription</key>
-    <string>Use the microphone to dictate a message into Helix on this Mac.</string>
-    <key>NSSpeechRecognitionUsageDescription</key>
-    <string>Transcribe your dictation on this Mac. You can edit the message before sending it.</string>
 </dict>
 </plist>

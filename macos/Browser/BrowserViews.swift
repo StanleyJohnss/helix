@@ -422,38 +422,6 @@ private struct BrowserTabLabel: View {
     }
 }
 
-/// Keep the drag in AppKit as the pointer crosses between the chat and WebKit.
-struct HelixBrowserDivider: NSViewRepresentable {
-    let width: CGFloat
-    let resize: (CGFloat) -> Void
-    let reset: () -> Void
-
-    final class Handle: NSView {
-        var divider: HelixBrowserDivider?
-        private var rightEdge: CGFloat?
-
-        override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-        override var mouseDownCanMoveWindow: Bool { false }
-        override func mouseDown(with event: NSEvent) {
-            guard let divider else { return }
-            if event.clickCount == 2 {
-                rightEdge = nil
-                divider.reset()
-            } else {
-                rightEdge = event.locationInWindow.x + divider.width
-            }
-        }
-        override func mouseDragged(with event: NSEvent) {
-            if let rightEdge { divider?.resize(rightEdge - event.locationInWindow.x) }
-        }
-        override func mouseUp(with event: NSEvent) { rightEdge = nil }
-    }
-
-    func makeNSView(context: Context) -> Handle { Handle() }
-    func updateNSView(_ view: Handle, context: Context) { view.divider = self }
-}
-
 @MainActor
 private struct BrowserWebContainer: NSViewRepresentable {
     let tab: HelixWebTab

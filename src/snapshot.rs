@@ -322,7 +322,7 @@ fn build(
     })?;
     let pending_pastes = rows(
         db,
-        "SELECT DISTINCT json_quote(path) FROM pending_uploads WHERE path LIKE '%/draft-images/%/Pasted image.png'",
+        "SELECT DISTINCT json_quote(path) FROM pending_uploads WHERE path LIKE '%/draft-images/%/Pasted image.png' OR path LIKE '%/draft-attachments/%/%'",
         [],
     )?;
     let background_commands = lists.get(db, "jobs", thread, 0, || {

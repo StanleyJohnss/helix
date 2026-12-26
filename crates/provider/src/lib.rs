@@ -30,6 +30,7 @@ use std::{
 };
 
 pub use chat::too_long;
+pub use chat::ws::{Steer, Steering};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -198,7 +199,23 @@ impl Provider {
         attempts: Attempts,
     ) -> Result<Value> {
         let selected = self.0.state.get(account)?;
-        self.stream(&selected, request, events, cancel, attempts)
+        self.stream(&selected, request, events, cancel, attempts, None)
+            .await
+    }
+
+    /// Prefer a connection-local continuation for a run. Drain events while
+    /// this future runs, including the acceptance handshake documented on Steer.
+    pub async fn respond_steered(
+        &self,
+        account: &str,
+        request: Value,
+        events: mpsc::Sender<Value>,
+        cancel: CancellationToken,
+        attempts: Attempts,
+        steering: Steering,
+    ) -> Result<Value> {
+        let selected = self.0.state.get(account)?;
+        self.stream(&selected, request, events, cancel, attempts, Some(steering))
             .await
     }
 

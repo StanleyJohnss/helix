@@ -49,7 +49,6 @@ struct HelixComposer: View {
     @State private var hoveringFiles = false
     @State private var focused = false
     @StateObject private var slash = HelixSlashController()
-    @ObservedObject private var voice = HelixVoiceInput.shared
     @StateObject private var prompts = HelixPrompts()
 
     private var showModel: Bool {
@@ -107,7 +106,7 @@ struct HelixComposer: View {
         draft.hasMessage
     }
     private var canSend: Bool {
-        !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept && !voice.busy(draft)
+        !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept
     }
     private var canAccept: Bool {
         session.current && !session.assigningProject && session.connected && (active != nil || session.canStart)
@@ -161,7 +160,7 @@ struct HelixComposer: View {
     // Never displace a message being composed, including uncommitted IME
     // input. The user can explicitly open the question whenever ready.
     private func collapsed(_ id: String) -> Binding<Bool> {
-        Binding(get: { draft.foldedRequests.contains(id) || writingMessage || draft.step != nil || voice.busy(draft) }, set: { fold in
+        Binding(get: { draft.foldedRequests.contains(id) || writingMessage || draft.step != nil }, set: { fold in
             if fold {
                 draft.foldedRequests.insert(id)
             } else {
@@ -208,8 +207,8 @@ struct HelixComposer: View {
                 }
             }
             VStack(spacing: 0) {
-                shelf(answerHeight: answerHeight)
-                messageField(height: editor, tight: tight, answering: answering)
+                shelf
+                messageField(height: editor, tight: tight, answering: answering, answerHeight: answerHeight)
             }
             if !accountStatus.isEmpty && !session.otherAccount && !session.provider.flag("usage_limited") {
                 Button(accountStatus) {
@@ -262,24 +261,17 @@ struct HelixComposer: View {
     }
 
     /// Keep decisions and explicit wake controls close to the editor.
-    @ViewBuilder private func shelf(answerHeight: CGFloat) -> some View {
+    @ViewBuilder private var shelf: some View {
         let empty = active == nil && (session.composingNewChat || session.thread?.flag("empty") == true)
-        let question = session.selectedQuestion
         if let active, HelixWait.showsCountdown(active, in: session) {
             HelixWorkingStatus(session: session, run: active, compactWait: true)
                 .id("\(active.recordID) \(active.number("wait_id"))")
                 .frame(maxWidth: .infinity).padding(.bottom, 8)
-        } else if empty || question != nil || !session.pendingApprovals.isEmpty {
+        } else if empty || !session.pendingApprovals.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(session.pendingApprovals, id: \.recordID) { approval in
                     HelixApproval(session: session, approval: approval)
                     Color.helixLine.frame(height: 1)
-                }
-                if let question {
-                    let child = session.runs.first { $0.recordID == question.string("run") }?.string("parent") ?? ""
-                    HelixQuestion(session: session, question: question, child: !child.isEmpty,
-                                  answerHeight: answerHeight, collapsed: collapsed(question.recordID))
-                        .id(question.recordID)
                 }
                 if empty {
                     HelixProjectBar(session: session, draft: draft, threadID: threadID).id(threadID)
@@ -297,10 +289,20 @@ struct HelixComposer: View {
         }
     }
 
-    private func messageField(height: CGFloat, tight: Bool, answering: Bool) -> some View {
+    private func messageField(height: CGFloat, tight: Bool, answering: Bool, answerHeight: CGFloat) -> some View {
         let border = HelixShape(20, .continuous)
         let lift = HelixStyle.current.lift
         return VStack(alignment: .leading, spacing: 6) {
+            if let question = session.selectedQuestion {
+                let parent = session.run(id: question.string("run"))?.string("parent") ?? ""
+                HelixQuestion(session: session, question: question, child: !parent.isEmpty,
+                              answerHeight: answerHeight, collapsed: collapsed(question.recordID)) {
+                    controls(answering: true)
+                }
+                .id(question.recordID)
+                .modifier(HelixEntrance(active: settled))
+                if !answering { Color.helixLine.frame(height: 1) }
+            }
             if !answering {
                 if !draft.context.isEmpty { placeBar }
                 if !draft.files.isEmpty || draft.pendingPaste > 0 { fileBar }
@@ -319,11 +321,11 @@ struct HelixComposer: View {
                         .frame(height: height)
                 }
                 .padding(.horizontal, 4)
+                controls(answering: false)
             }
-            controls(answering: answering)
         }
         .disabled(draft.sending)
-        .padding(.horizontal, 8).padding(.top, answering ? 7 : tight ? 10 : 16).padding(.bottom, 8)
+        .padding(.horizontal, 8).padding(.top, session.selectedQuestion != nil || tight ? 10 : 16).padding(.bottom, 8)
         .background {
             border.fill(Color.helixComposer)
                 .shadow(color: lift?.color ?? .black.opacity(0.05), radius: lift == nil ? 7 : 0,
@@ -443,11 +445,7 @@ struct HelixComposer: View {
                 if panel.runModal() == .OK { attach(panel.urls) }
             }
 
-            if !answering, draft.step == nil {
-                HelixVoiceButton(session: session, draft: draft, slash: slash).id(ObjectIdentifier(draft))
-            }
-
-            Spacer(minLength: 4)
+            if !answering { Spacer(minLength: 4) }
 
             usage
                 .padding(.trailing, 4)
@@ -484,7 +482,7 @@ struct HelixComposer: View {
     private func mainButton(stops: Bool) -> some View {
         let enabled = stops ? session.connected && !session.working.contains("control-" + (active?.recordID ?? "")) : canSend
         let title = stops ? "Stop task" : active == nil ? "Send message"
-            : sendingWakesRun ? "Wake and send" : "Queue message for the next step"
+            : sendingWakesRun ? "Wake and send" : "Send at Best Moment"
         return Button {
             if stops { if let active { session.stopTask(active) } } else { submit() }
         } label: {
@@ -511,13 +509,50 @@ struct HelixComposer: View {
         .disabled(!enabled)
         .accessibilityLabel(draft.sending && active == nil ? "Starting" : title)
         .help(stops ? "Stop task" : active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesRun
-              ? "Send now and resume this task. Running commands keep going." : "Queue for the next step. Right-click to interrupt instead.")
+              ? "Return wakes this task and sends your message. Running commands keep going. Right-click for more options."
+              : "Return sends at the next safe moment without stopping work. Right-click for more options.")
         .questionControl(stops ? "stop" : "send")
         .contextMenu {
             if !stops, let run = active {
-                Button(sendingWakesRun ? "Wake & Send" : "Queue for Next Step") { submit() }
-                Button("Interrupt and Send", role: .destructive) { submit(interrupting: run) }
+                Button("Send at Best Moment") { submit(.nextSafe, to: run) }
+                Button("Queue After Current Task") { submit(.afterTurn, to: run) }
+                    .keyboardShortcut(.return, modifiers: [.command, .shift])
+                Divider()
+                Text("Stops current work and all subagents")
+                Button("Interrupt and Send", role: .destructive) { submit(.interrupt, to: run) }
             }
+        }
+        .background {
+            if !stops, enabled, let run = active {
+                QueueShortcut(controller: slash) { submit(.afterTurn, to: run) }
+            }
+        }
+    }
+
+    /// A shortcut in a closed context menu needs its own key equivalent.
+    /// Only the message editor can queue a draft, including during a wait.
+    private struct QueueShortcut: NSViewRepresentable {
+        let controller: HelixSlashController
+        let send: () -> Void
+
+        final class Key: NSView {
+            weak var controller: HelixSlashController?
+            var send: (() -> Void)?
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+            override func performKeyEquivalent(with event: NSEvent) -> Bool {
+                guard event.type == .keyDown, event.keyCode == 36,
+                      event.modifierFlags.intersection([.command, .shift, .control, .option]) == [.command, .shift],
+                      let editor = controller?.editor, window?.firstResponder === editor,
+                      !editor.hasMarkedText(), let send else { return false }
+                if !event.isARepeat { send() }
+                return true
+            }
+        }
+
+        func makeNSView(context: Context) -> Key { Key() }
+        func updateNSView(_ key: Key, context: Context) {
+            key.controller = controller
+            key.send = send
         }
     }
 
@@ -530,18 +565,29 @@ struct HelixComposer: View {
             VStack(spacing: 4) {
                 ForEach(session.followups, id: \.recordID) { item in
                     HStack(spacing: 7) {
-                        Image(systemName: "text.append")
-                        Text("Next step").fontWeight(.medium)
+                        let later = item.string("delivery") == HelixDelivery.afterTurn.rawValue
+                        let accepted = item.string("status") == "accepted"
+                        let status = accepted ? "Steering Astra…" : later ? "After this task"
+                            : item.string("status") == "steering" ? "Sending to Astra…" : "Waiting for next step…"
+                        Text(status).fontWeight(.medium).lineLimit(1).layoutPriority(1)
                         let text = item.string("text")
                         let files = item.strings("files").map { ($0 as NSString).lastPathComponent }
                         let places = HelixSession.places(item).map { [$0.name, $0.place].filter { !$0.isEmpty }.joined(separator: " ") }
                         let label = ([text] + places + files).filter { !$0.isEmpty }.joined(separator: " · ")
                         Text(verbatim: label).lineLimit(1).help(label)
                         Spacer(minLength: 0)
-                        HelixIconButton("arrow.uturn.backward", "Return to draft", size: 23) {
-                            session.retract(item)
-                        }.disabled(session.working.contains(item.recordID))
+                        if !accepted {
+                            if later {
+                                Button("Send now") { session.sendNow(item) }
+                                    .buttonStyle(.link).fixedSize()
+                                    .help("Send at the next safe moment without stopping work.")
+                            }
+                            HelixIconButton("arrow.uturn.backward", "Return to draft", size: 23) {
+                                session.retract(item)
+                            }.disabled(draft.sending)
+                        }
                     }
+                    .disabled(session.working.contains(item.recordID) || !session.connected)
                 }
             }
         }
@@ -571,11 +617,11 @@ struct HelixComposer: View {
         }
     }
 
-    private func submit(interrupting run: HelixObject? = nil) {
-        if voice.busy(draft) { voice.finish(for: draft); return }
+    private func submit(_ delivery: HelixDelivery = .nextSafe, to run: HelixObject? = nil) {
         guard canSend else { return }
+        let target = run ?? active
         Task {
-            do { try await session.submit(threadID, interrupting: run) }
+            do { try await session.submit(threadID, to: target, delivery: delivery) }
             catch { session.failure = error.localizedDescription }
         }
     }

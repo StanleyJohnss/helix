@@ -27,6 +27,7 @@ Start a Helix task from the terminal and print its answer.
 
 Options
   -b, --background           Print the chat ID and return at once
+      --after-turn           With -c, queue until the current task finishes
   -f, --file PATH            Attach a file (up to 8 times)
   -C, --folder PATH          Use another folder
       --no-folder            Start a chat without a project folder
@@ -49,6 +50,7 @@ struct Options {
     words: Vec<String>,
     chat: Option<String>,
     background: bool,
+    after_turn: bool,
     files: Vec<PathBuf>,
     folder: Option<PathBuf>,
     no_folder: bool,
@@ -89,6 +91,7 @@ fn parse(args: &[OsString]) -> Result<Options> {
                 continue;
             }
             "--no-folder" => options.no_folder = true,
+            "--after-turn" => options.after_turn = true,
             "-c" | "--chat" => options.chat = Some(word(value()?)?),
             "-f" | "--file" => options.files.push(value()?.into()),
             "-C" | "--folder" => options.folder = Some(value()?.into()),
@@ -114,6 +117,12 @@ fn parse(args: &[OsString]) -> Result<Options> {
             _ => options.words.push(text.to_owned()),
         }
         first = false;
+    }
+    if options.after_turn && options.action != Action::Help {
+        ensure!(
+            options.action == Action::Task && options.chat.is_some(),
+            "Use --after-turn with -c CHAT and a message."
+        );
     }
     if options.action == Action::Task {
         ensure!(
@@ -280,7 +289,11 @@ fn start(link: &Link, options: &Options, text: &str) -> Result<String> {
         args["thread"] = json!(thread);
         let current = link.send("thread.result", json!({"thread":thread}))?;
         if live(&current["status"]) {
-            // The task takes the message at its next step, as from the app.
+            args["delivery"] = json!(if options.after_turn {
+                "after_turn"
+            } else {
+                "next_safe"
+            });
             for key in ["run", "revision", "account"] {
                 args[key] = current[key].clone();
             }
@@ -556,6 +569,15 @@ fn print(result: &Value, json: bool) -> i32 {
         let id = &id[..id.len().min(8)];
         let _ = std::io::stdout().flush();
         eprintln!("Task {status}.");
+        for message in result["followups"].as_array().into_iter().flatten() {
+            let label = match message["status"].as_str() {
+                Some("accepted") => "Steering Astra…",
+                Some("steering") => "Sending to Astra…",
+                _ if message["delivery"] == "after_turn" => "After this task",
+                _ => "Waiting for next step…",
+            };
+            eprintln!("Follow-up · {label}");
+        }
         if let Some(error) = result["error"].as_str() {
             eprintln!("{}", plain(error));
         }
@@ -628,6 +650,7 @@ mod tests {
         for args in [
             &["--bogus", "task"][..],
             &["-f"],
+            &["--after-turn", "task"],
             &["-c", "id", "-C", "/tmp", "task"],
             &["-C", "/tmp", "--no-folder", "task"],
             &["wait"],

@@ -329,12 +329,3 @@ extension HelixDraft {
         }
     }
 }
-
-extension HelixSlashController {
-    /// The old editor may still be mounted while another chat takes its place.
-    func voiceEditor(for draft: HelixDraft) -> NSTextView? {
-        guard let editor, let coordinator = editor.delegate as? HelixMessageEditor.Coordinator,
-              coordinator.parent.draft === draft, editor.isEditable else { return nil }
-        return editor
-    }
-}

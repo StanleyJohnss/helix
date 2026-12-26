@@ -80,7 +80,7 @@ fn allowed(app: &Service, path: &Path) -> Result<()> {
         Some("chats" | "schedules" | "projects" | "forks.noindex") => {
             parts.nth(1).as_deref() == Some("workspace")
         }
-        Some("draft-images") => true,
+        Some("draft-images" | "draft-attachments") => true,
         _ => false,
     };
     ensure!(managed, "This file is private to Helix.");

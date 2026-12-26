@@ -265,6 +265,14 @@ impl<'a> Job<'a> {
                 json!({"waiting_for":data["waiting_for"],"wait_note":data["wait_note"],"until":data["until"]}),
             );
         }
+        // Cooperative yield only. A foreground script chooses whether to
+        // return now or finish its remaining work. Jobs never inherit this flag.
+        if run.job.is_none()
+            && let Ok(Value::Object(fields)) = &mut result
+            && followups::pending_safe(&app.db.lock(), &run.id)?
+        {
+            fields.insert("_user_message_pending".into(), json!(true));
+        }
         result
     }
 }

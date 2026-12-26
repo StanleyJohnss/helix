@@ -4,16 +4,31 @@ import Foundation
 /// the UI can still put them back in a draft, including after an update.
 @MainActor final class HelixPastedFiles {
     private let root = Transport.root.appending(path: "draft-images", directoryHint: .isDirectory)
+    private let restored = Transport.root.appending(path: "draft-attachments", directoryHint: .isDirectory)
     private var owned = Set<String>()
 
     func restore() {
         let manager = FileManager.default
+        for folder in (try? manager.contentsOfDirectory(at: restored, includingPropertiesForKeys: nil)) ?? [] {
+            guard UUID(uuidString: folder.lastPathComponent) != nil,
+                  folder.resolvingSymlinksInPath().path == folder.path,
+                  let files = try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil),
+                  files.count == 1 else { continue }
+            trackRestored(files[0])
+        }
         guard let entries = try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
         for directory in entries where UUID(uuidString: directory.lastPathComponent) != nil {
             let file = directory.appending(path: "Pasted image.png")
             guard directory.resolvingSymlinksInPath().path == directory.path, manager.fileExists(atPath: file.path)
             else { continue }
             owned.insert(file.path)
+        }
+    }
+
+    func trackRestored(_ url: URL) {
+        let folder = url.deletingLastPathComponent()
+        if folder.deletingLastPathComponent().path == restored.path, UUID(uuidString: folder.lastPathComponent) != nil {
+            owned.insert(url.path)
         }
     }
 

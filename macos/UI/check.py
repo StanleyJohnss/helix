@@ -282,7 +282,7 @@ def scenario(home):
         {"cmd": "inspect"},
         {"cmd": "pressQuestion", "control": "back"},
         {"cmd": "pressQuestion", "control": "option-1"},
-        # One click answers and turns the page.
+        {"cmd": "pressQuestion", "control": "submit"},
         {"cmd": "pressQuestion", "control": "skip-last"},
         {"cmd": "wait", "status": "completed"},
         {"cmd": "inspect"},
@@ -309,6 +309,7 @@ def scenario(home):
     assert not restored["sidebar"]
     chat = call(home, "snapshot", thread=restored["thread"])
     assert sum(e["kind"] == "answer" for e in chat["events"]) == 1
+    assert answered["row_kinds"].count("question") == 1 and "said" not in answered["row_kinds"]
     assert len(chat["artifacts"]) == 4 and chat["questions"][0]["status"] == "answered"
     assert chat["questions"][0]["answers"] == {"range": "Last 30 days", "focus": None}
     print("Passed restart state, paging, service health, answer and skip delivery")
@@ -330,6 +331,7 @@ def scenario(home):
     long_turn(home, first[0])
     paging_out_beside_a_view(home, first[0])
     closing_while_output_arrives(home, first[0])
+    compact_steps(home, first[0])
     agent_error(home, first[0])
     job_history(home, first[0])
     agent_history(home, first[0])
@@ -544,6 +546,31 @@ def closing_while_output_arrives(home, project):
     print("Passed following new output after steps are closed at the end of a chat")
 
 
+def compact_steps(home, project):
+    """Public summaries share one group with work. An update separates it from a failed command."""
+    thread = call(home, "thread.create", project=project["id"], title="Updates")["id"]
+    summary = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "**Checking files**"}]}
+    command = {"name": "workspace", "args": {"op": "bash", "command": "true"}}
+    update = {"type": "message", "role": "assistant", "phase": "commentary",
+              "content": [{"type": "output_text", "text": "I found the files.", "annotations": []}]}
+    failed = {"name": "workspace", "args": {"op": "bash", "command": "seq 1 5; exit 1", "status": "Check the output"}}
+    script = [[summary, command], [summary, command], [update, failed], ["Done."]]
+    call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][0]["status"] == "completed", "No reply")
+    view = {"cmd": "inspect"}
+    result = interface(home, [
+        {"cmd": "show", "thread": thread}, {"cmd": "history", "level": "turn", "align": False}, view,
+        {"cmd": "history", "level": "command", "open": False, "align": False},
+        {"cmd": "history", "level": "group", "align": False}, view])
+    closed, failure, group, opened = result[2:6]
+    assert closed["row_kinds"][2:] == ["group", "note", "command", "answer"], closed["row_kinds"]
+    assert group["summary"] == "4 steps" and opened["row_kinds"].count("summary") == 2, opened["row_kinds"]
+    assert failure["time"] == "exit 1" and failure["summary"] == "Check the output", failure
+    [height] = [height for name, _, height in closed["list"]["shown"] if name == failure["id"]]
+    assert height <= 26 and not closed["list"]["wrong"], height
+    print("Passed mixed steps, commentary and a one-line failed command")
+
+
 def agent_error(home, project):
     """An agent's error shows while the turn works, and is a step of it afterwards."""
     wait = {"name": "wait", "args": {"seconds": 3600, "for": "timer"}}
@@ -590,6 +617,27 @@ def agent_history(home, project):
     assert browser["browser_attached"] and browser["activity_id"] == transcript["activity_id"] == agent["id"]
     assert empty["activity"] and empty["unsent"] and not empty["subagents"] and "activity_id" not in empty
     print("Passed agent, focus, simultaneous browsing and activity isolation in a new draft")
+
+    back = {"cmd": "click", "x": 946, "y": 26}
+    def tab(name):
+        return {"cmd": "layout", "action": "tab", "args": {"group": name}}
+
+    result = interface(home, [
+        {"cmd": "show", "thread": thread}, {"cmd": "capture", "name": "start", "width": 1280, "height": 860, "sidebar": False},
+        {"cmd": "history", "level": "turn", "align": False}, view,
+        {"cmd": "click", "row": "return-", "x": 65}, view, back, view,
+        tab("changes"), view, tab("memory"), view,
+        {"cmd": "show", "page": "subagent"}, {"cmd": "escape"}, view,
+    ], accessibility=True)
+    expanded, detail, activity, changes, memory, escaped = [row for row in result if "row_kinds" in row]
+    [height] = [height for name, _, height in expanded["list"]["shown"] if name.startswith("return-")]
+    assert height <= 26, height
+    assert detail.get("activity_id") == agent["id"] and "activity_id" not in activity
+    assert [row["tab"] for row in (activity, changes, memory)] == ["activity", "changes", "memory"]
+    assert escaped["tab"] == "activity" and "activity_id" not in escaped
+    assert "Run timeline" not in activity["labels"]
+    assert 0 < activity["summary_height"] <= 30, activity["summary_height"]
+    print("Passed one-line return, agent detail, Back to the activity summary, Changes and Memory")
 
 
 def job_history(home, project):
@@ -644,17 +692,33 @@ def chat_shortcuts_and_paste(home):
         {"cmd": "show", "page": "scheduled"}, shortcut("1"), view,
         {"cmd": "toggleBrowser"}, shortcut("w"),
     ]
+    # The controls probe measures the title bar while the window is ordered out.
+    if "--offscreen" in sys.argv:
+        tasks.remove({"cmd": "controls"})
     for action in [{"cmd": "wake"}, shortcut("."), {"cmd": "pasteImage"}]:
-        tasks.extend([{"cmd": "compose", "text": timer}, {"cmd": "wait", "status": "waiting"}, action])
+        tasks.extend([{"cmd": "compose", "text": timer}, {"cmd": "wait", "status": "waiting"}])
+        if action["cmd"] == "wake":
+            tasks.extend([{"cmd": "editor", "text": "After the timer.", "focus": True},
+                          {"cmd": "keys", "keys": ["cmd+shift+return"]},
+                          {"cmd": "editor", "expect": ""},
+                          {"cmd": "snapshot", "args": {"thread": thread}}])
+        tasks.append(action)
         if action["cmd"] == "pasteImage":
             tasks.append({"cmd": "compose", "text": ""})
         tasks.append({"cmd": "wait", "status": "cancelled" if action["cmd"] == "shortcut" else "completed"})
-    states = [row for row in interface(home, tasks) if "editor" in row]
+    report = interface(home, tasks)
+    queued = next(row for row in report if isinstance(row.get("followups"), list))
+    assert queued["runs"][-1]["status"] == "waiting"
+    message, = queued["followups"]
+    assert (message["delivery"], message["text"]) == ("after_turn", "After the timer.")
+    states = [row for row in report if "editor" in row]
     assert len(states) == 1 and states[0]["thread"] == thread
     assert not list((home / "draft-images").glob("*/*.png"))
     with sqlite3.connect(home / "history.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM memory_blocks WHERE label='Pasted image.png' AND binary=1").fetchone()[0] == 1
-    print("Passed window controls behind another app, Chat, Find, Close Tab, Stop, Wake and TIFF paste during a running task")
+    if "--offscreen" not in sys.argv:
+        print("Passed window controls in a hidden window")
+    print("Passed Chat, Find, Close Tab, Stop, Queue After Current Task, Wake and TIFF paste")
 
 
 def main():

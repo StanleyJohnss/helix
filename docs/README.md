@@ -15,7 +15,7 @@
 | Follow a command or find an earlier result | [Bash and Code Mode](../crates/worker/README.md) · [Memory and sources](../crates/memory/README.md) |
 | Read pages, work with mail or control a Mac | [Browser and Mac](../macos/Browser/README.md) · [Gmail](../crates/gmail/README.md) |
 | Explore large datasets or run read-only SQL | [Data Studio](design/workspace/DESIGN.md#data-studio) |
-| Dictate a message or follow a task on a phone | [Voice input](../macos/Settings/README.md#voice-input) · [Mobile Remote](../macos/Settings/README.md#mobile-remote) |
+| Follow a task on a phone | [Mobile Remote](../macos/Settings/README.md#mobile-remote) |
 | Create or export a visualization | [Interactive replies](../macos/Artifacts/README.md) |
 | Inspect a 3D model or check a part before printing | [Gearbox tutorial](../README.md#try-the-gearbox) · [Workspace](design/workspace/DESIGN.md#3d-models) · [Sample models](../crates/cad/examples/models) |
 | Schedule work or react to new mail and files | [Scheduled tasks](../macos/Planner/README.md) · [Triggers](../macos/Planner/README.md#start-on-new-mail-or-a-folder-change) · [Login and wake](../macos/System/README.md) |

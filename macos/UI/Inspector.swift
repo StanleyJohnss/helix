@@ -20,18 +20,16 @@ import SwiftUI
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                switch inspector {
-                case .shell(let operation): title(operation.title)
-                case .activity where selected != nil: detailHeader
-                default:
-                    if let tab = session.panelTab { tabs(tab) } else { title("Changes") }
+                ZStack {
+                    if selected != nil {
+                        HStack(spacing: 6) { detailHeader }
+                            .transition(HelixMotion.page(from: 18))
+                    } else {
+                        panelHeader.transition(HelixMotion.page(from: -18))
+                    }
                 }
-                Spacer(minLength: 0)
-                if selected == nil, session.panelTab != nil {
-                    HelixIconButton("slider.horizontal.3", "Customize Tabs", size: 26, selected: arranging) { arranging.toggle() }
-                        .foregroundStyle(Color.helixMuted)
-                        .popover(isPresented: $arranging, arrowEdge: .bottom) { HelixTabEditor(session: session) }
-                }
+                .clipped()
+                .helixMotion(HelixMotion.navigation, value: selected != nil)
                 HelixIconButton("xmark", session.panelTab == nil ? "Close Details" : "Hide panel", size: 26) {
                     // A command or another project's changes cover the panel.
                     if session.panelTab == nil { session.inspector = nil } else { session.closePanel() }
@@ -42,17 +40,49 @@ import SwiftUI
             // Beside the chat, the tabs share the title bar's center line.
             .frame(height: compact ? 34 : 36)
             .padding(.bottom, compact ? 0 : 8)
-            switch inspector {
-            case .activity, .activityList: activityPanel
-            case .shell(let saved): shell(saved).id(saved.id)
-            case .changes(let project): HelixChangesPanel(session: session, project: project).id(project)
-            // Until the chat has loaded, empty notes and zeros would be wrong.
-            case .memory where loading:
-                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .memory(let page):
-                HelixMemoryInspector(session: session, page: page)
-                    .id(session.threadID)
+            ZStack {
+                panel
+                    .id(session.panelTab)
+                    .transition(HelixMotion.page(from: 0))
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .clipped()
+            .helixMotion(HelixMotion.navigation, value: session.panelTab)
+        }
+        .background {
+            // An outgoing detail must release its shortcuts before the fade ends.
+            if selected != nil {
+                HelixDetailKeys(back: { if session.dialog == nil { session.showActivity() } },
+                                step: { if session.dialog == nil { step($0) } })
+            }
+        }
+    }
+
+    private var panelHeader: some View {
+        HStack(spacing: 6) {
+            if case .shell(let operation) = inspector { title(operation.title) }
+            else if let tab = session.panelTab { tabs(tab) }
+            else { title("Changes") }
+            Spacer(minLength: 0)
+            if session.panelTab != nil {
+                HelixIconButton("slider.horizontal.3", "Customize Tabs", size: 26, selected: arranging) { arranging.toggle() }
+                    .foregroundStyle(Color.helixMuted)
+                    .popover(isPresented: $arranging, arrowEdge: .bottom) { HelixTabEditor(session: session) }
+            }
+        }
+    }
+
+    @ViewBuilder private var panel: some View {
+        switch inspector {
+        case .activity, .activityList: activityPanel
+        case .shell(let saved): shell(saved).id(saved.id)
+        case .changes(let project): HelixChangesPanel(session: session, project: project).id(project)
+        // Until the chat has loaded, empty notes and zeros would be wrong.
+        case .memory where loading:
+            ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .memory(let page):
+            HelixMemoryInspector(session: session, page: page)
+                .id(session.threadID)
         }
     }
 
@@ -105,18 +135,17 @@ import SwiftUI
             }
             .transformEnvironment(\.helixWindowVisible) { if selected != nil { $0 = false } }
             .id(session.threadID)
-            .opacity(selected == nil ? 1 : 0)
-            .offset(x: selected == nil ? 0 : -18)
+            .modifier(HelixPagePhase(progress: selected == nil ? 1 : 0, distance: -18))
             .accessibilityHidden(selected != nil)
             .disabled(selected != nil)
             .allowsHitTesting(selected == nil)
             if let selected {
                 page(selected)
                     .id(selected.id)
-                    .transition(HelixMotion.page(forward))
+                    .transition(HelixMotion.page(from: forward ? 18 : -18))
             }
         }
-        .helixMotion(value: selected?.id)
+        .helixMotion(HelixMotion.navigation, value: selected?.id)
         .onChange(of: selected?.id) { _, id in if id == nil { forward = true } }
     }
 
@@ -131,8 +160,6 @@ import SwiftUI
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
-        .background(HelixDetailKeys(back: { if session.dialog == nil { session.showActivity() } },
-                                    step: { if session.dialog == nil { step($0) } }))
     }
 
     @ViewBuilder private func shell(_ saved: HelixOperation) -> some View {
@@ -182,10 +209,12 @@ import SwiftUI
         Text("This chat").font(.headline)
         if records.contains(where: { $0["requests"] != nil }) {
             let requests = records.reduce(0) { $0 + $1.number("requests") }
-            let duration = records.reduce(0) { $0 + $1.number("duration_ms") }
             LabeledContent("Model requests", value: requests.formatted())
-            LabeledContent("Combined request time", value: duration < 1000
-                           ? "\(duration) ms" : HelixFormat.elapsed(duration / 1000))
+            if requests > 0 {
+                let duration = records.reduce(0) { $0 + $1.number("duration_ms") }
+                let seconds = max(1, Int64((Double(duration) / 1000).rounded()))
+                LabeledContent("Combined request time", value: HelixFormat.elapsed(seconds))
+            }
         }
         LabeledContent("Input tokens", value: chat?.input?.formatted() ?? "—")
         LabeledContent("Cached input", value: chat?.cached?.formatted() ?? "—")
@@ -296,9 +325,7 @@ private struct HelixFigure: LabeledContentStyle {
     }
 
     nonisolated static func duration(_ ms: Int64) -> String {
-        guard ms >= 1000 else { return "" }
-        if ms < 10_000 && ms % 1000 != 0 { return String(format: "%.1fs", Double(ms) / 1000) }
-        return HelixFormat.elapsed(ms / 1000)
+        HelixFormat.elapsed(ms / 1000)
     }
 
     static func exitLabel(_ data: HelixObject) -> String {

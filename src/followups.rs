@@ -2,21 +2,91 @@
 //! request is assembled. Receipt, withdrawal and intake use the service writer.
 use crate::*;
 
-fn owner(db: &Connection, args: &Value) -> Result<Run> {
+/// A normal follow-up never needs the project lease. If completion won the
+/// writer, prepare the same folder as an ordinary send outside the lock. The
+/// final transaction checks the receipt, owner and latest run again.
+pub async fn submit(
+    app: &App,
+    args: &Value,
+    id: &str,
+    commit: impl FnOnce(&Connection, Option<&folders::Prepared>) -> Result<Value>,
+) -> Result<Value> {
+    enum Admission<F> {
+        Done(Value),
+        Prepare(String, F),
+    }
+    let admission = app.transaction(|db| {
+        if let Some(thread) = find(
+            db,
+            "SELECT thread FROM runs WHERE id=? AND status='completed'
+             AND NOT EXISTS(SELECT 1 FROM receipts WHERE id=?)",
+            params![args["run"].as_str(), id],
+        )? {
+            owner(db, args, true)?;
+            return Ok(Admission::Prepare(thread, commit));
+        }
+        commit(db, None).map(Admission::Done)
+    })?;
+    match admission {
+        Admission::Done(result) => Ok(result),
+        Admission::Prepare(thread, commit) => {
+            let folder = folders::for_command(app, "send", &json!({"thread":thread}), id).await?;
+            app.transaction(|db| commit(db, folder.as_ref()))
+        }
+    }
+}
+
+fn owner(db: &Connection, args: &Value, allow_completed: bool) -> Result<Run> {
     let run = Run::get(db, required(args, "run")?)?;
+    let current = if allow_completed && run.status == "completed" {
+        find(
+            db,
+            "SELECT id FROM runs WHERE thread=? AND parent IS NULL ORDER BY rowid DESC LIMIT 1",
+            [&run.thread],
+        )?
+        .as_ref()
+            == Some(&run.id)
+    } else {
+        matches!(
+            run.status.as_str(),
+            "running" | "ready" | "waiting" | "paused"
+        ) && (!run.scheduled || helix_calendar::current(db, &run.id, now())?)
+    };
     ensure!(
-        run.parent.is_none()
+        current
+            && run.parent.is_none()
             && run.root_run == run.id
+            && args
+                .get("thread")
+                .is_none_or(|thread| thread == &run.thread)
             && args["revision"].as_i64() == Some(run.revision)
-            && args["account"] == run.account
-            && matches!(
-                run.status.as_str(),
-                "running" | "ready" | "waiting" | "paused"
-            )
-            && (!run.scheduled || helix_calendar::current(db, &run.id, now())?),
+            && args["account"] == run.account,
         "This task has changed or ended. Check the conversation."
     );
     Ok(run)
+}
+
+fn delivery(args: &Value) -> Result<&str> {
+    match args.get("delivery") {
+        None => Ok("next_safe"),
+        Some(value) => value
+            .as_str()
+            .filter(|v| matches!(*v, "next_safe" | "after_turn"))
+            .context("Choose next_safe or after_turn."),
+    }
+}
+
+// Carry this marker across queued messages, so withdrawing the last one
+// can restore a wait even if the first was already withdrawn.
+fn wakes(db: &Connection, r: &Run) -> Result<bool> {
+    Ok(r.status == "waiting"
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM suspended WHERE run=?1 AND prior='waiting')
+             OR EXISTS(SELECT 1 FROM inbox WHERE run=?1 AND kind='followup'
+                AND consumed=0 AND json_extract(payload,'$.woke'))",
+            [&r.id],
+            |row| row.get::<_, bool>(0),
+        )?)
 }
 
 pub fn queue(
@@ -25,29 +95,69 @@ pub fn queue(
     args: &Value,
     files: Result<Vec<uploads::Loaded>>,
     id: &str,
+    prepared: Option<&folders::Prepared>,
 ) -> Result<Value> {
-    let r = owner(db, args)?;
+    let r = owner(db, args, true)?;
+    let delivery = delivery(args)?;
     let text = uploads::text(args)?;
     let selected = documents::context::parse(args)?;
+    if r.status == "completed" {
+        let next = json!({"thread":r.thread, "account":r.account, "model":r.model,
+            "mode":r.mode, "effort":r.effort, "speed":r.speed, "text":text, "context":selected,
+            "files":args["files"]});
+        let mut reply = commands::send(app, db, &next, files, false, prepared)?;
+        ensure!(
+            Run::get(db, required(&reply, "run")?)?.cwd == r.cwd,
+            "The task folder changed. Check the conversation."
+        );
+        reply["id"] = json!(id);
+        return Ok(reply);
+    }
     let mut files = uploads::capture(&app.root, &r.cwd, files)?;
-    // Carry this marker across several queued messages, so withdrawing the
-    // last one can restore a wait even if the first was already withdrawn.
-    let woke = r.status == "waiting"
-        || db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM suspended WHERE run=?1 AND prior='waiting')
-             OR EXISTS(SELECT 1 FROM inbox WHERE run=?1 AND kind='followup'
-                AND consumed=0 AND json_extract(payload,'$.woke'))",
-            [&r.id],
-            |row| row.get::<_, bool>(0),
-        )?;
+    let woke = delivery == "next_safe" && wakes(db, &r)?;
     let source = format!("followup:{id}");
     let mut message = json!({"id":id,"run":r.id,"revision":r.revision,"account":r.account,
-        "text":text,"at":now(),"status":"queued","woke":woke,
+        "text":text,"at":now(),"status":"queued","delivery":delivery,"woke":woke,
         "files":args["files"].as_array().map(Vec::as_slice).unwrap_or_default()});
     with_context(&mut message, &selected);
     notify(db, &r.id, &source, "followup", &message)?;
     uploads::stage(db, &r.id, &source, &mut files)?;
     Ok(json!({"id": id}))
+}
+
+pub fn pending_safe(db: &Connection, run: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT 1 FROM inbox WHERE run=? AND kind='followup' AND consumed=0
+         AND json_extract(payload,'$.delivery') IS NOT 'after_turn'
+         AND json_extract(payload,'$.status')='queued'",
+        )?
+        .exists([run])?)
+}
+
+/// Persist the boundary so a service restart before intake cannot skip it.
+pub fn release(db: &Connection, run: &str) -> Result<bool> {
+    Ok(db.execute(
+        "UPDATE inbox SET payload=json_set(payload,'$.delivery','next_safe')
+         WHERE run=? AND kind='followup' AND consumed=0 AND json_extract(payload,'$.delivery')='after_turn'",
+        [run],
+    )? > 0)
+}
+
+/// An implicit wait for outstanding work has no wait_for. A soft wake
+/// alone is retractable and cannot release messages parked for later.
+pub fn release_on_wake(db: &Connection, run: &str) -> Result<()> {
+    if db.prepare_cached(
+        "SELECT 1 FROM inbox WHERE run=?1 AND consumed=0 AND kind='followup'
+         AND json_extract(payload,'$.delivery')='after_turn'
+         AND EXISTS(SELECT 1 FROM inbox WHERE run=?1 AND consumed=0 AND kind!='followup')
+         AND ((SELECT wait_for FROM runs WHERE id=?1) IS NOT NULL OR
+              (SELECT json_extract(data,'$.phase') FROM events WHERE run=?1 AND kind='status'
+               AND json_extract(data,'$.phase') IN ('waiting','resume','timer') ORDER BY id DESC LIMIT 1)='waiting')",
+    )?.exists([run])? {
+        release(db,run)?;
+    }
+    Ok(())
 }
 
 /// Keep the selections with a message so they survive a restart and can
@@ -68,7 +178,7 @@ fn selected(message: &Value) -> &[Value] {
 pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
     rows(
         db,
-        "SELECT json_remove(i.payload,'$.woke') FROM inbox i JOIN runs r ON r.id=i.run
+        "SELECT json_insert(json_remove(i.payload,'$.woke'),'$.delivery','next_safe') FROM inbox i JOIN runs r ON r.id=i.run
          WHERE r.thread=? AND r.parent IS NULL AND i.kind='followup' AND i.consumed=0
          ORDER BY i.seq",
         [thread],
@@ -91,8 +201,8 @@ fn settle(db: &Connection, run: &str, id: &str, status: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn retract(db: &Connection, args: &Value) -> Result<Value> {
-    let r = owner(db, args)?;
+fn editable(db: &Connection, args: &Value) -> Result<(Run, Value)> {
+    let r = owner(db, args, false)?;
     let id = required(args, "id")?;
     let message = one(
         db,
@@ -104,8 +214,62 @@ pub fn retract(db: &Connection, args: &Value) -> Result<Value> {
         message["revision"] == r.revision && message["account"] == r.account,
         "This follow-up belongs to an earlier task."
     );
+    ensure!(
+        matches!(s(&message["status"]), "queued" | "steering"),
+        "Astra already accepted this message."
+    );
+    Ok((r, message))
+}
+
+pub fn edit(db: &Connection, args: &Value) -> Result<Value> {
+    let (r, mut message) = editable(db, args)?;
+    let id = required(args, "id")?;
+    ensure!(
+        args.get("text").is_some() || args.get("delivery").is_some(),
+        "Supply text or a delivery mode."
+    );
+    if let Some(text) = args.get("text") {
+        ensure!(text.is_string(), "Supply the new text.");
+        message["text"] = text.clone();
+        uploads::text(&message)?;
+    }
+    let woke = message["woke"] == true;
+    if args.get("delivery").is_some() {
+        let mode = delivery(args)?;
+        message["delivery"] = json!(mode);
+        message["woke"] = json!(mode == "next_safe" && wakes(db, &r)?);
+    }
+    // An acknowledgement for an earlier version must lose this race.
+    message["status"] = json!("queued");
+    db.execute(
+        "UPDATE inbox SET payload=? WHERE run=? AND source=?",
+        params![message.to_string(), r.id, format!("followup:{id}")],
+    )?;
+    if message["woke"] == true {
+        db.execute(
+            "UPDATE runs SET status='ready' WHERE id=? AND status='waiting'",
+            [&r.id],
+        )?;
+    } else if woke {
+        restore_wait(db, &r)?;
+    }
+    Ok(json!({"id":id}))
+}
+
+pub fn retract(db: &Connection, args: &Value) -> Result<Value> {
+    let (r, message) = editable(db, args)?;
+    let id = required(args, "id")?;
     settle(db, &r.id, id, "retracted")?;
-    if message["woke"] == true && !pending(db, &r.id)? {
+    if message["woke"] == true {
+        restore_wait(db, &r)?;
+    }
+    let mut reply = json!({"id":id,"text":message["text"],"files":message["files"]});
+    with_context(&mut reply, selected(&message));
+    Ok(reply)
+}
+
+fn restore_wait(db: &Connection, r: &Run) -> Result<()> {
+    if !pending(db, &r.id)? {
         // A timer with a specific wait condition may also have expired.
         let timer: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM inbox WHERE run=? AND kind='timer' AND consumed=0)",
@@ -120,9 +284,7 @@ pub fn retract(db: &Connection, args: &Value) -> Result<Value> {
             db.execute("UPDATE suspended SET prior='waiting' WHERE run=?", [&r.id])?;
         }
     }
-    let mut reply = json!({"id":id});
-    with_context(&mut reply, selected(&message));
-    Ok(reply)
+    Ok(())
 }
 
 fn filenames(message: &Value) -> Vec<&str> {
@@ -242,6 +404,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completion_race_starts_one_turn_only_for_the_latest_root() -> Result<()> {
+        let (_tmp, app, r) = start().await?;
+        app.transaction(|db| {
+            db.execute("UPDATE runs SET effort='high' WHERE id=?", [&r.id])?;
+            finish(db, &r.id, "completed", None)
+        })?;
+        let mut message = args(&r, "Check the dates.");
+        message["delivery"] = json!("after_turn");
+        let mut stale = message.clone();
+        stale["revision"] = json!(r.revision + 1);
+        assert!(
+            commands::handle(&app, "followup.queue", &stale, &uuid())
+                .await
+                .is_err()
+        );
+        let id = uuid();
+        let sent = commands::handle(&app, "followup.queue", &message, &id).await?;
+        assert_eq!(
+            commands::handle(&app, "followup.queue", &message, &id).await?,
+            sent
+        );
+        let next = Run::get(&app.db.lock(), required(&sent, "run")?)?;
+        assert_eq!(next.thread, r.thread);
+        assert_eq!(next.account, r.account);
+        assert_eq!(next.model, r.model);
+        assert_eq!(next.effort.as_deref(), Some("high"));
+        assert_eq!(next.cwd, r.cwd);
+        assert_eq!(next.status, "ready");
+        for _ in 0..2 {
+            assert!(
+                commands::handle(&app, "followup.queue", &message, &uuid())
+                    .await
+                    .is_err()
+            );
+            app.transaction(|db| finish(db, &next.id, "completed", None))?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn after_turn_does_not_wake_a_wait_until_promoted() -> Result<()> {
+        let (_tmp, app, r) = start().await?;
+        app.transaction(|db| {
+            waits::register(db, &r, &json!({"for":"timer","seconds":60}))?;
+            waits::enter(db, &r.id, None)
+        })?;
+        let mut message = args(&r, "Check the dates.");
+        message["delivery"] = json!("after_turn");
+        let queued = commands::handle(&app, "followup.queue", &message, &uuid()).await?;
+        assert_eq!(Run::get(&app.db.lock(), &r.id)?.status, "waiting");
+        assert!(!pending(&app.db.lock(), &r.id)?);
+        assert!(!waits::outstanding(&app.db.lock(), &r, "any")?);
+        message["id"] = queued["id"].clone();
+        message["delivery"] = json!("next_safe");
+        commands::handle(&app, "followup.edit", &message, &uuid()).await?;
+        assert_eq!(Run::get(&app.db.lock(), &r.id)?.status, "ready");
+        commands::handle(&app, "followup.retract", &message, &uuid()).await?;
+        assert_eq!(Run::get(&app.db.lock(), &r.id)?.status, "waiting");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acceptance_locks_edits_until_a_lost_stream_is_recovered() -> Result<()> {
+        let (tmp, app, r) = start().await?;
+        let file = r.cwd.join("report.txt");
+        std::fs::write(&file, "Archived report")?;
+        let mut message = args(&r, "Original draft");
+        message["files"] = json!([file]);
+        message["context"] = json!([{"path":file,"quote":"Keep the selection"}]);
+        let reply = commands::handle(&app, "followup.queue", &message, &uuid()).await?;
+        std::fs::remove_file(&file)?;
+        let mut edit = args(&r, "Edited message");
+        edit["id"] = reply["id"].clone();
+        let transition = |state: &str| {
+            app.transaction(|db| {
+                db.execute(
+                    "UPDATE inbox SET payload=json_set(payload,'$.status',?)
+                     WHERE run=? AND kind='followup'",
+                    params![state, r.id],
+                )?;
+                Ok(())
+            })
+        };
+        transition("steering")?;
+        commands::handle(&app, "followup.edit", &edit, &uuid()).await?;
+        assert!(pending_safe(&app.db.lock(), &r.id)?);
+        transition("accepted")?;
+        assert!(!pending_safe(&app.db.lock(), &r.id)?);
+        for cmd in ["followup.edit", "followup.retract"] {
+            assert!(commands::handle(&app, cmd, &edit, &uuid()).await.is_err());
+        }
+        drop(app);
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        app.transaction(|db| {
+            assert!(pending_safe(db, &r.id)?);
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
+            let input = request(&app, db, &r)?["input"].to_string();
+            assert!(!input.contains("Original draft"));
+            for item in ["Edited message", "Archived report", "Keep the selection"] {
+                assert_eq!(input.matches(item).count(), 1, "{item}");
+            }
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
     async fn next_request_takes_a_followup_once_without_interrupting_the_current_work() -> Result<()>
     {
         let (tmp, app, r) = start().await?;
@@ -326,6 +594,33 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn retract_preserves_the_captured_file_when_the_original_has_changed() -> Result<()> {
+        let (_tmp, app, r) = start().await?;
+        let file = r.cwd.join("report.txt");
+        std::fs::write(&file, "Original report")?;
+        let mut a = args(&r, "Review this");
+        a["files"] = json!([file]);
+        a["context"] = json!([{"path":file,"quote":"Original selection"}]);
+        let queued = commands::handle(&app, "followup.queue", &a, &uuid()).await?;
+        std::fs::write(&file, "Changed report")?;
+        a["id"] = queued["id"].clone();
+        let draft = commands::handle(&app, "followup.retract", &a, &uuid()).await?;
+        assert_eq!(draft["context"], a["context"]);
+        assert_eq!(
+            std::fs::read_to_string(s(&draft["files"][0]))?,
+            "Original report"
+        );
+        assert_eq!(std::fs::read_to_string(file)?, "Changed report");
+        a["files"] = draft["files"].clone();
+        commands::handle(&app, "followup.queue", &a, &uuid()).await?;
+        app.transaction(|db| {
+            let sent = request(&app, db, &r)?["input"].to_string();
+            assert!(sent.contains("Original report") && !sent.contains("Changed report"));
+            Ok(())
+        })
     }
 
     #[tokio::test]
@@ -459,7 +754,7 @@ mod tests {
         // A command that does not commit leaves nothing after recovery.
         let loaded = uploads::prepare(&app, &a).await;
         let rolled_back = app.transaction(|db| -> Result<()> {
-            queue(&app, db, &a, loaded, "lost")?;
+            queue(&app, db, &a, loaded, "lost", None)?;
             bail!("Simulated crash")
         });
         assert!(rolled_back.is_err());

@@ -9,7 +9,6 @@ import SwiftUI
     @Published var project: String?
     @Published var error: String?
     @Published var choosingModel = false
-    @Published var voiceRequested = false
     /// The chat the message will start. Kept until the service confirms it.
     var thread = UUID().uuidString.lowercased()
     /// The message last handed to the service under `thread`.
@@ -57,11 +56,6 @@ import SwiftUI
 
     func toggle() {
         if let panel, panel.isVisible, panel.isKeyWindow { close() } else { open() }
-    }
-
-    func dictate() {
-        open()
-        if panel != nil, !session.quick.draft.sending { session.quick.voiceRequested = true }
     }
 
     func open() {
@@ -122,8 +116,6 @@ import SwiftUI
         guard let panel else { return }
         self.panel = nil
         panel.delegate = nil
-        HelixVoiceInput.shared.cancel(for: session.quick.draft)
-        session.quick.voiceRequested = false
         session.quick.choosingModel = false
         panel.orderOut(nil)
         // The view follows every snapshot, so it must not outlive the panel.
@@ -132,8 +124,7 @@ import SwiftUI
 
     func windowDidResignKey(_ notification: Notification) {
         // A started message stays in view, for example while dragging a file to it.
-        if !choosing, !session.quick.choosingModel, !HelixVoiceInput.shared.owns(session.quick.draft),
-           session.quick.isEmpty { close() }
+        if !choosing, !session.quick.choosingModel, session.quick.isEmpty { close() }
     }
 
     private func chooseFiles() {
@@ -158,7 +149,6 @@ import SwiftUI
     }
 
     func send() {
-        guard !HelixVoiceInput.shared.busy(session.quick.draft) else { return }
         Task {
             if await session.startQuickEntry() { close() } else if panel == nil, let error = session.quick.error {
                 // Closed while sending. The message still waits in the panel.
@@ -203,7 +193,6 @@ struct HelixQuickEntryView: View {
     @ObservedObject var session: HelixSession
     @ObservedObject var state: HelixQuickEntryState
     @ObservedObject var draft: HelixDraft
-    @ObservedObject private var voice = HelixVoiceInput.shared
     let choose: () -> Void
     let send: () -> Void
     @StateObject private var slash = HelixSlashController()
@@ -216,7 +205,7 @@ struct HelixQuickEntryView: View {
     private var project: HelixObject? { session.projects.first { $0.recordID == state.project } }
     private var blocker: String? { session.quickEntryBlocker }
     private var canSend: Bool {
-        blocker == nil && !state.isEmpty && draft.pendingPaste == 0 && !draft.sending && !voice.busy(draft)
+        blocker == nil && !state.isEmpty && draft.pendingPaste == 0 && !draft.sending
     }
 
     var body: some View {
@@ -237,8 +226,7 @@ struct HelixQuickEntryView: View {
                                        attach: attach, paste: { data in
                                            session.attachPaste(data, to: draft) { state.error = $0 }
                                        }) {
-                                           if voice.busy(draft) { voice.finish(for: draft) }
-                                           else if canSend { send() }
+                                           if canSend { send() }
                                        }
                         .frame(height: height)
                 }
@@ -333,7 +321,6 @@ struct HelixQuickEntryView: View {
             .accessibilityLabel("Project, " + (project?.string("name") ?? "none"))
             .help(project?.folderHint ?? "Start the chat without a project")
             Spacer(minLength: 8)
-            HelixVoiceButton(session: session, draft: draft, slash: slash, quickRequest: $state.voiceRequested)
             modelButton.layoutPriority(1)
             Button(action: send) {
                 HelixGlyph(.send)

@@ -328,12 +328,17 @@ pub fn capture(root: &Path, cwd: &Path, files: Result<Vec<Loaded>>) -> Result<Ve
             "{} is a link to a file outside its folder. Attach the original file.",
             item.requested.display()
         );
+        let restored = path.starts_with(root.join("draft-attachments"));
         let paste = path
-            .strip_prefix(root.join("draft-images"))
+            .strip_prefix(root.join(if restored {
+                "draft-attachments"
+            } else {
+                "draft-images"
+            }))
             .ok()
             .is_some_and(|p| {
                 p.components().count() == 2
-                    && p.file_name().is_some_and(|name| name == "Pasted image.png")
+                    && (restored || p.file_name().is_some_and(|name| name == "Pasted image.png"))
                     && p.iter()
                         .next()
                         .and_then(|v| v.to_str())
@@ -419,8 +424,20 @@ pub fn record(
     selected: &[Value],
 ) -> Result<String> {
     let memory = r.history(db, root);
+    let item = user_item(text, files, selected, Some((&memory, key)))?;
+    memory.user_item(key, &item)
+}
+
+/// A steer uses the same captured source IDs and wire content as replay.
+/// Only the transaction that includes it can transfer ownership to memory.
+fn user_item(
+    text: &str,
+    files: &mut [Upload],
+    selected: &[Value],
+    archive: Option<(&helix_memory::Memory<'_>, &str)>,
+) -> Result<Value> {
     if files.is_empty() && selected.is_empty() {
-        return memory.user(key, text);
+        return Ok(json!({"role":"user","content":text}));
     }
     let mut parts = Vec::new();
     if !text.trim().is_empty() {
@@ -438,27 +455,34 @@ pub fn record(
         };
         let media = mime(bytes);
         let document = document(&item.path, bytes);
-        let place = format!("upload:{key}:{index}");
-        // A digest taken after the copy moves would be lost to `seen`.
-        let binary = media.is_some() || document.is_some();
-        let source = match copy {
-            Copy::Memory => memory.archive_bytes(&place, bytes, &name, binary)?,
-            Copy::Prepared(prepared) => {
-                let prepared = prepared
-                    .take()
-                    .context("This attachment was already sent.")?;
-                let digest = prepared.digest().to_owned();
-                let size = prepared.size();
-                let id = prepared.finish(&memory, &place, &name, false)?;
-                *copy = Copy::Held(Held {
-                    id: id.clone(),
-                    size,
-                    digest,
-                    binary,
-                });
-                id
+        let source = if let Some((memory, key)) = archive {
+            let place = format!("upload:{key}:{index}");
+            // A digest taken after the copy moves would be lost to `seen`.
+            let binary = media.is_some() || document.is_some();
+            match copy {
+                Copy::Memory => memory.archive_bytes(&place, bytes, &name, binary)?,
+                Copy::Prepared(prepared) => {
+                    let prepared = prepared
+                        .take()
+                        .context("This attachment was already sent.")?;
+                    let digest = prepared.digest().to_owned();
+                    let size = prepared.size();
+                    let id = prepared.finish(memory, &place, &name, false)?;
+                    *copy = Copy::Held(Held {
+                        id: id.clone(),
+                        size,
+                        digest,
+                        binary,
+                    });
+                    id
+                }
+                Copy::Held(held) => memory.adopt(held, &place, &name)?,
             }
-            Copy::Held(held) => memory.adopt(held, &place, &name)?,
+        } else {
+            let Copy::Held(held) = copy else {
+                bail!("Attachment is not ready for steering")
+            };
+            held.id.clone()
         };
         if let Some(kind) = document {
             let mut text = format!(
@@ -496,7 +520,7 @@ pub fn record(
     }
     let mut item = json!({"role":"user"});
     item["content"] = Value::Array(parts);
-    memory.user_item(key, &item)
+    Ok(item)
 }
 
 pub fn stage(db: &Connection, run: &str, source: &str, files: &mut [Upload]) -> Result<()> {
@@ -614,10 +638,17 @@ impl Intake {
     /// Call only when the current inbox has a steer or follow-up. The
     /// (run,source,position) primary key bounds this scan to one run.
     pub fn ready(&mut self, db: &Connection, run: &str) -> Result<bool> {
+        self.ready_for(db, run, None)
+    }
+
+    pub fn ready_for(&mut self, db: &Connection, run: &str, source: Option<&str>) -> Result<bool> {
         let mut statement = db.prepare_cached(
-            "SELECT path,file,size,digest,binary FROM pending_uploads WHERE run=? AND file IS NOT NULL",
+            "SELECT path,file,size,digest,binary FROM pending_uploads p
+             WHERE run=?1 AND file IS NOT NULL AND (?2 IS NULL OR source=?2)
+             AND NOT EXISTS(SELECT 1 FROM inbox WHERE run=?1 AND source=p.source
+               AND kind='followup' AND json_extract(payload,'$.delivery')='after_turn')",
         )?;
-        let mut rows = statement.query([run])?;
+        let mut rows = statement.query(params![run, source])?;
         // A follow-up can be replaced repeatedly during preparation. Carry
         // over only the files still referenced by the current inbox.
         let mut prior = std::mem::take(&mut self.loaded);
@@ -681,6 +712,135 @@ fn staged(intake: &mut Intake, row: &rusqlite::Row) -> Result<Upload> {
     })
 }
 
+fn queued_files(
+    intake: &mut Intake,
+    db: &Connection,
+    run: &str,
+    source: &str,
+) -> Result<Vec<Upload>> {
+    let mut statement = db.prepare_cached(
+        "SELECT * FROM pending_uploads WHERE run=? AND source=? ORDER BY position",
+    )?;
+    let mut rows = statement.query(params![run, source])?;
+    let mut files = Vec::new();
+    while let Some(row) = rows.next()? {
+        files.push(staged(intake, row)?);
+    }
+    Ok(files)
+}
+
+pub fn for_steer(
+    intake: &mut Intake,
+    db: &Connection,
+    run: &str,
+    source: &str,
+    message: &Value,
+) -> Result<Value> {
+    let mut files = queued_files(intake, db, run, source)?;
+    let selected = message["context"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let item = user_item(s(&message["text"]), &mut files, selected, None)?;
+    // Keep the already verified bytes for the eventual atomic intake.
+    for file in files {
+        if let Some(Contents {
+            bytes,
+            copy: Copy::Held(held),
+        }) = file.file
+        {
+            intake.loaded.insert(held.id, Ok(bytes));
+        }
+    }
+    Ok(item)
+}
+
+/// A file path can point at different bytes by the time a message is
+/// withdrawn. Keep unchanged originals in place, and return a private draft
+/// copy when necessary. Only publish the copy after the receipt commits.
+#[derive(Default)]
+pub struct DraftFiles(Vec<(usize, PathBuf, tempfile::TempDir)>);
+
+impl DraftFiles {
+    pub async fn prepare(app: &App, args: &Value) -> Result<Self> {
+        let run = required(args, "run")?;
+        let source = format!("followup:{}", required(args, "id")?);
+        let files = {
+            let db = app.db.lock();
+            let mut stmt = db.prepare_cached(
+                "SELECT position,path,file,size,digest,binary FROM pending_uploads
+                 WHERE run=? AND source=? AND file IS NOT NULL",
+            )?;
+            let mut rows = stmt.query(params![run, source])?;
+            let mut files = vec![];
+            while let Some(row) = rows.next()? {
+                files.push((
+                    row.get::<_, usize>(0)?,
+                    PathBuf::from(row.get::<_, String>(1)?),
+                    held(row, row.get(2)?)?,
+                ));
+            }
+            files
+        };
+        if files.is_empty() {
+            return Ok(Self::default());
+        }
+        let root = app.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut copies = Self::default();
+            for (position, path, held) in files {
+                if matches_original(&path, &held).unwrap_or(false) {
+                    continue;
+                }
+                let drafts = root.join("draft-attachments");
+                std::fs::create_dir_all(&drafts)?;
+                let dir = tempfile::Builder::new()
+                    .prefix(&uuid())
+                    .rand_bytes(0)
+                    .tempdir_in(&drafts)?;
+                let restored = dir
+                    .path()
+                    .join(path.file_name().context("Missing attachment name")?);
+                let mut file = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&restored)?;
+                held.copy_to(&root, &mut file)?;
+                copies.0.push((position, restored, dir));
+            }
+            Ok(copies)
+        })
+        .await?
+    }
+
+    pub fn publish(self, reply: &mut Value) {
+        // A replayed receipt only contains the ID.
+        if let Some(files) = reply.get_mut("files").and_then(Value::as_array_mut) {
+            for (position, path, dir) in self.0 {
+                if let Some(file) = files.get_mut(position) {
+                    *file = json!(path);
+                    let _ = dir.keep();
+                }
+            }
+        }
+    }
+}
+
+fn matches_original(path: &Path, held: &Held) -> Result<bool> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != held.size {
+        return Ok(false);
+    }
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::io::Read::take(file, held.size + 1), &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()) == held.digest)
+}
+
 pub fn discard(db: &Connection, run: &str, source: &str) -> Result<()> {
     db.execute(
         "DELETE FROM pending_uploads WHERE run=? AND source=?",
@@ -698,15 +858,7 @@ pub fn include(
     text: &str,
     selected: &[Value],
 ) -> Result<String> {
-    let mut statement = db.prepare_cached(
-        "SELECT * FROM pending_uploads WHERE run=? AND source=? ORDER BY position",
-    )?;
-    let mut rows = statement.query(params![r.id, source])?;
-    let mut files = Vec::new();
-    while let Some(row) = rows.next()? {
-        files.push(staged(intake, row)?);
-    }
-    drop(rows);
+    let mut files = queued_files(intake, db, &r.id, source)?;
     let key = format!("signal:{source}");
     let id = record(r, db, &app.root, &key, text, &mut files, selected)?;
     seen(app, &r.thread, &files);
