@@ -427,14 +427,22 @@ pub async fn monitor(app: App) {
     }
     let mut seen = -1;
     loop {
+        // Register before checking the cursor. Coalesce bursts and retry
+        // failures as before, without a recurring timer on an idle service.
+        let moved = app.moved.notified();
+        tokio::pin!(moved);
+        moved.as_mut().enable();
+        if app.cursor.load(Ordering::Acquire) == seen {
+            tokio::select! {
+                _ = app.shutdown.cancelled() => return,
+                _ = &mut moved => {}
+            }
+        }
         tokio::select! {
             _ = app.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
         let cursor = app.cursor.load(Ordering::Acquire);
-        if cursor == seen {
-            continue;
-        }
         match lifecycle(&app).await {
             Ok(()) => seen = cursor,
             Err(error) => eprintln!("Unable to run hooks: {error:#}"),
