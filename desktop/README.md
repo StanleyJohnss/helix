@@ -11,7 +11,7 @@ open dist/Helix.app
 
 Omit `--release` for a development build. After signature and UI load checks, the build replaces an inactive bundle in `dist/Helix.app` atomically. If that copy of Helix or its service is running, the script stages changed builds for the in-app updater instead. Rebuilding leaves application data and login credentials in place.
 
-The script compiles the Rust service, worker and desktop launcher with the workspace lockfile. It builds pinned ripgrep 15.2.0 without PCRE2 under the Cargo target directory. This keeps project search independent of Homebrew and the installed apps. The first build needs access to crates.io. No global Cargo binary is installed. The Rust launcher links the Swift interface directly and calls it on the macOS main thread. Use the complete bundle to preserve the helpers, application identity and original icons.
+The script compiles the Rust service, worker, command-line client and desktop launcher with the workspace lockfile. It builds pinned ripgrep 15.2.0 without PCRE2 under the Cargo target directory. This keeps project search independent of Homebrew and the installed apps. The first build needs access to crates.io. No global Cargo binary is installed. The Rust launcher links the Swift interface directly and calls it on the macOS main thread. Use the complete bundle to preserve the helpers, application identity and original icons.
 
 Release builds cache optimized Rust code for the service and desktop launcher. This speeds up rebuilds after Rust and Swift edits at the cost of extra disk space under the Cargo target directory. The first build with the new profile recompiles the interface. Set `CARGO_INCREMENTAL=0` for a build without the Rust incremental cache.
 
@@ -38,7 +38,7 @@ To reverse the move, stop the service, quit the interface and run `scripts/insta
 
 ## The helix command
 
-**Settings → Background → Copy Install Command** copies a command that links `/usr/local/bin/helix` to the installed app. It needs an administrator password once. App updates keep the link working.
+**Settings → Background → Copy Install Command** copies a command that links `/usr/local/bin/helix` to the signed Rust client at `Contents/MacOS/helix-cli` inside the installed app. It needs an administrator password once. App updates keep the link working.
 
 ```sh
 helix "find out why the tests fail"       # work in this folder, print the answer
@@ -50,7 +50,7 @@ helix wait 3f2a91c0                       # wait for a task and print its answer
 helix open 3f2a91c0                       # show the chat in the app
 ```
 
-The command is the `Helix` program itself, started under another name. It talks to the same [service](../docs/ipc.md) as the window and starts the service when needed. Tasks appear in the app as ordinary chats with your usual model, tools and permissions. The first task in a folder adds a project at the root of its Git repository, or at the folder itself. Use `--no-folder` for a chat without a project.
+Existing links to `Helix` still work. The launcher forwards them to `helix-cli`. To skip loading the interface libraries at startup, run the install command again. The client talks to the same [service](../docs/ipc.md) as the window and starts the service when needed. Tasks appear in the app as ordinary chats with your usual model, tools and permissions. The first task in a folder adds a project at the root of its Git repository, or at the folder itself. Use `--no-folder` for a chat without a project.
 
 As in the app, tasks edit a [working copy](../macos/UI/README.md#working-copies-and-changes) until you trust the project. The command says so when it starts. Apply the changes in the app.
 

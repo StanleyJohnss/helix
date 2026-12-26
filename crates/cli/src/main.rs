@@ -1,7 +1,9 @@
 //! `helix` in a terminal. It starts tasks and reads their results through the
 //! service. The service owns the task, so closing the terminal never stops it.
-use crate::link::{Link, Lost};
+mod link;
+
 use anyhow::{Context, Result, bail, ensure};
+use link::{Link, Lost};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -128,7 +130,12 @@ fn parse(args: &[OsString]) -> Result<Options> {
     Ok(options)
 }
 
-pub fn main(args: &[OsString]) -> i32 {
+fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    std::process::exit(command(&args));
+}
+
+fn command(args: &[OsString]) -> i32 {
     // Reading `helix … | head` must not end in a panic.
     // SAFETY: called before any other thread exists.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };

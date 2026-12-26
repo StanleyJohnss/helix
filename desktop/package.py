@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-ROLES = {"helix-service": "service", "helix-update": "update", "helix-worker": "worker", "rg": "rg"}
+ROLES = {"helix-cli": "cli", "helix-service": "service", "helix-update": "update", "helix-worker": "worker", "rg": "rg"}
 USER_FEED = ".helix-update-feed.noindex"
 INSTALL_RECORD = "installation.json"
 DEV_FOLDER = ".development.noindex"
@@ -59,7 +59,7 @@ def write_private(path, value):
 
 def active(app):
     """Match our exact bundle, including a service running after the UI quit."""
-    match = subprocess.run(["/usr/bin/pgrep", "-x", "Helix|helix-(service|worker|wake|waked|update|tab|video|document)"],
+    match = subprocess.run(["/usr/bin/pgrep", "-x", "Helix|helix-(cli|service|worker|wake|waked|update|tab|video|document)"],
                            stdout=subprocess.PIPE)
     if match.returncode not in (0, 1):
         raise ValueError("Could not check for a running copy of Helix.")
@@ -358,6 +358,7 @@ def build_bundle(app, info, binaries, resources, components, identity, actions):
     sign(app, identity)
     run("codesign", "--verify", "--deep", "--strict", app)
     run(contents / "MacOS/Helix", "--check-interface")
+    subprocess.check_output([contents / "MacOS/helix-cli", "--help"])
     subprocess.check_output([contents / "MacOS/rg", "--version"])
 
 
@@ -441,7 +442,7 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
                      for f in ("InterVariable.ttf", "InterVariable-Italic.ttf", "Inter-OFL.txt"))
     resources.extend([ROOT / "LICENSE", tools / "THIRD-PARTY-NOTICES.txt", tools / "ripgrep-15.2.0-notices.txt"])
     resources.extend(p for p in [tools / "Rust-standard-library.html"] if p.exists())
-    binaries = [build / n for n in ("Helix", "helix-service", "helix-update", "helix-worker")] + [tools / "bin/rg"]
+    binaries = [build / n for n in ("Helix", "helix-cli", "helix-service", "helix-update", "helix-worker")] + [tools / "bin/rg"]
     if local_wake:
         info["HelixLocalWake"] = True
     components = helpers(build, local_wake, signer)

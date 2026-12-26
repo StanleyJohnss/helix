@@ -10,7 +10,7 @@ profile=debug
 update=false
 fixture=false
 migrate=false
-cargo_args=(--locked -p helix -p helix-worker -p helix-desktop -p helix-updater --bins)
+cargo_args=(--locked -p helix -p helix-worker -p helix-desktop -p helix-cli -p helix-updater --bins)
 for arg in "$@"; do
     case "$arg" in
         --release)
@@ -19,7 +19,7 @@ for arg in "$@"; do
             ;;
         --fixture)
             fixture=true
-            cargo_args+=(--features "helix/fixture helix-desktop/fixture")
+            cargo_args+=(--features "helix/fixture helix-desktop/fixture helix-cli/fixture")
             ;;
         --update)
             update=true

@@ -1,6 +1,6 @@
 # Helix local protocol
 
-The native [Transport](../macos/Transport.swift) and [Rust service](../src/ipc.rs) use a private Unix socket. Both check the peer user and the executable path for its audit token. An exclusive lease allows one owner of the database and a separate lease allows one interface per data directory. The test bundle accepts the same user only within its isolated test directory. A production build has no fixture switch.
+The native [Transport](../macos/Transport.swift) and [Rust service](../src/ipc.rs) use a private Unix socket. Both check the peer user and the executable path for its audit token. The service accepts the `Helix` interface and the `helix-cli` client in its own executable directory. An exclusive lease allows one owner of the database and a separate lease allows one interface per data directory. The test bundle accepts the same user only within its isolated test directory. A production build has no fixture switch.
 
 A connection carries one newline-terminated JSON request `{cmd,args,id}` and one `{ok:true,data}` or `{ok:false,error}` reply. IDs are strings. Each request has a fresh UUID. Retrying a connection before transmission is safe. The client does not resubmit a sent request on a lost reply. The database stores a digest and a minimal receipt for durable mutations. Reusing an ID with different arguments fails. Replies cannot contain credential objects or private reasoning items.
 
