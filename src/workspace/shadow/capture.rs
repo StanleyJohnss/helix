@@ -496,6 +496,9 @@ impl Shadow {
         mut gaps: Option<&mut Gaps>,
     ) -> Result<(Stage, Vec<String>)> {
         let stage = Stage::new(&self.dir)?;
+        if fresh {
+            self.discard_partial_packs()?;
+        }
         if paths.is_empty() {
             // write-tree accepts a missing (new) index as the empty tree.
             return Ok((stage, Vec::new()));
@@ -559,9 +562,6 @@ impl Shadow {
                     small.push(name.clone());
                 }
                 chosen.push(name);
-            }
-            if fresh && round == 0 {
-                self.discard_partial_packs()?;
             }
             // Only a faster way to store the same objects. A failure must not keep
             // the space that staging needs.
