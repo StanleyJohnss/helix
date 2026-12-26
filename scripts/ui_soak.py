@@ -5,6 +5,7 @@ import ctypes as c
 import json
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from load import LIBC, LIBPROC, MIB, call, launch, usage, wait_for
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCUMENTS = ("notes.md", "main.py", "page.html", "agreement.pdf", "budget.xlsx", "report.docx")
+THEMES = ("instrument", "gouache", "cyberpunk", "blueprint", "zine", "ledger")
 PARAGRAPH = "A paragraph with **bold** text, `code` and a [link](https://example.org/) that wraps over a few lines in the chat. "
 
 
@@ -30,8 +32,8 @@ def scripted(text):
 class Work:
     """Each method returns the steps of one cycle for one part of the window."""
 
-    def __init__(self, home, files):
-        self.home, self.files = home, files
+    def __init__(self, home, files, themes):
+        self.home, self.files, self.theme_ids = home, files, themes
         self.project = call(home, "project.create", name="Soak")
         self.long, self.short = self.chat("Long", 40), self.chat("Short", 1)
         self.streamed = None
@@ -60,6 +62,10 @@ class Work:
         pair = [DOCUMENTS[(n * 2 + i) % len(DOCUMENTS)] for i in range(2)]
         return [do("document", path=str(self.files / name)) for name in pair] + [do("closePanels", tabs=True)]
 
+    def solid(self, n):
+        return [do("document", path=str(self.files / "gearbox.hcad")),
+                do("resize", width=1120 if n % 2 else 1280, height=820), do("closePanels", tabs=True)]
+
     def browser(self, n):
         return [do("toggleBrowser"), do("closePanels", tabs=True)]
 
@@ -73,6 +79,12 @@ class Work:
     def quick(self, n):
         return [do("quickOpen"), do("quickOpen")]
 
+    def entry(self, n):
+        return [do("quickEntry", text=f"Заметки · Draft {n}"), do("quickEntry", close=True)]
+
+    def themes(self, n):
+        return [do("style", id=self.theme_ids[n % len(self.theme_ids)])]
+
     def resize(self, n):
         return [do("resize", width=700, height=560), do("resize", width=1280, height=820)]
 
@@ -83,7 +95,7 @@ class Work:
 
 
 PARTS = [name for name in vars(Work) if name in
-         ("chats", "stream", "documents", "browser", "panels", "settings", "quick", "resize")]
+         ("chats", "stream", "documents", "solid", "browser", "panels", "settings", "quick", "entry", "themes", "resize")]
 
 
 def pdf(path):
@@ -106,6 +118,7 @@ def samples(files):
     (files / "main.py").write_text("".join(f"def f{n}(x):\n    return x + {n}\n\n\n" for n in range(200)))
     (files / "page.html").write_text("<h1>Page</h1>" + "<p>Some text on a page.</p>" * 100)
     pdf(files / "agreement.pdf")
+    shutil.copyfile(ROOT / "crates/cad/examples/models/gearbox.hcad", files / "gearbox.hcad")
 
 
 def processes():
@@ -142,12 +155,26 @@ def webkit(ui, before=()):
             if "/com.apple.WebKit." in name and pid not in before and responsible(pid) in owners]
 
 
-def sample(ui, service, before, classes):
+def graphics(pid):
+    """Graphics allocations charged to this process by macOS, in bytes."""
+    with tempfile.TemporaryDirectory(prefix="helix-footprint-") as directory:
+        path = Path(directory) / "sample.json"
+        subprocess.run(["/usr/bin/footprint", "-p", str(pid), "-f", "bytes", "--swapped", "-j", path],
+                       check=True, stdout=subprocess.DEVNULL)
+        report = json.loads(path.read_bytes())
+    categories = next(row["categories"] for row in report["processes"] if row["pid"] == pid)
+    return {name: value["dirty"] + value.get("swapped", 0) for name, value in categories.items()
+            if name.startswith(("IOAccelerator", "IOSurface", "IOKit", "Metal", "GPU"))}
+
+
+def sample(ui, service, before, options):
     helpers = [row for pid in webkit(ui, before) if (row := counters(pid))]
     row = dict(interface=counters(ui), service=counters(service),
                webkit=dict(processes=len(helpers), resident=sum(h["resident"] for h in helpers),
                            footprint=sum(h["footprint"] for h in helpers)))
-    if classes:
+    if options.graphics:
+        row["graphics"] = graphics(ui)
+    if options.classes:
         row["heap"] = heap(ui)
         row["live"] = sum(size for _, size in row["heap"].values())
     return row
@@ -161,10 +188,14 @@ def run(home, files, options, rows):
         wait_for(lambda: (home / "control.sock").exists(), "Service did not start")
         if call(home, "snapshot").get("fixture") is not True:
             raise RuntimeError("Missing isolated test provider.")
-        work = Work(home, files)
+        work = Work(home, files, options.themes)
         script = home / "smoke.json"
-        script.write_text(json.dumps([do("show", thread=work.short), do("capture", name="start", width=1280, height=820, sidebar=True),
-                                      do("quickOpen"), do("quickOpen"), do("next", cycle=0)]))
+        initial = [do("show", thread=work.short), do("capture", name="start", width=1280, height=820, sidebar=True),
+                   do("quickOpen"), do("quickOpen")]
+        if "solid" in options.only:
+            # A tab can report ready before Metal and the geometry are built.
+            initial.append(do("document", path=str(files / "gearbox.hcad")))
+        script.write_text(json.dumps(initial + [do("next", cycle=0)]))
         ui = launch(home, "Helix", HELIX_UI_SMOKE=str(script))
         results = home / "smoke-results.json"
 
@@ -179,15 +210,22 @@ def run(home, files, options, rows):
             part.rename(home / "smoke-next.json")
 
         wait_for(lambda: reached(0), "The interface did not start")
+        if "solid" in options.only:
+            wait_for(lambda: any((home / "documents").glob("*/solid/*")), "The 3D viewer did not request a mesh", 60)
+            give([do("closePanels", tabs=True), do("next", cycle=-1)])
+            wait_for(lambda: reached(-1), "The 3D tab did not close")
         start = time.monotonic()
+        children = set()
         for n in range(1, options.cycles + 1):
             give([step for part in options.only for step in getattr(work, part)(n)] + [do("next", cycle=n)])
             wait_for(lambda: reached(n), f"Cycle {n} did not end", 180)
             work.after()
+            children.update((pid, u[10]) for root in (service.pid, ui.pid) for pid in load.children(root)
+                            if (u := usage(pid)) is not None)
             if n % options.every == 0 or n == options.cycles:
                 time.sleep(options.rest)
                 rows.append(dict(cycle=n, seconds=round(time.monotonic() - start),
-                                 **sample(ui.pid, service.pid, before, options.classes)))
+                                 **sample(ui.pid, service.pid, before, options)))
                 show(rows[-1])
                 if options.out:
                     options.out.write_text(json.dumps(rows))
@@ -201,7 +239,11 @@ def run(home, files, options, rows):
         wait_for(lambda: not helpers & {pid for pid, name in processes() if "/com.apple.WebKit." in name},
                  "WebKit processes outlived the interface")
         call(home, "stop")
-        service.wait(timeout=15)
+        if service.wait(timeout=15):
+            raise RuntimeError(f"The service ended with status {service.returncode}")
+        wait_for(lambda: not any((u := usage(pid)) is not None and u[10] == born for pid, born in children),
+                 "A child process outlived the fixture")
+        print("Fixture, observed child processes and WebKit helpers exited.", flush=True)
     finally:
         for process in (ui, service):
             if process and process.poll() is None:
@@ -215,6 +257,9 @@ def run(home, files, options, rows):
 
 def show(row):
     ui, service, web = row["interface"], row["service"], row["webkit"]
+    if "graphics" in row:
+        print("  " + ", ".join(f"{key} {value / MIB:.2f} MiB" for key, value in row["graphics"].items())
+              if row["graphics"] else "  No graphics categories reported.")
     print(f"{row['cycle']:5}  interface {ui['footprint'] / MIB:6.1f} MiB ({ui['resident'] / MIB:.0f} resident) "
           f"{ui['descriptors']} fds {ui['threads']} threads  service {service['footprint'] / MIB:5.1f} MiB "
           f"{service['descriptors']} fds {service['threads']} threads  "
@@ -239,6 +284,10 @@ def report(rows):
         rate = {key: slope([(row["cycle"], row[name][key]) for row in half]) for key in half[0][name]}
         print(f"  {name:9} footprint {rate['footprint'] / 1024:+.1f} KiB, resident {rate['resident'] / 1024:+.1f} KiB, "
               + ", ".join(f"{key} {value:+.3f}" for key, value in rate.items() if key not in ("footprint", "resident")))
+    if "graphics" in half[0]:
+        for key in sorted(set().union(*(row["graphics"] for row in half))):
+            rate = slope([(row["cycle"], row["graphics"].get(key, 0)) for row in half])
+            print(f"  {key} {rate / 1024:+.2f} KiB")
     if "heap" not in half[0]:
         return
     print(f"  live objects {slope([(row['cycle'], row['live']) for row in half]) / 1024:+.2f} KiB")
@@ -259,6 +308,8 @@ def main():
     parser.add_argument("--cycles", type=int, default=8)
     parser.add_argument("--every", type=int, default=2, help="cycles between samples")
     parser.add_argument("--only", nargs="+", choices=PARTS, default=PARTS, help="parts of the window to exercise")
+    parser.add_argument("--themes", nargs="+", default=THEMES, help="built-in theme IDs to rotate")
+    parser.add_argument("--graphics", action="store_true", help="sample graphics memory with macOS footprint")
     parser.add_argument("--classes", action="store_true", help="also count live objects per class")
     parser.add_argument("--rest", type=float, default=1, help="seconds of quiet before a sample")
     parser.add_argument("--out", type=Path, help="write every sample as JSON")
