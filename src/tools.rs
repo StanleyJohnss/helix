@@ -73,8 +73,8 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix background browser: {surface:'browser',action:'open',url} returns tab. Also key, snapshot, click x,y, drag path, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app. Pass surface and tab or bundle to read, then click/type with fresh IDs. Code Mode screen(args) throws on failure. Verify changes before retrying.",
-            json!({"surface":text,"action":text,"tab":text,"bundle":text}),
+            "Helix background browser: {surface:'browser',action:'open',url} returns tab. Also key, snapshot, click x,y, drag path, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app. Pass surface and tab or bundle to read, then click/type with element set to a fresh elements[].id. Code Mode screen(args) throws on failure. Use sleep(ms) between checks. Verify changes before retrying.",
+            json!({"surface":text,"action":text,"tab":text,"bundle":text,"element":text}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
         tool("schedule", if r.standalone() {
@@ -228,6 +228,27 @@ pub async fn execute_with_preview(
     a.as_object_mut()
         .context("Tool arguments must be a JSON object")?
         .remove("status");
+    // A read returns elements[].id. Accept that spelling on input as well
+    // so a valid handle never falls back to a click or typing at the cursor.
+    if name == "screen"
+        && matches!(
+            (s(&a["surface"]), s(&a["action"])),
+            ("browser" | "personal" | "mac", "click" | "type")
+                | ("browser", "key" | "upload")
+                | ("mac", "scroll")
+        )
+        && let Some(fields) = a.as_object_mut()
+        && let Some(target) = fields.remove("id").filter(|v| !v.is_null())
+    {
+        ensure!(!s(&target).trim().is_empty(), "Expected an element ID");
+        ensure!(
+            fields
+                .get("element")
+                .is_none_or(|e| e.is_null() || e == &target),
+            "Conflicting element and id. Use one ID from the latest read."
+        );
+        fields.insert("element".into(), target);
+    }
     // Bind Cargo's approval digest and the worker to the very same folder.
     // Hold the lease until the command finishes or its job takes ownership.
     let selection = (name == "workspace" && !matches!(s(&a["op"]), "fork" | "snapshot"))

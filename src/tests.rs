@@ -1299,6 +1299,7 @@ async fn screen_advertises_the_fields_required_by_the_mac_broker() -> Result<()>
     let fields = &screen["parameters"]["properties"];
     assert_eq!(fields["surface"]["type"], "string");
     assert_eq!(fields["action"]["type"], "string");
+    assert_eq!(fields["element"]["type"], "string");
 
     let chrome = tools::execute(
         &app,
@@ -1327,7 +1328,7 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
         &r,
         &id,
         "screen",
-        json!({"surface":"browser","action":"click","ref":"previous"}),
+        json!({"surface":"browser","action":"click","id":"previous"}),
         &cancel,
     );
     tokio::pin!(action);
@@ -1338,6 +1339,8 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
     }
     assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
     let dispatch = commands::handle(&app, "broker.next", &json!({}), &uuid()).await?;
+    assert_eq!(dispatch["request"]["element"], "previous");
+    assert!(dispatch["request"].get("id").is_none());
     // An action that arrived before the poll must not wake the next idle poll.
     tokio::select! {
         biased;
@@ -1360,6 +1363,24 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
         find(&app.db.lock(), "SELECT status FROM effects", [])?.as_deref(),
         Some("rejected")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflicting_screen_handles_never_reach_input() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let error = tools::execute(
+        &app,
+        &r,
+        &uuid(),
+        "screen",
+        json!({"surface":"mac","action":"type","id":"one","element":"two","text":"demo"}),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("Conflicting element"));
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
     Ok(())
 }
 
